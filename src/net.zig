@@ -25,8 +25,7 @@ const chat = @import("chat.zig");
 /// reader.
 pub const env_surrounding = " \t\r\n";
 
-/// The `User-Agent` every request this program sends carries, and the one
-/// place it is spelled.
+/// The default `User-Agent`; provider requests can override it in config headers.
 ///
 /// There are three HTTP surfaces here -- the provider completions call, a
 /// remote MCP server, and `update` against the release API -- and a client
@@ -151,7 +150,7 @@ pub fn writeOut(io: Io, bytes: []const u8) !void {
 /// A line on stderr, which is where gauntlet shows harness notes; stdout stays
 /// the model's own words and the usage line.
 pub fn note(io: Io, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
-    const msg = std.fmt.allocPrint(arena, fmt, args) catch return;
+    const msg = arena.print(fmt, args) catch return;
     writeErr(io, msg);
 }
 
@@ -451,9 +450,9 @@ pub fn resolveSymlinkTarget(
 /// write into a note on every record. Anything else is a real failure and the
 /// caller decides whether the write still stands.
 pub fn syncDir(io: Io, dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
-    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
     const parent = std.fs.path.dirname(sub_path) orelse ".";
-    const flags: std.posix.O = switch (builtin.os.tag) {
+    const flags: std.posix.O = switch (builtin.target.os.tag) {
         .linux => .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true },
         else => .{ .CLOEXEC = true, .DIRECTORY = true },
     };
@@ -483,7 +482,7 @@ pub fn syncDir(io: Io, dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void
 /// the same operation. `close` cannot fail in a way the caller can act on, so
 /// the result is dropped.
 fn closeFd(fd: std.posix.fd_t) void {
-    if (builtin.os.tag == .linux) {
+    if (builtin.target.os.tag == .linux) {
         _ = std.posix.system.close(fd);
     } else {
         _ = std.c.close(fd);
@@ -1605,7 +1604,7 @@ test "a CA bundle that names no certificate leaves the client scanning the syste
     // The same file named relatively goes through the working directory, which
     // is the form a wrapper exporting a relative path hands over; the guard has
     // to be the same one on that path.
-    const relative = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/empty.pem", .{tmp.sub_path});
+    const relative = try arena.print(".zig-cache/tmp/{s}/empty.pem", .{tmp.sub_path});
     loadCaBundle(&client, io, gpa, relative, arena);
     try std.testing.expect(client.now == null);
     try std.testing.expectEqual(@as(usize, 0), client.ca_bundle.map.count());
@@ -1667,7 +1666,7 @@ test "a CA bundle that holds a certificate is the store the client stops rescann
     // relative to the working directory is not left with an empty one.
     var relative_client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer relative_client.deinit();
-    const relative = try std.fmt.allocPrint(arena, ".zig-cache/tmp/{s}/bundle.pem", .{tmp.sub_path});
+    const relative = try arena.print(".zig-cache/tmp/{s}/bundle.pem", .{tmp.sub_path});
     loadCaBundle(&relative_client, io, gpa, relative, arena);
     try std.testing.expectEqual(@as(usize, 1), relative_client.ca_bundle.map.count());
     try std.testing.expect(relative_client.now != null);
@@ -1936,8 +1935,7 @@ test "every month name reads as the month its epoch names" {
         const name = entry.name;
         const month = entry.number;
         // A year with no 29 February, so February's own length does not enter.
-        const header = try std.fmt.allocPrint(
-            std.testing.allocator,
+        const header = try std.testing.allocator.print(
             "Thu, 12 {s} 2021 00:00:00 GMT",
             .{name},
         );
@@ -1950,8 +1948,7 @@ test "every month name reads as the month its epoch names" {
         for ([_]*const fn (u8) u8{ std.ascii.toLower, std.ascii.toUpper }) |casing| {
             var recased: [3]u8 = undefined;
             for (name, 0..) |c, i| recased[i] = casing(c);
-            const recased_header = try std.fmt.allocPrint(
-                std.testing.allocator,
+            const recased_header = try std.testing.allocator.print(
                 "Thu, 12 {s} 2021 00:00:00 GMT",
                 .{recased},
             );
@@ -2137,7 +2134,7 @@ pub fn writeHttpDate(seconds: i64, buf: []u8) ![]const u8 {
     const year_and_day = date.calculateYearDay();
     const month_and_day = year_and_day.calculateMonthDay();
     const clock: std.time.epoch.DaySeconds = .{ .secs = into_day };
-    return std.fmt.bufPrint(
+    return std.mem.print(
         buf,
         "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT",
         .{
@@ -2461,7 +2458,7 @@ const stack_slack_bytes = 8 * 1024;
 /// because `MADV_DONTNEED` on any other private mapping discards live data: a caller on another
 /// thread, or a listing with no such line, releases nothing. Best effort, so a failure is ignored.
 pub fn releaseDeadStack() void {
-    if (builtin.os.tag != .linux) return;
+    if (builtin.target.os.tag != .linux) return;
     var marker: u8 = 0;
     const sp = @intFromPtr(&marker);
     var buf: [maps_bytes]u8 = undefined;
@@ -2511,7 +2508,7 @@ fn dirtyStack() void {
 }
 
 test "releaseDeadStack gives back stack pages the caller no longer uses" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     // A stack the test runner already grew is not this test's to release, so the helper's pages are
     // measured as the difference, and only a drop of most of them counts. An earlier test can leave
     // the pages below this frame resident, which would make the helper's writes cost nothing, so

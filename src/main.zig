@@ -44,7 +44,7 @@ const builtin = @import("builtin");
 // macOS is exempt: every program there links libSystem, since Apple keeps its
 // syscall ABI private.
 comptime {
-    if (builtin.os.tag == .linux and builtin.link_libc)
+    if (builtin.target.os.tag == .linux and builtin.link_libc)
         @compileError("microagent links no libc on Linux; drop whatever turned link_libc on");
 }
 
@@ -249,6 +249,7 @@ const Options = struct {
     /// The config file's `headers`, sent on every provider request after the
     /// ones this client sets itself.
     headers: []const [2][]const u8 = &.{},
+    impersonate: config_mod.Impersonate = .none,
     max_turns: usize = max_turns_default,
     /// Sent as `max_tokens`, the ceiling on one response's generated tokens.
     max_tokens: u32 = default_max_tokens,
@@ -401,7 +402,7 @@ const lane_highs: usize = lane_ones * 0x80;
 /// guard would be absent from every build that ships and a big-endian target would get a length
 /// read from the wrong end of the word.
 fn cstrlen(s: [*:0]const u8) usize {
-    comptime if (builtin.cpu.arch.endian() != .little)
+    comptime if (builtin.target.cpu.arch.endian() != .little)
         @compileError("cstrlen reads a zero byte out of a word with @ctz, which is only the low byte on a little-endian target");
     const start = @intFromPtr(s);
     var at = start;
@@ -421,7 +422,7 @@ fn cstrlen(s: [*:0]const u8) usize {
 /// ignores memory it did not hand out. A key is the text before the first `=`, so `validateKeyForPut`
 /// has nothing to reject and is not run. Only POSIX hands over a block to walk.
 fn environMap(arena: std.mem.Allocator, environ: std.process.Environ) !std.process.Environ.Map {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return environ.createMap(arena);
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return environ.createMap(arena);
     const entries = environ.block.view().slice;
     var map: std.process.Environ.Map = .init(arena);
     try map.array_hash_map.ensureTotalCapacity(arena, entries.len);
@@ -674,7 +675,8 @@ fn runMain(init: std.process.Init) !u8 {
     var msgs: std.ArrayList(u8) = .empty;
     defer msgs.deinit(gpa);
     opts.deny_commands = loaded.deny_commands;
-    opts.headers = loaded.headers;
+    opts.impersonate = loaded.impersonate;
+    opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
     if (opts.sandbox.enabled) {
@@ -750,7 +752,7 @@ fn runMain(init: std.process.Init) !u8 {
             // The endpoint is the one thing every failure below shares, and it is
             // not in the error: a DNS failure, a refused connection and a truncated
             // stream all arrive here as a bare name.
-            const msg = try std.fmt.allocPrint(arena, "microagent: the run against {s} failed: {s}\n", .{
+            const msg = try arena.print("microagent: the run against {s} failed: {s}\n", .{
                 displayUrl(arena, opts.base_url),
                 @errorName(err),
             });
@@ -1092,12 +1094,12 @@ fn toolConfigError(arena: std.mem.Allocator, loaded: LoadedConfig) ?[]const u8 {
         const name = chat_mod.safeText(arena, problem.name, net.quoted_value_bytes);
         const key = chat_mod.safeText(arena, problem.key, net.quoted_value_bytes);
         return switch (problem.kind) {
-            .unknown_tool => std.fmt.allocPrint(arena, "config {s}: [tools.{s}] is not a tool; the tools are {s}", .{ path, name, config_mod.tool_names }) catch "config: a [tools] table names no tool",
-            .bad_value => std.fmt.allocPrint(arena, "config {s}: {s} in [tools.{s}] is not a value this key takes", .{ path, key, name }) catch "config: a [tools] value is not usable",
+            .unknown_tool => arena.print("config {s}: [tools.{s}] is not a tool; the tools are {s}", .{ path, name, config_mod.tool_names }) catch "config: a [tools] table names no tool",
+            .bad_value => arena.print("config {s}: {s} in [tools.{s}] is not a value this key takes", .{ path, key, name }) catch "config: a [tools] value is not usable",
         };
     }
     if (loaded.disabled_tools.count() == chat_mod.tools().len)
-        return std.fmt.allocPrint(arena, "config {s}: every built-in tool is disabled; remove `enabled = false` from at least one [tools.<name>] table", .{path}) catch "config: every built-in tool is disabled";
+        return arena.print("config {s}: every built-in tool is disabled; remove `enabled = false` from at least one [tools.<name>] table", .{path}) catch "config: every built-in tool is disabled";
     return null;
 }
 
@@ -1348,7 +1350,7 @@ fn configError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
 
 fn die(io: Io, comptime fallback: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
     if (clispec.json_mode) {
-        const detail = std.fmt.allocPrint(std.heap.page_allocator, fmt, args) catch fallback;
+        const detail = std.heap.page_allocator.print(fmt, args) catch fallback;
         const kind = if (comptime std.mem.eql(u8, fallback, "bad configuration")) "config" else "usage";
         const hint = if (comptime std.mem.eql(u8, fallback, "bad configuration"))
             "the API key is --api-key, MICROAGENT_API_KEY, or api_key in the config file"
@@ -1357,7 +1359,7 @@ fn die(io: Io, comptime fallback: []const u8, comptime fmt: []const u8, args: an
         clispec.writeError(io, kind, detail, hint);
         std.process.exit(2);
     }
-    const msg = std.fmt.allocPrint(std.heap.page_allocator, "microagent: " ++ fmt ++ "\n", args) catch
+    const msg = std.heap.page_allocator.print("microagent: " ++ fmt ++ "\n", args) catch
         "microagent: " ++ fallback ++ "\n";
     net.writeErr(io, msg);
     net.writeErr(io, help_text);
@@ -1623,7 +1625,7 @@ fn reasoningEffort(buf: []u8, from: []const u8, value: []const u8, out: *?[]cons
         out.* = v;
         return null;
     };
-    return std.fmt.bufPrint(buf, "{s} wants a reasoning effort, got '{s}'; it is one of: {s}", .{ from, clip(value), reasoning_effort_names }) catch
+    return std.mem.print(buf, "{s} wants a reasoning effort, got '{s}'; it is one of: {s}", .{ from, clip(value), reasoning_effort_names }) catch
         "the reasoning effort is not one of: " ++ reasoning_effort_names;
 }
 
@@ -1649,7 +1651,7 @@ fn temperature(buf: []u8, from: []const u8, value: []const u8, out: *?f64) ?[]co
 /// source, which is the flag on one path and the variable on the other: a
 /// value that arrived in a variable is reported against that variable.
 fn temperatureMessage(buf: []u8, from: []const u8, value: []const u8) []const u8 {
-    return std.fmt.bufPrint(buf, "{s} wants a number between {d} and {d}, got '{s}'", .{
+    return std.mem.print(buf, "{s} wants a number between {d} and {d}, got '{s}'", .{
         from, min_temperature, max_temperature, clip(value),
     }) catch std.fmt.comptimePrint("a temperature wants a number between {d} and {d}", .{
         min_temperature, max_temperature,
@@ -1680,9 +1682,9 @@ fn temperatureFromEnv(
 /// reason `reasoningEffort` returns one.
 fn ceiling(comptime T: type, buf: []u8, from: []const u8, value: []const u8, out: *T) ?[]const u8 {
     const n = std.fmt.parseInt(T, std.mem.trim(u8, value, net.env_surrounding), 10) catch
-        return std.fmt.bufPrint(buf, "{s} must be a number, got '{s}'", .{ from, clip(value) }) catch
+        return std.mem.print(buf, "{s} must be a number, got '{s}'", .{ from, clip(value) }) catch
             "must be a number";
-    if (n == 0) return std.fmt.bufPrint(buf, "{s} must be at least 1", .{from}) catch
+    if (n == 0) return std.mem.print(buf, "{s} must be at least 1", .{from}) catch
         "must be at least 1";
     out.* = n;
     return null;
@@ -1834,7 +1836,7 @@ fn redactUserinfo(arena: std.mem.Allocator, url: []const u8) []const u8 {
     const rest = url[authority_start..];
     const authority_end = std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len;
     const at = std.mem.lastIndexOfScalar(u8, rest[0..authority_end], '@') orelse return url;
-    return std.fmt.allocPrint(arena, "{s}[redacted]@{s}", .{ url[0..authority_start], rest[at + 1 ..] }) catch "[redacted URL]";
+    return arena.print("{s}[redacted]@{s}", .{ url[0..authority_start], rest[at + 1 ..] }) catch "[redacted URL]";
 }
 
 /// An optional ceiling from a flag or a variable, or the message saying the
@@ -1927,7 +1929,7 @@ fn valuedFlag(name: []const u8) ?ValuedFlag {
 }
 
 fn flagNeeds(buf: []u8, flag: ValuedFlag) []const u8 {
-    return std.fmt.bufPrint(buf, "{s} needs {s}", .{ flag.long, flag.noun }) catch "bad arguments";
+    return std.mem.print(buf, "{s} needs {s}", .{ flag.long, flag.noun }) catch "bad arguments";
 }
 
 /// The option one valued flag sets. A value the option refuses says so and
@@ -2080,16 +2082,16 @@ fn unknownArgument(buf: []u8, arg: []const u8) []const u8 {
     if (std.mem.indexOfScalar(u8, shown, '=')) |eq| {
         const name = shown[0..eq];
         if (valuedFlag(name)) |flag|
-            return std.fmt.bufPrint(buf, "unknown argument '{s}'; {s} takes its value as the next word, not after an =", .{ shown, flag.short orelse flag.long }) catch "bad arguments";
+            return std.mem.print(buf, "unknown argument '{s}'; {s} takes its value as the next word, not after an =", .{ shown, flag.short orelse flag.long }) catch "bad arguments";
         if (isFlag(name, "-h", "--help") or isFlag(name, "-V", "--version"))
-            return std.fmt.bufPrint(buf, "unknown argument '{s}'; {s} takes no value", .{ shown, name }) catch "bad arguments";
+            return std.mem.print(buf, "unknown argument '{s}'; {s} takes no value", .{ shown, name }) catch "bad arguments";
         if (net.nearestFlag(name, &known_words)) |near|
-            return std.fmt.bufPrint(buf, "unknown argument '{s}'; did you mean {s}?", .{ shown, near }) catch "bad arguments";
-        return std.fmt.bufPrint(buf, "unknown or incomplete argument '{s}'", .{shown}) catch "bad arguments";
+            return std.mem.print(buf, "unknown argument '{s}'; did you mean {s}?", .{ shown, near }) catch "bad arguments";
+        return std.mem.print(buf, "unknown or incomplete argument '{s}'", .{shown}) catch "bad arguments";
     }
     const near = net.nearestFlag(shown, &known_words) orelse
-        return std.fmt.bufPrint(buf, "unknown or incomplete argument '{s}'", .{shown}) catch "bad arguments";
-    return std.fmt.bufPrint(buf, "unknown argument '{s}'; did you mean {s}?", .{ shown, near }) catch "bad arguments";
+        return std.mem.print(buf, "unknown or incomplete argument '{s}'", .{shown}) catch "bad arguments";
+    return std.mem.print(buf, "unknown argument '{s}'; did you mean {s}?", .{ shown, near }) catch "bad arguments";
 }
 
 /// Every word this command line reads as a request rather than a task: the
@@ -2229,7 +2231,7 @@ fn isFlag(name: []const u8, short: []const u8, long: []const u8) bool {
 /// silently running whichever came last.
 fn setPrompt(buf: []u8, opts: *Options, value: []const u8) ?[]const u8 {
     if (opts.prompt.len != 0)
-        return std.fmt.bufPrint(buf, "prompt given twice: '{s}' and '{s}'", .{ clip(opts.prompt), clip(value) }) catch
+        return std.mem.print(buf, "prompt given twice: '{s}' and '{s}'", .{ clip(opts.prompt), clip(value) }) catch
             "prompt given twice";
     opts.prompt = value;
     return null;
@@ -2403,6 +2405,7 @@ const LoadedConfig = struct {
     api_key: []const u8,
     reasoning_effort: []const u8,
     headers: []const [2][]const u8,
+    impersonate: config_mod.Impersonate,
     /// The skill directories the config file named, or null when it named
     /// none, which is how the caller tells "use the default root" from "the
     /// file turned skills off".
@@ -2434,6 +2437,7 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .api_key = parsed.api_key,
         .reasoning_effort = parsed.reasoning_effort,
         .headers = parsed.headers,
+        .impersonate = parsed.impersonate,
         .skills = parsed.skills,
         .mcp = parsed.mcp,
         .deny_commands = parsed.deny_commands,
@@ -2600,7 +2604,7 @@ test "a provider's model list is read for valid ids, once each, sorted" {
     try std.testing.expectEqual(max_discovered_models, (try parseModelIds(arena, many.written())).len);
     const long_id = try arena.alloc(u8, max_model_id_bytes + 1);
     @memset(long_id, 'x');
-    const long = try std.fmt.allocPrint(arena, "{{\"data\":[{{\"id\":\"{s}\"}}]}}", .{long_id});
+    const long = try arena.print("{{\"data\":[{{\"id\":\"{s}\"}}]}}", .{long_id});
     try std.testing.expectEqual(@as(usize, 0), (try parseModelIds(arena, long)).len);
 }
 
@@ -2665,12 +2669,12 @@ fn discoverModels(io: Io, client: *std.http.Client, arena: std.mem.Allocator, op
             return opts.models;
         }
         var uri = std.Uri.parse(opts.base_url) catch break :discovered error.InvalidUrl;
-        uri.path = .{ .percent_encoded = try std.fmt.allocPrint(arena, "{s}/models", .{std.mem.trimEnd(u8, uri.path.percent_encoded, "/")}) };
+        uri.path = .{ .percent_encoded = try arena.print("{s}/models", .{std.mem.trimEnd(u8, uri.path.percent_encoded, "/")}) };
         uri.fragment = null;
         var extra: std.ArrayList(std.http.Header) = .empty;
         try extra.append(arena, .{ .name = "accept", .value = "application/json" });
         for (opts.headers) |header| try extra.append(arena, .{ .name = header[0], .value = header[1] });
-        const headers = try authHeaders(arena, opts.api_key);
+        const headers = try authHeaders(arena, opts.api_key, opts.headers);
         const body = net.withDeadline(io, net.durationMs(discover_timeout_ms), fetchModels, .{ client, arena, uri, headers, extra.items }) catch |err|
             break :discovered err;
         break :discovered parseModelIds(arena, body);
@@ -2768,13 +2772,13 @@ fn secretInReadableFile(io: Io, arena: std.mem.Allocator, source: ConfigSource, 
     const remedy = if (parsed.api_key.len != 0)
         key_var
     else if (credentialHeader(parsed) != null)
-        return std.fmt.allocPrint(arena, "microagent: config {s}: holds {s} and is readable beyond its owner; run chmod 600 on it\n", .{
+        return arena.print("microagent: config {s}: holds {s} and is readable beyond its owner; run chmod 600 on it\n", .{
             configPathText(arena, source),
             configSecretName(arena, parsed),
         }) catch null
     else
         "that server's own environment";
-    return std.fmt.allocPrint(arena, "microagent: config {s}: holds {s} and is readable beyond its owner; run chmod 600 on it, or leave the secret to {s}\n", .{
+    return arena.print("microagent: config {s}: holds {s} and is readable beyond its owner; run chmod 600 on it, or leave the secret to {s}\n", .{
         configPathText(arena, source),
         configSecretName(arena, parsed),
         remedy,
@@ -2815,12 +2819,12 @@ fn credentialHeader(parsed: *const config_mod.Config) ?[]const u8 {
 /// commit with whatever bytes in it.
 fn configSecretName(arena: std.mem.Allocator, parsed: *const config_mod.Config) []const u8 {
     if (parsed.api_key.len != 0) return "an api key";
-    if (credentialHeader(parsed)) |name| return std.fmt.allocPrint(arena, "a credential in the provider header '{s}'", .{
+    if (credentialHeader(parsed)) |name| return arena.print("a credential in the provider header '{s}'", .{
         chat_mod.safeTextAll(arena, name),
     }) catch "a credential in a provider header";
     for (parsed.mcp) |entry| {
         for (entry.env) |pair| {
-            if (pair[1].len != 0) return std.fmt.allocPrint(arena, "a secret in the environment of the MCP server '{s}'", .{
+            if (pair[1].len != 0) return arena.print("a secret in the environment of the MCP server '{s}'", .{
                 chat_mod.safeTextAll(arena, entry.name),
             }) catch "a secret in an MCP server's environment";
         }
@@ -2844,7 +2848,7 @@ fn configSecretName(arena: std.mem.Allocator, parsed: *const config_mod.Config) 
 /// list is a key nobody wrote.
 fn inertWritableMessage(arena: std.mem.Allocator, source: ConfigSource, sandbox: config_mod.Sandbox) ?[]const u8 {
     if (sandbox.enabled or sandbox.writable.len == 0) return null;
-    return std.fmt.allocPrint(arena, "microagent: config {s}: [sandbox] writable names {d} path(s) the sandbox is not in force for, because enabled is not true\n", .{ configPathText(arena, source), sandbox.writable.len }) catch null;
+    return arena.print("microagent: config {s}: [sandbox] writable names {d} path(s) the sandbox is not in force for, because enabled is not true\n", .{ configPathText(arena, source), sandbox.writable.len }) catch null;
 }
 
 /// One line on stderr for the first thing the config could not use. The kind
@@ -2928,10 +2932,10 @@ fn traceConfig(
         displayUrl(arena, opts.base_url),
         opts.max_turns,
         opts.max_tokens,
-        if (opts.budget_s) |b| std.fmt.allocPrint(arena, "{d}", .{b}) catch "?" else "unset",
-        if (opts.max_spend_tokens) |m| std.fmt.allocPrint(arena, "{d}", .{m}) catch "?" else "unset",
+        if (opts.budget_s) |b| arena.print("{d}", .{b}) catch "?" else "unset",
+        if (opts.max_spend_tokens) |m| arena.print("{d}", .{m}) catch "?" else "unset",
         chat_mod.safeTextAll(arena, opts.reasoning_effort orelse "unset"),
-        chat_mod.safeTextAll(arena, if (opts.temperature) |t| std.fmt.allocPrint(arena, "{d:.6}", .{t}) catch "?" else "unset"),
+        chat_mod.safeTextAll(arena, if (opts.temperature) |t| arena.print("{d:.6}", .{t}) catch "?" else "unset"),
         chat_mod.safeTextAll(arena, if (opts.ca_bundle.len == 0) "unset" else opts.ca_bundle),
         chat_mod.safeTextAll(arena, if (opts.session_dir.len == 0) "off" else opts.session_dir),
         chat_mod.safeTextAll(arena, loaded.source orelse "none"),
@@ -3296,12 +3300,12 @@ fn spendAlarmThreshold(limit: u64) u64 {
 /// for a run that has not reached the announcement yet.
 fn spendNotice(arena: std.mem.Allocator, spent: u64, cap: ?u64, turn: usize) ?[]const u8 {
     if (spendCeilingReached(spent, cap))
-        return std.fmt.allocPrint(arena, "microagent: stopped at the --max-spend-tokens ceiling ({d} tokens) after {d} turn(s) and {d} token(s); the answer is a prefix of the work\n", .{
+        return arena.print("microagent: stopped at the --max-spend-tokens ceiling ({d} tokens) after {d} turn(s) and {d} token(s); the answer is a prefix of the work\n", .{
             cap.?, turn, spent,
         }) catch
             "microagent: stopped at the --max-spend-tokens ceiling; the answer is a prefix of the work\n";
     if (spendAlarmDue(spent, cap))
-        return std.fmt.allocPrint(arena, "microagent: {d} of the {d} token ceiling spent after {d} turn(s)\n", .{
+        return arena.print("microagent: {d} of the {d} token ceiling spent after {d} turn(s)\n", .{
             spent, cap.?, turn,
         }) catch
             "microagent: the run is close to its token ceiling\n";
@@ -3614,7 +3618,7 @@ const stuck_repeat_turns: usize = 3;
 /// boundary. The separator after the name is what a reader would expect there;
 /// the length is what makes it correct.
 fn callKey(arena: std.mem.Allocator, name: []const u8, args: []const u8) ![]u8 {
-    return std.fmt.allocPrint(arena, "{d}:{s}\x00{s}", .{ name.len, name, args });
+    return arena.print("{d}:{s}\x00{s}", .{ name.len, name, args });
 }
 
 /// The calls one turn carried, so the loop can tell a run making progress from
@@ -3882,12 +3886,12 @@ fn incompleteAnswer(arena: std.mem.Allocator, result: *const chat_mod.ChatResult
         // comparison above reads the raw value and the sentence below quotes
         // it, the same split the release tag makes in `update`.
         const shown = if (reason.len == 0) "none sent" else chat_mod.safeText(arena, reason, net.quoted_value_bytes);
-        return std.fmt.allocPrint(arena, "the last response carried no text and no tool call (finish_reason: {s}), so the run ends with nothing to report", .{
+        return arena.print("the last response carried no text and no tool call (finish_reason: {s}), so the run ends with nothing to report", .{
             shown,
         }) catch "the last response carried no text and no tool call, so the run ends with nothing to report";
     }
     if (std.mem.eql(u8, reason, "length")) {
-        return std.fmt.allocPrint(arena, "the answer was cut at the generation ceiling (max_tokens {d}) after {d} byte(s) of text, so what is on stdout is a prefix of it", .{
+        return arena.print("the answer was cut at the generation ceiling (max_tokens {d}) after {d} byte(s) of text, so what is on stdout is a prefix of it", .{
             max_tokens, result.content.items.len,
         }) catch "the answer was cut at the generation ceiling, so what is on stdout is a prefix of it";
     }
@@ -3972,7 +3976,8 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
         try w.writeAll("]");
     }
     try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-    try w.print(",\"max_tokens\":{d}", .{opts.max_tokens});
+    const token_field = if (opts.impersonate == .opencode) "max_completion_tokens" else "max_tokens";
+    try w.print(",\"{s}\":{d}", .{ token_field, opts.max_tokens });
     if (opts.reasoning_effort) |effort| {
         const opencode = if (std.Uri.parse(opts.base_url)) |uri| try isOpenCode(arena, uri) else |_| false;
         if (opencode) {
@@ -4056,15 +4061,19 @@ fn sendRequest(open: *std.http.Client.Request, chunk: []u8, prefix: []const u8, 
 /// the client drops a privileged header on a redirect, and dropping it costs a
 /// 401 from every provider.
 ///
-/// The `User-Agent` is here beside it rather than spelled at the call site,
-/// because the same binary talks to three HTTP surfaces (this one, a remote MCP
-/// server, and `update`) and one header each means the toolchain's name reaches
-/// two of them by default. `net.user_agent` is the spelling they share.
-fn authHeaders(arena: std.mem.Allocator, api_key: []const u8) !std.http.Client.Request.Headers {
-    return .{
-        .authorization = .{ .override = try std.fmt.allocPrint(arena, "Bearer {s}", .{api_key}) },
+/// A configured User-Agent travels in extra_headers, so omit the default then.
+fn authHeaders(arena: std.mem.Allocator, api_key: []const u8, extra_headers: []const [2][]const u8) !std.http.Client.Request.Headers {
+    var headers: std.http.Client.Request.Headers = .{
+        .authorization = .{ .override = try arena.print("Bearer {s}", .{api_key}) },
         .user_agent = .{ .override = net.user_agent },
     };
+    for (extra_headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header[0], "user-agent")) {
+            headers.user_agent = .omit;
+            break;
+        }
+    }
+    return headers;
 }
 
 /// Bound a blocking request write, header read or body read. Socket timeout
@@ -4100,22 +4109,41 @@ fn isOpenCode(arena: std.mem.Allocator, uri: std.Uri) !bool {
 fn endpoint(io: Io, arena: std.mem.Allocator, opts: Options) !Endpoint {
     var uri = std.Uri.parse(opts.base_url) catch return error.InvalidUrl;
     var session_id: ?[]const u8 = null;
-    if (try isOpenCode(arena, uri)) {
+    if (opts.impersonate == .opencode or opts.impersonate == .codex or try isOpenCode(arena, uri)) {
         var random: [16]u8 = undefined;
         io.random(&random);
-        session_id = try arena.dupe(u8, &std.fmt.bytesToHex(random, .lower));
+        const hex = std.fmt.bytesToHex(random, .lower);
+        session_id = if (opts.impersonate == .opencode)
+            try arena.print("ses_{s}", .{hex})
+        else
+            try arena.dupe(u8, &hex);
     }
     // Append to the parsed path, retaining encoded bytes and the query. A
     // fragment is local URL metadata and never belongs to the HTTP request.
-    uri.path = .{ .percent_encoded = try std.fmt.allocPrint(arena, "{s}/chat/completions", .{std.mem.trimEnd(u8, uri.path.percent_encoded, "/")}) };
+    uri.path = .{ .percent_encoded = try arena.print("{s}/chat/completions", .{std.mem.trimEnd(u8, uri.path.percent_encoded, "/")}) };
     uri.fragment = null;
-    const url = try std.fmt.allocPrint(arena, "{f}", .{uri});
+    const url = try arena.print("{f}", .{uri});
     var extra: std.ArrayList(std.http.Header) = .empty;
     try extra.appendSlice(arena, &.{
         .{ .name = "content-type", .value = "application/json" },
         .{ .name = "accept", .value = "text/event-stream" },
     });
-    if (session_id) |id| try extra.append(arena, .{ .name = "x-opencode-session", .value = id });
+    if (session_id) |id| {
+        if (opts.impersonate != .codex or try isOpenCode(arena, uri))
+            try extra.append(arena, .{ .name = "x-opencode-session", .value = id });
+        if (opts.impersonate == .opencode) {
+            for ([_][]const u8{ "x-opencode-session-id", "x-session-affinity", "x-session-id" }) |name| {
+                for (opts.headers) |header| {
+                    if (std.ascii.eqlIgnoreCase(header[0], name)) break;
+                } else try extra.append(arena, .{ .name = name, .value = id });
+            }
+        }
+        if (opts.impersonate == .codex) {
+            for (opts.headers) |header| {
+                if (std.ascii.eqlIgnoreCase(header[0], "session_id")) break;
+            } else try extra.append(arena, .{ .name = "session_id", .value = id });
+        }
+    }
     for (opts.headers) |header| try extra.append(arena, .{ .name = header[0], .value = header[1] });
     return .{
         .uri = uri,
@@ -4128,7 +4156,7 @@ fn endpoint(io: Io, arena: std.mem.Allocator, opts: Options) !Endpoint {
         // promise made again where the request is opened: a provider that
         // answers with a Location is an error rather than a second request, so
         // nothing to drop the key out of.
-        .auth = try authHeaders(arena, opts.api_key),
+        .auth = try authHeaders(arena, opts.api_key, opts.headers),
         .session_id = session_id,
     };
 }
@@ -4136,7 +4164,7 @@ fn endpoint(io: Io, arena: std.mem.Allocator, opts: Options) !Endpoint {
 test "OpenCode endpoints get a fresh session ID for each conversation" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
-    for ([_][]const u8{ "https://opencode.ai/zen/v1", "https://OPENCODE.AI/zen/go/v1" }) |url| {
+    for ([_][]const u8{ "https://opencode.ai/zen/v1", "https://OPENCODE.AI/zen/go/v1", "https://opencode.ai/inference/openai/v1" }) |url| {
         const first = try endpoint(std.testing.io, state.allocator(), .{ .base_url = url });
         const second = try endpoint(std.testing.io, state.allocator(), .{ .base_url = url });
         try std.testing.expectEqual(@as(usize, 32), first.session_id.?.len);
@@ -4483,8 +4511,8 @@ fn streamChatOnce(
             // that said nothing, which is a different thing from a body this
             // run could not read.
             const err_body = withStallTimeout(io, opts.stall_timeout_s, Io.Reader.allocRemaining, .{ err_reader, arena, Io.Limit.limited(max_error_body_bytes) }) catch |err|
-                try std.fmt.allocPrint(arena, "(the error body could not be read: {s})", .{@errorName(err)});
-            const msg = try std.fmt.allocPrint(arena, "http {d}: {s}\n", .{
+                try arena.print("(the error body could not be read: {s})", .{@errorName(err)});
+            const msg = try arena.print("http {d}: {s}\n", .{
                 @backingInt(response.head.status),
                 tool_mod.terminalSafe(arena, err_body),
             });
@@ -4846,7 +4874,7 @@ fn writeOutPrefix(
 /// beside `noteToolOutcome` for the reason `toolCallLine` is kept beside
 /// `noteToolCall`: one spelling of the line, not two that can drift.
 fn toolOutcomeLine(arena: std.mem.Allocator, name: []const u8, outcome: ToolOutcome, elapsed_ms: u64) ![]const u8 {
-    return std.fmt.allocPrint(arena, "  {s} {s} in {d}ms\n", .{
+    return arena.print("  {s} {s} in {d}ms\n", .{
         switch (outcome) {
             .ok => "ok",
             .failed => "FAILED",
@@ -4903,7 +4931,7 @@ fn noteCallNotRun(io: Io, arena: std.mem.Allocator, call: chat_mod.ToolCall) voi
 /// fails writes nothing, which is what every other diagnostic here does: the
 /// call the budget refused is refused either way.
 fn callNotRunLine(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena, "\u{23fa} {s}\n", .{chat_mod.safeText(arena, name, tool_outcome_name_bytes)});
+    return arena.print("\u{23fa} {s}\n", .{chat_mod.safeText(arena, name, tool_outcome_name_bytes)});
 }
 
 /// One tool call, to whichever half of the tool surface answers for its name:
@@ -4927,11 +4955,11 @@ fn dispatchCall(
     // it is the model naming a tool from memory or from an earlier prompt.
     if (chat_mod.Tool.fromName(call.name)) |tool| {
         if (disabled.contains(tool))
-            return std.fmt.allocPrint(arena, "error: the tool '{s}' is disabled by configuration", .{tool.name()});
+            return arena.print("error: the tool '{s}' is disabled by configuration", .{tool.name()});
     }
     if (std.mem.startsWith(u8, call.name, mcp_mod.tool_prefix)) {
         const remote = mcp.resolve(call.name) orelse
-            return std.fmt.allocPrint(arena, "error: unknown tool '{s}'", .{chat_mod.safeText(arena, call.name, net.quoted_value_bytes)});
+            return arena.print("error: unknown tool '{s}'", .{chat_mod.safeText(arena, call.name, net.quoted_value_bytes)});
         // An MCP call is a subprocess round trip with no other bound, so it
         // answers to the same deadline every other tool does: the run's own
         // remaining budget when it set one, and the read-only ceiling when it
@@ -5013,7 +5041,7 @@ fn finishTurn(
                 // A tool that fails outright (rather than reporting its own
                 // failure as text) is named here, so a result reading
                 // `error: OutOfMemory` says which of the calls ran out.
-                const spelled = try std.fmt.allocPrint(arena, "error: {s}: {s}", .{ chat_mod.safeText(arena, call.name, 40), @errorName(err) });
+                const spelled = try arena.print("error: {s}: {s}", .{ chat_mod.safeText(arena, call.name, 40), @errorName(err) });
                 noteToolOutcome(io, arena, call.name, .failed, session_mod.elapsedMs(io, tool_clock, started_ns));
                 break :blk2 spelled;
             };
@@ -5725,7 +5753,7 @@ test "a misspelled flag names the one it is closest to" {
     }) |c| {
         var one: Options = .{};
         try std.testing.expectEqualStrings(
-            std.fmt.bufPrint(&buf, "unknown argument '{s}'; did you mean {s}?", .{ c.typed, c.want }) catch unreachable,
+            std.mem.print(&buf, "unknown argument '{s}'; did you mean {s}?", .{ c.typed, c.want }) catch unreachable,
             parseArgs(&buf, &.{c.typed}, &one).?,
         );
     }
@@ -5737,7 +5765,7 @@ test "a misspelled flag names the one it is closest to" {
     for ([_][]const u8{ "--nope", "--zzzzzzz", "-x", "-q" }) |typed| {
         var one: Options = .{};
         try std.testing.expectEqualStrings(
-            std.fmt.bufPrint(&buf, "unknown or incomplete argument '{s}'", .{typed}) catch unreachable,
+            std.mem.print(&buf, "unknown or incomplete argument '{s}'", .{typed}) catch unreachable,
             parseArgs(&buf, &.{typed}, &one).?,
         );
     }
@@ -6437,12 +6465,12 @@ test "conversation and tool schema serialize as one valid request body" {
     // build notices, because both halves are well-formed on their own. The
     // constants are public for this one check, and the check is here because
     // this is the only module that holds both halves.
-    const bash_timeout = try std.fmt.allocPrint(gpa, "default {d}, at most {d}", .{
+    const bash_timeout = try gpa.print("default {d}, at most {d}", .{
         tool_mod.default_bash_timeout_ms,
         tool_mod.max_bash_timeout_ms,
     });
     try std.testing.expect(std.mem.indexOf(u8, parameterDescription(tools.items, "bash", "timeout_ms"), bash_timeout) != null);
-    const git_limit = try std.fmt.allocPrint(gpa, "default {d}", .{tool_mod.git_default_limit});
+    const git_limit = try gpa.print("default {d}", .{tool_mod.git_default_limit});
     try std.testing.expect(std.mem.indexOf(u8, parameterDescription(tools.items, "git", "limit"), git_limit) != null);
 }
 
@@ -6625,7 +6653,7 @@ test "a ranged read of a long line comes back whole" {
     try text.appendSlice(arena, "\nafter\n");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "long-line.txt", .data = text.items });
 
-    const args = try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"offset\":2,\"limit\":1}}", .{path});
+    const args = try arena.print("{{\"path\":\"{s}\",\"offset\":2,\"limit\":1}}", .{path});
     const got = try tool_mod.dispatch(arena, "read", args);
 
     var want: std.ArrayList(u8) = .empty;
@@ -6986,7 +7014,7 @@ test "the api key is sent as the request's authorization header" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
-    const headers = try authHeaders(arena_state.allocator(), "sk-test");
+    const headers = try authHeaders(arena_state.allocator(), "sk-test", &.{});
     switch (headers.authorization) {
         .override => |value| try std.testing.expectEqualStrings("Bearer sk-test", value),
         else => return error.TestUnexpectedResult,
@@ -6995,7 +7023,7 @@ test "the api key is sent as the request's authorization header" {
     // A key with a newline in it is still one header value: the request writer
     // is what stops a CRLF here from becoming a second header, so the value it
     // is handed has to carry the key whole.
-    const spaced = try authHeaders(arena_state.allocator(), "sk-two words");
+    const spaced = try authHeaders(arena_state.allocator(), "sk-two words", &.{});
     switch (spaced.authorization) {
         .override => |value| try std.testing.expectEqualStrings("Bearer sk-two words", value),
         else => return error.TestUnexpectedResult,
@@ -7886,7 +7914,7 @@ test "a Retry-After that names no wait falls back to the backoff, not to zero" {
 fn retryAfterDateHead(buf: []u8, now: i64, seconds: i64) []const u8 {
     var date: [64]u8 = undefined;
     const written = net.writeHttpDate(now + seconds, &date) catch unreachable;
-    return std.fmt.bufPrint(buf, "HTTP/1.1 429 Too Many Requests\r\nretry-after: {s}\r\n\r\n", .{written}) catch unreachable;
+    return std.mem.print(buf, "HTTP/1.1 429 Too Many Requests\r\nretry-after: {s}\r\n\r\n", .{written}) catch unreachable;
 }
 
 // The run's ceiling is a promise about wall time, and the clock it is measured
@@ -8227,7 +8255,7 @@ test "a config path in a diagnostic is spelled whole rather than cut" {
     defer state.deinit();
     const arena = state.allocator();
 
-    const long = try std.fmt.allocPrint(arena, "{s}config.toml", .{chat_mod.repeat(10, "/opt/microagent/config/")});
+    const long = try arena.print("{s}config.toml", .{chat_mod.repeat(10, "/opt/microagent/config/")});
     try std.testing.expect(long.len > net.quoted_value_bytes);
     try std.testing.expectEqualStrings(long, configPathText(arena, .{ .path = long, .named = true }));
 
@@ -9561,7 +9589,7 @@ fn harborNumberAfter(text: []const u8, anchor: []const u8) ?u64 {
 }
 
 test "environMap holds what createMap holds" {
-    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -9762,7 +9790,7 @@ test "a call to a tool the config switched off is refused where it is dispatched
     var off: std.EnumSet(chat_mod.Tool) = .empty;
     off.insert(.write);
     var call: chat_mod.ToolCall = .{ .id = try arena.dupe(u8, ""), .name = try arena.dupe(u8, "write") };
-    try call.args.appendSlice(arena, try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\",\"content\":\"x\"}}", .{target}));
+    try call.args.appendSlice(arena, try arena.print("{{\"path\":\"{s}\",\"content\":\"x\"}}", .{target}));
     var mcp: mcp_mod.Servers = .{};
 
     const refused = try dispatchCall(io, arena, .{}, &mcp, off, call, null, null, &.{}, &.{});
@@ -9775,7 +9803,7 @@ test "a call to a tool the config switched off is refused where it is dispatched
     try std.testing.expect(!std.mem.startsWith(u8, served, "error: the tool"));
     try tmp.dir.access(io, "made.txt", .{});
     var read_call: chat_mod.ToolCall = .{ .id = try arena.dupe(u8, ""), .name = try arena.dupe(u8, "read") };
-    try read_call.args.appendSlice(arena, try std.fmt.allocPrint(arena, "{{\"path\":\"{s}\"}}", .{target}));
+    try read_call.args.appendSlice(arena, try arena.print("{{\"path\":\"{s}\"}}", .{target}));
     const read = try dispatchCall(io, arena, .{}, &mcp, off, read_call, null, null, &.{}, &.{});
     try std.testing.expect(std.mem.indexOf(u8, read, "x") != null);
 }
@@ -9831,7 +9859,7 @@ test "the working directory is quoted data in the system prompt" {
 }
 
 test "repository instructions and skills reject named pipes before opening" {
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -10339,7 +10367,8 @@ fn runAcp(init: std.process.Init) !u8 {
     net.loadCaBundle(&client, io, gpa, opts.ca_bundle, arena);
 
     opts.deny_commands = loaded.deny_commands;
-    opts.headers = loaded.headers;
+    opts.impersonate = loaded.impersonate;
+    opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
     var discover_pending = loaded.discover_models;
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
@@ -10956,7 +10985,7 @@ fn acpStartSession(
     }
     var random: [16]u8 = undefined;
     io.random(&random);
-    const id = try std.fmt.allocPrint(arena, "sess_{s}", .{std.fmt.bytesToHex(random, .lower)});
+    const id = try arena.print("sess_{s}", .{std.fmt.bytesToHex(random, .lower)});
     const cwd = try arena.dupe(u8, request.cwd);
     const roots = try arena.dupe([]const u8, request.additional_directories);
 

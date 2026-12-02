@@ -130,7 +130,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_clispec = b.addRunArtifact(clispec_check);
-    run_clispec.addArtifactArg(exe);
+    run_clispec.addArtifactArg2(exe, .{});
     pin_test_env(run_clispec);
     test_step.dependOn(&run_clispec.step);
 
@@ -164,26 +164,17 @@ pub fn build(b: *std.Build) void {
     }));
     pin_test_env(run_safe_copy);
 
-    // Three tracked files are read by the suite at run time, from the build
-    // root, rather than through the module system: docs/usage.md, the config
-    // template and the Harbor adapter. Nothing the build graph knows about
-    // changes when one of them does, so editing a document and rerunning the
-    // suite was a cache hit on a binary compiled from the same sources: the
-    // tests that read those files never saw the edit, and the one that holds
-    // the two documents to the variables the program reads passed on a
-    // document it had not read. Copying each into the cache makes a run step
-    // depend on the bytes, which is what reruns it. The copies are not what
-    // the tests open; each test reads the tracked path above by name, and only
-    // the dependency is wanted here.
-    //
-    // Both run steps get them, through the one `WriteFile`, for the reason
-    // `pin_test_env` is shared: the optimized safety run is the same suite.
-    const tracked_data = b.addWriteFiles();
-    for ([_][]const u8{ "docs/usage.md", "config.example.toml", "integrations/harbor/microagent_agent.py" }) |path| {
-        _ = tracked_data.addCopyFile(b.path(path), path);
+    // These tests read tracked files directly from the build root.
+    for ([_][]const u8{
+        "docs/usage.md",
+        "docs/microagent.1",
+        "config.example.toml",
+        "integrations/harbor/microagent_agent.py",
+        "integrations/harbor/README.md",
+    }) |path| {
+        run_tests.addFileInput(b.path(path));
+        run_safety.addFileInput(b.path(path));
     }
-    run_tests.step.dependOn(&tracked_data.step);
-    run_safety.step.dependOn(&tracked_data.step);
 
     const safety_step = b.step("test-sanitize", "Run unit tests optimized with runtime safety checks");
     safety_step.dependOn(&run_safety.step);
@@ -203,6 +194,7 @@ fn fixedSpawnLibrary(b: *std.Build) std.Build.LazyPath {
     defer library.handle.close(b.graph.io);
     const lib_dir = library.path orelse cwd;
     const threaded_path = b.pathJoin(&.{ lib_dir, "std/Io/Threaded.zig" });
+    b.dependOnFileContents(b.graph.cwdRelativePath(threaded_path));
     const source = std.Io.Dir.cwd().readFileAlloc(b.graph.io, threaded_path, b.allocator, .unlimited) catch
         @panic("cannot read Zig's process spawn implementation");
     const old =
@@ -228,7 +220,7 @@ fn fixedSpawnLibrary(b: *std.Build) std.Build.LazyPath {
         @panic("Zig's process spawn implementation changed; review the cleanup workaround");
     const patched = std.mem.replaceOwned(u8, b.allocator, source, old, replacement) catch @panic("OOM");
     const files = b.addWriteFiles();
-    _ = files.addCopyDirectory(.{ .cwd_relative = lib_dir }, "", .{
+    _ = files.addCopyDirectory(b.graph.cwdRelativePath(lib_dir), "", .{
         .exclude_extensions = &.{"Threaded.zig"},
     });
     _ = files.add("std/Io/Threaded.zig", patched);

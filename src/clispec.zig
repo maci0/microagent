@@ -603,7 +603,7 @@ pub fn stripOutput(
             mode = parseMode(value) orelse {
                 out.deinit(gpa);
                 if (!safeToken(value)) return .{ .mode = .auto, .argv = argv, .failure = "unknown output format; -o takes auto, text, or json" };
-                const msg = std.fmt.allocPrint(gpa, "unknown output format '{s}'; -o takes auto, text, or json", .{value}) catch
+                const msg = gpa.print("unknown output format '{s}'; -o takes auto, text, or json", .{value}) catch
                     "unknown output format; -o takes auto, text, or json";
                 return .{ .mode = .auto, .argv = argv, .failure = msg };
             };

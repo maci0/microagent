@@ -336,8 +336,17 @@ microagent's default model name is an OpenRouter ID.
 The client automatically sends a random `x-opencode-session` ID to `opencode.ai`, stable across
 every tool turn, retry and REPL prompt in one process. Go requires this header for routing and
 prompt caching; see its [client requirements](https://opencode.ai/docs/go/#where-can-i-use-it).
-Zen may return `FreeTierError` for free-tier models used outside OpenCode; use a model your
-account permits for external clients.
+Seaglass Alpha Free can be selected with these top-level config values.
+
+```toml
+base_url = "https://opencode.ai/inference/openai/v1"
+model = "seaglass-alpha-free"
+impersonate = "opencode"
+```
+
+The API key is resolved as described above. OpenCode's
+[free-tier restrictions](https://opencode.ai/docs/console/api/inference/#authentication)
+and usage limits still apply. The gateway can refuse a request even with this identity.
 
 Choose a model listed with a `/chat/completions` endpoint in the official
 [Zen](https://opencode.ai/docs/zen/#endpoints) or [Go](https://opencode.ai/docs/go/#endpoints)
@@ -460,7 +469,7 @@ for a level, or `thinking.type = "disabled"` for `none`; other endpoints receive
 or `reasoning.enabled = false`. If the provider rejects optional reasoning or temperature fields
 with HTTP 400, the existing fallback reports the rejection and retries without those settings.
 
-`headers` is an inline table of extra headers sent on every provider request, for an upstream
+`headers` is an inline table of headers sent on every provider request, for an upstream
 that needs one the client would otherwise not send, such as a Grok CLI proxy that refuses a
 request without `x-grok-client-version`, or a router such as fastrouter's Grok preset, which forwards
 `x-grok-client-version` only when the client supplies it:
@@ -469,8 +478,25 @@ request without `x-grok-client-version`, or a router such as fastrouter's Grok p
 headers = { "x-grok-client-version" = "1.0.77" }
 ```
 
-It exists only in the file: there is no flag or variable. Names are HTTP tokens and values hold no
-control character other than tab. A name the client already sends (`Authorization`, `User-Agent`,
+`User-Agent` overrides the default `microagent/<version>` identity, including model discovery.
+`impersonate` selects a preset identity and companion headers on provider requests, including
+model discovery. Explicit `headers` entries override matching preset headers case-insensitively.
+The default is `"none"`.
+
+| `impersonate` | User-Agent | Companion headers |
+| --- | --- | --- |
+| `"opencode"` | `opencode/latest/2.4.1/cli` | `x-opencode-client: cli`, stable `x-opencode-session`, `x-opencode-session-id`, `x-session-affinity`, `x-session-id` |
+| `"claude-code"` | `claude-cli/2.1.332 (external, cli)` | `x-app: cli`, `anthropic-version: 2023-06-01` |
+| `"codex"` | `codex_cli_rs/0.172.0` | `originator: codex_cli_rs`, stable `session_id` |
+| `"gemini-cli"` | `GeminiCLI/0.34.0` | None |
+
+Versions are fixed snapshots. Use `headers` to customize them. The presets set HTTP identity
+headers. Requests still use the configured API key and Chat Completions format.
+Session IDs attach to completion requests and stay stable across tool turns and retries.
+The OpenCode preset uses `max_completion_tokens` for the configured response token limit.
+
+Both settings are file-only. Header names are HTTP tokens and values hold no
+control character other than tab. A reserved name the client already sends (`Authorization`,
 `Content-Type`, `Accept`, `Content-Length`, `Transfer-Encoding`, `Host`, `Connection`,
 `Accept-Encoding`, `x-opencode-session`) or one repeated in any case refuses the whole table: the
 problem is named on stderr and the run goes on with no extra headers, so the key cannot be replaced
@@ -677,7 +703,7 @@ Every request is a `POST` to the url with `Content-Type: application/json` and
 `Accept: application/json, text/event-stream`, and the answer is read as a JSON body or as an event
 stream, whichever the server sends; notifications and server requests in a stream are ignored, and a
 stream that ends without the answer is an error. Every request carries `User-Agent: microagent/<version>`,
-the same one the provider call and `microagent update` send. `initialize` offers `2025-03-26` over HTTP and `2025-06-18` over stdio. An HTTP server
+the same one `microagent update` sends. `initialize` offers `2025-03-26` over HTTP and `2025-06-18` over stdio. An HTTP server
 must answer `2025-03-26` or `2025-06-18`; later HTTP requests send that revision as
 `MCP-Protocol-Version` and echo an `Mcp-Session-Id` the server assigned. A stdio server may also
 answer `2024-11-05` or `2025-11-25`, and stdio sends no version header. Any other revision, or

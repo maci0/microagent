@@ -100,12 +100,12 @@ pub const Skills = struct {
             "`" ++ tool_name ++ "` with its name first and follow what it returns; the listing " ++
             "says when each applies.\n");
         for (self.items, 0..) |skill, i| {
-            const line = try std.fmt.allocPrint(arena, "- {s}: {s}\n", .{
+            const line = try arena.print("- {s}: {s}\n", .{
                 skill.name,
                 chat.safeText(arena, skill.description, max_skill_description_bytes),
             });
             if (buf.items.len + line.len > max_prompt_bytes) {
-                try buf.appendSlice(arena, try std.fmt.allocPrint(arena, "- and {d} more not listed\n", .{self.items.len - i}));
+                try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));
                 break;
             }
             try buf.appendSlice(arena, line);
@@ -464,10 +464,10 @@ fn field(raw_text: []const u8, key: []const u8) ?[]const u8 {
 /// between the two reads is reported rather than loaded.
 fn load(io: Io, arena: std.mem.Allocator, skill: *const Skill) ![]const u8 {
     const stat = std.Io.Dir.cwd().statFile(io, skill.path, .{}) catch |err|
-        return std.fmt.allocPrint(arena, "error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
-    if (stat.kind != .file) return std.fmt.allocPrint(arena, "error: cannot read skill {s}: NotFile", .{skill.name});
+        return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
+    if (stat.kind != .file) return arena.print("error: cannot read skill {s}: NotFile", .{skill.name});
     const text = std.Io.Dir.cwd().readFileAlloc(io, skill.path, arena, .limited(max_skill_bytes)) catch |err|
-        return std.fmt.allocPrint(arena, "error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
+        return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
     return splitFrontmatter(text).body;
 }
 
@@ -486,9 +486,8 @@ pub fn call(io: Io, arena: std.mem.Allocator, args_text: []const u8, set: Skills
     // The name as a diagnostic spells it, which is a different bound from the
     // one discovery holds it to: the escape can make a short name longer.
     const shown = chat.safeText(arena, name, net.shown_name_bytes);
-    net.writeErr(io, try std.fmt.allocPrint(arena, "\u{23fa} {s} {s}\n", .{ tool_name, shown }));
-    const skill = set.get(name) orelse return std.fmt.allocPrint(
-        arena,
+    net.writeErr(io, try arena.print("\u{23fa} {s} {s}\n", .{ tool_name, shown }));
+    const skill = set.get(name) orelse return arena.print(
         "error: unknown skill '{s}'; installed: {s}",
         .{ shown, try installedList(arena, set) },
     );
@@ -707,7 +706,7 @@ test "a skill past the size a skill may hold is not offered" {
     // than at a formula that has to agree with it.
     const file_of = struct {
         fn write(alloc: std.mem.Allocator, name: []const u8, size: usize) ![]u8 {
-            const text = try std.fmt.allocPrint(alloc, "---\nname: {s}\ndescription: a skill\n---\n# Heading\n", .{name});
+            const text = try alloc.print("---\nname: {s}\ndescription: a skill\n---\n# Heading\n", .{name});
             try std.testing.expect(size >= text.len);
             const full = try alloc.alloc(u8, size);
             @memcpy(full[0..text.len], text);
@@ -754,7 +753,7 @@ test "a large skill is listed from its head, and loads whole" {
     // may hold, so the body is read only by a load.
     const body = try scratch.alloc(u8, 200 * 1024);
     @memset(body, 'x');
-    const text = try std.fmt.allocPrint(scratch, "---\nname: big\ndescription: a large skill\n---\n# Heading\n{s}\n", .{body});
+    const text = try scratch.print("---\nname: big\ndescription: a large skill\n---\n# Heading\n{s}\n", .{body});
     try tmp.dir.createDirPath(io, "big");
     try tmp.dir.writeFile(io, .{ .sub_path = "big/SKILL.md", .data = text });
 
@@ -882,7 +881,7 @@ test "a listing past the prompt cap names the skills it left out" {
     const items = try scratch.alloc(Skill, count);
     for (items, 0..) |*item, i| {
         item.* = .{
-            .name = try std.fmt.allocPrint(scratch, "s{d}", .{i}),
+            .name = try scratch.print("s{d}", .{i}),
             .description = chat.repeat(max_skill_description_bytes, "d"),
             .path = "/p",
         };
@@ -906,7 +905,7 @@ test "a listing past the prompt cap names the skills it left out" {
     // whole list would tell a model the operator installed more than the roots
     // hold, one that counted nothing would tell it none were dropped, and one
     // that ran ahead of the cut would point it at a name it can already see.
-    const note = try std.fmt.allocPrint(scratch, "- and {d} more not listed\n", .{count - listed});
+    const note = try scratch.print("- and {d} more not listed\n", .{count - listed});
     try std.testing.expectEqualStrings(note, block[block.len - note.len ..]);
 
     for (items[0..listed]) |item| {

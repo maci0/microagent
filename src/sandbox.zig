@@ -269,7 +269,7 @@ fn allowBeneath(ruleset_fd: i32, path: [*:0]const u8, access: u64) ?std.posix.E 
 /// Private because `applySandbox` is the interface: nothing outside this module
 /// names a backend, so a third one is added here and not by a caller.
 fn applyLandlock(io: Io, arena: std.mem.Allocator, writable_roots: []const []const u8) bool {
-    if (builtin.os.tag != .linux) return false;
+    if (builtin.target.os.tag != .linux) return false;
 
     const abi = checked(linux.syscall3(.landlock_create_ruleset, 0, 0, create_ruleset_version)) orelse return false;
     const handled = handledAccess(abi);
@@ -321,7 +321,7 @@ fn rootRefused(io: Io, arena: std.mem.Allocator, root_path: []const u8, why: []c
     // working directory, the environment, or the config, and each can carry bytes a terminal acts
     // on.
     const shown = chat.safeTextAll(arena, root_path);
-    net.writeErr(io, std.fmt.allocPrint(arena, root_refusal_text, .{ shown, why }) catch return);
+    net.writeErr(io, arena.print(root_refusal_text, .{ shown, why }) catch return);
 }
 
 /// The line a refused writable root prints. A constant so the test asserts the wording the
@@ -428,7 +428,7 @@ const seatbelt_refusal_text = "microagent: sandbox: Seatbelt refused the profile
 /// does not enforce it, and the caller says so. Every false this returns has already named its
 /// own cause, so the caller's line adds the mechanism rather than the reason.
 pub fn applySandbox(io: Io, arena: std.mem.Allocator, writable_roots: []const []const u8) bool {
-    return switch (builtin.os.tag) {
+    return switch (builtin.target.os.tag) {
         .linux => applyLandlock(io, arena, writable_roots),
         .macos => applySeatbelt(io, arena, writable_roots),
         else => false,
@@ -470,7 +470,7 @@ test "isPathWritable allows paths within writable roots and denies paths outside
     const escaped = try std.fs.path.join(arena, &.{ root, "..", "outside.txt" });
     try std.testing.expect(!isPathWritable(io, arena, escaped, &writable_roots));
 
-    const collision = try std.fmt.allocPrint(arena, "{s}-other/file.txt", .{root});
+    const collision = try arena.print("{s}-other/file.txt", .{root});
     try std.testing.expect(!isPathWritable(io, arena, collision, &writable_roots));
 
     // A path that is nothing but whitespace is not a path, and a run with no
@@ -493,7 +493,7 @@ test "a root keeps a backslash, which is a name byte and not a separator here" {
     const root = buf[0..try tmp.dir.realPath(io, &buf)];
     try tmp.dir.createDirPath(io, "data");
     const dir = try std.fs.path.join(arena, &.{ root, "data" });
-    const spelled = try std.fmt.allocPrint(arena, "{s}{c}", .{ dir, '\\' });
+    const spelled = try arena.print("{s}{c}", .{ dir, '\\' });
 
     // Trimmed as a separator the root would be the directory itself and would
     // cover its whole subtree, which is a wider grant than the operator wrote
@@ -891,10 +891,10 @@ test "a writable root the kernel refuses is named, escaped, with the reason" {
     // characters it is rather than acting on them.
     try std.testing.expectEqualStrings(
         "microagent: sandbox: /work/project was not made writable (ENOENT); writes under it are refused\n",
-        try std.fmt.allocPrint(arena, root_refusal_text, .{ "/work/project", "ENOENT" }),
+        try arena.print(root_refusal_text, .{ "/work/project", "ENOENT" }),
     );
     const shown = chat.safeTextAll(arena, "/work\nproject\x1b[2J");
-    const line = try std.fmt.allocPrint(arena, root_refusal_text, .{ shown, "EACCES" });
+    const line = try arena.print(root_refusal_text, .{ shown, "EACCES" });
     try std.testing.expect(std.mem.indexOf(u8, line, "\n") == null or std.mem.indexOfScalar(u8, line, '\n').? == line.len - 1);
     for (line) |c| try std.testing.expect(c != 0x1b);
 }
@@ -909,14 +909,14 @@ test "a refused confinement names what the kernel refused" {
     defer state.deinit();
     const arena = state.allocator();
 
-    const landlock = try std.fmt.allocPrint(arena, sandbox_not_applied_text, .{"EPERM"});
+    const landlock = try arena.print(sandbox_not_applied_text, .{"EPERM"});
     try std.testing.expect(std.mem.indexOf(u8, landlock, "EPERM") != null);
     try std.testing.expectEqualStrings("\n", landlock[landlock.len - 1 ..]);
 
     // The bytes libSystem writes can carry an escape sequence, and a line that
     // clears the screen is the one diagnostic an operator most needs to read.
     const shown = chat.safeTextAll(arena, "deny file-write*\x1b[2J");
-    const seatbelt = try std.fmt.allocPrint(arena, seatbelt_refusal_text, .{shown});
+    const seatbelt = try arena.print(seatbelt_refusal_text, .{shown});
     try std.testing.expect(std.mem.indexOf(u8, seatbelt, "deny file-write*") != null);
     for (seatbelt) |c| try std.testing.expect(c != 0x1b);
     try std.testing.expectEqualStrings("\n", seatbelt[seatbelt.len - 1 ..]);

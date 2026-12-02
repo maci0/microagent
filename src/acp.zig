@@ -316,7 +316,7 @@ pub const mode_ids_json =
 /// anything else is reported as `auto`, which is what a new session starts in.
 pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
     const current = if (std.mem.eql(u8, mode, "code")) "code" else "auto";
-    return std.fmt.allocPrint(allocator, "{{\"currentModeId\":\"{s}\",\"availableModes\":{s}}}", .{ current, mode_ids_json });
+    return allocator.print("{{\"currentModeId\":\"{s}\",\"availableModes\":{s}}}", .{ current, mode_ids_json });
 }
 
 /// The `configOptions` a session advertises. The model option is what makes an
@@ -352,13 +352,13 @@ pub fn configOptionsJson(allocator: std.mem.Allocator, model: []const u8, models
 
 pub fn configOptionsResultJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
     const options = try configOptionsJson(allocator, model, models, mode);
-    return std.fmt.allocPrint(allocator, "{{\"configOptions\":{s}}}", .{options});
+    return allocator.print("{{\"configOptions\":{s}}}", .{options});
 }
 
 pub fn sessionStateJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
     const modes = try modesJson(allocator, mode);
     const options = try configOptionsJson(allocator, model, models, mode);
-    return std.fmt.allocPrint(allocator, "{{\"modes\":{s},\"configOptions\":{s}}}", .{ modes, options });
+    return allocator.print("{{\"modes\":{s},\"configOptions\":{s}}}", .{ modes, options });
 }
 
 /// The prompt capabilities: text, resource_link and embedded text resources.
@@ -512,7 +512,7 @@ fn toolKind(name: []const u8) []const u8 {
 /// client's version when this agent supports it, and this agent only supports
 /// version 1, so the answer is 1 either way.
 pub fn initializeResultJson(allocator: std.mem.Allocator, version: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator,
+    return allocator.print(
         \\{{"protocolVersion":{d},"agentCapabilities":{{"loadSession":false,"promptCapabilities":{s},"mcpCapabilities":{{"http":true,"sse":false}},"sessionCapabilities":{s}}},"agentInfo":{{"name":"{s}","title":"microagent","version":"{s}"}},"authMethods":[]}}
     , .{ protocol_version, prompt_capabilities_json, session_capabilities_json, agent_name, version });
 }

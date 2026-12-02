@@ -89,7 +89,7 @@ $sum -c microagent-$v-$t.sha256 && mkdir -p ~/.local/bin && install -m 755 micro
 
 `microagent update` replaces an installed binary with the latest release after checking its digest.
 
-Or build it. Zig 0.17.0 or newer is the only requirement, but `make install` needs exactly 0.17.0,
+Or build it. Zig 0.17.1 or newer is the only requirement, but `make install` needs exactly 0.17.1,
 the compiler the release assets are built with, and refuses any other:
 
 ```sh

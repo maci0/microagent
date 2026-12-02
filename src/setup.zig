@@ -128,7 +128,7 @@ const Wizard = struct {
 
         var disabled = cfg.disabled_tools;
         for (std.enums.values(chat.Tool)) |builtin_tool| {
-            const label = try std.fmt.allocPrint(self.arena, "Enable {s} tool?", .{@tagName(builtin_tool)});
+            const label = try self.arena.print("Enable {s} tool?", .{@tagName(builtin_tool)});
             const enabled = enabled: while (true) {
                 const wanted = try self.yes(label, !disabled.contains(builtin_tool));
                 if (!wanted and !disabled.contains(builtin_tool) and disabled.count() + 1 == std.enums.values(chat.Tool).len) {
@@ -138,7 +138,7 @@ const Wizard = struct {
                 break :enabled wanted;
             };
             if (enabled == disabled.contains(builtin_tool)) {
-                try self.set(try std.fmt.allocPrint(self.arena, "tools.{s}", .{@tagName(builtin_tool)}), "enabled", if (enabled) "true" else "false");
+                try self.set(try self.arena.print("tools.{s}", .{@tagName(builtin_tool)}), "enabled", if (enabled) "true" else "false");
                 disabled.setPresent(builtin_tool, !enabled);
             }
         }
@@ -146,8 +146,8 @@ const Wizard = struct {
         net.writeErr(self.io, "Remote tools send queries to their configured endpoints when called.\n");
         for (std.enums.values(mcp.Preset)) |preset| {
             const setting = cfg.presets.get(preset);
-            const table = try std.fmt.allocPrint(self.arena, "tools.{s}", .{@tagName(preset)});
-            const label = try std.fmt.allocPrint(self.arena, "Enable {s} remote tools?", .{@tagName(preset)});
+            const table = try self.arena.print("tools.{s}", .{@tagName(preset)});
+            const label = try self.arena.print("Enable {s} remote tools?", .{@tagName(preset)});
             const enabled = try self.yes(label, setting.enabled);
             if (enabled != setting.enabled) try self.set(table, "enabled", if (enabled) "true" else "false");
             if (enabled) {

@@ -31,8 +31,7 @@ pub fn truncatedNotice(
     calls_len: usize,
 ) ?[]const u8 {
     if (done) return null;
-    return std.fmt.allocPrint(
-        arena,
+    return arena.print(
         "microagent: the completion stream from {s} ended without [DONE] after {d} byte(s) of " ++
             "content and {d} tool call(s); the turn is not complete",
         .{ url, content_len, calls_len },
@@ -61,13 +60,13 @@ const DroppedCalls = struct {
 /// them is one line that names both.
 pub fn droppedCallNotice(arena: std.mem.Allocator, url: []const u8, dropped: DroppedCalls, over_cap_fragments: usize) ?[]const u8 {
     if (dropped.unusable == 0 and over_cap_fragments == 0) return null;
-    if (dropped.unusable == 0) return std.fmt.allocPrint(arena, "microagent: the completion stream from {s} carried {d} tool-call fragment(s) at indices past the {d} calls this run dispatches at once; those calls are not dispatched, and the model is asked again without them", .{
+    if (dropped.unusable == 0) return arena.print("microagent: the completion stream from {s} carried {d} tool-call fragment(s) at indices past the {d} calls this run dispatches at once; those calls are not dispatched, and the model is asked again without them", .{
         url, over_cap_fragments, max_tool_calls,
     }) catch "microagent: some tool calls from the completion stream were past the parallel-call ceiling; they are not dispatched";
-    if (over_cap_fragments == 0) return std.fmt.allocPrint(arena, "microagent: {d} tool call(s) from {s} carried no id or no name, or arguments that are not a JSON object; they are not dispatched, and the model is asked again without them", .{
+    if (over_cap_fragments == 0) return arena.print("microagent: {d} tool call(s) from {s} carried no id or no name, or arguments that are not a JSON object; they are not dispatched, and the model is asked again without them", .{
         dropped.unusable, url,
     }) catch "microagent: some tool calls from the completion stream could not be dispatched; the model is asked again without them";
-    return std.fmt.allocPrint(arena, "microagent: {d} tool call(s) from {s} carried no id or no name, or arguments that are not a JSON object; {d} additional tool-call fragment(s) used indices past the {d} calls this run dispatches at once; those calls are not dispatched, and the model is asked again without them", .{
+    return arena.print("microagent: {d} tool call(s) from {s} carried no id or no name, or arguments that are not a JSON object; {d} additional tool-call fragment(s) used indices past the {d} calls this run dispatches at once; those calls are not dispatched, and the model is asked again without them", .{
         dropped.unusable, url, over_cap_fragments, max_tool_calls,
     }) catch "microagent: some tool calls from the completion stream could not be dispatched; the model is asked again without them";
 }
@@ -231,7 +230,7 @@ fn noteStreamError(gpa: std.mem.Allocator, result: *chat_mod.ChatResult, value: 
     }
     const text: []const u8 = message orelse code orelse "the provider reported an error and named no reason";
     result.stream_error = if (message != null and code != null)
-        try std.fmt.allocPrint(gpa, "{s}: {s}", .{ code.?, message.? })
+        try gpa.print("{s}: {s}", .{ code.?, message.? })
     else
         try chat_mod.ownString(gpa, text);
 }
@@ -376,8 +375,8 @@ test "the declared and generic parses count usage the same way" {
         // beside it is the same object both paths read.
         var declared_buf: [512]u8 = undefined;
         var generic_buf: [512]u8 = undefined;
-        const declared = try std.fmt.bufPrint(&declared_buf, "{{\"usage\":{s},\"choices\":[]}}", .{usage});
-        const generic = try std.fmt.bufPrint(&generic_buf, "{{\"usage\":{s},\"choices\":\"none\"}}", .{usage});
+        const declared = try std.mem.print(&declared_buf, "{{\"usage\":{s},\"choices\":[]}}", .{usage});
+        const generic = try std.mem.print(&generic_buf, "{{\"usage\":{s},\"choices\":\"none\"}}", .{usage});
         for ([_][]const u8{ declared, generic }, 0..) |payload, which| {
             var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
             defer chat_mod.deinitCalls(gpa, &calls);
@@ -488,7 +487,7 @@ test "reasoning_content is retained silently on both parse paths under the share
         defer out.deinit(gpa);
         var unparsable: usize = 0;
         for ([_][]const u8{ "null", "\"\"", "\"think \\\"first\\\"\\n\"", "\"日本\"" }, 0..) |piece, i| {
-            const frame = try std.fmt.allocPrint(scratch.allocator(), "{{\"usage\":{s},\"choices\":[{{\"delta\":{{\"reasoning_content\":{s}}}}}]}}", .{ usage, piece });
+            const frame = try scratch.allocator().print("{{\"usage\":{s},\"choices\":[{{\"delta\":{{\"reasoning_content\":{s}}}}}]}}", .{ usage, piece });
             try applyFrame(scratch.allocator(), gpa, frame, &result, &calls, &out, &unparsable);
             try std.testing.expectEqual(i != 0, result.has_reasoning_content);
         }
@@ -1033,11 +1032,11 @@ test "streamed arguments stop at the ceiling on a code point boundary" {
 /// A frame whose delta carries `text`, which the tests above build out of ASCII
 /// and `\uXXXX` escapes so it needs no escaping of its own.
 fn contentFrame(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
-    return std.fmt.allocPrint(gpa, "{{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}", .{text});
+    return gpa.print("{{\"choices\":[{{\"delta\":{{\"content\":\"{s}\"}}}}]}}", .{text});
 }
 
 fn argsFrame(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
-    return std.fmt.allocPrint(gpa, "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{s}\"}}}}]}}}}]}}", .{text});
+    return gpa.print("{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{s}\"}}}}]}}}}]}}", .{text});
 }
 
 // The arguments ceiling is one budget for the response, not one per call: a
@@ -1576,7 +1575,7 @@ test "arguments for rejected tool calls still consume the response byte allowanc
     defer state.deinit();
     const arena = state.allocator();
     const chunk = chat_mod.repeat(65536, "x");
-    const frame = try std.fmt.allocPrint(arena, "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":\"{s}\"}}}}]}}}}]}}", .{ max_tool_calls, chunk });
+    const frame = try arena.print("{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"function\":{{\"arguments\":\"{s}\"}}}}]}}}}]}}", .{ max_tool_calls, chunk });
     var sink = FrameSink.init(std.testing.allocator);
     defer sink.deinit();
     for (0..max_response_bytes / chunk.len + 1) |_| try sink.feed(frame);
@@ -1593,7 +1592,7 @@ test "a tool call past the parallel-call ceiling is counted and reported" {
     const arena = run_state.allocator();
 
     var buf: [512]u8 = undefined;
-    const past = std.fmt.bufPrint(&buf, "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[" ++
+    const past = std.mem.print(&buf, "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[" ++
         "{{\"index\":0,\"id\":\"call_0\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{}}\"}}}}," ++
         "{{\"index\":{d},\"id\":\"call_past\",\"function\":{{\"name\":\"read\",\"arguments\":\"{{}}\"}}}}" ++
         "]}}}}]}}", .{max_tool_calls}) catch unreachable;
@@ -1613,7 +1612,7 @@ test "a tool call past the parallel-call ceiling is counted and reported" {
     // Count fragments without claiming how many calls they belong to.
     result.over_cap_fragments = 0;
     for (0..4) |_| {
-        const part = std.fmt.bufPrint(&buf, "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[" ++
+        const part = std.mem.print(&buf, "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[" ++
             "{{\"index\":{d},\"function\":{{\"arguments\":\"[1, 2\"}}}}" ++
             "]}}}}]}}", .{max_tool_calls}) catch unreachable;
         try applyFrame(arena, arena, part, &result, &calls, &out_buf, &unparsable);
@@ -1834,8 +1833,7 @@ test "a tool call index past the cap is dropped, not allocated" {
     }) |case| {
         var sink = FrameSink.init(std.testing.allocator);
         defer sink.deinit();
-        const frame = try std.fmt.allocPrint(
-            std.testing.allocator,
+        const frame = try std.testing.allocator.print(
             "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[{{\"index\":{d},\"id\":\"call_1\",\"function\":{{\"name\":\"bash\",\"arguments\":\"{{}}\"}}}}]}}}}]}}",
             .{case.index},
         );
@@ -1987,7 +1985,7 @@ fn fuzzFrame(_: void, smith: *std.testing.Smith) !void {
         (if (shape.hasCall()) args.len else 0);
     try std.testing.expectEqual(want_streamed, sink.result.streamed);
     try std.testing.expect(sink.result.streamed <= max_response_bytes);
-    try std.testing.expectEqualStrings(content, if (shape.hasContent()) sink.result.content.items else "");
+    try std.testing.expectEqualStrings(if (shape.hasContent()) content else "", sink.result.content.items);
 
     if (shape == .over_cap_call) {
         // An index past the cap drops the call and counts the fragment.

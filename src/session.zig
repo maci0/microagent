@@ -185,11 +185,11 @@ fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, s
         // other one to open the log, and the doc above promises it is named.
         // The three silent nulls this replaces left a monitor reading a store
         // that stayed empty with nothing on stderr to say why.
-        const suffix = if (attempt == 0) "" else std.fmt.bufPrint(&suffix_buf, "-{d}", .{attempt}) catch |err| {
+        const suffix = if (attempt == 0) "" else std.mem.print(&suffix_buf, "-{d}", .{attempt}) catch |err| {
             net.note(io, arena, "microagent: a session log name under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             return null;
         };
-        const name = std.fmt.allocPrint(arena, "{d}{s}.jsonl", .{ stamp, suffix }) catch |err| {
+        const name = arena.print("{d}{s}.jsonl", .{ stamp, suffix }) catch |err| {
             net.note(io, arena, "microagent: a session log name under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             return null;
         };
@@ -312,7 +312,7 @@ fn recordCwd(arena: std.mem.Allocator, env: *const std.process.Environ.Map, reso
     if (!std.mem.startsWith(u8, resolved, root)) return resolved;
     const tail = resolved[root.len..];
     if (tail[0] != std.fs.path.sep) return resolved;
-    return std.fmt.allocPrint(arena, "{s}{s}{s}", .{ home_marker, std.fs.path.sep_str, tail[1..] }) catch resolved;
+    return arena.print("{s}{s}{s}", .{ home_marker, std.fs.path.sep_str, tail[1..] }) catch resolved;
 }
 
 /// The marker a `cwd` carries in front of the part under the home, so a reader
@@ -1121,7 +1121,7 @@ test "a store opened from a chosen instant is named from it and stamps its recor
 
     var session: ?Session = openAt(io, arena, &no_env, store, "test/model", pinned) orelse return error.TestUnexpectedResult;
 
-    const expected_name = try std.fmt.allocPrint(arena, "{d}.jsonl", .{@as(u128, @intCast(pinned))});
+    const expected_name = try arena.print("{d}.jsonl", .{@as(u128, @intCast(pinned))});
 
     var result: chat.ChatResult = .{ .completion_tokens = 1 };
     writeRecord(io, arena, &session, 5, &result);
@@ -1348,7 +1348,7 @@ test "a written record is on disk before the write returns" {
 
     // Read through the working directory, the way a run is given its store,
     // while the session's own handle is still open.
-    const name = try std.fmt.allocPrint(arena, "{d}.jsonl", .{@as(u128, @intCast(pinned))});
+    const name = try arena.print("{d}.jsonl", .{@as(u128, @intCast(pinned))});
     const path = try std.fs.path.join(arena, &.{ store, name });
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .unlimited);
     defer alloc.free(bytes);
@@ -1450,7 +1450,7 @@ test "the session store keeps the most recent logs and drops the rest" {
     const total = max_session_logs + 25;
     var i: usize = 0;
     while (i < total) : (i += 1) {
-        const name = try std.fmt.allocPrint(arena, "{d}.jsonl", .{i + 1});
+        const name = try arena.print("{d}.jsonl", .{i + 1});
         try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
     }
     // A file this program did not write is not ours to delete.
@@ -1470,7 +1470,7 @@ test "the session store keeps the most recent logs and drops the rest" {
     try store.tmp.dir.access(io, "notes.jsonl", .{});
     try store.tmp.dir.access(io, "1-.jsonl", .{});
     // The survivors are the newest, so a monitor still sees the current run.
-    const newest = try std.fmt.allocPrint(arena, "{d}.jsonl", .{total});
+    const newest = try arena.print("{d}.jsonl", .{total});
     try store.tmp.dir.access(io, newest, .{});
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "1.jsonl", .{}));
 }
@@ -1496,7 +1496,7 @@ test "a run's own log is counted by the retention window, not left past it" {
     const now_ns = Io.Clock.real.now(io).nanoseconds;
     var i: usize = 0;
     while (i < max_session_logs) : (i += 1) {
-        const name = try std.fmt.allocPrint(arena, "{d}.jsonl", .{@as(u128, @intCast(now_ns)) - (max_session_logs - i)});
+        const name = try arena.print("{d}.jsonl", .{@as(u128, @intCast(now_ns)) - (max_session_logs - i)});
         try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
     }
 
@@ -1530,7 +1530,7 @@ test "the session store drops a log the age window has passed" {
     const now_ns: i128 = @intCast(40 * day_ns);
     const ages = [_]u128{ 39, 20, 1 };
     for (ages) |age| {
-        const name = try std.fmt.allocPrint(arena, "{d}.jsonl", .{now_ns - @as(i128, @intCast(age * day_ns))});
+        const name = try arena.print("{d}.jsonl", .{now_ns - @as(i128, @intCast(age * day_ns))});
         try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
     }
     try std.testing.expectEqual(@as(usize, 3), try countSessionLogs(io, arena, dir_path));
@@ -1541,8 +1541,8 @@ test "the session store drops a log the age window has passed" {
     // The count was never the thing at issue: the store held three logs against
     // a limit of two hundred, and the one that went is the one past the age.
     try std.testing.expectEqual(@as(usize, 2), try countSessionLogs(io, arena, dir_path));
-    try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, try std.fmt.allocPrint(arena, "{d}.jsonl", .{now_ns - @as(i128, @intCast(ages[0] * day_ns))}), .{}));
-    try store.tmp.dir.access(io, try std.fmt.allocPrint(arena, "{d}.jsonl", .{now_ns - @as(i128, @intCast(ages[2] * day_ns))}), .{});
+    try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, try arena.print("{d}.jsonl", .{now_ns - @as(i128, @intCast(ages[0] * day_ns))}), .{}));
+    try store.tmp.dir.access(io, try arena.print("{d}.jsonl", .{now_ns - @as(i128, @intCast(ages[2] * day_ns))}), .{});
 }
 
 // The window is a period a run measures against its own clock, and the two
@@ -1627,7 +1627,7 @@ test "a session log is readable by its owner alone" {
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         checked += 1;
-        const log_path = try std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ relative, entry.basename });
+        const log_path = try std.mem.print(&name_buf, "{s}/{s}", .{ relative, entry.basename });
         const log_stat = try std.Io.Dir.cwd().statFile(io, log_path, .{});
         try std.testing.expectEqual(@as(u32, 0), log_stat.permissions.toMode() & group_other_mode_bits);
         try std.testing.expect(log_stat.permissions.toMode() & owner_mode_bits == owner_mode_bits);
@@ -1822,9 +1822,9 @@ test "the session store prunes the logs a re-run wrote beside the first" {
     // its names, so the monitor reading the store still sees this run.
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "1.jsonl", .{}));
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "1-1.jsonl", .{}));
-    const newest = try std.fmt.allocPrint(arena, "{d}.jsonl", .{max_session_logs});
+    const newest = try arena.print("{d}.jsonl", .{max_session_logs});
     try store.tmp.dir.access(io, newest, .{});
-    const newest_beside = try std.fmt.allocPrint(arena, "{d}-1.jsonl", .{max_session_logs});
+    const newest_beside = try arena.print("{d}-1.jsonl", .{max_session_logs});
     try store.tmp.dir.access(io, newest_beside, .{});
 }
 
@@ -1869,7 +1869,7 @@ test "a log in a subdirectory is pruned where it is, not by its bare name" {
     var i: usize = 0;
     while (i < total) : (i += 1) {
         const nested = i == 0;
-        const name = if (nested) "0archive/1.jsonl" else try std.fmt.allocPrint(arena, "{d}.jsonl", .{i});
+        const name = if (nested) "0archive/1.jsonl" else try arena.print("{d}.jsonl", .{i});
         try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "log" });
     }
 
@@ -1886,7 +1886,7 @@ test "a log in a subdirectory is pruned where it is, not by its bare name" {
     // way the assertion about it holds whether or not the two were told apart.
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "0archive/1.jsonl", .{}));
     try store.tmp.dir.access(io, "1.jsonl", .{});
-    try store.tmp.dir.access(io, try std.fmt.allocPrint(arena, "{d}.jsonl", .{total - 1}), .{});
+    try store.tmp.dir.access(io, try arena.print("{d}.jsonl", .{total - 1}), .{});
     try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, arena, dir_path));
 }
 
@@ -1928,7 +1928,7 @@ test "a store that cannot be created gives the run no log rather than a silent o
     // The path is the one `open` is given: an absolute one, so nothing is
     // created outside this test's own temporary directory.
     try store.tmp.dir.writeFile(io, .{ .sub_path = "blocked", .data = "not a directory" });
-    const blocked = try std.fmt.allocPrint(arena, "{s}{c}blocked{c}sessions", .{ try store.path(), std.fs.path.sep, std.fs.path.sep });
+    const blocked = try arena.print("{s}{c}blocked{c}sessions", .{ try store.path(), std.fs.path.sep, std.fs.path.sep });
 
     // An environment with no home, so `recordCwd` keeps the directory whole.
     var no_env: std.process.Environ.Map = .init(std.testing.allocator);

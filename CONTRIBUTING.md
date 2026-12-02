@@ -17,7 +17,7 @@ The root holds the build and version (`build.zig`, `build.zig.zon`),
 
 ## Setup
 
-Use Zig 0.17.0 or newer, the minimum declared in [build.zig.zon](build.zig.zon).
+Use Zig 0.17.1 or newer, the minimum declared in [build.zig.zon](build.zig.zon).
 The Zig build needs no third-party package installation, service or copied config.
 `make zig-version` rejects older compilers and reports newer ones without rejecting them;
 that is a version check, not a guarantee of compatibility with future Zig releases.
@@ -187,10 +187,9 @@ beside it. Assert invariants, not just absence of crashes: for example, a turn
 assembled from a provider stream must serialize as valid request JSON.
 Ordinary unit tests exercise the corpus, so new seeds run in `make check`.
 
-Mutation with `zig build test --fuzz` is currently blocked on the pinned 0.17.0:
-its `compiler/test_runner.zig:566` fails to compile under `-ffuzz` because
-`@errorReturnTrace()` has a different type under instrumentation. Corpus tests
-remain available; mutation coverage must not be claimed from them.
+Zig 0.17.1 can compile the mutation harness. A run with `zig build test --fuzz`
+can fail when Zig reads a coverage file with zero program counters. The regular
+corpus tests still run independently.
 
 ## Version and changelog
 

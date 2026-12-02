@@ -77,6 +77,7 @@ class Provider(BaseHTTPRequestHandler):
         cls.models_body = None
 
     def do_GET(self) -> None:
+        expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
         Provider.paths.append(self.path)
         Provider.get_headers.append({k.lower(): v for k, v in self.headers.items()})
         body = Provider.models_body
@@ -102,6 +103,7 @@ class Provider(BaseHTTPRequestHandler):
         return {"delta": {"content": "working", "tool_calls": [call]}, "finish_reason": "tool_calls"}
 
     def do_POST(self) -> None:
+        expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
         Provider.paths.append(self.path)
         Provider.headers.append({k.lower(): v for k, v in self.headers.items()})
         Provider.seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
@@ -628,12 +630,50 @@ def check_provider_headers(binary: Path, root: Path, url: str) -> None:
     """`headers` rides on every provider request; a reserved name refuses the table."""
     Provider.reset()
     path = root / "headers.toml"
-    path.write_text('headers = { "x-grok-client-version" = "1.0.77", X-Team = "core" }\n')
+    for preset, agent, companion in (
+        ("opencode", "opencode/", "x-opencode-session"),
+        ("claude-code", "claude-cli/", "x-app"),
+        ("codex", "codex_cli_rs/", "originator"),
+        ("gemini-cli", "GeminiCLI/", None),
+        ("none", "microagent/", None),
+    ):
+        path.write_text(f'impersonate = "{preset}"\n')
+        result = invoke(binary, root, url, ["agent identity"], "", MICROAGENT_CONFIG=str(path))
+        expect(result.returncode == 0, result)
+        sent = Provider.headers[-1]
+        expect(sent.get("user-agent", "").startswith(agent), sent)
+        if companion:
+            expect(bool(sent.get(companion)), sent)
+        if preset == "codex":
+            expect(len(sent.get("session_id", "")) == 32, sent)
+        if preset == "opencode":
+            expect(sent.get("user-agent") == "opencode/latest/2.4.1/cli", sent)
+            expect(sent["x-opencode-session"].startswith("ses_"), sent)
+            for name in ("x-opencode-session-id", "x-session-affinity", "x-session-id"):
+                expect(sent.get(name) == sent["x-opencode-session"], sent)
+            expect("max_completion_tokens" in Provider.seen[0] and "max_tokens" not in Provider.seen[0], Provider.seen)
+        if preset in ("opencode", "codex"):
+            Provider.tool_call_args = json.dumps({"command": "echo identity-ok"})
+            Provider.reasoning_content = ""
+            result = invoke(binary, root, url, ["use a tool"], "", MICROAGENT_CONFIG=str(path))
+            Provider.tool_call_args = ""
+            Provider.reasoning_content = None
+            expect(result.returncode == 0 and len(Provider.headers) == 2, result)
+            session_header = "x-opencode-session" if preset == "opencode" else "session_id"
+            expect(Provider.headers[0][session_header] == Provider.headers[1][session_header], Provider.headers)
+    path.write_text(
+        'impersonate = "codex"\n'
+        'headers = { "x-grok-client-version" = "1.0.77", X-Team = "core", USER-AGENT = "opencode/2.4.1" }\n'
+    )
     result = invoke(binary, root, url, ["provider headers"], "", MICROAGENT_CONFIG=str(path))
     expect(result.returncode == 0 and len(Provider.headers) == 1, result)
     sent = Provider.headers[0]
     expect(sent.get("x-grok-client-version") == "1.0.77" and sent.get("x-team") == "core", sent)
     expect(sent.get("authorization") == "Bearer test", sent)
+    expect(sent.get("user-agent") == "opencode/2.4.1", sent)
+    path.write_text('impersonate = "opencode"\nheaders = { X-Session-Affinity = "custom-affinity" }\n')
+    result = invoke(binary, root, url, ["session affinity override"], "", MICROAGENT_CONFIG=str(path))
+    expect(result.returncode == 0 and Provider.headers[0].get("x-session-affinity") == "custom-affinity", result)
     path.write_text('headers = { Authorization = "Bearer stolen" }\n')
     result = invoke(binary, root, url, ["reserved header"], "", MICROAGENT_CONFIG=str(path))
     expect("headers" in result.stderr, result)
@@ -744,7 +784,10 @@ def check_acp_discover_models(binary: Path, root: Path, url: str) -> None:
     """`discover_models` adds the provider's `GET /models` ids to the selector, once."""
     Provider.reset()
     path = root / "discover.toml"
-    path.write_text('model = "b"\nmodels = ["b", "a"]\ndiscover_models = true\nheaders = { X-Team = "core" }\n')
+    path.write_text(
+        'model = "b"\nmodels = ["b", "a"]\ndiscover_models = true\n'
+        'impersonate = "opencode"\nheaders = { X-Team = "core" }\n'
+    )
     listed = [{"id": "z"}, {"id": "a"}, {"id": "bad id"}, {"id": "y"}]
     Provider.models_body = json.dumps({"object": "list", "data": listed}).encode()
     client = AcpClient(binary, root, url, MICROAGENT_CONFIG=str(path))
@@ -760,6 +803,7 @@ def check_acp_discover_models(binary: Path, root: Path, url: str) -> None:
     expect(len(Provider.get_headers) == 1, Provider.get_headers)
     sent = Provider.get_headers[0]
     expect(sent.get("authorization") == "Bearer test" and sent.get("x-team") == "core", sent)
+    expect(sent.get("user-agent") == "opencode/latest/2.4.1/cli", sent)
 
     # A provider that cannot list its models leaves the configured list.
     Provider.models_body = None

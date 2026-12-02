@@ -385,7 +385,7 @@ pub const Server = struct {
     fn answerFor(self: *Server, scratch: std.mem.Allocator, frame: []const u8, id: u64) !?std.json.Value {
         const value = self.parseFrame(scratch, frame) catch |err| {
             if (err == error.FrameTooDeep) return err;
-            self.last_error = try std.fmt.allocPrint(self.run_arena, "not JSON ({s})", .{@errorName(err)});
+            self.last_error = try self.run_arena.print("not JSON ({s})", .{@errorName(err)});
             return null;
         };
         return self.answerIn(value, id);
@@ -684,7 +684,7 @@ pub const Server = struct {
         if (!is_sse) {
             const value = self.parseFrame(scratch, pending.items) catch |err| {
                 if (err == error.FrameTooDeep) return err;
-                self.last_error = try std.fmt.allocPrint(self.run_arena, "not JSON ({s})", .{@errorName(err)});
+                self.last_error = try self.run_arena.print("not JSON ({s})", .{@errorName(err)});
                 return error.ServerRefused;
             };
             switch (value) {
@@ -742,7 +742,7 @@ pub const Server = struct {
     /// refused rather than walked. A body that will not parse is not the
     /// server's reason either way, so it falls back with everything else.
     fn noteRefusal(self: *Server, scratch: std.mem.Allocator, reader: *Io.Reader, status: std.http.Status) !void {
-        const prefix = try std.fmt.allocPrint(self.run_arena, "HTTP {d}", .{@backingInt(status)});
+        const prefix = try self.run_arena.print("HTTP {d}", .{@backingInt(status)});
         const body = reader.allocRemaining(scratch, .limited(max_frame_bytes)) catch {
             self.last_error = prefix;
             return;
@@ -762,7 +762,7 @@ pub const Server = struct {
             self.last_error = prefix;
             return;
         };
-        self.last_error = try std.fmt.allocPrint(self.run_arena, "{s} ({s})", .{ try describeError(self.run_arena, err_value), prefix });
+        self.last_error = try self.run_arena.print("{s} ({s})", .{ try describeError(self.run_arena, err_value), prefix });
     }
 };
 
@@ -951,7 +951,7 @@ pub const Servers = struct {
         const deadline = timeout.toDeadline(io);
         var tool_call = call_;
         const server = tool_call.server;
-        if (server.dead) return std.fmt.allocPrint(arena, "error: MCP server {s} is no longer running ({s})", .{ server.name, server.last_error });
+        if (server.dead) return arena.print("error: MCP server {s} is no longer running ({s})", .{ server.name, server.last_error });
         // A preset's tools were advertised from this binary's table without a
         // handshake, so this is the first thing it is asked. The tool is looked
         // up again in what it answers: a server that renamed or dropped it gets
@@ -967,29 +967,29 @@ pub const Servers = struct {
                 // process-group slot and its read buffer for the rest of the
                 // run, and `reap` is idempotent so shutdown still lands.
                 server.retireIfDead(io);
-                return std.fmt.allocPrint(arena, "error: MCP server {s} did not answer ({s})", .{
+                return arena.print("error: MCP server {s} did not answer ({s})", .{
                     server.name,
                     if (server.last_error.len != 0) server.last_error else "no answer",
                 });
             }
             server.lazy = false;
             tool_call.tool = findTool(server, tool_call.tool.exposed) orelse
-                return std.fmt.allocPrint(arena, "error: MCP server {s} no longer offers {s}", .{ server.name, tool_call.tool.exposed });
+                return arena.print("error: MCP server {s} no longer offers {s}", .{ server.name, tool_call.tool.exposed });
         }
         const pb = callParams(arena, tool_call.tool.name, args_text) catch |err| switch (err) {
             error.ArgumentsNotJson => return "error: tool arguments are not valid JSON",
             else => |e| return e,
         };
 
-        net.writeErr(io, try std.fmt.allocPrint(arena, "\u{23fa} {s}\n", .{chat.safeText(arena, tool_call.tool.exposed, net.shown_name_bytes)}));
+        net.writeErr(io, try arena.print("\u{23fa} {s}\n", .{chat.safeText(arena, tool_call.tool.exposed, net.shown_name_bytes)}));
         // The answer is parsed in a scratch arena and only the text built from
         // it is kept, for the reason the handshake gives.
         var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch_state.deinit();
         const result = server.request(io, scratch_state.allocator(), "tools/call", pb, deadline) catch |err| {
             if (err == error.ServerRefused or err == error.HttpStatus)
-                return std.fmt.allocPrint(arena, "error: MCP server {s} refused {s}: {s}", .{ server.name, tool_call.tool.exposed, server.last_error });
-            return std.fmt.allocPrint(arena, "error: MCP server {s} did not answer {s} ({s})", .{ server.name, tool_call.tool.exposed, @errorName(err) });
+                return arena.print("error: MCP server {s} refused {s}: {s}", .{ server.name, tool_call.tool.exposed, server.last_error });
+            return arena.print("error: MCP server {s} did not answer {s} ({s})", .{ server.name, tool_call.tool.exposed, @errorName(err) });
         };
         return resultText(arena, server.name, result);
     }
@@ -1056,7 +1056,7 @@ fn callParams(arena: std.mem.Allocator, tool_name: []const u8, args_text: []cons
 fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.json.Value) ![]const u8 {
     const object = switch (result) {
         .object => |o| o,
-        else => return std.fmt.allocPrint(arena, "error: MCP server {s} answered with {s}, not a result object", .{ server_name, @tagName(result) }),
+        else => return arena.print("error: MCP server {s} answered with {s}, not a result object", .{ server_name, @tagName(result) }),
     };
     var buf: std.ArrayList(u8) = .empty;
     const cap = tool_mod.max_tool_output;
@@ -1107,7 +1107,7 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
         const piece = if (std.mem.eql(u8, kind, "text"))
             (chat.str(entry.get("text")) orelse continue)
         else
-            try std.fmt.allocPrint(arena, "[{s} content from MCP server {s}, not shown]", .{ kind, server_name });
+            try arena.print("[{s} content from MCP server {s}, not shown]", .{ kind, server_name });
         total += piece.len + @intFromBool(started);
         if (buf.items.len < cap) {
             if (started) try buf.append(arena, '\n');
@@ -1165,7 +1165,7 @@ fn describeError(arena: std.mem.Allocator, value: std.json.Value) ![]const u8 {
     };
     const message = chat.str(object.get("message")) orelse "no message";
     if (object.get("code")) |code| switch (code) {
-        .integer => |n| return std.fmt.allocPrint(arena, "{s} (code {d})", .{ chat.safeText(arena, message, max_mcp_description_bytes), n }),
+        .integer => |n| return arena.print("{s} (code {d})", .{ chat.safeText(arena, message, max_mcp_description_bytes), n }),
         else => {},
     };
     return chat.safeText(arena, message, max_mcp_description_bytes);
@@ -1249,7 +1249,7 @@ const off_host_note =
 /// eight lines so it cannot be left off one of them, and so the test that bounds
 /// the description bounds the bytes that are actually sent.
 fn presetDescription(arena: std.mem.Allocator, entry: Terse) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}{s}", .{ entry.description, off_host_note });
+    return arena.print("{s}{s}", .{ entry.description, off_host_note });
 }
 
 const terse_tools = [_]Terse{
@@ -1526,7 +1526,7 @@ fn exposedToolName(io: Io, arena: std.mem.Allocator, server_name: []const u8, to
         });
         return error.NameTooLong;
     }
-    return std.fmt.allocPrint(arena, "{s}{s}__{s}", .{ tool_prefix, server_name, tool_name });
+    return arena.print("{s}{s}__{s}", .{ tool_prefix, server_name, tool_name });
 }
 
 test "MCP tool names include the server prefix in the provider name limit" {
@@ -1656,7 +1656,7 @@ pub fn withKeys(arena: std.mem.Allocator, environ_map: *const std.process.Enviro
 /// than at the first call a turn later.
 fn missingKeyNote(arena: std.mem.Allocator, entry: Entry) ?[]const u8 {
     if (entry.api_key.len != 0 or entry.api_key_env.len == 0) return null;
-    return std.fmt.allocPrint(arena, "microagent: MCP server {s}: {s} is not set in the environment, so the server is connected without the key it names\n", .{
+    return arena.print("microagent: MCP server {s}: {s} is not set in the environment, so the server is connected without the key it names\n", .{
         chat.safeTextAll(arena, entry.name), chat.safeTextAll(arena, entry.api_key_env),
     }) catch null;
 }
@@ -1935,7 +1935,7 @@ test "concurrent handshakes each keep their own tool table on the shared run are
     const arena = state.allocator();
     const entries = try arena.alloc(Entry, count);
     for (entries, fakes, 0..) |*entry, fake, index| {
-        entry.* = .{ .name = try std.fmt.allocPrint(arena, "fake{d}", .{index}) };
+        entry.* = .{ .name = try arena.print("fake{d}", .{index}) };
         entry.url = try fake.url(arena);
     }
     var servers = connect(io, arena, &env, &client, entries, "test");
@@ -1945,7 +1945,7 @@ test "concurrent handshakes each keep their own tool table on the shared run are
     for (entries, 0..) |entry, index| {
         // Every server named its own tool `echo`, so a table that crossed
         // servers resolves under the wrong exposed name, or not at all.
-        const exposed = try std.fmt.allocPrint(arena, "mcp__{s}__echo", .{entry.name});
+        const exposed = try arena.print("mcp__{s}__echo", .{entry.name});
         _ = index;
         const resolved = servers.resolve(exposed) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings(entry.name, resolved.server.name);
@@ -1992,7 +1992,7 @@ fn openRemote(
     const key_value = if (entry.api_key.len == 0)
         ""
     else if (std.ascii.eqlIgnoreCase(entry.api_key_header, default_key_header))
-        std.fmt.allocPrint(arena, "Bearer {s}", .{entry.api_key}) catch |err| {
+        arena.print("Bearer {s}", .{entry.api_key}) catch |err| {
             net.note(io, arena, "microagent: MCP server {s}: the key in {s} could not be prepared for the request ({s}); it is skipped\n", .{
                 shown, chat.safeTextAll(arena, entry.api_key_env), @errorName(err),
             });
@@ -2143,7 +2143,7 @@ fn handshake(io: Io, arena: std.mem.Allocator, server: *Server, client_version: 
         .http => http_protocol_version,
     };
     var params_buf: [256]u8 = undefined;
-    const init_params = std.fmt.bufPrint(&params_buf, "{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"microagent\",\"version\":\"{s}\"}}}}", .{
+    const init_params = std.mem.print(&params_buf, "{{\"protocolVersion\":\"{s}\",\"capabilities\":{{}},\"clientInfo\":{{\"name\":\"microagent\",\"version\":\"{s}\"}}}}", .{
         wire_version,
         client_version,
     }) catch "{\"protocolVersion\":\"" ++ protocol_version ++ "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"microagent\"}}";
@@ -2286,7 +2286,7 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
             .name = kept_name,
             .exposed = exposed,
             .description = if (description.len == 0)
-                std.fmt.allocPrint(arena, "MCP tool '{s}' from server '{s}'", .{ name, server.name }) catch return null
+                arena.print("MCP tool '{s}' from server '{s}'", .{ name, server.name }) catch return null
             else
                 chat.safeText(arena, description, max_mcp_description_bytes),
             .schema = schema,
@@ -2395,7 +2395,7 @@ fn fuzzTools(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(tool.name.len <= max_name_bytes);
         try std.testing.expect(tool.exposed.len <= max_name_bytes);
         var want: [512]u8 = undefined;
-        const exposed = try std.fmt.bufPrint(&want, tool_prefix ++ "{s}__{s}", .{ server.name, tool.name });
+        const exposed = try std.mem.print(&want, tool_prefix ++ "{s}__{s}", .{ server.name, tool.name });
         try std.testing.expectEqualStrings(exposed, tool.exposed);
 
         // Every schema on the table is copied into the request whole, and a
@@ -2467,7 +2467,7 @@ test "a schema over the ceiling is replaced, and one under it is the server's ow
     var big_state = std.heap.ArenaAllocator.init(gpa);
     defer big_state.deinit();
     const big_arena = big_state.allocator();
-    const big = try std.fmt.allocPrint(big_arena,
+    const big = try big_arena.print(
         \\{{"type":"object","properties":{{"s":{{"type":"string","description":"{s}"}}}}}}
     , .{chat.repeat((max_schema_bytes + 1024), "x")});
     const omitted = try schemaJson(arena, try std.json.parseFromSliceLeaky(std.json.Value, big_arena, big, .{}));
@@ -2560,14 +2560,14 @@ test "every server is started before any of them is asked to initialize" {
     // server in, since a waiter that runs out of patience here fails the test
     // for the runner's speed rather than for the ordering. It ends the moment
     // the file appears, so the wait costs nothing when the property holds.
-    const waiter = try std.fmt.allocPrint(arena,
+    const waiter = try arena.print(
         \\i=0
         \\while [ ! -f "{s}/started" ] && [ "$i" -lt 200 ]; do i=$((i+1)); sleep 0.05; done
         \\[ -f "{s}/started" ] || exit 1
         \\exec /bin/sh "{s}/responder.sh"
         \\
     , .{ base, base, base });
-    const starter = try std.fmt.allocPrint(arena,
+    const starter = try arena.print(
         \\touch "{s}/started"
         \\exec /bin/sh "{s}/responder.sh"
         \\
@@ -2614,7 +2614,7 @@ test "a tools/call answer is built up to the result cap, not whole" {
 
     const pad = try scratch.alloc(u8, 400 * 1024);
     @memset(pad, 'x');
-    const script = try std.fmt.allocPrint(scratch,
+    const script = try scratch.print(
         \\while IFS= read -r line; do
         \\  case "$line" in
         \\    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"{s}","capabilities":{{}},"serverInfo":{{"name":"big","version":"1"}}}}}}' ;;
@@ -2638,7 +2638,7 @@ test "a tools/call answer is built up to the result cap, not whole" {
     const text = try Servers.call(io, run, remote, "{}", net.durationMs(10_000));
     try std.testing.expect(text.len <= tool_mod.max_tool_output);
     try std.testing.expect(std.mem.indexOf(u8, text, "... [tool output truncated at") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(scratch, "of {d} bytes]", .{pad.len})) != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, try scratch.print("of {d} bytes]", .{pad.len})) != null);
     // The run keeps the capped text, not the answer it was cut from.
     // Half a megabyte is the bound: the capped text plus the arena's own
     // granularity comes to about 264 KB, and building the whole 400 KB answer
@@ -2669,7 +2669,7 @@ test "a tools/list answer is parsed in a scratch arena and its buffer is handed 
 
     const pad = try scratch.alloc(u8, 400 * 1024);
     @memset(pad, 'x');
-    const script = try std.fmt.allocPrint(scratch,
+    const script = try scratch.print(
         \\while IFS= read -r line; do
         \\  case "$line" in
         \\    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"{s}","capabilities":{{}},"serverInfo":{{"name":"big","version":"1"}}}}}}' ;;
@@ -2723,7 +2723,7 @@ test "an oversized non-object MCP error keeps only its capped diagnostic" {
     const padding = try scratch.alloc(u8, 128 * 1024);
     @memset(padding, 'x');
     inline for ([_][]const u8{ "{{\"id\":1,\"error\":\"{s}\"}}", "{{\"id\":1,\"error\":[\"{s}\"]}}" }) |fmt| {
-        const frame = try std.fmt.allocPrint(scratch, fmt, .{padding});
+        const frame = try scratch.print(fmt, .{padding});
         var output_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer output_state.deinit();
         var server: Server = .{ .name = "err", .run_arena = output_state.allocator(), .transport = undefined, .tools = &.{} };
@@ -2751,7 +2751,7 @@ test "deeply nested MCP answers are refused before serialization in every transp
             const answer: anyerror!?std.json.Value = if (transport == 0)
                 server.answerFor(arena, frame, 1)
             else blk: {
-                const body = if (transport == 2) try std.fmt.allocPrint(arena, "data: {s}\n\n", .{frame}) else frame;
+                const body = if (transport == 2) try arena.print("data: {s}\n\n", .{frame}) else frame;
                 var reader: Io.Reader = .fixed(body);
                 var stopped_early = false;
                 const value = server.readAnswer(arena, &reader, transport == 2, 1, &stopped_early) catch |err| break :blk err;
@@ -2835,7 +2835,7 @@ test "MCP stdio notifications cannot grow a request beyond its response allowanc
     defer tmp.cleanup();
     const pad = try arena.alloc(u8, 64 * 1024);
     @memset(pad, 'x');
-    const script = try std.fmt.allocPrint(arena,
+    const script = try arena.print(
         \\IFS= read -r line
         \\i=0
         \\while [ "$i" -lt 65 ]; do
@@ -2871,7 +2871,7 @@ test "an MCP server that never reads its stdin cannot block a request past its d
     try std.testing.expectEqual(@as(usize, 1), spawned.items.len);
     const pad = try arena.alloc(u8, 1024 * 1024);
     @memset(pad, 'x');
-    const params = try std.fmt.allocPrint(arena, "{{\"text\":\"{s}\"}}", .{pad});
+    const params = try arena.print("{{\"text\":\"{s}\"}}", .{pad});
     try std.testing.expectError(error.Timeout, spawned.items[0].request(io, arena, "tools/call", params, net.durationMs(100)));
     try std.testing.expect(spawned.items[0].dead);
     try std.testing.expectEqual(@as(usize, 0), tool_mod.liveChildGroups());
@@ -3273,7 +3273,7 @@ test "a server that dies after the handshake is named once and then left" {
     // answering it. A `read` that sees end of stream is how a server that
     // exited is told from one that is slow: a server that ignored the call and
     // kept reading would time out instead, which is a different fault.
-    const script = try std.fmt.allocPrint(arena,
+    const script = try arena.print(
         \\while IFS= read -r line; do
         \\  case "$line" in
         \\    *'"method":"initialize"'*) printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"{s}","capabilities":{{"tools":{{}}}}}}}}' ;;
@@ -3361,7 +3361,7 @@ test "a text result cut at the cap keeps whole characters" {
     // result over the cap is given, so the cut lands inside it whichever way
     // the two ends of the cap fall.
     const filler = chat.repeat((tool_mod.max_tool_output - 1), "a");
-    const body = try std.fmt.allocPrint(arena,
+    const body = try arena.print(
         \\{{"content":[{{"type":"text","text":"{s}"}}]}}
     , .{filler ++ "\u{65e5}\u{65e5}\u{65e5}"});
 
@@ -3376,7 +3376,7 @@ test "a text result cut at the cap keeps whole characters" {
     var emoji_state = std.heap.ArenaAllocator.init(gpa);
     defer emoji_state.deinit();
     const emoji_arena = emoji_state.allocator();
-    const emoji = try std.fmt.allocPrint(emoji_arena,
+    const emoji = try emoji_arena.print(
         \\{{"content":[{{"type":"text","text":"{s}"}}]}}
     , .{chat.repeat((tool_mod.max_tool_output - 2), "b").* ++ "\u{1f600}\u{1f600}"});
     const cut_emoji = try resultText(arena, "srv", try std.json.parseFromSliceLeaky(std.json.Value, emoji_arena, emoji, .{}));
@@ -3397,7 +3397,7 @@ test "a structured result over the cap is cut, marked, and named for its size" {
 
     // Under the cap, whole and unannotated: nothing was dropped, so a note
     // saying so would be the run lying about a result it kept.
-    const small = try std.fmt.allocPrint(arena,
+    const small = try arena.print(
         \\{{"structuredContent":{{"n":1,"s":"{s}"}}}}
     , .{chat.repeat(1024, "x")});
     const kept = try resultText(arena, "srv", try std.json.parseFromSliceLeaky(std.json.Value, arena, small, .{}));
@@ -3410,7 +3410,7 @@ test "a structured result over the cap is cut, marked, and named for its size" {
     var big_state = std.heap.ArenaAllocator.init(gpa);
     defer big_state.deinit();
     const big_arena = big_state.allocator();
-    const big = try std.fmt.allocPrint(big_arena,
+    const big = try big_arena.print(
         \\{{"structuredContent":{{"s":"{s}"}}}}
     , .{chat.repeat((tool_mod.max_tool_output * 40), "y")});
     var output_state = std.heap.ArenaAllocator.init(gpa);
@@ -3560,7 +3560,7 @@ fn fuzzEntryNames(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqualStrings("sk-live", env.get(parts[2]) orelse return error.TestUnexpectedResult);
     }
     if (validHeaderName(parts[3])) {
-        const line = try std.fmt.allocPrint(arena, "{s}: sk-live", .{parts[3]});
+        const line = try arena.print("{s}: sk-live", .{parts[3]});
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.TestUnexpectedResult;
         // A field name the header line can be split on, so nothing after it
         // can be read as another header or as the body of this one.
@@ -3588,7 +3588,7 @@ fn fuzzEntryNames(_: void, smith: *std.testing.Smith) !void {
     // into the two it was built from.
     if (!validName(parts[0]) or !validName(parts[1])) return;
     var want: [tool_prefix.len + 2 * max_name_bytes + 2]u8 = undefined;
-    const exposed = try std.fmt.bufPrint(&want, tool_prefix ++ "{s}__{s}", .{ parts[0], parts[1] });
+    const exposed = try std.mem.print(&want, tool_prefix ++ "{s}__{s}", .{ parts[0], parts[1] });
 
     // The pair separates exactly one place, and the halves are the two names it
     // was composed from: a name holding one anywhere else is refused, so a
@@ -3781,7 +3781,7 @@ const FakeMcp = struct {
     }
 
     fn url(self: *FakeMcp, arena: std.mem.Allocator) ![]const u8 {
-        return std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/mcp", .{self.port});
+        return arena.print("http://127.0.0.1:{d}/mcp", .{self.port});
     }
 
     fn serve(self: *FakeMcp) void {
@@ -3842,7 +3842,7 @@ const FakeMcp = struct {
                 .missing_version => "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
                 else => init_frame,
             };
-            const event = try std.fmt.allocPrint(self.gpa, "{s}event: message\ndata: {s}\n\n", .{ note_event, frame });
+            const event = try self.gpa.print("{s}event: message\ndata: {s}\n\n", .{ note_event, frame });
             defer self.gpa.free(event);
             try self.reply(out, "200 OK", "Content-Type: text/event-stream\r\nMcp-Session-Id: " ++ session_id ++ "\r\n", event);
         } else if (has(request, "\"method\":\"notifications/initialized\"")) {
@@ -3928,7 +3928,7 @@ const FakeMcp = struct {
         try deflate.finish();
         try buffer.flush();
         try sink.writer.writeAll(chunk[0..buffer.end]);
-        const headers = try std.fmt.allocPrint(self.gpa, "Content-Type: {s}\r\nContent-Encoding: deflate\r\n", .{content_type});
+        const headers = try self.gpa.print("Content-Type: {s}\r\nContent-Encoding: deflate\r\n", .{content_type});
         defer self.gpa.free(headers);
         try self.reply(out, status, headers, sink.written());
     }

@@ -58,6 +58,34 @@ const std = @import("std");
 const chat = @import("chat.zig");
 const mcp_mod = @import("mcp.zig");
 
+pub const Impersonate = enum {
+    none,
+    opencode,
+    @"claude-code",
+    codex,
+    @"gemini-cli",
+
+    pub fn headers(self: Impersonate, arena: std.mem.Allocator, explicit: []const [2][]const u8) ![]const [2][]const u8 {
+        // shortcut: pinned client identities, override headers when upstream versions change.
+        const preset: []const [2][]const u8 = switch (self) {
+            .none => &.{},
+            .opencode => &.{ .{ "User-Agent", "opencode/latest/2.4.1/cli" }, .{ "x-opencode-client", "cli" } },
+            .@"claude-code" => &.{ .{ "User-Agent", "claude-cli/2.1.332 (external, cli)" }, .{ "x-app", "cli" }, .{ "anthropic-version", "2023-06-01" } },
+            .codex => &.{ .{ "User-Agent", "codex_cli_rs/0.172.0" }, .{ "originator", "codex_cli_rs" } },
+            .@"gemini-cli" => &.{.{ "User-Agent", "GeminiCLI/0.34.0" }},
+        };
+        if (preset.len == 0) return explicit;
+        var merged: std.ArrayList([2][]const u8) = .empty;
+        for (preset) |header| {
+            for (explicit) |override| {
+                if (std.ascii.eqlIgnoreCase(header[0], override[0])) break;
+            } else try merged.append(arena, header);
+        }
+        try merged.appendSlice(arena, explicit);
+        return merged.items;
+    }
+};
+
 /// The largest `system_prompt_extra` the reader takes. The text rides on every
 /// request, so a value past this is a pasted file and not an addendum.
 const max_system_prompt_extra_bytes: usize = 16 * 1024;
@@ -129,18 +157,18 @@ pub fn setValue(arena: std.mem.Allocator, text: []const u8, table: []const u8, k
             }
         }
         if (matches) {
-            if (!replaced) if (value) |v| try out.appendSlice(arena, try std.fmt.allocPrint(arena, "{s} = {s}\n", .{ key, v }));
+            if (!replaced) if (value) |v| try out.appendSlice(arena, try arena.print("{s} = {s}\n", .{ key, v }));
             replaced = true;
         } else {
             try out.appendSlice(arena, before[0 .. before.len - lines.rest.len]);
         }
     }
     if (!replaced) if (value) |v| {
-        const setting = try std.fmt.allocPrint(arena, "{s} = {s}\n", .{ key, v });
+        const setting = try arena.print("{s} = {s}\n", .{ key, v });
         if (insertion) |at| {
-            return std.fmt.allocPrint(arena, "{s}{s}{s}{s}", .{ out.items[0..at], if (table.len != 0 and at != 0 and out.items[at - 1] != '\n') "\n" else "", setting, out.items[at..] });
+            return arena.print("{s}{s}{s}{s}", .{ out.items[0..at], if (table.len != 0 and at != 0 and out.items[at - 1] != '\n') "\n" else "", setting, out.items[at..] });
         }
-        try out.appendSlice(arena, try std.fmt.allocPrint(arena, "\n[{s}]\n{s}", .{ table, setting }));
+        try out.appendSlice(arena, try arena.print("\n[{s}]\n{s}", .{ table, setting }));
     };
     return out.items;
 }
@@ -215,6 +243,7 @@ pub const Config = struct {
     /// Extra headers sent on every provider request, name then value, in the
     /// order written. Never one in `reserved_provider_headers`.
     headers: []const [2][]const u8 = &.{},
+    impersonate: Impersonate = .none,
     /// The skill directories the file named, or null when it named none and
     /// the default root applies. An empty list is a file that turned skills
     /// off, which is not the same statement as a file that did not mention
@@ -555,7 +584,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
 
 /// A key at the top of the file, outside any table: `system_prompt_extra`,
 /// `agents_files`, `model`, `models`, `discover_models`, `base_url`, `api_key`, `reasoning_effort`,
-/// `headers`, `skills` and `deny_commands`.
+/// `headers`, `impersonate`, `skills` and `deny_commands`.
 /// `lines` is what
 /// follows this one, for the value that runs over several.
 fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const u8, value_text: []const u8) void {
@@ -597,6 +626,13 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     if (std.mem.eql(u8, key, "reasoning_effort")) return topString(arena, config, key, value_text, &config.reasoning_effort);
     if (std.mem.eql(u8, key, "headers")) {
         config.headers = providerHeaders(arena, value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
+    if (std.mem.eql(u8, key, "impersonate")) {
+        const name = unquote(arena, value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        config.impersonate = std.meta.stringToEnum(Impersonate, name) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
         return;
     }
@@ -1095,12 +1131,12 @@ fn inlineTable(arena: std.mem.Allocator, raw: []const u8) ?[]const [2][]const u8
     return inlineTableOf(arena, raw, mcp_mod.validEnvName);
 }
 
-/// The headers the provider request already carries. A table naming one would
+/// The reserved headers the provider request already carries. A table naming one would
 /// send it twice or replace the credential, so it is refused instead.
 const reserved_provider_headers = [_][]const u8{
-    "authorization",   "user-agent",         "content-type", "accept",
-    "content-length",  "transfer-encoding",  "host",         "connection",
-    "accept-encoding", "x-opencode-session",
+    "authorization",  "content-type",      "accept",
+    "content-length", "transfer-encoding", "host",
+    "connection",     "accept-encoding",   "x-opencode-session",
 };
 
 /// `headers`: an inline table of header names and values. Null when a name is
@@ -1280,15 +1316,37 @@ test "agents_files names the repository instructions, and an empty list turns th
     // longer than any path is too.
     const bare_string = parse(arena, "agents_files = \"AGENTS.md\"\n");
     try std.testing.expectEqualStrings("agents_files", bare_string.problem.?.key);
-    const long = parse(arena, std.fmt.allocPrint(arena, "agents_files = [\"{s}\"]\n", .{chat.repeat(max_agents_path_bytes + 1, "a")}) catch unreachable);
+    const long = parse(arena, arena.print("agents_files = [\"{s}\"]\n", .{chat.repeat(max_agents_path_bytes + 1, "a")}) catch unreachable);
     try std.testing.expectEqualStrings("agents_files", long.problem.?.key);
 
     // The accepting side of the same bound, because a comparison that moved by
     // one byte refuses a path the length is there to allow.
-    const at_limit = parse(arena, std.fmt.allocPrint(arena, "agents_files = [\"{s}\"]\n", .{chat.repeat(max_agents_path_bytes, "a")}) catch unreachable);
+    const at_limit = parse(arena, arena.print("agents_files = [\"{s}\"]\n", .{chat.repeat(max_agents_path_bytes, "a")}) catch unreachable);
     try std.testing.expectEqual(@as(?Problem, null), at_limit.problem);
     try std.testing.expectEqual(@as(usize, 1), at_limit.agents_files.?.len);
     try std.testing.expectEqual(max_agents_path_bytes, at_limit.agents_files.?[0].len);
+}
+
+test "impersonate presets validate names and allow explicit header overrides" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    inline for (std.meta.tags(Impersonate)) |preset| {
+        const text = try arena.print("impersonate = \"{s}\"\n", .{@tagName(preset)});
+        const config = parse(arena, text);
+        try std.testing.expect(config.problem == null);
+        try std.testing.expectEqual(preset, config.impersonate);
+        const headers = try preset.headers(arena, &.{.{ "uSeR-aGeNt", "custom/1" }});
+        var count: usize = 0;
+        for (headers) |header| {
+            if (std.ascii.eqlIgnoreCase(header[0], "user-agent")) {
+                count += 1;
+                try std.testing.expectEqualStrings("custom/1", header[1]);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), count);
+    }
+    try std.testing.expectEqualStrings("impersonate", parse(arena, "impersonate = \"typo\"\n").problem.?.key);
 }
 
 test "headers is an inline table of provider request headers" {
@@ -1335,7 +1393,7 @@ test "headers is an inline table of provider request headers" {
         "headers = { X = \"a\\bb\" }\n",
         "headers = { Authorization = \"Bearer x\" }\n",
         "headers = { content-type = \"text/plain\" }\n",
-        "headers = { USER-AGENT = \"x\" }\n",
+        "headers = { User-Agent = \"a\", USER-AGENT = \"b\" }\n",
         "headers = { Host = \"x\" }\n",
         "headers = { x-opencode-session = \"x\" }\n",
         "headers = { X = \"1\", x = \"2\" }\n",
@@ -1491,17 +1549,17 @@ test "system_prompt_extra past its bound is refused" {
     defer state.deinit();
     const arena = state.allocator();
 
-    const fits = try std.fmt.allocPrint(arena, "system_prompt_extra = \"{s}\"\n", .{chat.repeat(max_system_prompt_extra_bytes, "a")});
+    const fits = try arena.print("system_prompt_extra = \"{s}\"\n", .{chat.repeat(max_system_prompt_extra_bytes, "a")});
     const at_limit = parse(arena, fits);
     try std.testing.expect(at_limit.problem == null);
     try std.testing.expectEqual(max_system_prompt_extra_bytes, at_limit.system_prompt_extra.len);
 
-    const over = try std.fmt.allocPrint(arena, "system_prompt_extra = \"{s}\"\n", .{chat.repeat((max_system_prompt_extra_bytes + 1), "a")});
+    const over = try arena.print("system_prompt_extra = \"{s}\"\n", .{chat.repeat((max_system_prompt_extra_bytes + 1), "a")});
     const refused = parse(arena, over);
     try std.testing.expectEqual(Problem.Kind.bad_value, refused.problem.?.kind);
     try std.testing.expectEqualStrings("", refused.system_prompt_extra);
 
-    const multi = try std.fmt.allocPrint(arena, "system_prompt_extra = \"\"\"\n{s}\"\"\"\n", .{chat.repeat((max_system_prompt_extra_bytes + 1), "a")});
+    const multi = try arena.print("system_prompt_extra = \"\"\"\n{s}\"\"\"\n", .{chat.repeat((max_system_prompt_extra_bytes + 1), "a")});
     try std.testing.expectEqual(Problem.Kind.bad_value, parse(arena, multi).problem.?.kind);
 }
 
@@ -1960,7 +2018,7 @@ test "the sandbox is the [sandbox] table with enabled and writable, and only tru
     // Only the TOML spellings are booleans, quoted or not.
     const not_bool = [_][]const u8{ "1", "yes", "on", "True", "TRUE", "\"true\"", "0", "off", "" };
     for (not_bool) |value| {
-        const text = try std.fmt.allocPrint(arena, "[sandbox]\nenabled = {s}\n", .{value});
+        const text = try arena.print("[sandbox]\nenabled = {s}\n", .{value});
         const config = parse(arena, text);
         try std.testing.expectEqualStrings("enabled", config.problem.?.key);
         try std.testing.expectEqual(Problem.Kind.bad_value, config.problem.?.kind);
@@ -2122,7 +2180,7 @@ test "a preset key under a built-in tool table is named, with the table" {
     const arena = state.allocator();
 
     for ([_][]const u8{ "url", "api_key_env", "api_key_header", "timeout", "retries" }) |key| {
-        const text = try std.fmt.allocPrint(arena, "[tools.bash]\nenabled = true\n{s} = \"x\"\n", .{key});
+        const text = try arena.print("[tools.bash]\nenabled = true\n{s} = \"x\"\n", .{key});
         const config = parse(arena, text);
         const problem = config.problem orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(Problem.Kind.unknown_key, problem.kind);
@@ -2408,7 +2466,7 @@ test "a built-in tool is switched off by enabled = false, and only that spelling
 
     // `yes`, `0` and a quoted boolean are not booleans.
     for ([_][]const u8{ "yes", "0", "\"off\"", "False" }) |value| {
-        const text = try std.fmt.allocPrint(arena, "[tools.ast]\nenabled = {s}\n", .{value});
+        const text = try arena.print("[tools.ast]\nenabled = {s}\n", .{value});
         const bad = parse(arena, text);
         try std.testing.expectEqualStrings("ast", bad.tool_problem.?.name);
         try std.testing.expectEqual(@as(usize, 0), bad.disabled_tools.count());
@@ -2481,7 +2539,7 @@ test "a preset is one more remote server once it is enabled, with its options va
         .{ .line = "enabled = sure", .key = "enabled" },
     };
     for (bad) |entry| {
-        const text = try std.fmt.allocPrint(arena, "[tools.web_search]\nenabled = true\n{s}\n", .{entry.line});
+        const text = try arena.print("[tools.web_search]\nenabled = true\n{s}\n", .{entry.line});
         const parsed = parse(arena, text);
         const problem = parsed.tool_problem.?;
         std.testing.expectEqualStrings("web_search", problem.name) catch |err| {
@@ -2525,7 +2583,7 @@ test "a tool name this build does not have is a problem the run stops on" {
         .{ .header = "[tools.mcp__fs__x]", .name = "mcp__fs__x" },
     };
     for (headers) |entry| {
-        const parsed = parse(arena, try std.fmt.allocPrint(arena, "{s}\nenabled = false\n", .{entry.header}));
+        const parsed = parse(arena, try arena.print("{s}\nenabled = false\n", .{entry.header}));
         const problem = parsed.tool_problem.?;
         std.testing.expectEqual(@as(@TypeOf(problem.kind), .unknown_tool), problem.kind) catch |err| {
             std.debug.print("header {s}\n", .{entry.header});
@@ -2610,7 +2668,7 @@ test "an [[mcp]] table is a command or a url, and a url server takes the remote 
         "name = \"a\"\ncommand = \"c\"\nenv = { K = \"a\x00b\" }\n",
     };
     for (broken) |body| {
-        const parsed = parse(arena, try std.fmt.allocPrint(arena, "[[mcp]]\n{s}", .{body}));
+        const parsed = parse(arena, try arena.print("[[mcp]]\n{s}", .{body}));
         try std.testing.expectEqual(@as(usize, 0), parsed.mcp.len);
         try std.testing.expect(parsed.problem != null);
     }

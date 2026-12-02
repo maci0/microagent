@@ -159,7 +159,7 @@ fn elideToolResults(
         };
         if (text.len <= threshold) continue;
         if (isElisionMarker(text)) continue;
-        const marker = try std.fmt.allocPrint(arena, elision_marker, .{text.len});
+        const marker = try arena.print(elision_marker, .{text.len});
         // A marker that is not shorter than the result it replaces saves
         // nothing, and the subtraction below wraps a usize rather than
         // undercounts when it is longer. The second pass asks for results down
@@ -535,7 +535,7 @@ test "a result that reads like a marker is elided rather than skipped" {
         try elideToolResults(arena, parsed.value.array, min_elided_bytes, std.math.maxInt(usize)) > 0,
     );
     try std.testing.expectEqualStrings(
-        try std.fmt.allocPrint(arena, elision_marker, .{blob.len}),
+        try arena.print(elision_marker, .{blob.len}),
         parsed.value.array.items[2].object.get("content").?.string,
     );
 }
@@ -614,7 +614,7 @@ test "the system prompt explains the marker compaction writes" {
     // than in a run. The prompt quotes the shape rather than a filled-in count,
     // so the part it shares with the format is everything before the number.
     const head = elision_marker[0..std.mem.indexOf(u8, elision_marker, "{d}").?];
-    const quoted = try std.fmt.allocPrint(std.testing.allocator, "{s}N bytes]", .{head});
+    const quoted = try std.testing.allocator.print("{s}N bytes]", .{head});
     defer std.testing.allocator.free(quoted);
     try std.testing.expect(std.mem.indexOf(u8, system_prompt, quoted) != null);
     // And the two things the model has to do about it, which a marker alone
@@ -908,7 +908,7 @@ fn fuzzBody(_: void, smith: *std.testing.Smith) !void {
     // What the request builder closes and sends. A body that is not a JSON
     // array is a turn the provider rejects, and the run cannot tell a model
     // that answered badly from one that was never asked.
-    const closed = try std.fmt.allocPrint(arena, "{s}]", .{msgs.items});
+    const closed = try arena.print("{s}]", .{msgs.items});
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, closed, .{});
     const array = parsed.value.array;
     try std.testing.expectEqual(@as(usize, 4 + count), array.items.len);
@@ -940,7 +940,7 @@ fn fuzzBody(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqualStrings("tool", text_.role);
         try sameText(text, text_.content);
         var id_buf: [64]u8 = undefined;
-        const want = try std.fmt.bufPrint(&id_buf, "call_{d}", .{i});
+        const want = try std.mem.print(&id_buf, "call_{d}", .{i});
         try std.testing.expectEqualStrings(want, idOf(array.items[3 + i]) orelse return error.TestUnexpectedResult);
     }
 
@@ -1025,7 +1025,7 @@ fn fuzzElide(_: void, smith: *std.testing.Smith) !void {
     defer state.deinit();
     const arena = state.allocator();
 
-    const closed = try std.fmt.allocPrint(arena, "{s}]", .{msgs.items});
+    const closed = try arena.print("{s}]", .{msgs.items});
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, closed, .{});
     const array = parsed.value.array;
     var widest: usize = 0;
@@ -1056,7 +1056,7 @@ fn fuzzElide(_: void, smith: *std.testing.Smith) !void {
             try std.testing.expectEqualStrings("tool", now.role);
             try std.testing.expectEqualStrings(was.role, now.role);
             try std.testing.expectEqualStrings(
-                try std.fmt.allocPrint(arena, elision_marker, .{was.content.len}),
+                try arena.print(elision_marker, .{was.content.len}),
                 now.content,
             );
             try std.testing.expect(now.content.len < was.content.len);

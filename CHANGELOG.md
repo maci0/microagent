@@ -14,6 +14,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- Configure provider client identities with `impersonate` and override the
+  `User-Agent` header. Explicit headers take precedence over preset headers.
+
+### Changed
+
+- Require Zig 0.17.1 for builds, CI, and releases. Use the current formatting,
+  target, and build APIs, and track the files that the tests read at runtime.
+
 ## [0.25.0] - 2026-11-13
 
 ### Changed

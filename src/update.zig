@@ -104,7 +104,7 @@ fn compareVersions(running: []const u8, tag: []const u8) std.math.Order {
 /// other systems carry no abi.
 fn assetName(arena: std.mem.Allocator, tag: []const u8, arch: std.Target.Cpu.Arch, os: std.Target.Os.Tag) ![]const u8 {
     const abi = if (os == .linux) "-musl" else "";
-    return std.fmt.allocPrint(arena, tool_name ++ "-{s}-{t}-{t}{s}", .{ tag, arch, os, abi });
+    return arena.print(tool_name ++ "-{s}-{t}-{t}{s}", .{ tag, arch, os, abi });
 }
 
 fn hostTrusted(host: []const u8) bool {
@@ -152,7 +152,7 @@ fn githubBearer(arena: std.mem.Allocator, env: *std.process.Environ.Map) (std.me
     // that line and the rest of the value is a header of the environment's own
     // making. The API key and the MCP key are both held to this rule.
     if (net.hasHeaderControlBytes(tok)) return null;
-    return try std.fmt.allocPrint(arena, "Bearer {s}", .{tok});
+    return try arena.print("Bearer {s}", .{tok});
 }
 
 /// The bearer only for api.github.com; the public asset hosts never see it.
@@ -253,14 +253,14 @@ const Capped = struct {
 
 fn say(io: std.Io, comptime fmt: []const u8, args: anytype) void {
     var buf: [line_bytes]u8 = undefined;
-    net.writeErr(io, std.fmt.bufPrint(&buf, fmt ++ "\n", args) catch "microagent update: message too long\n");
+    net.writeErr(io, std.mem.print(&buf, fmt ++ "\n", args) catch "microagent update: message too long\n");
 }
 
 fn fail(io: std.Io, comptime fmt: []const u8, args: anytype) u8 {
     say(io, "microagent update: " ++ fmt, args);
     if (clispec.json_mode) {
         var buf: [line_bytes]u8 = undefined;
-        const msg = std.fmt.bufPrint(&buf, fmt, args) catch "update failed";
+        const msg = std.mem.print(&buf, fmt, args) catch "update failed";
         clispec.writeError(io, "failure", msg, "");
     }
     return 1;
@@ -647,8 +647,8 @@ const known_words = [_][]const u8{ "--check", "-c", "--help", "-h", "--version",
 fn unknownArgument(arena: std.mem.Allocator, arg: []const u8) []const u8 {
     const shown = quoteUntrusted(arena, arg);
     const near = net.nearestFlag(shown, &known_words) orelse
-        return std.fmt.allocPrint(arena, "unknown argument '{s}'", .{shown}) catch "unknown argument";
-    return std.fmt.allocPrint(arena, "unknown argument '{s}'; did you mean {s}?", .{ shown, near }) catch "unknown argument";
+        return arena.print("unknown argument '{s}'", .{shown}) catch "unknown argument";
+    return arena.print("unknown argument '{s}'; did you mean {s}?", .{ shown, near }) catch "unknown argument";
 }
 
 /// The subcommand's usage text on stdout, for `microagent update --help` and
@@ -768,9 +768,9 @@ pub fn run(
         return 0;
     }
 
-    const asset_name = assetName(arena, rel.tag, builtin.cpu.arch, builtin.os.tag) catch
+    const asset_name = assetName(arena, rel.tag, builtin.target.cpu.arch, builtin.target.os.tag) catch
         return fail(io, "out of memory", .{});
-    const side_name = std.fmt.allocPrint(arena, "{s}.sha256", .{asset_name}) catch
+    const side_name = arena.print("{s}.sha256", .{asset_name}) catch
         return fail(io, "out of memory", .{});
     const shown_asset = quoteUntrusted(arena, asset_name);
 
@@ -782,7 +782,7 @@ pub fn run(
         return fail(io, "refusing to install unverified binary", .{});
 
     // The small sidecar first: a release without a usable one costs no asset download.
-    const side_what = std.fmt.allocPrint(arena, "the checksum sidecar for {s}", .{shown_asset}) catch
+    const side_what = arena.print("the checksum sidecar for {s}", .{shown_asset}) catch
         return fail(io, "out of memory", .{});
     const sidecar = fetch(io, &client, arena, side_what, side_url, bearer, max_sidecar_bytes) orelse return 1;
     const asset = fetch(io, &client, gpa, shown_asset, asset_url, bearer, max_asset_bytes) orelse return 1;
@@ -806,7 +806,7 @@ pub fn run(
             .path = exe,
         }) catch |err| return fail(io, "{s} was installed, but the status could not be written to stdout ({s})", .{ shown_exe, @errorName(err) });
     } else {
-        const line = std.fmt.allocPrint(arena, "Installed {s} to {s}", .{ tag, shown_exe }) catch
+        const line = arena.print("Installed {s} to {s}", .{ tag, shown_exe }) catch
             return fail(io, "{s} was installed", .{shown_exe});
         writeLine(io, arena, line) catch |err|
             return fail(io, "{s} was installed, but the install line could not be written to stdout ({s})", .{ shown_exe, @errorName(err) });
@@ -815,7 +815,7 @@ pub fn run(
 }
 
 fn writeLine(io: std.Io, arena: std.mem.Allocator, line: []const u8) !void {
-    try net.writeOut(io, try std.fmt.allocPrint(arena, "{s}\n", .{line}));
+    try net.writeOut(io, try arena.print("{s}\n", .{line}));
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -897,9 +897,9 @@ test "update: only a github host is fetched from, however the url spells it" {
     @memset(host[0 .. max_host_len - suffix.len], 'a');
     @memcpy(host[max_host_len - suffix.len .. max_host_len], suffix);
     var url_buf: [max_host_len + 16]u8 = undefined;
-    try std.testing.expect(trustedGithubUrl(try std.fmt.bufPrint(&url_buf, "https://{s}/x", .{host[0..max_host_len]})));
+    try std.testing.expect(trustedGithubUrl(try std.mem.print(&url_buf, "https://{s}/x", .{host[0..max_host_len]})));
     host[max_host_len] = 'a';
-    try std.testing.expect(!trustedGithubUrl(try std.fmt.bufPrint(&url_buf, "https://{s}/x", .{host[0 .. max_host_len + 1]})));
+    try std.testing.expect(!trustedGithubUrl(try std.mem.print(&url_buf, "https://{s}/x", .{host[0 .. max_host_len + 1]})));
 }
 
 // The trailing labels of a host, read one at a time rather than matched as a
@@ -1342,7 +1342,7 @@ fn fuzzVersion(_: void, smith: *std.testing.Smith) !void {
     // And a pre-release sorts below the final build carrying the same triple.
     if (a.prerelease) {
         var buf: [64]u8 = undefined;
-        const final = try std.fmt.bufPrint(&buf, "{d}.{d}.{d}", .{ a.triple[0], a.triple[1], a.triple[2] });
+        const final = try std.mem.print(&buf, "{d}.{d}.{d}", .{ a.triple[0], a.triple[1], a.triple[2] });
         try std.testing.expectEqual(std.math.Order.lt, compareVersions(running, final));
     }
     // A `+build` suffix is not a pre-release, so a build tagged with one is the
@@ -1704,7 +1704,7 @@ test "update: a refusal that names a wait is spent on that wait" {
     var head_buf: [160]u8 = undefined;
     for ([_]i64{ -60, -1, 0 }) |spent| {
         const written = try net.writeHttpDate(now + spent, &date_buf);
-        const spent_head = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 429 Too Many Requests\r\nretry-after: {s}\r\n\r\n", .{written});
+        const spent_head = try std.mem.print(&head_buf, "HTTP/1.1 429 Too Many Requests\r\nretry-after: {s}\r\n\r\n", .{written});
         const spent_wait = net.retryAfterMs(spent_head, now);
         try std.testing.expectEqual(@as(?u64, 0), spent_wait);
         try std.testing.expectEqual(@as(u64, 1000), waitMs(1, spent_wait));
@@ -1715,7 +1715,7 @@ test "update: a refusal that names a wait is spent on that wait" {
     // deadline form reaching the schedule rather than a header whose date was
     // simply never checked.
     const ahead = try net.writeHttpDate(now + 7, &date_buf);
-    const ahead_head = try std.fmt.bufPrint(&head_buf, "HTTP/1.1 429 Too Many Requests\r\nretry-after: {s}\r\n\r\n", .{ahead});
+    const ahead_head = try std.mem.print(&head_buf, "HTTP/1.1 429 Too Many Requests\r\nretry-after: {s}\r\n\r\n", .{ahead});
     try std.testing.expectEqual(@as(?u64, 7000), net.retryAfterMs(ahead_head, now));
     try std.testing.expectEqual(@as(u64, 7000), waitMs(1, net.retryAfterMs(ahead_head, now)));
 }
@@ -1777,7 +1777,7 @@ test "update: a download retries the statuses and errors the run retries on" {
 
 /// A tmp-dir file as a path `replaceBinary` opens from the working directory.
 fn tmpFile(tmp: std.testing.TmpDir, name: []const u8) ![]u8 {
-    return std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
+    return std.testing.allocator.print(".zig-cache/tmp/{s}/{s}", .{ tmp.sub_path, name });
 }
 
 fn expectFile(dir: std.Io.Dir, name: []const u8, want: []const u8) !void {
@@ -1896,7 +1896,7 @@ fn fuzzRelease(_: void, smith: *std.testing.Smith) !void {
     const bare = bareVersion(rel.tag);
     try std.testing.expect(sameRelease(rel.tag, rel.tag));
     try std.testing.expect(sameRelease(bare, rel.tag));
-    try std.testing.expect(!sameRelease(bare, try std.fmt.allocPrint(arena, "{s}x", .{bare})));
+    try std.testing.expect(!sameRelease(bare, try arena.print("{s}x", .{bare})));
 
     for ([_][]const u8{ quoteUntrusted(arena, rel.tag), quoteUntrusted(arena, if (rel.assets.len > 0) rel.assets[0].name else rel.page) }) |shown| {
         try std.testing.expect(shown.len <= net.quoted_value_bytes);
@@ -2005,7 +2005,7 @@ test "update: exchange sends a GET and reads the response body" {
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var url_buf: [128]u8 = undefined;
-    const url = try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/release", .{listener.socket.address.getPort()});
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/release", .{listener.socket.address.getPort()});
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
     var capped: Capped = undefined;
