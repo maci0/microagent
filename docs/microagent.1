@@ -205,8 +205,8 @@ and
 for one JSON document
 .RB ( schema
 prints one either way), and a failure's last line on stderr is an error
-envelope. The exit status is unchanged. The model's own stdout is not
-re-encoded. The API key is never printed.
+envelope. The exit status is unchanged. The default run's stdout and the
+ACP protocol keep their existing formats. The API key is never printed.
 .TP
 .BR \-h ", " \-\-help
 Print the built-in usage text and exit. Also reached by a bare
@@ -231,6 +231,9 @@ Enter keeps current values; a dash clears a text setting. EOF cancels edits,
 leaving a newly created template in place. API key input is hidden.
 Changes preserve comments and custom MCP entries and are saved atomically
 with mode 600. Environment variables and run flags still override the file.
+Questions are displayed only on a terminal. Redirected stdin can supply
+answers in order. In JSON mode, changed is true when setup creates or edits
+the config.
 .B "microagent help setup"
 and
 .B "microagent setup \-\-help"

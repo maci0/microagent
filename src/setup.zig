@@ -11,7 +11,9 @@ pub const usage =
     "Create a missing config from the embedded template, then configure it interactively.\n" ++
     "Uses --config, MICROAGENT_CONFIG, or ~/.microagent/config.toml.\n" ++
     "Enter keeps the current value; '-' clears a text setting. EOF cancels edits.\n" ++
-    "Questions cover the provider, tools, remote endpoints, instructions, skills and sandbox.\n";
+    "Questions appear on a terminal. With redirected stdin, supply the answers in order.\n" ++
+    "  -h, --help     this text\n" ++
+    "  -V, --version  version\n";
 
 pub fn configArg(argv: []const []const u8) ![]const u8 {
     if (argv.len == 0) return "";
@@ -32,11 +34,12 @@ const Wizard = struct {
     io: std.Io,
     arena: std.mem.Allocator,
     reader: *std.Io.Reader,
+    interactive: bool,
     text: []const u8,
 
     fn answer(self: *Wizard, label: []const u8, current: []const u8, secret: bool) ![]const u8 {
         // Never echo a key at a terminal. Pipes need no terminal settings.
-        const terminal = if (secret) std.posix.tcgetattr(std.Io.File.stdin().handle) catch |err| switch (err) {
+        const terminal = if (secret and self.interactive) std.posix.tcgetattr(std.Io.File.stdin().handle) catch |err| switch (err) {
             error.NotATerminal => null,
             else => return err,
         } else null;
@@ -60,7 +63,7 @@ const Wizard = struct {
             hidden.lflag.ECHO = false;
             try std.posix.tcsetattr(std.Io.File.stdin().handle, .NOW, hidden);
         }
-        net.note(self.io, self.arena, "{s} [{s}]: ", .{ label, if (secret) (if (current.len == 0) "unset" else "set; hidden") else chat.safeTextAll(self.arena, current) });
+        if (self.interactive) net.note(self.io, self.arena, "{s} [{s}]: ", .{ label, if (secret) (if (current.len == 0) "unset" else "set; hidden") else chat.safeTextAll(self.arena, current) });
         const line = (try self.reader.takeDelimiter('\n')) orelse return error.SetupCancelled;
         const value = std.mem.trim(u8, line, " \t\r");
         if (!std.unicode.utf8ValidateSlice(value) or net.hasHeaderControlBytes(value)) return error.InvalidInput;
@@ -112,7 +115,7 @@ const Wizard = struct {
         const cfg = config.parse(self.arena, self.text);
         try self.string("", "base_url", "Provider API base URL", cfg.base_url, true, false);
         try self.string("", "model", "Model", if (cfg.model.len == 0) default_model else cfg.model, false, false);
-        net.writeErr(self.io, "API key is stored in this file; leave blank to keep it or use MICROAGENT_API_KEY.\n");
+        if (self.interactive) net.writeErr(self.io, "API key is stored in this file; leave blank to keep it or use MICROAGENT_API_KEY.\n");
         try self.string("", "api_key", "API key", cfg.api_key, false, true);
         const style = cfg.system_prompt_extra.len != 0;
         if (try self.yes("Enable the system prompt addendum (template: terse prose, minimal code)?", style) != style) {
@@ -162,10 +165,11 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     const original = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes));
     const cfg = config.parse(arena, original);
     if (cfg.problem != null or cfg.tool_problem != null) return error.InvalidConfig;
-    net.note(io, arena, "Config: {s}\nEnter keeps current values; '-' clears text. EOF cancels edits.\n", .{chat.safeTextAll(arena, path)});
+    const interactive = std.Io.File.stdin().isTty(io) catch false;
+    if (interactive) net.note(io, arena, "Config: {s}\nEnter keeps current values; '-' clears text. EOF cancels edits.\n", .{chat.safeTextAll(arena, path)});
     var buffer: [4096]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &buffer);
-    var wizard: Wizard = .{ .io = io, .arena = arena, .reader = &input.interface, .text = original };
+    var wizard: Wizard = .{ .io = io, .arena = arena, .reader = &input.interface, .interactive = interactive, .text = original };
     try wizard.questions(default_model);
     const result = config.parse(arena, wizard.text);
     if (result.problem != null or result.tool_problem != null or wizard.text.len > max_bytes) return error.InvalidConfig;

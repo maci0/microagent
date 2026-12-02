@@ -344,6 +344,7 @@ fn writeDocument(doc: *Doc, filter: []const u8) !void {
     try writeErr(doc, "usage", 2, false, "The command line was wrong. Nothing was attempted.");
     try writeErr(doc, "config", 2, false, "The command line parsed, but a configuration value or credential could not be used. The API key comes from --api-key, MICROAGENT_API_KEY, or api_key in the config file, and is never printed.");
     try writeErr(doc, "failure", 1, false, "The command failed. A retry of an agent run is not safe when it already edited the tree or called tools.");
+    try writeErr(doc, "conflict", 1, false, "The config changed while setup was running. Review it before running setup again.");
     try writeErr(doc, "incomplete", 3, false, "The run stopped without an answer. Stdout is a prefix of the work.");
     try writeErr(doc, "interrupted", 130, false, "Interrupted (Ctrl+C or kill). The signal handler exits 130 and does not write the envelope.");
     try doc.endArr();
@@ -362,7 +363,7 @@ fn writeOutputArg(doc: *Doc) !void {
     try doc.elemStr("json");
     try doc.endArr();
     try doc.fieldStr("default", "auto");
-    try doc.fieldStr("description", "auto and text keep the text a command already prints. json asks --version, setup, and update for one JSON document; schema prints one either way. The model's own stdout is unchanged. Accepted before the subcommand.");
+    try doc.fieldStr("description", "auto and text keep the text a command already prints. json asks --version, setup, and update for one JSON document. Schema always prints JSON. ACP frames and the default run output keep their existing formats. Accepted before the subcommand.");
     try doc.endObj();
 }
 
@@ -459,14 +460,14 @@ fn writeHelpCommand(doc: *Doc) !void {
     try doc.fieldStr("description", "setup, update, schema, or acp. Omitted, the top-level usage text.");
     try doc.endObj();
     try doc.endArr();
-    try writeKinds(doc, &.{"usage"});
+    try writeKinds(doc, &.{ "usage", "failure" });
     try doc.endObj();
 }
 
 fn writeSetupCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "setup");
-    try doc.fieldStr("description", "Write the config the answers describe. The same answers leave the file unchanged and exit 0. A retry is safe. Answers come from stdin and a terminal is not required.");
+    try doc.fieldStr("description", "Write the config the answers describe. The same answers leave the file unchanged and exit 0. A retry is safe. Reads answers from stdin. Questions are displayed only on a terminal.");
     try doc.fieldStr("effects", "idempotent");
     try doc.fieldStr("cardinality", "single");
     try doc.field("args");
@@ -478,10 +479,10 @@ fn writeSetupCommand(doc: *Doc) !void {
     try doc.endObj();
     try doc.endArr();
     try writeFields(doc, &.{
-        .{ .name = "changed", .typ = "boolean", .desc = "False when the answers matched the file already on disk." },
+        .{ .name = "changed", .typ = "boolean", .desc = "True when setup created or edited the config." },
         .{ .name = "path", .typ = "string" },
     });
-    try writeKinds(doc, &.{ "usage", "config", "failure", "interrupted" });
+    try writeKinds(doc, &.{ "usage", "config", "failure", "conflict", "interrupted" });
     try doc.endObj();
 }
 
@@ -594,19 +595,20 @@ pub fn stripOutput(
                 .separate => blk: {
                     if (i + 1 >= argv.len) {
                         out.deinit(gpa);
-                        return .{ .mode = .auto, .argv = argv, .failure = "-o needs a format: auto, text, or json" };
+                        return .{ .mode = mode, .argv = argv, .failure = "-o needs a format: auto, text, or json" };
                     }
                     i += 1;
                     break :blk argv[i];
                 },
             };
-            mode = parseMode(value) orelse {
+            const parsed = parseMode(value) orelse {
                 out.deinit(gpa);
-                if (!safeToken(value)) return .{ .mode = .auto, .argv = argv, .failure = "unknown output format; -o takes auto, text, or json" };
+                if (!safeToken(value)) return .{ .mode = mode, .argv = argv, .failure = "unknown output format; -o takes auto, text, or json" };
                 const msg = gpa.print("unknown output format '{s}'; -o takes auto, text, or json", .{value}) catch
                     "unknown output format; -o takes auto, text, or json";
-                return .{ .mode = .auto, .argv = argv, .failure = msg };
+                return .{ .mode = mode, .argv = argv, .failure = msg };
             };
+            mode = parsed;
             i += 1;
             continue;
         }

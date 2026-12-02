@@ -23,6 +23,17 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 - Require Zig 0.17.1 for builds, CI, and releases. Use the current formatting,
   target, and build APIs, and track the files that the tests read at runtime.
+- Show setup questions and the REPL prompt only on a terminal. Scripts can
+  still supply input on stdin.
+
+### Fixed
+
+- Honor `--output` for ACP startup and usage errors without changing JSON-RPC
+  frames. Print a short help pointer for invalid arguments.
+- Report `changed: true` in setup JSON when a new config is created.
+- Report a structured conflict if setup finds the config changed while it
+  was collecting answers.
+- Keep benchmark change counts scoped to the run's own Git checkout.
 
 ## [0.25.0] - 2026-11-13
 

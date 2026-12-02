@@ -161,7 +161,7 @@ for agent in $agents; do
 		# image or archive reported +0/-0: the same false zero the untracked
 		# file above caused, reached through a file git did see. They are
 		# counted as files instead, which is the number git can still answer.
-		if numstat=$(cd "$work" && git add -A && git diff --cached --numstat); then
+		if numstat=$(cd "$work" && git --git-dir=.git --work-tree=. add -A && git --git-dir=.git --work-tree=. diff --cached --numstat); then
 			lines=$(printf '%s\n' "$numstat" | awk '$1 == "-" { b += 1; next } { a += $1; d += $2 }
 			    END { printf "+%d/-%d", a, d; if (b > 0) printf " (%d binary)", b }')
 		else

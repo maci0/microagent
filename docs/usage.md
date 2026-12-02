@@ -970,8 +970,8 @@ Two bounds keep a long run from re-sending without limit:
 | 3 | stopped without an answer: `--max-turns`, `--max-spend-tokens` or `--budget` reached, three [repeat rounds](#failure-handling) in a row of the same non-writing tool calls, or the last response carried no text, was cut at `--max-tokens` or the response byte ceiling, or the provider stopped generating it. stdout is a prefix of the work, not an answer. |
 | 130 | interrupted (Ctrl+C or kill), taking the tool subprocess with it |
 
-A wrong flag prints the reason and the full help on stderr, so a script reading stdout gets nothing
-from a failed invocation.
+An invalid flag prints a diagnostic and a help pointer on stderr. Stdout is empty
+for argument errors.
 
 ### Session log
 
@@ -1169,6 +1169,23 @@ override these file settings.
 
 `microagent setup --help` and `microagent help setup` print usage without
 reading or creating a config.
+
+For scripts, write the settings directly to a config file and select it with
+`--config`. Setup also accepts its existing sequence of answers on redirected
+stdin, with questions displayed only on a terminal. In JSON mode, setup
+returns `changed: true` when it creates or edits the file.
+
+## CLI automation
+
+`microagent schema` prints a [CLI Spec 0.3 candidate](https://clispec.dev/)
+document without reading config or contacting a provider. Pass `-o json`
+before a subcommand to request structured results where supported and a JSON
+error as the last stderr line on command failure. ACP keeps its JSON-RPC
+stdout, and ordinary prompts keep their streamed text and usage lines.
+Exit 130 from a signal handler can arrive without an error envelope.
+
+See the [Command Line Interface Guidelines](https://clig.dev/) for the
+conventions behind help, diagnostics, and pipe behavior.
 
 ## Update
 

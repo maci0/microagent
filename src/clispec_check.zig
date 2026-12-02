@@ -68,13 +68,38 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     try expectStr(ver, "version", version);
     if (ver.get("items") != null) return error.VersionWasCollection;
 
-    const bad = try run(gpa, io, bin, &.{ "-o", "json", "--nope" }, &env);
-    try expectExit(bad, 2);
-    const envelope = try parseObject(arena, lastLine(bad.stderr));
-    const err_obj = try fieldObj(envelope, "error");
-    try expectStr(err_obj, "kind", "usage");
-    const message = try fieldStr(err_obj, "message");
-    if (message.len == 0) return error.EmptyMessage;
+    const acp_help = try run(gpa, io, bin, &.{ "acp", "--help" }, &env);
+    try expectExit(acp_help, 0);
+    const global_help = try run(gpa, io, bin, &.{ "-o", "json", "help", "acp" }, &env);
+    try expectExit(global_help, 0);
+    if (!std.mem.eql(u8, acp_help.stdout, global_help.stdout)) return error.AcpHelp;
+    if (std.mem.indexOfScalar(u8, global_help.stdout, 0x1b) != null) return error.AnsiInPipedHelp;
+
+    for ([_][]const []const u8{
+        &.{ "-o", "json", "acp", "--version" },
+        &.{ "-o", "json", "setup", "--version" },
+    }) |args| {
+        const result = try run(gpa, io, bin, args, &env);
+        try expectExit(result, 0);
+        if (!std.mem.eql(u8, result.stdout, version_json.stdout)) return error.VersionMismatch;
+    }
+
+    for ([_][]const []const u8{
+        &.{ "-o", "json", "--nope" },
+        &.{ "-o", "json", "acp", "--nope" },
+        &.{ "-o", "json", "setup", "--nope" },
+        &.{ "-o", "json", "update", "--nope" },
+        &.{ "-o", "json", "schema", "nope" },
+        &.{ "-o", "json", "--output=invalid" },
+    }) |args| {
+        const bad = try run(gpa, io, bin, args, &env);
+        try expectExit(bad, 2);
+        if (bad.stdout.len != 0) return error.ErrorOnStdout;
+        const envelope = try parseObject(arena, lastLine(bad.stderr));
+        const err_obj = try fieldObj(envelope, "error");
+        try expectStr(err_obj, "kind", "usage");
+        if ((try fieldStr(err_obj, "message")).len == 0) return error.EmptyMessage;
+    }
 }
 
 fn run(

@@ -453,14 +453,20 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
         // them, and the one it skips on a failed run is the MCP shutdown, which is
         // what kills the server process groups. The exit is here instead, after
         // every defers this frame owns has run.
-        break :status try dispatchMain(.{
+        break :status runMain(.{
             .minimal = minimal,
             .arena = &arena,
             .gpa = gpa,
             .io = threaded.io(),
             .environ_map = &environ_map,
             .preopens = .empty,
-        });
+        }) catch |err| {
+            if (clispec.json_mode)
+                clispec.writeError(threaded.io(), "failure", @errorName(err), "")
+            else
+                net.note(threaded.io(), arena.allocator(), "microagent: {s}\n", .{@errorName(err)});
+            break :status 1;
+        };
     };
     if (status != 0) std.process.exit(status);
 }
@@ -484,18 +490,18 @@ fn runMain(init: std.process.Init) !u8 {
         return 1;
     };
     defer if (stripped.failure == null and stripped.argv.ptr != args.items.ptr) gpa.free(stripped.argv);
-    if (stripped.failure) |msg| return usageError(io, "{s}", .{msg});
     clispec.select(stripped.mode);
-    args.clearRetainingCapacity();
-    try args.appendSlice(gpa, stripped.argv);
+    if (stripped.failure) |msg| return usageError(io, "{s}", .{msg});
+    const argv = stripped.argv;
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "acp")) return runAcp(init, argv[2..]);
 
     // Subcommands are dispatched
     // before the agent's own flags so it never needs an API key. Only in first
     // position, which is why the help text has to say so: anywhere else the word
     // is a task, the way `help` is a task after `-p`.
-    if (args.items.len > 1 and subcommandArg(args.items[1])) {
-        if (std.mem.eql(u8, args.items[1], "schema")) {
-            const rest = args.items[2..];
+    if (argv.len > 1 and subcommandArg(argv[1])) {
+        if (std.mem.eql(u8, argv[1], "schema")) {
+            const rest = argv[2..];
             if (rest.len == 1 and isFlag(rest[0], "-h", "--help")) {
                 try net.writeOut(io, clispec.schema_usage);
                 return 0;
@@ -515,29 +521,38 @@ fn runMain(init: std.process.Init) !u8 {
             };
             return 0;
         }
-        if (std.mem.eql(u8, args.items[1], "setup")) {
-            const rest = args.items[2..];
+        if (std.mem.eql(u8, argv[1], "setup")) {
+            const rest = argv[2..];
             if (rest.len == 1 and isFlag(rest[0], "-h", "--help")) {
                 try net.writeOut(io, setup_mod.usage);
                 return 0;
             }
-            const flag = setup_mod.configArg(rest) catch return usageError(io, "setup takes only --config <file> or --help", .{});
+            if (rest.len == 1 and isFlag(rest[0], "-V", "--version")) {
+                writeAction(io, .version);
+                return 0;
+            }
+            const flag = setup_mod.configArg(rest) catch return usageError(io, "setup takes --config <file>, --help, or --version", .{});
             const arena = init.arena.allocator();
             const source = configSource(init.environ_map, arena, flag);
             const path = source.path orelse return configError(io, "setup needs a config path: pass --config <file> or set HOME (MICROAGENT_CONFIG must not be empty)", .{});
-            writeDefaultConfig(io, arena, source);
+            const created = writeDefaultConfig(io, arena, source);
             const changed = setup_mod.run(io, arena, path, default_model, max_config_bytes) catch |err| {
                 net.note(io, arena, "microagent: setup: {s}; configuration edits were not saved\n", .{@errorName(err)});
-                if (clispec.json_mode) clispec.writeError(io, "failure", "setup did not save the configuration", "EOF cancels; a terminal is not required");
+                if (clispec.json_mode) {
+                    if (err == error.ConfigChangedDuringSetup)
+                        clispec.writeError(io, "conflict", "the config changed while setup was running", "Review the current config before running setup again.")
+                    else
+                        clispec.writeError(io, "failure", "setup did not save the configuration", "EOF cancels; a terminal is not required");
+                }
                 return 1;
             };
-            if (clispec.json_mode) clispec.writeSetup(io, arena, changed, path) catch {
+            if (clispec.json_mode) clispec.writeSetup(io, arena, created or changed, path) catch {
                 clispec.writeError(io, "failure", "could not write the setup result", "");
                 return 1;
             };
             return 0;
         }
-        return update_mod.run(io, gpa, init.arena.allocator(), init.environ_map, args.items[2..]);
+        return update_mod.run(io, gpa, init.arena.allocator(), init.environ_map, argv[2..]);
     }
 
     // `microagent help update` is the subcommand's own text, which is where a
@@ -547,8 +562,8 @@ fn runMain(init: std.process.Init) !u8 {
     // usage error instead, because printing the top-level text for one is the
     // same silence with a longer wait. `-h` after `help` asks for this text,
     // which is what it asks for on its own.
-    if (args.items.len > 2 and std.mem.eql(u8, args.items[1], help_word)) {
-        const rest = args.items[2..];
+    if (argv.len > 2 and std.mem.eql(u8, argv[1], help_word)) {
+        const rest = argv[2..];
         if (helpTarget(rest)) |target| switch (target) {
             // The request `help` already is, so the scan below answers it.
             .self_text => {},
@@ -562,6 +577,10 @@ fn runMain(init: std.process.Init) !u8 {
             },
             .schema => {
                 try net.writeOut(io, clispec.schema_usage);
+                return 0;
+            },
+            .acp => {
+                try net.writeOut(io, acp_usage);
                 return 0;
             },
         } else if (rest.len == 1)
@@ -583,7 +602,7 @@ fn runMain(init: std.process.Init) !u8 {
     // forbids printing help on stderr, so a user whose variable was wrong had
     // no way left to read that variable's own documentation. `microagent
     // update`, dispatched above, answers the same way.
-    if (earlyAction(args.items[1..])) |action| {
+    if (earlyAction(argv[1..])) |action| {
         writeAction(io, action);
         return 0;
     }
@@ -610,7 +629,7 @@ fn runMain(init: std.process.Init) !u8 {
     opts.session_dir = session_mod.sessionDir(init.environ_map, init.arena.allocator());
 
     var err_buf: [512]u8 = undefined;
-    if (parseArgs(&err_buf, args.items[1..], &opts)) |msg| return usageError(io, "{s}", .{msg});
+    if (parseArgs(&err_buf, argv[1..], &opts)) |msg| return usageError(io, "{s}", .{msg});
     writeAction(io, opts.action);
     if (opts.action != .run) return 0;
     if (env_problem) |problem| reportEnvProblem(io, init.arena.allocator(), problem, opts.from_flag, &err_buf);
@@ -788,13 +807,10 @@ const repl_help =
     "one prompt per line; /help lists these, /quit or /exit or EOF ends the session\n";
 
 fn replPrompt(io: Io, reader: *std.Io.Reader) !?[]const u8 {
-    var said = false;
+    const interactive = std.Io.File.stdin().isTty(io) catch false;
+    if (interactive) net.writeErr(io, repl_help);
     while (true) {
-        if (!said) {
-            said = true;
-            net.writeErr(io, repl_help);
-        }
-        net.writeErr(io, "> ");
+        if (interactive) net.writeErr(io, "> ");
         const line = (try reader.takeDelimiter('\n')) orelse return null;
         const prompt = std.mem.trim(u8, line, " \t\r");
         if (std.mem.eql(u8, prompt, "/quit") or std.mem.eql(u8, prompt, "/exit")) return null;
@@ -1332,10 +1348,7 @@ const help_text =
     \\
 ;
 
-/// A command line that does not parse: one line saying which argument was
-/// wrong, then the help text. Both go to stderr, so a script reading stdout
-/// gets nothing from a failed invocation. Exit 2, the conventional code for a
-/// usage error.
+/// Exit 2 with the argument error and a help pointer on stderr.
 fn usageError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
     die(io, "bad arguments", fmt, args);
 }
@@ -1362,7 +1375,7 @@ fn die(io: Io, comptime fallback: []const u8, comptime fmt: []const u8, args: an
     const msg = std.heap.page_allocator.print("microagent: " ++ fmt ++ "\n", args) catch
         "microagent: " ++ fallback ++ "\n";
     net.writeErr(io, msg);
-    net.writeErr(io, help_text);
+    net.writeErr(io, "Run microagent --help for usage.\n");
     std.process.exit(2);
 }
 
@@ -2182,13 +2195,14 @@ fn subcommandArg(arg: []const u8) bool {
 /// when those arguments are a usage error. A subcommand's name asks for that
 /// subcommand's own text, and `-h` asks for the text `help` already is, so it is
 /// the same request rather than a second one.
-const HelpFor = enum { self_text, update, setup, schema };
+const HelpFor = enum { self_text, update, setup, schema, acp };
 
 fn helpTarget(rest: []const []const u8) ?HelpFor {
     if (rest.len != 1) return null;
     if (std.mem.eql(u8, rest[0], "setup")) return .setup;
     if (std.mem.eql(u8, rest[0], "update")) return .update;
     if (std.mem.eql(u8, rest[0], "schema")) return .schema;
+    if (std.mem.eql(u8, rest[0], "acp")) return .acp;
     if (isFlag(rest[0], "-h", "--help")) return .self_text;
     return null;
 }
@@ -2713,7 +2727,7 @@ fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: 
             // written where the next edit will find it. A path somebody named
             // is never created for them, and a file that is there is never
             // touched.
-            if (err == error.FileNotFound and !source.named) writeDefaultConfig(io, arena, source);
+            if (err == error.FileNotFound and !source.named) _ = writeDefaultConfig(io, arena, source);
             if (configReadWorthReporting(source.named, err))
                 net.note(io, arena, "microagent: config {s}: {s}; using the built-in defaults\n", .{ configPathText(arena, source), @errorName(err) });
             break :blk null;
@@ -2995,8 +3009,8 @@ const config_template = build_options.config_template;
 /// first run's file and keeps it. Mode 0600, because the file may later hold an
 /// api key and a reader who has not decided that yet is better served by a
 /// tighter file than a looser one.
-fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) void {
-    const path = source.path orelse return;
+fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) bool {
+    const path = source.path orelse return false;
     const shown = configPathText(arena, source);
     if (std.fs.path.dirname(path)) |dir| {
         _ = std.Io.Dir.cwd().createDirPathStatus(io, dir, default_config_dir_mode) catch |err| {
@@ -3005,7 +3019,7 @@ fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) vo
             // escaped like `shown` is: the escape is what keeps a path holding
             // a control byte from writing over the line that reports it.
             net.note(io, arena, "microagent: config {s}: {s} could not be created ({s}), so the template was not written\n", .{ shown, chat_mod.safeTextAll(arena, dir), @errorName(err) });
-            return;
+            return false;
         };
     }
     // The template is written to a temporary beside the destination and
@@ -3019,13 +3033,13 @@ fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) vo
     var af = std.Io.Dir.cwd().createFileAtomic(io, path, .{ .replace = false, .make_path = false, .permissions = default_config_mode }) catch |err| switch (err) {
         else => |e| {
             net.note(io, arena, "microagent: config {s}: the template could not be created ({s}); the built-in defaults are in force\n", .{ shown, @errorName(e) });
-            return;
+            return false;
         },
     };
     defer af.deinit(io);
     if (af.file.writeStreamingAll(io, config_template)) |_| {} else |err| {
         net.note(io, arena, "microagent: config {s}: the template could not be written ({s}); the built-in defaults are in force and no file was left\n", .{ shown, @errorName(err) });
-        return;
+        return false;
     }
     // The run tells the operator the template is there to edit, and the next
     // run reads whatever is on disk as the operator's own settings. Syncing
@@ -3035,15 +3049,15 @@ fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) vo
     // for a later run to mistake for a config.
     if (af.file.sync(io)) |_| {} else |err| {
         net.note(io, arena, "microagent: config {s}: the template could not be flushed to disk ({s}); the built-in defaults are in force and no file was left\n", .{ shown, @errorName(err) });
-        return;
+        return false;
     }
     af.link(io) catch |err| switch (err) {
         // Another run wrote it between the read and this call, which is the
         // file the reader wanted and no reason for a line.
-        error.PathAlreadyExists => return,
+        error.PathAlreadyExists => return false,
         else => |e| {
             net.note(io, arena, "microagent: config {s}: the template could not be installed ({s}); the built-in defaults are in force\n", .{ shown, @errorName(e) });
-            return;
+            return false;
         },
     };
     // The link published the name, and that name lives in the directory rather
@@ -3054,9 +3068,10 @@ fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) vo
     // be synced is named and the file is left where the link put it.
     net.syncDir(io, std.Io.Dir.cwd(), path) catch |err| {
         net.note(io, arena, "microagent: config {s}: the template was written but its directory could not be flushed ({s}); it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
-        return;
+        return true;
     };
     net.note(io, arena, "microagent: config {s}: no file there, so the commented template was written; edit it to configure the run\n", .{shown});
+    return true;
 }
 
 /// The config file holds operator settings and may later hold a provider key, so
@@ -8552,7 +8567,7 @@ test "the first run writes the tracked template where the config is looked for" 
     const path = try std.fs.path.join(arena, &.{ dir, "home", ".microagent", "config.toml" });
     const source: ConfigSource = .{ .path = path, .named = false };
 
-    writeDefaultConfig(io, arena, source);
+    try std.testing.expect(writeDefaultConfig(io, arena, source));
 
     // The directory did not exist and was made for it, 0700 like the rest of
     // the home state, and the file is the template at 0600.
@@ -8565,7 +8580,7 @@ test "the first run writes the tracked template where the config is looked for" 
     const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
     try file.writeStreamingAll(io, "model = \"mine\"\n");
     file.close(io);
-    writeDefaultConfig(io, arena, source);
+    try std.testing.expect(!writeDefaultConfig(io, arena, source));
     try std.testing.expectEqualStrings("model = \"mine\"\n", try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_config_bytes)));
 
     // A path this process cannot write to costs the run nothing: the template
@@ -8573,7 +8588,7 @@ test "the first run writes the tracked template where the config is looked for" 
     // where the directory would go is one way the create fails, and the file
     // that was in its way is left as the operator left it, empty.
     try tmp.dir.writeFile(io, .{ .sub_path = "blocked", .data = "" });
-    writeDefaultConfig(io, arena, .{ .path = try std.fs.path.join(arena, &.{ dir, "blocked", "config.toml" }), .named = false });
+    try std.testing.expect(!writeDefaultConfig(io, arena, .{ .path = try std.fs.path.join(arena, &.{ dir, "blocked", "config.toml" }), .named = false }));
     if (std.Io.Dir.cwd().statFile(io, try std.fs.path.join(arena, &.{ dir, "blocked", "config.toml" }), .{})) |_| {
         return error.TestUnexpectedResult;
     } else |err| {
@@ -9989,25 +10004,6 @@ test "the base url and the name of where it came from never disagree" {
 
 const acp_mod = @import("acp.zig");
 
-/// The one place an invocation is dispatched before `runMain` reads its flags.
-/// `acp` is a protocol server rather than a task, so it has to be recognised
-/// before the prompt parser sees the word; every other invocation is left to
-/// `runMain`, which owns the help, version and subcommand text.
-fn dispatchMain(init: std.process.Init) !u8 {
-    var it = init.minimal.args.iterate();
-    _ = it.next();
-    const first = it.next() orelse return runMain(init);
-    if (std.mem.eql(u8, first, "acp")) return runAcp(init);
-    if (std.mem.eql(u8, first, "help")) {
-        const second = it.next() orelse return runMain(init);
-        if (std.mem.eql(u8, second, "acp")) {
-            try net.writeOut(init.io, acp_usage);
-            return 0;
-        }
-    }
-    return runMain(init);
-}
-
 /// One session the ACP connection is serving. The conversation is the same
 /// OpenAI-shaped message array a terminal run builds, so a prompt continues
 /// exactly the way `--repl` does; only the output path differs.
@@ -10290,19 +10286,14 @@ fn acpReaderThread(mailbox: *AcpMailbox) void {
 /// HTTP client are resolved once, exactly as a terminal run resolves them, so
 /// a session the client creates talks to the same endpoint its operator
 /// configured.
-fn runAcp(init: std.process.Init) !u8 {
+fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
 
-    var args: std.ArrayList([]const u8) = .empty;
-    defer args.deinit(gpa);
-    var it = init.minimal.args.iterate();
-    while (it.next()) |arg| try args.append(gpa, arg);
-
     // `acp --help` and `acp --version` answer the same way the other
     // subcommands do, before any config or key is read.
-    for (args.items[2..]) |arg| {
+    for (args) |arg| {
         if (isFlag(arg, "-h", "--help")) {
             try net.writeOut(io, acp_usage);
             return 0;
@@ -10332,7 +10323,7 @@ fn runAcp(init: std.process.Init) !u8 {
     opts.session_dir = session_mod.sessionDir(init.environ_map, arena);
 
     var err_buf: [512]u8 = undefined;
-    if (parseArgs(&err_buf, args.items[2..], &opts)) |msg| return usageError(io, "{s}", .{msg});
+    if (parseArgs(&err_buf, args, &opts)) |msg| return usageError(io, "{s}", .{msg});
     if (opts.prompt.len != 0 or opts.repl) return usageError(io, "acp takes no prompt; it reads one from its client", .{});
     if (env_problem) |problem| reportEnvProblem(io, arena, problem, opts.from_flag, &err_buf);
 
@@ -10403,6 +10394,7 @@ fn runAcp(init: std.process.Init) !u8 {
     conn.mailbox = &mailbox;
     const reader = std.Thread.spawn(.{}, acpReaderThread, .{&mailbox}) catch {
         net.note(io, arena, "microagent: acp: could not start the stdin reader\n", .{});
+        if (clispec.json_mode) clispec.writeError(io, "failure", "could not start the ACP stdin reader", "");
         return 1;
     };
     reader.detach();

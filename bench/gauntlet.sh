@@ -148,7 +148,8 @@ for agent in $agents; do
 	# `git diff HEAD` leaves an untracked file out of the diff entirely: a
 	# review whose whole fix is a new file reported zero files changed, and
 	# this column is the one that says a review landed something at all.
-	if numstat=$(git -C "$dir" add -A -- . ':!.gauntlet.log' ':!.verify.log' && git -C "$dir" diff --cached --numstat); then
+	if numstat=$(git -C "$dir" --git-dir=.git --work-tree=. add -A -- . ':!.gauntlet.log' ':!.verify.log' &&
+		git -C "$dir" --git-dir=.git --work-tree=. diff --cached --numstat); then
 		changed=$(printf '%s\n' "$numstat" | awk 'NF { n += 1 } END { print n + 0 }')
 	else
 		changed=-

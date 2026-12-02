@@ -296,6 +296,11 @@ def check_setup(binary: Path, root: Path, url: str) -> None:
     )
     result = invoke(binary, root, url, ["setup"], "\n" * 20, HOME=str(home), MICROAGENT_CONFIG="\t" + str(path))
     expect(result.returncode == 0 and path.read_text(encoding="utf-8") == template, result)
+    expect("Provider API base URL [" not in result.stderr, result)
+    fresh = path.with_name("new.toml")
+    for changed in (True, False):
+        result = invoke(binary, root, url, ["-o", "json", "setup", "--config", str(fresh)], "\n" * 20)
+        expect(result.returncode == 0 and json.loads(result.stdout) == {"changed": changed, "path": str(fresh)}, result)
     # Provider escaping, toggles, invalid input retries, and a custom remote endpoint.
     answers = ["bad-url", url, 'model"with\\escapes', "secret", "n", "n", "n", "n"]
     answers += ["maybe", "n"] + [""] * 8
@@ -337,7 +342,7 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
         try:
             # because: the explicitly supplied local binary is the program under test
             with subprocess.Popen(  # noqa: S603
-                [str(binary), "setup", "--config", str(path)],
+                [str(binary), "-o", "json", "setup", "--config", str(path)],
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,
@@ -357,6 +362,15 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
                             output += os.read(master, 4096)
                         expect(b"test-terminal-key" not in output, output)
                         expect(termios.tcgetattr(slave)[3] & termios.ECHO, "terminal echo was not restored")
+                        updated = path.read_bytes() + b"\n# edited during setup\n"
+                        path.write_bytes(updated)
+                        os.write(master, b"\n" * 20)
+                        process.wait(timeout=5)
+                        while select.select([master], [], [], 0)[0]:
+                            output += os.read(master, 4096)
+                        error = json.loads(output.splitlines()[-1])["error"]
+                        expect(process.returncode == 1 and error["kind"] == "conflict", output)
+                        expect(path.read_bytes() == updated, output)
                     else:
                         # Interrupt hidden input and verify the terminal survives.
                         process.terminate()
