@@ -134,7 +134,10 @@ default 120.
 sent to the provider, the ceiling on one response's generated tokens, at least
 1. Environment
 .BR MICROAGENT_MAX_TOKENS ,
-default 65536.
+then the selected model's
+.B max_tokens
+setting, then the default of 65536. A configured context window can lower the
+requested cap to leave room for the estimated prompt.
 .TP
 .BI \-\-config " file"
 TOML config: system prompt addendum, skills, MCP servers and tools.
@@ -142,6 +145,14 @@ Environment
 .BR MICROAGENT_CONFIG ,
 default
 .IR ~/.microagent/config.toml .
+A table named
+.B [model_limits.\(dqmodel-id\(dq]
+can set
+.B context_window
+and
+.B max_tokens
+for that model. ACP switches apply the new model's limits. The context budget
+uses a byte-based estimate. The provider enforces its exact token limit.
 .TP
 .BI \-\-ca\-bundle " file"
 PEM file to trust instead of the system store. Environment

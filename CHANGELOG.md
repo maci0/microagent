@@ -14,6 +14,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- Set context windows and output caps per model in `[model_limits."model-id"]`.
+  CLI runs and ACP model switches use the selected model's settings.
+
 ## [0.26.0] - 2026-12-02
 
 ### Added

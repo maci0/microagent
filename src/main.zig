@@ -241,6 +241,8 @@ const Options = struct {
     /// Every model an ACP session may switch to, `model` among them; empty
     /// for `model` alone.
     models: []const []const u8 = &.{},
+    model_limits: []const config_mod.ModelLimits = &.{},
+    context_window: ?u32 = null,
     /// The OpenAI-compatible endpoint. Empty until the config file, the
     /// environment or the command line names one, and a run with none is
     /// refused rather than sent to an endpoint nobody chose.
@@ -253,6 +255,7 @@ const Options = struct {
     max_turns: usize = max_turns_default,
     /// Sent as `max_tokens`, the ceiling on one response's generated tokens.
     max_tokens: u32 = default_max_tokens,
+    max_tokens_from_env: bool = false,
     /// Seconds connection setup or a request write/read may block.
     stall_timeout_s: u32 = default_stall_timeout_s,
     /// Passed to the provider as `reasoning.effort`. Unset by default: on a
@@ -621,7 +624,7 @@ fn runMain(init: std.process.Init) !u8 {
     reasoningEffortFromEnv(init.environ_map, "MICROAGENT_REASONING_EFFORT", &opts.reasoning_effort, &env_problem);
     temperatureFromEnv(init.environ_map, "MICROAGENT_TEMPERATURE", &opts.temperature, &env_problem);
     ceilingFromEnv(usize, init.environ_map, "MICROAGENT_MAX_TURNS", .max_turns, &opts.max_turns, &env_problem);
-    ceilingFromEnv(u32, init.environ_map, "MICROAGENT_MAX_TOKENS", .max_tokens, &opts.max_tokens, &env_problem);
+    readMaxTokens(init.environ_map, &opts, &env_problem);
     ceilingFromEnv(u32, init.environ_map, "MICROAGENT_STALL_TIMEOUT", .stall_timeout, &opts.stall_timeout_s, &env_problem);
     opts.ca_bundle = net.caBundlePath(init.environ_map);
     optionalCeilingFromEnv(init.environ_map, "MICROAGENT_BUDGET_SECONDS", .budget, &opts.budget_s, &env_problem);
@@ -640,7 +643,7 @@ fn runMain(init: std.process.Init) !u8 {
     // one of the sources they are resolved from.
     const arena = init.arena.allocator();
     const loaded = loadConfig(io, init, arena, opts.config);
-    if (toolConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
+    if (runConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
     // The file is the weakest of the three sources, so it answers only where
     // neither the flag nor a variable did.
     try applyModels(io, arena, &opts, opts.from_flag.contains(.model) or env_model != null, loaded);
@@ -1097,6 +1100,15 @@ fn systemText(arena: std.mem.Allocator, cwd: []const u8, extra: []const u8, agen
         try text.appendSlice(arena, ".");
     }
     return text.items;
+}
+
+fn runConfigError(arena: std.mem.Allocator, loaded: LoadedConfig) ?[]const u8 {
+    if (loaded.model_limits_problem) |problem| {
+        const path = chat_mod.safeTextAll(arena, loaded.source orelse "");
+        const name = chat_mod.safeText(arena, problem, net.quoted_value_bytes);
+        return arena.print("config {s}: invalid or duplicate model_limits entry for '{s}'; use one table per model with positive integer limits and max_tokens below context_window", .{ path, name }) catch "config: invalid model_limits";
+    }
+    return toolConfigError(arena, loaded);
 }
 
 /// The reason the config makes this run unable to start, or null. A tool
@@ -1735,6 +1747,15 @@ fn ceilingFromEnv(
     const v = envValue(env, name) orelse return;
     if (ceiling(T, &.{}, name, v, out) != null) {
         if (problem.* == null) problem.* = .{ .option = option, .name = name, .value = v };
+    }
+}
+
+fn readMaxTokens(env: *const std.process.Environ.Map, opts: *Options, problem: *?EnvProblem) void {
+    var value: u32 = 0;
+    ceilingFromEnv(u32, env, "MICROAGENT_MAX_TOKENS", .max_tokens, &value, problem);
+    if (value != 0) {
+        opts.max_tokens = value;
+        opts.max_tokens_from_env = true;
     }
 }
 
@@ -2414,6 +2435,8 @@ const LoadedConfig = struct {
     /// The provider settings the file named, empty when it named none.
     model: []const u8,
     models: []const []const u8,
+    model_limits: []const config_mod.ModelLimits,
+    model_limits_problem: ?[]const u8,
     discover_models: bool,
     base_url: []const u8,
     api_key: []const u8,
@@ -2446,6 +2469,8 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .agents_files = parsed.agents_files,
         .model = parsed.model,
         .models = parsed.models,
+        .model_limits = parsed.model_limits,
+        .model_limits_problem = parsed.model_limits_problem,
         .discover_models = parsed.discover_models,
         .base_url = parsed.base_url,
         .api_key = parsed.api_key,
@@ -2491,6 +2516,18 @@ fn applyModels(io: Io, arena: std.mem.Allocator, opts: *Options, from_operator: 
         error.OutOfMemory => return error.OutOfMemory,
         error.ModelNotListed => configError(io, "config key model '{s}' is not one of the config key models", .{chat_mod.safeText(arena, loaded.model, net.quoted_value_bytes)}),
     };
+    opts.model_limits = loaded.model_limits;
+    selectModel(opts, opts.model);
+}
+
+fn selectModel(opts: *Options, model: []const u8) void {
+    opts.model = model;
+    const limits = for (opts.model_limits) |limits| {
+        if (std.mem.eql(u8, limits.model, model)) break limits;
+    } else config_mod.ModelLimits{ .model = model };
+    opts.context_window = limits.context_window;
+    if (!opts.from_flag.contains(.max_tokens) and !opts.max_tokens_from_env)
+        opts.max_tokens = limits.max_tokens orelse default_max_tokens;
 }
 
 test "the run's model and the list a client may switch among" {
@@ -2934,7 +2971,7 @@ fn traceConfig(
     net.note(io, arena,
         \\[mdebug] model={s} base_url={s}
         \\[mdebug] max_turns={d} max_tokens={d} budget_s={s} max_spend_tokens={s} reasoning_effort={s} temperature={s}
-        \\[mdebug] ca_bundle={s} session_dir={s}
+        \\[mdebug] context_window={s} ca_bundle={s} session_dir={s}
         \\[mdebug] config={s} system_prompt_extra_bytes={d}
         \\[mdebug] skills={d} skill_roots={s}
         \\[mdebug] mcp_servers={d} mcp_tools={d}
@@ -2950,6 +2987,7 @@ fn traceConfig(
         if (opts.max_spend_tokens) |m| arena.print("{d}", .{m}) catch "?" else "unset",
         chat_mod.safeTextAll(arena, opts.reasoning_effort orelse "unset"),
         chat_mod.safeTextAll(arena, if (opts.temperature) |t| arena.print("{d:.6}", .{t}) catch "?" else "unset"),
+        if (opts.context_window) |window| arena.print("{d}", .{window}) catch "?" else "unset",
         chat_mod.safeTextAll(arena, if (opts.ca_bundle.len == 0) "unset" else opts.ca_bundle),
         chat_mod.safeTextAll(arena, if (opts.session_dir.len == 0) "off" else opts.session_dir),
         chat_mod.safeTextAll(arena, loaded.source orelse "none"),
@@ -3783,13 +3821,38 @@ fn runTurn(
     history: *CallHistory,
     rounds: *usize,
 ) !TurnEnd {
+    var request_opts = opts;
+    var request_prefix = prefix;
+    if (opts.context_window) |window| {
+        // A provider's tokenizer and chat template are unavailable locally.
+        const bytes_per_token = 3;
+        const framing_bytes = prefix.len + body_close.len;
+        const reserved = @min(opts.max_tokens, window / 2);
+        const message_budget = (@as(usize, window - reserved) *| bytes_per_token) -| framing_bytes;
+        if (message_budget < conversation_mod.conversation_soft_limit and msgs.items.len > message_budget) {
+            var floor: usize = 0;
+            try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, message_budget);
+        }
+        const bytes = framing_bytes +| msgs.items.len;
+        const prompt_estimate = bytes / bytes_per_token + @intFromBool(bytes % bytes_per_token != 0);
+        const available = window -| prompt_estimate;
+        if (available == 0) {
+            net.note(io, arena, "microagent: estimated prompt ({d} tokens) leaves no output room in context_window ({d} tokens)\n", .{ prompt_estimate, window });
+            return .max_tokens;
+        }
+        if (available < opts.max_tokens) {
+            request_opts.max_tokens = @intCast(available);
+            request_prefix = try bodyPrefix(arena, request_opts);
+        }
+    }
+
     // Stamped on `model_clock`, which `elapsedMs` below is read on: the two
     // ends of one duration on one clock, not the difference between origins.
     const asked = Io.Timestamp.now(io, model_clock).nanoseconds;
     // A turn the budget cut off is not a turn: half a tool call's arguments is
     // not a tool call, so nothing of it is appended and the run ends here with
     // the reason already on stderr.
-    var result = streamChat(client, io, gpa, arena, opts, ep, prefix, budget, msgs.items) catch |err| switch (err) {
+    var result = streamChat(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items) catch |err| switch (err) {
         error.Cancelled, error.Canceled => return .cut_off,
         error.BudgetExhausted => return .cut_off,
         error.ResponseTooLarge => {
@@ -3858,7 +3921,7 @@ fn runTurn(
     // leaves stdout holding the model's words or nothing at all while exit 0
     // says the task finished. The reason is named before the run reports itself
     // unfinished, so a caller sees which of the four it was.
-    if (incompleteAnswer(arena, &result, opts.max_tokens)) |notice| {
+    if (incompleteAnswer(arena, &result, request_opts.max_tokens)) |notice| {
         net.note(io, arena, "microagent: {s}\n", .{notice});
         if (std.mem.eql(u8, result.finish_reason, "content_filter")) return .refusal;
         if (std.mem.eql(u8, result.finish_reason, "length")) return .max_tokens;
@@ -10315,7 +10378,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     reasoningEffortFromEnv(init.environ_map, "MICROAGENT_REASONING_EFFORT", &opts.reasoning_effort, &env_problem);
     temperatureFromEnv(init.environ_map, "MICROAGENT_TEMPERATURE", &opts.temperature, &env_problem);
     ceilingFromEnv(usize, init.environ_map, "MICROAGENT_MAX_TURNS", .max_turns, &opts.max_turns, &env_problem);
-    ceilingFromEnv(u32, init.environ_map, "MICROAGENT_MAX_TOKENS", .max_tokens, &opts.max_tokens, &env_problem);
+    readMaxTokens(init.environ_map, &opts, &env_problem);
     ceilingFromEnv(u32, init.environ_map, "MICROAGENT_STALL_TIMEOUT", .stall_timeout, &opts.stall_timeout_s, &env_problem);
     opts.ca_bundle = net.caBundlePath(init.environ_map);
     optionalCeilingFromEnv(init.environ_map, "MICROAGENT_BUDGET_SECONDS", .budget, &opts.budget_s, &env_problem);
@@ -10328,7 +10391,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     if (env_problem) |problem| reportEnvProblem(io, arena, problem, opts.from_flag, &err_buf);
 
     const loaded = loadConfig(io, init, arena, opts.config);
-    if (toolConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
+    if (runConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
     try applyModels(io, arena, &opts, opts.from_flag.contains(.model) or env_model != null, loaded);
     if (opts.reasoning_effort == null and loaded.reasoning_effort.len != 0) {
         if (reasoningEffort(&err_buf, "config key reasoning_effort", loaded.reasoning_effort, &opts.reasoning_effort)) |msg|
@@ -10704,7 +10767,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                     acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                     continue;
                 };
-                session.opts.model = chosen;
+                selectModel(&session.opts, chosen);
             } else if (std.mem.eql(u8, config_id, "mode")) {
                 if (!std.mem.eql(u8, value.string, "auto") and !std.mem.eql(u8, value.string, "code")) {
                     acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");

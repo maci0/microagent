@@ -756,11 +756,37 @@ def model_option(result: dict[str, Any]) -> dict[str, Any]:
     return next(o for o in result["configOptions"] if o["id"] == "model")
 
 
+def check_model_limits(binary: Path, root: Path, url: str) -> None:
+    Provider.reset()
+    path = root / "model-limits.toml"
+    path.write_text(
+        'model = "a"\n[model_limits."a"]\ncontext_window = 9000\nmax_tokens = 1024\n'
+        '[model_limits."b"]\ncontext_window = 2\n'
+    )
+    env = {"MICROAGENT_CONFIG": str(path)}
+
+    result = invoke(binary, root, url, ["hello"], "", **env)
+    expect(result.returncode == 0 and Provider.seen[0]["max_tokens"] == 1024, result)
+    result = invoke(binary, root, url, ["hello"], "", MICROAGENT_MAX_TOKENS="512", **env)
+    expect(result.returncode == 0 and Provider.seen[0]["max_tokens"] == 512, result)
+    result = invoke(binary, root, url, ["--max-tokens", "1536", "hello"], "", MICROAGENT_MAX_TOKENS="512", **env)
+    expect(result.returncode == 0 and Provider.seen[0]["max_tokens"] == 1536, result)
+    result = invoke(binary, root, url, ["--max-tokens", "9000", "hello"], "", **env)
+    expect(result.returncode == 0 and 0 < Provider.seen[0]["max_tokens"] < 9000, result)
+    result = invoke(binary, root, url, ["--model", "b", "hello"], "", **env)
+    expect(result.returncode == 3 and not Provider.seen and "leaves no output room" in result.stderr, result)
+    path.write_text('[model_limits."a"]\nmax_tokens = 0\n')
+    result = invoke(binary, root, url, ["hello"], "", **env)
+    expect(result.returncode == 2 and not Provider.seen and "model_limits" in result.stderr, result)
+
+
 def check_acp_models(binary: Path, root: Path, url: str) -> None:
     """`models` is the ACP model selector and `model` its default."""
     Provider.reset()
     path = root / "models.toml"
-    path.write_text('model = "b"\nmodels = ["a", "b"]\n')
+    path.write_text(
+        'model = "b"\nmodels = ["a", "b"]\n[model_limits."b"]\ncontext_window = 100000\nmax_tokens = 8192\n'
+    )
     Provider.seen.clear()
     client = AcpClient(binary, root, url, MICROAGENT_CONFIG=str(path))
     try:
@@ -769,13 +795,18 @@ def check_acp_models(binary: Path, root: Path, url: str) -> None:
         model = model_option(new)
         expect(model["currentValue"] == "b" and [o["value"] for o in model["options"]] == ["a", "b"], model)
         session = new["sessionId"]
+        prompt = [{"type": "text", "text": "which model"}]
+        client.call("session/prompt", {"sessionId": session, "prompt": prompt})
+        expect(Provider.seen[0]["model"] == "b" and Provider.seen[0]["max_tokens"] == 8192, Provider.seen)
         switched = client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "a"})
         expect(model_option(switched["result"])["currentValue"] == "a", switched)
         refused = client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "c"})
         expect(refused.get("error", {}).get("code") == -32602, refused)
-        prompt = [{"type": "text", "text": "which model"}]
         client.call("session/prompt", {"sessionId": session, "prompt": prompt})
-        expect(bool(Provider.seen) and Provider.seen[0]["model"] == "a", Provider.seen)
+        expect(Provider.seen[1]["model"] == "a" and Provider.seen[1]["max_tokens"] == 65536, Provider.seen)
+        client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "b"})
+        client.call("session/prompt", {"sessionId": session, "prompt": prompt})
+        expect(Provider.seen[2]["max_tokens"] == 8192, Provider.seen)
     finally:
         client.close()
 
@@ -1025,6 +1056,7 @@ if __name__ == "__main__":
             check_opencode(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_reasoning_config(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_provider_headers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_model_limits(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_discover_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_environment(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

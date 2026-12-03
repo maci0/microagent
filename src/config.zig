@@ -215,6 +215,12 @@ const Server = struct {
     invalid: bool = false,
 };
 
+pub const ModelLimits = struct {
+    model: []const u8,
+    context_window: ?u32 = null,
+    max_tokens: ?u32 = null,
+};
+
 /// What the file said, with the defaults for everything it did not say.
 pub const Config = struct {
     /// Text appended to the system prompt after a blank line, empty for none.
@@ -233,6 +239,8 @@ pub const Config = struct {
     /// The model ids an ACP client may switch the session among, empty for
     /// only `model`. Each is non-empty and named once.
     models: []const []const u8 = &.{},
+    model_limits: []const ModelLimits = &.{},
+    model_limits_problem: ?[]const u8 = null,
     /// Ask the provider's `GET <base_url>/models` for more ids to add to
     /// `models` when an ACP client opens its first session.
     discover_models: bool = false,
@@ -384,7 +392,7 @@ pub const Problem = struct {
 };
 
 /// The section the lines after a header belong to.
-const Section = enum { top, sandbox, mcp, tool, other };
+const Section = enum { top, sandbox, mcp, tool, model_limits, other };
 
 /// Reads the document. Never fails: a document this reader cannot follow
 /// whole is read as far as it can be, and the first line it could not use is
@@ -396,6 +404,8 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     var open: ?*Server = null;
     var presets: std.EnumArray(mcp_mod.Preset, PresetSetting) = .initFill(.{});
     var open_tool: ?ToolTarget = null;
+    var limits: std.ArrayList(ModelLimits) = .empty;
+    var open_limits: ?*ModelLimits = null;
 
     var lines: Lines = .{ .rest = chat.stripBom(text) };
     while (lines.next()) |raw| {
@@ -415,6 +425,15 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             open_tool = null;
             if (std.mem.eql(u8, header.name, "sandbox")) {
                 section = .sandbox;
+            } else if (std.mem.startsWith(u8, header.name, "model_limits.") or std.mem.eql(u8, header.name, "model_limits")) {
+                open = null;
+                section = .other;
+                open_limits = openModelLimits(arena, &limits, header) catch null;
+                if (open_limits == null) {
+                    if (config.model_limits_problem == null) config.model_limits_problem = header.name;
+                } else {
+                    section = .model_limits;
+                }
             } else if (std.mem.eql(u8, header.name, "mcp") and header.array) {
                 servers.append(arena, .{}) catch {
                     // The header is what is named, for the reason the header
@@ -470,6 +489,11 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             continue;
         }
         if (section == .other) continue;
+        if (section == .model_limits) {
+            if (!modelLimitKey(open_limits.?, line) and config.model_limits_problem == null)
+                config.model_limits_problem = open_limits.?.model;
+            continue;
+        }
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse {
             config.note(.{ .key = line, .kind = .unknown_key });
             continue;
@@ -489,7 +513,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             .tool => if (open_tool) |target| toolKey(arena, &config, target, &presets, key, value),
             // The `.other` lines are already past the guard above, so there is
             // no section left to dispatch on here.
-            .other => unreachable,
+            .model_limits, .other => unreachable,
         }
     }
 
@@ -579,7 +603,58 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     }
     config.mcp = entries.items;
     config.presets = presets;
+    config.model_limits = limits.items;
+    for (limits.items) |entry| {
+        if (config.model_limits_problem != null) break;
+        if (entry.context_window == null and entry.max_tokens == null) config.model_limits_problem = entry.model;
+        if (entry.context_window) |window| {
+            if (window < 2 or (entry.max_tokens orelse 0) >= window) config.model_limits_problem = entry.model;
+        }
+    }
     return config;
+}
+
+fn openModelLimits(arena: std.mem.Allocator, limits: *std.ArrayList(ModelLimits), header: Header) error{OutOfMemory}!?*ModelLimits {
+    if (header.array or !std.mem.startsWith(u8, header.name, "model_limits.")) return null;
+    const name = std.mem.trim(u8, header.name["model_limits.".len..], " \t");
+    if (name.len == 0) return null;
+    const model = if (name[0] == '"' or name[0] == '\'') quoted: {
+        const end = (if (name[0] == '"') closingQuote(name) else std.mem.indexOfScalarPos(u8, name, 1, '\'')) orelse return null;
+        if (end != name.len - 1) return null;
+        break :quoted unquote(arena, name) orelse return null;
+    } else bare: {
+        // A TOML bare key: ASCII letters, digits, `_` and `-`.
+        for (name) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return null;
+        }
+        break :bare name;
+    };
+    if (model.len == 0) return null;
+    for (model) |byte| {
+        if (byte <= ' ' or byte == 0x7f) return null;
+    }
+    for (limits.items) |entry| {
+        if (std.mem.eql(u8, entry.model, model)) return null;
+    }
+    try limits.append(arena, .{ .model = model });
+    return &limits.items[limits.items.len - 1];
+}
+
+fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, line, '=') orelse return false;
+    const key = std.mem.trim(u8, line[0..eq], " \t");
+    const value = std.mem.trim(u8, stripComment(line[eq + 1 ..]), " \t");
+    const target = if (std.mem.eql(u8, key, "context_window"))
+        &limits.context_window
+    else if (std.mem.eql(u8, key, "max_tokens"))
+        &limits.max_tokens
+    else
+        return false;
+    if (target.* != null) return false;
+    const number = std.fmt.parseInt(u32, value, 10) catch return false;
+    if (number == 0) return false;
+    target.* = number;
+    return true;
 }
 
 /// A key at the top of the file, outside any table: `system_prompt_extra`,
@@ -1439,6 +1514,51 @@ test "models is an array of model ids, each named once" {
         try std.testing.expectEqualStrings("models", problem.key);
         try std.testing.expectEqual(Problem.Kind.bad_value, problem.kind);
         try std.testing.expectEqual(@as(usize, 0), bad.models.len);
+    }
+}
+
+test "model limits use quoted model ids and positive integer ceilings" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const config = parse(arena,
+        \\models = ["vendor/model.1", "b"]
+        \\[model_limits."vendor/model.1"] # published limits
+        \\context_window = 262_144
+        \\max_tokens = 65_536 # request cap
+        \\[model_limits.'b']
+        \\max_tokens = 8192
+        \\[model_limits.gpt-4o_mini]
+        \\max_tokens = 4096
+        \\[sandbox]
+        \\enabled = true
+    );
+    try std.testing.expect(config.model_limits_problem == null and config.problem == null and config.sandbox.enabled);
+    try std.testing.expectEqual(@as(usize, 3), config.model_limits.len);
+    try std.testing.expectEqualStrings("gpt-4o_mini", config.model_limits[2].model);
+    try std.testing.expectEqualStrings("vendor/model.1", config.model_limits[0].model);
+    try std.testing.expectEqual(@as(?u32, 262144), config.model_limits[0].context_window);
+    try std.testing.expectEqual(@as(?u32, 65536), config.model_limits[0].max_tokens);
+    try std.testing.expect(config.model_limits[1].context_window == null);
+
+    const invalid = [_][]const u8{
+        "",
+        "max_tokens = 0",
+        "max_tokens = \"8192\"",
+        "max_tokens = 4294967296",
+        "max_tokens = 1\nmax_tokens = 2",
+        "max_tokens = 16\ncontext_window = 16",
+        "context_window = 1",
+        "unknown = 25",
+        "max_tokens = 1\n[model_limits.'a']\nmax_tokens = 2",
+    };
+    for (invalid) |body| {
+        const text = try std.mem.concat(arena, u8, &.{ "[model_limits.\"a\"]\n", body });
+        try std.testing.expect(parse(arena, text).model_limits_problem != null);
+    }
+    try std.testing.expect(parse(arena, "[[model_limits.\"a\"]]\nmax_tokens = 8").model_limits_problem != null);
+    for ([_][]const u8{ "[model_limits.vendor/model]", "[model_limits.a.b]", "[model_limits.]", "[model_limits.a]\nmax_tokens = 1\n[model_limits.\"a\"]" }) |text| {
+        try std.testing.expect(parse(arena, try std.mem.concat(arena, u8, &.{ text, "\nmax_tokens = 8" })).model_limits_problem != null);
     }
 }
 

@@ -518,6 +518,35 @@ repeated refuses the list, which is named on stderr. ACP sessions advertise ever
 default. Per-model `base_url`, `api_key` or `headers` are not built: every listed model goes to the
 one provider.
 
+`[model_limits."model-id"]` sets limits for an exact model ID on that provider.
+An ID of only letters, digits, `_` and `-` may go unquoted; quote any other. Keep `model` and `models` at the top of the file, before the tables.
+
+```toml
+model = "vendor/large"
+models = ["vendor/large", "vendor/small"]
+
+[model_limits."vendor/large"]
+context_window = 1048576
+max_tokens = 131072
+
+[model_limits."vendor/small"]
+context_window = 32768
+max_tokens = 8192
+```
+
+Either limit can stand alone. Both take positive integers. A context window
+must be at least two tokens, and a configured `max_tokens` must be smaller
+than its window. Invalid or duplicate tables stop startup. CLI runs and ACP
+sessions use the selected model's limits. The requested output cap comes from
+`--max-tokens`, then `MICROAGENT_MAX_TOKENS`, then the model table, then 65,536.
+
+With a context window set, microagent estimates the prompt at one token per
+three serialized request bytes, including tools and conversation history.
+It compacts old tool results earlier when needed to make room for output,
+then lowers the requested output cap to fit the estimated remaining window.
+If the estimate leaves zero output tokens, it stops before sending the
+request. The provider uses its own tokenizer and enforces the exact limit.
+
 `discover_models = true` adds the provider's own list. When an ACP client opens its first session,
 microagent sends one `GET <base_url>/models` with the key and the `headers` table and adds each
 `data[].id` the configured list (or `model` alone) does not already name, sorted, after it. The

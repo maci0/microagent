@@ -5,9 +5,9 @@
 # it. Every key is optional. A missing key, a bad value or a missing file keeps
 # the built-in default, and the first line this file gets wrong is named on
 # stderr. The run stops instead on a [tools.<name>] table it cannot honor, a
-# model outside models, a reasoning_effort that names no level, and a base_url
-# or api_key it refuses. A flag beats its environment variable, which beats
-# this file.
+# model outside models, invalid model_limits, an invalid reasoning_effort, or a
+# base_url or api_key it refuses. A flag beats its environment variable, which
+# beats this file.
 #
 # A list may span lines, one element per line, each with an optional trailing
 # `#` comment. A list left without its closing bracket is refused by name, and
@@ -209,3 +209,10 @@ runnable check behind for non-trivial logic.
 # [sandbox]
 # enabled = true
 # writable = [".", "/tmp"]
+
+# Limits for one model ID. Either limit can stand alone. The context window
+# covers the estimated prompt plus output. --max-tokens and
+# MICROAGENT_MAX_TOKENS override the model's output cap.
+# [model_limits."vendor/model"]
+# context_window = 262144
+# max_tokens = 65536
