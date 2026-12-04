@@ -10642,6 +10642,12 @@ const AcpPrompt = struct {
     session: *AcpSession,
     cancel: std.atomic.Value(bool) = .init(false),
     sink: acp_mod.Sink = undefined,
+    /// The notification frame this prompt is streaming, kept across chunks so
+    /// a prompt that streams thousands of them allocates the frame once. It is
+    /// the prompt's because the prompt is the only thing that builds it, and a
+    /// connection serving prompt after prompt would otherwise keep every one
+    /// of them at its widest.
+    frame: std.ArrayList(u8) = .empty,
 
     fn init(self: *AcpPrompt) void {
         self.sink = .{
@@ -10652,18 +10658,25 @@ const AcpPrompt = struct {
         };
     }
 
+    fn deinit(self: *AcpPrompt) void {
+        self.frame.deinit(self.conn.gpa);
+    }
+
     fn content(ctx: *anyopaque, bytes: []const u8) void {
         const self: *AcpPrompt = @ptrCast(@alignCast(ctx));
-        const json = acp_mod.messageUpdateJson(std.heap.page_allocator, self.session.id, "agent_message_chunk", bytes) catch return;
-        defer std.heap.page_allocator.free(json);
-        acpNotify(self.conn, "session/update", json) catch {};
+        acpSendMessageChunk(self.conn, &self.frame, self.session.id, "agent_message_chunk", bytes) catch {};
     }
 
     fn toolCall(ctx: *anyopaque, id: []const u8, name: []const u8, args: []const u8, status: []const u8, output: []const u8) void {
         const self: *AcpPrompt = @ptrCast(@alignCast(ctx));
-        const json = acp_mod.toolUpdateJson(std.heap.page_allocator, self.session.id, id, name, args, status, output) catch return;
-        defer std.heap.page_allocator.free(json);
-        acpNotify(self.conn, "session/update", json) catch {};
+        self.frame.clearRetainingCapacity();
+        var aw = std.Io.Writer.Allocating.fromArrayList(self.conn.gpa, &self.frame);
+        acp_mod.writeToolUpdateNotification(&aw.writer, self.conn.gpa, self.session.id, id, name, args, status, output) catch {
+            self.frame = aw.toArrayList();
+            return;
+        };
+        self.frame = aw.toArrayList();
+        acpWrite(self.conn, self.frame.items) catch {};
     }
 
     fn cancelled(ctx: *anyopaque) bool {
@@ -10672,19 +10685,33 @@ const AcpPrompt = struct {
     }
 };
 
+/// One `session/update` frame for a message chunk, built into `frame` and
+/// written under the connection's write lock.
+///
+/// The frame buffer belongs to the caller and keeps its capacity, so the two
+/// allocations this used to make per chunk -- the params on `page_allocator`,
+/// one mapping each, and the envelope around them -- are one buffer that is
+/// allocated when the chunk that first needed it arrived. The bytes on the
+/// wire do not change: `writeMessageUpdateNotification` writes the same frame
+/// the params builder did.
+fn acpSendMessageChunk(conn: *AcpConn, frame: *std.ArrayList(u8), session_id: []const u8, kind: []const u8, text: []const u8) !void {
+    // The buffer keeps its capacity between chunks and starts empty each time:
+    // `fromArrayList` takes the list's length as the frame's, so a frame that
+    // was not cleared would be the previous frame with this one after it.
+    frame.clearRetainingCapacity();
+    var aw = std.Io.Writer.Allocating.fromArrayList(conn.gpa, frame);
+    acp_mod.writeMessageUpdateNotification(&aw.writer, session_id, kind, text) catch |err| {
+        frame.* = aw.toArrayList();
+        return err;
+    };
+    frame.* = aw.toArrayList();
+    try acpWrite(conn, frame.items);
+}
+
 fn acpWrite(conn: *AcpConn, bytes: []const u8) !void {
     conn.mutex.lockUncancelable(conn.io);
     defer conn.mutex.unlock(conn.io);
     try net.writeOut(conn.io, bytes);
-}
-
-/// A JSON-RPC notification. The frame is built on the connection's arena; a
-/// caller inside a prompt builds it in its own callback and passes it here.
-fn acpNotify(conn: *AcpConn, method: []const u8, params_json: []const u8) !void {
-    var aw: std.Io.Writer.Allocating = .init(conn.gpa);
-    defer aw.deinit();
-    try acp_mod.writeNotification(&aw.writer, method, params_json);
-    try acpWrite(conn, aw.written());
 }
 
 fn acpResult(conn: *AcpConn, id: ?std.json.Value, result_json: []const u8) !void {
@@ -11408,15 +11435,15 @@ fn acpReplayHistory(conn: *AcpConn, session: *AcpSession) !void {
     const parsed = try std.json.parseFromSlice(std.json.Value, conn.gpa, complete, .{});
     defer parsed.deinit();
     if (parsed.value != .array) return;
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(conn.gpa);
     for (parsed.value.array.items) |message| {
         if (message != .object) continue;
         const role = chat_mod.str(message.object.get("role")) orelse continue;
         const content = chat_mod.str(message.object.get("content")) orelse continue;
         if (content.len == 0) continue;
         const kind = if (std.mem.eql(u8, role, "user")) "user_message_chunk" else if (std.mem.eql(u8, role, "assistant")) "agent_message_chunk" else continue;
-        const json = try acp_mod.messageUpdateJson(conn.gpa, session.id, kind, content);
-        defer conn.gpa.free(json);
-        try acpNotify(conn, "session/update", json);
+        try acpSendMessageChunk(conn, &frame, session.id, kind, content);
     }
 }
 
@@ -11664,6 +11691,7 @@ fn acpRunPrompt(
 
     var prompt: AcpPrompt = .{ .conn = conn, .session = session };
     prompt.init();
+    defer prompt.deinit();
     session.opts.acp_sink = &prompt.sink;
     defer session.opts.acp_sink = null;
     prompt.cancel.store(false, .release);

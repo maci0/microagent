@@ -428,13 +428,54 @@ pub fn writeErrorDataResponse(w: *std.Io.Writer, id: ?std.json.Value, code: i32,
     try w.writeAll("}}\n");
 }
 
-/// Writes an ACP notification line. `session_id` and `update_json` are the
-/// `params` fields; `update_json` is a complete JSON object.
-pub fn writeNotification(w: *std.Io.Writer, method: []const u8, params_json: []const u8) !void {
+/// The envelope every notification shares, up to the point its params begin.
+fn writeNotificationPrefix(w: *std.Io.Writer, method: []const u8) !void {
     try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":");
     try chat.writeJsonString(w, method);
     try w.writeAll(",\"params\":");
+}
+
+/// Writes an ACP notification line. `session_id` and `update_json` are the
+/// `params` fields; `update_json` is a complete JSON object.
+pub fn writeNotification(w: *std.Io.Writer, method: []const u8, params_json: []const u8) !void {
+    try writeNotificationPrefix(w, method);
     try w.writeAll(params_json);
+    try w.writeAll("}\n");
+}
+
+/// The method every `session/update` frame names. The chunk frames below write
+/// it themselves so the whole frame is one pass into the caller's buffer.
+const session_update = "session/update";
+
+/// Writes one whole `session/update` frame for a message chunk: envelope,
+/// params and newline.
+///
+/// This is the frame the streaming path writes once per content chunk, which
+/// is why it is a writer rather than a builder that returns an owned slice: the
+/// caller keeps one buffer for the prompt and every chunk lands in it, so a
+/// prompt that streams thousands of chunks allocates the frame once instead of
+/// once per chunk.
+pub fn writeMessageUpdateNotification(w: *std.Io.Writer, session_id: []const u8, kind: []const u8, text: []const u8) !void {
+    try writeNotificationPrefix(w, session_update);
+    try writeMessageUpdate(w, session_id, kind, text);
+    try w.writeAll("}\n");
+}
+
+/// Writes one whole `session/update` frame for a tool call or update. Same
+/// contract as `writeMessageUpdateNotification`, for the frames a tool call
+/// emits: `pending`, `in_progress` and its terminal status.
+pub fn writeToolUpdateNotification(
+    w: *std.Io.Writer,
+    allocator: std.mem.Allocator,
+    session_id: []const u8,
+    id: []const u8,
+    name: []const u8,
+    args_json: []const u8,
+    status: []const u8,
+    output: []const u8,
+) !void {
+    try writeNotificationPrefix(w, session_update);
+    try writeToolUpdate(w, allocator, session_id, id, name, args_json, status, output);
     try w.writeAll("}\n");
 }
 
@@ -453,7 +494,13 @@ fn writeId(w: *std.Io.Writer, id: std.json.Value) !void {
 /// `agent_message_chunk`, `agent_thought_chunk` or `user_message_chunk`.
 pub fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, kind: []const u8, text: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
-    const w = &aw.writer;
+    errdefer aw.deinit();
+    try writeMessageUpdate(&aw.writer, session_id, kind, text);
+    return aw.toOwnedSlice();
+}
+
+/// The `session/update` params for a message chunk, into the caller's writer.
+fn writeMessageUpdate(w: *std.Io.Writer, session_id: []const u8, kind: []const u8, text: []const u8) !void {
     try w.writeAll("{\"sessionId\":");
     try chat.writeJsonString(w, session_id);
     try w.writeAll(",\"update\":{\"sessionUpdate\":");
@@ -461,7 +508,6 @@ pub fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, k
     try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
     try chat.writeJsonString(w, text);
     try w.writeAll("}}}");
-    return aw.toOwnedSlice();
 }
 
 /// Builds the `session/update` params for a tool call or update.
@@ -486,7 +532,23 @@ pub fn toolUpdateJson(
     output: []const u8,
 ) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
-    const w = &aw.writer;
+    errdefer aw.deinit();
+    try writeToolUpdate(&aw.writer, allocator, session_id, id, name, args_json, status, output);
+    return aw.toOwnedSlice();
+}
+
+/// The `session/update` params for a tool call or update, into the caller's
+/// writer. `allocator` is only the one `std.json.validate` walks with.
+fn writeToolUpdate(
+    w: *std.Io.Writer,
+    allocator: std.mem.Allocator,
+    session_id: []const u8,
+    id: []const u8,
+    name: []const u8,
+    args_json: []const u8,
+    status: []const u8,
+    output: []const u8,
+) !void {
     try w.writeAll("{\"sessionId\":");
     try chat.writeJsonString(w, session_id);
     const initial = std.mem.eql(u8, status, "pending");
@@ -518,7 +580,6 @@ pub fn toolUpdateJson(
         try w.writeAll("}}]");
     }
     try w.writeAll("}}");
-    return aw.toOwnedSlice();
 }
 
 fn toolKind(name: []const u8) []const u8 {
@@ -1313,4 +1374,35 @@ test "ACP session reads an omitted mcpServers list as no servers" {
         \\{"cwd":"/tmp","mcpServers":null}
     , .{});
     try std.testing.expectError(error.InvalidParams, parseNewSession(a, nulled));
+}
+
+// The frame the streaming path writes is the same frame the builder would
+// have: the envelope, the params and the newline, byte for byte. A client
+// cannot tell which of the two wrote it, so the reuse behind the writer is
+// invisible on the wire.
+test "a notification frame writer and the params builder write the same bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const params = try messageUpdateJson(a, "session/1", "agent_message_chunk", "he said \"hi\"\n");
+    var whole: std.Io.Writer.Allocating = .init(a);
+    try writeNotification(&whole.writer, "session/update", params);
+    var frame: std.Io.Writer.Allocating = .init(a);
+    try writeMessageUpdateNotification(&frame.writer, "session/1", "agent_message_chunk", "he said \"hi\"\n");
+    const frame_bytes = frame.written();
+    try std.testing.expectEqualStrings(whole.written(), frame_bytes);
+    try std.testing.expectEqual('\n', frame_bytes[frame_bytes.len - 1]);
+
+    var tool_whole: std.Io.Writer.Allocating = .init(a);
+    try writeNotification(&tool_whole.writer, "session/update", try toolUpdateJson(a, "session/1", "call/1", "read", "{\"path\":\"a.zig\"}", "completed", "file text"));
+    var tool_frame: std.Io.Writer.Allocating = .init(a);
+    try writeToolUpdateNotification(&tool_frame.writer, a, "session/1", "call/1", "read", "{\"path\":\"a.zig\"}", "completed", "file text");
+    try std.testing.expectEqualStrings(tool_whole.written(), tool_frame.written());
+
+    // One line of JSON, ending where the frame ends rather than where a
+    // previous frame in the same buffer left off.
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, frame_bytes, .{});
+    try std.testing.expectEqualStrings("2.0", parsed.object.get("jsonrpc").?.string);
+    try std.testing.expectEqualStrings("session/update", parsed.object.get("method").?.string);
 }

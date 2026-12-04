@@ -49,6 +49,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   out of `ruff.toml`'s `target-version`, the one line `lint-versions` already holds the linter
   venv, both locks and setup-linters to, and names the interpreter, the floor and the remedy.
 
+### Changed
+
+- An ACP prompt's `session/update` frames are built into one buffer the prompt keeps, instead of
+  two allocations per frame, one of them a `page_allocator` mapping each. A streaming answer is
+  thousands of frames, so the chunk that first needed the frame now allocates it and every chunk
+  after it reuses it: measured on this machine at 6.6 us per frame against 1.4 us, about 100 ms per
+  20,000 frames, and 40,000 fewer `mmap`/`munmap` syscalls per prompt. The bytes on the wire do not
+  change; the params builders and the frame writer are pinned to each other by a test, and
+  `session/load`'s replay builds its frames the same way.
+
 ### Fixed
 
 - An ACP session that ended while its stdin reader was still blocked freed the reader's mailbox
