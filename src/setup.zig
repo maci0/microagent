@@ -14,7 +14,8 @@ pub const usage =
     "Enter keeps the current value; '-' clears a text setting. EOF cancels edits.\n" ++
     "Questions appear on a terminal. With redirected stdin, supply the answers in order.\n" ++
     "  -h, --help     this text\n" ++
-    "  -V, --version  version\n";
+    "  -V, --version  version\n" ++
+    "  -o, --output   auto, text, or json; json prints one result (changed, path)\n";
 
 pub fn configArg(argv: []const []const u8) ![]const u8 {
     if (argv.len == 0) return "";

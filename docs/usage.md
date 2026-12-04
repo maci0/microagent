@@ -202,13 +202,13 @@ examples:
   microagent --print "$(cat task.txt)"
   microagent -- "explain why -Werror is failing in src/net.zig"
 
-exit status: 0 the run finished, 1 the run failed, 2 the command line was
-wrong, 3 the run stopped without an answer (--max-turns, --max-spend-tokens,
-or a budget that ran out, or a last response that carried no text, was cut
-at --max-tokens or the response byte ceiling, or the provider stopped
-generating it) so the answer on
-stdout is a prefix of the work rather than an answer, 130 interrupted
-(Ctrl+C or kill), which takes the tool subprocess with it.
+exit status: 0 the run finished, 1 the run failed, 2 the command line or the
+configuration was wrong, 3 the run stopped without an answer (--max-turns,
+--max-spend-tokens, or a budget that ran out, or a last response that
+carried no text, was cut at --max-tokens or the response byte ceiling, or
+the provider stopped generating it) so the answer on stdout is a prefix of
+the work rather than an answer, 130 interrupted (Ctrl+C or kill), which
+takes the tool subprocess with it.
 
 output: stdout carries the model's text and one JSON line per response,
 {"type":"usage","usage":{...}}, and nothing else. stderr carries the tool

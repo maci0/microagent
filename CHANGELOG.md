@@ -31,6 +31,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   appended nothing until someone repaired the file by hand. Such a line is passed over now: it cannot
   be the row the run is about to record, and the rows beside it are read as before.
 
+- A configuration error's `-o json` envelope names the option its message names. A missing or invalid
+  base url answered with the API key's hint, so a caller was sent to the wrong flag; the hint now
+  names `--base-url`, `MICROAGENT_BASE_URL`, or `base_url` for those errors and keeps the API key's
+  hint where the key is the value at fault. The help's exit-status list says exit 2 covers a bad
+  configuration as well as a bad command line, and `setup`, `update` and `acp` list the global `-o`
+  they already accept.
+
 ## [0.30.0] - 2026-12-05
 
 ### Fixed

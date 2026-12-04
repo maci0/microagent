@@ -588,6 +588,7 @@ const usage_text =
     \\  -c, --check    report the latest release, install nothing
     \\  -h, --help     this text ("microagent help update" too)
     \\  -V, --version  version
+    \\  -o, --output   auto, text, or json (json prints one status document)
     \\
     \\environment:
     \\  GITHUB_TOKEN          bearer for api.github.com, past the anonymous rate limit

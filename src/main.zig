@@ -674,15 +674,15 @@ fn runMain(init: std.process.Init) !u8 {
     opts.api_key = key.value;
     // The message names every source a key may come from, because the one the
     // user wrote is the one they are looking at.
-    if (opts.api_key.len == 0) return configError(io, "no API key: pass --api-key, set {s}, or set api_key in the config file", .{key_var});
+    if (opts.api_key.len == 0) return configErrorHint(io, api_key_hint, "no API key: pass --api-key, set {s}, or set api_key in the config file", .{key_var});
     // The key is written into an `Authorization` header line, so a byte below
     // 0x20 or DEL ends that line and everything after it is a header of the
     // caller's own making. A file edited by hand or an `export` fed a stray
     // newline is the ordinary way one arrives, and the rule is the one a remote
     // MCP key is already held to.
     if (net.hasHeaderControlBytes(opts.api_key))
-        return configError(io, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
-    if (opts.base_url.len == 0) return configError(io, "no base url: pass {s}, set {s}, or set base_url in the config file", .{ base_url_flag, base_url_var });
+        return configErrorHint(io, api_key_hint, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
+    if (opts.base_url.len == 0) return configErrorHint(io, base_url_hint, "no base url: pass {s}, set {s}, or set base_url in the config file", .{ base_url_flag, base_url_var });
     // Refused as a url before it is refused as a leak, because that is what it
     // is: a caller who left the scheme off is told their key was about to go
     // out in the clear, which is a security warning about a value that never
@@ -690,14 +690,14 @@ fn runMain(init: std.process.Init) !u8 {
     // and the temperature name theirs, so an operator is sent to the variable
     // or the config key they wrote rather than to a flag the command line never
     // carried.
-    if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configError(io, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url_source });
+    if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url_source });
     // The url is written into the request line as parsed, so a control byte in
     // one ends that line and everything after it is a request line of the
     // caller's own making. The key is held to the same rule above.
     if (net.hasHeaderControlBytes(opts.base_url))
-        return configError(io, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url_source});
+        return configErrorHint(io, base_url_hint, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url_source});
     if (!net.urlCarriesKey(opts.base_url))
-        return configError(io, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
+        return configErrorHint(io, base_url_hint, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
@@ -1323,13 +1323,13 @@ const help_text =
     \\  microagent --print "$(cat task.txt)"
     \\  microagent -- "explain why -Werror is failing in src/net.zig"
     \\
-    \\exit status: 0 the run finished, 1 the run failed, 2 the command line was
-    \\wrong, 3 the run stopped without an answer (--max-turns, --max-spend-tokens,
-    \\or a budget that ran out, or a last response that carried no text, was cut
-    \\at --max-tokens or the response byte ceiling, or the provider stopped
-    \\generating it) so the answer on
-    \\stdout is a prefix of the work rather than an answer, 130 interrupted
-    \\(Ctrl+C or kill), which takes the tool subprocess with it.
+    \\exit status: 0 the run finished, 1 the run failed, 2 the command line or the
+    \\configuration was wrong, 3 the run stopped without an answer (--max-turns,
+    \\--max-spend-tokens, or a budget that ran out, or a last response that
+    \\carried no text, was cut at --max-tokens or the response byte ceiling, or
+    \\the provider stopped generating it) so the answer on stdout is a prefix of
+    \\the work rather than an answer, 130 interrupted (Ctrl+C or kill), which
+    \\takes the tool subprocess with it.
     \\
     \\output: stdout carries the model's text and one JSON line per response,
     \\{"type":"usage","usage":{...}}, and nothing else. stderr carries the tool
@@ -1374,9 +1374,15 @@ const help_text =
     \\
 ;
 
+/// The hint every error envelope carries unless the call site has a more
+/// useful one for the value it names.
+const help_hint = "microagent --help";
+const api_key_hint = "the API key is --api-key, MICROAGENT_API_KEY, or api_key in the config file";
+const base_url_hint = "the base url is --base-url, MICROAGENT_BASE_URL, or base_url in the config file";
+
 /// Exit 2 with the argument error and a help pointer on stderr.
 fn usageError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
-    die(io, "bad arguments", fmt, args);
+    die(io, "bad arguments", help_hint, fmt, args);
 }
 
 /// A configuration value the program cannot use, whether it arrived on a flag
@@ -1384,17 +1390,20 @@ fn usageError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
 /// argument, but the message names the value and the file or variable it came
 /// from, because a bad env var is otherwise invisible at the call site.
 fn configError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
-    die(io, "bad configuration", fmt, args);
+    die(io, "bad configuration", help_hint, fmt, args);
 }
 
-fn die(io: Io, comptime fallback: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
+/// A configuration error whose envelope can point at the flag, variable or
+/// config key that holds the value, rather than at the usage text for the
+/// whole program.
+fn configErrorHint(io: Io, hint: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
+    die(io, "bad configuration", hint, fmt, args);
+}
+
+fn die(io: Io, comptime fallback: []const u8, hint: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
     if (clispec.json_mode) {
         const detail = std.heap.page_allocator.print(fmt, args) catch fallback;
         const kind = if (comptime std.mem.eql(u8, fallback, "bad configuration")) "config" else "usage";
-        const hint = if (comptime std.mem.eql(u8, fallback, "bad configuration"))
-            "the API key is --api-key, MICROAGENT_API_KEY, or api_key in the config file"
-        else
-            "microagent --help";
         clispec.writeError(io, kind, detail, hint);
         std.process.exit(2);
     }
@@ -10750,13 +10759,13 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     // protocol has to answer `initialize` regardless. The provider settings
     // are checked again when a prompt actually reaches the model.
     if (opts.api_key.len != 0 and net.hasHeaderControlBytes(opts.api_key))
-        return configError(io, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
+        return configErrorHint(io, api_key_hint, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
     if (opts.base_url.len != 0) {
-        if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configError(io, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
+        if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
         if (net.hasHeaderControlBytes(opts.base_url))
-            return configError(io, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url.source});
+            return configErrorHint(io, base_url_hint, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url.source});
         if (!net.urlCarriesKey(opts.base_url))
-            return configError(io, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
+            return configErrorHint(io, base_url_hint, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
     }
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
@@ -11175,6 +11184,7 @@ const acp_usage =
     \\
     \\  -h, --help     this text
     \\  -V, --version  version
+    \\  -o, --output   accepted; ACP frames are unchanged
     \\
 ;
 
