@@ -10603,9 +10603,24 @@ fn acpError(conn: *AcpConn, id: ?std.json.Value, code: i32, message: []const u8)
 }
 
 fn acpErrorData(conn: *AcpConn, id: ?std.json.Value, code: i32, message: []const u8, data_json: ?[]const u8) void {
+    // A notification has no response by definition, even when the method it
+    // names rejects its params: an `id:null` error is a reply the client
+    // cannot match to a request it made. Only a frame that never parsed into
+    // a request is answered that way, and `acpEnvelopeError` writes it.
+    const request_id = id orelse return;
     var aw: std.Io.Writer.Allocating = .init(conn.gpa);
     defer aw.deinit();
-    acp_mod.writeErrorDataResponse(&aw.writer, id, code, message, data_json) catch return;
+    acp_mod.writeErrorDataResponse(&aw.writer, request_id, code, message, data_json) catch return;
+    acpWrite(conn, aw.written()) catch {};
+}
+
+/// Answers a frame that did not parse as a JSON-RPC request. JSON-RPC reserves
+/// `id:null` for exactly this case, where the request's own id could not be
+/// read.
+fn acpEnvelopeError(conn: *AcpConn, code: i32, message: []const u8) void {
+    var aw: std.Io.Writer.Allocating = .init(conn.gpa);
+    defer aw.deinit();
+    acp_mod.writeErrorDataResponse(&aw.writer, null, code, message, null) catch return;
     acpWrite(conn, aw.written()) catch {};
 }
 
@@ -10631,6 +10646,7 @@ fn acpErrorFor(conn: *AcpConn, request: acp_mod.Request, err: anyerror) void {
         error.FrameTooDeep => "Frame too deep",
         error.InvalidRequest => "Invalid request",
         error.RequestCancelled => "Request cancelled",
+        error.MissingProvider => "No provider is configured: set an API key and base URL",
         else => "Internal error",
     };
     acpError(conn, request.id, code, message);
@@ -10948,9 +10964,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         const fa = frame_arena.allocator();
         const request = acp_mod.parseRequest(fa, frame) catch |err| {
             if (err == error.InvalidRequest or err == error.FrameTooDeep)
-                acpError(&conn, null, acp_mod.ErrorCode.invalid_request, "Invalid request")
+                acpEnvelopeError(&conn, acp_mod.ErrorCode.invalid_request, "Invalid request")
             else
-                acpError(&conn, null, acp_mod.ErrorCode.parse_error, "Parse error");
+                acpEnvelopeError(&conn, acp_mod.ErrorCode.parse_error, "Parse error");
             continue;
         };
 
@@ -10962,6 +10978,10 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 };
                 if (conn.mailbox) |mb| mb.cancelActive(sid);
             }
+            // ACP sends this as a notification, which gets no reply. A client
+            // that sent it as a request still gets one: every request is
+            // answered, and the cancel is already done.
+            acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
 
@@ -11123,11 +11143,21 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
 
         if (std.mem.eql(u8, request.method, "session/load")) {
             const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
             const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
             };
+            // As with `session/resume`, a load names the session's working
+            // directory again; a different one would replay history from a
+            // tree its tools no longer run in.
+            if (params.object.get("cwd")) |cwd_value| {
+                if (cwd_value != .string or !std.mem.eql(u8, cwd_value.string, session.cwd)) {
+                    acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
+                    continue;
+                }
+            }
             acpReplayHistory(&conn, session) catch {
                 acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
                 continue;

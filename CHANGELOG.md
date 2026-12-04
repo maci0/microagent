@@ -31,6 +31,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   information. `make check` runs it, and so does the step beside `fmt-check` in
   ci.yml and release.yml, so it gates a push and a tag.
 
+- `microagent acp` reads a `session/new` whose `mcpServers` is omitted as a session with no
+  client servers, which is what the parser's own documentation already promised. Before, a client
+  with no servers to offer had to send an empty list the ACP schema calls required.
+
 ### Fixed
 
 - An ACP connection built each prompt's request prefix and endpoint on the arena the process keeps
@@ -75,6 +79,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   the stock system prompt and every run after it sent the shipped one, with nothing on the machine
   edited in between. The bytes just written are this run's config now, so the two agree, and the
   line naming the new file says the run is using it.
+
+- `microagent acp` answers a `session/cancel` that arrives as a request with an empty result, and
+  sends no reply for a notification whose params it rejects, as JSON-RPC requires; before, the
+  request went unanswered and the rejected notification got an `id: null` error no client can match
+  to anything. A prompt with no provider configured names that rather than `Internal error`, and
+  `session/load` refuses a `cwd` that is not the session's, as `session/resume` already did.
 
 ## [0.30.0] - 2026-12-05
 

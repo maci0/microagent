@@ -1211,7 +1211,9 @@ request and any tool call that has not started, and the outstanding
 `end_turn`, `max_turn_requests`, `max_tokens`, `refusal` or `cancelled`.
 
 A session's `cwd` is the directory the tools run in, and every file path the
-client sends must be absolute. The client-supplied MCP `env` and header values
+client sends must be absolute. `mcpServers` may be omitted when the client has
+none to offer, and `session/load` and `session/resume` refuse a `cwd` other than
+the session's own. The client-supplied MCP `env` and header values
 are used to launch or reach those servers and are never echoed in a session
 update. Image and audio prompt blocks are refused because this agent advertises
 neither capability.

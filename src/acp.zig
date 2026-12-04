@@ -187,9 +187,10 @@ pub fn parseNewSession(allocator: std.mem.Allocator, params: std.json.Value) !Ne
 
     var servers: std.ArrayList(mcp.Entry) = .empty;
     var full: std.ArrayList(McpServer) = .empty;
-    const list = params.object.get("mcpServers") orelse return error.InvalidParams;
-    if (list != .array) return error.InvalidParams;
-    for (list.array.items) |item| {
+    const list = params.object.get("mcpServers");
+    if (list) |l| if (l != .array) return error.InvalidParams;
+    const items = if (list) |l| l.array.items else &[_]std.json.Value{};
+    for (items) |item| {
         const server = try parseMcpServer(allocator, item);
         try servers.append(allocator, server.entry);
         try full.append(allocator, server);
@@ -1268,4 +1269,29 @@ pub fn parseRequest(allocator: std.mem.Allocator, frame: []const u8) !Request {
         else => return error.InvalidRequest,
     };
     return .{ .id = id, .method = method.string, .params = params };
+}
+
+test "ACP session reads an omitted mcpServers list as no servers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // ACP's schema requires the field, but a client with no servers to offer
+    // should not have to send a list it does not use: the omission connects
+    // none, exactly as an empty list does.
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp"}
+    , .{});
+    const session = try parseNewSession(a, value);
+    try std.testing.expectEqualStrings("/tmp", session.cwd);
+    try std.testing.expectEqual(@as(usize, 0), session.servers.len);
+    try std.testing.expectEqual(@as(usize, 0), session.mcp_servers.len);
+    const empty = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp","mcpServers":[]}
+    , .{});
+    try std.testing.expectEqual(@as(usize, 0), (try parseNewSession(a, empty)).servers.len);
+    // An explicit null is not the omitted list: the field's type is an array.
+    const nulled = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp","mcpServers":null}
+    , .{});
+    try std.testing.expectError(error.InvalidParams, parseNewSession(a, nulled));
 }
