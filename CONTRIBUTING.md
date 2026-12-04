@@ -224,7 +224,8 @@ no consumer-visible effect, explain the exception in the pull request.
 Contributors do not tag or publish. For a release rehearsal:
 
 1. Update `build.zig.zon`, the README's version/install examples and the `.TH`
-   version in `docs/microagent.1`.
+   version and date in `docs/microagent.1`. The date is the release date the
+   changelog heading records, and `check-man` compares the two.
 2. Move Unreleased notes to a dated `## [X.Y.Z]` heading and leave an empty
    `## [Unreleased]` heading. Add the release's compare reference and point
    `[Unreleased]` at the new tag.
