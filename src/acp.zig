@@ -15,6 +15,11 @@ const chat = @import("chat.zig");
 /// a date: ACP increments it only for breaking changes.
 pub const protocol_version: i64 = 1;
 
+/// The deepest document a client frame may nest before it is refused. A
+/// `std.json.Value` is built on the stack, so this is the ceiling that keeps a
+/// frame from one client from being a stack overflow in the run.
+const max_frame_depth: usize = 256;
+
 /// The implementation name and version reported by `initialize`.
 pub const agent_name = "microagent";
 
@@ -784,4 +789,365 @@ pub fn parseRequest(allocator: std.mem.Allocator, frame: []const u8) !Request {
         else => return error.InvalidRequest,
     };
     return .{ .id = id, .method = method.string, .params = params };
+}
+
+// `session/new` and `session/prompt` are the two client frames that carry
+// structured params: a directory, one entry per MCP server the run will start,
+// and the blocks a prompt is flattened from. The envelope around them is
+// fuzzed above, which stops at `params`; what a client puts inside it is read
+// only by the parsers here, and a mistake in one of them is a run started in
+// the wrong directory, a child process spawned from a command line nobody
+// wrote, or a server skipped with a line on stderr instead of a session
+// answered. The unit tests above say what the ordinary shapes do; these
+// harnesses hold every accepted shape to the properties the callers rely on
+// whether or not it crashed.
+//
+// `std.testing.fuzz` runs these corpora on every `zig build test`, and through
+// the fuzzer's mutations when the test binary is built in fuzz mode.
+const session_params_corpus = [_][]const u8{
+    "",
+    "{",
+    "[]",
+    "null",
+    "\"cwd\"",
+    "{}",
+    \\{"cwd":"/tmp","mcpServers":[]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"tools","command":"/bin/server","args":["--stdio"],"env":[{"name":"KEY","value":"secret"}]}]}
+    \\{"cwd":"/workspace","mcpServers":[{"type":"stdio","name":"s","command":"/bin/s","args":[]}]}
+    \\{"cwd":"/workspace","additionalDirectories":["/tmp/shared"],"mcpServers":[{"type":"http","name":"remote","url":"https://example.test/mcp","headers":[{"name":"Authorization","value":"Bearer token"}]}]}
+    \\{"cwd":"/workspace","mcpServers":[{"type":"http","name":"remote","url":"https://example.test/mcp","headers":[{"name":"X-Api-Key","value":"k"}]}]}
+    \\{"cwd":"/workspace","mcpServers":[{"type":"sse","name":"events","url":"https://example.test/sse"}]}
+    \\{"cwd":"relative","mcpServers":[]}
+    \\{"cwd":"/tmp"}
+    \\{"cwd":"/tmp","mcpServers":{}}
+    \\{"cwd":"/tmp","mcpServers":[{}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"","command":"/bin/s","args":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"a__b","command":"/bin/s","args":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"","args":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":"--stdio"}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[1,null,"ok"]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[],"env":[{"name":"A=B","value":"x"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[],"env":[{"name":"K","value":"v"},{"name":7,"value":"v"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[],"env":{}}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"grpc","name":"n","command":"/bin/s","args":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"","headers":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X-Key:","value":"v"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X-Key","value":"a\r\nHost: b"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"Content-Type","value":"application/json"},{"name":"X-Extra","value":"1"}]}]}
+    \\{"cwd":"/tmp","additionalDirectories":["relative","/tmp/ok"],"mcpServers":[]}
+    \\{"cwd":"/tmp","additionalDirectories":"/tmp","mcpServers":[]}
+    \\{"cwd":"/tmp\u0000/x","mcpServers":[]}
+    \\{"cwd":"C:\\\\tmp","mcpServers":[]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[],"env":[{"name":"K","value":"v"}],"extra":{"deep":[1,{"a":[]}]}}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"\u001b[31mred","command":"/bin/s","args":["\u0000"]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[]}]} trailing
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[]}]}{"cwd":"/"}
+};
+
+test "a fuzzed session/new names a directory and entries the run can act on" {
+    try std.testing.fuzz({}, fuzzSessionParams, .{ .corpus = &session_params_corpus });
+}
+
+fn fuzzSessionParams(_: void, smith: *std.testing.Smith) !void {
+    var raw: [16 * 1024]u8 = undefined;
+    const bytes: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // Params are what `parseRequest` handed on, which is a value built from a
+    // document no deeper than `max_frame_depth`. Bytes that are not one are
+    // spliced into every field an entry has instead, so a mutated brace costs
+    // the run a different shape rather than the walk inside `parseMcpServer`.
+    const params = paramsValue(arena, bytes) orelse try splicedSessionParams(arena, bytes);
+
+    const session = parseNewSession(arena, params) catch |err| switch (err) {
+        // The refusal a caller answers with `-32602`. Params this parser could
+        // not read are params it cannot read a second time, so a refusal that
+        // depended on when it was asked is a frame two runs disagree on.
+        error.InvalidParams => {
+            try std.testing.expectError(error.InvalidParams, parseNewSession(arena, params));
+            return;
+        },
+        else => return err,
+    };
+
+    // The directory is the one the run switches to before it does anything
+    // else: absolute, and free of the byte that would end it inside a syscall.
+    try std.testing.expect(std.fs.path.isAbsolute(session.cwd));
+    try std.testing.expect(std.mem.indexOfScalar(u8, session.cwd, 0) == null);
+
+    // Three views of one list. A caller indexes the transports and the entries
+    // beside the servers, so one that is shorter than the others hands a caller
+    // another server's transport, or reads past the end.
+    try std.testing.expectEqual(session.servers.len, session.mcp_servers.len);
+    try std.testing.expectEqual(session.servers.len, session.transports.len);
+
+    // The roots a session may touch are the paths its tools open, so each is
+    // one an absolute open can take and nothing else.
+    for (session.additional_directories) |dir| {
+        try std.testing.expect(std.fs.path.isAbsolute(dir));
+        try std.testing.expect(std.mem.indexOfScalar(u8, dir, 0) == null);
+    }
+
+    for (session.mcp_servers, session.transports, session.servers) |server, transport, entry| {
+        try std.testing.expectEqual(transport, server.transport);
+        try std.testing.expectEqualStrings(server.entry.name, entry.name);
+        try std.testing.expectEqualStrings(server.entry.command, entry.command);
+
+        // A name is what the server is reported under and the half of every
+        // exposed tool name that says which server owns it.
+        try std.testing.expect(entry.name.len != 0);
+        try std.testing.expect(std.mem.indexOfScalar(u8, entry.name, 0) == null);
+        switch (transport) {
+            .stdio => {
+                // The child's argv, which a NUL would cut short: the command
+                // would run as a prefix of itself, and an argument would reach
+                // it looking like the one before.
+                try std.testing.expect(entry.command.len != 0);
+                try std.testing.expect(std.mem.indexOfScalar(u8, entry.command, 0) == null);
+                try std.testing.expectEqual(@as(usize, 0), entry.url.len);
+                for (entry.args) |arg| try std.testing.expect(std.mem.indexOfScalar(u8, arg, 0) == null);
+                // The variables the child is handed on top of the scrubbed
+                // environment: a key with an `=` in it is a second variable
+                // smuggled past the name the entry spells.
+                for (entry.env) |pair| {
+                    try std.testing.expect(pair[0].len != 0);
+                    try std.testing.expect(std.mem.indexOfScalar(u8, pair[0], '=') == null);
+                    try std.testing.expect(std.mem.indexOfScalar(u8, pair[0], 0) == null);
+                    try std.testing.expect(std.mem.indexOfScalar(u8, pair[1], 0) == null);
+                }
+            },
+            .http, .sse => {
+                // The header list this build sends, with the key header it
+                // always has: a name or a value carrying a line break is a
+                // second request spliced into the first.
+                try std.testing.expect(entry.url.len != 0);
+                try std.testing.expect(std.mem.indexOfScalar(u8, entry.url, 0) == null);
+                try std.testing.expect(entry.api_key_header.len != 0);
+                try std.testing.expect(std.mem.indexOfAny(u8, entry.api_key_header, ":\r\n\x00") == null);
+                for (entry.headers) |header| {
+                    try std.testing.expect(header[0].len != 0);
+                    try std.testing.expect(std.mem.indexOfAny(u8, header[0], ":\r\n\x00") == null);
+                    try std.testing.expect(std.mem.indexOfAny(u8, header[1], "\r\n\x00") == null);
+                }
+            },
+        }
+    }
+
+    // The same params read twice name the same session: this parser holds no
+    // state across calls, and a client that reconnects with the frame it sent
+    // once gets the session it asked for rather than the last one's shape.
+    const twice = try parseNewSession(arena, params);
+    try std.testing.expectEqualStrings(session.cwd, twice.cwd);
+    try std.testing.expectEqual(session.servers.len, twice.servers.len);
+    try std.testing.expectEqual(session.additional_directories.len, twice.additional_directories.len);
+    for (session.servers, twice.servers) |first, second| try std.testing.expectEqualStrings(first.name, second.name);
+}
+
+/// The bytes in every member of a `session/new`, for a seed that is not a
+/// document. A fuzzer that only ever produced params objects would stop at the
+/// first mutated brace, never reaching the checks the entries are held to.
+fn splicedSessionParams(arena: std.mem.Allocator, bytes: []const u8) !std.json.Value {
+    var jb = chat.JsonBuf.init(arena);
+    const w = jb.writer();
+    try w.writeAll("{\"cwd\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"mcpServers\":[{\"name\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"command\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"args\":[");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("],\"env\":[{\"name\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"value\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("}]},{\"type\":\"http\",\"name\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"url\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"headers\":[{\"name\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"value\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("}]}],\"additionalDirectories\":[");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("]}");
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, jb.items(), .{});
+}
+
+const prompt_params_corpus = [_][]const u8{
+    "",
+    "{",
+    "[]",
+    "null",
+    "{}",
+    \\{"sessionId":"s","prompt":[]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"hello"}]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/a","name":"a"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt","name":"a"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"https://example.test/a%20b"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource","resource":{"uri":"file:///tmp/b","text":"body"}}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource","resource":{"uri":"file:///tmp/b","blob":"AA=="}}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource","resource":{"uri":"file:///tmp/b"}}]}
+    \\{"sessionId":"s","prompt":[{"type":"image","mimeType":"image/png","data":"AA=="}]}
+    \\{"sessionId":"s","prompt":[{"type":"audio","mimeType":"audio/wav","data":"AA=="}]}
+    \\{"sessionId":"s","prompt":[{"type":"text"}]}
+    \\{"sessionId":"s","prompt":[{"text":"no type"}]}
+    \\{"sessionId":"s","prompt":["bare"]}
+    \\{"sessionId":"s","prompt":"not an array"}
+    \\{"sessionId":7,"prompt":[]}
+    \\{"prompt":[]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"has\u0000nul"}]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":""},{"type":"text","text":"\u001b[31m"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///%"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///%zz%2"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/%00"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource","resource":{"uri":"file:///tmp/b","text":"x","blob":"AA=="}}]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"caf\u00e9 \u65e5\u8a00"},{"type":"resource_link","uri":"file:///tmp/b"}]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"x"}],"extra":{"deep":[1,{"a":[]}]}}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"x"}]} trailing
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"x"}]}{"sessionId":"t"}
+};
+
+test "a fuzzed prompt keeps every block the client attached, whole" {
+    try std.testing.fuzz({}, fuzzPromptParams, .{ .corpus = &prompt_params_corpus });
+}
+
+fn fuzzPromptParams(_: void, smith: *std.testing.Smith) !void {
+    var raw: [16 * 1024]u8 = undefined;
+    const bytes: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const params = paramsValue(arena, bytes) orelse try splicedPromptParams(arena, bytes);
+
+    const prompt = parsePrompt(arena, params) catch |err| switch (err) {
+        // Text and `resource_link` are the blocks this build advertises. An
+        // image, an audio block or a prompt that is not a block is refused
+        // with `-32602`, and the same params are refused again.
+        error.InvalidParams => {
+            try std.testing.expectError(error.InvalidParams, parsePrompt(arena, params));
+            return;
+        },
+        else => return err,
+    };
+
+    const blocks = params.object.get("prompt").?.array.items;
+    var given: usize = 0;
+    for (blocks) |block| {
+        const kind = try stringField(block, "type");
+        if (std.mem.eql(u8, kind, "text")) {
+            // A text block is the prompt: what the client wrote is what the
+            // model reads, with nothing cut.
+            const text = try stringField(block, "text");
+            try std.testing.expect(std.mem.indexOf(u8, prompt.text, text) != null);
+            given += text.len;
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "resource_link")) {
+            const uri = try stringField(block, "uri");
+            try std.testing.expect(std.mem.indexOf(u8, prompt.text, uri) != null);
+            if (std.mem.startsWith(u8, uri, "file:///")) {
+                // The decoded path is the name this run's tools can open, and
+                // the URI stays beside it so the two spellings of one link are
+                // both in front of the model.
+                const shown = try chat.percentDecode(arena, uri["file://".len..]);
+                try std.testing.expect(shown.len <= uri.len);
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, shown) != null);
+            }
+            given += uri.len;
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "resource")) {
+            const resource = block.object.get("resource").?;
+            const uri = try stringField(resource, "uri");
+            try std.testing.expect(std.mem.indexOf(u8, prompt.text, uri) != null);
+            // A text resource carries its bytes; a blob is named by its uri and
+            // its size instead of spending the context on base64 the model
+            // cannot read.
+            if (resource.object.get("text")) |text_value| {
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, text_value.string) != null);
+                given += text_value.string.len;
+            }
+            continue;
+        }
+        // Every accepted block is one of the three above, so a kind this
+        // harness does not know is an acceptance `parsePrompt` does not make.
+        return error.TestUnexpectedResult;
+    }
+
+    // Nothing accepted is dropped and nothing is invented: the flattening
+    // carries at least the text and URIs it was given, and it is a flattening
+    // of the blocks rather than a copy of the params object.
+    try std.testing.expect(prompt.text.len >= given);
+    try std.testing.expect(prompt.text.len <= paramsTextBound(arena, params));
+
+    // The same params read twice flatten to the same text: the parser keeps no
+    // state across calls, so a prompt sent twice reaches the model the same
+    // way.
+    const twice = try parsePrompt(arena, params);
+    try std.testing.expectEqualStrings(prompt.text, twice.text);
+}
+
+/// An upper bound on the text one prompt can flatten to, counted from the
+/// params themselves: every string under `prompt` can appear in the answer at
+/// most twice (the decoded path and the URI it came from), and the brackets
+/// and labels this parser writes around one string are under 128 bytes. A
+/// flattening that grew a string it was given, or carried the whole object it
+/// was handed, is past this.
+fn paramsTextBound(arena: std.mem.Allocator, params: std.json.Value) usize {
+    var total: usize = 0;
+    var stack: std.ArrayList(std.json.Value) = .empty;
+    stack.append(arena, params) catch return std.math.maxInt(usize);
+    while (stack.pop()) |value| switch (value) {
+        .string => |s| total +|= 2 * s.len + 128,
+        .array => |a| stack.appendSlice(arena, a.items) catch return std.math.maxInt(usize),
+        .object => |o| {
+            var it = o.iterator();
+            while (it.next()) |entry| stack.append(arena, entry.value_ptr.*) catch return std.math.maxInt(usize);
+        },
+        else => {},
+    };
+    return total;
+}
+
+/// The bytes in every block a `session/prompt` can carry, for a seed that is
+/// not a document. The bytes reach a text block, a link's URI and a resource's
+/// URI and text, so one seed covers the three arms `parsePrompt` flattens.
+fn splicedPromptParams(arena: std.mem.Allocator, bytes: []const u8) !std.json.Value {
+    var jb = chat.JsonBuf.init(arena);
+    const w = jb.writer();
+    try w.writeAll("{\"sessionId\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"prompt\":[{\"type\":\"text\",\"text\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("},{\"type\":\"resource_link\",\"uri\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("},{\"type\":\"resource\",\"resource\":{\"uri\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"text\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("}}]}");
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, jb.items(), .{});
+}
+
+/// The params a frame carries, or null for bytes the envelope parser refuses
+/// before this one sees them. The depth cap is the envelope's: a
+/// `std.json.Value` is built on the stack, and a document nested past
+/// `max_frame_depth` never reaches these parsers.
+fn paramsValue(arena: std.mem.Allocator, bytes: []const u8) ?std.json.Value {
+    var scanner = std.json.Scanner.initCompleteInput(arena, bytes);
+    defer scanner.deinit();
+    while (true) {
+        const token = scanner.next() catch return null;
+        if (token == .end_of_document) break;
+        if (scanner.stackHeight() > max_frame_depth) return null;
+    }
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch null;
 }
