@@ -8,16 +8,31 @@ description: install the ShellCheck, ruff and yamllint versions the gate runs, p
 runs:
   using: composite
   steps:
-    # Ubuntu's ShellCheck 0.9 lacks optional checks the gate enables.
-    - name: install ShellCheck 0.12.0
+    # Ubuntu's ShellCheck 0.9 lacks optional checks the gate enables. The
+    # version is declared once, in the Makefile's SHELLCHECK_VERSION, and read
+    # through `required-shellcheck-version` here the way the toolchain version is
+    # read out of build.zig.zon above: `make lint-shell` enables optional checks
+    # by name and refuses a name the installed release does not list, so the
+    # version that decides the gate is the one the Makefile names rather than a
+    # second spelling of it in this file. The digest stays a literal because it
+    # is what pins the bytes: a bump that does not bring the new artifact's
+    # sha256 with it fails the install instead of quietly running another
+    # release than the gate enabled its checks from.
+    - name: install ShellCheck
       shell: bash
       run: |
         set -euo pipefail
-        curl -fL https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz \
-          -o "$RUNNER_TEMP/shellcheck.tar.xz"
-        printf '%s  %s\n' 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 "$RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
-        tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
-        echo "$RUNNER_TEMP/shellcheck-v0.12.0" >> "$GITHUB_PATH"
+        version="$(make --no-print-directory required-shellcheck-version)"
+        if [ -z "$version" ]; then
+          echo "the Makefile declares no SHELLCHECK_VERSION to install" >&2
+          exit 1
+        fi
+        archive="$RUNNER_TEMP/shellcheck.tar.xz"
+        curl -fL "https://github.com/koalaman/shellcheck/releases/download/v${version}/shellcheck-v${version}.linux.x86_64.tar.xz" \
+          -o "$archive"
+        printf '%s  %s\n' 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 "$archive" | sha256sum -c -
+        tar -xJf "$archive" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/shellcheck-v${version}" >> "$GITHUB_PATH"
 
     # The file is installed with --require-hashes, so an artifact whose
     # sha256 is not the one written down there fails the job instead of

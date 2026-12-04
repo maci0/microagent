@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize fmt fmt-check fmt-python lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test watch test-sanitize fmt fmt-check fmt-python lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version required-shellcheck-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -80,9 +80,16 @@ REPRO_GLOBAL ?= $(CURDIR)/.scratch/repro-global
 # `lint-versions` checks a local install against them, and checks that
 # lint-requirements.in, which lint-requirements.txt is compiled from, names the
 # same two, because the ci.yml lint job installs that file. setup-linters
-# installs ShellCheck 0.12, which provides every optional check below.
+# installs the ShellCheck below, which provides every optional check here.
+#
+# ShellCheck is read by setup-linters through `required-shellcheck-version`
+# rather than spelled into that action's URL, so the pin has one place like the
+# two above: the action's own digest still names one artifact, and a bump here
+# that forgets it fails the install on the sha256 rather than running a
+# different linter than the one this file enabled checks from.
 RUFF_VERSION := 0.16.4
 YAMLLINT_VERSION := 1.38.0
+SHELLCHECK_VERSION := 0.12.0
 
 # The default target is the build, so a bare `make` in a fresh clone is the
 # first thing in the README and it has to do what the README says.
@@ -209,6 +216,7 @@ help:
 	  'check-checksums      every asset in dist/ has a sidecar naming its own digest' \
 	  'sha256-of FILE=<path> the sha256 of one file, through the command checksums wrote with' \
 	  'required-zig-version  the zig version build.zig.zon declares' \
+	  'required-shellcheck-version  the shellcheck version setup-linters installs' \
 	  'clean                 remove zig-out, .zig-cache, dist and the Harbor musl binary'
 
 # The version build.zig.zon declares. ci.yml and release.yml both refuse a
@@ -223,6 +231,15 @@ version:
 # moves, and the one left behind installs a compiler no release ever used.
 required-zig-version:
 	@sed -n 's/^[[:space:]]*\.minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon
+
+# The shellcheck version setup-linters installs on a runner. It is read through
+# here for the reason `required-zig-version` above exists: the action downloads
+# the release its URL names, and a second spelling of the version in this file
+# is the one a bump leaves behind, so CI installs a linter the gate did not ask
+# for and the optional checks below are evaluated by a version this file does
+# not name.
+required-shellcheck-version:
+	@printf '%s\n' '$(SHELLCHECK_VERSION)'
 
 # The published targets, one per line. ci.yml's reproducibility step builds
 # every one of them and a `sed` over this file is a second spelling of the list
@@ -550,7 +567,7 @@ zig-release-version:
 # on them. lint-shell now fails on a name the installed shellcheck does not
 # list, which is what a rename upstream turns this into otherwise.
 #
-# CI installs ShellCheck 0.12 through setup-linters rather than using the
+# CI installs `SHELLCHECK_VERSION` through setup-linters rather than using the
 # runner image's older version. A name the installed shellcheck does not
 # know fails `lint-shell` rather than enabling nothing, which is what the
 # `shellcheck --list-optional` lookup below is for, so adding a check a later
