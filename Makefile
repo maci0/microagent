@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version required-shellcheck-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version required-shellcheck-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -327,8 +327,29 @@ test:
 	  $(ZIG) build test --summary all && $(MAKE) test-cli; \
 	fi
 
+# The Python floor the bench scripts need, read out of ruff.toml rather than
+# written a further time here: `lint-versions` already holds the linter venv,
+# both locks, the Harbor README and setup-linters to that one `pyXY` line, and
+# a literal here would be the sixth record that drifts from it.
+#
+# The floor is not the same question as those five. They are about the venv the
+# linters run in; `make test` runs `python3 bench/*.py` with whatever `python3`
+# PATH names, and `bench/test_cli.py` imports `tomllib`, which arrives in 3.11.
+# A stock macOS ships Apple's 3.9 as `python3`, so the CLI check there dies with
+# an import traceback after the whole Zig suite has already run, instead of
+# saying which interpreter it needed. This is that line, asked before the suite.
+PYTHON_FLOOR := $(shell sed -n 's/^target-version = "py\([0-9][0-9]*\)"$$/\1/p' ruff.toml | sed -n 's/^\([0-9]\)\([0-9][0-9]*\)$$/\1.\2/p')
+
+# The floor asked of the interpreter itself, so the answer is not a traceback
+# from inside a script that already started.
+python-floor:
+	@test -n "$(PYTHON_FLOOR)" || { printf '%s\n' "ruff.toml's target-version names no Python floor this reads (want a 'pyXY' line), so the bench scripts' interpreter cannot be checked" >&2; exit 1; }
+	@PYTHON_FLOOR="$(PYTHON_FLOOR)" python3 -c 'import os, sys; floor = tuple(int(p) for p in os.environ["PYTHON_FLOOR"].split(".")); raise SystemExit(0 if sys.version_info[:len(floor)] >= floor else 1)' || { \
+	  echo "python3 is $$(python3 --version 2>&1 || echo 'not on PATH'), and the bench scripts need $(PYTHON_FLOOR) or newer: bench/test_cli.py imports tomllib, which no older Python has. On macOS 'python3' is Apple's own until a newer one is on PATH; the venv CONTRIBUTING.md builds is $(PYTHON_FLOOR), so export PATH=\"\$$PWD/.scratch/lintenv/bin:\$$PATH\" first" >&2; \
+	  exit 1; }
+
 # Exercise the actual CLI over loopback, without a provider account.
-test-cli: build
+test-cli: build python-floor
 	python3 bench/test_cli.py $(BIN)
 	python3 bench/test_stub_provider.py
 	python3 bench/test_maxrss.py

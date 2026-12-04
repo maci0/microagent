@@ -39,7 +39,11 @@ make OPT=ReleaseFast     # build used for CPU-counter measurements
 ### Linters
 
 `make check` needs `shellcheck`, `ruff`, `yamllint`, `git` and `python3` on `PATH`.
-That Python must import PyYAML to decode workflow `run:` bodies. `make preflight`
+That Python must import PyYAML to decode workflow `run:` bodies, and it must be 3.12
+or newer: `bench/test_cli.py` imports `tomllib`, which arrives in 3.11, and a stock
+macOS ships Apple's 3.9 as `python3`, so the CLI check there stops on an import
+rather than on a test. `make python-floor` asks the interpreter that question and
+names the floor, read from `ruff.toml`'s `target-version`. `make preflight`
 reports missing tools and installation commands. It also notes missing `rg` and
 `ast-grep`: tests using them skip rather than fail, so install both to cover those paths.
 

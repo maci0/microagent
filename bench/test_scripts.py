@@ -135,6 +135,7 @@ def check() -> None:
         check_rows(directory, env)
         check_locks(directory, env)
         check_changelog_order(directory, env)
+        check_python_floor(directory, env)
 
 
 def check_harbor_ceilings(root: Path, env: dict[str, str], record: Path, ceilings: Path) -> None:
@@ -242,6 +243,60 @@ def check_changelog_order(directory: Path, env: dict[str, str]) -> None:
         check=False,
     )
     expect(result.returncode != 0 and "names no released version" in result.stderr, result)
+
+
+def check_python_floor(directory: Path, env: dict[str, str]) -> None:
+    """The floor `make test` asks of the `python3` its bench scripts run on.
+
+    The scripts run under bare `python3`, which on a stock macOS is Apple's 3.9,
+    and `bench/test_cli.py` imports `tomllib`, which arrives in 3.11: the CLI
+    check used to stop on an import traceback after the whole Zig suite had run.
+    The floor is read out of `ruff.toml` so it cannot drift from the line
+    `lint-versions` holds the linter venv and both locks to, and the answer has
+    to be a refusal naming the interpreter and the floor rather than a silent
+    pass. A `python3` stand-in answers the version question for a 3.9 host
+    without needing one.
+    """
+    fixture = directory / "python-floor"
+    fixture.mkdir()
+    shutil.copy2(ROOT / "Makefile", fixture / "Makefile")
+    shutil.copy2(ROOT / "ruff.toml", fixture / "ruff.toml")
+    make = shutil.which("make")
+    expect(make is not None, "make is required to run the Python floor target")
+    old = directory / "old-python"
+    old.mkdir()
+    (old / "python3").write_text(
+        "#!/bin/sh\n"
+        "# An interpreter below the floor, as the version check reads it.\n"
+        'case "$1" in\n'
+        "  --version) echo 'Python 3.9.6';;\n"
+        "esac\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (old / "python3").chmod(0o700)
+    made = dict(env, PATH=f"{old}{os.pathsep}{env['PATH']}")
+
+    def floor():
+        # because: this repository's own target, over a synthetic tree in a temporary directory
+        return subprocess.run(  # noqa: S603
+            [make, "--no-print-directory", "python-floor"],
+            cwd=fixture,
+            env=made,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    result = floor()
+    expect(result.returncode != 0 and "3.9.6" in result.stderr and "tomllib" in result.stderr, result)
+
+    # A ruff.toml with no target-version names no floor, and a check that read
+    # nothing would pass every interpreter rather than refuse the tree.
+    (fixture / "ruff.toml").write_text("# no target-version here\n", encoding="utf-8")
+    result = floor()
+    expect(result.returncode != 0 and "names no Python floor" in result.stderr, result)
 
 
 def check_locks(directory: Path, env: dict[str, str]) -> None:

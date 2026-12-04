@@ -35,6 +35,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   client servers, which is what the parser's own documentation already promised. Before, a client
   with no servers to offer had to send an empty list the ACP schema calls required.
 
+- The `python3` `make test` runs the bench scripts on is asked its version before the CLI check
+  starts. `bench/test_cli.py` imports `tomllib`, which arrives in 3.11, and a stock macOS ships
+  Apple's 3.9 as `python3`, so the check stopped on an import traceback after the whole Zig suite
+  had already run instead of naming the interpreter it needed. `make python-floor` reads the floor
+  out of `ruff.toml`'s `target-version`, the one line `lint-versions` already holds the linter
+  venv, both locks and setup-linters to, and names the interpreter, the floor and the remedy.
+
 ### Fixed
 
 - The instruction gate no longer gives a verdict on a measurement that did not repeat. A perf
