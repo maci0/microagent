@@ -10526,6 +10526,17 @@ fn acpErrorFor(conn: *AcpConn, request: acp_mod.Request, err: anyerror) void {
     acpError(conn, request.id, code, message);
 }
 
+/// Ends a session: its MCP servers down, its log closed, its message array
+/// freed. A session ends in three places (a `session/close`, a `session/delete`,
+/// and the connection itself closing), and three copies of one teardown
+/// sequence was the drift risk a fourth field on `AcpSession` would have
+/// inherited, so the sequence is spelled once and every end calls it.
+fn acpEndSession(io: Io, gpa: std.mem.Allocator, session: *AcpSession) void {
+    session.opts.mcp.shutdown(io);
+    session_mod.close(io, &session.log);
+    session.msgs.deinit(gpa);
+}
+
 /// Frames read from stdin, handed to the protocol loop. A dedicated reader
 /// thread is what lets `session/cancel` arrive while a prompt is running: the
 /// main thread is inside the provider request, so it cannot be the one
@@ -10766,12 +10777,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     var conn: AcpConn = .{ .io = io, .gpa = gpa, .arena = arena };
     defer {
         var sit = conn.sessions.valueIterator();
-        while (sit.next()) |session_ptr| {
-            const session = session_ptr.*;
-            session.opts.mcp.shutdown(io);
-            session_mod.close(io, &session.log);
-            session.msgs.deinit(gpa);
-        }
+        while (sit.next()) |session_ptr| acpEndSession(io, gpa, session_ptr.*);
         conn.sessions.deinit(gpa);
     }
 
@@ -10955,12 +10961,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
             };
-            if (conn.sessions.fetchRemove(sid)) |removed| {
-                const session = removed.value;
-                session.opts.mcp.shutdown(io);
-                session_mod.close(io, &session.log);
-                session.msgs.deinit(gpa);
-            }
+            if (conn.sessions.fetchRemove(sid)) |removed| acpEndSession(io, gpa, removed.value);
             acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
@@ -10997,12 +10998,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
             };
-            if (conn.sessions.fetchRemove(sid)) |removed| {
-                const session = removed.value;
-                session.opts.mcp.shutdown(io);
-                session_mod.close(io, &session.log);
-                session.msgs.deinit(gpa);
-            }
+            if (conn.sessions.fetchRemove(sid)) |removed| acpEndSession(io, gpa, removed.value);
             acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
