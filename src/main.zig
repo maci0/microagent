@@ -528,7 +528,12 @@ fn runMain(init: std.process.Init) !u8 {
             clispec.writeSchema(io, init.arena.allocator(), filter) catch |err| switch (err) {
                 error.NoMatch => return usageError(io, "schema has no command '{s}'", .{clip(filter)}),
                 else => {
-                    net.writeErr(io, "microagent: could not write the schema\n");
+                    // The cause is the one thing an operator can act on: a
+                    // closed stdout and an out-of-memory are the same sentence
+                    // without it, and the envelope keeps its own wording so a
+                    // reader of the structured error sees one kind and not
+                    // two.
+                    net.note(io, init.arena.allocator(), "microagent: could not write the schema ({s})\n", .{@errorName(err)});
                     if (clispec.json_mode) clispec.writeError(io, "failure", "could not write the schema", "");
                     return 1;
                 },
