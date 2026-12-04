@@ -485,7 +485,7 @@ pub const Server = struct {
             // accepts, held at nanoseconds) answered every HTTP MCP call with
             // an instant timeout and marked the server dead for the rest of the
             // run. A deadline already behind this reading keeps the zero.
-            const left_ms = std.math.cast(u64, @divTrunc(left.raw.nanoseconds, std.time.ns_per_ms)) orelse
+            const left_ms: u64 = std.math.cast(u64, @divTrunc(left.raw.nanoseconds, std.time.ns_per_ms)) orelse
                 if (left.raw.nanoseconds > 0) std.math.maxInt(u64) else 0;
             timeout_ms = @min(timeout_ms, left_ms);
             // A caller clock with under a millisecond left resolves to a whole

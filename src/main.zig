@@ -10568,7 +10568,11 @@ const AcpMailbox = struct {
     mutex: Io.Mutex = .init,
     condition: Io.Condition = .init,
     frames: std.ArrayList([]u8) = .empty,
-    done: bool = false,
+    /// Written by the reader thread and read by the protocol loop, which asks
+    /// it to decide between joining the reader and leaving it to process exit.
+    /// The store happens under `mutex`, but that question is asked outside it,
+    /// where a plain `bool` load is a race against the store that answers it.
+    done: std.atomic.Value(bool) = .init(false),
     cancel_mutex: Io.Mutex = .init,
     active: ?*std.atomic.Value(bool) = null,
     active_id: ?[]const u8 = null,
@@ -10585,7 +10589,7 @@ const AcpMailbox = struct {
     fn pop(self: *AcpMailbox) ?[]u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.frames.items.len == 0 and !self.done) {
+        while (self.frames.items.len == 0 and !self.done.load(.acquire)) {
             self.condition.wait(self.io, &self.mutex) catch return null;
         }
         if (self.frames.items.len == 0) return null;
@@ -10594,7 +10598,7 @@ const AcpMailbox = struct {
 
     fn finish(self: *AcpMailbox) void {
         self.mutex.lockUncancelable(self.io);
-        self.done = true;
+        self.done.store(true, .release);
         self.condition.broadcast(self.io);
         self.mutex.unlock(self.io);
     }
@@ -10821,7 +10825,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
 
     while (true) {
         const frame = mailbox.pop() orelse {
-            reader_finished = mailbox.done;
+            reader_finished = mailbox.done.load(.acquire);
             return 0;
         };
         defer gpa.free(frame);
