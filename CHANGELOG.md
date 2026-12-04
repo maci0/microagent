@@ -14,6 +14,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- The CLI check runs one scenario twice in one directory and requires the two runs' stdout,
+  stderr and request bodies to be byte for byte identical, so a value drawn off OS entropy, a hash
+  map's order reaching a request, or a wall-clock reading on stdout is a diff rather than a run
+  that looked fine.
+
 ### Fixed
 
 - A JSON error envelope whose message or hint ran past its budget cut the text at a byte, not at a

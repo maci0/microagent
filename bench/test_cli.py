@@ -33,6 +33,11 @@ class Provider(BaseHTTPRequestHandler):
     """
 
     seen: ClassVar[list[dict[str, Any]]] = []
+    # The raw body of each POST, byte for byte and in arrival order. `seen`
+    # answers what a run asked; this answers whether two runs asked with the
+    # same bytes, which a parsed object cannot: key order and whitespace belong
+    # to the client, and a reordered body is a different run.
+    bodies: ClassVar[list[bytes]] = []
     paths: ClassVar[list[str]] = []
     # The request headers of each POST, lower-cased names, in arrival order.
     headers: ClassVar[list[dict[str, str]]] = []
@@ -168,7 +173,9 @@ class Provider(BaseHTTPRequestHandler):
         expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
         Provider.paths.append(self.path)
         Provider.headers.append({k.lower(): v for k, v in self.headers.items()})
-        Provider.seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+        raw = self.rfile.read(int(self.headers["content-length"]))
+        Provider.bodies.append(raw)
+        Provider.seen.append(json.loads(raw))
         if Provider.response_bytes:
             self.bulk_response()
             return
@@ -253,6 +260,7 @@ def invoke(
     binary: Path, root: Path, url: str, args: list[str], prompts: str, **extra_env: str
 ) -> subprocess.CompletedProcess[str]:
     Provider.seen.clear()
+    Provider.bodies.clear()
     Provider.paths.clear()
     Provider.headers.clear()
     # A wholly synthetic environment keeps user credentials and settings out.
@@ -279,6 +287,36 @@ def invoke(
     )
     expect("error(gpa)" not in result.stderr, result.stderr)
     return result
+
+
+def check_replay(binary: Path, root: Path, url: str) -> None:
+    """The same scenario twice is the same run, byte for byte.
+
+    Determinism has one piece of evidence: two runs of one scenario diffed.
+    The provider answers the same frames every run, and `invoke` fixes the
+    working directory, the store and the environment, so what is left that can
+    differ is this program's own nondeterminism: a value drawn off OS entropy,
+    a hash map's order reaching a request body, a wall-clock reading that found
+    its way onto stdout. Both runs share the one directory, so the system
+    prompt names one working directory too and a diff is a leak rather than a
+    different scenario. The bodies are compared as bytes rather than as parsed
+    objects, because the two runs must send one request, not two that happen to
+    agree once parsed.
+    """
+    # A directory of its own, because the store under it collects one log per
+    # run and the checks that follow count the logs in theirs.
+    work = root / "replay"
+    work.mkdir(exist_ok=True, parents=True)
+    Provider.reset()
+    first = invoke(binary, work, url, ["say hi"], "")
+    first_bodies = list(Provider.bodies)
+    second = invoke(binary, work, url, ["say hi"], "")
+    second_bodies = list(Provider.bodies)
+    expect(first.returncode == 0 and second.returncode == 0, (first.stderr, second.stderr))
+    expect(first.stdout == second.stdout, (first.stdout, second.stdout))
+    expect(first.stderr == second.stderr, (first.stderr, second.stderr))
+    expect(len(first_bodies) == 1 and len(second_bodies) == 1, (first_bodies, second_bodies))
+    expect(first_bodies == second_bodies, (first_bodies, second_bodies))
 
 
 def check_refs(root: Path) -> None:
@@ -1170,6 +1208,7 @@ if __name__ == "__main__":
         thread.start()
         try:
             check_refs(Path(temp))
+            check_replay(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_setup(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_setup_terminal(binary, Path(temp))
             check(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
