@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -657,6 +658,7 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
         ("gauntlet.sh", "gauntlet-results.jsonl", 'row-agent:model"\\tag'),
     ):
         check_rows_distinct_runs_kept(bench / name, bench / results, env, agent)
+    check_rows_concurrent(fixture, env)
     check_parallel(fixture, env)
 
 
@@ -688,6 +690,74 @@ def check_rows_distinct_runs_kept(bench_script: Path, results: Path, env: dict[s
     for run_id in ("rows-first", "rows-second"):
         matching = [row for row in rows if row.get("run") == run_id and row.get("agent") == agent]
         expect(len(matching) == 1, f"{run_id} recorded {agent} {len(matching)} times: {matching}")
+
+
+def check_rows_concurrent(fixture: Path, env: dict[str, str]) -> None:
+    """Copies that record at the same instant leave one row between them.
+
+    A run that a caller restarted can overlap the copy it replaces, and both of
+    them record the same (run, agent, task): the read and the append are one
+    step under the file's lock, so the second copy's read happens after the
+    first copy has written and finds the row it would have duplicated.
+
+    The window a race needs is a few microseconds wide, so the copies below are
+    not proof on their own and the lock is held here to make it a wider one: a
+    recorder that takes the lock cannot have appended while this process holds
+    it. The two halves together are the property and the mechanism.
+    """
+    held = fixture / "bench" / "locked-results.jsonl"
+    held.unlink(missing_ok=True)
+    held.write_text("", encoding="utf-8")
+    script = '. "$ROWS"\nrecord_run_row "$RESULTS" \'{"run":"locked","agent":"row-agent"}\' agent\n'
+    # because: the recorder is the actual one, over this fixture's results file
+    with held.open("a", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        recorder = subprocess.Popen(  # noqa: S603
+            ["/bin/sh", "-c", script],
+            cwd=ROOT,
+            env=dict(env, ROWS=str(ROOT / "bench/rows.sh"), RESULTS=str(held)),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and recorder.poll() is None:
+                time.sleep(0.05)
+            expect(recorder.poll() is None, "the recorder appended while the results file was locked")
+            expect(held.read_text(encoding="utf-8") == "", "the recorder wrote while the results file was locked")
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    expect(recorder.wait(timeout=15) == 0, "the recorder failed once the results file was free")
+    expect(
+        len(held.read_text(encoding="utf-8").splitlines()) == 1, "the recorder did not append once the lock was free"
+    )
+
+    results = fixture / "bench" / "concurrent-results.jsonl"
+    release = fixture / "release-rows"
+    release.unlink(missing_ok=True)
+    script = (
+        'until [ -f "$RELEASE" ]; do sleep 0.01; done\n'
+        '. "$ROWS"\n'
+        'record_run_row "$RESULTS" '
+        '\'{"run":"concurrent","agent":"row-agent","task":"fixture","wall_s":1}\' agent task\n'
+    )
+    copies_env = dict(env, RELEASE=str(release), ROWS=str(ROOT / "bench/rows.sh"), RESULTS=str(results))
+    copies = [
+        # because: overlapping actual recorders write only this fixture's results file
+        subprocess.Popen(  # noqa: S603
+            ["/bin/sh", "-c", script],
+            cwd=ROOT,
+            env=copies_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(8)
+    ]
+    release.write_text("go\n", encoding="utf-8")
+    for copy in copies:
+        expect(copy.wait(timeout=15) == 0, "a concurrent copy of the recorder failed")
+    lines = [line for line in results.read_text(encoding="utf-8").splitlines() if line.strip()]
+    expect(len(lines) == 1, f"concurrent copies of one measurement recorded {len(lines)} rows: {lines}")
 
 
 def check_parallel(fixture: Path, env: dict[str, str]) -> None:

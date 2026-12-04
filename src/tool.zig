@@ -2734,11 +2734,14 @@ const PendingFile = struct {
 /// to begin with and happens to hold `new_string` for another reason; the
 /// edit is skipped and the summary counts it as resumed rather than applied,
 /// which is visible in the answer the model reads and re-read with a `read`
-/// rather than a silent skip. The rule is scoped to `multi_edit` and its
-/// retry: `edit` alone refuses an `old_string` that is not there, because a
-/// single replacement has no earlier files to leave the model with a batch to
-/// finish, and reporting "already applied" for a typo'd `old_string` would
-/// hide the typo.
+/// rather than a silent skip. Both tools ask it, because both make the same
+/// replacement: `multi_edit` needs the answer to finish a batch a failed write
+/// left half-applied, and `edit` needs it for the retry it has instead of a
+/// batch — the second `edit` of one change would otherwise be refused with
+/// `old_string not found` for the change it just made. The cost is that the
+/// narrow case above reaches `edit` too: a typo'd `old_string` in a file that
+/// already holds `new_string` is reported as already applied rather than
+/// refused, and the `read` the answer invites is what tells the two apart.
 fn alreadyApplied(raw: []const u8, old: []const u8, new: []const u8, all: bool) ?usize {
     if (old.len == 0 or new.len == 0) return null;
     if (std.mem.eql(u8, old, new)) return null;

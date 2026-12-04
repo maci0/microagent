@@ -38,6 +38,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   configuration as well as a bad command line, and `setup`, `update` and `acp` list the global `-o`
   they already accept.
 
+- Two copies of `bench/run.sh` or `bench/gauntlet.sh` recording under one run id at the same moment
+  no longer append two rows for one measurement. `record_run_row` read the results file, found the
+  row absent and appended it as two steps, so a restarted run that overlapped the copy it replaced
+  left the row twice and a mean over that run averaged one number twice. The read and the append are
+  one step under an exclusive `flock` on the file now, so the second copy reads after the first has
+  written and skips the row it already holds. A filesystem that refuses `flock` keeps the unlocked
+  behaviour rather than losing the row.
+
 ## [0.30.0] - 2026-12-05
 
 ### Fixed
