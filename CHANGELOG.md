@@ -14,6 +14,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- A bench results file with one unreadable line no longer stops every later measurement from being
+  recorded. `record_run_row` reads the file to skip a row it already holds, and a line that was not a
+  JSON object (a run killed between the row and its newline, or a half-written line from an editor)
+  raised there, so every `bench/run.sh` and `bench/gauntlet.sh` invocation after it exited nonzero and
+  appended nothing until someone repaired the file by hand. Such a line is passed over now: it cannot
+  be the row the run is about to record, and the rows beside it are read as before.
+
 ## [0.30.0] - 2026-12-05
 
 ### Fixed

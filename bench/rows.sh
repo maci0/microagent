@@ -53,9 +53,25 @@ path, row_text, *fields = sys.argv[1:]
 row = json.loads(row_text)
 run = row.get("run")
 key = tuple(row.get(name) for name in fields)
+# A line that is not a JSON object is skipped rather than raised on. The file is
+# append-only and a run can die between the newline and the row, so a crashed
+# append or a half-written line from an editor leaves a line no reader can parse
+# beside rows that are fine. A line that cannot be read cannot be the row of this
+# run, so it is passed over; failing here instead made every later run of the
+# script exit nonzero and record nothing, which is a benchmark that stops
+# converging on the tree it measures until someone edits the results file by hand.
+existing = []
 try:
     with open(path, encoding="utf-8") as handle:
-        existing = [json.loads(line) for line in handle if line.strip()]
+        for line in handle:
+            if not line.strip():
+                continue
+            try:
+                row_ = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row_, dict):
+                existing.append(row_)
 except FileNotFoundError:
     existing = []
 if any(
