@@ -3909,6 +3909,16 @@ fn runTurn(
         const reserved = @min(opts.max_tokens, window / 2);
         const message_budget = (@as(usize, window - reserved) *| bytes_per_token) -| framing_bytes;
         if (message_budget < conversation_mod.conversation_soft_limit and msgs.items.len > message_budget) {
+            // The floor is this turn's alone, unlike the 400 KB pass's, which
+            // `run` remembers for the run. That pass may skip a parse it has
+            // already learnt nothing from, because a prompt it then sends too
+            // long only costs bytes. Here the budget is the provider's own
+            // window, so a skipped pass is a request the provider refuses: the
+            // next turn can append a tool result the previous pass never saw,
+            // and the conversation can be over the window while still under a
+            // floor remembered from a shorter one. A pass with nothing to
+            // elide is the price of that, and it is paid only on a run already
+            // sending more than its window holds.
             var floor: usize = 0;
             try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, message_budget);
         }
