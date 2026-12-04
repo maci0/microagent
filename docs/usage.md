@@ -367,8 +367,8 @@ This is the whole list of places one run reaches, and of what it writes down.
 system prompt, the text of every skill the model loaded, and every tool result so far. A tool result
 is whatever the tree held, so file contents, build logs and `bash` output all go to the host the base
 url names, and are re-sent on every later turn. The request body also carries the model name, tool
-schemas, `max_tokens`, optional reasoning and temperature settings, and retained assistant
-reasoning. Headers are authorization, content type, accepted response type, the user agent and
+schemas, `max_tokens`, optional reasoning and temperature settings, a Claude model's
+[cache markers](#prompt-cache), and retained assistant reasoning. Headers are authorization, content type, accepted response type, the user agent and
 every entry of the config's `headers` table; OpenCode also receives a random `x-opencode-session`
 ID shared by the turns in one process, which holds no machine name, account name or other local
 identifier. Under ACP with `discover_models = true`, the first session also sends one
@@ -417,7 +417,34 @@ prompt content stable between turns and invocations with the same directory and 
 
 Caching depends on the provider and model. JSON member order alone does not guarantee a cache hit:
 the provider decides how to turn the request into model tokens, whether to cache them, and how long
-to retain them. The client sends neither `prompt_cache_key` nor `cache_control`.
+to retain them. The client never sends `prompt_cache_key`.
+
+Claude caches nothing unless the request marks it. For a model ID with a segment, split at `/`, `.`
+and `:`, that starts with `claude` (any case: `claude-sonnet-5.5`, `anthropic/claude-sonnet-5.5`,
+`bedrock/us.anthropic.claude-haiku-4-5-v1:0`; not `Qwen3-8B-Claude-Distill`), every request carries
+two markers, `{"type":"ephemeral","ttl":"1h"}`:
+
+- on the system message, sent as a one-element text array, which caches the tools and the system
+  prompt. LiteLLM and OpenRouter both read this placement and pass it on to Anthropic, Vertex AI and
+  Bedrock.
+- as a top-level `cache_control`, which caches the growing conversation where the provider reads it
+  (OpenRouter, or a gateway that forwards it to Anthropic's Messages API).
+
+The TTL is a body field; no header is needed. A 1-hour write costs twice the base input price and a
+read a tenth or less, so the tools and system prompt cost less from the third request within the hour
+(2 + 0.1 + 0.1 against 3). Each request also writes its new conversation tail at twice the price,
+and the last tail is never read, so a short run whose final turn adds a large tool result can cost
+more than an uncached one.
+`prompt_cache` in the config file sets the TTL: `"1h"` (the default), `"5m"` (writes cost 1.25
+times the input price; for runs whose requests start less than five minutes apart) or `"off"`. Any
+other value is named on stderr and keeps `"1h"`.
+Anthropic's own OpenAI-compatible endpoint (`api.anthropic.com/v1/chat/completions`) does not cache
+at all; reach Claude through a gateway. A provider that answers a marked request with HTTP 400, for
+example one that refuses the 1-hour TTL on an older model, gets the turn again without the
+top-level marker, then without the system message's, and the rest of the run (under ACP, the rest
+of the prompt) leaves out what it refused ([Failure handling](#failure-handling)). A local fine-tune whose name starts with
+`claude` gets the markers too; set `prompt_cache = "off"` if its server mishandles them. Other
+models' requests carry no marker and send the stored conversation unchanged.
 
 Changing the model, tool set, working directory, system prompt addendum, repository instructions,
 or skills can change the reusable prefix. Conversation compaction also changes earlier messages.
@@ -466,8 +493,9 @@ Only set it for a model that supports the chosen value. `--reasoning-effort` ove
 `MICROAGENT_REASONING_EFFORT`, which overrides the config; omitted or empty uses the provider's
 default. Invalid level names stop the run before a request. OpenCode receives `reasoning_effort`
 for a level, or `thinking.type = "disabled"` for `none`; other endpoints receive `reasoning.effort`
-or `reasoning.enabled = false`. If the provider rejects optional reasoning or temperature fields
-with HTTP 400, the existing fallback reports the rejection and retries without those settings.
+or `reasoning.enabled = false`. If the provider rejects a request carrying optional reasoning or
+temperature fields with HTTP 400, the fallback reports the rejection and retries without them; cache
+markers on the same request are dropped first ([Failure handling](#failure-handling)).
 
 `headers` is an inline table of headers sent on every provider request, for an upstream
 that needs one the client would otherwise not send, such as a Grok CLI proxy that refuses a
@@ -1073,14 +1101,17 @@ changing the variable.
 
 ## Failure handling
 
-- **Transient failures retry.** Any 5xx, or a connection that dies before the
+- **Transient failures retry.** Any 5xx, a 429 rate limit, or a connection that dies before the
   request reached the provider, is retried twice, with 1 s and 2 s of backoff (or the provider's
-  `Retry-After`, capped at 120 s), before the run exits non-zero. A 408, 425, 429 or 409 is not:
-  each of those is the provider answering a request it has already accepted, and sending the turn
-  again would be a second billable completion of the same turn. Any other rejection (401, 404) fails
-  at once. A 400 does too, with one exception: when reasoning effort or temperature is set,
-  the request is sent once more without the optional reasoning and temperature fields, since some
-  providers refuse those fields rather than the request.
+  `Retry-After`, capped at 120 s and never past `--budget`), before the run exits non-zero.
+  A 408, 425 or 409 is not: each of those is the provider answering a request it has already read,
+  and sending the turn again would be a second billable completion of the same turn. Any other rejection (401, 404) fails
+  at once. A 400 does too, unless the request carries a field some providers refuse rather than the
+  request. Then it is sent again with one less thing per 400: the top-level cache marker, the
+  system message's cache marker (neither of which the operator asked for), then the reasoning and
+  temperature fields, which they did. When a resend succeeds, the rest of the run (under ACP, the
+  prompt) leaves out what that success proves refused: the markers it shed, or, when it needed the
+  fields dropped, only the fields, so the next turn tries the markers again without them.
 - **A sent turn is never re-sent.** When the whole turn was sent and no response arrives, the
   provider may already have generated and billed the completion, so the run ends with the connection
   error on stderr rather than paying twice. A failure the provider reports is named in its own words;

@@ -58,6 +58,11 @@ const std = @import("std");
 const chat = @import("chat.zig");
 const mcp_mod = @import("mcp.zig");
 
+/// How long Claude keeps the prompt prefix a request marks. A 1-hour write
+/// costs twice the input price, a 5-minute one 1.25 times; a read a tenth or
+/// less either way.
+pub const CacheTtl = enum { @"1h", @"5m" };
+
 pub const Impersonate = enum {
     none,
     opencode,
@@ -252,6 +257,8 @@ pub const Config = struct {
     /// order written. Never one in `reserved_provider_headers`.
     headers: []const [2][]const u8 = &.{},
     impersonate: Impersonate = .none,
+    /// The TTL of the cache markers on a Claude request; null (`"off"`) sends none.
+    prompt_cache: ?CacheTtl = .@"1h",
     /// The skill directories the file named, or null when it named none and
     /// the default root applies. An empty list is a file that turned skills
     /// off, which is not the same statement as a file that did not mention
@@ -659,7 +666,7 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
 
 /// A key at the top of the file, outside any table: `system_prompt_extra`,
 /// `agents_files`, `model`, `models`, `discover_models`, `base_url`, `api_key`, `reasoning_effort`,
-/// `headers`, `impersonate`, `skills` and `deny_commands`.
+/// `headers`, `impersonate`, `prompt_cache`, `skills` and `deny_commands`.
 /// `lines` is what
 /// follows this one, for the value that runs over several.
 fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const u8, value_text: []const u8) void {
@@ -709,6 +716,16 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
             return config.note(.{ .key = key, .kind = .bad_value });
         config.impersonate = std.meta.stringToEnum(Impersonate, name) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
+    if (std.mem.eql(u8, key, "prompt_cache")) {
+        const name = unquote(arena, value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        config.prompt_cache = if (std.mem.eql(u8, name, "off"))
+            null
+        else
+            std.meta.stringToEnum(CacheTtl, name) orelse
+                return config.note(.{ .key = key, .kind = .bad_value });
         return;
     }
     if (std.mem.eql(u8, key, "skills")) {
@@ -1422,6 +1439,21 @@ test "impersonate presets validate names and allow explicit header overrides" {
         try std.testing.expectEqual(@as(usize, 1), count);
     }
     try std.testing.expectEqualStrings("impersonate", parse(arena, "impersonate = \"typo\"\n").problem.?.key);
+}
+
+test "prompt_cache is a TTL or off, 1h unless the file says otherwise" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    try std.testing.expectEqual(@as(?CacheTtl, .@"1h"), parse(arena, "").prompt_cache);
+    try std.testing.expectEqual(@as(?CacheTtl, .@"5m"), parse(arena, "prompt_cache = \"5m\"\n").prompt_cache);
+    try std.testing.expectEqual(@as(?CacheTtl, null), parse(arena, "prompt_cache = 'off'\n").prompt_cache);
+    try std.testing.expectEqual(@as(?CacheTtl, null), parse(arena, "prompt_cache = off\n").prompt_cache);
+    for ([_][]const u8{ "prompt_cache = \"2h\"\n", "prompt_cache = \"1H\"\n", "prompt_cache = \"\"\n" }) |text| {
+        const config = parse(arena, text);
+        try std.testing.expectEqualStrings("prompt_cache", config.problem.?.key);
+        try std.testing.expectEqual(@as(?CacheTtl, .@"1h"), config.prompt_cache);
+    }
 }
 
 test "headers is an inline table of provider request headers" {

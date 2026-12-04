@@ -14,6 +14,32 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- Requests for a Claude model (an ID segment, split at `/`, `.` and `:`, starting with `claude`)
+  carry 1-hour prompt cache markers: on the system message, now sent as a one-element text array,
+  and as a top-level `cache_control`. Before, Claude behind a gateway cached nothing. The config key
+  `prompt_cache` sets the TTL: `"1h"` (default), `"5m"` or `"off"`. A provider that answers HTTP
+  400 gets the turn again without the top-level marker, then without the system message's, its
+  `reasoning` and `temperature` kept unless that request is refused too. The rest of the run (under
+  ACP, the prompt) leaves out what the provider refused.
+  Other models' request bodies are unchanged.
+
+### Changed
+
+- A provider that refuses `reasoning` or `temperature` with HTTP 400 and takes the request without
+  them gets neither for the rest of the run (under ACP, the prompt). Before, every turn paid a
+  refused request first.
+
+### Fixed
+
+- An HTTP 429 from the provider is retried like a 5xx: up to three attempts, waiting the
+  `Retry-After` it names (at most 120 s, never past `--budget`) or 1 s then 2 s. Before, one
+  rate-limit refusal ended the run.
+- `microagent acp` no longer crashes at the end of its input: the process waits for the stdin
+  reader to free its buffers before freeing what the reader still uses. Before, it could segfault
+  on exit; a debug build did so on every run and reported the reader's buffers as leaked.
+
 ## [0.27.0] - 2026-12-03
 
 ### Added
@@ -1510,7 +1536,7 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 - Every `src/path:line` citation in `docs/threat-model.md` names the line its
   symbol is defined on. 126 pointed somewhere else, `clip` at
-  `src/main.zig:1078` against a definition on line 1270 among them, and nine
+  line 1078 of `src/main.zig` against a definition on line 1270 among them, and nine
   named updater functions the 0.6.0 rewrite of `microagent update` deleted:
   `fetchAsset`, `fetchBody`, `fetchInto`, `fetchesAsset`, `decide`,
   `replaceVerified`, `replaceExecutable`, `validRepo`, `repoPartOk` and

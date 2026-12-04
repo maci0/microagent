@@ -956,10 +956,8 @@ pub fn retryBackoffMs(attempt: u32, max_wait_ms: u64) u64 {
 /// is refused for both rather than split per method.
 ///
 /// 408, 425 and 429 are in the set because a GET can be asked again for free.
-/// A POST the provider already parsed is not one of those: by the time the
-/// status is in hand the body is on the wire, and each of the three means the
-/// provider received it. `retryablePostStatus` is the half of this set that is
-/// safe to send a second time.
+/// `retryablePostStatus` is the part of this set that is safe to send a POST
+/// a second time.
 pub fn retryableStatus(status: std.http.Status) bool {
     return switch (@backingInt(status)) {
         408, 425, 429 => true,
@@ -970,12 +968,12 @@ pub fn retryableStatus(status: std.http.Status) bool {
 /// Statuses worth sending a POST again. A 5xx is the server failing before it
 /// produced anything, which is the same shape as an error frame that arrives
 /// with nothing behind it: nothing was generated, so the turn is asked again.
-/// 408, 425 and 429 are not, because each one is an answer to a request the
-/// provider has already accepted, and the completion behind it may already have
-/// been generated and billed. Re-sending that body is a second bill, so the
-/// turn is given up the way a lost response head is.
+/// A 429 is a rate limiter refusing the request before the model sees it, and
+/// it usually names the wait in `Retry-After`. 408 and 425 are not retried:
+/// each answers a request the server already read, and the completion behind
+/// it may have been generated and billed.
 pub fn retryablePostStatus(status: std.http.Status) bool {
-    return @backingInt(status) >= 500;
+    return @backingInt(status) >= 500 or status == .too_many_requests;
 }
 
 /// The longest `Retry-After` the agent run will sit out. A provider asking for
@@ -1272,10 +1270,10 @@ test "a key is only sent over a scheme that keeps it off the wire" {
 // The statuses and the transport errors decide whether a turn is asked again,
 // and a set that grows by accident retries a request the server has already
 // answered and refuses. 404 is the one exclusion, and it is pinned here
-// because it is deliberate rather than an oversight. 408, 425 and 429 are the
+// because it is deliberate rather than an oversight. 408 and 425 are the
 // other one: they are worth repeating for a GET, and they are exactly the
 // statuses a POST must not be sent again on, because each is an answer to a
-// body the provider has already accepted.
+// body the server has already read.
 test "only a busy or a broken server is asked again" {
     for ([_]std.http.Status{ .request_timeout, .too_early, .too_many_requests, .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout }) |status| {
         std.testing.expect(retryableStatus(status)) catch |err| {
@@ -1296,15 +1294,16 @@ test "only a busy or a broken server is asked again" {
     try std.testing.expect(retryableStatus(@fromBackingInt(@intCast(600))));
     try std.testing.expect(!retryableStatus(@fromBackingInt(@intCast(499))));
 
-    // A POST is the half of the set that bills. The 5xx range is worth sending
-    // again, because the server failed before it produced anything; the three
-    // statuses above it are not, because each one means the provider already
-    // has the body. The ends of the range are named here too, so a predicate
-    // that drifts back to the GET's set fails here rather than in the run.
-    for ([_]std.http.Status{ .request_timeout, .too_early, .too_many_requests }) |status| {
+    // A POST is the half of the set that bills. The 5xx range and a 429 are
+    // worth sending again, because nothing was generated; 408 and 425 are not,
+    // because each one means the server already read the body. The ends of the
+    // range are named here too, so a predicate that drifts back to the GET's
+    // set fails here rather than in the run.
+    for ([_]std.http.Status{ .request_timeout, .too_early }) |status| {
         try std.testing.expect(retryableStatus(status));
         try std.testing.expect(!retryablePostStatus(status));
     }
+    try std.testing.expect(retryablePostStatus(.too_many_requests));
     try std.testing.expect(retryablePostStatus(@fromBackingInt(@intCast(500))));
     try std.testing.expect(retryablePostStatus(@fromBackingInt(@intCast(599))));
     try std.testing.expect(retryablePostStatus(@fromBackingInt(@intCast(600))));

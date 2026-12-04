@@ -269,6 +269,12 @@ const Options = struct {
     /// it can say what it asked for, and 0 is the one setting under which two
     /// runs of the same conversation and the same model answer alike.
     temperature: ?f64 = null,
+    /// The TTL a Claude request's cache markers ask for (`cacheTtl`); null
+    /// sends none.
+    prompt_cache: ?config_mod.CacheTtl = .@"1h",
+    /// Which of the cache markers this request still carries, lowered one step
+    /// per HTTP 400 (`shedOptional`).
+    cache_markers: Markers = .both,
     /// Stop starting turns once this much time has passed on the monotonic
     /// clock, so a run ends deliberately inside a caller's per-review timeout
     /// instead of being killed in the middle of one. A clock step inside the
@@ -698,6 +704,7 @@ fn runMain(init: std.process.Init) !u8 {
     defer msgs.deinit(gpa);
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
+    opts.prompt_cache = loaded.prompt_cache;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
@@ -2443,6 +2450,7 @@ const LoadedConfig = struct {
     reasoning_effort: []const u8,
     headers: []const [2][]const u8,
     impersonate: config_mod.Impersonate,
+    prompt_cache: ?config_mod.CacheTtl,
     /// The skill directories the config file named, or null when it named
     /// none, which is how the caller tells "use the default root" from "the
     /// file turned skills off".
@@ -2477,6 +2485,7 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .reasoning_effort = parsed.reasoning_effort,
         .headers = parsed.headers,
         .impersonate = parsed.impersonate,
+        .prompt_cache = parsed.prompt_cache,
         .skills = parsed.skills,
         .mcp = parsed.mcp,
         .deny_commands = parsed.deny_commands,
@@ -3826,7 +3835,7 @@ fn runTurn(
     if (opts.context_window) |window| {
         // A provider's tokenizer and chat template are unavailable locally.
         const bytes_per_token = 3;
-        const framing_bytes = prefix.len + body_close.len;
+        const framing_bytes = prefix.len + body_close.len + if (cacheTtl(ep.refused.apply(opts)) != null) cached_system_extra else 0;
         const reserved = @min(opts.max_tokens, window / 2);
         const message_budget = (@as(usize, window - reserved) *| bytes_per_token) -| framing_bytes;
         if (message_budget < conversation_mod.conversation_soft_limit and msgs.items.len > message_budget) {
@@ -4076,6 +4085,13 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
     // Six decimals, so the field is a JSON number on every value the parser
     // accepts rather than a spelling some of them would reach as `1e0`.
     if (opts.temperature) |t| try w.print(",\"temperature\":{d:.6}", .{t});
+    // Automatic caching of the growing conversation, for a provider that reads
+    // a top-level marker (OpenRouter, or a gateway forwarding it to Anthropic's
+    // Messages API).
+    if (cacheTtl(opts)) |ttl| if (opts.cache_markers == .both) {
+        try w.writeAll(",\"cache_control\":");
+        try w.writeAll(cacheControlJson(ttl));
+    };
     try w.writeAll(",\"messages\":");
     return jb.items();
 }
@@ -4083,14 +4099,155 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
 /// The two bytes that close the conversation array and the request object.
 const body_close = "]}";
 
-/// Whether this run sends a request field a provider may not accept:
-/// `reasoning` and `temperature`. Both are optional settings of the operator's
-/// choosing, and one that answers HTTP 400 for either of them is answered for
-/// the whole request, so the turn is sent once more without both rather than
-/// failing a run whose task the model never got to see.
-fn optionalRequestFields(opts: Options) bool {
+/// Claude caches nothing without a marker. The TTL is a body field; no header
+/// is needed.
+fn cacheControlJson(ttl: config_mod.CacheTtl) []const u8 {
+    return switch (ttl) {
+        inline else => |t| "{\"type\":\"ephemeral\",\"ttl\":\"" ++ @tagName(t) ++ "\"}",
+    };
+}
+
+/// The cache markers a request carries, in the order a 400 sheds them: the
+/// top-level one, then the system message's.
+const Markers = enum { none, system, both };
+
+/// The TTL this request's cache markers carry, or null for none: `prompt_cache`
+/// is off, a 400 shed both markers, or the model is not Claude.
+fn cacheTtl(opts: Options) ?config_mod.CacheTtl {
+    if (!namesClaude(opts.model) or opts.cache_markers == .none) return null;
+    return opts.prompt_cache;
+}
+
+/// Whether a segment of `model`, split at `/`, `.` and `:`, starts with
+/// `claude`: `claude-sonnet-5.5`, `anthropic/claude-…`, `bedrock/anthropic.claude-…`
+/// and `vertex_ai/claude-…` do, and a fine-tune named `Qwen3-8B-Claude-Distill`,
+/// served by a template that wants string content, does not.
+fn namesClaude(model: []const u8) bool {
+    var segments = std.mem.tokenizeAny(u8, model, "/.:");
+    while (segments.next()) |segment| {
+        if (std.ascii.startsWithIgnoreCase(segment, "claude")) return true;
+    }
+    return false;
+}
+
+/// The system message's content as a one-element text array with a cache
+/// marker, the only placement every gateway reads (LiteLLM documents no
+/// other). The marker covers the tools and the system prompt, which no turn
+/// changes. Written at send time, so the stored conversation and every other
+/// model's requests stay string-content.
+const cached_system_open = "[{\"type\":\"text\",\"text\":\"";
+fn cachedSystemClose(ttl: config_mod.CacheTtl) []const u8 {
+    return switch (ttl) {
+        inline else => |t| "\",\"cache_control\":" ++ comptime cacheControlJson(t) ++ "}]",
+    };
+}
+/// The bytes the rewrite adds: each piece replaces one quote. Every TTL is
+/// spelled in two characters, so the count is one constant.
+const cached_system_extra = blk: {
+    const close_len = cachedSystemClose(.@"1h").len;
+    for (std.enums.values(config_mod.CacheTtl)) |ttl| std.debug.assert(cachedSystemClose(ttl).len == close_len);
+    break :blk cached_system_open.len - 1 + close_len - 1;
+};
+
+/// The escaped text of the opening system message, `msgs[start..end]`, or null
+/// when the conversation does not open with one.
+const SystemSpan = struct { start: usize, end: usize };
+
+fn systemContentSpan(msgs: []const u8) ?SystemSpan {
+    const head = "[{\"role\":\"system\",\"content\":\"";
+    if (!std.mem.startsWith(u8, msgs, head)) return null;
+    var i = head.len;
+    while (i < msgs.len) : (i += 1) switch (msgs[i]) {
+        '\\' => i += 1,
+        '"' => return .{ .start = head.len, .end = i },
+        else => {},
+    };
+    return null;
+}
+
+/// The conversation as sent: `msgs` itself, or with the system message's
+/// content rewritten by `cached_system_open`/`cachedSystemClose`.
+const WireMessages = struct {
+    msgs: []const u8,
+    span: ?SystemSpan,
+    close: []const u8,
+
+    fn init(msgs: []const u8, ttl: ?config_mod.CacheTtl) WireMessages {
+        const t = ttl orelse return .{ .msgs = msgs, .span = null, .close = "" };
+        return .{ .msgs = msgs, .span = systemContentSpan(msgs), .close = cachedSystemClose(t) };
+    }
+
+    fn len(self: WireMessages) usize {
+        return self.msgs.len + if (self.span != null) cached_system_extra else 0;
+    }
+
+    fn write(self: WireMessages, w: *std.Io.Writer) !void {
+        const s = self.span orelse return w.writeAll(self.msgs);
+        try w.writeAll(self.msgs[0 .. s.start - 1]);
+        try w.writeAll(cached_system_open);
+        try w.writeAll(self.msgs[s.start..s.end]);
+        try w.writeAll(self.close);
+        try w.writeAll(self.msgs[s.end + 1 ..]);
+    }
+};
+
+/// The request to send after an HTTP 400, one step per 400, or null when the
+/// request carries nothing a provider may refuse without the request being
+/// wrong. The cache markers go first, the top-level one before the system
+/// message's: the operator did not ask for them, and a gateway may refuse a
+/// marker, its placement or its TTL. `reasoning` and `temperature`, the
+/// operator's own settings, go only when the request without markers is
+/// refused too. Any of these beats failing a run whose task the model never saw.
+const Shed = struct { opts: Options, fields: []const u8 };
+
+fn shedOptional(opts: Options) ?Shed {
+    var next = opts;
+    if (cacheTtl(opts) != null) {
+        next.cache_markers = if (opts.cache_markers == .both) .system else .none;
+        return .{ .opts = next, .fields = if (opts.cache_markers == .both) "the top-level cache marker" else "the system message's cache marker" };
+    }
+    if (sendsOptionalFields(opts)) {
+        next.reasoning_effort = null;
+        next.temperature = null;
+        return .{ .opts = next, .fields = "the optional request fields" };
+    }
+    return null;
+}
+
+fn sendsOptionalFields(opts: Options) bool {
     return opts.reasoning_effort != null or opts.temperature != null;
 }
+
+/// What a provider has refused so far: the markers it accepts and whether it
+/// refused the optional fields. Lowered only by a request that succeeded after
+/// a 400 (`note`), so later requests skip what is known to fail.
+const Refused = struct {
+    markers: Markers = .both,
+    fields: bool = false,
+
+    /// `opts` without what this provider is known to refuse.
+    fn apply(self: Refused, opts: Options) Options {
+        var next = opts;
+        next.cache_markers = @fromBackingInt(@intCast(@min(@backingInt(opts.cache_markers), @backingInt(self.markers))));
+        if (self.fields) {
+            next.reasoning_effort = null;
+            next.temperature = null;
+        }
+        return next;
+    }
+
+    /// Records what the success of `sent`, after 400s to `first`, proves. A
+    /// success that needed the fields dropped proves nothing about the markers,
+    /// which went first, so only the fields are recorded and the next request
+    /// tries the markers again without them.
+    fn note(self: *Refused, first: Options, sent: Options) void {
+        if (sendsOptionalFields(first) and !sendsOptionalFields(sent)) {
+            self.fields = true;
+        } else if (cacheTtl(first) != null) {
+            self.markers = sent.cache_markers;
+        }
+    }
+};
 
 /// The request body as one buffer, for the callers that need the bytes in hand:
 /// the tests that read a body back, and anything comparing two of them. The
@@ -4098,10 +4255,12 @@ fn optionalRequestFields(opts: Options) bool {
 /// same three parts the stream sends, in the same order.
 fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u8 {
     const prefix = try bodyPrefix(arena, opts);
-    const body = try arena.alloc(u8, prefix.len + messages.len + body_close.len);
-    @memcpy(body[0..prefix.len], prefix);
-    @memcpy(body[prefix.len..][0..messages.len], messages);
-    @memcpy(body[prefix.len + messages.len ..], body_close);
+    const wire = WireMessages.init(messages, cacheTtl(opts));
+    const body = try arena.alloc(u8, prefix.len + wire.len() + body_close.len);
+    var w: std.Io.Writer = .fixed(body);
+    try w.writeAll(prefix);
+    try wire.write(&w);
+    try w.writeAll(body_close);
     return body;
 }
 
@@ -4119,11 +4278,11 @@ fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u
 /// completely sent: without the flag the caller would class that as a
 /// pre-wire failure and re-POST a turn the provider has already generated
 /// and billed.
-fn sendRequest(open: *std.http.Client.Request, chunk: []u8, prefix: []const u8, msgs: []const u8, on_the_wire: *bool) !void {
-    open.transfer_encoding = .{ .content_length = prefix.len + msgs.len + body_close.len };
+fn sendRequest(open: *std.http.Client.Request, chunk: []u8, prefix: []const u8, msgs: WireMessages, on_the_wire: *bool) !void {
+    open.transfer_encoding = .{ .content_length = prefix.len + msgs.len() + body_close.len };
     var bw = try open.sendBodyUnflushed(chunk);
     try bw.writer.writeAll(prefix);
-    try bw.writer.writeAll(msgs);
+    try msgs.write(&bw.writer);
     try bw.writer.writeAll(body_close);
     try bw.end();
     // Everything above wrote into the connection's send buffer; from here the
@@ -4177,6 +4336,10 @@ const Endpoint = struct {
     /// The body's type, the stream accept, the OpenCode session when there is
     /// one, then the config file's `headers`, every turn of the run.
     extra: []const std.http.Header = &.{},
+    /// What this provider refused with HTTP 400, so later turns leave it out.
+    /// Per run in the CLI, per prompt under ACP, where the endpoint is built
+    /// per prompt.
+    refused: *Refused,
 };
 
 fn isOpenCode(arena: std.mem.Allocator, uri: std.Uri) !bool {
@@ -4225,6 +4388,11 @@ fn endpoint(io: Io, arena: std.mem.Allocator, opts: Options) !Endpoint {
     for (opts.headers) |header| try extra.append(arena, .{ .name = header[0], .value = header[1] });
     return .{
         .uri = uri,
+        .refused = refused: {
+            const refused = try arena.create(Refused);
+            refused.* = .{};
+            break :refused refused;
+        },
         .extra = extra.items,
         // What the notes below name, and what the userinfo a base url may carry
         // never reaches: the run's log is not the place for a password.
@@ -4460,15 +4628,21 @@ fn streamChatOnce(
     // The optional request fields are the ones a provider may refuse without
     // the request being wrong: `reasoning` is ours, not theirs, and NVIDIA's
     // NIM answers a request carrying it with
-    // `400 Validation: Unsupported parameter(s): reasoning`. One retry without
-    // them, on a 400, is the difference between "this provider cannot run the
-    // harness" and a run.
-    var prefix_now = prefix;
+    // `400 Validation: Unsupported parameter(s): reasoning`. Resending without
+    // them, one step per 400 (`shedOptional`), is the difference between "this
+    // provider cannot run the harness" and a run. A request leaves out what the provider already
+    // refused, rather than paying a refused request every turn.
+    const first_opts = ep.refused.apply(opts);
+    var req_opts = first_opts;
+    var prefix_now = if (std.meta.eql(ep.refused.*, Refused{})) prefix else try bodyPrefix(arena, req_opts);
+    // Set when a 400 lowered this request; a 200 after that records what it
+    // proves for the rest of the run.
+    var shed_any = false;
+    var wire = WireMessages.init(msgs, cacheTtl(req_opts));
     // One buffer for the request writer to run through: the body itself is
     // written straight from the prefix and the conversation, so this only ever
     // holds a flush's worth.
     var body_chunk: [64 * 1024]u8 = undefined;
-    var dropped_optional = false;
     var attempt: u32 = 0;
     // A rate limit, or a connection that died before the request was on the
     // wire, is the provider's weather rather than the review's verdict: retry
@@ -4500,13 +4674,13 @@ fn streamChatOnce(
         // billed, so the retry has to become the head rule rather than the
         // sending one.
         var body_sent = false;
-        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, &body_chunk, prefix_now, msgs, &body_sent }) catch |err| {
+        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, &body_chunk, prefix_now, wire, &body_sent }) catch |err| {
             const stage: request_stage = if (body_sent) .head else .sending;
             if (worthAnotherAttempt(stage, err) and waitBeforeRetry(io, arena, shown_url, attempt, "sending the request body to", err, budget)) continue;
             if (body_sent) noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
-        if (debug_enabled) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + msgs.len + body_close.len});
+        if (debug_enabled) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + wire.len() + body_close.len});
 
         var response = withStallTimeout(io, opts.stall_timeout_s, std.http.Client.Request.receiveHead, .{ open, &redirect_buffer }) catch |err| {
             // `worthAnotherAttempt` returns false for a head whatever the
@@ -4517,30 +4691,29 @@ fn streamChatOnce(
         };
         if (debug_enabled) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
         if (response.head.status != .ok) {
-            // The one retry the declaration above is for, on the status that
+            // The resends the declaration above is for, on the status that
             // carries the refusal.
-            if (response.head.status == .bad_request and !dropped_optional and optionalRequestFields(opts)) {
-                dropped_optional = true;
+            if (response.head.status == .bad_request) if (shedOptional(req_opts)) |shed| {
                 // The count is the attempt within one request body, so a body
                 // that changed restarts it. Carrying it over spent one of the
                 // three attempts the transient-failure schedule below is
                 // documented to have, and a provider that then answered 429
                 // got one retry where it gets two.
                 attempt = 0;
-                var plain = opts;
-                plain.reasoning_effort = null;
-                plain.temperature = null;
-                prefix_now = try bodyPrefix(arena, plain);
-                net.note(io, arena, "microagent: {s} refused the optional request fields (HTTP 400); retrying once without them\n", .{shown_url});
+                req_opts = shed.opts;
+                shed_any = true;
+                prefix_now = try bodyPrefix(arena, req_opts);
+                wire = WireMessages.init(msgs, cacheTtl(req_opts));
+                net.note(io, arena, "microagent: {s} answered HTTP 400; retrying without {s}\n", .{ shown_url, shed.fields });
                 continue;
-            }
+            };
             // `retryablePostStatus` rather than `retryableStatus`: the body is
-            // already on the wire by the time a status is in hand, and a 408,
-            // 425 or 429 is the provider answering a request it has accepted.
-            // Sending it again is a second billable completion of the same
-            // turn, so those end the turn the way a lost response head does.
-            // A 5xx is the server failing before it produced anything, which is
-            // the same shape as an error frame with nothing behind it.
+            // already on the wire by the time a status is in hand, and a 408
+            // or 425 is the server answering a request it has read. Sending it
+            // again is a second billable completion of the same turn, so those
+            // end the turn the way a lost response head does. A 5xx is the
+            // server failing before it produced anything, and a 429 a rate
+            // limiter refusing before the model ran.
             if (net.retryablePostStatus(response.head.status) and attempt < max_attempts) {
                 // A rate limit carries the wait the provider wants, and its own
                 // backoff is the wrong one to spend: this run's schedule is 1 s
@@ -4597,6 +4770,7 @@ fn streamChatOnce(
             net.writeErr(io, msg);
             return error.ApiError;
         }
+        if (shed_any) ep.refused.note(first_opts, req_opts);
         break :retry response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
     };
 
@@ -6599,6 +6773,44 @@ test "the streamed body is the prefix, the conversation and the close" {
     try std.testing.expectEqualStrings(body_close, body[prefix.len + messages.len ..]);
 }
 
+test "a Claude request caches the system message and the conversation for an hour" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var msgs: std.ArrayList(u8) = .empty;
+    try conversation_mod.openConversation(arena, &msgs, "be \"terse\" \\ ok", "hi");
+
+    const body = try buildBody(arena, .{ .model = "anthropic/Claude-Sonnet-5.5" }, msgs.items);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const top = parsed.object.get("cache_control").?.object;
+    try std.testing.expectEqualStrings("1h", top.get("ttl").?.string);
+    const messages = parsed.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), messages.len);
+    const part = messages[0].object.get("content").?.array.items[0].object;
+    try std.testing.expectEqualStrings("be \"terse\" \\ ok", part.get("text").?.string);
+    try std.testing.expectEqualStrings("ephemeral", part.get("cache_control").?.object.get("type").?.string);
+    try std.testing.expectEqualStrings("1h", part.get("cache_control").?.object.get("ttl").?.string);
+    try std.testing.expectEqualStrings("hi", messages[1].object.get("content").?.string);
+
+    // Every other model's body is the stored conversation, byte for byte.
+    const plain = try buildBody(arena, .{ .model = "gpt-5" }, msgs.items);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "cache_control") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, msgs.items) != null);
+    // `prompt_cache` sets the TTL of both markers, and off sends neither.
+    const five = try buildBody(arena, .{ .model = "claude-haiku-5-5", .prompt_cache = .@"5m" }, msgs.items);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, five, "\"ttl\":\"5m\""));
+    try std.testing.expectEqual((try buildBody(arena, .{ .model = "claude-haiku-5-5" }, msgs.items)).len, five.len);
+    const off = try buildBody(arena, .{ .model = "claude-haiku-5-5", .prompt_cache = null }, msgs.items);
+    try std.testing.expect(std.mem.indexOf(u8, off, "cache_control") == null);
+    for ([_][]const u8{ "claude-sonnet-5-5", "anthropic/claude-opus-5.5", "bedrock/us.anthropic.claude-haiku-4-5-v1:0", "vertex_ai/Claude-3" }) |model|
+        try std.testing.expect(namesClaude(model));
+    for ([_][]const u8{ "Qwen3-8B-Claude-4.5-Opus-Distill", "gpt-5", "" }) |model|
+        try std.testing.expect(!namesClaude(model));
+    // A conversation without an opening system message gets only the top-level marker.
+    const no_system = try buildBody(arena, .{ .model = "claude-haiku-5-5" }, "[{\"role\":\"user\",\"content\":\"hi\"}");
+    try std.testing.expect(std.mem.endsWith(u8, no_system, ",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"));
+}
+
 // The routing half: a `skill` call reaches the run's set rather than the tool
 // module's seven names, and a body on disk comes back. Without this the name
 // comparison could be dropped and the call would read `unknown tool 'skill'`
@@ -7506,9 +7718,70 @@ test "the sampling field is sent only when asked for, and as a JSON number" {
 
     // A provider that refuses the field answers 400 for the whole request, so
     // the retry is keyed on a run that sent one.
-    try std.testing.expect(!optionalRequestFields(plain));
-    try std.testing.expect(optionalRequestFields(greedy));
-    try std.testing.expect(optionalRequestFields(.{ .model = "m", .reasoning_effort = "low" }));
+    try std.testing.expect(shedOptional(plain) == null);
+    try std.testing.expect(shedOptional(greedy).?.opts.temperature == null);
+    try std.testing.expect(shedOptional(.{ .model = "m", .reasoning_effort = "low" }).?.opts.reasoning_effort == null);
+}
+
+test "a 400 sheds the cache markers before the operator's own fields" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const msgs = "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"hi\"}";
+
+    const asked: Options = .{ .model = "claude-haiku-5-5", .reasoning_effort = "high", .temperature = 0 };
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, try buildBody(gpa, asked, msgs), "cache_control"));
+
+    // First the top-level marker: the system message keeps its own.
+    const top = shedOptional(asked).?;
+    try std.testing.expectEqualStrings("the top-level cache marker", top.fields);
+    const top_body = try buildBody(gpa, top.opts, msgs);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, top_body, "cache_control"));
+    try std.testing.expect(std.mem.indexOf(u8, top_body, "cache_control").? > std.mem.indexOf(u8, top_body, "\"messages\":").?);
+
+    // Then the system message's, still with the operator's fields.
+    const system = shedOptional(top.opts).?;
+    try std.testing.expectEqualStrings("high", system.opts.reasoning_effort.?);
+    try std.testing.expectEqual(@as(?f64, 0), system.opts.temperature);
+    const body = try buildBody(gpa, system.opts, msgs);
+    try std.testing.expect(std.mem.indexOf(u8, body, "cache_control") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning\":{\"effort\":\"high\"}") != null);
+
+    const fields = shedOptional(system.opts).?;
+    try std.testing.expect(fields.opts.reasoning_effort == null and fields.opts.temperature == null);
+    try std.testing.expect(shedOptional(fields.opts) == null);
+}
+
+test "a success after a 400 records only what it proves the provider refused" {
+    const asked: Options = .{ .model = "claude-haiku-5-5", .reasoning_effort = "high" };
+    const top = shedOptional(asked).?.opts;
+    const none = shedOptional(top).?.opts;
+    const bare = shedOptional(none).?.opts;
+
+    // Markers shed alone: the markers the provider took are recorded.
+    var refused: Refused = .{};
+    refused.note(asked, top);
+    try std.testing.expectEqual(Markers.system, refused.markers);
+    refused.note(top, none);
+    try std.testing.expectEqual(Markers.none, refused.markers);
+    try std.testing.expect(!refused.fields);
+    try std.testing.expect(cacheTtl(refused.apply(asked)) == null);
+    try std.testing.expectEqualStrings("high", refused.apply(asked).reasoning_effort.?);
+
+    // Fields shed too: the markers went untested on their own, so only the
+    // fields are recorded and the next request sends the markers without them.
+    refused = .{};
+    refused.note(asked, bare);
+    try std.testing.expectEqual(Markers.both, refused.markers);
+    try std.testing.expect(refused.fields);
+    const next = refused.apply(asked);
+    try std.testing.expect(next.reasoning_effort == null and cacheTtl(next) != null and next.cache_markers == .both);
+
+    // Another model sheds only fields.
+    refused = .{};
+    const plain: Options = .{ .model = "gpt-5", .temperature = 0 };
+    refused.note(plain, shedOptional(plain).?.opts);
+    try std.testing.expect(refused.fields and refused.markers == .both);
 }
 
 test "a temperature is a number in range, or a message naming both" {
@@ -7559,18 +7832,17 @@ test "a refused value is reported against where it came from, flag or variable" 
 // is a change to what a billable request is worth repeating, and three examples
 // of each side is not enough to see it happen. `net` names the whole set, and
 // this test is the one that says the run agrees with it rather than with a
-// sample. The 408, 425 and 429 that `retryableStatus` still retries are a GET's
-// answer, not this one's: the body is on the wire by the time the status
-// arrives, and each of the three is the provider answering a request it has
-// already accepted.
+// sample. The 408 and 425 that `retryableStatus` still retries are a GET's
+// answer, not this one's: each is the server answering a request it has
+// already read. A 429 is a rate limiter refusing before the model runs.
 test "only weather-shaped statuses are retried, and a 409 is not one" {
-    for ([_]std.http.Status{ .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout }) |status| {
+    for ([_]std.http.Status{ .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout, .too_many_requests }) |status| {
         std.testing.expect(net.retryablePostStatus(status)) catch |err| {
             std.debug.print("the run would not retry {d}\n", .{@backingInt(status)});
             return err;
         };
     }
-    for ([_]std.http.Status{ .request_timeout, .too_early, .too_many_requests }) |status| {
+    for ([_]std.http.Status{ .request_timeout, .too_early }) |status| {
         std.testing.expect(!net.retryablePostStatus(status)) catch |err| {
             std.debug.print("the run would re-send a turn the provider already accepted ({d})\n", .{@backingInt(status)});
             return err;
@@ -10422,6 +10694,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
 
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
+    opts.prompt_cache = loaded.prompt_cache;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
     var discover_pending = loaded.discover_models;
     opts.disabled_tools = loaded.disabled_tools;
@@ -10460,13 +10733,20 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         if (clispec.json_mode) clispec.writeError(io, "failure", "could not start the ACP stdin reader", "");
         return 1;
     };
-    reader.detach();
+    // The reader frees its buffers after `finish`, so returning before it
+    // exits frees `mailbox` and checks for leaks under it. A reader still
+    // blocked on stdin (a cancelled wait, an error) is left to process exit.
+    var reader_finished = false;
+    defer if (reader_finished) reader.join() else reader.detach();
     var initialized = false;
     var frame_arena = std.heap.ArenaAllocator.init(gpa);
     defer frame_arena.deinit();
 
     while (true) {
-        const frame = mailbox.pop() orelse return 0;
+        const frame = mailbox.pop() orelse {
+            reader_finished = mailbox.done;
+            return 0;
+        };
         defer gpa.free(frame);
         _ = frame_arena.reset(.retain_capacity);
         const fa = frame_arena.allocator();

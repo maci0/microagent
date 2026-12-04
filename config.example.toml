@@ -53,6 +53,11 @@
 # (default), opencode, claude-code, codex, or gemini-cli. Explicit headers win.
 # impersonate = "opencode"
 
+# Prompt cache TTL for Claude models (an ID segment starting with `claude`).
+# "1h" (default) writes at 2x input price, "5m" at 1.25x, "off" sends no cache
+# markers. File only.
+# prompt_cache = "5m"
+
 # Text appended to the system prompt after a blank line, at most 16 KB. A basic
 # string ("..." with the escapes \b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX), a
 # literal string ('...') in which nothing is an escape, or

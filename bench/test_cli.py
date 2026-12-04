@@ -55,6 +55,10 @@ class Provider(BaseHTTPRequestHandler):
     # "" is the ordinary response: a case sets it to the arguments of a call
     # it wants to see dispatched, and clears it again after its own assertions.
     tool_call_args = ""
+    # Answer HTTP 400 to a top-level cache marker ("top") or to any ("any").
+    refuse_cache = ""
+    # Answer HTTP 429 to this many requests first.
+    rate_limited = 0
 
     @classmethod
     def reset(cls) -> None:
@@ -73,6 +77,8 @@ class Provider(BaseHTTPRequestHandler):
         cls.response_calls = False
         cls.reasoning_content = None
         cls.tool_call_args = ""
+        cls.refuse_cache = ""
+        cls.rate_limited = 0
         cls.get_headers = []
         cls.models_body = None
 
@@ -93,6 +99,55 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     @staticmethod
+    def refusal_status() -> int:
+        """The status refusing the request just recorded, or 0 to answer it:
+        400 to the cache marker `refuse_cache` names, 429 for each of the
+        first `rate_limited` requests. Its own method because `do_POST` is at
+        the lint limit.
+        """
+        body = Provider.seen[-1]
+        refused = {"": False, "top": "cache_control" in body, "any": "cache_control" in json.dumps(body)}
+        if refused[Provider.refuse_cache]:
+            return 400
+        if len(Provider.seen) <= Provider.rate_limited:
+            return 429
+        return 0
+
+    def bulk_response(self) -> None:
+        """`response_bytes` of content or tool-call arguments: past the client's
+        16 MB ceiling with no terminator, else ending in `[DONE]`. Its own method for the reason
+        `tool_call_frame` is one: `do_POST` is at the lint limit.
+        """
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        cap = 16 * 1024 * 1024
+        try:
+            if Provider.response_bytes > cap:
+                call = {
+                    "index": 0,
+                    "id": "pending",
+                    "function": {"name": "bash", "arguments": '{"command":"touch ceiling-marker"}'},
+                }
+                self.wfile.write(
+                    ("data: " + json.dumps({"choices": [{"delta": {"tool_calls": [call]}}]}) + "\n\n").encode()
+                )
+            delta = (
+                {"tool_calls": [{"index": 64, "function": {"arguments": "x" * 65536}}]}
+                if Provider.response_calls
+                else {"content": "x" * 65536}
+            )
+            chunk = ("data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\n").encode()
+            for _ in range(Provider.response_bytes // 65536):
+                self.wfile.write(chunk)
+            if Provider.response_bytes > cap:
+                self.rfile.read(1)  # No terminator: the byte ceiling must close the stream.
+            else:
+                self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The client has enforced its ceiling.
+
+    @staticmethod
     def tool_call_frame() -> dict[str, Any]:
         """The one tool call a case asks for, as the choice that carries it.
 
@@ -108,34 +163,15 @@ class Provider(BaseHTTPRequestHandler):
         Provider.headers.append({k.lower(): v for k, v in self.headers.items()})
         Provider.seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
         if Provider.response_bytes:
-            self.send_response(200)
-            self.send_header("content-type", "text/event-stream")
+            self.bulk_response()
+            return
+        status = self.refusal_status()
+        if status:
+            self.send_response(status)
+            if status == 429:
+                self.send_header("retry-after", "3")
+            self.send_header("content-length", "0")
             self.end_headers()
-            cap = 16 * 1024 * 1024
-            try:
-                if Provider.response_bytes > cap:
-                    call = {
-                        "index": 0,
-                        "id": "pending",
-                        "function": {"name": "bash", "arguments": '{"command":"touch ceiling-marker"}'},
-                    }
-                    self.wfile.write(
-                        ("data: " + json.dumps({"choices": [{"delta": {"tool_calls": [call]}}]}) + "\n\n").encode()
-                    )
-                delta = (
-                    {"tool_calls": [{"index": 64, "function": {"arguments": "x" * 65536}}]}
-                    if Provider.response_calls
-                    else {"content": "x" * 65536}
-                )
-                chunk = ("data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\n").encode()
-                for _ in range(Provider.response_bytes // 65536):
-                    self.wfile.write(chunk)
-                if Provider.response_bytes > cap:
-                    self.rfile.read(1)  # No terminator: the byte ceiling must close the stream.
-                else:
-                    self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # The client has enforced its ceiling.
             return
         if Provider.hang:
             if Provider.hang_body:
@@ -551,6 +587,21 @@ def check_tool_outcomes(binary: Path, root: Path, url: str) -> None:
     Provider.tool_call_args = ""
 
 
+def check_rate_limit(binary: Path, root: Path, url: str) -> None:
+    """A 429 is retried after the provider's `Retry-After` (3 s, where the backoff would wait 1 s);
+    one that never lifts ends the run after the three attempts."""
+    Provider.reset()
+    Provider.rate_limited = 1
+    result = invoke(binary, root, url, ["hello"], "")
+    expect(result.returncode == 0 and len(Provider.seen) == 2, (result.stderr, len(Provider.seen)))
+    expect("answered HTTP 429, retrying in 3000ms" in result.stderr, result.stderr)
+    Provider.seen.clear()
+    Provider.rate_limited = 100
+    result = invoke(binary, root, url, ["hello"], "")
+    expect(result.returncode != 0 and len(Provider.seen) == 3, (result.stderr, len(Provider.seen)))
+    Provider.reset()
+
+
 def check_endpoint_paths(binary: Path, root: Path, url: str) -> None:
     Provider.reset()
     for suffix, expected in (
@@ -747,9 +798,11 @@ class AcpClient:
                 return reply
 
     def close(self) -> None:
+        """End of input is a clean exit: 0, no signal and no leak report."""
         self.stdin.close()
-        self.proc.wait(timeout=10)
+        returncode = self.proc.wait(timeout=10)
         self.stdout.close()
+        expect(returncode == 0, f"acp exited {returncode} at end of input")
 
 
 def model_option(result: dict[str, Any]) -> dict[str, Any]:
@@ -778,6 +831,47 @@ def check_model_limits(binary: Path, root: Path, url: str) -> None:
     path.write_text('[model_limits."a"]\nmax_tokens = 0\n')
     result = invoke(binary, root, url, ["hello"], "", **env)
     expect(result.returncode == 2 and not Provider.seen and "model_limits" in result.stderr, result)
+
+
+def check_claude_cache(binary: Path, root: Path, url: str) -> None:
+    """A Claude model's request carries cache markers with the configured TTL, 1 hour unless
+    `prompt_cache` says otherwise; `"off"` and any other model's request carry none."""
+    claude = "anthropic/claude-sonnet-5.5"
+    path = root / "prompt-cache.toml"
+    cases = ((claude, None, "1h"), (claude, "5m", "5m"), (claude, "off", None), ("gpt-5", None, None))
+    for model, setting, ttl in cases:
+        Provider.reset()
+        path.write_text("" if setting is None else f'prompt_cache = "{setting}"\n')
+        result = invoke(binary, root, url, ["--model", model, "hello"], "", MICROAGENT_CONFIG=str(path))
+        expect(result.returncode == 0, result)
+        body = Provider.seen[0]
+        system = body["messages"][0]["content"]
+        if ttl is not None:
+            marker = {"type": "ephemeral", "ttl": ttl}
+            expect(body.get("cache_control") == marker, body)
+            expect(isinstance(system, list) and system[0].get("cache_control") == marker, system)
+        else:
+            expect("cache_control" not in body and isinstance(system, str), body)
+
+    # A 400 sheds one marker at a time, top-level first, the operator's
+    # reasoning kept; the next turn sends only the markers the provider took.
+    args = ["--model", claude, "--reasoning-effort", "high", "--max-turns", "2", "run it"]
+    for mode, notes in (
+        ("top", ["top-level cache marker"]),
+        ("any", ["top-level cache marker", "system message's cache marker"]),
+    ):
+        Provider.reset()
+        Provider.refuse_cache = mode
+        Provider.tool_call_args = json.dumps({"command": "exit 0"})
+        result = invoke(binary, root, url, args, "")
+        expect(result.returncode == 3 and len(Provider.seen) == len(notes) + 2, (result.stderr, Provider.seen))
+        expect(all(f"retrying without the {note}" in result.stderr for note in notes), result.stderr)
+        *_, resent, next_turn = Provider.seen
+        for body in (resent, next_turn):
+            system_cached = isinstance(body["messages"][0]["content"], list)
+            expect("cache_control" not in body and system_cached == (mode == "top"), body)
+            expect(body.get("reasoning") == {"effort": "high"}, body)
+    Provider.reset()
 
 
 def check_acp_models(binary: Path, root: Path, url: str) -> None:
@@ -1057,6 +1151,8 @@ if __name__ == "__main__":
             check_reasoning_config(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_provider_headers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_model_limits(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_claude_cache(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_rate_limit(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_discover_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_environment(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

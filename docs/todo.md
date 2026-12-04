@@ -15,3 +15,12 @@ record rejected proposals and their reasons under
   definitions directly. Evaluate when trajectories spend turns searching for symbols
   a definition lookup would find at once. It requires a server and lifecycle per
   language; `semcode` through `bash` already covers part of this for C, C++ and Rust.
+- **Native Anthropic Messages backend.** `POST /v1/messages` with Claude's own
+  request and stream format, so microagent reaches `api.anthropic.com` (`x-api-key`)
+  and Bedrock's `bedrock-mantle` endpoint (bearer API key) without a gateway, with
+  cache markers on the system blocks and the conversation. Today only
+  `/chat/completions` is spoken, and Anthropic's OpenAI-compatible endpoint does not
+  cache at all. Evaluate when a Claude user has no gateway. It requires a request
+  writer, an SSE parser for Claude's events, a send-time conversion from the stored
+  OpenAI-format history, and a config key choosing the API. Vertex AI also needs a
+  GCP OAuth token microagent cannot mint.
