@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.31.0] - 2026-12-05
+
 ### Added
 
 - `microagent acp` says on stderr how every prompt ended: the session it belonged to, how long it
@@ -3690,7 +3692,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.30.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.31.0...HEAD
+[0.31.0]: https://github.com/maci0/microagent/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/maci0/microagent/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/maci0/microagent/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/maci0/microagent/compare/v0.27.0...v0.28.0
