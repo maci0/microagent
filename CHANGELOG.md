@@ -14,6 +14,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- A `file://` link in an ACP prompt reaches the model as the path its tools can open: the URI's
+  percent-encoding is read back, so `file:///tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt` is handed to the
+  model as `/tmp/café résumé.txt`, the name the filesystem holds, with the URI as sent still named
+  beside it. Before, the path arrived with its escapes intact, so a link to any file whose name
+  carries a space or a non-ASCII character named a file no tool could open. A URI that is not
+  `file://` is passed through unchanged.
+
 ## [0.29.0] - 2026-12-04
 
 ### Added

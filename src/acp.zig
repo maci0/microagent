@@ -242,8 +242,17 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
             const uri = try stringField(block, "uri");
             const name = try optionalStringField(block, "name") orelse uri;
             // A local file link reaches the model as the path its tools can
-            // open, not only as a URI it would have to translate itself.
-            const shown = if (std.mem.startsWith(u8, uri, "file:///")) uri["file://".len..] else uri;
+            // open, not only as a URI it would have to translate itself, and
+            // a URI carries that path percent-encoded: the escapes are read
+            // back here, so `file:///tmp/caf%C3%A9.txt` reaches the model as
+            // /tmp/café.txt, the name the filesystem holds, rather than as
+            // the `%C3%A9` spelling that opens nothing. The URI as it was
+            // sent is still spelled after it, so the two forms of one link
+            // are both in front of the model.
+            const shown = if (std.mem.startsWith(u8, uri, "file:///"))
+                try chat.percentDecode(allocator, uri["file://".len..])
+            else
+                uri;
             try out.appendSlice(allocator, "\n[resource: ");
             try out.appendSlice(allocator, name);
             try out.appendSlice(allocator, " (");
@@ -662,6 +671,37 @@ test "ACP prompts flatten text and resources, and refuse media this agent cannot
         \\{"sessionId":"s","prompt":[{"type":"image","mimeType":"image/png","data":"AA=="}]}
     , .{});
     try std.testing.expectError(error.InvalidParams, parsePrompt(a, image));
+}
+
+test "an ACP file link reaches the model as the path the filesystem holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A space and an accent, spelled the way a URI has to spell them. The
+    // model is handed the decoded path, which is the name `read` and `edit`
+    // can open, and the URI as it was sent is still named beside it.
+    const encoded = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt","name":"a"}]}
+    , .{});
+    const prompt = try parsePrompt(a, encoded);
+    try std.testing.expect(std.mem.indexOf(u8, prompt.text, "(/tmp/caf\u{e9} r\u{e9}sum\u{e9}.txt from ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt.text, "file:///tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt") != null);
+
+    // A link with nothing to read back is the path alone, and a URI that is
+    // not a local file stays the URI it is: only a `file://` path claims to be
+    // a path, and decoding an identifier nobody opens would corrupt it.
+    const plain = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/a","name":"a"}]}
+    , .{});
+    const plain_prompt = try parsePrompt(a, plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain_prompt.text, "(/tmp/a from file:///tmp/a)") != null);
+    const remote = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"https://example.test/a%20b","name":"a"}]}
+    , .{});
+    const remote_prompt = try parsePrompt(a, remote);
+    try std.testing.expect(std.mem.indexOf(u8, remote_prompt.text, "https://example.test/a%20b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, remote_prompt.text, "a b") == null);
 }
 
 test "ACP results and errors keep the request id" {

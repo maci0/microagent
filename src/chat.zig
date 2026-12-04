@@ -736,6 +736,53 @@ pub fn stripBom(text: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, text, bom)) text[bom.len..] else text;
 }
 
+/// A percent-encoded URI component, as the bytes it stands for: every `%XY`
+/// followed by two hex digits becomes the byte `XY`, and every other byte is
+/// copied as it is.
+///
+/// A URI is the one form in which a path arrives here already encoded: RFC
+/// 3986 reserves `%` for escapes and sends a space as `%20` and an `é` as
+/// `%C3%A9`, because a request line and a header carry no other spelling. The
+/// filesystem knows none of that, so a `file:///tmp/caf%C3%A9.txt` a client
+/// links names a file the tools could not open until the escapes were read
+/// back: the path they were handed was `caf%C3%A9` spelled out, a name no
+/// directory holds.
+///
+/// A `%` that two hex digits do not follow is copied rather than dropped or
+/// refused: a file name may carry a literal `%` the sender never encoded, and
+/// the decoder has no way to tell that `%` from a broken escape, so it keeps
+/// what it was given. `+` is copied as well: a path is not a form-encoded
+/// query, and reading `+` as a space turns the name of `a+b.txt` into
+/// `a b.txt`.
+pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.mem.indexOfScalar(u8, s, '%') == null) return s;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, s.len);
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '%' and s.len - i > 2) {
+            // `charToDigit` reads both hex spellings of a value, the way the
+            // escape reader below already reads a `\uXXXX`.
+            const hi = std.fmt.charToDigit(s[i + 1], 16) catch {
+                try out.append(arena, s[i]);
+                i += 1;
+                continue;
+            };
+            const lo = std.fmt.charToDigit(s[i + 2], 16) catch {
+                try out.append(arena, s[i]);
+                i += 1;
+                continue;
+            };
+            try out.append(arena, hi * 16 + lo);
+            i += 3;
+            continue;
+        }
+        try out.append(arena, s[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
 /// Text from outside the process, as an operator reads it on one line: at most
 /// `max` bytes, every C0 control, DEL and C1 control written as `\xNN` so it
 /// cannot end the line or move the cursor, every invisible and bidi control
@@ -1239,6 +1286,28 @@ test "a leading byte order mark is not part of the value it precedes" {
     // A truncated mark is not a mark, and a lone lead byte is still invalid.
     try std.testing.expectEqualStrings("\xef", stripBom("\xef"));
     try std.testing.expectEqualStrings("\xff\xfe", stripBom("\xff\xfe"));
+}
+
+test "percent escapes read back as the bytes they stand for" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A path a URI carries: the space and the é the sender had to escape,
+    // read back as one é is spelled in UTF-8 and as the space itself.
+    try std.testing.expectEqualStrings("/tmp/caf\u{e9} r\u{e9}sum\u{e9}.txt", try percentDecode(arena, "/tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt"));
+    // Both hex spellings of one value, in one escape and across two.
+    try std.testing.expectEqualStrings("\xff\x00", try percentDecode(arena, "%ff%00"));
+    try std.testing.expectEqualStrings("\x0a", try percentDecode(arena, "%0A"));
+    // A `%` two hex digits do not follow is a byte the sender left alone,
+    // whether the digits are missing, not hex, or cut off by the end.
+    try std.testing.expectEqualStrings("100%.txt", try percentDecode(arena, "100%.txt"));
+    try std.testing.expectEqualStrings("%G1%2", try percentDecode(arena, "%G1%2"));
+    try std.testing.expectEqualStrings("%", try percentDecode(arena, "%"));
+    // `+` is a byte of a path, not the space a form-encoded query spells with
+    // it, and a string with nothing to read back is handed through as it is.
+    try std.testing.expectEqualStrings("a+b.txt", try percentDecode(arena, "a+b.txt"));
+    try std.testing.expectEqualStrings("/tmp/a", try percentDecode(arena, "/tmp/a"));
 }
 
 test "a quoted value never exceeds its budget" {
