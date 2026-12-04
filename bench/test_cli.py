@@ -261,7 +261,7 @@ def expect(condition: object, detail: object) -> None:
 # call took. A measurement rather than behavior, so the replay check holds it to
 # a placeholder and compares the rest of the line, which is what pins the tool's
 # name, its outcome and the order the calls ran in.
-MEASURED_OUTCOME = re.compile(r"^(  (?:ok|FAILED|not run) \S+ in )\d+(ms)$", re.M)
+MEASURED_OUTCOME = re.compile(r"^(  (?:ok|FAILED|not run) \S+ in )\d+(ms)$", re.MULTILINE)
 # The two fields of a session record that come off a clock: the stamp the record
 # carries and the model time beside it. Every other byte of the line is what the
 # run did, and a replay has to reproduce it.

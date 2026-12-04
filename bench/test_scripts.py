@@ -339,7 +339,7 @@ def check_python_floor(directory: Path, env: dict[str, str]) -> None:
     (old / "python3").chmod(0o700)
     made = dict(env, PATH=f"{old}{os.pathsep}{env['PATH']}")
 
-    def floor():
+    def floor() -> subprocess.CompletedProcess[str]:
         # because: this repository's own target, over a synthetic tree in a temporary directory
         return subprocess.run(  # noqa: S603
             [make, "--no-print-directory", "python-floor"],
@@ -980,6 +980,7 @@ def record(results: Path, env: dict[str, str], row: str, *fields: str) -> subpro
         capture_output=True,
         text=True,
         timeout=30,
+        check=False,
     )
 
 
