@@ -2789,11 +2789,21 @@ fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: 
         // headroom is what makes the ceiling the size a file may be.
         const text = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(max_config_bytes + 1)) catch |err| blk: {
             // The default path with nothing at it is a first run, and a first
-            // run gets the template: the commented file the repository ships,
-            // written where the next edit will find it. A path somebody named
-            // is never created for them, and a file that is there is never
-            // touched.
-            if (err == error.FileNotFound and !source.named) _ = writeDefaultConfig(io, arena, source);
+            // run gets the template: the file the repository ships, written
+            // where the next edit will find it. A path somebody named is never
+            // created for them, and a file that is there is never touched.
+            //
+            // The run that writes it is held to it too. The template is a
+            // config like any other -- its `system_prompt_extra` is a live
+            // setting and not a commented example -- and applying it here is
+            // what keeps two runs of one command on one machine from sending
+            // two different system prompts with nothing edited between them:
+            // without this, the first run sent the built-in prompt and every
+            // run after it sent the template's. The bytes applied are the ones
+            // just published, so the second run and this one read one file.
+            if (err == error.FileNotFound and !source.named and writeDefaultConfig(io, arena, source)) {
+                break :blk config_template;
+            }
             if (configReadWorthReporting(source.named, err))
                 net.note(io, arena, "microagent: config {s}: {s}; using the built-in defaults\n", .{ configPathText(arena, source), @errorName(err) });
             break :blk null;
@@ -3064,7 +3074,9 @@ fn configReadWorthReporting(named: bool, err: anyerror) bool {
     return named or err != error.FileNotFound;
 }
 
-/// The commented template the release ships, embedded at build time.
+/// The template the release ships, embedded at build time. A first run writes
+/// it to the default path and applies the same bytes, so the run that installs
+/// it and every run after it are configured alike.
 const config_template = build_options.config_template;
 
 /// Writes the config template to the default path, for the first run that found
@@ -3137,7 +3149,7 @@ fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) bo
         net.note(io, arena, "microagent: config {s}: the template was written but its directory could not be flushed ({s}); it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
         return true;
     };
-    net.note(io, arena, "microagent: config {s}: no file there, so the commented template was written; edit it to configure the run\n", .{shown});
+    net.note(io, arena, "microagent: config {s}: no file there, so the template was written and this run is using it; edit it to configure the run\n", .{shown});
     return true;
 }
 
@@ -8990,6 +9002,62 @@ test "the first run writes the tracked template where the config is looked for" 
     // the config written above it is the one it does not touch.
     try std.testing.expectEqualStrings("", try tmp.dir.readFileAlloc(io, "blocked", arena, .limited(max_config_bytes)));
     try std.testing.expectEqualStrings("model = \"mine\"\n", try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_config_bytes)));
+}
+
+// The run that writes the template is configured by it, so the first run of a
+// fresh install and every run after it send one system prompt. The template's
+// addendum is a live setting, and a first run that skipped it answered in the
+// stock prose while the second answered in the shipped one, with nothing on the
+// machine edited between them.
+test "the first run is configured by the template it writes" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ dir, ".microagent", "config.toml" });
+
+    var process_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer process_arena.deinit();
+    var empty_map: std.process.Environ.Map = .init(gpa);
+    defer empty_map.deinit();
+    // The default path is the one read here, so an environment naming no config
+    // and a home that is not this one are what `loadConfig` consults.
+    try empty_map.put("HOME", dir);
+    const init: std.process.Init = .{
+        .minimal = .{ .environ = .empty, .args = .{ .vector = &.{} } },
+        .arena = &process_arena,
+        .gpa = gpa,
+        .io = io,
+        .environ_map = &empty_map,
+        .preopens = .empty,
+    };
+
+    const first = loadConfig(io, init, arena, "");
+    // The file is there afterwards, and the run that reads the built-in prompt
+    // is the one before the write and no other.
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try std.testing.expect(stat.kind == .file);
+    const shipped = config_mod.parse(arena, config_template);
+    try std.testing.expect(shipped.problem == null);
+    try std.testing.expectEqualStrings(shipped.system_prompt_extra, first.system_prompt_extra);
+    try std.testing.expect(first.system_prompt_extra.len != 0);
+    try std.testing.expectEqualStrings(path, first.source.?);
+
+    // The second run reads the file, and the two agree on every setting the
+    // template carries.
+    const second = loadConfig(io, init, arena, "");
+    try std.testing.expectEqualStrings(first.system_prompt_extra, second.system_prompt_extra);
+    try std.testing.expectEqualStrings(first.model, second.model);
+    try std.testing.expectEqual(first.rate_limit_attempts, second.rate_limit_attempts);
+    try std.testing.expectEqual(first.rate_limit_backoff_ms, second.rate_limit_backoff_ms);
+    try std.testing.expectEqual(first.disabled_tools.count(), second.disabled_tools.count());
 }
 
 // The block the read produced rides between the addendum and the skills, so a

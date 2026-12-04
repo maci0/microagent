@@ -1,13 +1,16 @@
 # microagent configuration: the provider settings, the system prompt addendum,
 # the repository instructions, the skills, the MCP servers, the command filter,
 # the sandbox and the tool set.
+#
 # Copy to ~/.microagent/config.toml, or point MICROAGENT_CONFIG or --config at
-# it. Every key is optional. A missing key, a bad value or a missing file keeps
-# the built-in default, and the first line this file gets wrong is named on
-# stderr. The run stops instead on a [tools.<name>] table it cannot honor, a
-# model outside models, invalid model_limits, an invalid reasoning_effort, or a
-# base_url or api_key it refuses. A flag beats its environment variable, which
-# beats this file.
+# it. A run that finds no file at the default path writes this file there and is
+# configured by it, so a copy and a first run's template come to the same thing.
+# Every key is optional: a missing key, a bad value or a named file that is not
+# there keeps the built-in default, and the first line this file gets wrong is
+# named on stderr. The run stops instead on a [tools.<name>] table it cannot
+# honor, a model outside models, invalid model_limits, an invalid
+# reasoning_effort, or a base_url or api_key it refuses. A flag beats its
+# environment variable, which beats this file.
 #
 # A list may span lines, one element per line, each with an optional trailing
 # `#` comment. A list left without its closing bracket is refused by name, and

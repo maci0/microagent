@@ -63,6 +63,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   written and skips the row it already holds. A filesystem that refuses `flock` keeps the unlocked
   behaviour rather than losing the row.
 
+- The run that finds no config at the default path is configured by the template it writes there.
+  The template's `system_prompt_extra` is a live setting and not a commented example, and the run
+  that wrote the file went on with the built-in defaults, so the first run of a fresh install sent
+  the stock system prompt and every run after it sent the shipped one, with nothing on the machine
+  edited in between. The bytes just written are this run's config now, so the two agree, and the
+  line naming the new file says the run is using it.
+
 ## [0.30.0] - 2026-12-05
 
 ### Fixed

@@ -458,12 +458,14 @@ servers, the tool set, denied shell commands, and workspace sandbox settings. It
 `MICROAGENT_CONFIG`, else `~/.microagent/config.toml`. A named path may start with `~` or `~/`, which
 is the home directory: a shell expands the tilde in a command line before the flag is read, but a
 value that came out of `MICROAGENT_CONFIG` never went through one, so microagent expands it here.
-[`config.example.toml`](../config.example.toml) is a commented template.
+[`config.example.toml`](../config.example.toml) is the same file, and a run that finds nothing at the
+default path writes it there.
 
 A missing file means the defaults, and a run that finds nothing at the default path writes the
-commented template there (mode 600, under `~/.microagent` at mode 700) and names the path on
-stderr, so the next edit has a file to make. A path named by `--config` or `MICROAGENT_CONFIG` is
-never created, and a file that is already there is never touched. A file that cannot be read, is a
+template there (mode 600, under `~/.microagent` at mode 700) and names the path on
+stderr, so the next edit has a file to make. The run that writes it is configured by it too, so the
+first run and every run after it send the same system prompt. A path named by `--config` or
+`MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr and the run continues on the defaults. A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
