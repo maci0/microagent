@@ -69,6 +69,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- A `HOME` spelled with a trailing separator, which a container image or a wrapper that writes the
+  environment from a file can export, no longer keeps the account name in a session log: the
+  separator is not part of the home, so a run in `/home/me/src` records `~/src` where it recorded
+  the whole absolute path.
+
 - A benchmark row recorded after a crashed append wrote onto the fragment the crash left. The
   recorder appends the row and its newline as one write, so a process killed part way through
   leaves a tail that neither ends the line nor parses as a row; the restart's append then landed on

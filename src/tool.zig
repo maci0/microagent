@@ -6264,20 +6264,20 @@ test "a blame line keeps its date on every line, however the number is padded" {
 
     try std.testing.expectEqualStrings(
         "c290f01 (2026-09-29 23:23:33 +0800  1) pub fn main() void {}",
-        try redactBlameNames(arena, "c290f01 (Marcel W. Wysocki 2026-09-29 23:23:33 +0800  1) pub fn main() void {}"),
+        try redactBlameNames(arena, "c290f01 (Rosa Fixture 2026-09-29 23:23:33 +0800  1) pub fn main() void {}"),
     );
     try std.testing.expectEqualStrings(
         "04aa06f3 (2026-09-29 01:37:52 +0800    1) //! Every tool",
-        try redactBlameNames(arena, "04aa06f3 (Marcel W. Wysocki 2026-09-29 01:37:52 +0800    1) //! Every tool"),
+        try redactBlameNames(arena, "04aa06f3 (Rosa Fixture 2026-09-29 01:37:52 +0800    1) //! Every tool"),
     );
     try std.testing.expectEqualStrings(
         "50f8f504 (2026-09-29 06:44:53 +0800 2000)     // it",
-        try redactBlameNames(arena, "50f8f504 (Marcel W. Wysocki 2026-09-29 06:44:53 +0800 2000)     // it"),
+        try redactBlameNames(arena, "50f8f504 (Rosa Fixture 2026-09-29 06:44:53 +0800 2000)     // it"),
     );
     // A negative zone is the same five bytes with a different sign.
     try std.testing.expectEqualStrings(
         "50f8f504 (2026-09-29 06:44:53 -0730   42) x",
-        try redactBlameNames(arena, "50f8f504 (Marcel W. Wysocki 2026-09-29 06:44:53 -0730   42) x"),
+        try redactBlameNames(arena, "50f8f504 (Rosa Fixture 2026-09-29 06:44:53 -0730   42) x"),
     );
 
     // A name is not ASCII, and the fields the cut is counted back from are:
@@ -6372,7 +6372,7 @@ const blame_corpus = [_][]const u8{
     "one\ntwo\nthree",
     "one (two\nthree) 2026-09-30 03:29:32 +0800 1) four",
     "\x00 (Name 2026-09-30 03:29:32 +0800 1) \x00",
-    "caf\u{00e9} (Marcel W. Wysocki 2026-09-29 23:23:33 +0800  1) main",
+    "caf\u{00e9} (Rosa Fixture 2026-09-29 23:23:33 +0800  1) main",
     "\u{1f469}\u{200d}\u{1f4bb} (\u{200b} 2026-09-30 03:29:32 +0800 1) ",
     "abc1234 (Rosa Fixture 2026-09-30 03:29:32 +0800 1) \xff\xfe",
     chat.repeat(8, "abc1234 (Rosa Fixture 2026-09-30 03:29:32 +0800 1) x\n"),

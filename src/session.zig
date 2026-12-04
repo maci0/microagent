@@ -339,6 +339,21 @@ test "a record's cwd is the part of the working directory under the home" {
     try std.testing.expectEqualStrings("~", recordCwd(arena, &env, "/home/alice"));
     try std.testing.expectEqualStrings("~" ++ sep ++ "a", recordCwd(arena, &env, "/home/alice/a"));
 
+    // A home an image or a wrapper spells with a trailing separator is the
+    // same directory, and the record has to read the same way: the separator
+    // is not part of the home, so it is taken off before the cut rather than
+    // leaving `/home/alice/a` whole with the account name in it.
+    try env.put("HOME", "/home/alice/");
+    try std.testing.expectEqualStrings("~" ++ sep ++ "Desktop" ++ sep ++ "microagent", recordCwd(arena, &env, "/home/alice/Desktop/microagent"));
+    try std.testing.expectEqualStrings("~", recordCwd(arena, &env, "/home/alice"));
+    try env.put("HOME", "/home/alice//");
+    try std.testing.expectEqualStrings("~" ++ sep ++ "a", recordCwd(arena, &env, "/home/alice/a"));
+
+    // The home the rest of this test uses, restored: the cases below are about
+    // a boundary the cut does or does not have, not about a separator on the
+    // end of the home.
+    try env.put("HOME", "/home/alice");
+
     // A sibling whose name merely starts with the home's is not under it, and
     // cutting it would write `/home/alice2/secret` as `~2/secret`.
     try std.testing.expectEqualStrings("/home/alice2/secret", recordCwd(arena, &env, "/home/alice2/secret"));

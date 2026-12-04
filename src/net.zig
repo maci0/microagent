@@ -428,16 +428,26 @@ fn editDistance(a: []const u8, b: []const u8) ?usize {
 /// them.
 pub const config_dir = ".microagent";
 
-/// `$HOME`, trimmed, or null when it is not set or holds nothing but
-/// whitespace. Every path built under it is a path no filesystem holds when
-/// the value carries the newline a wrapper that populates the environment from
-/// a file left on it, and that is the same wrapper `envValue` exists for.
-/// Empty reads as unset rather than as a root-relative path, so a `HOME=` left
-/// behind by a script cannot turn `$HOME/.microagent/config.toml` into
-/// `/.microagent/config.toml`.
+/// `$HOME`, trimmed and with no separator left on its end, or null when it is
+/// not set or holds nothing but whitespace. Every path built under it is a path
+/// no filesystem holds when the value carries the newline a wrapper that
+/// populates the environment from a file left on it, and that is the same
+/// wrapper `envValue` exists for. Empty reads as unset rather than as a
+/// root-relative path, so a `HOME=` left behind by a script cannot turn
+/// `$HOME/.microagent/config.toml` into `/.microagent/config.toml`.
+///
+/// A trailing separator names the same directory, and it is not part of the
+/// home: a caller that cuts the home off the front of a path checks the
+/// boundary after it, and `/home/alice/` does not prefix `/home/alice/src`
+/// with a separator between the two, so the whole absolute path was kept and
+/// the account name with it. `/` is all separator, so it keeps the one it has
+/// rather than being cut to nothing.
 pub fn homeDir(env: *const std.process.Environ.Map) ?[]const u8 {
     const v = trimEnvValue(env.get("HOME") orelse return null);
-    return if (v.len == 0) null else v;
+    if (v.len == 0) return null;
+    var root = v;
+    while (root.len > 1 and root[root.len - 1] == std.fs.path.sep) root = root[0 .. root.len - 1];
+    return root;
 }
 
 /// `path` with a leading `~` or `~/` replaced by the home directory, for a
@@ -1786,6 +1796,22 @@ test "the home directory is trimmed, and an empty one is no home" {
     // default path is built under.
     try env.put("HOME", "/home/me\n");
     try std.testing.expectEqualStrings("/home/me", homeDir(&env).?);
+
+    // A trailing separator names the same directory, and a caller that cuts
+    // the home off the front of a path checks the boundary after it: left on,
+    // `/home/me/` is not a separator-ending prefix of `/home/me/src`, so the
+    // whole path was kept along with the account name in it.
+    try env.put("HOME", "/home/me/");
+    try std.testing.expectEqualStrings("/home/me", homeDir(&env).?);
+    try env.put("HOME", "/home/me//");
+    try std.testing.expectEqualStrings("/home/me", homeDir(&env).?);
+
+    // The root is all separator, so it keeps the one it has rather than being
+    // cut to nothing.
+    try env.put("HOME", "/");
+    try std.testing.expectEqualStrings("/", homeDir(&env).?);
+    try env.put("HOME", "//");
+    try std.testing.expectEqualStrings("/", homeDir(&env).?);
 
     // Empty is unset, not a root-relative path: `HOME=` left behind by a
     // script must not turn ~/.microagent/config.toml into /.microagent/...
