@@ -10672,7 +10672,16 @@ fn acpReaderThread(mailbox: *AcpMailbox) void {
     var arena = std.heap.ArenaAllocator.init(mailbox.gpa);
     defer arena.deinit();
     while (true) {
-        const frame = acpReadFrame(mailbox.io, &input.interface, mailbox.gpa, &pending, &scanned, null) catch {
+        const frame = acpReadFrame(mailbox.io, &input.interface, mailbox.gpa, &pending, &scanned, null) catch |err| {
+            // A read that failed is not the client hanging up: end of stream is
+            // the `orelse` below, and that is the only way this reader stops
+            // without a fault. A frame past the byte ceiling, a stream that
+            // refused the read, and a buffer that could not be grown all end
+            // the reader the same way, and the protocol loop reads that as the
+            // mailbox finishing and returns as though the run were over. This
+            // line is the only place the operator hears that a session ended on
+            // a fault rather than on the client's own close.
+            net.note(mailbox.io, arena.allocator(), "microagent: acp: reading the client's stdin failed ({s}); the frame was not answered and the session ends\n", .{@errorName(err)});
             mailbox.finish();
             return;
         } orelse {
