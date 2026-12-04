@@ -1101,9 +1101,19 @@ changing the variable.
 
 ## Failure handling
 
-- **Transient failures retry.** Any 5xx, a 429 rate limit, or a connection that dies before the
-  request reached the provider, is retried twice, with 1 s and 2 s of backoff (or the provider's
-  `Retry-After`, capped at 120 s and never past `--budget`), before the run exits non-zero.
+- **Transient failures retry.** A 5xx or a connection that dies before the request reached the
+  provider is retried twice between them, and a 429 rate limit fifteen times, counted apart from
+  those, so a run paced through many 429s still has its retries for a 5xx or a dropped connection.
+  A dropped connection waits 1 s, then 2 s. The waits after a 5xx or 429 follow the Fibonacci
+  sequence (1, 1, 2, 3, 5, 8, 13, 21, 34, 55 steps of 1 s, each capped at 60 s). A `Retry-After`
+  (capped at 120 s) longer than that wait replaces it. Either way up to half of the wait is added
+  again at random, so parallel runs a limiter refuses together do not retry together. For a 429,
+  `rate_limit_attempts` (default 16, the first request included) and `rate_limit_backoff_ms` (the
+  step, default 1000) in the config file set both. With the defaults and no `Retry-After` the
+  waits add up to about 7.4 minutes before jitter; a provider sending `Retry-After: 120` every time
+  stretches them to 30 minutes before jitter. The counts are per request body, and a turn
+  re-asked after a provider error frame starts them again for each of its up to three asks.
+  No wait goes past `--budget`: the run exits non-zero instead.
   A 408, 425 or 409 is not: each of those is the provider answering a request it has already read,
   and sending the turn again would be a second billable completion of the same turn. Any other rejection (401, 404) fails
   at once. A 400 does too, unless the request carries a field some providers refuse rather than the

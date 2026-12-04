@@ -14,6 +14,20 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- Config keys `rate_limit_attempts` (default 16, the first request included) and
+  `rate_limit_backoff_ms` (default 1000) set how often and how patiently an HTTP 429 is retried.
+
+### Changed
+
+- An HTTP 429 gets sixteen attempts, not three, counted apart from the three a 5xx or a dropped
+  connection gets. A retried 5xx or 429 waits the longer of a Fibonacci backoff (1, 1, 2, 3, 5,
+  ... steps, capped at 60 s) and `Retry-After`, plus up to half of that again at random, so a
+  5xx's second wait is 1-1.5 s where it was 2 s. Before, a broker answering many parallel runs
+  with `Retry-After: 1` had every run send three requests in two seconds, one second apart, and
+  fail together.
+
 ## [0.28.0] - 2026-12-04
 
 ### Added

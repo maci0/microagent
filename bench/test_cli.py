@@ -57,8 +57,11 @@ class Provider(BaseHTTPRequestHandler):
     tool_call_args = ""
     # Answer HTTP 400 to a top-level cache marker ("top") or to any ("any").
     refuse_cache = ""
-    # Answer HTTP 429 to this many requests first.
+    # Answer HTTP 429 to this many requests first, with this `retry-after`
+    # ("" sends none), then HTTP 503 to the next `server_errors`.
     rate_limited = 0
+    retry_after = "3"
+    server_errors = 0
 
     @classmethod
     def reset(cls) -> None:
@@ -79,6 +82,8 @@ class Provider(BaseHTTPRequestHandler):
         cls.tool_call_args = ""
         cls.refuse_cache = ""
         cls.rate_limited = 0
+        cls.retry_after = "3"
+        cls.server_errors = 0
         cls.get_headers = []
         cls.models_body = None
 
@@ -102,8 +107,8 @@ class Provider(BaseHTTPRequestHandler):
     def refusal_status() -> int:
         """The status refusing the request just recorded, or 0 to answer it:
         400 to the cache marker `refuse_cache` names, 429 for each of the
-        first `rate_limited` requests. Its own method because `do_POST` is at
-        the lint limit.
+        first `rate_limited` requests, then 503 for the next `server_errors`.
+        Its own method because `do_POST` is at the lint limit.
         """
         body = Provider.seen[-1]
         refused = {"": False, "top": "cache_control" in body, "any": "cache_control" in json.dumps(body)}
@@ -111,6 +116,8 @@ class Provider(BaseHTTPRequestHandler):
             return 400
         if len(Provider.seen) <= Provider.rate_limited:
             return 429
+        if len(Provider.seen) <= Provider.rate_limited + Provider.server_errors:
+            return 503
         return 0
 
     def bulk_response(self) -> None:
@@ -168,8 +175,8 @@ class Provider(BaseHTTPRequestHandler):
         status = self.refusal_status()
         if status:
             self.send_response(status)
-            if status == 429:
-                self.send_header("retry-after", "3")
+            if status == 429 and Provider.retry_after:
+                self.send_header("retry-after", Provider.retry_after)
             self.send_header("content-length", "0")
             self.end_headers()
             return
@@ -588,17 +595,41 @@ def check_tool_outcomes(binary: Path, root: Path, url: str) -> None:
 
 
 def check_rate_limit(binary: Path, root: Path, url: str) -> None:
-    """A 429 is retried after the provider's `Retry-After` (3 s, where the backoff would wait 1 s);
-    one that never lifts ends the run after the three attempts."""
+    """A 429 waits the provider's `Retry-After` (3 s, past the first backoff of 1-1.5 s) plus up to half
+    again, out of sixteen attempts by default; one that never lifts ends the run once the next wait no
+    longer fits the budget, or after the attempts `rate_limit_attempts` allows. The 429s spend none of
+    the retries a 5xx gets."""
     Provider.reset()
     Provider.rate_limited = 1
     result = invoke(binary, root, url, ["hello"], "")
     expect(result.returncode == 0 and len(Provider.seen) == 2, (result.stderr, len(Provider.seen)))
-    expect("answered HTTP 429, retrying in 3000ms" in result.stderr, result.stderr)
+    note = "answered HTTP 429, retrying in "
+    expect(note in result.stderr and "ms (attempt 2/16)" in result.stderr, result.stderr)
+    waited = int(result.stderr.split(note, 1)[1].split("ms", 1)[0])
+    expect(3000 <= waited <= 4500, result.stderr)
+    # The second wait (3 s or more) never fits in what 6 s leaves after the
+    # first (3-4.5 s); the first may not either on a slow start.
     Provider.seen.clear()
     Provider.rate_limited = 100
-    result = invoke(binary, root, url, ["hello"], "")
-    expect(result.returncode != 0 and len(Provider.seen) == 3, (result.stderr, len(Provider.seen)))
+    result = invoke(binary, root, url, ["--budget", "6", "hello"], "")
+    expect(result.returncode != 0 and len(Provider.seen) in (1, 2), (result.stderr, len(Provider.seen)))
+    expect("wait before another attempt is past what is left of this run's budget" in result.stderr, result.stderr)
+    # With no header the configured step sets the wait: fib(1) of 1 ms is 1 ms.
+    path = root / "rate-limit.toml"
+    path.write_text("rate_limit_attempts = 2\nrate_limit_backoff_ms = 1\n")
+    Provider.seen.clear()
+    Provider.retry_after = ""
+    result = invoke(binary, root, url, ["hello"], "", MICROAGENT_CONFIG=str(path))
+    expect(result.returncode != 0 and len(Provider.seen) == 2, (result.stderr, len(Provider.seen)))
+    expect("retrying in 1ms (attempt 2/2)" in result.stderr and "http 429" in result.stderr, result.stderr)
+    # Three 429s then a 503: the 503 still gets its own retry.
+    path.write_text("rate_limit_backoff_ms = 1\n")
+    Provider.seen.clear()
+    Provider.rate_limited = 3
+    Provider.server_errors = 1
+    result = invoke(binary, root, url, ["hello"], "", MICROAGENT_CONFIG=str(path))
+    expect(result.returncode == 0 and len(Provider.seen) == 5, (result.stderr, len(Provider.seen)))
+    expect("(attempt 4/16)" in result.stderr and "answered HTTP 503, retrying in" in result.stderr, result.stderr)
     Provider.reset()
 
 

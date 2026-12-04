@@ -275,6 +275,11 @@ const Options = struct {
     /// Which of the cache markers this request still carries, lowered one step
     /// per HTTP 400 (`shedOptional`).
     cache_markers: Markers = .both,
+    /// Attempts at a request refused with HTTP 429, and the Fibonacci step of
+    /// the waits between them (`retryWaitMs`); config `rate_limit_attempts`
+    /// and `rate_limit_backoff_ms`.
+    rate_limit_attempts: u32 = 16,
+    rate_limit_backoff_ms: u32 = 1000,
     /// Stop starting turns once this much time has passed on the monotonic
     /// clock, so a run ends deliberately inside a caller's per-review timeout
     /// instead of being killed in the middle of one. A clock step inside the
@@ -705,6 +710,8 @@ fn runMain(init: std.process.Init) !u8 {
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
     opts.prompt_cache = loaded.prompt_cache;
+    opts.rate_limit_attempts = loaded.rate_limit_attempts;
+    opts.rate_limit_backoff_ms = loaded.rate_limit_backoff_ms;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
@@ -2451,6 +2458,8 @@ const LoadedConfig = struct {
     headers: []const [2][]const u8,
     impersonate: config_mod.Impersonate,
     prompt_cache: ?config_mod.CacheTtl,
+    rate_limit_attempts: u32,
+    rate_limit_backoff_ms: u32,
     /// The skill directories the config file named, or null when it named
     /// none, which is how the caller tells "use the default root" from "the
     /// file turned skills off".
@@ -2486,6 +2495,8 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .headers = parsed.headers,
         .impersonate = parsed.impersonate,
         .prompt_cache = parsed.prompt_cache,
+        .rate_limit_attempts = parsed.rate_limit_attempts,
+        .rate_limit_backoff_ms = parsed.rate_limit_backoff_ms,
         .skills = parsed.skills,
         .mcp = parsed.mcp,
         .deny_commands = parsed.deny_commands,
@@ -4644,6 +4655,10 @@ fn streamChatOnce(
     // holds a flush's worth.
     var body_chunk: [64 * 1024]u8 = undefined;
     var attempt: u32 = 0;
+    // Requests a rate limiter refused (429), counted apart from `attempt` so
+    // that a run paced through many 429s keeps its retries for a 5xx or a
+    // dropped connection, and a 429 does not spend theirs.
+    var rate_limited: u32 = 0;
     // A rate limit, or a connection that died before the request was on the
     // wire, is the provider's weather rather than the review's verdict: retry
     // those rather than making gauntlet redo the whole review against a tree
@@ -4697,9 +4712,10 @@ fn streamChatOnce(
                 // The count is the attempt within one request body, so a body
                 // that changed restarts it. Carrying it over spent one of the
                 // three attempts the transient-failure schedule below is
-                // documented to have, and a provider that then answered 429
-                // got one retry where it gets two.
+                // documented to have, and a provider that then answered 503
+                // got one retry where it gets two. The 429 count restarts too.
                 attempt = 0;
+                rate_limited = 0;
                 req_opts = shed.opts;
                 shed_any = true;
                 prefix_now = try bodyPrefix(arena, req_opts);
@@ -4714,31 +4730,30 @@ fn streamChatOnce(
             // end the turn the way a lost response head does. A 5xx is the
             // server failing before it produced anything, and a 429 a rate
             // limiter refusing before the model ran.
-            if (net.retryablePostStatus(response.head.status) and attempt < max_attempts) {
-                // A rate limit carries the wait the provider wants, and its own
-                // backoff is the wrong one to spend: this run's schedule is 1 s
-                // and 2 s, the two waits between three attempts, and a provider
-                // that says "come back in 30" is still refusing at second 2, so
-                // each retry is a second billable
-                // refusal. The header wins where it is a number this run is
-                // willing to wait, and the schedule stands where it is not.
-                const wait = retryWaitMs(response.head.bytes, net.nowSeconds(io), attempt);
+            const limited = response.head.status == .too_many_requests;
+            if (limited) rate_limited += 1;
+            const tries = if (limited) rate_limited else attempt;
+            const attempts = if (limited) opts.rate_limit_attempts else max_attempts;
+            if (net.retryablePostStatus(response.head.status) and tries < attempts) {
+                var random: [8]u8 = undefined;
+                io.random(&random);
+                const step: u64 = if (limited) opts.rate_limit_backoff_ms else server_error_backoff_ms;
+                const wait = retryWaitMs(response.head.bytes, net.nowSeconds(io), tries, step, std.mem.readInt(u64, &random, .little));
                 // Three outcomes, each with its own reason. They are spelled
                 // out rather than as a block with a `break` out of it, because
                 // the break landed on the budget note below and reported a
                 // cause that was not the one that had just been given.
                 if (!budget.canAffordWait(io, wait)) {
-                    // The provider asked for longer than this run has left.
-                    // Waiting the full ask would put the run to sleep inside
-                    // the caller's timeout, and retrying early is the second
-                    // billable refusal the header was meant to prevent, so the
-                    // turn is given up here with the reason below.
-                    net.note(io, arena, "microagent: {s} answered HTTP {d} asking for {d}ms, which is past what is left of this run's budget; the turn is given up\n", .{
+                    // The wait is longer than this run has left. Sleeping it
+                    // would put the run to sleep inside the caller's timeout,
+                    // and retrying early is the refusal the wait was meant to
+                    // avoid, so the turn is given up here with the reason below.
+                    net.note(io, arena, "microagent: {s} answered HTTP {d}, and the {d}ms wait before another attempt is past what is left of this run's budget; the turn is given up\n", .{
                         shown_url, @backingInt(response.head.status), wait,
                     });
                 } else {
                     net.note(io, arena, "microagent: {s} answered HTTP {d}, retrying in {d}ms (attempt {d}/{d})\n", .{
-                        shown_url, @backingInt(response.head.status), wait, attempt + 1, max_attempts,
+                        shown_url, @backingInt(response.head.status), wait, tries + 1, attempts,
                     });
                     // The same rule `waitBeforeRetry` follows: a sleep that
                     // failed is not a sleep, and continuing would answer a
@@ -4747,6 +4762,9 @@ fn streamChatOnce(
                     // prevent. The turn is given up instead, with this reason
                     // on stderr and the status below still reported.
                     if (waitMs(io, wait)) |_| {
+                        // The loop counts every request in `attempt`; a 429's
+                        // is counted in `rate_limited` instead.
+                        if (limited) attempt -= 1;
                         continue;
                     } else |wait_err| {
                         net.note(io, arena, "microagent: the {d}ms wait {s} asked for could not be taken ({s}); the turn is given up rather than retried at once\n", .{
@@ -5420,9 +5438,12 @@ fn logUsage(io: Io, arena: std.mem.Allocator, usage: *chat_mod.Usage, result: *c
 }
 
 const max_attempts: u32 = 3;
-/// The ceiling on the wait between attempts. The base and the doubling count
-/// are the shared ones in `net`; only the cap is this run's, and `update`
-/// names a shorter one for a fetch with nobody waiting on it.
+/// The Fibonacci step between attempts at a request a server failed (5xx).
+/// A 429 uses the configured `rate_limit_backoff_ms` instead.
+const server_error_backoff_ms: u64 = 1000;
+/// The ceiling on the wait between attempts, for the doubling schedule in
+/// `net` (connection failures, where `update` names a shorter one for a fetch
+/// with nobody waiting on it) and for `fibonacciBackoffMs` (refused statuses).
 const max_backoff_ms: u64 = 60_000;
 
 /// How far one attempt got with the request before it failed.
@@ -5496,27 +5517,34 @@ fn waitBeforeRetry(io: Io, arena: std.mem.Allocator, url: []const u8, attempt: u
     return true;
 }
 
-/// The wait before attempt `attempt + 1` to a response the provider refused:
-/// the one its `Retry-After` names, and the run's own backoff where the header
-/// names none this run is willing to wait.
+/// fib(`attempt`) steps of `step_ms` (1, 1, 2, 3, 5, 8, ... steps), capped at
+/// `max_backoff_ms`. The loop stops at the cap, so no step or attempt count
+/// overflows it.
+fn fibonacciBackoffMs(attempt: u32, step_ms: u64) u64 {
+    var previous: u64 = 0;
+    var current: u64 = 1;
+    var n: u32 = 1;
+    while (n < attempt and current *| step_ms < max_backoff_ms) : (n += 1) {
+        const next = previous + current;
+        previous = current;
+        current = next;
+    }
+    return @min(current *| step_ms, max_backoff_ms);
+}
+
+/// The wait before attempt `attempt + 1` at a request the provider refused: the
+/// longer of the Fibonacci backoff for the attempt (`fibonacciBackoffMs`) and
+/// the provider's `Retry-After`, plus up to half of that again from `random`.
 ///
-/// The header wins where it names a wait, and the schedule stands where it does
-/// not, because the schedule is 1 s and 2 s and a provider that says "come
-/// back in 30" is still refusing at second 2. Zero is not a wait, so a header
-/// that reads as one does not get to spend the backoff's place. A `Retry-After`
-/// date the run's clock has already passed is the ordinary way to reach it: the
-/// date form is the one a CDN or gateway computes against its own clock sends,
-/// and two machines' clocks a minute apart is a smaller disagreement than the
-/// run is likely to have with either of them. A literal `retry-after: 0`
-/// reaches it too. Either way the header named a wait that has already
-/// elapsed, which is a reason to try again and not a reason to try again at
-/// once: taking the zero sent all three attempts within milliseconds of each
-/// other, three billable refusals from a provider that had asked for a pause,
-/// and the backoff this schedule exists for never ran at all.
-fn retryWaitMs(head: []const u8, now_seconds: i64, attempt: u32) u64 {
-    const backoff = net.retryBackoffMs(attempt, max_backoff_ms);
-    const asked = net.retryAfterMs(head, now_seconds) orelse return backoff;
-    return if (asked > 0) asked else backoff;
+/// The header is a floor, not the wait: a broker pacing many parallel runs
+/// answers each with the same `Retry-After`, and runs that all return after
+/// exactly that collide again, every attempt. The growing backoff gives the
+/// limiter longer each time, and the jitter, added after the floor, spreads the
+/// runs apart whichever of the two is longer. A header naming zero or a date
+/// already passed adds nothing, and the backoff stands.
+fn retryWaitMs(head: []const u8, now_seconds: i64, attempt: u32, step_ms: u64, random: u64) u64 {
+    const floor = @max(net.retryAfterMs(head, now_seconds) orelse 0, fibonacciBackoffMs(attempt, step_ms));
+    return floor + random % (floor / 2 + 1);
 }
 
 /// The wait a backoff or a `Retry-After` asks for. It sleeps on
@@ -8209,6 +8237,19 @@ test "a Retry-After date becomes a wait, read against the clock it names" {
     try std.testing.expectEqual(@as(?u64, net.max_retry_after_ms), net.retryAfterMs(retryAfterDateHead(&head, now, 3600), now));
 }
 
+test "the backoff is Fibonacci steps of the configured size, capped" {
+    const expected = [_]u64{ 1, 1, 2, 3, 5, 8, 13, 21, 34, 55 };
+    for (expected, 1..) |steps, attempt| {
+        try std.testing.expectEqual(steps * 1000, fibonacciBackoffMs(@intCast(attempt), 1000));
+        try std.testing.expectEqual(steps * 250, fibonacciBackoffMs(@intCast(attempt), 250));
+    }
+    try std.testing.expectEqual(@as(u64, 1000), fibonacciBackoffMs(0, 1000));
+    try std.testing.expectEqual(max_backoff_ms, fibonacciBackoffMs(11, 1000));
+    try std.testing.expectEqual(max_backoff_ms, fibonacciBackoffMs(std.math.maxInt(u32), 1));
+    try std.testing.expectEqual(max_backoff_ms, fibonacciBackoffMs(2, std.math.maxInt(u32)));
+    try std.testing.expectEqual(@as(u64, 1), fibonacciBackoffMs(1, 1));
+}
+
 // The parser reading a past date as zero is right: the wait it names has
 // elapsed. Spending that zero as the run's wait is not, and the two are read
 // apart here. The date form is what a CDN or gateway computes against its own
@@ -8217,44 +8258,51 @@ test "a Retry-After date becomes a wait, read against the clock it names" {
 // the zero sent all three attempts within milliseconds of each other: three
 // billable refusals from a provider that had asked for a pause, and the backoff
 // that exists for exactly that never ran.
-test "a Retry-After that names no wait falls back to the backoff, not to zero" {
+test "a refused request waits a growing, jittered backoff, never less than Retry-After" {
     const now = net.nowSeconds(std.testing.io);
     var head: [160]u8 = undefined;
+    const one = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\n\r\n";
+    const zero = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\n\r\n";
+    const none = "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n";
 
-    // A real wait is the provider's, taken whole: the header wins over the
-    // schedule because the schedule is 1 s and 2 s and a provider asking for
-    // thirty is still refusing at second two.
-    try std.testing.expectEqual(@as(u64, 30_000), retryWaitMs(retryAfterDateHead(&head, now, 30), now, 1));
-    try std.testing.expectEqual(
-        @as(u64, 30_000),
-        retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 30\r\n\r\n", now, 1),
-    );
+    // A header naming more than the backoff wins: a provider asking for thirty
+    // is still refusing at second two.
+    try std.testing.expectEqual(@as(u64, 30_000), retryWaitMs(retryAfterDateHead(&head, now, 30), now, 1, 1000, 0));
+    try std.testing.expectEqual(@as(u64, 30_000), retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 30\r\n\r\n", now, 1, 1000, 0));
 
-    // A date the run's clock has already passed, and a literal zero, both name
-    // no wait at all. Each is the schedule for the attempt, which is what the
-    // three attempts between a first refusal and a fourth would be without a
-    // header saying otherwise.
-    for ([_]i64{ -5, -1, 0 }) |past| {
-        try std.testing.expectEqual(
-            net.retryBackoffMs(1, max_backoff_ms),
-            retryWaitMs(retryAfterDateHead(&head, now, past), now, 1),
-        );
+    // A broker's short Retry-After is a floor, not the wait: the backoff grows
+    // past it attempt after attempt, so runs it paces do not all come back
+    // after the same second.
+    const seconds = [_]u64{ 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 60, 60, 60, 60, 60 };
+    for (seconds, 1..) |s, attempt| {
+        try std.testing.expectEqual(s * 1000, retryWaitMs(one, now, @intCast(attempt), 1000, 0));
     }
-    try std.testing.expectEqual(
-        net.retryBackoffMs(1, max_backoff_ms),
-        retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\n\r\n", now, 1),
-    );
+    // The step is the operator's: half a second makes every wait half as long,
+    // and the header's floor still holds.
+    try std.testing.expectEqual(@as(u64, 1500), retryWaitMs(none, now, 4, 500, 0));
+    try std.testing.expectEqual(@as(u64, 1000), retryWaitMs(one, now, 1, 500, 0));
 
-    // The schedule moves with the attempt, so the fallback is a backoff rather
-    // than a constant that happens to be nonzero.
-    try std.testing.expectEqual(@as(u64, 1000), retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\n\r\n", now, 1));
-    try std.testing.expectEqual(@as(u64, 2000), retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\n\r\n", now, 2));
+    // The jitter adds up to half the floor and no more, so two runs at the
+    // same attempt draw different waits within one window, and it is added
+    // after the header too: runs told to come back in 20 s do not all return
+    // at second 20.
+    try std.testing.expectEqual(@as(u64, 4500), retryWaitMs(one, now, 4, 1000, 1500));
+    try std.testing.expectEqual(@as(u64, 3000), retryWaitMs(one, now, 4, 1000, 1501));
+    const twenty = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 20\r\n\r\n";
+    try std.testing.expectEqual(@as(u64, 25_000), retryWaitMs(twenty, now, 1, 1000, 5000));
+    try std.testing.expectEqual(@as(u64, 30_000), retryWaitMs(twenty, now, 1, 1000, 10_000));
+    for ([_]u64{ 0, 1, 999, 12345, std.math.maxInt(u64) }) |random| {
+        const wait = retryWaitMs(none, now, 3, 1000, random);
+        try std.testing.expect(wait >= 2000 and wait <= 3000);
+    }
 
-    // No header is the same case as a header naming nothing.
-    try std.testing.expectEqual(
-        net.retryBackoffMs(2, max_backoff_ms),
-        retryWaitMs("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n", now, 2),
-    );
+    // A date already passed, a literal zero and no header name no wait: the
+    // backoff stands rather than an immediate retry.
+    for ([_]i64{ -5, -1, 0 }) |past| {
+        try std.testing.expectEqual(@as(u64, 1000), retryWaitMs(retryAfterDateHead(&head, now, past), now, 1, 1000, 0));
+    }
+    try std.testing.expectEqual(@as(u64, 1000), retryWaitMs(zero, now, 1, 1000, 0));
+    try std.testing.expectEqual(@as(u64, 2000), retryWaitMs(none, now, 3, 1000, 0));
 }
 
 /// A 429 head whose `Retry-After` is an IMF-fixdate naming an instant
@@ -10695,6 +10743,8 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
     opts.prompt_cache = loaded.prompt_cache;
+    opts.rate_limit_attempts = loaded.rate_limit_attempts;
+    opts.rate_limit_backoff_ms = loaded.rate_limit_backoff_ms;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
     var discover_pending = loaded.discover_models;
     opts.disabled_tools = loaded.disabled_tools;

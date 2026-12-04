@@ -58,6 +58,13 @@
 # markers. File only.
 # prompt_cache = "5m"
 
+# HTTP 429 retries. Attempts include the first request (default 16, at least
+# 1). The wait before each retry is a Fibonacci number of steps (1, 1, 2, 3, 5,
+# ...) of rate_limit_backoff_ms (default 1000), capped at 60 s, plus up to half
+# again at random; a longer Retry-After wins. --budget bounds the total. File only.
+# rate_limit_attempts = 16
+# rate_limit_backoff_ms = 1000
+
 # Text appended to the system prompt after a blank line, at most 16 KB. A basic
 # string ("..." with the escapes \b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX), a
 # literal string ('...') in which nothing is an escape, or

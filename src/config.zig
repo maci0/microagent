@@ -259,6 +259,12 @@ pub const Config = struct {
     impersonate: Impersonate = .none,
     /// The TTL of the cache markers on a Claude request; null (`"off"`) sends none.
     prompt_cache: ?CacheTtl = .@"1h",
+    /// Attempts at a request the provider refused with HTTP 429, the first
+    /// included. At least 1.
+    rate_limit_attempts: u32 = 16,
+    /// The Fibonacci step between those attempts: the wait before attempt
+    /// n + 1 is fib(n) times this (1, 1, 2, 3, 5, ... steps). At least 1.
+    rate_limit_backoff_ms: u32 = 1000,
     /// The skill directories the file named, or null when it named none and
     /// the default root applies. An empty list is a file that turned skills
     /// off, which is not the same statement as a file that did not mention
@@ -666,7 +672,8 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
 
 /// A key at the top of the file, outside any table: `system_prompt_extra`,
 /// `agents_files`, `model`, `models`, `discover_models`, `base_url`, `api_key`, `reasoning_effort`,
-/// `headers`, `impersonate`, `prompt_cache`, `skills` and `deny_commands`.
+/// `headers`, `impersonate`, `prompt_cache`, `rate_limit_attempts`, `rate_limit_backoff_ms`,
+/// `skills` and `deny_commands`.
 /// `lines` is what
 /// follows this one, for the value that runs over several.
 fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const u8, value_text: []const u8) void {
@@ -726,6 +733,19 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
         else
             std.meta.stringToEnum(CacheTtl, name) orelse
                 return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
+    const rate_limit_target: ?*u32 = if (std.mem.eql(u8, key, "rate_limit_attempts"))
+        &config.rate_limit_attempts
+    else if (std.mem.eql(u8, key, "rate_limit_backoff_ms"))
+        &config.rate_limit_backoff_ms
+    else
+        null;
+    if (rate_limit_target) |target| {
+        const number = std.fmt.parseInt(u32, std.mem.trim(u8, stripComment(value_text), " \t"), 10) catch
+            return config.note(.{ .key = key, .kind = .bad_value });
+        if (number == 0) return config.note(.{ .key = key, .kind = .bad_value });
+        target.* = number;
         return;
     }
     if (std.mem.eql(u8, key, "skills")) {
@@ -1439,6 +1459,28 @@ test "impersonate presets validate names and allow explicit header overrides" {
         try std.testing.expectEqual(@as(usize, 1), count);
     }
     try std.testing.expectEqualStrings("impersonate", parse(arena, "impersonate = \"typo\"\n").problem.?.key);
+}
+
+test "rate_limit_attempts and rate_limit_backoff_ms are positive integers, 16 and 1000 by default" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const defaults = parse(arena, "");
+    try std.testing.expectEqual(@as(u32, 16), defaults.rate_limit_attempts);
+    try std.testing.expectEqual(@as(u32, 1000), defaults.rate_limit_backoff_ms);
+    const set = parse(arena, "rate_limit_attempts = 30 # twenty minutes of pacing at 500 ms steps\nrate_limit_backoff_ms = 500\n");
+    try std.testing.expect(set.problem == null);
+    try std.testing.expectEqual(@as(u32, 30), set.rate_limit_attempts);
+    try std.testing.expectEqual(@as(u32, 500), set.rate_limit_backoff_ms);
+    try std.testing.expectEqual(@as(u32, 1), parse(arena, "rate_limit_attempts = 1\n").rate_limit_attempts);
+    for ([_][]const u8{ "0", "-1", "2.5", "\"16\"", "", "4294967296" }) |value| {
+        for ([_][]const u8{ "rate_limit_attempts", "rate_limit_backoff_ms" }) |key| {
+            const config = parse(arena, try std.fmt.allocPrint(arena, "{s} = {s}\n", .{ key, value }));
+            try std.testing.expectEqualStrings(key, config.problem.?.key);
+            try std.testing.expectEqual(@as(u32, 16), config.rate_limit_attempts);
+            try std.testing.expectEqual(@as(u32, 1000), config.rate_limit_backoff_ms);
+        }
+    }
 }
 
 test "prompt_cache is a TTL or off, 1h unless the file says otherwise" {
