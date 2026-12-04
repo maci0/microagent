@@ -21,6 +21,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   map's order reaching a request, or a wall-clock reading on stdout is a diff rather than a run
   that looked fine.
 
+- The CLI check's replay scenario covers a run that dispatches tools, not only one that answers.
+  Two turns against the loopback provider, so the second request carries the first turn's tool
+  result, and the two runs' stdout, stderr, request bodies and session records have to match once
+  the two readings a run takes off a clock (how long a call took, the stamp a record carries) are
+  held to a placeholder. A tool path that leaked a value drawn off OS entropy, a name off the clock
+  or a hash map's order into a request or a record is a diff now rather than a run that looked fine.
+
 - The Zig sources are checked by the compiler's own front end, not by the build
   alone. `zig fmt` reads a file's layout and stops, and `zig build` analyzes only
   what one of its targets reaches, so a declaration nothing calls was compiled

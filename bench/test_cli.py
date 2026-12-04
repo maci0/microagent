@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import subprocess
@@ -256,6 +257,28 @@ def expect(condition: object, detail: object) -> None:
         raise AssertionError(detail)
 
 
+# The one part of a tool's outcome line that comes off a clock: how long the
+# call took. A measurement rather than behavior, so the replay check holds it to
+# a placeholder and compares the rest of the line, which is what pins the tool's
+# name, its outcome and the order the calls ran in.
+MEASURED_OUTCOME = re.compile(r"^(  (?:ok|FAILED|not run) \S+ in )\d+(ms)$", re.M)
+# The two fields of a session record that come off a clock: the stamp the record
+# carries and the model time beside it. Every other byte of the line is what the
+# run did, and a replay has to reproduce it.
+MEASURED_RECORD = re.compile(r'"(ts|elapsed_ms)":\d+')
+
+
+def without_measurements(text: str) -> str:
+    """`text` with the readings a run takes off a clock held to a placeholder.
+
+    Two kinds, and only two: the duration on a tool's outcome line, and the
+    stamp and model time of a session record. Both are how long something took,
+    which no run reproduces twice; everything around them is a decision the run
+    made and has to come back as the same bytes.
+    """
+    return MEASURED_RECORD.sub(r'"\1":N', MEASURED_OUTCOME.sub(r"\1N\2", text))
+
+
 def invoke(
     binary: Path, root: Path, url: str, args: list[str], prompts: str, **extra_env: str
 ) -> subprocess.CompletedProcess[str]:
@@ -317,6 +340,56 @@ def check_replay(binary: Path, root: Path, url: str) -> None:
     expect(first.stderr == second.stderr, (first.stderr, second.stderr))
     expect(len(first_bodies) == 1 and len(second_bodies) == 1, (first_bodies, second_bodies))
     expect(first_bodies == second_bodies, (first_bodies, second_bodies))
+
+
+def session_logs(store: Path) -> set[Path]:
+    """The session records under `store`, or nothing when the run made none."""
+    if not store.exists():
+        return set()
+    return {entry for entry in store.iterdir() if entry.name.endswith(".jsonl")}
+
+
+def check_replay_tool(binary: Path, root: Path, url: str) -> None:
+    """A run that dispatches tools is the same run twice, down to the requests it
+    sends and the records it leaves behind.
+
+    `check_replay` covers a turn that only answers: stdout, stderr and the one
+    request a prompt builds. It cannot cover what only a tool call reaches --
+    the gutter and outcome lines, the next request carrying the tool result back
+    to the provider, and the records the session log holds -- and those are
+    where a value this program did not read from the provider could leak into a
+    run: an order taken from a hash map, a name off the clock, a draw off OS
+    entropy. Two turns, so the second request is the one that carries the first
+    turn's result. The readings a run takes off a clock -- how long a call took,
+    the stamp a record carries -- are held to a placeholder; every other byte
+    has to match, so a diff names the leak rather than the stopwatch.
+    """
+    work = root / "replay-tool"
+    store = work / "sessions"
+    store.mkdir(parents=True, exist_ok=True)
+    Provider.reset()
+    Provider.tool_call_args = json.dumps({"command": "echo tool-ok"})
+    try:
+        runs = []
+        for _ in range(2):
+            written = session_logs(store)
+            result = invoke(binary, work, url, ["--max-turns", "2", "use a tool"], "")
+            opened = sorted(session_logs(store) - written)
+            # One log per run, named off the clock: the two runs must write
+            # beside each other rather than over one another, or the record
+            # compared below is the second run's twice.
+            expect(len(opened) == 1, (opened, result.stderr))
+            record = opened[0]
+            runs.append((result, list(Provider.bodies), record.read_text(encoding="utf-8")))
+    finally:
+        Provider.tool_call_args = ""
+    (first, first_bodies, first_log), (second, second_bodies, second_log) = runs
+    expect(first.returncode == 3 and second.returncode == 3, (first.stderr, second.stderr))
+    expect(len(first_bodies) == 2 and len(second_bodies) == 2, (first_bodies, second_bodies))
+    expect(first_bodies == second_bodies, (first_bodies, second_bodies))
+    expect(without_measurements(first.stdout) == without_measurements(second.stdout), (first.stdout, second.stdout))
+    expect(without_measurements(first.stderr) == without_measurements(second.stderr), (first.stderr, second.stderr))
+    expect(without_measurements(first_log) == without_measurements(second_log), (first_log, second_log))
 
 
 def check_refs(root: Path) -> None:
@@ -1299,6 +1372,7 @@ if __name__ == "__main__":
         try:
             check_refs(Path(temp))
             check_replay(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_replay_tool(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_setup(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_setup_terminal(binary, Path(temp))
             check(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
