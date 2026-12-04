@@ -292,19 +292,6 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
     return .{ .text = try out.toOwnedSlice(allocator) };
 }
 
-/// The stop reasons ACP defines.
-pub const StopReason = enum {
-    end_turn,
-    max_tokens,
-    max_turn_requests,
-    refusal,
-    cancelled,
-
-    pub fn wire(self: StopReason) []const u8 {
-        return @tagName(self);
-    }
-};
-
 /// The session capabilities this agent advertises. `load` is false because a
 /// conversation lives in memory for the connection; `close` is true and
 /// idempotent, as the specification asks.
