@@ -472,7 +472,9 @@ the first such line is reported on stderr, so a misspelled `system_prompt_extra`
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
 under another name (`caveman`, `ponytail`, `[style]`, `[commands]`, `command_filter`,
 `sandbox = true`) is reported the same way. Some mistakes stop the run instead, before the first
-request: a [`[tools.<name>]`](#tool-set) table the run cannot honor, and the
+request: a [`[tools.<name>]`](#tool-set) table the run cannot honor, a [`[sandbox]`](#sandbox) line
+it cannot use (the default is a run that is not confined, so a sandbox the file asked for and this
+reader could not honor is not one to start), and the
 [provider settings](#provider-settings) it refuses (a `model` outside `models`, a `reasoning_effort`
 that names no level, a `base_url` or `api_key` that fails its check).
 
@@ -904,7 +906,7 @@ The writable roots are always `.` (the working directory), `/tmp`, and the sessi
 
 `writable` entries are read the way this program reads its own paths: a leading `~` or `~/` is the home directory, and a relative path is resolved against the working directory, so `writable = ["build"]` names the working directory's `build` rather than the one the process was started in. Every root is canonicalized, so a path through a symlink names the directory the link resolves to.
 
-`writable` on its own confines nothing: a file that declares it without `enabled = true` prints `microagent: config ...: [sandbox] writable names N path(s) the sandbox is not in force for, because enabled is not true` and runs unconfined.
+`writable` on its own confines nothing: a file that declares it without `enabled = true` prints `microagent: config ...: [sandbox] writable names N path(s) the sandbox is not in force for, because enabled is not true` and runs unconfined. A `[sandbox]` line the reader cannot use stops the run before the first request instead, because the run it would otherwise start writes anywhere while the file says it does not: `enabled = "true"` exits 2 with `config ...: enabled in [sandbox] is not a value this key takes (enabled is true or false, ...)`, and `enable = true` exits 2 with `config ...: [sandbox] has no key 'enable'`.
 
 When enabled, writes outside those roots are blocked:
 - **Landlock (Linux 5.13+):** rules applied to microagent before the first task mark `/` read-only and the writable roots read-write. Every child process inherits them across `execve`: `bash`, MCP servers and the build tools they start.

@@ -8,9 +8,10 @@
 # Every key is optional: a missing key, a bad value or a named file that is not
 # there keeps the built-in default, and the first line this file gets wrong is
 # named on stderr. The run stops instead on a [tools.<name>] table it cannot
-# honor, a model outside models, invalid model_limits, an invalid
-# reasoning_effort, or a base_url or api_key it refuses. A flag beats its
-# environment variable, which beats this file.
+# honor, a [sandbox] line it cannot use (an unusable `enabled` would leave the
+# run unconfined while this file says otherwise), a model outside models,
+# invalid model_limits, an invalid reasoning_effort, or a base_url or api_key it
+# refuses. A flag beats its environment variable, which beats this file.
 #
 # A list may span lines, one element per line, each with an optional trailing
 # `#` comment. A list left without its closing bracket is refused by name, and
@@ -217,7 +218,10 @@ runnable check behind for non-trivial logic.
 # (kernel 5.13+) and a Seatbelt profile on macOS confine microagent and every
 # child it spawns (bash, MCP servers); write, edit, multi_edit and an ast
 # rewrite also check their path in process. `writable` without `enabled = true`
-# confines nothing, and the run says so on stderr. In an entry a leading `~` or
+# confines nothing, and the run says so on stderr. A line under this table this
+# reader cannot use -- `enabled = "true"`, `enable = true` -- stops the run
+# instead, because it would otherwise write anywhere while this file says it
+# does not. In an entry a leading `~` or
 # `~/` is the home directory and a relative path resolves against the working
 # directory, so "build" names the working directory's build.
 #

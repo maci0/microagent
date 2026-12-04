@@ -284,6 +284,19 @@ pub const Config = struct {
     deny_commands: []const []const u8 = &.{},
     /// Sandbox configuration restricting writes outside the workspace.
     sandbox: Sandbox = .{},
+    /// The first `[sandbox]` line the reader could not use, which the run stops
+    /// on and which is not also `problem`: that one is reported as a default
+    /// kept, and a run that does not start has kept nothing.
+    ///
+    /// This is the one table a line the reader cannot use does more than leave
+    /// a default in force: the table exists to say how the run is confined, and
+    /// every key in it decides the sandbox's state. `[sandbox] enable = true`
+    /// and `enabled = "true"` are both an operator who asked for confinement
+    /// and a run that would write anywhere, with only a line on stderr between
+    /// them, in a run whose whole point is often that nobody is reading stderr.
+    /// So it is asked about before the first turn, the way a `[tools.<name>]`
+    /// table the run cannot honor is.
+    sandbox_problem: ?Problem = null,
     /// The first line the reader could not use, if any.
     problem: ?Problem = null,
 
@@ -292,6 +305,15 @@ pub const Config = struct {
     /// of the document so every line after it still applies.
     pub fn note(self: *Config, problem: Problem) void {
         if (self.problem == null) self.problem = problem;
+    }
+
+    /// Records a `[sandbox]` problem, which the run stops on. It is kept apart
+    /// from `problem` rather than noted through it: that record is what the run
+    /// turns into "keeping the default", and a table the run does not start on
+    /// is the one thing that has not kept anything. The first problem is the
+    /// one that stops it, as the first `problem` is the one named.
+    pub fn sandboxRefusal(self: *Config, problem: Problem) void {
+        if (self.sandbox_problem == null) self.sandbox_problem = problem;
     }
 };
 
@@ -784,22 +806,25 @@ fn stringValue(arena: std.mem.Allocator, raw: []const u8) ?[]const u8 {
     return value;
 }
 
-/// A key under `[sandbox]`.
+/// A key under `[sandbox]`. Every problem here reaches `sandbox_problem`, which
+/// is what stops the run, rather than `problem`, which is a default kept: a
+/// table the run cannot honor is a run that would go on unconfined. See the
+/// field's comment for why this table and no other.
 fn sandboxOnly(config: *Config, arena: std.mem.Allocator, key: []const u8, value_text: []const u8) void {
     if (std.mem.eql(u8, key, "enabled")) {
         if (parseBool(value_text)) |b| {
             config.sandbox.enabled = b;
             return;
         }
-        return config.note(.{ .key = key, .kind = .bad_value });
+        return config.sandboxRefusal(.{ .key = key, .kind = .bad_value });
     }
     if (std.mem.eql(u8, key, "writable")) {
         const list = stringArray(arena, value_text) orelse
-            return config.note(.{ .key = key, .kind = .bad_value });
+            return config.sandboxRefusal(.{ .key = key, .kind = .bad_value });
         addSandboxWritable(config, arena, list);
         return;
     }
-    config.note(.{ .key = key, .kind = .unknown_key });
+    config.sandboxRefusal(.{ .key = key, .kind = .unknown_key });
 }
 
 fn addSandboxWritable(config: *Config, arena: std.mem.Allocator, list: []const []const u8) void {
@@ -1703,8 +1728,8 @@ test "the config sets system_prompt_extra and leaves absent or bad keys alone" {
     try std.testing.expect(blank.problem == null);
     try std.testing.expectEqualStrings("x", blank.system_prompt_extra);
 
-    // Only the top of the file takes it.
-    const tabled = parse(arena, "[sandbox]\nsystem_prompt_extra = \"x\"\n");
+    // Only the top of the file takes it: a table's keys are that table's.
+    const tabled = parse(arena, "[[mcp]]\nname = \"a\"\ncommand = \"b\"\nsystem_prompt_extra = \"x\"\n");
     try std.testing.expectEqual(Problem.Kind.unknown_key, tabled.problem.?.kind);
     try std.testing.expectEqualStrings("", tabled.system_prompt_extra);
 }
@@ -2187,39 +2212,56 @@ test "the sandbox is the [sandbox] table with enabled and writable, and only tru
 
     const tabled = parse(arena, "[sandbox]\nenabled = true\nwritable = [\".\", \"/tmp\", \"/var/log\"]\n");
     try std.testing.expect(tabled.problem == null);
+    try std.testing.expect(tabled.sandbox_problem == null);
     try std.testing.expect(tabled.sandbox.enabled);
     try std.testing.expectEqual(@as(usize, 3), tabled.sandbox.writable.len);
     try std.testing.expectEqualStrings(".", tabled.sandbox.writable[0]);
     try std.testing.expectEqualStrings("/tmp", tabled.sandbox.writable[1]);
     try std.testing.expectEqualStrings("/var/log", tabled.sandbox.writable[2]);
 
+    // The spelling this file once took, outside the table it belongs in, is a
+    // key the file does not define and nothing else.
+    const legacy = parse(arena, "sandbox = true\n");
+    try std.testing.expectEqual(Problem.Kind.unknown_key, legacy.problem.?.kind);
+    try std.testing.expect(legacy.sandbox_problem == null);
+    try std.testing.expect(!legacy.sandbox.enabled);
+
+    // Inside the table, a key it does not have is a sandbox the run cannot
+    // honor: the file asked to be confined and the run would not be.
     const removed = [_][]const u8{
-        "sandbox = true\n",
         "[sandbox]\nenable = true\n",
         "[sandbox]\nallow_write = [\"/tmp\"]\n",
         "[sandbox]\nwriteable = [\"/tmp\"]\n",
+        "[sandbox]\nsystem_prompt_extra = \"x\"\n",
     };
     for (removed) |text| {
         const config = parse(arena, text);
-        try std.testing.expectEqual(Problem.Kind.unknown_key, config.problem.?.kind);
+        try std.testing.expectEqual(Problem.Kind.unknown_key, config.sandbox_problem.?.kind);
+        // Noted as a default kept would be the wrong line: this run does not
+        // start, so the stop's own message is the one line it gets.
+        try std.testing.expect(config.problem == null);
         try std.testing.expect(!config.sandbox.enabled);
         try std.testing.expectEqual(@as(usize, 0), config.sandbox.writable.len);
     }
 
     const single = parse(arena, "[sandbox]\nwritable = \"/var/tmp\"\n");
-    try std.testing.expectEqual(Problem.Kind.bad_value, single.problem.?.kind);
+    try std.testing.expectEqual(Problem.Kind.bad_value, single.sandbox_problem.?.kind);
+    try std.testing.expectEqualStrings("writable", single.sandbox_problem.?.key);
+    try std.testing.expect(single.problem == null);
 
     // Only the TOML spellings are booleans, quoted or not.
     const not_bool = [_][]const u8{ "1", "yes", "on", "True", "TRUE", "\"true\"", "0", "off", "" };
     for (not_bool) |value| {
         const text = try arena.print("[sandbox]\nenabled = {s}\n", .{value});
         const config = parse(arena, text);
-        try std.testing.expectEqualStrings("enabled", config.problem.?.key);
-        try std.testing.expectEqual(Problem.Kind.bad_value, config.problem.?.kind);
+        try std.testing.expectEqualStrings("enabled", config.sandbox_problem.?.key);
+        try std.testing.expectEqual(Problem.Kind.bad_value, config.sandbox_problem.?.kind);
+        try std.testing.expect(config.problem == null);
         try std.testing.expect(!config.sandbox.enabled);
     }
     const commented = parse(arena, "[sandbox]\nenabled = true # on\n");
     try std.testing.expect(commented.problem == null);
+    try std.testing.expect(commented.sandbox_problem == null);
     try std.testing.expect(commented.sandbox.enabled);
 }
 

@@ -1155,6 +1155,14 @@ fn systemText(arena: std.mem.Allocator, cwd: []const u8, extra: []const u8, agen
 }
 
 fn runConfigError(arena: std.mem.Allocator, loaded: LoadedConfig) ?[]const u8 {
+    if (loaded.sandbox_problem) |problem| {
+        const path = chat_mod.safeTextAll(arena, loaded.source orelse "");
+        const key = chat_mod.safeText(arena, problem.key, net.quoted_value_bytes);
+        return switch (problem.kind) {
+            .unknown_key => arena.print("config {s}: [sandbox] has no key '{s}'; it takes enabled and writable, and a sandbox the run cannot honor does not start", .{ path, key }) catch "config: a [sandbox] key is not one this file has",
+            else => arena.print("config {s}: {s} in [sandbox] is not a value this key takes (enabled is true or false, writable is a list of directories), and a sandbox the run cannot honor does not start", .{ path, key }) catch "config: a [sandbox] value is not usable",
+        };
+    }
     if (loaded.model_limits_problem) |problem| {
         const path = chat_mod.safeTextAll(arena, loaded.source orelse "");
         const name = chat_mod.safeText(arena, problem, net.quoted_value_bytes);
@@ -2519,6 +2527,10 @@ const LoadedConfig = struct {
     disabled_tools: std.EnumSet(chat_mod.Tool),
     /// The `[tools.*]` mistake the run stops on, if there is one.
     tool_problem: ?config_mod.ToolProblem,
+    /// The `[sandbox]` mistake the run stops on, if there is one: the table
+    /// states how the run is confined, so a line in it this reader could not
+    /// use is a run that would be unconfined while the file says otherwise.
+    sandbox_problem: ?config_mod.Problem,
     /// Sandbox settings to confine filesystem writes.
     sandbox: config_mod.Sandbox,
     source: ?[]const u8,
@@ -2549,6 +2561,7 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .deny_commands = parsed.deny_commands,
         .disabled_tools = parsed.disabled_tools,
         .tool_problem = parsed.tool_problem,
+        .sandbox_problem = parsed.sandbox_problem,
         .sandbox = parsed.sandbox,
         .source = source,
     };
@@ -10296,6 +10309,58 @@ test "a config the tool tables make unusable stops the run with the fix named" {
     // One left is a run.
     const one = try std.mem.replaceOwned(u8, arena, all_off.items, "[tools.todo]\nenabled = false\n", "");
     try std.testing.expect(toolConfigError(arena, load(arena, one)) == null);
+}
+
+// The one table whose unusable lines stop the run, because the alternative is
+// a run writing anywhere while the file says it is confined. `writable` on its
+// own is a file that confines nothing and says so on stderr, which is a
+// different statement from a file whose `enabled` this reader could not use: a
+// `[sandbox]` line it cannot honor leaves it unable to tell which of the two
+// the operator meant, and the branch that guessed "off" is the one nobody
+// reads the stderr of.
+test "a [sandbox] line the reader cannot use stops the run with the key named" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const load = struct {
+        fn of(a: std.mem.Allocator, text: []const u8) LoadedConfig {
+            return fromConfig(config_mod.parse(a, text), "/home/u/.microagent/config.toml");
+        }
+    }.of;
+
+    try std.testing.expect(runConfigError(arena, load(arena, "")) == null);
+    try std.testing.expect(runConfigError(arena, load(arena, "[sandbox]\nenabled = true\nwritable = [\".\", \"/tmp\"]\n")) == null);
+    // `writable` without `enabled` confines nothing and is said so on stderr by
+    // `inertWritableMessage`; it is not a line this reader could not read.
+    try std.testing.expect(runConfigError(arena, load(arena, "[sandbox]\nwritable = [\"/tmp\"]\n")) == null);
+
+    // A value that is not `true` or `false` names the key, the file, and both
+    // spellings that would have worked.
+    const value = runConfigError(arena, load(arena, "[sandbox]\nenabled = \"true\"\n")).?;
+    try std.testing.expect(std.mem.indexOf(u8, value, "/home/u/.microagent/config.toml") != null);
+    try std.testing.expect(std.mem.indexOf(u8, value, "enabled in [sandbox]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, value, "enabled is true or false") != null);
+
+    // A key the table does not have is the misspelling that would have left the
+    // run unconfined.
+    const typo = runConfigError(arena, load(arena, "[sandbox]\nenable = true\n")).?;
+    try std.testing.expect(std.mem.indexOf(u8, typo, "[sandbox] has no key 'enable'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, typo, "enabled and writable") != null);
+
+    // A `writable` that is not a list is named the same way, so a root the
+    // operator wrote down is not silently one the run does not grant.
+    const list = runConfigError(arena, load(arena, "[sandbox]\nenabled = true\nwritable = \"/var/tmp\"\n")).?;
+    try std.testing.expect(std.mem.indexOf(u8, list, "writable in [sandbox]") != null);
+
+    // The key is the file's own bytes, so it is escaped before it is printed.
+    const hostile = runConfigError(arena, load(arena, "[sandbox]\na\x1b[2Jb = true\n")).?;
+    try std.testing.expect(std.mem.indexOfScalar(u8, hostile, 0x1b) == null);
+
+    // A file that gets the sandbox wrong and another table wrong stops on the
+    // sandbox, which is the one whose default is not safe to run on.
+    const both = runConfigError(arena, load(arena, "[sandbox]\nenable = true\n[tools.serach]\nenabled = false\n")).?;
+    try std.testing.expect(std.mem.indexOf(u8, both, "[sandbox]") != null);
 }
 
 test "a call to a tool the config switched off is refused where it is dispatched" {
