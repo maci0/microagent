@@ -160,16 +160,40 @@ fn stdoutPretty(io: std.Io) bool {
     return std.Io.File.stdout().isTty(io) catch false;
 }
 
+/// The bytes of the error envelope's own message and hint, before escaping.
+/// A message quotes a value the operator wrote -- a config key, a url, a
+/// model -- so the cut that keeps the envelope short is a byte count over
+/// text that may be any encoding of any character, and it is taken with
+/// `chat.clamp` rather than by slicing: a slice at byte 800 of a message whose
+/// last character is `日` leaves one byte of a three-byte sequence, and
+/// `writeJsonString` writes that byte as U+FFFD, so the message a caller reads
+/// names a replacement glyph instead of the value it is reporting. `clamp`
+/// backs up to the character before the cut, which is what the rest of this
+/// program already does at every other budget.
+const max_message_bytes = 800;
+const max_hint_bytes = 400;
+
+/// The envelope's storage, sized for the worst case of what it holds: every
+/// byte of both fields is a C0 control, and `writeJsonString` writes each of
+/// those as a six-byte `\u00XX` escape. A buffer sized for the raw bytes
+/// instead makes `writeError` fail its own write and return with nothing on
+/// stderr at all, which is a run that exits 2 with no diagnostic.
+const error_envelope_bytes = 6 * (max_message_bytes + max_hint_bytes) + 64;
+
+fn writeErrorJson(w: *std.Io.Writer, kind: []const u8, message: []const u8, hint: []const u8) !void {
+    try w.writeAll("{\"error\":{\"kind\":");
+    try chat.writeJsonString(w, kind);
+    try w.writeAll(",\"message\":");
+    try chat.writeJsonString(w, chat.clamp(message, max_message_bytes));
+    try w.writeAll(",\"hint\":");
+    try chat.writeJsonString(w, chat.clamp(hint, max_hint_bytes));
+    try w.writeAll("}}\n");
+}
+
 pub fn writeError(io: std.Io, kind: []const u8, message: []const u8, hint: []const u8) void {
-    var storage: [4096]u8 = undefined;
+    var storage: [error_envelope_bytes]u8 = undefined;
     var w: std.Io.Writer = .fixed(&storage);
-    w.writeAll("{\"error\":{\"kind\":") catch return;
-    chat.writeJsonString(&w, kind) catch return;
-    w.writeAll(",\"message\":") catch return;
-    chat.writeJsonString(&w, if (message.len > 800) message[0..800] else message) catch return;
-    w.writeAll(",\"hint\":") catch return;
-    chat.writeJsonString(&w, if (hint.len > 400) hint[0..400] else hint) catch return;
-    w.writeAll("}}\n") catch return;
+    writeErrorJson(&w, kind, message, hint) catch return;
     net.writeErr(io, w.buffered());
 }
 
@@ -871,4 +895,60 @@ fn fuzzStripOutput(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(stripped.mode, again.mode);
     try std.testing.expectEqual(stripped.argv.len, again.argv.len);
     try std.testing.expect((stripped.failure == null) == (again.failure == null));
+}
+
+// A message in the envelope quotes a value the operator wrote, and the value
+// too long to print is the one a diagnostic is most useful for, so the cut has
+// to leave the message readable. A byte slice at the budget's edge cuts the
+// character straddling it in two, and the JSON writer turns the half it kept
+// into U+FFFD: the envelope then reports a message the run never wrote, ending
+// in a replacement glyph.
+test "an error message cut at its budget is still the text it was" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 799 bytes of ASCII then three three-byte characters: a cut at 800 by byte
+    // leaves one byte of the first of them behind.
+    var long: std.ArrayList(u8) = .empty;
+    try long.appendNTimes(arena, 'a', max_message_bytes - 1);
+    try long.appendSlice(arena, "\u{65e5}\u{672c}\u{8a9e}");
+    try std.testing.expect(long.items.len > max_message_bytes);
+    try std.testing.expect(!std.unicode.utf8ValidateSlice(long.items[0..max_message_bytes]));
+
+    for ([_][]const u8{ long.items, "plain", "\x00\x01\x02\x1b[31m" }) |message| {
+        var aw: std.Io.Writer.Allocating = .init(arena);
+        try writeErrorJson(&aw.writer, "config", message, "a hint");
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, aw.written(), .{});
+        const object = parsed.value.object.get("error").?.object;
+        const got = object.get("message").?.string;
+        // A prefix of the message, in whole characters, and no replacement
+        // glyph anywhere in it: what the caller reads is the text it was sent,
+        // shorter than the input rather than rewritten.
+        try std.testing.expect(std.mem.startsWith(u8, message, got));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(got));
+        try std.testing.expect(std.mem.indexOf(u8, got, "\u{fffd}") == null);
+        if (message.len <= max_message_bytes) try std.testing.expectEqualStrings(message, got);
+        try std.testing.expectEqualStrings("a hint", object.get("hint").?.string);
+    }
+}
+
+// The envelope's buffer is sized for what it can be asked to write, not for the
+// raw bytes: a message that is nothing but C0 controls expands six bytes per
+// byte on the way out, and a buffer short of that made the write fail and the
+// whole diagnostic vanish from a run that exits 2.
+test "the error envelope holds its whole message in escapes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const controls = try arena.alloc(u8, max_message_bytes);
+    @memset(controls, 0x01);
+    var storage: [error_envelope_bytes]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&storage);
+    try writeErrorJson(&w, "failure", controls, "\t\n");
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, w.buffered(), .{});
+    const got = parsed.value.object.get("error").?.object.get("message").?.string;
+    try std.testing.expectEqualSlices(u8, controls, got);
 }

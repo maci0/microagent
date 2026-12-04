@@ -16,6 +16,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- A JSON error envelope whose message or hint ran past its budget cut the text at a byte, not at a
+  character: a message quoting a long value that ended in, say, `日本語` kept one byte of a
+  three-byte character, which the JSON writer spelled as U+FFFD, so `-o json` callers read a
+  replacement glyph in the middle of the value the error was reporting. The cut backs up to the
+  character before the budget now, and the envelope's buffer is sized for the escaped form of its
+  worst case, where a message of C0 control characters used to overflow it and leave the run exiting
+  2 with nothing on stderr.
+
 - A bench results file with one unreadable line no longer stops every later measurement from being
   recorded. `record_run_row` reads the file to skip a row it already holds, and a line that was not a
   JSON object (a run killed between the row and its newline, or a half-written line from an editor)
