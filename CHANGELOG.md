@@ -44,6 +44,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- An ACP session that ended while its stdin reader was still blocked freed the reader's mailbox
+  under it. The reader thread owns the frame list it pushes into, and the protocol loop freed that
+  list before detaching the thread, so a frame arriving as the loop returned was written into
+  memory the allocator had already taken back. A reader that has finished is joined and its mailbox
+  handed back as before; one still blocked on stdin is detached, and its mailbox is left to process
+  exit rather than freed under a live thread.
+
 - The instruction gate no longer gives a verdict on a measurement that did not repeat. A perf
   counter the kernel could only schedule for part of a run is printed with the share it covered
   beside it, and the figure is then an extrapolation from the part it saw rather than what the path

@@ -11018,18 +11018,25 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     }
 
     var mailbox: AcpMailbox = .{ .io = io, .gpa = gpa };
-    defer mailbox.deinit();
     conn.mailbox = &mailbox;
     const reader = std.Thread.spawn(.{}, acpReaderThread, .{&mailbox}) catch {
         net.note(io, arena, "microagent: acp: could not start the stdin reader\n", .{});
         if (clispec.json_mode) clispec.writeError(io, "failure", "could not start the ACP stdin reader", "");
         return 1;
     };
-    // The reader frees its buffers after `finish`, so returning before it
-    // exits frees `mailbox` and checks for leaks under it. A reader still
-    // blocked on stdin (a cancelled wait, an error) is left to process exit.
+    // The reader frees its buffers after `finish`, so a reader that has
+    // returned is joined and then `mailbox` is handed back, which checks for
+    // leaks under it. A reader still blocked on stdin (a cancelled wait, an
+    // error) is left to process exit, and its mailbox with it: it owns the
+    // frame list and may `push` into it after this function returns, so
+    // freeing the list here would hand a live thread memory the allocator has
+    // already taken back. Nothing of it is lost but the frames it queued, and
+    // the process is on its way out either way.
     var reader_finished = false;
-    defer if (reader_finished) reader.join() else reader.detach();
+    defer if (reader_finished) {
+        reader.join();
+        mailbox.deinit();
+    } else reader.detach();
     var initialized = false;
     var frame_arena = std.heap.ArenaAllocator.init(gpa);
     defer frame_arena.deinit();
