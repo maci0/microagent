@@ -127,8 +127,8 @@ for file in "$@"; do
     fi
 
     if [ -n "$sym" ]; then
-      # Read the whole definitions stream so no producer is cut off by SIGPIPE.
-      got="$(defs "$path" | awk -v s="$sym" '$1 == s { print $2 }')"
+      path_defs="$(defs "$path")"
+      got="$(printf '%s\n' "$path_defs" | awk -v s="$sym" '$1 == s { print $2 }')"
       if [ -z "$got" ]; then
         printf '%s: cites %s, which %s does not define\n' "$file" "$sym" "$path" >> "$tmp"
         unfixed=1
@@ -228,8 +228,7 @@ for file in "$@"; do
     # it from then on.
     if [ -z "$sym" ]; then
       end="${span##*-}"
-      body="$(awk -v a="$want" -v b="$end" 'FNR >= a && FNR <= b { print }' "$path" |
-        awk 'BEGIN { code = 0 } { line = $0; sub(/^[ \t]+/, "", line); if (line != "" && line !~ /^\/\//) code = 1 } END { print code }')"
+      body="$(awk -v a="$want" -v b="$end" 'BEGIN { code = 0 } FNR >= a && FNR <= b { line = $0; sub(/^[ \t]+/, "", line); if (line != "" && line !~ /^\/\//) code = 1 } END { print code }' "$path")"
       if [ "$body" != 1 ]; then
         # because: the backticks are literal Markdown in the message, not a command substitution
         # shellcheck disable=SC2016

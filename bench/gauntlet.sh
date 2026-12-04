@@ -140,9 +140,9 @@ for agent in $agents; do
 	# duration is turned into seconds.
 	elapsed=$(echo "$end $start" | awk '{printf "%.0f", ($1-$2+500000000)/1000000000}')
 
-	passed=$(awk '/^  Passed:/{print $2}' "$dir/.gauntlet.log" | tail -1)
-	failed=$(awk '/^  Failed:/{print $2}' "$dir/.gauntlet.log" | tail -1)
-	tokens=$(awk '/^Tokens:/{print $2}' "$dir/.gauntlet.log" | tail -1 | tr -d ,)
+	passed=$(awk '/^  Passed:/ { v = $2 } END { print v }' "$dir/.gauntlet.log")
+	failed=$(awk '/^  Failed:/ { v = $2 } END { print v }' "$dir/.gauntlet.log")
+	tokens=$(awk '/^Tokens:/ { v = $2 } END { gsub(/,/, "", v); print v }' "$dir/.gauntlet.log")
 	# The two logs above are this script's, not the review's, and are excluded
 	# from the count for that reason. Everything else is staged first, because
 	# `git diff HEAD` leaves an untracked file out of the diff entirely: a

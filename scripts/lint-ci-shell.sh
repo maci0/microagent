@@ -67,7 +67,7 @@ prelude="$(printf ': "${%s:=}"\n' $RUNNER_VARS)"
 # without it the last declaration and the first line of body share a line, the
 # file is one line shorter than this count says, and the report names every
 # finding a line past where it is.
-prelude_lines="$(printf '%s\n' "$prelude" | wc -l | tr -d ' ')"
+prelude_lines="$(printf '%s\n' "$prelude" | awk 'END { print NR }')"
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

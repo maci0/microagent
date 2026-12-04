@@ -9,15 +9,15 @@ runs:
   using: composite
   steps:
     # Ubuntu's ShellCheck 0.9 lacks optional checks the gate enables.
-    - name: install ShellCheck 0.11.0
+    - name: install ShellCheck 0.12.0
       shell: bash
       run: |
         set -euo pipefail
-        curl -fL https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz \
+        curl -fL https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz \
           -o "$RUNNER_TEMP/shellcheck.tar.xz"
-        printf '%s  %s\n' 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198 "$RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+        printf '%s  %s\n' 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 "$RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
         tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
-        echo "$RUNNER_TEMP/shellcheck-v0.11.0" >> "$GITHUB_PATH"
+        echo "$RUNNER_TEMP/shellcheck-v0.12.0" >> "$GITHUB_PATH"
 
     # The file is installed with --require-hashes, so an artifact whose
     # sha256 is not the one written down there fails the job instead of

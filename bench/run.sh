@@ -168,7 +168,7 @@ for agent in $agents; do
 			lines=n/a
 		fi
 		# microagent prints cumulative usage per response; the last line is the run total.
-		tokens=$(grep -o '"total_tokens":[0-9]*' "$work/.out" 2>/dev/null | tail -1 | cut -d: -f2)
+		tokens=$(awk '{ s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v }' "$work/.out" 2>/dev/null)
 		[ -z "$tokens" ] && tokens=-
 		# The JSONL column is a number or null, and `-` is this script's spelling
 		# of a harness that reported none. Deciding it here rather than inside a

@@ -36,7 +36,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 fail() { echo "check-refs-self-test: $1" >&2; exit 1; }
 run() { sh "$gate" "$1" 2>&1 || true; }
-line_of() { grep -n "$1" "$repo/$2" | head -1 | cut -d: -f1; }
+line_of() { sed -n "\\#$1#{=;q;}" "$repo/$2"; }
 
 alpha_at="$(line_of '^pub fn safeText' src/chat.zig)"
 beta_at="$(line_of '^pub const max_tool_output' src/tool.zig)"

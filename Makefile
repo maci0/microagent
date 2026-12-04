@@ -80,7 +80,7 @@ REPRO_GLOBAL ?= $(CURDIR)/.scratch/repro-global
 # `lint-versions` checks a local install against them, and checks that
 # lint-requirements.in, which lint-requirements.txt is compiled from, names the
 # same two, because the ci.yml lint job installs that file. setup-linters
-# installs ShellCheck 0.11, which provides every optional check below.
+# installs ShellCheck 0.12, which provides every optional check below.
 RUFF_VERSION := 0.16.4
 YAMLLINT_VERSION := 1.38.0
 
@@ -550,7 +550,7 @@ zig-release-version:
 # on them. lint-shell now fails on a name the installed shellcheck does not
 # list, which is what a rename upstream turns this into otherwise.
 #
-# CI installs ShellCheck 0.11 through setup-linters rather than using the
+# CI installs ShellCheck 0.12 through setup-linters rather than using the
 # runner image's older version. A name the installed shellcheck does not
 # know fails `lint-shell` rather than enabling nothing, which is what the
 # `shellcheck --list-optional` lookup below is for, so adding a check a later

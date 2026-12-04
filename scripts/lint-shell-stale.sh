@@ -67,7 +67,8 @@ done
 # The checks the tree raises with nothing silenced. The status is dropped on
 # purpose: the question is which checks fire, not whether the tree is clean,
 # and the gate itself is what decides that over the undirectived originals.
-find "$tmp" -type f -name '*.sh' | sort > "$tmp/copies"
+find "$tmp" -type f -name '*.sh' > "$tmp/copies"
+sort -o "$tmp/copies" "$tmp/copies"
 # because: the options arrive as one Makefile variable and shellcheck takes
 # them as separate words, so the split is the point, and the copied paths have
 # to arrive as separate words for the same reason

@@ -92,7 +92,7 @@ ROWS
 rows="$work/rows"
 
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$root/.zig-cache/global}"
-opts=$(find "$root/.zig-cache/c" -maxdepth 2 -name options.zig -type f 2>/dev/null | head -n 1)
+opts=$(find "$root/.zig-cache/c" -maxdepth 2 -name options.zig -type f -print -quit 2>/dev/null)
 [ -f "$opts" ] || {
 	printf '%s\n' "bench/instructions.sh: run 'zig build test' once first" >&2
 	exit 2
@@ -100,9 +100,9 @@ opts=$(find "$root/.zig-cache/c" -maxdepth 2 -name options.zig -type f 2>/dev/nu
 # `zig env` knows where its own lib is; guessing from the binary path breaks
 # the moment zig is installed somewhere else.
 zigenv=$("$zig" env)
-lib=$(printf '%s' "$zigenv" | sed -n 's/.*\.lib_dir = "\([^"]*\)".*/\1/p' | head -n 1)
+lib=$(printf '%s' "$zigenv" | sed -n '/\.lib_dir = "/{s/.*\.lib_dir = "\([^"]*\)".*/\1/p;q;}')
 if [ -z "$lib" ] || [ ! -d "$lib" ]; then
-	std=$(printf '%s' "$zigenv" | sed -n 's/.*\.std_dir = "\([^"]*\)".*/\1/p' | head -n 1)
+	std=$(printf '%s' "$zigenv" | sed -n '/\.std_dir = "/{s/.*\.std_dir = "\([^"]*\)".*/\1/p;q;}')
 	# `dirname` of an empty word is `.`, a directory this script is standing
 	# in, so the empty reading is refused here. Left to the build it is
 	# `--zig-lib-dir .`, and the compiler's message about a lib_dir says
@@ -158,7 +158,7 @@ measure() {
 		sed -n '1,20p' "$work/test.log" >&2
 		return 3
 	fi
-	matched=$(sed -n 's/^All \([0-9][0-9]*\) tests\{0,1\} passed\..*/\1/p' "$work/test.log" | tail -n 1)
+	matched=$(awk '/^All [0-9]+ tests? passed\./ { v = $2 } END { print v }' "$work/test.log")
 	expected=2
 	[ "${2:-}" = baseline ] && expected=1
 	if [ "$matched" != "$expected" ]; then
@@ -174,7 +174,7 @@ measure() {
 			sed -n '1,20p' "$work/perf.log" >&2
 			return 3
 		fi
-		sample=$(grep -oE '[0-9,]+[[:space:]]+instructions' "$work/perf.log" | grep -oE '^[0-9,]+' | tr -d ',')
+		sample=$(awk '{ for (i = 1; i < NF; i++) if ($i ~ /^[0-9,]+$/ && $(i + 1) ~ /^instructions/) { gsub(/,/, "", $i); print $i } }' "$work/perf.log")
 		case "$sample" in
 		'' | *[!0-9]*)
 			printf 'bench/instructions.sh: perf reported no single instruction count for filter %s\n' "$filter" >&2
@@ -188,10 +188,11 @@ measure() {
 		printf 'bench/instructions.sh: perf counted no instructions for filter %s, so the row has no number to compare\n' "$filter" >&2
 		return 3
 	}
-	sort -n "$samples" | awk '{ v[NR] = $1 } END {
+	sort -n -o "$samples" "$samples"
+	awk '{ v[NR] = $1 } END {
 		if (NR % 2) print v[(NR + 1) / 2]
 		else print int((v[NR / 2] + v[NR / 2 + 1]) / 2)
-	}'
+	}' "$samples"
 }
 
 # The baseline is meant to select no test: it is the same binary with nothing

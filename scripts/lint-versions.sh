@@ -32,8 +32,10 @@ test -f "$manifest" || { echo "no $manifest, so the interpreter the Harbor lock 
 harbor_readme="$(dirname "$manifest")/README.md"
 test -f "$harbor_readme" || { echo "no $harbor_readme, so the interpreter the benchmark venv is built for cannot be checked" >&2; exit 1; }
 
-have_ruff="$(ruff --version | awk '{print $2}')"
-have_yamllint="$(yamllint --version | awk '{print $NF}')"
+have_ruff="$(ruff --version)"
+have_ruff="$(printf '%s\n' "$have_ruff" | awk '{print $2}')"
+have_yamllint="$(yamllint --version)"
+have_yamllint="$(printf '%s\n' "$have_yamllint" | awk '{print $NF}')"
 bad=0
 [ "$have_ruff" = "$RUFF_VERSION" ] || {
   echo "ruff $have_ruff, the gate runs $RUFF_VERSION: install it with 'uv tool install ruff@$RUFF_VERSION'" >&2; bad=1; }

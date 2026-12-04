@@ -51,8 +51,9 @@ uv pip install --python .scratch/lintenv/bin/python --require-hashes -r lint-req
 export PATH="$PWD/.scratch/lintenv/bin:$PATH"
 ```
 
-CI installs ShellCheck 0.11.0 from an upstream release with a pinned SHA-256.
-The optional checks need ShellCheck 0.11.0 or newer (`brew install shellcheck`,
+CI installs ShellCheck 0.12.0 from an upstream release with a pinned SHA-256.
+Run 0.12.0 locally too: 0.11 passes a pipeline in a command substitution that
+0.12's `check-extra-masked-returns` refuses (`brew install shellcheck`,
 or use the upstream binary). `make lint-versions` checks the Python tool pins
 against the Makefile. Ruff targets Python 3.12, the Harbor adapter's floor.
 
