@@ -11466,10 +11466,21 @@ fn acpStartSession(
     defer dir.close(io);
     try std.process.setCurrentDir(io, dir);
     // The kernel grant was fixed for the launch directory before the first
-    // session and cannot be widened, so a session elsewhere is told up front
-    // rather than finding out from a refused write.
-    if (base_opts.sandbox.enabled and !sandbox_mod.isPathWritable(io, arena, cwd, base_opts.writable_roots))
-        net.note(io, arena, "microagent: sandbox: session directory {s} is outside the writable roots fixed at launch; writes there are refused\n", .{cwd});
+    // session and cannot be widened, so every directory a session declares is
+    // told up front rather than finding out from a refused write: the
+    // session's `cwd` and the additional directories the client listed, which
+    // are otherwise kept on the session and never read. The path is the
+    // client's own bytes, so it is escaped the way every other untrusted value
+    // reaching a one-line diagnostic is.
+    if (base_opts.sandbox.enabled) {
+        var declared = try arena.alloc([]const u8, roots.len + 1);
+        declared[0] = cwd;
+        for (roots, 1..) |root, at| declared[at] = root;
+        for (declared) |dir_path| {
+            if (sandbox_mod.isPathWritable(io, arena, dir_path, base_opts.writable_roots)) continue;
+            net.note(io, arena, "microagent: sandbox: session directory {s} is outside the writable roots fixed at launch; writes there are refused\n", .{chat_mod.safeTextAll(arena, dir_path)});
+        }
+    }
 
     const agents_block = try agentsBlock(io, arena, std.Io.Dir.cwd(), agents_files);
     const system_text = try systemText(arena, cwd, system_extra, agents_block, skill_block, base_opts.disabled_tools);
