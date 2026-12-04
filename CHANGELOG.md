@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.30.0] - 2026-12-05
+
 ### Fixed
 
 - A `file://` link in an ACP prompt reaches the model as the path its tools can open: the URI's
@@ -3542,7 +3544,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/maci0/microagent/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/maci0/microagent/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/maci0/microagent/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/maci0/microagent/compare/v0.26.0...v0.27.0
