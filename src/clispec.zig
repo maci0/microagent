@@ -51,11 +51,6 @@ const commands = [_]struct { name: []const u8, kind: CommandKind }{
     .{ .name = "acp", .kind = .acp },
 };
 
-pub fn commandName(kind: CommandKind) []const u8 {
-    for (commands) |command| if (command.kind == kind) return command.name;
-    unreachable;
-}
-
 fn wanted(filter: []const u8, name: []const u8) bool {
     if (filter.len == 0) return true;
     if (std.mem.eql(u8, name, filter)) return true;

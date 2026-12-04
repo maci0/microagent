@@ -2922,7 +2922,7 @@ fn toolTodo(arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
 }
 
 /// Text search through ripgrep. `--max-count` bounds the matches per file, and
-/// nothing marks a result cut by it: `withCaptureNote` reports only the byte
+/// nothing marks a result cut by it: `captureResult` reports only the byte
 /// cap, so this is a bound that makes an unbounded answer unlikely rather than
 /// one the run announces.
 fn toolSearch(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_ms: ?u64, environ_map: ?*const std.process.Environ.Map) ![]const u8 {

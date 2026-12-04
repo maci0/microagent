@@ -10463,11 +10463,6 @@ fn acpWrite(conn: *AcpConn, bytes: []const u8) !void {
     try net.writeOut(conn.io, bytes);
 }
 
-fn acpWriteAlloc(conn: *AcpConn, body: *std.ArrayList(u8)) !void {
-    defer body.deinit(conn.gpa);
-    try acpWrite(conn, body.items);
-}
-
 /// A JSON-RPC notification. The frame is built on the connection's arena; a
 /// caller inside a prompt builds it in its own callback and passes it here.
 fn acpNotify(conn: *AcpConn, method: []const u8, params_json: []const u8) !void {
@@ -10535,6 +10530,23 @@ fn acpEndSession(io: Io, gpa: std.mem.Allocator, session: *AcpSession) void {
     session.opts.mcp.shutdown(io);
     session_mod.close(io, &session.log);
     session.msgs.deinit(gpa);
+}
+
+/// The params and `sessionId` a session method names, or null after answering
+/// `Invalid params`. Seven methods of `runAcp` open with these two checks and
+/// the same answer, so the pair is read once here.
+const AcpSessionParams = struct { params: std.json.Value, sid: []const u8 };
+
+fn acpSessionParams(conn: *AcpConn, request: acp_mod.Request) ?AcpSessionParams {
+    const params = request.params orelse {
+        acpError(conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
+        return null;
+    };
+    const sid = acp_mod.stringField(params, "sessionId") catch {
+        acpError(conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
+        return null;
+    };
+    return .{ .params = params, .sid = sid };
 }
 
 /// Frames read from stdin, handed to the protocol loop. A dedicated reader
@@ -10928,14 +10940,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/prompt")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
@@ -10953,15 +10960,8 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/close")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            if (conn.sessions.fetchRemove(sid)) |removed| acpEndSession(io, gpa, removed.value);
+            const named = acpSessionParams(&conn, request) orelse continue;
+            if (conn.sessions.fetchRemove(named.sid)) |removed| acpEndSession(io, gpa, removed.value);
             acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
@@ -10990,28 +10990,16 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/delete")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            if (conn.sessions.fetchRemove(sid)) |removed| acpEndSession(io, gpa, removed.value);
+            const named = acpSessionParams(&conn, request) orelse continue;
+            if (conn.sessions.fetchRemove(named.sid)) |removed| acpEndSession(io, gpa, removed.value);
             acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
 
         if (std.mem.eql(u8, request.method, "session/resume")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
@@ -11034,14 +11022,8 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/load")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
@@ -11059,14 +11041,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/set_config_option")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
@@ -11113,14 +11090,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/set_mode")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
