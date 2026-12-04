@@ -10632,6 +10632,11 @@ const AcpConn = struct {
     /// The stdin reader and the running prompt share this so a cancel
     /// notification is seen while the provider is still streaming.
     mailbox: ?*AcpMailbox = null,
+    /// Whether a frame has already been lost on the way to the client. A
+    /// closed stdout fails every write after the first, and one line per frame
+    /// would be a note for every chunk of every answer; the first one is the
+    /// news, and the rest say nothing a reader does not already know.
+    write_failed: bool = false,
 };
 
 /// The per-prompt sink. `cancel` is set by the input loop when the client
@@ -10711,7 +10716,20 @@ fn acpSendMessageChunk(conn: *AcpConn, frame: *std.ArrayList(u8), session_id: []
 fn acpWrite(conn: *AcpConn, bytes: []const u8) !void {
     conn.mutex.lockUncancelable(conn.io);
     defer conn.mutex.unlock(conn.io);
-    try net.writeOut(conn.io, bytes);
+    net.writeOut(conn.io, bytes) catch |err| {
+        // A client that stopped reading is the one failure of this connection
+        // that used to be nowhere: every call site above drops the error, so a
+        // dead editor left a server that streamed into a closed pipe, spent a
+        // provider bill on answers nobody received, and said nothing. The
+        // prompt still runs -- its session log and its tools are the client's
+        // work, not the frame's -- and the operator is told once why no frame
+        // after this one arrives.
+        if (!conn.write_failed) {
+            conn.write_failed = true;
+            net.note(conn.io, conn.arena, "microagent: acp: a frame could not be written to the client's stdout ({s}); every frame after it is dropped too, and the prompts this connection is serving still run\n", .{@errorName(err)});
+        }
+        return err;
+    };
 }
 
 fn acpResult(conn: *AcpConn, id: ?std.json.Value, result_json: []const u8) !void {
@@ -11212,7 +11230,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 acpErrorFor(&conn, request, err);
                 continue;
             };
-            acpResult(&conn, request.id, stop) catch {};
+            acpResult(&conn, request.id, stop.frame) catch {};
             continue;
         }
 
@@ -11603,6 +11621,41 @@ test "an ACP session connects the config's servers and lets a client server repl
     try std.testing.expectEqual(@as(usize, 1), (try sessionServers(arena, &.{}, &client)).len);
 }
 
+// The one line a prompt of an ACP connection leaves behind has to answer, for
+// every prompt, whether it succeeded, how long it took and which session it
+// belonged to. Tool outcomes are already on stderr; the prompt itself was not,
+// so a connection that answered a hundred prompts looked from a log like one
+// that never received any.
+test "one ACP prompt answers did it work, how long, and which session" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const usage: chat_mod.Usage = .{ .prompt = 910, .cached = 832, .completion = 18, .reasoning = 0, .total = 928 };
+    try std.testing.expectEqualStrings(
+        "microagent: acp: session sess_1: prompt finished in 1834ms (end_turn), 910 prompt / 18 completion / 928 total tokens\n",
+        try acpPromptLine(arena, "sess_1", 1834, "end_turn", "", usage),
+    );
+    // A prompt the loop gave up on names the fault and the time it spent before
+    // it, in the same shape, so a reader grepping `prompt failed` still finds
+    // the failure it found before this line carried the session.
+    try std.testing.expectEqualStrings(
+        "microagent: acp: session sess_2: prompt failed after 42ms (ConnectionResetByPeer)\n",
+        try acpPromptLine(arena, "sess_2", 42, "", "ConnectionResetByPeer", .{}),
+    );
+    // The session id is the client's bytes: an escape sequence in one is
+    // written as the characters it is, and a name as long as a client likes is
+    // cut, so the line stays one line and a terminal is not driven by it.
+    const escaped = try acpPromptLine(arena, "s\x1b[31m1", 5, "cancelled", "", .{});
+    try std.testing.expect(std.mem.indexOf(u8, escaped, "\x1b") == null);
+    try std.testing.expect(std.mem.indexOf(u8, escaped, "\\x1b[31m") != null);
+    try std.testing.expect(std.mem.endsWith(u8, escaped, "\n"));
+
+    const long = try acpPromptLine(arena, "s" ++ chat_mod.repeat(400, "y").*, 7, "cancelled", "", .{});
+    try std.testing.expect(long.len < 260);
+    try std.testing.expect(std.mem.endsWith(u8, long, "\n"));
+}
+
 fn acpStartSession(
     io: Io,
     conn: *AcpConn,
@@ -11672,7 +11725,60 @@ fn acpStartSession(
     return session;
 }
 
-/// Runs one prompt and returns the ACP stop reason as a JSON result object.
+/// How one prompt ended: the frame the client is answered with and the word in
+/// it, so the operator's line and the client's answer cannot disagree about
+/// which ending this was.
+const AcpPromptStop = struct {
+    frame: []const u8,
+    reason: []const u8,
+    /// What the prompt's responses cost, summed over its turns. A terminal run
+    /// reports this on stdout as its usage line; an ACP client owns stdout, so
+    /// the line on stderr is the only place these counters reach an operator.
+    usage: chat_mod.Usage = .{},
+};
+
+/// The one ending that is not a stop reason the model chose: a prompt the
+/// client cancelled answers `cancelled` on either the provider path or the
+/// turn after it.
+const acp_cancelled_stop: AcpPromptStop = .{ .frame = "{\"stopReason\":\"cancelled\"}", .reason = "cancelled" };
+
+/// The line one prompt leaves on stderr, which is where a connection serving
+/// prompt after prompt answers the three questions a run read from a log is
+/// read for: did this one succeed, how long did it take, and what did it cost.
+/// A terminal run answers them with the usage line on stdout and the gutter
+/// that names each call, and tool outcomes are drawn here too; without this
+/// line a prompt that answered is one the operator never sees, and the only
+/// prompt of a session that shows up is a failed one.
+///
+/// `failure` is this program's own `@errorName` for a prompt the loop gave up
+/// on, and empty for one that reached a stop reason. The session id is the
+/// client's bytes, so it is escaped and bounded like every other name here: the
+/// line stays one line whatever a client named its session.
+fn acpPromptLine(
+    arena: std.mem.Allocator,
+    session_id: []const u8,
+    elapsed_ms: u64,
+    reason: []const u8,
+    failure: []const u8,
+    usage: chat_mod.Usage,
+) ![]u8 {
+    const sid = chat_mod.safeText(arena, session_id, net.shown_name_bytes);
+    if (failure.len != 0)
+        return arena.print("microagent: acp: session {s}: prompt failed after {d}ms ({s})\n", .{ sid, elapsed_ms, failure });
+    return arena.print("microagent: acp: session {s}: prompt finished in {d}ms ({s}), {d} prompt / {d} completion / {d} total tokens\n", .{
+        sid, elapsed_ms, reason, usage.prompt, usage.completion, usage.total,
+    });
+}
+
+fn noteAcpPrompt(io: Io, arena: std.mem.Allocator, session_id: []const u8, elapsed_ms: u64, reason: []const u8, failure: []const u8, usage: chat_mod.Usage) void {
+    const line = acpPromptLine(arena, session_id, elapsed_ms, reason, failure, usage) catch return;
+    net.writeErr(io, line);
+}
+
+/// Runs one prompt and answers it, then says on stderr how it went. The timing
+/// and the note are here rather than around `acpPromptTurn` so that every end
+/// of a prompt -- a stop reason, a cancel and a failure alike -- is reported by
+/// the same pair, and a path added inside the turn cannot end one silently.
 fn acpRunPrompt(
     io: Io,
     conn: *AcpConn,
@@ -11680,7 +11786,29 @@ fn acpRunPrompt(
     environ: *std.process.Environ.Map,
     session: *AcpSession,
     text: []const u8,
-) ![]const u8 {
+) !AcpPromptStop {
+    // `tool_clock`, the one that stops for a suspend: a machine that was asleep
+    // was not answering this prompt, so the wait it slept through is not part
+    // of how long the prompt took.
+    const started_ns = Io.Timestamp.now(io, tool_clock).nanoseconds;
+    const stop = acpPromptTurn(io, conn, client, environ, session, text) catch |err| {
+        noteAcpPrompt(io, conn.arena, session.id, session_mod.elapsedMs(io, tool_clock, started_ns), "", @errorName(err), .{});
+        return err;
+    };
+    noteAcpPrompt(io, conn.arena, session.id, session_mod.elapsedMs(io, tool_clock, started_ns), stop.reason, "", stop.usage);
+    return stop;
+}
+
+/// The prompt itself: the conversation, the provider and the tool loop, ending
+/// in the frame the client is answered with.
+fn acpPromptTurn(
+    io: Io,
+    conn: *AcpConn,
+    client: *std.http.Client,
+    environ: *std.process.Environ.Map,
+    session: *AcpSession,
+    text: []const u8,
+) !AcpPromptStop {
     if (session.opts.api_key.len == 0 or session.opts.base_url.len == 0)
         return error.MissingProvider;
     // The cwd is process-wide, so a connection serving several sessions
@@ -11725,16 +11853,18 @@ fn acpRunPrompt(
     const ep = try endpoint(io, prompt_arena, session.opts);
     const ended = run(client, io, conn.gpa, prompt_arena, session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage) catch |err| {
         if (prompt.cancel.load(.acquire) or err == error.Cancelled or err == error.Canceled)
-            return "{\"stopReason\":\"cancelled\"}";
-        net.note(io, conn.gpa, "microagent: acp: prompt failed: {s}\n", .{@errorName(err)});
+            return acp_cancelled_stop;
+        // The caller names this one on stderr with the prompt's time beside it,
+        // which is why the reason travels back as an error rather than a line
+        // written here.
         return err;
     };
-    if (prompt.cancel.load(.acquire)) return "{\"stopReason\":\"cancelled\"}";
+    if (prompt.cancel.load(.acquire)) return acp_cancelled_stop;
     return switch (ended) {
-        .answered => "{\"stopReason\":\"end_turn\"}",
-        .wants_tools => "{\"stopReason\":\"max_turn_requests\"}",
-        .cut_off => "{\"stopReason\":\"max_turn_requests\"}",
-        .max_tokens => "{\"stopReason\":\"max_tokens\"}",
-        .refusal => "{\"stopReason\":\"refusal\"}",
+        .answered => .{ .frame = "{\"stopReason\":\"end_turn\"}", .reason = "end_turn", .usage = usage },
+        .wants_tools => .{ .frame = "{\"stopReason\":\"max_turn_requests\"}", .reason = "max_turn_requests", .usage = usage },
+        .cut_off => .{ .frame = "{\"stopReason\":\"max_turn_requests\"}", .reason = "max_turn_requests", .usage = usage },
+        .max_tokens => .{ .frame = "{\"stopReason\":\"max_tokens\"}", .reason = "max_tokens", .usage = usage },
+        .refusal => .{ .frame = "{\"stopReason\":\"refusal\"}", .reason = "refusal", .usage = usage },
     };
 }

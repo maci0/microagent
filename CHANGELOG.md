@@ -16,6 +16,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Added
 
+- `microagent acp` says on stderr how every prompt ended: the session it belonged to, how long it
+  took, the stop reason or the failure, and the tokens its responses cost. A terminal run answers
+  the same questions with its stdout usage line, and an ACP client owns stdout, so a connection that
+  answered prompt after prompt left no line at all: a script following one could not tell a server
+  that was working from one that was idle. A frame that cannot be written to the client's stdout is
+  now named once instead of dropped in silence, which is the one failure a dead client used to
+  leave unsaid while the prompts it asked for kept running.
+
 - The CLI check runs one scenario twice in one directory and requires the two runs' stdout,
   stderr and request bodies to be byte for byte identical, so a value drawn off OS entropy, a hash
   map's order reaching a request, or a wall-clock reading on stdout is a diff rather than a run

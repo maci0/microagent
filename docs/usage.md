@@ -1222,6 +1222,18 @@ are used to launch or reach those servers and are never echoed in a session
 update. Image and audio prompt blocks are refused because this agent advertises
 neither capability.
 
+stdout carries JSON-RPC frames and nothing else, so what a terminal run reports on stdout is on
+stderr here: every prompt leaves one line when it ends, whether it reached a stop reason or failed,
+with the session it belonged to, how long it took, and the tokens its responses cost.
+
+```text
+microagent: acp: session sess_1: prompt finished in 1834ms (end_turn), 910 prompt / 18 completion / 928 total tokens
+microagent: acp: session sess_2: prompt failed after 42ms (ConnectionResetByPeer)
+```
+
+Tool calls keep the same gutter and outcome lines they carry in a terminal run. A frame that cannot
+be written to the client's stdout is named once, because a closed pipe drops every frame after it.
+
 ## Setup
 
 Run `microagent setup` for interactive configuration, or
