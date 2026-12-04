@@ -10903,49 +10903,25 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 opts.models = try discoverModels(io, &client, arena, opts);
             }
             if (acpStartSession(io, &conn, &client, init.environ_map, &opts, arena, new_session, config_servers, skill_block, loaded.system_prompt_extra, loaded.agents_files)) |session| {
+                // The answer is built before the session is recorded, and the
+                // recording is the last thing that can fail. A reply that
+                // could not be built used to `continue` with the session
+                // already in the map: a session the client was never told the
+                // id of, holding its MCP child processes and its open log for
+                // the life of the connection, that no `session/close` can ever
+                // name because nobody knows it exists. Ending it here is the
+                // same teardown every other end of a session runs.
+                const answer = acpNewSessionResult(fa, session) catch {
+                    acpEndSession(io, gpa, session);
+                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
+                    continue;
+                };
                 conn.sessions.put(gpa, session.id, session) catch {
+                    acpEndSession(io, gpa, session);
                     acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
                     continue;
                 };
-                var aw: std.Io.Writer.Allocating = .init(fa);
-                defer aw.deinit();
-                aw.writer.writeAll("{\"sessionId\":") catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                chat_mod.writeJsonString(&aw.writer, session.id) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll(",\"modes\":") catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                const modes = acp_mod.modesJson(fa, session.mode) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll(modes) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll(",\"configOptions\":") catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                const model_options = acp_mod.configOptionsJson(fa, session.opts.model, session.opts.models, session.mode) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll(model_options) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll("}") catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                acpResult(&conn, request.id, aw.written()) catch {};
+                acpResult(&conn, request.id, answer) catch {};
             } else |err| {
                 acpErrorFor(&conn, request, err);
             }
@@ -11149,6 +11125,27 @@ fn acpListSessions(arena: std.mem.Allocator, conn: *AcpConn, cwd: []const u8) ![
         try w.writeAll("}");
     }
     try w.writeAll("]}");
+    return aw.written();
+}
+
+/// The `session/new` result: the id the client names the session by, the modes
+/// it may switch to and the config options it may set.
+///
+/// Built as one value rather than written straight into the frame, because a
+/// writer that failed used to leave the session in the map with no reply
+/// naming it: a session no client can `session/close`, holding its MCP child
+/// processes and its open log for the life of the connection.
+fn acpNewSessionResult(arena: std.mem.Allocator, session: *const AcpSession) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("{\"sessionId\":");
+    try chat_mod.writeJsonString(w, session.id);
+    try w.writeAll(",\"modes\":");
+    try w.writeAll(try acp_mod.modesJson(arena, session.mode));
+    try w.writeAll(",\"configOptions\":");
+    try w.writeAll(try acp_mod.configOptionsJson(arena, session.opts.model, session.opts.models, session.mode));
+    try w.writeAll("}");
     return aw.written();
 }
 
@@ -11373,6 +11370,12 @@ fn acpStartSession(
     opts.prompt = "";
     opts.repl = false;
     opts.mcp = mcp_mod.connect(io, arena, environ, client, try sessionServers(arena, config_servers, request.servers), version);
+    // Every way out of here that is not a session leaves the servers it just
+    // started running, holding a process group and a pipe apiece, and a
+    // connection where the client retries `session/new` accumulates them for
+    // as long as it is open: the run's own shutdown only reaches the servers
+    // of sessions that exist.
+    errdefer opts.mcp.shutdown(io);
 
     const session = try arena.create(AcpSession);
     session.* = .{
