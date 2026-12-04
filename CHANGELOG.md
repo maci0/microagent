@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-04
+
 ### Added
 
 - Config keys `rate_limit_attempts` (default 16, the first request included) and
@@ -3531,7 +3533,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/maci0/microagent/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/maci0/microagent/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/maci0/microagent/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/maci0/microagent/compare/v0.25.0...v0.26.0
