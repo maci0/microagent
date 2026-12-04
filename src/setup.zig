@@ -1,5 +1,6 @@
 //! Interactive configuration using the same template and parser as an agent run.
 const std = @import("std");
+const build_options = @import("build_options");
 const chat = @import("chat.zig");
 const config = @import("config.zig");
 const mcp = @import("mcp.zig");
@@ -119,7 +120,7 @@ const Wizard = struct {
         try self.string("", "api_key", "API key", cfg.api_key, false, true);
         const style = cfg.system_prompt_extra.len != 0;
         if (try self.yes("Enable the system prompt addendum (template: terse prose, minimal code)?", style) != style) {
-            const extra = config.parse(self.arena, @import("build_options").config_template).system_prompt_extra;
+            const extra = config.parse(self.arena, build_options.config_template).system_prompt_extra;
             var quoted: std.Io.Writer.Allocating = .init(self.arena);
             try chat.writeJsonString(&quoted.writer, if (style) "" else extra);
             try self.set("", "system_prompt_extra", quoted.written());
