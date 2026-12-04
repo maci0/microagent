@@ -59,7 +59,8 @@ jobs:
           - os: macos-15-intel
             release_target: x86_64-macos
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The Intel runner takes about 15 minutes with the sanitizer build.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
