@@ -46,21 +46,30 @@
 #
 # The lock is `fcntl`, not a daemon and not a lock file: the file is what the
 # append is serialized on, so there is no second piece of state to leak and no
-# stale lock to clean up after a crash (the kernel drops it with the descriptor,
-# and a process killed mid-append leaves at most the partial line the reader
-# above already skips). It is taken only for the microseconds between the read
-# and the append, so a copy waiting on it waits for another copy's append rather
-# than for its benchmark. A filesystem that refuses `flock` (some network mounts
-# do) falls back to the unlocked read-then-write this had before: a duplicate
-# row on such a host is the outcome there, and losing every row on it would be
-# worse than the duplicate.
+# stale lock to clean up after a crash (the kernel drops it with the descriptor).
+# It is taken only for the microseconds between the read and the append, so a
+# copy waiting on it waits for another copy's append rather than for its
+# benchmark. A filesystem that refuses `flock` (some network mounts do) falls
+# back to the unlocked read-then-write this had before: a duplicate row on such a
+# host is the outcome there, and losing every row on it would be worse than the
+# duplicate.
+#
+# A process killed between the row's last byte and its newline leaves a tail with
+# nothing ending it, and the append below would land on that same line: the row
+# this call records and the fragment become one line no reader can parse, so the
+# measurement is lost rather than recorded, and the file no reader can read past
+# it is the file the next run appends to. The tail is therefore repaired before
+# anything is compared or written, because the crash the rerun is recovering
+# from is exactly what left it. A tail that is not a row is dropped; a whole row
+# whose newline never landed is terminated instead, so it counts as the row that
+# run already recorded and the repeat below is skipped rather than appended.
 record_run_row() {
 	# because: the row and the field names come from the caller as arguments, and
 	# they reach the comparison as argv rather than interpolated into the program
 	# because: a field name or a value carrying a quote would end the program
 	# shellcheck disable=SC2016
 	python3 -c '
-import fcntl, json, sys
+import fcntl, json, os, sys
 
 path, row_text, *fields = sys.argv[1:]
 row = json.loads(row_text)
@@ -95,7 +104,28 @@ with open(path, "a+", encoding="utf-8") as handle:
     # to take the lock twice, and the row could land between them.
     lock(handle)
     handle.seek(0)
-    for line in handle:
+    content = handle.read()
+    # A crashed append left no newline after the last row it wrote, so the tail
+    # is repaired before this call compares or writes anything: see the comment
+    # above about what an append onto that fragment would cost. A tail that is a
+    # whole row is the one a run recorded before it died, and terminating it is
+    # what lets the comparison below find that row instead of writing a second.
+    if content and not content.endswith("\n"):
+        cut = content.rfind("\n") + 1
+        tail = content[cut:]
+        try:
+            whole = json.loads(tail)
+        except json.JSONDecodeError:
+            whole = None
+        if isinstance(whole, dict):
+            handle.write("\n")
+            content += "\n"
+        else:
+            # The offset is a byte count, which is what `ftruncate` takes, and
+            # the text layer above counted characters.
+            os.ftruncate(handle.fileno(), len(content[:cut].encode("utf-8")))
+            content = content[:cut]
+    for line in content.splitlines():
         if not line.strip():
             continue
         try:

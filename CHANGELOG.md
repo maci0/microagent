@@ -61,6 +61,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- A benchmark row recorded after a crashed append wrote onto the fragment the crash left. The
+  recorder appends the row and its newline as one write, so a process killed part way through
+  leaves a tail that neither ends the line nor parses as a row; the restart's append then landed on
+  that same line, and the row it recorded was one no reader could parse — the measurement lost
+  rather than duplicated, in the file every later run reads. The tail is repaired under the same
+  lock, before anything is compared or written: a fragment that is not a row is dropped, and a
+  whole row whose newline never landed is terminated, which makes it the row that run already
+  recorded so the repeat is skipped instead of appended.
+
 - An ACP session that ended while its stdin reader was still blocked freed the reader's mailbox
   under it. The reader thread owns the frame list it pushes into, and the protocol loop freed that
   list before detaching the thread, so a frame arriving as the loop returned was written into

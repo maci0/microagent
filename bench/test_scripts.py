@@ -833,6 +833,7 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
     ):
         check_rows_distinct_runs_kept(bench / name, bench / results, env, agent)
     check_rows_concurrent(fixture, env)
+    check_rows_partial_append(fixture, env)
     check_parallel(fixture, env)
 
 
@@ -932,6 +933,53 @@ def check_rows_concurrent(fixture: Path, env: dict[str, str]) -> None:
         expect(copy.wait(timeout=15) == 0, "a concurrent copy of the recorder failed")
     lines = [line for line in results.read_text(encoding="utf-8").splitlines() if line.strip()]
     expect(len(lines) == 1, f"concurrent copies of one measurement recorded {len(lines)} rows: {lines}")
+
+
+def check_rows_partial_append(fixture: Path, env: dict[str, str]) -> None:
+    """A crashed append leaves a fragment, and the next run must not write onto it.
+
+    The recorder writes the row and its newline as one write, and a process
+    killed part way through leaves the file with a tail that neither ends the
+    line nor parses as a row. The append a restart makes then lands on that same
+    line, so the row recording the measurement and the fragment are one line no
+    reader can parse: the measurement is lost rather than duplicated, and a file
+    whose last line cannot be read is the file every later run reads.
+
+    The tail is repaired before anything is compared or written. A fragment that
+    is not a row is dropped, which loses nothing because it never was one. A
+    whole row whose newline never landed is terminated instead, so it is the row
+    that run already recorded and the repeat is skipped rather than appended.
+    """
+    results = fixture / "bench" / "partial-results.jsonl"
+    fragment = '{"run": "crashed", "agent": "row-agent", "wa'
+    results.write_text(fragment, encoding="utf-8")
+    record(results, env, '{"run":"restarted","agent":"row-agent"}', "agent")
+    lines = results.read_text(encoding="utf-8").splitlines()
+    expect(len(lines) == 1, f"a run after a crashed append left {len(lines)} lines: {lines}")
+    expect(json.loads(lines[0])["run"] == "restarted", lines)
+
+    whole = '{"run": "unterminated", "agent": "row-agent"}'
+    results.write_text(whole, encoding="utf-8")
+    record(results, env, '{"run":"unterminated","agent":"row-agent"}', "agent")
+    body = results.read_text(encoding="utf-8")
+    expect(body == whole + "\n", f"an unterminated row was not terminated in place: {body!r}")
+
+    result = record(results, env, '{"run":"unterminated","agent":"row-agent"}', "agent")
+    expect(result.returncode == 0, result)
+    expect(results.read_text(encoding="utf-8") == whole + "\n", "a rerun of the repaired row appended a second one")
+
+
+def record(results: Path, env: dict[str, str], row: str, *fields: str) -> subprocess.CompletedProcess[str]:
+    """One call to the real recorder, over one results file."""
+    script = '. "$ROWS"\nrecord_run_row "$RESULTS" "$ROW" ' + " ".join(fields) + "\n"
+    return subprocess.run(  # noqa: S603
+        ["/bin/sh", "-c", script],
+        cwd=ROOT,
+        env=dict(env, ROWS=str(ROOT / "bench/rows.sh"), RESULTS=str(results), ROW=row),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
 
 def check_parallel(fixture: Path, env: dict[str, str]) -> None:
