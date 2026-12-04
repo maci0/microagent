@@ -729,32 +729,9 @@ test "ACP session accepts http MCP servers and optional directories" {
     try std.testing.expectEqual(session.transports[0], .http);
 }
 
-/// Up to `count` runs of the seed's bytes between nul bytes, with what is left
-/// after the last one as the final part, so a seed with fewer separators is a
-/// run of parts some of which are empty rather than an index past the seed. No
-/// part ever carries a nul: it is the separator, so the tail of a seed with more
-/// of them than parts stops at the next one. A harness that wants a nul inside
-/// a field spells one there itself, which is a request no part can make by
-/// accident.
-fn splitOnNul(bytes: []const u8, comptime count: usize) [count][]const u8 {
-    var parts: [count][]const u8 = undefined;
-    var rest = bytes;
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        if (i + 1 == count) {
-            parts[i] = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse rest.len];
-            break;
-        }
-        const at = std.mem.indexOfScalar(u8, rest, 0) orelse {
-            parts[i] = rest;
-            @memset(parts[i + 1 ..], "");
-            break;
-        };
-        parts[i] = rest[0..at];
-        rest = rest[at + 1 ..];
-    }
-    return parts;
-}
+/// The fuzz seeds below split their bytes into fields with `mcp.splitOnNul`,
+/// which owns the rule and is shared with the harnesses that call a server, so
+/// a seed is split into fields one way rather than two.
 
 // `session/new` is the one request on this connection that decides what this
 // run starts and where it may work: the client's bytes become a cwd, a set of
@@ -781,7 +758,7 @@ test "a fuzzed session request names the servers it asked for, in its own order"
 fn fuzzSessionParams(_: void, smith: *std.testing.Smith) !void {
     var raw: [4 * 1024]u8 = undefined;
     const bytes: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
-    const parts = splitOnNul(bytes, 10);
+    const parts = mcp.splitOnNul(bytes, 10);
 
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -1047,7 +1024,7 @@ test "a fuzzed prompt is flattened from the blocks the client sent, or refused" 
 fn fuzzPromptParams(_: void, smith: *std.testing.Smith) !void {
     var raw: [4 * 1024]u8 = undefined;
     const bytes: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
-    const parts = splitOnNul(bytes, 4);
+    const parts = mcp.splitOnNul(bytes, 4);
 
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();

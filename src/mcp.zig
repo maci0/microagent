@@ -3667,14 +3667,22 @@ fn fuzzEntryNames(_: void, smith: *std.testing.Smith) !void {
 
 /// Up to `count` runs of the seed's bytes between nul bytes, with what is left
 /// after the last one as the final part, so a seed with fewer separators is a
-/// run of parts some of which are empty rather than an index past the seed.
-fn splitOnNul(bytes: []const u8, comptime count: usize) [count][]const u8 {
+/// run of parts some of which are empty rather than an index past the seed. No
+/// part ever carries a nul: it is the separator, so the tail of a seed with more
+/// of them than parts stops at the next one. A harness that wants a nul inside
+/// a field spells one there itself, which is a request no part can make by
+/// accident.
+///
+/// Shared with `acp.zig`, whose harnesses split a client's request the same
+/// way: one spelling of "which bytes are which field", so a seed means the same
+/// thing to both.
+pub fn splitOnNul(bytes: []const u8, comptime count: usize) [count][]const u8 {
     var parts: [count][]const u8 = undefined;
     var rest = bytes;
     var i: usize = 0;
     while (i < count) : (i += 1) {
         if (i + 1 == count) {
-            parts[i] = rest;
+            parts[i] = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse rest.len];
             break;
         }
         const at = std.mem.indexOfScalar(u8, rest, 0) orelse {
