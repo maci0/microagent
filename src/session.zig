@@ -1183,7 +1183,10 @@ test "a store opened from the wall clock is stamped from the wall clock" {
     var dir = try std.Io.Dir.openDir(std.Io.Dir.cwd(), io, store, .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walk(arena);
-    defer walker.deinit();
+    // Drained rather than dropped, the way every other walk in this module is:
+    // the walker holds a directory handle for each level it entered, and its
+    // own `deinit` closes only the ones the loop popped.
+    defer net.drainWalk(io, &walker);
     var name: ?[]const u8 = null;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or logName(entry.basename) == null) continue;
