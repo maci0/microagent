@@ -1016,9 +1016,17 @@ fn readAgentsFile(io: Io, arena: std.mem.Allocator, dir: std.Io.Dir, path: []con
         if (n == 0) break;
         got += n;
     }
-    if (got <= max_agents_bytes) return buf[0..got];
+    // A byte order mark is what an editor on Windows writes ahead of the text it
+    // saves, and it belongs to no value: `chat.stripBom` is where every other
+    // text file this run reads on the operator's behalf loses it. This file did
+    // not, so its block opened with a U+FEFF the file itself does not spell,
+    // and the model was handed an invisible character before the first word of
+    // the instructions it follows. The mark is stripped from what is returned
+    // rather than from what the cap measures, so a file at the cap keeps the
+    // whole of its text and a file past the cap still says it was cut.
+    if (got <= max_agents_bytes) return chat_mod.stripBom(buf[0..got]);
     const held = chat_mod.partialTailLen(buf[0..max_agents_bytes]);
-    const whole = buf[0 .. max_agents_bytes - held];
+    const whole = chat_mod.stripBom(buf[0 .. max_agents_bytes - held]);
     net.note(io, arena, "microagent: the repository instructions {s} are larger than {d} bytes; the first {d} are followed\n", .{
         chat_mod.safeTextAll(arena, path),
         max_agents_bytes,
@@ -1076,6 +1084,36 @@ test "the repository instructions are followed to the cap, not dropped past it" 
     // Turned off by an empty value, and a named path that is not there.
     try std.testing.expectEqual(@as(?[]const u8, null), readAgentsFile(io, arena, tmp.dir, "", true));
     try std.testing.expectEqual(@as(?[]const u8, null), readAgentsFile(io, arena, tmp.dir, "none.md", true));
+
+    // An editor on Windows writes a byte order mark ahead of the text, and it
+    // belongs to no value: the block the prompt carries has to open on the
+    // first word the file spells, not on a character nothing renders. The
+    // other readers of an operator's text file already strip it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "marked.md", .data = chat_mod.bom ++ "house rules\n" });
+    try std.testing.expectEqualStrings("house rules\n", readAgentsFile(io, arena, tmp.dir, "marked.md", true).?);
+    // A file at the cap is a file that fits, whether or not it opens with the
+    // mark: the cap is on the text and not on the encoding of it.
+    var marked: std.ArrayList(u8) = .empty;
+    defer marked.deinit(arena);
+    try marked.appendSlice(arena, chat_mod.bom);
+    try marked.appendNTimes(arena, 'm', max_agents_bytes - chat_mod.bom.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "marked-at-cap.md", .data = marked.items });
+    const at_cap = readAgentsFile(io, arena, tmp.dir, "marked-at-cap.md", true).?;
+    try std.testing.expectEqual(@as(usize, max_agents_bytes - chat_mod.bom.len), at_cap.len);
+    try std.testing.expect(std.mem.allEqual(u8, at_cap, 'm'));
+    // Past the cap, the whole-character cut still holds and the mark is
+    // stripped from the answer rather than from the size the cap measures: the
+    // byte the cap lands inside is dropped with the character it starts.
+    marked.clearRetainingCapacity();
+    try marked.appendSlice(arena, chat_mod.bom);
+    try marked.appendNTimes(arena, 'n', max_agents_bytes - 1 - chat_mod.bom.len);
+    try marked.appendSlice(arena, "\u{65e5}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "marked-big.md", .data = marked.items });
+    const marked_big = readAgentsFile(io, arena, tmp.dir, "marked-big.md", true).?;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(marked_big));
+    try std.testing.expect(!std.mem.startsWith(u8, marked_big, chat_mod.bom));
+    try std.testing.expect(std.mem.allEqual(u8, marked_big, 'n'));
+    try std.testing.expectEqual(@as(usize, max_agents_bytes - 1 - chat_mod.bom.len), marked_big.len);
 }
 
 /// The system prompt: one string built from the built-in prompt, the working
