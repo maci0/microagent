@@ -23,7 +23,110 @@ const chat = @import("chat.zig");
 /// value it exported. It is spelled here, in the module every reader imports,
 /// so trimming an environment value has one set behind it rather than one per
 /// reader.
+///
+/// ASCII only, because this is the byte set `std.mem.trim` takes. The value a
+/// reader trims is not always ASCII: `trimEnvValue` below is what every reader
+/// calls, and it takes the rest of Unicode's whitespace off first.
 pub const env_surrounding = " \t\r\n";
+
+/// The rest of what Unicode calls whitespace, each as the UTF-8 it is spelled
+/// with. A value typed at a prompt carries none of these; a value copied does:
+/// a key pasted out of a web page or a chat message usually ends in NO-BREAK
+/// SPACE, which looks like the space that was meant and is not one, and a file
+/// saved by a word processor ends its lines with LINE SEPARATOR or PARAGRAPH
+/// SEPARATOR rather than with `\n`. None of them is in `env_surrounding`, so a
+/// key carrying one went into the `Authorization` header with its bytes in it
+/// and every request was refused, with nothing to see: they are not
+/// controls, so `hasHeaderControlBytes` accepts them, and they render as
+/// nothing, so the value on screen looks right. OGHAM SPACE MARK, EN
+/// QUAD..HAIR SPACE, NARROW NO-BREAK SPACE, MEDIUM MATHEMATICAL SPACE and
+/// IDEOGRAPHIC SPACE are the same character with another history, and the last
+/// is the one a value copied out of a Japanese or Chinese page carries.
+///
+/// Every entry is a whole character, so the trim below matches a character and
+/// never the tail of one: U+00A0 is `C2 A0`, whose lead byte `C2` no
+/// continuation byte can be, and each three-byte entry starts with `E2` or
+/// `E3`, which are lead bytes rather than the tail of a longer sequence.
+const unicode_spaces = [_][]const u8{
+    "\u{00a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}",
+    "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}",
+    "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}",
+};
+
+/// An environment value with the whitespace a value arrives wrapped in taken
+/// off both ends: the ASCII set above, and the Unicode spaces a copied value
+/// carries. Every variable this program reads goes through here, so a stray
+/// space cannot reach a header, a url, a number or a default path, which is
+/// what `docs/usage.md` says happens to every variable.
+///
+/// A space is only taken off an end. One inside a value is text the operator
+/// wrote: `sk-a key` is a key with a space in it, and joining it into `sk-akey`
+/// would invent a credential nobody typed.
+///
+/// The two sets are applied until neither has anything left to take, because
+/// one pass lets each kind hide the other: `" \u{3000} "` keeps its ideographic
+/// space when the Unicode pass runs first and its ASCII space when that pass
+/// runs second, and a value of nothing but whitespace would then read as a
+/// value.
+///
+/// A path written with a no-break space where a space was meant resolves one
+/// character short under this, which is the one case the trim costs: what it
+/// buys is a key copied out of a page, and a directory whose name really ends
+/// in U+00A0 is the rarer of the two by far.
+pub fn trimEnvValue(value: []const u8) []const u8 {
+    var s = value;
+    while (true) {
+        s = std.mem.trim(u8, s, env_surrounding);
+        var taken = false;
+        for (unicode_spaces) |space| {
+            if (std.mem.startsWith(u8, s, space)) {
+                s = s[space.len..];
+                taken = true;
+                break;
+            }
+        }
+        if (taken) continue;
+        for (unicode_spaces) |space| {
+            if (std.mem.endsWith(u8, s, space)) {
+                s = s[0 .. s.len - space.len];
+                taken = true;
+                break;
+            }
+        }
+        if (!taken) return s;
+    }
+}
+
+test "every variable is trimmed of the whitespace a copy carries, and only at its ends" {
+    // The key a copy out of a page leaves: the space that was meant, spelled
+    // as the one Unicode calls NO-BREAK SPACE. `std.mem.trim` with the ASCII
+    // set is what this replaced, and it hands the three bytes on.
+    const pasted = "sk-or-v1-abc\u{00a0}";
+    try std.testing.expect(!std.mem.eql(u8, "sk-or-v1-abc", std.mem.trim(u8, pasted, env_surrounding)));
+    try std.testing.expectEqualStrings("sk-or-v1-abc", trimEnvValue(pasted));
+
+    // A file from a word processor names its break with U+2028, and a value
+    // copied out of a CJK page is padded with U+3000.
+    try std.testing.expectEqualStrings("https://api.example.test/v1", trimEnvValue("\u{2028}https://api.example.test/v1\u{3000}"));
+    try std.testing.expectEqualStrings("sk-x", trimEnvValue("\u{00a0}\u{3000} sk-x \t\u{202f}"));
+
+    // Both kinds at once, which one pass over either set cannot do: the ASCII
+    // space keeps the ideographic space out of the Unicode pass's reach and
+    // the other way round.
+    try std.testing.expectEqualStrings("", trimEnvValue(" \u{3000} \u{00a0}\n"));
+    try std.testing.expectEqualStrings("x", trimEnvValue("\u{00a0} \u{3000}x\u{3000} \u{00a0}"));
+
+    // An interior space is the operator's own text, and a byte that is no
+    // character at all is left where it is: a tail of U+00A0 written as its
+    // bare second byte is not a space, it is a byte no sequence starts.
+    try std.testing.expectEqualStrings("sk-a key", trimEnvValue("sk-a key"));
+    try std.testing.expectEqualStrings("/tmp/a\xa0", trimEnvValue("/tmp/a\xa0\n"));
+
+    // Every value that already read right still does.
+    try std.testing.expectEqualStrings("", trimEnvValue(""));
+    try std.testing.expectEqualStrings("", trimEnvValue(" \r\n\t"));
+    try std.testing.expectEqualStrings("/home/me", trimEnvValue(" /home/me\n"));
+}
 
 /// The default `User-Agent`; provider requests can override it in config headers.
 ///
@@ -160,7 +263,7 @@ pub fn note(io: Io, arena: std.mem.Allocator, comptime fmt: []const u8, args: an
 /// nothing but whitespace, which is not a path any filesystem holds.
 pub fn caBundlePath(env: *const std.process.Environ.Map) []const u8 {
     for ([_][]const u8{ "MICROAGENT_CA_BUNDLE", "SSL_CERT_FILE" }) |name| {
-        const p = std.mem.trim(u8, env.get(name) orelse continue, env_surrounding);
+        const p = trimEnvValue(env.get(name) orelse continue);
         if (p.len > 0) return p;
     }
     return "";
@@ -180,7 +283,7 @@ pub fn caBundlePath(env: *const std.process.Environ.Map) []const u8 {
 /// value is not a setting, the same rule every other variable here follows.
 pub fn colorEnabled(env: *const std.process.Environ.Map) bool {
     if (env.get("NO_COLOR")) |v| {
-        if (std.mem.trim(u8, v, env_surrounding).len > 0) return false;
+        if (trimEnvValue(v).len > 0) return false;
     }
     if (env.get("TERM")) |t| {
         if (std.mem.eql(u8, t, "dumb")) return false;
@@ -333,7 +436,7 @@ pub const config_dir = ".microagent";
 /// behind by a script cannot turn `$HOME/.microagent/config.toml` into
 /// `/.microagent/config.toml`.
 pub fn homeDir(env: *const std.process.Environ.Map) ?[]const u8 {
-    const v = std.mem.trim(u8, env.get("HOME") orelse return null, env_surrounding);
+    const v = trimEnvValue(env.get("HOME") orelse return null);
     return if (v.len == 0) null else v;
 }
 

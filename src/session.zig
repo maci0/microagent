@@ -25,7 +25,7 @@ const net = @import("net.zig");
 /// Takes the environment map rather than the whole `Init`, so the precedence is
 /// testable without one.
 pub fn sessionDir(env: *const std.process.Environ.Map, arena: std.mem.Allocator) []const u8 {
-    if (env.get("MICROAGENT_SESSION_DIR")) |v| return std.mem.trim(u8, v, net.env_surrounding);
+    if (env.get("MICROAGENT_SESSION_DIR")) |v| return net.trimEnvValue(v);
     const home = net.homeDir(env) orelse return "";
     return std.fs.path.join(arena, &.{ home, net.config_dir, "sessions" }) catch "";
 }
@@ -305,7 +305,7 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
 /// recognize.
 fn recordCwd(arena: std.mem.Allocator, env: *const std.process.Environ.Map, resolved: []const u8) []const u8 {
     const home = net.homeDir(env) orelse return resolved;
-    const root = std.mem.trim(u8, home, net.env_surrounding);
+    const root = net.trimEnvValue(home);
     if (root.len == 0 or !std.fs.path.isAbsolute(root)) return resolved;
     if (std.mem.eql(u8, resolved, root)) return home_marker;
     // Check the prefix before slicing: shorter and unrelated paths are outside the home.

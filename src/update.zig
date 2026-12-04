@@ -146,7 +146,7 @@ fn trustedGithubUrl(url: []const u8) bool {
 /// anonymous request with nothing on stderr, which arrives as the rate-limit
 /// refusal the token was there to avoid.
 fn githubBearer(arena: std.mem.Allocator, env: *std.process.Environ.Map) (std.mem.Allocator.Error!?[]const u8) {
-    const tok = std.mem.trim(u8, env.get("GITHUB_TOKEN") orelse return null, net.env_surrounding);
+    const tok = net.trimEnvValue(env.get("GITHUB_TOKEN") orelse return null);
     if (tok.len == 0) return null;
     // The token rides in an `Authorization` line, so a byte below 0x20 ends
     // that line and the rest of the value is a header of the environment's own

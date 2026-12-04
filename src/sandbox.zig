@@ -122,7 +122,7 @@ pub fn resolveWritableRoots(
     // which is what the unset and the `/tmp` cases are.
     if (environ_map) |env| {
         if (env.get("TMPDIR")) |raw| {
-            const tmpdir = std.mem.trim(u8, raw, net.env_surrounding);
+            const tmpdir = net.trimEnvValue(raw);
             if (std.fs.path.isAbsolute(tmpdir)) {
                 if (!withinAnyRoot(canonical(io, arena, tmpdir), roots.items)) {
                     try appendRoot(io, arena, &roots, trimTrailingSep(tmpdir));

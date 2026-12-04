@@ -1647,7 +1647,7 @@ pub fn withKeys(arena: std.mem.Allocator, environ_map: *const std.process.Enviro
     const out = try arena.dupe(Entry, entries);
     for (out) |*entry| {
         if (entry.api_key_env.len == 0) continue;
-        const value = std.mem.trim(u8, environ_map.get(entry.api_key_env) orelse continue, net.env_surrounding);
+        const value = net.trimEnvValue(environ_map.get(entry.api_key_env) orelse continue);
         entry.api_key = try arena.dupe(u8, value);
     }
     return out;

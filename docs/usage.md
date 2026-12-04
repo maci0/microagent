@@ -275,7 +275,9 @@ Three variables are the exception: `MICROAGENT_CONFIG`, `MICROAGENT_SESSION_DIR`
 
 Every variable is trimmed before it is read, `HOME` included, and one holding only whitespace reads
 as empty, so a trailing newline a wrapper exported from a file does not end up in a header, a url
-or a default path. An empty `HOME` is no home rather than a path off the root.
+or a default path. Whitespace means Unicode's: a key pasted out of a page often ends in a no-break
+space, which looks like the space that was meant and is not one, and a header carrying it is refused
+whatever the rest of the key says. An empty `HOME` is no home rather than a path off the root.
 
 `MDEBUG=1` prints the configuration the run resolved, which is how you tell which of the up to three
 sources answered for each option: model, base url (credentials in it redacted), the ceilings, the

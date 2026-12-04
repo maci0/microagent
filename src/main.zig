@@ -1683,8 +1683,16 @@ test "the help text states the default paths the run builds" {
 /// trim for themselves at the point of parsing, and `githubBearer` trims for
 /// the same reason; this makes the environment itself the one place the
 /// whitespace is removed.
+///
+/// Whitespace here is `net.trimEnvValue`'s: the ASCII set plus the Unicode
+/// spaces a copied value carries. A key pasted out of a page ends in NO-BREAK
+/// SPACE more often than in a space, and `hasHeaderControlBytes` cannot refuse
+/// it -- it is not a control, it renders as nothing, and the header goes out
+/// with `C2 A0` in the key, so every request is refused with the key looking
+/// right on screen. That is the same failure as the newline above, arriving one
+/// character set over.
 fn envValue(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
-    const v = std.mem.trim(u8, env.get(name) orelse return null, net.env_surrounding);
+    const v = net.trimEnvValue(env.get(name) orelse return null);
     return if (v.len == 0) null else v;
 }
 
@@ -1719,7 +1727,7 @@ const reasoning_effort_names = std.fmt.comptimePrint("{s}, {s}, {s}, {s}, {s}", 
 /// value read from a variable is reported against the variable rather than
 /// against a flag the command line never carried.
 fn reasoningEffort(buf: []u8, from: []const u8, value: []const u8, out: *?[]const u8) ?[]const u8 {
-    const v = std.mem.trim(u8, value, net.env_surrounding);
+    const v = net.trimEnvValue(value);
     for (reasoning_efforts) |level| if (std.mem.eql(u8, v, level)) {
         out.* = v;
         return null;
@@ -1733,7 +1741,7 @@ fn reasoningEffort(buf: []u8, from: []const u8, value: []const u8, out: *?[]cons
 /// OpenAI-compatible API documents. A number outside it, or one no provider
 /// accepts at all, is refused here rather than sent to find out with a turn.
 fn temperature(buf: []u8, from: []const u8, value: []const u8, out: *?f64) ?[]const u8 {
-    const v = std.mem.trim(u8, value, net.env_surrounding);
+    const v = net.trimEnvValue(value);
     // The comparison rather than a range check, so `nan` fails it too: every
     // comparison with `nan` is false, so a value parseFloat accepts and no
     // provider does is refused on the same line as one out of range.
@@ -1780,7 +1788,7 @@ fn temperatureFromEnv(
 /// number is written through `out` and a bad value is a message, for the same
 /// reason `reasoningEffort` returns one.
 fn ceiling(comptime T: type, buf: []u8, from: []const u8, value: []const u8, out: *T) ?[]const u8 {
-    const n = std.fmt.parseInt(T, std.mem.trim(u8, value, net.env_surrounding), 10) catch
+    const n = std.fmt.parseInt(T, net.trimEnvValue(value), 10) catch
         return std.mem.print(buf, "{s} must be a number, got '{s}'", .{ from, clip(value) }) catch
             "must be a number";
     if (n == 0) return std.mem.print(buf, "{s} must be at least 1", .{from}) catch
@@ -2395,6 +2403,18 @@ test "a key carrying a control character is refused, from every source" {
     // A key that is only whitespace-bearing in the ordinary sense is a key.
     const clean = resolveKey(&bare, "sk-a key", "");
     try std.testing.expect(!net.hasHeaderControlBytes(clean.value));
+
+    // A key copied out of a page ends in NO-BREAK SPACE more often than in a
+    // space, and that one is not a control: `hasHeaderControlBytes` accepts it,
+    // it renders as nothing, and the header went out with `C2 A0` in the key,
+    // so every request was refused with the key looking right on screen. The
+    // trim is the one place that can catch it, because the value is otherwise a
+    // key this run has no reason to refuse.
+    try env.put(key_var, "sk-a-key\u{00a0}");
+    const copied = resolveKey(&env, "", "");
+    try std.testing.expectEqualStrings(key_var, copied.source);
+    try std.testing.expectEqualStrings("sk-a-key", copied.value);
+    try std.testing.expect(std.mem.indexOfScalar(u8, copied.value, 0xa0) == null);
 }
 
 /// Every environment variable the program reads, which is what a user has to
@@ -3230,7 +3250,7 @@ const ConfigSource = struct { path: ?[]const u8, named: bool };
 fn configSource(env: *const std.process.Environ.Map, arena: std.mem.Allocator, config: []const u8) ConfigSource {
     if (config.len > 0) return .{ .path = std.fs.path.resolve(arena, &.{net.expandHome(env, arena, config)}) catch config, .named = true };
     if (env.get("MICROAGENT_CONFIG")) |raw| {
-        const path = std.mem.trim(u8, raw, net.env_surrounding);
+        const path = net.trimEnvValue(raw);
         if (path.len == 0) return .{ .path = null, .named = false };
         return .{ .path = std.fs.path.resolve(arena, &.{net.expandHome(env, arena, path)}) catch path, .named = true };
     }
@@ -10555,7 +10575,7 @@ test "a call the budget refuses announces itself before its outcome" {
 /// the value is worse than no name at all.
 fn resolveBaseUrl(from_env: ?[]const u8, from_flag: []const u8, flag_set: bool, from_config: []const u8) Key {
     if (flag_set and from_flag.len != 0) return .{ .value = from_flag, .source = base_url_flag };
-    if (from_env) |v| if (std.mem.trim(u8, v, net.env_surrounding).len != 0) return .{ .value = v, .source = base_url_var };
+    if (from_env) |v| if (net.trimEnvValue(v).len != 0) return .{ .value = v, .source = base_url_var };
     if (from_config.len != 0) return .{ .value = from_config, .source = "config file" };
     return .{ .value = from_flag, .source = base_url_flag };
 }
