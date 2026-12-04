@@ -504,7 +504,23 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
         "import os,pathlib,sys\n"
         "count = 20000 if 'All 2' in pathlib.Path(sys.argv[-1]).read_text() else 10000\n"
         "if count == 20000 and os.environ.get('LOW_COUNT'): count = 9999\n"
-        "print(f'{count} instructions', file=sys.stderr)\n"
+        # A counter the kernel could not schedule for the whole run: perf prints
+        # the share it covered beside the count, and the count is then a scaled
+        # estimate rather than what the path retired.
+        "percent = os.environ.get('PERF_PERCENT')\n"
+        # State outside the script, because bench/instructions.sh redirects each
+        # perf invocation to the same log: this is the only way a stand-in can
+        # answer differently on the second and third sample of one row. Keyed on
+        # the test binary's own text, so a row's samples are numbered within it.
+        "calls = pathlib.Path(os.environ['PERF_CALLS']) if os.environ.get('PERF_CALLS') else None\n"
+        "step = 0\n"
+        "if calls is not None:\n"
+        "    key = pathlib.Path(sys.argv[-1]).read_text().replace('\\n', ' ')\n"
+        "    seen = calls.read_text().splitlines() if calls.exists() else []\n"
+        "    step = sum(1 for line in seen if line == key) * int(os.environ.get('PERF_STEP', '0'))\n"
+        "    calls.write_text(''.join(f'{line}\\n' for line in [*seen, key]))\n"
+        "line = f'{count + step} instructions'\n"
+        "print(line + (f'  ( {percent}% )' if percent else ''), file=sys.stderr)\n"
         "sys.exit(int(os.environ.get('PERF_EXIT', '0')))\n",
     )
     env.update(ZIG=str(commands / "zig"), RUNS="2", TOLERANCE="10")
@@ -524,6 +540,36 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
     expect(result.returncode == 0, result)
     result = run(instructions, "--check", env=env, LOW_COUNT="1")
     expect(result.returncode == 2, result)
+    # A counter enabled for half the run reports a scaled estimate, and a row
+    # judged on it is a verdict about the other events rather than about the
+    # code: refused, not compared.
+    result = run(instructions, "--check", env=env, PERF_PERCENT="49.86")
+    expect(result.returncode == 2 and "enabled for only 49.86%" in result.stderr, result)
+    # A row whose own repeats move by more than its band has no verdict to
+    # give, whatever its median says. The compaction row is one unit, so 5,000
+    # instructions between samples is about 20% of its per-unit figure: past the
+    # 10% band.
+    result = run(
+        instructions,
+        "--check",
+        env=env,
+        RUNS="3",
+        PERF_CALLS=str(directory / "perf-calls-noisy"),
+        PERF_STEP="5000",
+    )
+    expect(result.returncode == 2 and "no verdict to give" in result.stderr, result)
+    # The same repeats one instruction apart are a run that repeated: the row is
+    # judged (and here reports a stale baseline, because the stand-in's counts
+    # are its own) rather than refused for its spread.
+    result = run(
+        instructions,
+        "--check",
+        env=env,
+        RUNS="3",
+        PERF_CALLS=str(directory / "perf-calls-quiet"),
+        PERF_STEP="1",
+    )
+    expect("no verdict to give" not in result.stderr, result)
     baseline = fixture / "bench/instructions.baseline"
     original_baseline = baseline.read_bytes()
     try:

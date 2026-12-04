@@ -37,6 +37,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- The instruction gate no longer gives a verdict on a measurement that did not repeat. A perf
+  counter the kernel could only schedule for part of a run is printed with the share it covered
+  beside it, and the figure is then an extrapolation from the part it saw rather than what the path
+  retired; `bench/instructions.sh` read it as a plain count, so a row measured over half the run
+  moved with whatever else shared the hardware while the gate answered pass or fail. A share below
+  99.9% is refused now, and so is a row whose own repeats spread wider than the +/-10% band it is
+  judged in. Both exit 2, the code the gate already used for a row it could not measure, instead of
+  a verdict nothing supports.
+
 - An ACP connection built each prompt's request prefix and endpoint on the arena the process keeps
   for its whole life, so a long-lived editor session retained the tool schema — a few kilobytes
   before any MCP server adds its own — plus the endpoint's URL, headers and session id for every
