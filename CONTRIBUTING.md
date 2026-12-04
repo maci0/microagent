@@ -68,14 +68,18 @@ make test                   # unit tests plus the Python CLI/integration suite
 make test-sanitize          # optimized unit tests with Zig runtime safety checks
 make watch FILTER="..."     # rerun unit tests on source changes; Ctrl-C stops
 make preflight              # check installed tools
+make check-zig              # zig ast-check over every Zig source and the manifest
 make lint                   # all lint, lock, inventory and citation checks
 make lint-ci                # workflow shell, action pins and runner semantics
 make check-asset-run        # cross-build and start this host's published asset
 make instructions CHECK=--check   # instruction counts against baseline bands
 ```
 
-`make help` lists all targets. `make fmt` applies `zig fmt` and `ruff format`;
-`make fmt-check` checks formatting without changing files.
+`make help` lists all targets. `make fmt` applies `zig fmt` and `ruff format`,
+and `make fmt-check` checks formatting without changing files. `make check-zig`
+runs the compiler's own `zig ast-check` over each Zig file on its own, which
+reports the errors a build never reaches: `zig build` analyzes only what one of
+its targets uses, and `zig fmt` reads only a file's layout.
 
 ### The gate
 
@@ -83,7 +87,7 @@ make instructions CHECK=--check   # instruction counts against baseline bands
 
 1. `preflight` and `zig-version`.
 2. `check-unreleased`, `check-changelog-history`, `check-readme`, `check-help`, `check-man`.
-3. `fmt-check` and `lint`.
+3. `check-zig`, `fmt-check` and `lint`.
 4. `test`, `test-sanitize`, `check-binary OPT=ReleaseSmall`.
 
 `lint` covers version pins and their self-tests, Python locks, the SPDX generator,

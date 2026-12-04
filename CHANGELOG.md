@@ -21,6 +21,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   map's order reaching a request, or a wall-clock reading on stdout is a diff rather than a run
   that looked fine.
 
+- The Zig sources are checked by the compiler's own front end, not by the build
+  alone. `zig fmt` reads a file's layout and stops, and `zig build` analyzes only
+  what one of its targets reaches, so a declaration nothing calls was compiled
+  by neither and an unused local inside it passed a push; so did a `src/*.zig`
+  that has not been wired into `build.zig` yet, which the build never opens.
+  `make check-zig` runs `zig ast-check` over each tracked `.zig` and `.zon` file
+  on its own, reporting every compile error that needs no target and no type
+  information. `make check` runs it, and so does the step beside `fmt-check` in
+  ci.yml and release.yml, so it gates a push and a tag.
+
 ### Fixed
 
 - A JSON error envelope whose message or hint ran past its budget cut the text at a byte, not at a

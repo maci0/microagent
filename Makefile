@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize fmt fmt-check fmt-python lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version required-shellcheck-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test watch test-sanitize fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version required-shellcheck-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -174,7 +174,8 @@ help:
 	  'fmt                   rewrite every tracked .zig and .py file in format style' \
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
 	  'fmt-check             what check runs over the same files, without rewriting' \
-	  'check                 preflight, zig-version, check-unreleased, check-changelog-history, check-readme, check-help, check-man, fmt-check, the linters, the tests, an optimized build' \
+	  'check-zig             zig ast-check over every tracked .zig and .zon file, which needs no build' \
+	  'check                 preflight, zig-version, check-unreleased, check-changelog-history, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build' \
 	  'lint                  the version and lock checks, the release inventory, then shellcheck, ruff and yamllint' \
 	  'lint-shell            shellcheck over every tracked .sh file, and refuse a directive that silences nothing' \
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
@@ -440,7 +441,28 @@ fmt-python:
 	@test -n "$(PY_SOURCES)" || { echo "no tracked .py file to format" >&2; exit 1; }
 	ruff format --config ruff.toml $(PY_SOURCES)
 
-# The Zig sources have no linter beyond zig fmt, which check runs; the shell,
+# `zig fmt` reads a file's layout and stops there, and `zig build` analyzes only
+# what a target reaches. A declaration nothing calls is compiled by neither, so
+# an unused local inside one reaches a push unseen, and so does a src/*.zig that
+# has not been wired into build.zig yet: the build never opens it and the
+# formatter has no opinion on what is in it. `zig ast-check` is the compiler's
+# own front end run over a single file, and it reports every compile error that
+# needs no target and no type information, which is the half of the checker the
+# build and the formatter each leave.
+#
+# One path per invocation, because ast-check takes a single file, and reads a
+# .zon by its extension so the manifest is checked with the sources. The list is
+# the one fmt-check formats, so a file is added to the gate and to the formatter
+# in one place.
+check-zig:
+	@test -n "$(ZIG_SOURCES)" || { echo "no tracked .zig file to check" >&2; exit 1; }
+	@set -eu; \
+	for f in $(ZIG_SOURCES) $(ZON_SOURCES); do \
+	  $(ZIG) ast-check "$$f"; \
+	done
+
+# The Zig sources have no linter beyond the compiler's own front end, which
+# check-zig runs over each file, and zig fmt, which check runs; the shell,
 # Python, YAML and Markdown around them do, and a shell that only fails when a
 # benchmark runs is a shell nobody has read. This list is the whole of the gate
 # the workflows run: ci.yml and release.yml both call `make lint` rather than
@@ -756,6 +778,7 @@ check:
 	$(MAKE) check-readme
 	$(MAKE) check-help
 	$(MAKE) check-man
+	$(MAKE) check-zig
 	$(MAKE) fmt-check
 	$(MAKE) lint
 	$(MAKE) test

@@ -61,6 +61,12 @@ jobs:
       - name: format is clean
         run: make fmt-check
 
+      # The target ci.yml runs beside its formatting step: a tag can name a
+      # commit whose dead code no build has analyzed, and the cross builds below
+      # compile only what they reach.
+      - name: every Zig source is free of the errors a build does not reach
+        run: make check-zig
+
       - name: the shell, Python and YAML linters are clean
         run: make lint
 
