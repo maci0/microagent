@@ -1078,9 +1078,11 @@ run, and the binary never reads a log back.
 
 ### What survives, and how to get it back
 
-The session log is the only durable artifact this program keeps of itself. There is no database,
-no queue and no object storage: the working tree a run edits and the config file under
-`~/.microagent` are the operator's to back up, not this program's.
+The session log is the only durable record this program keeps of a run. The installed binary is
+the only executable it manages; `update` keeps the copy it replaced as a `.prev` beside it (see
+[Update](#update)). There is no database, no queue and no object storage: the working tree a run
+edits and the config file under `~/.microagent` are the operator's to back up, not this
+program's.
 
 **Each record is flushed to disk before the run carries on.** A record is written, the file is
 synced, and then the directory that holds the log is synced, so a new log's name is durable along
@@ -1089,14 +1091,18 @@ with its bytes. Only then does the run move to the next turn, so a record a moni
 price is two disk round trips per response, against seconds of provider time. A flush that fails
 is named on stderr and the run keeps appending: what is at risk is the guarantee, not the data.
 
-**There is no backup and no restore procedure, because there is nothing to restore from.** The
-log is an append-only record of counters, a working directory and a model name, never prompt or
-output text. No reader replays it, so a lost or deleted log loses an accounting trail, not work.
-The RPO for that trail is whatever the operator backs up themselves: to keep the store across a
-machine loss, copy `~/.microagent/sessions`, and the config file beside it because it may hold an
-`api_key`, to your own backup. The RTO for restoring such a copy is a file copy: the store is
-JSONL a monitor reads directly, so putting the files back under `MICROAGENT_SESSION_DIR` is the
-whole restore, with no binary, no version match and no migration involved.
+**There is no backup job and no restore command, because there is nothing inside the program to
+run one against.** The log is an append-only record of counters, a working directory and a model
+name, never prompt or output text. No reader replays it, so a lost or deleted log loses an
+accounting trail, not work. The RPO for that trail is whatever the operator backs up themselves:
+to keep the store across a machine loss, copy the directory `MICROAGENT_SESSION_DIR` names (the
+default is `~/.microagent/sessions`), and the config file beside it because it may hold an
+`api_key` -- `~/.microagent/config.toml` unless `MICROAGENT_CONFIG` or `--config` names another
+path -- to your own backup. The RTO for restoring such a copy is a file copy: the store is JSONL
+a monitor reads directly, so putting the files back under `MICROAGENT_SESSION_DIR` is the whole
+restore, with no binary, no version match and no migration involved. The copy is the restore
+until a restore has been walked through; a monitor opening the copied directory is the whole
+check, and there is no program state that has to agree with it.
 
 **The store prunes itself, under two windows.** It keeps the 200 most recent logs and drops
 anything older than 30 days, on every run and without confirmation, oldest first. Both windows
@@ -1294,7 +1300,18 @@ architecture that links no C library (`musl` in the name is only the target trip
 glibc and musl hosts alike and a `-gnu` build updates to it. The download is checked
 against its sidecar, and the running binary is replaced atomically (following a symlink to the real
 file) only when the digest matches. A mismatch, a missing asset, or a release page that is not a
-GitHub https URL leaves the binary untouched. `GITHUB_TOKEN` lifts the anonymous API rate limit.
+GitHub https URL leaves the binary untouched. The file being replaced is kept as `<name>.prev`
+beside it first, one generation only: a release that installs but cannot start is rolled back
+without network access or a release page by moving that copy back over the installed name (for a
+symlinked install it sits beside the real file the link resolves to, not beside the link):
+
+```sh
+mv /path/to/microagent.prev /path/to/microagent   # the path `update` reported
+```
+
+A first install has nothing to keep, and a `.prev` that cannot be written fails the update before
+the installed binary is touched. `update` changes no config and no session log, so a rollback or a
+forward fix has no data step. `GITHUB_TOKEN` lifts the anonymous API rate limit.
 A download that fails the way a later one could answer differently is attempted up to three times:
 a `408`, `425`, `429`, any `5xx`, or a connection that dies before the answer. A `409` is not
 retried. `Retry-After` is honored up to 30 s; without it, the request uses the agent run's backoff

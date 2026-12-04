@@ -539,9 +539,45 @@ fn exchange(
     return .{ .status = response.head.status };
 }
 
+/// Keeps the file `target` is about to replace, as `<target>.prev`.
+///
+/// `microagent update` installs the latest release, so a release that builds
+/// but cannot start leaves the operator with a binary that fails before it can
+/// reach the command that would fix it. The file being replaced is the one
+/// working copy on the host, and copying it aside makes a rollback a rename
+/// that needs no network, no GitHub token and no release page that still
+/// exists. One generation is kept: the next update replaces this copy with the
+/// binary it replaces, so the directory grows by one binary and not one per
+/// release.
+///
+/// A fresh install has no file at `target`, and that is not a backup failure:
+/// there is nothing to go back to, so the copy is skipped. Anything else is
+/// returned to the caller, which treats it as a failed update and leaves the
+/// installed binary alone rather than replacing the only fallback with nothing.
+/// The copy is flushed and its directory entry published before the caller
+/// writes the new binary, so a crash during the replace leaves the previous
+/// copy on disk.
+fn keepPrevious(io: std.Io, dir: std.Io.Dir, target: []const u8) !void {
+    var path_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+    const prev = try std.mem.print(&path_buf, "{s}.prev", .{target});
+    std.Io.Dir.copyFile(dir, target, dir, prev, io, .{ .replace = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => |e| return e,
+    };
+    // `copyFile` flushes its writer into the page cache, which a power loss
+    // does not preserve. A fallback that the incident it exists for can erase
+    // is not a fallback, so the bytes are synced and then the name is synced
+    // the same way the new binary's are below.
+    const file = try dir.openFile(io, prev, .{});
+    defer file.close(io);
+    try file.sync(io);
+    try net.syncDir(io, dir, prev);
+}
+
 /// Replaces the file at `exe` with `bytes`, mode 0755, through an atomic
 /// rename. A symlink (or chain) is followed so the real binary changes and the
-/// links stay. On error the file is unchanged.
+/// links stay. The file being replaced is kept as `<target>.prev` first. On
+/// error the file is unchanged and a previous copy may have been refreshed.
 fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(exe) orelse ".", .{});
     defer dir.close(io);
@@ -549,6 +585,8 @@ fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     const target = try net.resolveSymlinkTarget(io, dir, std.fs.path.basename(exe), &link_buf, &cur_buf, &next_buf);
+
+    try keepPrevious(io, dir, target);
 
     var af = try dir.createFileAtomic(io, target, .{ .replace = true, .make_path = true, .permissions = exec_mode });
     defer af.deinit(io);
@@ -1799,6 +1837,36 @@ test "update: replacing the binary writes the bytes with mode 0755" {
     try expectFile(tmp.dir, "microagent", "abc");
     const mode = (try tmp.dir.statFile(io, "microagent", .{})).permissions.toMode();
     try std.testing.expectEqual(exec_mode.toMode(), mode & 0o7777);
+}
+
+test "update: replacing keeps the binary it replaced as .prev" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try tmpFile(tmp, "microagent");
+    defer std.testing.allocator.free(exe);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "microagent", .data = "old-content" });
+    try replaceBinary(io, exe, "new-content");
+    try expectFile(tmp.dir, "microagent.prev", "old-content");
+
+    // One generation: the next update moves the fallback to the version it
+    // replaced, and the directory does not collect one copy per release.
+    try replaceBinary(io, exe, "newer-content");
+    try expectFile(tmp.dir, "microagent.prev", "new-content");
+    try expectFile(tmp.dir, "microagent", "newer-content");
+}
+
+test "update: a fresh install has no previous binary to keep" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try tmpFile(tmp, "microagent");
+    defer std.testing.allocator.free(exe);
+
+    try replaceBinary(io, exe, "first-content");
+    try expectFile(tmp.dir, "microagent", "first-content");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "microagent.prev", .{}));
 }
 
 test "update: replacing follows a symlinked destination" {
