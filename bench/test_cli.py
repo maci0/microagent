@@ -492,7 +492,15 @@ def check_setup(binary: Path, root: Path, url: str) -> None:
 def check_setup_terminal(binary: Path, root: Path) -> None:
     path = root / "terminal-config.toml"
     for cancel in (False, True):
-        master, slave = pty.openpty()
+        try:
+            master, slave = pty.openpty()
+        except OSError as err:
+            # A host with no pseudo-terminal (a container without /dev/ptmx, a
+            # sandboxed runner) cannot exercise the terminal path at all, and
+            # the checks after this one do not need a terminal: a traceback
+            # here stops the whole run before any of them has started.
+            print(f"no pseudo-terminal on this host ({err}): the setup terminal check is skipped", file=sys.stderr)
+            return
         try:
             # because: the explicitly supplied local binary is the program under test
             with subprocess.Popen(  # noqa: S603

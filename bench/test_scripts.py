@@ -884,9 +884,9 @@ def check_rows_concurrent(fixture: Path, env: dict[str, str]) -> None:
     held.unlink(missing_ok=True)
     held.write_text("", encoding="utf-8")
     script = '. "$ROWS"\nrecord_run_row "$RESULTS" \'{"run":"locked","agent":"row-agent"}\' agent\n'
-    # because: the recorder is the actual one, over this fixture's results file
     with held.open("a", encoding="utf-8") as handle:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        # because: the recorder is the actual one, over this fixture's results file
         recorder = subprocess.Popen(  # noqa: S603
             ["/bin/sh", "-c", script],
             cwd=ROOT,
@@ -972,6 +972,7 @@ def check_rows_partial_append(fixture: Path, env: dict[str, str]) -> None:
 def record(results: Path, env: dict[str, str], row: str, *fields: str) -> subprocess.CompletedProcess[str]:
     """One call to the real recorder, over one results file."""
     script = '. "$ROWS"\nrecord_run_row "$RESULTS" "$ROW" ' + " ".join(fields) + "\n"
+    # because: the repository's own recorder, run as a child process over a synthetic results file
     return subprocess.run(  # noqa: S603
         ["/bin/sh", "-c", script],
         cwd=ROOT,

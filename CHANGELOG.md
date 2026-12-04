@@ -135,6 +135,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   to anything. A prompt with no provider configured names that rather than `Internal error`, and
   `session/load` refuses a `cwd` that is not the session's, as `session/resume` already did.
 
+- The CLI check's setup-terminal scenario says so and returns when the host has no
+  pseudo-terminal. `bench/test_cli.py` opened one with no guard, so a container without `/dev/ptmx`
+  or a sandboxed runner ended `make test` on an `OSError: out of pty devices` traceback, before any
+  of the twenty checks that follow it had run; the remaining checks need no terminal, and the skip
+  is printed by name on stderr the way the memory probe already reports its Linux-only skip.
+
 ## [0.30.0] - 2026-12-05
 
 ### Fixed
