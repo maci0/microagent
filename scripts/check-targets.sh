@@ -1,0 +1,115 @@
+#!/bin/sh
+# The names a release asset carries, pinned against the list this tree publishes
+# and against the Harbor adapter that looks the `make musl` binary up by one of
+# them.
+#
+# `RELEASE_TARGETS` in the Makefile and `assetName` in src/update.zig are
+# separate files, and a rename in either one breaks a user the same way: an
+# asset published under a name no `microagent update` asks for is dead weight,
+# and a target it asks for that nothing publishes is an update that fails on
+# that platform the moment it runs. `zig build test` pins `assetName` against
+# literals, so a rename there fails a test; this pins those literals against the
+# list `release-assets` builds, which nothing else compares. Building every
+# target proves the triples still compile; it says nothing about the names.
+#
+# The third name is the Harbor adapter's. It spells the binary it uploads as an
+# f-string and the Makefile spells the one `make musl` writes as a make
+# expansion, so neither file mentions the other, and a rename in one leaves a
+# benchmark that cannot find a binary sitting beside it. Both arrive here as a
+# shape with the architecture replaced by `%s`, which is the whole of the shared
+# spelling.
+#
+# The published list arrives as arguments rather than being read out of the
+# Makefile, for the reason `release-targets` exists: a second reading of the
+# list is a second spelling of it, and two spellings can disagree.
+LC_ALL=C
+TZ=UTC
+export LC_ALL TZ
+set -eu
+
+: "${1:?usage: check-targets.sh <update.zig> <adapter.py> <musl binary shape> <target>...}"
+update_zig="$1"
+adapter="$2"
+musl_shape="$3"
+shift 3
+
+test "$#" -gt 0 || {
+	echo "no published target was named, so there is no list to pin the names against" >&2
+	exit 1
+}
+for target in "$@"; do
+	case "$target" in
+	'' | -* | *[!a-z0-9_.-]*)
+		echo "'$target' is not a target triple this check can compare with an asset name" >&2
+		exit 1
+		;;
+	esac
+done
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+printf '%s\n' "$@" | sort >"$work/published"
+repeated="$(uniq -d "$work/published")"
+test -z "$repeated" || {
+	echo "the published target list names a target more than once, so one asset has two rows:" >&2
+	printf '  %s\n' "$repeated" >&2
+	exit 1
+}
+
+# The asset names `update` asks for are the literals its own tests assert
+# `assetName` produces. Nothing else in that file names one, so a change that
+# leaves the tests naming the old spelling fails the suite rather than this.
+names=""
+if ! names="$(grep -h 'assetName(arena, "v' "$update_zig")"; then
+	echo "$update_zig has no test asserting the asset name it builds, so the names it asks for cannot be read" >&2
+	exit 1
+fi
+printf '%s\n' "$names" >"$work/names"
+sed -n 's/.*"microagent-v[0-9][0-9.]*-\([^"]*\)".*/\1/p' "$work/names" >"$work/asked_names"
+sort "$work/asked_names" >"$work/asked"
+test -s "$work/asked" || {
+	echo "the asset tests in $update_zig name no 'microagent-vX.Y.Z-<target>' asset, so there is nothing to compare" >&2
+	exit 1
+}
+
+if ! cmp -s "$work/published" "$work/asked"; then
+	echo "the targets this tree publishes and the asset names src/update.zig asks for are not the same list:" >&2
+	comm -23 "$work/published" "$work/asked" >"$work/only_published"
+	sed 's/^/  published, but no update asks for it: /' "$work/only_published" >&2
+	comm -13 "$work/published" "$work/asked" >"$work/only_asked"
+	sed 's/^/  asked for, but nothing publishes it: /' "$work/only_asked" >&2
+	exit 1
+fi
+
+adapter_shape="$(sed -n 's/^BINARY_NAME = f"\(.*\)"$/\1/p' "$adapter")"
+test -n "$adapter_shape" || {
+	echo "$adapter declares no BINARY_NAME f-string, so the name it uploads cannot be read" >&2
+	exit 1
+}
+adapter_shape="$(printf '%s\n' "$adapter_shape" | sed 's/{HOST_ARCH}/%s/')"
+test "$musl_shape" = "$adapter_shape" || {
+	echo "the Harbor adapter uploads '$adapter_shape', and 'make musl' writes '$musl_shape':" >&2
+	echo "one of the two was renamed and the other was not, so the adapter cannot find the binary beside it" >&2
+	exit 1
+}
+
+# Every alias the adapter resolves has to name an architecture the release
+# publishes a musl asset for, since that is the file `make musl` produces and
+# the one it uploads.
+sed -n 's/^_ARCH_ALIASES = {\(.*\)}$/\1/p' "$adapter" >"$work/aliases_line"
+tr ',' '\n' <"$work/aliases_line" >"$work/aliases_pairs"
+sed -n 's/^[[:space:]]*"[^"]*":[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' "$work/aliases_pairs" >"$work/aliases"
+aliases="$(cat "$work/aliases")"
+test -n "$aliases" || {
+	echo "$adapter declares no architecture alias, so the name it resolves cannot be checked" >&2
+	exit 1
+}
+for arch in $aliases; do
+	if ! printf '%s\n' "$@" | grep -qx -- "$arch-linux-musl"; then
+		echo "the Harbor adapter resolves an alias to '$arch', and no published target is a linux-musl build of it" >&2
+		exit 1
+	fi
+done
+
+echo "the published targets are the names update asks for, and the Harbor adapter names the binary make musl writes"

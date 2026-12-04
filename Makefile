@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize fmt fmt-check fmt-python lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version required-shellcheck-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test watch test-sanitize fmt fmt-check fmt-python lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -175,7 +175,7 @@ help:
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
 	  'fmt-check             what check runs over the same files, without rewriting' \
 	  'check                 preflight, zig-version, check-unreleased, check-changelog-history, check-readme, check-help, check-man, fmt-check, the linters, the tests, an optimized build' \
-	  'lint                  the version and lock checks, the release inventory, then shellcheck, ruff and yamllint' \
+	  'lint                  the version and lock checks, the release inventory, the target names, then shellcheck, ruff and yamllint' \
 	  'lint-shell            shellcheck over every tracked .sh file, and refuse a directive that silences nothing' \
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
 	  'lint-python           ruff check and ruff format --check over every tracked .py file' \
@@ -187,6 +187,7 @@ help:
 	  'lint-versions-selftest check lint-versions refuses each drift it exists to catch, restoring the tree' \
 	  'lint-lock             check each manifest pins exactly, and each lock carries those pins, a hash each, and nothing else' \
 	  'check-sbom            run the release inventory over stand-in assets and check what a scanner reads' \
+	  'check-targets         the published targets are the asset names update asks for, and the Harbor adapter names the same binary' \
 	  'zig-version           refuse a zig older than build.zig.zon requires, and name a newer one' \
 	  'zig-release-version  refuse a zig other than the one the release assets are built with' \
 	  'bench AGENTS=...      three coding tasks through each harness' \
@@ -447,7 +448,7 @@ fmt-python:
 # repeating the targets, so a linter added here reaches a push and a tag.
 # .github/dependabot.yml is the other thing to keep in step, since it decides
 # what opens a bump for these.
-lint: lint-versions lint-versions-selftest lint-lock check-sbom lint-shell lint-ci lint-python lint-yaml lint-md check-refs
+lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets lint-shell lint-ci lint-python lint-yaml lint-md check-refs
 
 # The gate's own checks live in scripts/, not in recipes here, so shellcheck
 # reads them: a recipe is shell nothing lints, and these are the code that
@@ -899,13 +900,21 @@ check-man: build
 # other. Building every target proves the triples still compile; it says
 # nothing about the names, so it is not the check for this.
 #
-# The host's own architecture is the third name, and the same drift reaches it
-# a different way. `MUSL_ARCH` is `uname -m` under the alias table above, and
-# the Harbor adapter looks the binary up under a name spelled the same way, so
-# a host whose `uname -m` is not a published target, or an alias that stops
-# spelling one, yields a `microagent` the adapter cannot find. That is a build
-# that succeeds and a benchmark that fails, so it is asked here rather than by
-# whoever runs Harbor next.
+# The Harbor adapter is the third name, and the same drift reaches it a
+# different way. It spells the binary it uploads itself, and `make musl` spells
+# the one it writes, so an adapter renamed without the Makefile, or a Makefile
+# renamed without the adapter, yields a `microagent` the adapter cannot find
+# beside it: a build that succeeds and a benchmark that fails. Both are passed
+# in as the shape they spell, with the host's architecture replaced by the
+# placeholder the two have in common, so the comparison is the whole of what
+# they agree on.
+#
+# The gate lives in scripts/ for the reason lint-versions names: a recipe is
+# shell nothing lints.
+check-targets:
+	sh scripts/check-targets.sh src/update.zig $(HARBOR_DIR)/microagent_agent.py \
+	  '$(subst $(MUSL_ARCH),%s,$(notdir $(MUSL_BINARY)))' $(RELEASE_TARGETS)
+
 # The shape of one changelog entry: the Keep a Changelog sections
 # CONTRIBUTING.md requires, one of each at most, in their order. SECTION names
 # the entry, so the same awk asks the one a change is drafted under and the one
