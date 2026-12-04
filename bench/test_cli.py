@@ -844,6 +844,10 @@ class AcpClient:
         # buffered reader already pulled off the pipe.
         self.pending = b""
         self.next_id = 0
+        # Frames the last `call` read that did not answer it. A notification is
+        # expected here during a prompt; an error is not, and a case asserts on
+        # this list rather than letting `call` drop one in silence.
+        self.notifications: list[dict[str, Any]] = []
 
     def line(self, method: str) -> bytes:
         while b"\n" not in self.pending:
@@ -855,16 +859,26 @@ class AcpClient:
         line, self.pending = self.pending.split(b"\n", 1)
         return line
 
+    def write(self, frame: dict[str, Any] | str) -> None:
+        """Write one frame as given; a `str` is a frame built by hand."""
+        text = frame if isinstance(frame, str) else json.dumps(frame)
+        self.stdin.write((text + "\n").encode())
+        self.stdin.flush()
+
+    def next_frame(self, method: str) -> dict[str, Any]:
+        """The next frame on the wire, whether or not it answers a request."""
+        return json.loads(self.line(method))
+
     def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """The reply to one request; notifications in between are skipped."""
         self.next_id += 1
-        frame = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}
-        self.stdin.write((json.dumps(frame) + "\n").encode())
-        self.stdin.flush()
+        self.notifications = []
+        self.write({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
         while True:
-            reply: dict[str, Any] = json.loads(self.line(method))
+            reply = self.next_frame(method)
             if reply.get("id") == self.next_id:
                 return reply
+            self.notifications.append(reply)
 
     def close(self) -> None:
         """End of input is a clean exit: 0, no signal and no leak report."""
@@ -1201,6 +1215,82 @@ def check_harbor_connection_values(binary: Path, root: Path, url: str) -> None:
             expect(adapter.base_url() == value and adapter.api_key() == "fixture", value)
 
 
+def check_acp_envelopes(binary: Path, root: Path, url: str) -> None:
+    """A request is answered once, and a notification is not answered at all.
+
+    JSON-RPC matches a reply to a request by id. A frame that never parsed into
+    a request has no id to echo, so it is answered with the reserved null one;
+    a notification has no id and gets no reply, even when the method it names
+    refuses its params. A client sent a null-id error for its notification has
+    a reply it cannot match to anything, and a client answered twice for one
+    request has one it cannot use. `session/cancel` is the method ACP sends as
+    a notification and a client may also send as a request: as a request it is
+    answered like any other.
+    """
+    Provider.reset()
+    client = AcpClient(binary, root, url)
+    try:
+        # A request before `initialize` is refused, and the refusal carries the
+        # id the client used rather than an unmatched null.
+        early = client.call("session/list", {})
+        expect(early.get("error", {}).get("code") == -32600, early)
+
+        # An envelope the parser refuses is the one case answered with a null
+        # id, because there is no request id behind it to keep.
+        client.write('{"jsonrpc":"1.0","id":9,"method":"initialize"}')
+        envelope = client.next_frame("invalid envelope")
+        expect(envelope.get("id") is None, envelope)
+        expect(envelope.get("error", {}).get("code") == -32600, envelope)
+
+        expect("result" in client.call("initialize", {"protocolVersion": 1}), "initialize went unanswered")
+
+        # A method this agent does not serve is `method not found`, not a
+        # request the connection drops.
+        unknown = client.call("session/nope", {})
+        expect(unknown.get("error", {}).get("code") == -32601, unknown)
+
+        # A notification with params the method refuses is dropped in silence;
+        # the frame that follows it on the wire is the next request's reply.
+        client.write({"jsonrpc": "2.0", "method": "session/set_config_option", "params": {}})
+        listed = client.call("session/list", {})
+        expect("result" in listed, listed)
+        expect(not client.notifications, client.notifications)
+
+        # A cancel sent as a request is answered `{}`; the cancel itself is
+        # already done, and the idempotence is what the answer means.
+        cancelled = client.call("session/cancel", {"sessionId": "no-such-session"})
+        expect(cancelled.get("result") == {}, cancelled)
+    finally:
+        client.close()
+
+
+def check_acp_session_paths(binary: Path, root: Path, url: str) -> None:
+    """A session is resumed or loaded only under the tree it was created in.
+
+    Both methods name the session's working directory again. A load replays the
+    conversation into the client, so answering one that names a different tree
+    shows history whose paths the tools no longer run against; a resume hands
+    back state a client acts on for the same reason. An id this connection does
+    not hold is a missing resource, named in `data` so the client knows which
+    one it asked for.
+    """
+    Provider.reset()
+    client = AcpClient(binary, root, url)
+    try:
+        client.call("initialize", {"protocolVersion": 1})
+        session = client.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+        for method in ("session/load", "session/resume"):
+            refused = client.call(method, {"sessionId": session, "cwd": str(root / "elsewhere")})
+            expect(refused.get("error", {}).get("code") == -32602, (method, refused))
+            accepted = client.call(method, {"sessionId": session, "cwd": str(root)})
+            expect("result" in accepted, (method, accepted))
+        missing = client.call("session/prompt", {"sessionId": "no-such-session", "prompt": []})
+        expect(missing.get("error", {}).get("code") == -32002, missing)
+        expect(missing.get("error", {}).get("data") == {"sessionId": "no-such-session"}, missing)
+    finally:
+        client.close()
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
@@ -1226,6 +1316,8 @@ if __name__ == "__main__":
             check_acp_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_discover_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_environment(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_acp_envelopes(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_acp_session_paths(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_tool_table_keys(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_compressed_error(binary, Path(temp))
             check_harbor_numbers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

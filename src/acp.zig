@@ -1159,17 +1159,36 @@ fn fuzzPromptParams(_: void, smith: *std.testing.Smith) !void {
     if (only_text) try std.testing.expectEqualStrings(want_text.items, prompt.text);
 }
 
+// A reply is matched to its request by id alone, so the id, the code, the
+// message and any `data` are the whole answer. Each line is compared as the
+// bytes a client parses rather than as fragments: a reply that dropped the
+// message, left a quote in it unescaped, or wrote the error object outside the
+// envelope still contains the id and the code the old checks looked for, so
+// those checks passed on a reply a client could not read.
 test "ACP results and errors keep the request id" {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     const id = std.json.Value{ .integer = 7 };
     try writeResult(&w, id, "{\"sessionId\":\"s\"}");
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"sessionId\":\"s\"}}\n", w.buffered());
-    var ebuf: [256]u8 = undefined;
+    var ebuf: [512]u8 = undefined;
     var ew: std.Io.Writer = .fixed(&ebuf);
-    try writeErrorResponse(&ew, std.json.Value{ .string = "x" }, ErrorCode.invalid_params, "bad");
-    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "\"id\":\"x\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "-32602") != null);
+    try writeErrorResponse(&ew, std.json.Value{ .string = "x" }, ErrorCode.invalid_params, "bad \"one\"\n");
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"error\":{\"code\":-32602,\"message\":\"bad \\\"one\\\"\\n\"}}\n",
+        ew.buffered(),
+    );
+    // An envelope that never parsed into a request has no id to echo, and the
+    // reserved null is the id a client matches that answer by. `data` sits on
+    // the error object, after the code and message.
+    var nbuf: [512]u8 = undefined;
+    var nw: std.Io.Writer = .fixed(&nbuf);
+    try writeErrorDataResponse(&nw, null, ErrorCode.invalid_request, "Invalid request", "{\"sessionId\":\"missing\"}");
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid request\"," ++
+            "\"data\":{\"sessionId\":\"missing\"}}}\n",
+        nw.buffered(),
+    );
 }
 
 test "the tool arguments ride on the tool_call frame, once" {
