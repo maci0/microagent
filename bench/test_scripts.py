@@ -80,7 +80,10 @@ def check() -> None:
         )
         executable(
             commands / "summary-python",
-            "import os,sys\n"
+            "import json,os,sys\n"
+            "if os.environ.get('RECORD_SUMMARY'):\n"
+            "    pathlib = __import__('pathlib')\n"
+            "    pathlib.Path(os.environ['RECORD_SUMMARY']).write_text(json.dumps(sys.argv[2:]))\n"
             "if sys.argv[1].endswith('summarize.py'): sys.exit(int(os.environ.get('SUMMARY_EXIT', '0')))\n"
             f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
         )
@@ -89,6 +92,7 @@ def check() -> None:
             PYTHON=str(commands / "summary-python"),
             RECORD=str(record),
             RECORD_ENV=str(ceilings),
+            RECORD_SUMMARY=str(directory / "summary-argv.json"),
             PROVIDER="deepseek",
             MICROAGENT_API_KEY="synthetic-fixture",
             TASKS="fixture",
@@ -105,6 +109,11 @@ def check() -> None:
             expect(argv[argv.index("--allow-agent-host") + 1] == host, argv)
             config = next(value.split("=", 1)[1] for value in argv if value.startswith("opencode_config="))
             expect(json.loads(config)["provider"]["deepseek"]["options"]["baseURL"] == url, config)
+            # The summary is told how many tasks this run asked for, so it can
+            # refuse a job that holds fewer trial results than that: a sample
+            # that shrank is a finding, not a mean over whatever landed.
+            summary_argv = json.loads((directory / "summary-argv.json").read_text())
+            expect(summary_argv[-1] == "1", summary_argv)
         for changes, status in (({"HARBOR_EXIT": "7"}, 7), ({"SUMMARY_EXIT": "9"}, 9)):
             result = run(
                 ROOT / "bench/harbor.sh",
@@ -131,6 +140,7 @@ def check() -> None:
         # front of the command won over the environment silently, and the trial
         # ran under a ceiling nobody chose.
         check_harbor_ceilings(ROOT, env, record, ceilings)
+        check_summarize(directory)
         check_sbom(directory, env)
         check_rows(directory, env)
         check_locks(directory, env)
@@ -165,6 +175,58 @@ def check_harbor_ceilings(root: Path, env: dict[str, str], record: Path, ceiling
     for name, value in asked.items():
         expect(given.get(name) == value, f"{name} exported by the operator was replaced: {given}")
     record.unlink(missing_ok=True)
+
+
+def check_summarize(directory: Path) -> None:
+    """A job holding fewer trial results than tasks asked for has no score.
+
+    `bench/harbor.sh` asks harbor for one trial per task in its fixed sample and
+    prints the summary as that sample's score. A job that stopped early, or one
+    whose task ids a renamed dataset no longer carries, holds fewer trial
+    results, and the mean over them is a score for the trials that landed: the
+    reader sees a rate, not the size of the sample behind it. Refused, with the
+    two counts named, and nothing printed for the reader to quote.
+    """
+    job = directory / "harbor-job"
+    job.mkdir()
+    (job / "result.json").write_text(
+        json.dumps({"stats": {"n_completed_trials": 3, "n_errored_trials": 1}}), encoding="utf-8"
+    )
+    for index, reward in enumerate((1.0, 0.0)):
+        trial = job / f"trial-{index}"
+        trial.mkdir()
+        (trial / "result.json").write_text(
+            json.dumps({"verifier_result": {"rewards": {"reward": reward}}, "task_name": f"task-{index}"}),
+            encoding="utf-8",
+        )
+
+    def summarize(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        # because: this repository's own summarizer, over a synthetic job directory
+        return subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "integrations/harbor/summarize.py"), str(root), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    result = summarize(job, "2")
+    expect(result.returncode == 0 and "mean reward over 2 scored" in result.stdout, result)
+    for asked in ("3", "4"):
+        result = summarize(job, asked)
+        expect(
+            result.returncode == 1 and "2 trial results" in result.stderr and f"{asked} tasks" in result.stderr,
+            result,
+        )
+        expect("mean reward" not in result.stdout, result)
+    for bad in ("0", "two", "-1"):
+        expect(summarize(job, bad).returncode == 2, bad)
+    # A job that recorded no trial at all is an absence of a score, not a zero.
+    empty = directory / "harbor-empty"
+    empty.mkdir()
+    (empty / "result.json").write_text(json.dumps({"stats": {}}), encoding="utf-8")
+    result = summarize(empty)
+    expect(result.returncode == 1 and "holds no trial result" in result.stderr, result)
 
 
 def check_changelog_order(directory: Path, env: dict[str, str]) -> None:
@@ -628,6 +690,17 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
     baseline = fixture / "bench/instructions.baseline"
     original_baseline = baseline.read_bytes()
     try:
+        # A path the baseline records that no row measures is a guard that left
+        # with the row that carried it: the per-row comparison looks only at
+        # the names it measured, so the gate guarded one path fewer and still
+        # exited 0. The other direction is refused now.
+        baseline.write_bytes(original_baseline + b"a row that no longer exists\t1234\n")
+        result = run(instructions, "--check", env=env, TOLERANCE=str(sys.maxsize))
+        expect(
+            result.returncode == 2 and "records a row that no longer exists" in result.stderr,
+            result,
+        )
+        baseline.write_bytes(original_baseline)
         baseline.unlink()
         result = run(instructions, "--check", env=env)
         expect(result.returncode == 2, result)

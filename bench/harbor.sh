@@ -100,7 +100,11 @@ tasks=${TASKS:-$default_tasks}
 [ -z "$tasks" ] && { echo "no tasks: set TASKS or provide bench/$bench-sample.txt" >&2; exit 2; }
 
 include=""
-for task in $tasks; do include="$include -i $id_prefix$task"; done
+task_count=0
+for task in $tasks; do
+	include="$include -i $id_prefix$task"
+	task_count=$((task_count + 1))
+done
 
 allow_host=""
 model_micro=deepseek/deepseek-v4-flash
@@ -292,5 +296,9 @@ for harness in $harnesses; do
 		exit 2
 		;;
 	esac
-	run_tail 25 "$python" "$root/integrations/harbor/summarize.py" "$jobs_dir/$job" || exit $?
+	# The count is how many tasks this run asked harbor for, and the summary
+	# refuses a job holding fewer: a task id the dataset no longer carries, or a
+	# job that stopped early, otherwise printed a mean over the trials that
+	# landed, which reads as a score for the sample.
+	run_tail 25 "$python" "$root/integrations/harbor/summarize.py" "$jobs_dir/$job" "$task_count" || exit $?
 done

@@ -264,6 +264,13 @@ printf '%-32s %14s %14s\n' path instructions instr_per_unit
 printf '%s\n' "--------------------------------------------------------------------------"
 printf '%-32s %14s %14s\n' baseline "$baseline" -
 
+# Every row this run measured, so the baseline can be checked the other way
+# round as well: a path recorded there that no row here measures is a guard
+# that left with the row that carried it. `--check` compares each measured row
+# against the file below, and a row dropped from this list took its own guard
+# with it while nothing said so: the gate got smaller and stayed green.
+: >"$work/measured"
+
 regressed=0
 improved=0
 while IFS='|' read -r name filter units; do
@@ -298,6 +305,7 @@ while IFS='|' read -r name filter units; do
 		fi
 	fi
 	printf '%-32s %14s %14s\n' "$name" "$value" "$per"
+	printf '%s\n' "$name" >>"$work/measured"
 
 	if [ "${1:-}" = --check ]; then
 		[ "$per" != - ] || {
@@ -328,6 +336,25 @@ while IFS='|' read -r name filter units; do
 		fi
 	fi
 done <"$rows"
+
+# The other direction of the comparison: every path the baseline records has to
+# have been measured by a row in this file. A row renamed or deleted outright
+# leaves its baseline line matching nothing, and the per-row check inside the
+# loop never looks at a name it did not measure, so the guard for that path is
+# gone while `--check` still exits 0. Refused rather than warned: a gate that
+# silently guards fewer paths than its own record is the fault this file exists
+# to catch. The fix is one edit, in the same change: whatever retires a row
+# deletes its line here too, and says why in the baseline's header.
+if [ "${1:-}" = --check ]; then
+	awk -F'\t' '!/^#/ && NF >= 2 && $1 !~ /^[[:space:]]*$/ { print $1 }' \
+		"$root/bench/instructions.baseline" >"$work/recorded"
+	while IFS= read -r recorded; do
+		grep -Fxq -- "$recorded" "$work/measured" && continue
+		printf 'bench/instructions.sh: bench/instructions.baseline records %s, and no row here measures it: that path is unguarded, so delete its baseline line in the change that stops measuring it, or name the row that still does\n' \
+			"$recorded" >&2
+		exit 2
+	done <"$work/recorded"
+fi
 
 if [ "${regressed:-0}" -ne 0 ]; then
 	printf '%s\n' "bench/instructions.sh: a hot path retired more instructions than the baseline records: fix it, or re-record bench/instructions.baseline"
