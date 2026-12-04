@@ -802,10 +802,10 @@ Each is a scenario, evidenced by the code path that enables it. None has been at
   from a wizard, so a later reader cannot tell a deliberate setting from a default.
 - **Trust placed in the model's own bookkeeping.** A run that edited the tree and never ran
   a test is asked once, in prose, to verify (`verify_push`, `src/main.zig:1152`). "Ran a
-  test" is detected by a substring match over the tool call's arguments (`isTestRun`, `src/main.zig:3600`). It is a quality prompt, not a control: a command that runs a test
+  test" is detected by a substring match over the tool call's arguments (`isTestRun`, `src/main.zig:3609`). It is a quality prompt, not a control: a command that runs a test
   without naming one of the listed runners is invisible to it, and no refusal follows
   either way. What counts as an edit is read from the call's own arguments, so `ast`
-  counts for `--rewrite` and not for a search (`isEdit`, `src/main.zig:3640`). A run that
+  counts for `--rewrite` and not for a search (`isEdit`, `src/main.zig:3649`). A run that
   changed the tree with a tool the list does not carry is asked nothing.
 
 ## Response readiness
