@@ -468,6 +468,17 @@ pub fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, k
 }
 
 /// Builds the `session/update` params for a tool call or update.
+///
+/// `args_json` travels only on the `pending` frame, which is the `tool_call`
+/// one: ACP's client merges every later `tool_call_update` into the call it
+/// already holds by `toolCallId`, so the arguments are on record from the
+/// first frame and repeating them is bytes on the wire and a second parse of
+/// the same bytes for a client that already has them. The arguments of one
+/// call are what the model streamed, which for a `write` is the file it is
+/// writing, and every status would otherwise carry a copy of it and validate
+/// it again: a call is emitted three times, `pending`, `in_progress` and its
+/// terminal status. The parse behind `std.json.validate` is a walk of the
+/// whole value, so it is done once per call rather than once per frame.
 pub fn toolUpdateJson(
     allocator: std.mem.Allocator,
     session_id: []const u8,
@@ -493,13 +504,17 @@ pub fn toolUpdateJson(
         try chat.writeJsonString(w, name);
         try w.writeAll(",\"kind\":");
         try chat.writeJsonString(w, toolKind(name));
+        // The one frame the arguments travel on, and the one place they are
+        // validated: a `rawInput` that is not JSON is left out rather than
+        // written into the notification, and a later status has nothing to
+        // validate against.
+        if (args_json.len != 0 and (std.json.validate(allocator, args_json) catch false)) {
+            try w.writeAll(",\"rawInput\":");
+            try w.writeAll(args_json);
+        }
     }
     try w.writeAll(",\"status\":");
     try chat.writeJsonString(w, status);
-    if (args_json.len != 0 and (std.json.validate(allocator, args_json) catch false)) {
-        try w.writeAll(",\"rawInput\":");
-        try w.writeAll(args_json);
-    }
     if (output.len != 0) {
         try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
         try chat.writeJsonString(w, output);
@@ -715,6 +730,33 @@ test "ACP results and errors keep the request id" {
     try writeErrorResponse(&ew, std.json.Value{ .string = "x" }, ErrorCode.invalid_params, "bad");
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "\"id\":\"x\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "-32602") != null);
+}
+
+test "the tool arguments ride on the tool_call frame, once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = "{\"path\":\"a.txt\",\"content\":\"hello\"}";
+    // The frame that opens the call carries the arguments, under the name ACP
+    // gives them, so a client has them from the first update it reads.
+    const initial = try toolUpdateJson(a, "s", "call-1", "write", args, "pending", "");
+    try std.testing.expect(std.mem.indexOf(u8, initial, "\"sessionUpdate\":\"tool_call\"") != null);
+    const raw = try std.fmt.allocPrint(a, "\"rawInput\":{s}", .{args});
+    try std.testing.expect(std.mem.indexOf(u8, initial, raw) != null);
+    // The status frames are updates to a call the client already holds, so the
+    // arguments are not re-sent and not re-parsed: a call is emitted three
+    // times, and a `write` streams the file it writes as its arguments.
+    for ([_][]const u8{ "in_progress", "completed", "failed" }) |status| {
+        const update = try toolUpdateJson(a, "s", "call-1", "write", args, status, "output");
+        try std.testing.expect(std.mem.indexOf(u8, update, "\"sessionUpdate\":\"tool_call_update\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, update, "\"rawInput\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, update, args) == null);
+        try std.testing.expect(std.mem.indexOf(u8, update, "\"content\":[{\"type\":\"content\"") != null);
+    }
+    // Arguments that are not a JSON value are left out of the one frame that
+    // carries them, rather than written into the notification whole.
+    const broken = try toolUpdateJson(a, "s", "call-2", "bash", "{\"command\": \"ls -", "pending", "");
+    try std.testing.expect(std.mem.indexOf(u8, broken, "\"rawInput\"") == null);
 }
 
 test "ACP initialize advertises version, capabilities and the binary's own version" {
