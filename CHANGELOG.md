@@ -14,6 +14,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Changed
+
+- `microagent update` keeps the binary it replaced beside the installed one as `<name>.prev`. A
+  release that installs but cannot start left the host with no working copy, and with the network
+  or the release page unavailable the only recovery was an install from outside. The previous
+  file is copied aside, flushed, and its directory entry published before the new binary is
+  written, one generation only; config and session logs are untouched either way.
+
 ## [0.30.0] - 2026-12-05
 
 ### Fixed
