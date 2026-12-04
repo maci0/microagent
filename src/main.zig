@@ -10855,7 +10855,6 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                     continue;
                 };
                 if (conn.mailbox) |mb| mb.cancelActive(sid);
-                _ = conn.sessions.get(sid);
             }
             continue;
         }
@@ -10957,7 +10956,11 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             continue;
         }
 
-        if (std.mem.eql(u8, request.method, "session/close")) {
+        // `close` and `delete` end a session the same way, and both then answer
+        // `{}`. A client that closes a session it already closed, or deletes
+        // one this connection never held, is answered as though it were there:
+        // the end is idempotent, which is what the capability advertises.
+        if (std.mem.eql(u8, request.method, "session/close") or std.mem.eql(u8, request.method, "session/delete")) {
             const named = acpSessionParams(&conn, request) orelse continue;
             if (conn.sessions.fetchRemove(named.sid)) |removed| acpEndSession(io, gpa, removed.value);
             acpResult(&conn, request.id, "{}") catch {};
@@ -10984,13 +10987,6 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 continue;
             };
             acpResult(&conn, request.id, listing) catch {};
-            continue;
-        }
-
-        if (std.mem.eql(u8, request.method, "session/delete")) {
-            const named = acpSessionParams(&conn, request) orelse continue;
-            if (conn.sessions.fetchRemove(named.sid)) |removed| acpEndSession(io, gpa, removed.value);
-            acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
 
@@ -11070,11 +11066,10 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 };
                 selectModel(&session.opts, chosen);
             } else if (std.mem.eql(u8, config_id, "mode")) {
-                if (!std.mem.eql(u8, value.string, "auto") and !std.mem.eql(u8, value.string, "code")) {
+                session.mode = acp_mod.parseMode(value.string) orelse {
                     acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                     continue;
-                }
-                session.mode = if (std.mem.eql(u8, value.string, "code")) "code" else "auto";
+                };
             } else {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
@@ -11095,15 +11090,14 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
             };
-            const mode = acp_mod.stringField(params, "modeId") catch {
+            const mode_value = acp_mod.stringField(params, "modeId") catch {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
             };
-            if (!std.mem.eql(u8, mode, "auto") and !std.mem.eql(u8, mode, "code")) {
+            session.mode = acp_mod.parseMode(mode_value) orelse {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
-            }
-            session.mode = if (std.mem.eql(u8, mode, "code")) "code" else "auto";
+            };
             acpResult(&conn, request.id, "{}") catch {};
             continue;
         }

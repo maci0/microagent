@@ -321,10 +321,19 @@ pub const mode_ids_json =
     \\[{"id":"auto","name":"Auto","description":"Read, edit and run commands with the configured tools"},{"id":"code","name":"Code","description":"Read, edit and run commands with the configured tools"}]
 ;
 
-/// `mode` is the session's current mode. Both `auto` and `code` are accepted;
-/// anything else is reported as `auto`, which is what a new session starts in.
+/// The session modes this agent accepts, spelled the way `mode_ids_json` lists
+/// them. `null` is a value outside that list: `session/set_mode` and
+/// `session/set_config_option` refuse it, and a report falls back to `auto`,
+/// which is what a new session starts in.
+pub fn parseMode(value: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, value, "code")) return "code";
+    if (std.mem.eql(u8, value, "auto")) return "auto";
+    return null;
+}
+
+/// `mode` is the session's current mode.
 pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
-    const current = if (std.mem.eql(u8, mode, "code")) "code" else "auto";
+    const current = parseMode(mode) orelse "auto";
     return allocator.print("{{\"currentModeId\":\"{s}\",\"availableModes\":{s}}}", .{ current, mode_ids_json });
 }
 
@@ -337,7 +346,7 @@ pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
 pub fn configOptionsJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     const w = &aw.writer;
-    const current = if (std.mem.eql(u8, mode, "code")) "code" else "auto";
+    const current = parseMode(mode) orelse "auto";
     // `auto` and `code` are the modes `session/set_mode` accepts. Omitting
     // either leaves a client that reads only `configOptions` disagreeing
     // with the session's own mode.
@@ -1223,6 +1232,9 @@ test "ACP config options name the same modes the session advertises" {
     const code = try configOptionsJson(arena.allocator(), "model-x", &.{}, "code");
     try std.testing.expect(std.mem.indexOf(u8, code, "\"currentValue\":\"code\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, code, "\"currentValue\":\"auto\"") == null);
+    try std.testing.expectEqualStrings("code", parseMode("code").?);
+    try std.testing.expectEqualStrings("auto", parseMode("auto").?);
+    try std.testing.expect(parseMode("other") == null);
     const state = try sessionStateJson(arena.allocator(), "model-x", &.{}, "code");
     try std.testing.expect(std.mem.indexOf(u8, state, "\"currentModeId\":\"code\"") != null);
     const fallback = try modesJson(arena.allocator(), "other");

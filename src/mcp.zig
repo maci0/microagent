@@ -1951,11 +1951,10 @@ test "concurrent handshakes each keep their own tool table on the shared run are
     defer servers.shutdown(io);
 
     try std.testing.expectEqual(count, servers.items.len);
-    for (entries, 0..) |entry, index| {
+    for (entries) |entry| {
         // Every server named its own tool `echo`, so a table that crossed
         // servers resolves under the wrong exposed name, or not at all.
         const exposed = try arena.print("mcp__{s}__echo", .{entry.name});
-        _ = index;
         const resolved = servers.resolve(exposed) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings(entry.name, resolved.server.name);
         try std.testing.expectEqualStrings("pong", try Servers.call(io, arena, resolved, "{\"text\":\"hi\"}", net.durationMs(10_000)));
