@@ -1623,11 +1623,13 @@ test "a session log is readable by its owner alone" {
     var walker = try store_dir.walk(arena);
     defer net.drainWalk(io, &walker);
     var checked: usize = 0;
-    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         checked += 1;
-        const log_path = try std.mem.print(&name_buf, "{s}/{s}", .{ relative, entry.basename });
+        // Joined by the path API rather than with a `/` between the two, which
+        // is the separator of one family of hosts and a name character on
+        // another.
+        const log_path = try std.fs.path.join(arena, &.{ relative, entry.basename });
         const log_stat = try std.Io.Dir.cwd().statFile(io, log_path, .{});
         try std.testing.expectEqual(@as(u32, 0), log_stat.permissions.toMode() & group_other_mode_bits);
         try std.testing.expect(log_stat.permissions.toMode() & owner_mode_bits == owner_mode_bits);
