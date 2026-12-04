@@ -2923,3 +2923,124 @@ test "an [[mcp]] table is a command or a url, and a url server takes the remote 
     try std.testing.expectEqual(Problem.Kind.duplicate_server, twice.problem.?.kind);
     try std.testing.expectEqualStrings("c", twice.mcp[0].command);
 }
+
+/// The answers `microagent setup` writes back into the file, one line of the
+/// input per side of the pair: the first is the answer the wizard was given and
+/// the rest is the document it lands in. The corpus is the wizard's own
+/// questions -- a value that has to be escaped, one that lands in a table that
+/// is already there, one that lands in a table that is not, a multi-line value
+/// above the key being written, and a file with a byte order mark -- because
+/// `setValue` is the writer whose output the reader has to agree with.
+const set_value_corpus = [_][]const u8{
+    "m\n",
+    "gpt-5.2\nmodel = \"old\"\nbase_url = \"https://example.test/v1\"\n",
+    "sk-live-1\n# keep this comment\napi_key = \"sk-old\"\n",
+    "a \"quoted\" \\ back\nmodel = \"old\"\n",
+    "new-model\nmodel = \"old\"\n",
+    "line\\nbreak\\ttab\napi_key = \"old\"\n",
+    "\xff\x00\x1b\nmodel = \"old\"\n",
+    "\n[[mcp]]\nname = \"a\"\ncommand = \"b\"\n",
+    "terse\nsystem_prompt_extra = '''\nbe brief\n'''\n[tools.read] # keep\nenabled = false\n",
+    "https://api.example.test/v1\n[ sandbox ]\nenabled = true\n",
+    "x\n[tools.read]\nenabled = false\n",
+    "sk-\r\nmodel = \"old\"\n",
+    "x\nmodel = \"old\"",
+    "\xef\xbb\xbf# keep\nmodel = \"old\"\n",
+    "y\n[tools.read]\n",
+};
+
+/// The most bytes of an answer the harness writes. The wizard bounds an answer
+/// by the line it was typed on; a cap here keeps the addendum under the bound
+/// the reader checks, so the assertion below is about the write and not about
+/// reaching `max_system_prompt_extra_bytes`.
+const set_value_answer_bytes: usize = 512;
+
+test "a setting the wizard writes is the value the reader finds" {
+    try std.testing.fuzz({}, fuzzSetValue, .{ .corpus = &set_value_corpus });
+}
+
+/// The text settings the wizard asks for, with the table each one is in.
+const set_value_strings = [_]struct { table: []const u8, key: []const u8 }{
+    .{ .table = "", .key = "model" },
+    .{ .table = "", .key = "base_url" },
+    .{ .table = "", .key = "api_key" },
+    .{ .table = "", .key = "system_prompt_extra" },
+};
+
+/// The switches the wizard asks yes or no, and the table each one is in.
+const set_value_switches = [_]struct { table: []const u8, key: []const u8 }{
+    .{ .table = "sandbox", .key = "enabled" },
+    .{ .table = "tools.read", .key = "enabled" },
+};
+
+fn configString(config: Config, key: []const u8) []const u8 {
+    if (std.mem.eql(u8, key, "model")) return config.model;
+    if (std.mem.eql(u8, key, "base_url")) return config.base_url;
+    if (std.mem.eql(u8, key, "api_key")) return config.api_key;
+    return config.system_prompt_extra;
+}
+
+fn fuzzSetValue(_: void, smith: *std.testing.Smith) !void {
+    var raw: [8 * 1024]u8 = undefined;
+    const input: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // The first line is the answer and everything after it is the file, so one
+    // input carries both sides of the write and a mutation reaches the value
+    // and the document it is written into.
+    const at = std.mem.indexOfScalar(u8, input, '\n') orelse input.len;
+    const answer = input[0..@min(at, set_value_answer_bytes)];
+    const document = if (at < input.len) input[at + 1 ..] else "";
+    const before = parse(arena, document);
+
+    // The wizard quotes a text answer with the escaper the request body uses,
+    // so a byte a config line cannot carry is escaped rather than ending it.
+    var quoted: std.Io.Writer.Allocating = .init(arena);
+    try chat.writeJsonString(&quoted.writer, answer);
+    const spelling = quoted.written();
+    // What that spelling means, decided by the reader's own unescaper: a writer
+    // and a reader that disagree about one escape is the bug this pins.
+    const wanted = unescape(arena, spelling[1 .. spelling.len - 1]);
+    try std.testing.expect(wanted != null);
+
+    // The wizard asks its questions one after another over the same text, so
+    // each setting is written into what the one before it produced, and each
+    // write is read back through the reader the run starts with.
+    var text = document;
+    for (set_value_strings) |setting| {
+        const written = try setValue(arena, text, setting.table, setting.key, spelling);
+        const read = parse(arena, written);
+        try std.testing.expectEqualStrings(wanted.?, configString(read, setting.key));
+        // `setup` refuses a file it cannot read back, so a write must not be
+        // what put a problem there: a clean document stays one.
+        if (before.problem == null) try std.testing.expect(read.problem == null);
+        // Asking the same question twice must not add a second line: the wizard
+        // writes every answer it was given, and a repeat is one setting.
+        try std.testing.expectEqualStrings(written, try setValue(arena, written, setting.table, setting.key, spelling));
+        // Clearing a setting the document never carried leaves it alone, and
+        // takes a line away when it did: a removal never inserts one.
+        try std.testing.expect((try setValue(arena, text, setting.table, setting.key, null)).len <= text.len);
+        text = written;
+    }
+
+    // A switch is written as the bare word the reader takes, into a table that
+    // may already be there and may have to be opened, and it reads back as the
+    // bit the run acts on.
+    for (set_value_switches) |setting| {
+        for ([_]bool{ true, false }) |on| {
+            const word: []const u8 = if (on) "true" else "false";
+            const written = try setValue(arena, document, setting.table, setting.key, word);
+            const read = parse(arena, written);
+            if (std.mem.eql(u8, setting.table, "sandbox")) {
+                try std.testing.expectEqual(on, read.sandbox.enabled);
+            } else {
+                try std.testing.expectEqual(on, !read.disabled_tools.contains(.read));
+            }
+            if (before.problem == null and before.tool_problem == null) try std.testing.expect(read.problem == null);
+            try std.testing.expectEqualStrings(written, try setValue(arena, written, setting.table, setting.key, word));
+        }
+    }
+}
