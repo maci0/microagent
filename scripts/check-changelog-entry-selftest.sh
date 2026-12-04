@@ -16,6 +16,13 @@
 # checkout of the base itself. Each one is the whole of what the script reads,
 # so a later edit that keeps the passing path and drops a failing one goes red
 # here rather than in a review.
+#
+# Every case asks the exit status as well as the words. A refusal is the status
+# a caller acts on, and the message is only what a reader is given beside it: a
+# run that reads the message alone calls a gate that prints its refusal and
+# exits 0 a refusal, and the gate is then green on every tree it exists to
+# refuse while this file reports all four cases passed. The same run cannot
+# tell a pass from a run that ended early and printed nothing.
 set -eu
 
 # because: CDPATH= is a per-command environment prefix, not an assignment
@@ -45,17 +52,30 @@ git -C "$work" checkout -q -b trunk
 git -C "$work" checkout -q -b topic
 git -C "$work" branch --set-upstream-to=trunk
 
-run() { sh "$work/scripts/check-changelog-entry.sh" 2>&1 || true; }
+# The status and the words are kept apart, and every case reads both. The
+# answer is left in a variable rather than returned, so no case has to call the
+# gate in a condition: `set -e` is suspended for the duration of a command in
+# an `if`, which would mean a case that thought it was checking a failure was
+# running with the exit-on-error off.
+status=0
+out=
+run() {
+	status=0
+	out="$(sh "$work/scripts/check-changelog-entry.sh" 2>&1)" || status=$?
+}
 
 # 1. a checkout of the base changes nothing, so it passes with no entry.
-out="$(run)"
-if [ -n "$out" ]; then
-	fail "a tree that matches its base was refused: $out"
+run
+if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+	fail "a tree that matches its base was refused (status $status): $out"
 fi
 
 # 2. a source change with no entry is the case the gate exists for.
 printf 'const x = 2;\n' >"$work/src/main.zig"
-out="$(run)"
+run
+if [ "$status" -ne 1 ]; then
+	fail "a source change with no changelog entry exited $status, not 1: $out"
+fi
 printf '%s' "$out" | grep -q 'no entry under \[Unreleased\]' ||
 	fail "a source change with no changelog entry was not refused: $out"
 printf '%s' "$out" | grep -q 'src/main.zig' ||
@@ -63,17 +83,17 @@ printf '%s' "$out" | grep -q 'src/main.zig' ||
 
 # 3. the same change with an entry passes.
 printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- the value\n\n## [0.1.0]\n\n- the first\n' >"$work/CHANGELOG.md"
-out="$(run)"
-if [ -n "$out" ]; then
-	fail "a source change that has an entry was refused: $out"
+run
+if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+	fail "a source change that has an entry was refused (status $status): $out"
 fi
 
 # 4. prose alone is not a change a release note describes.
 git -C "$work" checkout -q -- src CHANGELOG.md
 printf 'the notes\n' >"$work/README.md"
-out="$(run)"
-if [ -n "$out" ]; then
-	fail "a change to prose alone was refused: $out"
+run
+if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+	fail "a change to prose alone was refused (status $status): $out"
 fi
 
 echo "check-changelog-entry-selftest: 4 cases passed"
