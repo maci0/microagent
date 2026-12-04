@@ -477,7 +477,16 @@ pub const Server = struct {
     ) !?std.json.Value {
         var timeout_ms = http.timeout_ms;
         if (timeout.toDurationFromNow(io)) |left| {
-            const left_ms = std.math.cast(u64, @divTrunc(left.raw.nanoseconds, std.time.ns_per_ms)) orelse 0;
+            // A deadline further out than a whole millisecond count can reach
+            // is one no wait outlasts, so the cast saturates and the server's
+            // own `http.timeout_ms` stands. Reading the failed cast as a zero
+            // is the other direction: zero is what `race` takes for an expiry,
+            // so a budget past `u64` milliseconds (the `--budget` the run
+            // accepts, held at nanoseconds) answered every HTTP MCP call with
+            // an instant timeout and marked the server dead for the rest of the
+            // run. A deadline already behind this reading keeps the zero.
+            const left_ms = std.math.cast(u64, @divTrunc(left.raw.nanoseconds, std.time.ns_per_ms)) orelse
+                if (left.raw.nanoseconds > 0) std.math.maxInt(u64) else 0;
             timeout_ms = @min(timeout_ms, left_ms);
             // A caller clock with under a millisecond left resolves to a whole
             // zero, which `race` reads as an expiry. Nothing has been sent, so
