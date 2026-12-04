@@ -33,6 +33,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- An ACP connection built each prompt's request prefix and endpoint on the arena the process keeps
+  for its whole life, so a long-lived editor session retained the tool schema — a few kilobytes
+  before any MCP server adds its own — plus the endpoint's URL, headers and session id for every
+  prompt it ever answered. Both are built from the prompt's own arena now, which is where the rest
+  of a prompt's allocation already lived and which is handed back when the prompt ends.
+
 - A JSON error envelope whose message or hint ran past its budget cut the text at a byte, not at a
   character: a message quoting a long value that ended in, say, `日本語` kept one byte of a
   three-byte character, which the JSON writer spelled as U+FFFD, so `-o json` callers read a

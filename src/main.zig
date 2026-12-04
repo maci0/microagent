@@ -11532,12 +11532,22 @@ fn acpRunPrompt(
         try conversation_mod.appendMessage(conn.gpa, &session.msgs, "user", text);
     }
 
+    // The prefix and the endpoint are one prompt's, and they are built from
+    // this prompt's arena rather than the connection's. `conn.arena` is the
+    // process's and is never freed, and an ACP connection serves prompt after
+    // prompt for as long as the editor keeps it open: the prefix is the tool
+    // schema, a few kilobytes before any MCP server adds its own, so building
+    // it per prompt on the connection's arena was that many bytes retained for
+    // every prompt the connection ever answered. Nothing outside `run` reads
+    // either one, and the endpoint's refusal memory is already per prompt under
+    // ACP, which is the lifetime this arena has.
     var prompt_arena_state = std.heap.ArenaAllocator.init(conn.gpa);
     defer prompt_arena_state.deinit();
     var usage: chat_mod.Usage = .{};
-    const prefix = try bodyPrefix(conn.arena, session.opts);
-    const ep = try endpoint(io, conn.arena, session.opts);
-    const ended = run(client, io, conn.gpa, prompt_arena_state.allocator(), session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage) catch |err| {
+    const prompt_arena = prompt_arena_state.allocator();
+    const prefix = try bodyPrefix(prompt_arena, session.opts);
+    const ep = try endpoint(io, prompt_arena, session.opts);
+    const ended = run(client, io, conn.gpa, prompt_arena, session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage) catch |err| {
         if (prompt.cancel.load(.acquire) or err == error.Cancelled or err == error.Canceled)
             return "{\"stopReason\":\"cancelled\"}";
         net.note(io, conn.gpa, "microagent: acp: prompt failed: {s}\n", .{@errorName(err)});
