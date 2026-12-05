@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.33.0] - 2026-12-05
+
 ### Fixed
 
 - The unit suite passes on Linux again. The two tests that write a path in the other Unicode
@@ -3809,7 +3811,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.32.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.33.0...HEAD
+[0.33.0]: https://github.com/maci0/microagent/compare/v0.32.0...v0.33.0
 [0.32.0]: https://github.com/maci0/microagent/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/maci0/microagent/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/maci0/microagent/compare/v0.29.0...v0.30.0
