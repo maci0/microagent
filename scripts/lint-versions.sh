@@ -88,10 +88,11 @@ done
 # checkout passes and CI runs the gate on something nobody declared. It is read
 # by the same `sed` shape as the two manifests, so a reworded line is reported
 # rather than skipped.
-venv_target="$(sed -n 's/.*uv venv --python \([0-9][0-9.]*\).*/\1/p' .github/actions/setup-linters/action.yml)"
+venv_action=".github/actions/setup-linters/action.yml"
+venv_target="$(sed -n 's/.*uv venv --python \([0-9][0-9.]*\).*/\1/p' "$venv_action")"
 venv_py="$(printf '%s' "$venv_target" | tr -d .)"
 { [ -n "$ruff_target" ] && [ -n "$venv_target" ] && [ "$ruff_target" = "py$venv_py" ]; } || {
-  echo "ruff.toml checks against $ruff_target and .github/actions/setup-linters/action.yml builds its venv for $venv_target: the gate runs on an interpreter nobody declared, so a bump to the floor has to bump this venv with it" >&2;
+  echo "ruff.toml checks against $ruff_target and $venv_action builds its venv for $venv_target: the gate runs on an interpreter nobody declared, so a bump to the floor has to bump this venv with it" >&2;
   echo "a bump to any of the three has to bump the other three: ruff.toml, the 'uv pip compile' at the top of each manifest, and the 'uv venv --python' in setup-linters" >&2; bad=1; }
 # The interpreter the benchmark's own venv is built for, a fifth record of the
 # same floor. setup-linters is the only venv the three above covered, and it is
@@ -110,4 +111,21 @@ harbor_venv_py="$(printf '%s' "$harbor_venv_target" | tr -d .)"
 { [ -n "$ruff_target" ] && [ -n "$harbor_venv_target" ] && [ "$ruff_target" = "py$harbor_venv_py" ]; } || {
   echo "ruff.toml checks against $ruff_target and $harbor_readme creates its venv for ${harbor_venv_target:-no interpreter at all}: a benchmark is then measured in whatever interpreter uv finds on PATH rather than the one its lock resolves for" >&2;
   echo "a bump to the floor has to bump the 'uv venv --python' there with ruff.toml, the 'uv pip compile' in each manifest, and setup-linters" >&2; bad=1; }
+# The uv setup-linters installs the linters with. It is the only pin in that
+# action nothing read back, and the one an install can move on its own: a step
+# that names no `version:` makes setup-uv install the newest release it can
+# find, so the program that resolves and installs lint-requirements.txt becomes
+# a different one on a push that changed no file. The lock's hashes still decide
+# what lands in the venv, so the artifacts do not move; which uv reads them
+# does, and no diff says so. The version is the Makefile's UV_VERSION, asked for
+# through `required-uv-version` rather than spelled into the action, so the
+# check is that the action still asks: a `version:` carrying a literal, a step
+# that stopped running `make`, or a `version:` naming an id no step declares is
+# a second place the pin moves without the file that names it.
+uv_step="$(sed -n 's/^[[:space:]]*version: .*steps\.\([A-Za-z0-9_-]*\)\.outputs\.version }}$/\1/p' "$venv_action")"
+uv_asked="$(sed -n 's/.*make --no-print-directory required-uv-version.*/required-uv-version/p' "$venv_action")"
+uv_ids="$(sed -n 's/^[[:space:]]*id: \([A-Za-z0-9_-]*\)$/\1/p' "$venv_action")"
+{ [ "$uv_asked" = required-uv-version ] && [ -n "$uv_step" ] && printf '%s\n' "$uv_ids" | grep -qx -- "$uv_step"; } || {
+  echo "$venv_action installs no uv version the Makefile names: UV_VERSION is what 'make --no-print-directory required-uv-version' prints, and the step that installs uv reads no such output, its version: naming step '${uv_step:-none}', so setup-uv installs whichever release is newest and the program that resolves the hashed locks changes without a diff" >&2;
+  echo "the step that installs uv has to read 'make --no-print-directory required-uv-version' into an output and pass that output as its version:" >&2; bad=1; }
 test "$bad" -eq 0

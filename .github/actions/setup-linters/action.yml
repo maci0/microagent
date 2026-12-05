@@ -52,9 +52,31 @@ runs:
     # setup-uv's cache key already carries the runner's os and arch, which
     # matters because ruff and yamllint are installed from platform-specific
     # wheels.
+    # The uv this installs is read out of the Makefile through
+    # `required-uv-version`, the way the toolchain version is read out of
+    # build.zig.zon above. setup-uv installs the newest release it can find
+    # when the step names no version, so a pin nothing names makes the program
+    # that resolves and installs lint-requirements.txt a different one on a push
+    # that changed no file: an unpinned uv decides which hashes are read from
+    # which resolution, and a rollback of it is a change nobody wrote down. The
+    # lock still decides what lands in the venv, so the uv version is not part
+    # of the artifacts; it is the one input a runner used to pick for itself.
+    - name: read the pinned uv version
+      id: uv
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(make --no-print-directory required-uv-version)"
+        if [ -z "$version" ]; then
+          echo "the Makefile declares no UV_VERSION to install" >&2
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
     - name: install uv
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
+        version: ${{ steps.uv.outputs.version }}
         enable-cache: true
         cache-dependency-glob: lint-requirements.txt
         # The default prune drops downloaded wheels, which are the whole point.

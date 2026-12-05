@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -87,9 +87,19 @@ REPRO_GLOBAL ?= $(CURDIR)/.scratch/repro-global
 # two above: the action's own digest still names one artifact, and a bump here
 # that forgets it fails the install on the sha256 rather than running a
 # different linter than the one this file enabled checks from.
+#
+# uv is pinned for the same reason and read the same way, through
+# `required-uv-version`. setup-uv installs the newest release it can find when
+# the step names no version, so the program that resolves and installs
+# lint-requirements.txt would become a different one on a push that changed no
+# file: the lock's hashes still decide what lands in the venv, and nothing
+# reviewed decides which uv reads them. `lint-versions` checks that the action
+# still asks this file for the version, so a bump is a line here rather than a
+# release the runner picked.
 RUFF_VERSION := 0.16.4
 YAMLLINT_VERSION := 1.38.0
 SHELLCHECK_VERSION := 0.12.0
+UV_VERSION := 0.13.12
 
 # The default target is the build, so a bare `make` in a fresh clone is the
 # first thing in the README and it has to do what the README says.
@@ -219,6 +229,7 @@ help:
 	  'sha256-of FILE=<path> the sha256 of one file, through the command checksums wrote with' \
 	  'required-zig-version  the zig version build.zig.zon declares' \
 	  'required-shellcheck-version  the shellcheck version setup-linters installs' \
+	  'required-uv-version   the uv version setup-linters installs' \
 	  'clean                 remove zig-out, .zig-cache, dist and the Harbor musl binary'
 
 # The version build.zig.zon declares. ci.yml and release.yml both refuse a
@@ -242,6 +253,13 @@ required-zig-version:
 # not name.
 required-shellcheck-version:
 	@printf '%s\n' '$(SHELLCHECK_VERSION)'
+
+# The uv setup-linters installs the hashed linters with. Read through here for
+# the reason `required-shellcheck-version` above exists: the action asks for the
+# version this file names rather than carrying a second spelling of it, so a
+# bump is one line, and `lint-versions` refuses an action that stopped asking.
+required-uv-version:
+	@printf '%s\n' '$(UV_VERSION)'
 
 # The published targets, one per line. ci.yml's reproducibility step builds
 # every one of them and a `sed` over this file is a second spelling of the list
