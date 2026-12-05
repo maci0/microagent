@@ -254,7 +254,7 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         net.note(io, arena, "microagent: the working directory could not be read ({s}), so no session log is kept under {s}\n", .{ @errorName(err), shown });
         return null;
     };
-    const cwd = recordCwd(arena, env, resolved);
+    const cwd = recordCwd(io, arena, env, resolved);
     ensureDir(io, arena, session_dir, "microagent: the session directory {s} could not be created ({s}); the rest of this run is not recorded\n") catch {
         return null;
     };
@@ -303,9 +303,9 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
 /// when the home is a whole path prefix of the directory, and a directory
 /// equal to the home is the marker rather than a `.` a reader would have to
 /// recognize.
-fn recordCwd(arena: std.mem.Allocator, env: *const std.process.Environ.Map, resolved: []const u8) []const u8 {
+fn recordCwd(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, resolved: []const u8) []const u8 {
     const home = net.homeDir(env) orelse return resolved;
-    const root = net.trimEnvValue(home);
+    const root = homeSpelling(io, arena, net.trimEnvValue(home));
     if (root.len == 0 or !std.fs.path.isAbsolute(root)) return resolved;
     if (std.mem.eql(u8, resolved, root)) return home_marker;
     // Check the prefix before slicing: shorter and unrelated paths are outside the home.
@@ -315,8 +315,26 @@ fn recordCwd(arena: std.mem.Allocator, env: *const std.process.Environ.Map, reso
     return arena.print("{s}{s}{s}", .{ home_marker, std.fs.path.sep_str, tail[1..] }) catch resolved;
 }
 
+/// `home` as the filesystem spells the directory, or the value itself when no
+/// directory holds it.
+///
+/// One directory has one spelling on the machine and more than one in Unicode:
+/// a filesystem that normalizes names (APFS) resolves the NFC and the NFD
+/// spelling of one name to the same directory and answers the stored spelling
+/// to a lookup in either. `HOME` is set from the account record, so it can hold
+/// the NFC name while `getcwd` reports the NFD one of the same directory;
+/// compared byte for byte the two are different paths, and the whole path,
+/// account name and all, went into the record. `resolved` is a `realpath`
+/// already, so the resolved spelling of the home is the one that cuts.
+fn homeSpelling(io: Io, arena: std.mem.Allocator, home: []const u8) []const u8 {
+    if (!std.fs.path.isAbsolute(home)) return home;
+    const real = std.Io.Dir.cwd().realPathFileAlloc(io, home, arena) catch return home;
+    if (real.len > 1 and real[real.len - 1] == std.fs.path.sep) return real[0 .. real.len - 1];
+    return real;
+}
+
 /// The marker a `cwd` carries in front of the part under the home, so a reader
-/// tells a home-relative directory from an absolute one. Not a path: no
+/// tells a home-relative directory from an absolute one. It is not a path: no
 /// directory is named this, and a reader that resolved it would find nothing.
 const home_marker = "~";
 
@@ -334,20 +352,20 @@ test "a record's cwd is the part of the working directory under the home" {
     // record, while the directory still reads as the one the run worked in.
     try std.testing.expectEqualStrings(
         "~" ++ sep ++ "Desktop" ++ sep ++ "Projects" ++ sep ++ "microagent",
-        recordCwd(arena, &env, "/home/alice/Desktop/Projects/microagent"),
+        recordCwd(std.testing.io, arena, &env, "/home/alice/Desktop/Projects/microagent"),
     );
-    try std.testing.expectEqualStrings("~", recordCwd(arena, &env, "/home/alice"));
-    try std.testing.expectEqualStrings("~" ++ sep ++ "a", recordCwd(arena, &env, "/home/alice/a"));
+    try std.testing.expectEqualStrings("~", recordCwd(std.testing.io, arena, &env, "/home/alice"));
+    try std.testing.expectEqualStrings("~" ++ sep ++ "a", recordCwd(std.testing.io, arena, &env, "/home/alice/a"));
 
     // A home an image or a wrapper spells with a trailing separator is the
     // same directory, and the record has to read the same way: the separator
     // is not part of the home, so it is taken off before the cut rather than
     // leaving `/home/alice/a` whole with the account name in it.
     try env.put("HOME", "/home/alice/");
-    try std.testing.expectEqualStrings("~" ++ sep ++ "Desktop" ++ sep ++ "microagent", recordCwd(arena, &env, "/home/alice/Desktop/microagent"));
-    try std.testing.expectEqualStrings("~", recordCwd(arena, &env, "/home/alice"));
+    try std.testing.expectEqualStrings("~" ++ sep ++ "Desktop" ++ sep ++ "microagent", recordCwd(std.testing.io, arena, &env, "/home/alice/Desktop/microagent"));
+    try std.testing.expectEqualStrings("~", recordCwd(std.testing.io, arena, &env, "/home/alice"));
     try env.put("HOME", "/home/alice//");
-    try std.testing.expectEqualStrings("~" ++ sep ++ "a", recordCwd(arena, &env, "/home/alice/a"));
+    try std.testing.expectEqualStrings("~" ++ sep ++ "a", recordCwd(std.testing.io, arena, &env, "/home/alice/a"));
 
     // The home the rest of this test uses, restored: the cases below are about
     // a boundary the cut does or does not have, not about a separator on the
@@ -356,42 +374,72 @@ test "a record's cwd is the part of the working directory under the home" {
 
     // A sibling whose name merely starts with the home's is not under it, and
     // cutting it would write `/home/alice2/secret` as `~2/secret`.
-    try std.testing.expectEqualStrings("/home/alice2/secret", recordCwd(arena, &env, "/home/alice2/secret"));
+    try std.testing.expectEqualStrings("/home/alice2/secret", recordCwd(std.testing.io, arena, &env, "/home/alice2/secret"));
     // Outside the home the whole path is kept: a benchmark container runs in
     // `/workspace/repo`, and dropping the prefix would leave one directory for
     // every trial in it.
-    try std.testing.expectEqualStrings("/workspace/repo", recordCwd(arena, &env, "/workspace/repo"));
-    try std.testing.expectEqualStrings("/tmp", recordCwd(arena, &env, "/tmp"));
-    try std.testing.expectEqualStrings("/var/qwerty/data", recordCwd(arena, &env, "/var/qwerty/data"));
+    try std.testing.expectEqualStrings("/workspace/repo", recordCwd(std.testing.io, arena, &env, "/workspace/repo"));
+    try std.testing.expectEqualStrings("/tmp", recordCwd(std.testing.io, arena, &env, "/tmp"));
+    try std.testing.expectEqualStrings("/var/qwerty/data", recordCwd(std.testing.io, arena, &env, "/var/qwerty/data"));
 
     // No home to cut against leaves the path as it is, and so does a home that
     // is not an absolute path: neither is a prefix of the directory, so
     // nothing is cut that was not a boundary.
     var bare: std.process.Environ.Map = .init(std.testing.allocator);
     defer bare.deinit();
-    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(arena, &bare, "/home/alice/x"));
+    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(std.testing.io, arena, &bare, "/home/alice/x"));
     try env.put("HOME", "relative");
-    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(arena, &env, "/home/alice/x"));
+    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(std.testing.io, arena, &env, "/home/alice/x"));
     try env.put("HOME", "  ");
-    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(arena, &env, "/home/alice/x"));
+    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(std.testing.io, arena, &env, "/home/alice/x"));
 
     // A directory shorter than the home, and one sharing a leading component
     // but not the whole prefix. Both used to slice past the end of the
     // directory and abort the run before its first request.
     try env.put("HOME", "/home/alice/long/home/path");
-    try std.testing.expectEqualStrings("/home/alice/src", recordCwd(arena, &env, "/home/alice/src"));
+    try std.testing.expectEqualStrings("/home/alice/src", recordCwd(std.testing.io, arena, &env, "/home/alice/src"));
     try env.put("HOME", "/workspace/repository");
-    try std.testing.expectEqualStrings("/workspace/src", recordCwd(arena, &env, "/workspace/src"));
-    try std.testing.expectEqualStrings("/workspace", recordCwd(arena, &env, "/workspace"));
+    try std.testing.expectEqualStrings("/workspace/src", recordCwd(std.testing.io, arena, &env, "/workspace/src"));
+    try std.testing.expectEqualStrings("/workspace", recordCwd(std.testing.io, arena, &env, "/workspace"));
     // Still under the home on a real boundary, with the home merely longer
     // than the directory that replaced its tail.
     try std.testing.expectEqualStrings(
         "~" ++ sep ++ "src",
-        recordCwd(arena, &env, "/workspace/repository/src"),
+        recordCwd(std.testing.io, arena, &env, "/workspace/repository/src"),
     );
 }
 
-/// The stamp a run's log is named from, from a clock reading in nanoseconds. A
+test "a home spelled in the other normalization still cuts the record" {
+    var f = try StoreFixture.init(std.testing.allocator);
+    defer f.deinit();
+    const io = f.io();
+    const arena = f.arena();
+    const base = try f.path();
+
+    // One directory, two spellings: the kernel reports the one the directory
+    // was made with, and `HOME` carries the one an account record typed.
+    const nfd = "So\u{308}me";
+    const nfc = "S\u{f6}me";
+    if (std.mem.eql(u8, nfd, nfc)) return;
+    try f.tmp.dir.createDirPath(io, nfd);
+    const made = try std.fs.path.join(arena, &.{ base, nfd });
+    const kernel = std.Io.Dir.cwd().realPathFileAlloc(io, made, arena) catch return;
+    // A filesystem that stores one spelling cannot show the mismatch.
+    if (!std.mem.endsWith(u8, kernel, nfd)) return;
+    const typed = try std.fs.path.join(arena, &.{ base, nfc });
+
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", typed);
+
+    // `resolved` is what `getcwd` reports, the stored spelling; the home the
+    // environment names is the other spelling of the same directory. Kept
+    // whole, the record carries the account name it was written to hide.
+    const resolved = try std.fs.path.join(arena, &.{ kernel, "project" });
+    try std.testing.expectEqualStrings("~" ++ std.fs.path.sep_str ++ "project", recordCwd(io, arena, &env, resolved));
+}
+
+/// The stamp a run's log takes its name from, a clock reading in nanoseconds. A
 /// clock set before 1970 reads negative, and a name that begins with `-` is one
 /// `logName` refuses to parse, so the log would be written and never pruned.
 /// Zero sorts as the oldest name, which is the order a stamp saying nothing

@@ -165,7 +165,6 @@ pub fn isPathWritable(io: Io, arena: std.mem.Allocator, path: []const u8, writab
     if (writable_roots.len == 0) return true;
     if (std.mem.trim(u8, path, " \t\r\n").len == 0) return false;
     const absolute = if (std.fs.path.isAbsolute(path)) path else std.fs.path.join(arena, &.{ writable_roots[0], path }) catch return false;
-    const abs_path = std.fs.path.resolve(arena, &.{absolute}) catch return false;
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
@@ -173,12 +172,16 @@ pub fn isPathWritable(io: Io, arena: std.mem.Allocator, path: []const u8, writab
     // remain in the result, including a dangling link's destination.
     const real = net.resolveEveryComponent(io, std.Io.Dir.cwd(), absolute, &name_buf, &cur_buf, &next_buf) catch return false;
 
-    // Require both the named location and the actual destination to be inside
-    // the roots, including destinations that do not exist yet.
-    if (!withinAnyRoot(real, writable_roots)) return false;
+    // The destination has to be inside the roots: where it lands once links are
+    // followed, and the deepest part of it that already exists. That deepest
+    // part is compared in the spelling the filesystem reports rather than the
+    // one the caller typed, because a filesystem that normalizes names (APFS)
+    // resolves the NFC and the NFD spelling of one directory to the same bytes,
+    // so a byte prefix test on the typed spelling refused a path the kernel
+    // would open. The part that does not exist yet is under that ancestor, so
+    // the ancestor being inside puts it inside too.
     const existing = resolvedPrefix(io, arena, real) orelse return false;
-    if (!withinAnyRoot(existing, writable_roots)) return false;
-    return withinAnyRoot(abs_path, writable_roots);
+    return withinAnyRoot(existing, writable_roots);
 }
 
 /// Whether `path` is under any of `writable_roots`, reading a root as covering a whole path
@@ -192,7 +195,10 @@ fn withinAnyRoot(path: []const u8, writable_roots: []const []const u8) bool {
 }
 
 /// The deepest existing ancestor must itself be granted: a missing configured
-/// root does not grant its parent, where creating that root would write.
+/// root does not grant its parent, where creating that root would write. The
+/// answer is in the spelling the filesystem reports, not the one `path` was
+/// written in, which is what lets a path spelled in the other Unicode
+/// normalization of a directory name be judged by the directory it names.
 fn resolvedPrefix(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
     var probe = path;
     while (true) {
@@ -957,4 +963,34 @@ test "sandbox checks follow links before parent components and missing leaves" {
     try std.testing.expect(!isPathWritable(io, arena, try std.fs.path.join(arena, &.{ allowed, "spaced " }), roots));
     try std.testing.expect(!isPathWritable(io, arena, outside, roots));
     try std.testing.expect(isPathWritable(io, arena, try std.fs.path.join(arena, &.{ allowed, "new", "file.txt" }), roots));
+}
+
+test "a path spelled in the other normalization is inside the root" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    // One directory, two Unicode spellings of one name. The kernel reports the
+    // one it stored and resolves the other to it, which is what macOS does for
+    // every name carrying a diacritic.
+    const nfd = "So\u{308}me";
+    const nfc = "S\u{f6}me";
+    if (std.mem.eql(u8, nfd, nfc)) return;
+    try tmp.dir.createDirPath(io, nfd);
+    const made = try std.fs.path.join(arena, &.{ base, nfd });
+    const stored = std.Io.Dir.cwd().realPathFileAlloc(io, made, arena) catch return;
+    // A filesystem that keeps one spelling cannot show the mismatch.
+    if (!std.mem.endsWith(u8, stored, nfd)) return;
+    const writable_roots = [_][]const u8{stored};
+
+    // The path a user or a model typed, in the spelling the directory was
+    // never stored under: the filesystem opens it, so the check must too.
+    const typed = try std.fs.path.join(arena, &.{ base, nfc, "out.txt" });
+    try std.testing.expect(isPathWritable(io, arena, typed, &writable_roots));
 }

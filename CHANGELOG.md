@@ -34,6 +34,18 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   version the page names, and refuses a version heading with no date. A release bump that moved
   the version and left the date behind used to install a page dated to the previous release.
 
+### Fixed
+
+- A path whose name the filesystem stores in one Unicode normalization is writable through the
+  other spelling again. `isPathWritable` compared the path as it was spelled against the roots, so
+  on APFS a `write` under a directory created with a decomposed `ö` was refused as outside the
+  sandbox when the path carried the precomposed character, although the kernel opens that same
+  directory. The check now compares the deepest existing ancestor in the spelling `realpath`
+  reports, which is the spelling the root carries, and the part that does not exist yet is under
+  it. The `cwd` of a session record cuts the home the same way: a `HOME` holding the precomposed
+  spelling of a directory `getcwd` reports decomposed used to leave the whole path, account name
+  included, in every record written from under it.
+
 ## [0.31.0] - 2026-12-05
 
 ### Added
