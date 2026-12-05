@@ -2773,6 +2773,119 @@ test "a provider's model list is read for valid ids, once each, sorted" {
     try std.testing.expectEqual(@as(usize, 0), (try parseModelIds(arena, long)).len);
 }
 
+// The `GET /models` answer is a JSON document written by whatever endpoint the
+// base url names, and it is the one provider body parsed outside the stream
+// this run folds a turn from: the ids it carries become the model selector an
+// ACP client chooses among. The two things it has to keep doing are the unit
+// test above, so this harness holds the fuzzer's bytes to the property rather
+// than to the examples: an answer this reader accepts names at most the cap,
+// once each, in a spelling a request can carry, and every id survives the
+// escaper the selector is written with. The corpus is the shapes such an
+// endpoint really sends and the ones that walk the edges of the reader: an
+// empty list, a list with metadata beside the id, a repeat, ids out of order,
+// each way an entry can fail to name a model, a top level that is not the
+// object the schema promises, a document cut mid-token, bytes that are not
+// text, the depth the scan bounds, a name at the byte cap and one past it, and
+// an answer with more entries than the selector takes, all naming one model.
+// `std.testing.fuzz` runs this corpus on every `zig build test`, and through
+// the fuzzer's mutations when the test binary is built in fuzz mode.
+const model_list_corpus = [_][]const u8{
+    "",
+    " ",
+    "null",
+    "[]",
+    "{}",
+    "{\"data\":[]}",
+    "{\"object\":\"list\",\"data\":[]}",
+    "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o\",\"object\":\"model\",\"created\":1,\"owned_by\":\"openai\"}]}",
+    "{\"data\":[{\"id\":\"z\"},{\"id\":\"a\"},{\"id\":\"m\"}]}",
+    "{\"data\":[{\"id\":\"a/b\"},{\"id\":\"a/b\"},{\"id\":\"a/b\"}]}",
+    "{\"data\":[{\"id\":\"\"}]}",
+    "{\"data\":[{\"id\":\" \"}]}",
+    "{\"data\":[{\"id\":7}]}",
+    "{\"data\":[{\"id\":null}]}",
+    "{\"data\":[{\"id\":true}]}",
+    "{\"data\":[{\"id\":[\"a\"]}]}",
+    "{\"data\":[{\"id\":{\"name\":\"a\"}}]}",
+    "{\"data\":[{\"id\":\"has space\"},{\"id\":\"tab\\there\"},{\"id\":\"new\\nline\"}]}",
+    "{\"data\":[{\"id\":\"nvidia/nemotron:free\"},{\"id\":\"grok/grok-4.7\"}]}",
+    "{\"data\":[{\"id\":\"caf\\u00e9\"},{\"id\":\"\\ud83d\\ude80\"}]}",
+    "{\"data\":[{\"id\":\"a\\u0000b\"}]}",
+    "{\"data\":[\"bare\",7,null,[],{}]}",
+    "{\"data\":[{\"name\":\"no id\"},{\"id\":\"only-id\"}]}",
+    "{\"data\":{\"id\":\"not an array\"}}",
+    "{\"data\":[{\"id\":\"a\"}],\"data\":[{\"id\":\"b\"}]}",
+    "{\"id\":\"a\"}",
+    "{\"data\":",
+    "{\"data\":[",
+    "{\"data\":[{\"id\":\"cut",
+    "{\"data\":[{\"id\":\"a\"}]",
+    "not json",
+    "\xff\xfe\x00",
+    "{\"data\":[{\"id\":\"a\"}]}\x00",
+    &chat_mod.repeat(max_models_json_depth + 2, "[").*,
+    "{\"data\":[" ++ chat_mod.repeat(max_models_json_depth + 2, "[").*,
+    "{\"data\":[{\"id\":\"" ++ chat_mod.repeat(max_model_id_bytes, "x").* ++ "\"}]}",
+    "{\"data\":[{\"id\":\"" ++ chat_mod.repeat(max_model_id_bytes + 1, "x").* ++ "\"}]}",
+    chat_mod.repeat(max_discovered_models + 8, "{\"id\":\"m\"},").* ++ "{}]}",
+};
+
+test "a fuzzed model list offers only ids a request can carry, once each" {
+    try std.testing.fuzz({}, fuzzModelList, .{ .corpus = &model_list_corpus });
+
+    // The corpus has to reach an accepted list, or every property above is held
+    // against nothing: one answer names two models, and the order they come
+    // back in is the selector's.
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const ids = try parseModelIds(state.allocator(), "{\"data\":[{\"id\":\"b\"},{\"id\":\"a\"}]}");
+    try std.testing.expectEqual(@as(usize, 2), ids.len);
+}
+
+fn fuzzModelList(_: void, smith: *std.testing.Smith) !void {
+    const gpa = std.testing.allocator;
+    var scratch: [8 * 1024]u8 = undefined;
+    const body: []const u8 = if (smith.in) |seed| seed else scratch[0..smith.slice(&scratch)];
+
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // An answer this reader refuses is the case discovery already has a path
+    // for: the configured list stands and the run says the answer was not one.
+    // What the harness holds is the answers it accepts.
+    const ids = parseModelIds(arena, body) catch return;
+
+    // The cap is the selector's, not the answer's: an endpoint naming a
+    // hundred thousand models must not spend the run's memory on names nobody
+    // will choose.
+    try std.testing.expect(ids.len <= max_discovered_models);
+
+    // Every id is one a request can name and is named once. Sorted and
+    // strictly ascending is that same claim, and it is what the selector is
+    // built from, so a repeat left in the list would offer one model twice.
+    var previous: ?[]const u8 = null;
+    for (ids) |id| {
+        try std.testing.expect(validModelId(id));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(id));
+        for (id) |c| try std.testing.expect(c > ' ' and c <= '~');
+        if (previous) |p| try std.testing.expect(std.mem.lessThan(u8, p, id));
+        previous = id;
+    }
+
+    // A discovered id reaches an ACP client as a JSON string in the model
+    // list, so it goes through the request body's own escaper and has to come
+    // back as itself. A writer and a reader that disagree about one id is a
+    // selector naming a model no turn can ask for.
+    for (ids) |id| {
+        var quoted: std.Io.Writer.Allocating = .init(arena);
+        try chat_mod.writeJsonString(&quoted.writer, id);
+        const read = std.json.parseFromSliceLeaky(std.json.Value, arena, quoted.written(), .{}) catch return error.TestUnexpectedResult;
+        if (read != .string) return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(id, read.string);
+    }
+}
+
 /// The list an ACP session may switch among once discovery answered: the
 /// configured list (or `model` alone) in its own order, then each discovered
 /// id it did not already name.

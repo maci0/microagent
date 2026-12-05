@@ -25,6 +25,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   flattened text, which is never longer than the params could supply) rather than only failing on
   a crash.
 
+- Two more fuzz harnesses over the two parsers that turn outside bytes into a name: the provider's
+  `GET /models` answer, whose ids become the ACP model selector, and the percent-encoded `file://`
+  path an ACP client links, whose escapes are read back into a name the run's own tools open. The
+  first holds an accepted list to the selector it becomes (at most `max_discovered_models` ids, each
+  printable ASCII and named once, and every id round-tripped through the request body's escaper);
+  the second holds the decoder to the spelling a URI sends it in (each escape costs three bytes and
+  comes back as one, and escaping the `%` of what came out decodes to the same bytes), so a dropped
+  or invented byte is a path naming a file nobody linked rather than a silent pass.
+
 - `make check-targets`, run by `make lint`, pins the release asset names three files spell on
   their own: `RELEASE_TARGETS` in the Makefile, the names `microagent update` asks for in
   `src/update.zig`, and the musl binary the Harbor adapter uploads. A rename in one of them used to

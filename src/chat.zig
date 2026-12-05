@@ -1459,6 +1459,98 @@ test "percent escapes read back as the bytes they stand for" {
     try std.testing.expectEqualStrings("/tmp/a", try percentDecode(arena, "/tmp/a"));
 }
 
+// A path arrives percent-encoded over ACP as a `file://` link, and the bytes
+// this reads back are a name the run's own tools then open: an escape it drops
+// names a different file, and a byte it invents names a file nobody linked.
+// The inverse worth asserting on is the spelling such a path would be sent in,
+// so the harness writes the decoded bytes back out with every `%` escaped and
+// holds the decoder to returning them unchanged. `std.testing.fuzz` runs this
+// corpus on every `zig build test`, and through the fuzzer's mutations when the
+// test binary is built in fuzz mode. The corpus is every way a `%` can arrive —
+// one escape, both hex spellings of a value, an escape of an escape, a `%` with
+// one digit or none, digits that are not hex, a tail cut short — beside the
+// bytes a path really holds: a space, a literal `+`, both scripts, NUL, and a
+// byte no text carries.
+const percent_corpus = [_][]const u8{
+    "",
+    "/tmp/a.txt",
+    "%",
+    "%%",
+    "%2",
+    "%25",
+    "%2525",
+    "%2f%2F",
+    "%41%42%43",
+    "%ff%00%0a",
+    "%G1%2",
+    "100%.txt",
+    "a+b.txt",
+    "/tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt",
+    "\u{65e5}\u{8a00}/%e6%97%a5",
+    "/tmp/%%41%",
+    "\x00%\x00",
+    "\xff\xfe",
+    "%FF%fF",
+    "%" ++ repeat(8, "41").*,
+};
+
+test "a fuzzed percent escape reads back as the bytes it stands for" {
+    try std.testing.fuzz({}, fuzzPercentDecode, .{ .corpus = &percent_corpus });
+
+    // The corpus has to reach both halves, or the properties above are held
+    // against neither: a name with nothing to read back, and one whose escapes
+    // are consumed.
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    try std.testing.expectEqualStrings("/tmp/a", try percentDecode(arena, "/tmp/a"));
+    try std.testing.expectEqualStrings("AB", try percentDecode(arena, "%41%42"));
+}
+
+fn fuzzPercentDecode(_: void, smith: *std.testing.Smith) !void {
+    const gpa = std.testing.allocator;
+    var scratch: [8 * 1024]u8 = undefined;
+    const text: []const u8 = if (smith.in) |seed| seed else scratch[0..smith.slice(&scratch)];
+
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const got = try percentDecode(arena, text);
+
+    // Nothing to read back is the text as it arrived: the caller's own name for
+    // a file, not a copy of it that could be a different name.
+    if (std.mem.indexOfScalar(u8, text, '%') == null) {
+        try std.testing.expectEqualStrings(text, got);
+        return;
+    }
+
+    // A decoder never invents bytes: each escape costs three bytes of the input
+    // and comes out as one, and every other byte comes through as itself. The
+    // count is taken here rather than read off the decoder, so a `%48` read as
+    // one byte and a `%G1` read as three cancel out only if both are right.
+    var escapes: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '%' or text.len - i <= 2) continue;
+        _ = std.fmt.charToDigit(text[i + 1], 16) catch continue;
+        _ = std.fmt.charToDigit(text[i + 2], 16) catch continue;
+        escapes += 1;
+        i += 2;
+    }
+    try std.testing.expectEqual(text.len - 2 * escapes, got.len);
+
+    // The spelling a URI carries is the decoder's inverse: escape the `%` this
+    // produced and nothing else, and the same bytes have to come back. A byte
+    // copied from the wrong place, or an escape consumed twice, is a path that
+    // names something the client never linked.
+    var quoted: std.ArrayList(u8) = .empty;
+    for (got) |c| {
+        if (c == '%') try quoted.appendSlice(arena, "%25") else try quoted.append(arena, c);
+    }
+    try std.testing.expectEqualStrings(got, try percentDecode(arena, quoted.items));
+}
+
 test "a quoted value never exceeds its budget" {
     // The budget bounds the bytes that come out, so a line of control
     // characters cannot be four times the length it was given.
