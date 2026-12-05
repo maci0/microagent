@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.32.0] - 2026-12-05
+
 ### Added
 
 - Two more fuzz harnesses over the ACP params a client sends, which splice the fuzzer's raw bytes
@@ -3799,7 +3801,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.31.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.32.0...HEAD
+[0.32.0]: https://github.com/maci0/microagent/compare/v0.31.0...v0.32.0
 [0.31.0]: https://github.com/maci0/microagent/compare/v0.30.0...v0.31.0
 [0.30.0]: https://github.com/maci0/microagent/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/maci0/microagent/compare/v0.28.0...v0.29.0
