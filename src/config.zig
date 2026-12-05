@@ -328,7 +328,7 @@ pub const Sandbox = struct {
 pub const ToolProblem = struct {
     name: []const u8,
     key: []const u8 = "",
-    kind: enum { unknown_tool, bad_value },
+    kind: enum { unknown_tool, bad_value, duplicate_table },
 };
 
 /// Every name `[tools.<name>]` takes, spelled for the message that names them.
@@ -372,7 +372,7 @@ const mcp_header = "[[mcp]]";
 fn namesServer(kind: Problem.Kind) bool {
     return switch (kind) {
         .bad_server, .bad_server_name, .mixed_server, .bad_url, .unusable_server, .duplicate_server, .server_dropped => true,
-        .bad_value, .unknown_key, .list_truncated => false,
+        .bad_value, .unknown_key, .duplicate_table, .list_truncated => false,
     };
 }
 
@@ -393,6 +393,14 @@ pub const Problem = struct {
         /// A key this file does not define: a misspelling until proven
         /// otherwise.
         unknown_key,
+        /// A table the file writes twice. Which of the two tables is in force
+        /// is a property of the order they were pasted in, and the operator
+        /// cannot tell from the file: `enabled = false` in one
+        /// `[tools.<name>]` table and a later table saying `true` is a tool
+        /// they meant to switch off and a run where it is on. A key written
+        /// twice is not this: two lines for one key are read as the last of
+        /// them, as they always have been.
+        duplicate_table,
         /// A `[[mcp]]` table with neither a `command` nor a `url`, which is a
         /// server nothing can start.
         bad_server,
@@ -429,6 +437,16 @@ pub const Problem = struct {
 /// The section the lines after a header belong to.
 const Section = enum { top, sandbox, mcp, tool, model_limits, other };
 
+/// Whether `name` was already declared as a table in this file, recording it
+/// when it was not. `[[mcp]]` is an array of tables and is not asked about
+/// here; a key written twice is not a table written twice, and two lines for
+/// one key stay the last-one-wins the reader has always done.
+fn writtenBefore(list: *std.ArrayList([]const u8), arena: std.mem.Allocator, name: []const u8) bool {
+    for (list.items) |seen| if (std.mem.eql(u8, seen, name)) return true;
+    list.append(arena, name) catch {};
+    return false;
+}
+
 /// Reads the document. Never fails: a document this reader cannot follow
 /// whole is read as far as it can be, and the first line it could not use is
 /// returned as `problem`.
@@ -441,6 +459,14 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     var open_tool: ?ToolTarget = null;
     var limits: std.ArrayList(ModelLimits) = .empty;
     var open_limits: ?*ModelLimits = null;
+    // The tables the file has already declared. A table written twice is two
+    // values for one setting and only the last of them is in force, which is
+    // the shape of a file somebody edited by pasting a new table below the old
+    // one: `enabled = false` in one `[tools.<name>]` table and a later table
+    // saying `true` is a tool they meant to switch off and a run where it is
+    // on. A key is not this. Two lines for one key in one table are read as the
+    // last of them, which is what this reader has always done.
+    var written_tables: std.ArrayList([]const u8) = .empty;
 
     var lines: Lines = .{ .rest = chat.stripBom(text) };
     while (lines.next()) |raw| {
@@ -458,6 +484,22 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
                 continue;
             };
             open_tool = null;
+            // A table declared twice says two things about one setting, and only
+            // the last of them is in force. `[[mcp]]` is an array of tables, so
+            // repeating it is how a file declares a second server, and two
+            // servers with one name are caught where the servers are read; a
+            // `model_limits` table is held to one per model in the same place.
+            if (!header.array and !std.mem.startsWith(u8, header.name, "model_limits")) {
+                if (writtenBefore(&written_tables, arena, header.name)) {
+                    if (std.mem.eql(u8, header.name, "sandbox")) {
+                        config.sandboxRefusal(.{ .key = line, .kind = .duplicate_table });
+                    } else if (std.mem.startsWith(u8, header.name, "tools.") and toolTarget(header.name["tools.".len..]) != null) {
+                        if (config.tool_problem == null) config.tool_problem = .{ .name = header.name["tools.".len..], .kind = .duplicate_table };
+                    } else {
+                        config.note(.{ .key = line, .kind = .duplicate_table });
+                    }
+                }
+            }
             if (std.mem.eql(u8, header.name, "sandbox")) {
                 section = .sandbox;
             } else if (std.mem.startsWith(u8, header.name, "model_limits.") or std.mem.eql(u8, header.name, "model_limits")) {
@@ -2441,6 +2483,56 @@ test "a preset key under a built-in tool table is named, with the table" {
     const typo = parse(arena, "[tools.deepwiki]\ntimeout_s = 9\n");
     try std.testing.expectEqualStrings("timeout_s", typo.problem.?.key);
     try std.testing.expectEqualStrings("deepwiki", typo.problem.?.where);
+}
+
+// A table written twice is two values for one setting, and only the last of
+// them is in force, which is the shape of a file somebody edited by pasting a
+// new table below the old one: `enabled = false` in one `[tools.<name>]` table
+// and a later table saying `true` is a tool they meant to switch off and a run
+// where it is on. The tables that decide what the run may do are held to one per
+// name and stop the run, like a `[sandbox]` line the reader cannot read and a
+// `[tools.<name>]` key it cannot use. A key written twice is not this: two lines
+// for one key in one table stay read as the last of them, and the same key in
+// two different tables is two settings.
+test "a table written twice is named, and the two that decide the run stop it" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const sandbox = parse(arena, "[sandbox]\nenabled = true\n[sandbox]\nenabled = true\n");
+    try std.testing.expectEqualStrings("[sandbox]", sandbox.sandbox_problem.?.key);
+    try std.testing.expect(sandbox.sandbox_problem.?.kind == .duplicate_table);
+
+    const tool = parse(arena, "[tools.git]\nenabled = false\n[tools.git]\nenabled = true\n");
+    try std.testing.expectEqualStrings("git", tool.tool_problem.?.name);
+    try std.testing.expectEqualStrings("", tool.tool_problem.?.key);
+    try std.testing.expect(tool.tool_problem.?.kind == .duplicate_table);
+
+    // A table the run has no rule for keeps the last of the two and says so.
+    const other = parse(arena, "[skills]\n[skills]\n");
+    try std.testing.expect(other.problem.?.kind == .duplicate_table);
+    try std.testing.expectEqualStrings("[skills]", other.problem.?.key);
+
+    // A key written twice in one table is still the last of the two, and the
+    // same key in two tables is two settings: neither is a table twice.
+    const key = parse(arena, "[tools.git]\nenabled = false\nenabled = false\n");
+    try std.testing.expect(key.problem == null and key.tool_problem == null);
+    try std.testing.expect(key.disabled_tools.contains(.git));
+
+    const keys = parse(arena, "[tools.git]\nenabled = false\n[tools.read]\nenabled = false\n");
+    try std.testing.expect(keys.problem == null and keys.tool_problem == null);
+    try std.testing.expect(keys.disabled_tools.contains(.read));
+
+    // A `[[mcp]]` table repeats by design, one per server.
+    const servers = parse(arena, "[[mcp]]\nname = \"s\"\ncommand = \"/bin/echo\"\n[[mcp]]\nname = \"t\"\ncommand = \"/bin/echo\"\n");
+    try std.testing.expect(servers.problem == null);
+    try std.testing.expectEqual(@as(usize, 2), servers.mcp.len);
+
+    // A duplicate `[model_limits."id"]` table is the reader's own problem, with
+    // the message it already had.
+    const limits = parse(arena, "[model_limits.\"vendor/model\"]\ncontext_window = 8\n[model_limits.\"vendor/model\"]\ncontext_window = 9\n");
+    try std.testing.expect(limits.problem == null);
+    try std.testing.expect(limits.model_limits_problem != null);
 }
 // `config.example.toml` is the only template the project ships, and a key
 // renamed or removed leaves it naming something the reader does not have: the

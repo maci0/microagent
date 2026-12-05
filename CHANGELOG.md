@@ -36,6 +36,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- A config table written twice is named on stderr, and a second `[sandbox]` or
+  `[tools.<name>]` table stops the run. The reader kept whichever table came last without a word,
+  so `enabled = false` in one `[tools.<name>]` table and a pasted later table saying `true` left
+  the tool on, and a `[sandbox]` table written twice confined the run by the second one alone. The
+  two tables that decide what the run may do now stop it, like a `[sandbox]` line and a
+  `[tools.<name>]` key the reader cannot use; any other table is passed over with the last one in
+  force and the table named. A key written twice in one table is unchanged: the last line wins.
+  Both files also say what the reader has always done with a table it does not know, which is to
+  pass it over with every key under it, so a misspelled `[sandbx]` left the sandbox off in silence.
+
 - A path whose name the filesystem stores in one Unicode normalization is writable through the
   other spelling again. `isPathWritable` compared the path as it was spelled against the roots, so
   on APFS a `write` under a directory created with a decomposed `ö` was refused as outside the

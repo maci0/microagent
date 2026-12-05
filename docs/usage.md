@@ -473,7 +473,14 @@ value a key does not take, or a key the file format does not define, keeps that 
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
 under another name (`caveman`, `ponytail`, `[style]`, `[commands]`, `command_filter`,
-`sandbox = true`) is reported the same way. Some mistakes stop the run instead, before the first
+`sandbox = true`) is reported the same way. A table written twice is reported too: the two are one
+setting, and only the last of them is in force, which is what pasting a new table below the old one
+leaves behind. A table this build does not know is somebody else's and is passed over with every key
+under it, because a file may carry sections for another tool and a newer config has to stay usable on
+an older binary: the tables this file reads are `[sandbox]`, `[tools.<name>]`, `[[mcp]]` and
+`[model_limits."<model>"]`, so a misspelled *table* name leaves the setting at its default without a
+word, and it is worth checking the table names against this list before wondering why `[sandbx]` did
+nothing. Some mistakes stop the run instead, before the first
 request: a [`[tools.<name>]`](#tool-set) table the run cannot honor, a [`[sandbox]`](#sandbox) line
 it cannot use (the default is a run that is not confined, so a sandbox the file asked for and this
 reader could not honor is not one to start), and the

@@ -7,8 +7,15 @@
 # configured by it, so a copy and a first run's template come to the same thing.
 # Every key is optional: a missing key, a bad value or a named file that is not
 # there keeps the built-in default, and the first line this file gets wrong is
-# named on stderr. The run stops instead on a [tools.<name>] table it cannot
-# honor, a [sandbox] line it cannot use (an unusable `enabled` would leave the
+# named on stderr. Every table is not: a table this build does not know is
+# somebody else's and is passed over with every key under it, since a file may
+# carry sections for another tool and a newer config has to stay usable on an
+# older binary. So a misspelled table name is a setting left at its default in
+# silence, and the tables this file reads are [sandbox], [tools.<name>],
+# [[mcp]] and [model_limits."<model>"]. A table written twice is named, since
+# the two are one setting and only the last is in force. The run stops instead
+# on a [tools.<name>] table it cannot honor, a [sandbox] line it cannot use (an
+# unusable `enabled` would leave the
 # run unconfined while this file says otherwise), a model outside models,
 # invalid model_limits, an invalid reasoning_effort, or a base_url or api_key it
 # refuses. A flag beats its environment variable, which beats this file.

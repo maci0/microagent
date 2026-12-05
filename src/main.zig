@@ -1172,6 +1172,7 @@ fn runConfigError(arena: std.mem.Allocator, loaded: LoadedConfig) ?[]const u8 {
         const key = chat_mod.safeText(arena, problem.key, net.quoted_value_bytes);
         return switch (problem.kind) {
             .unknown_key => arena.print("config {s}: [sandbox] has no key '{s}'; it takes enabled and writable, and a sandbox the run cannot honor does not start", .{ path, key }) catch "config: a [sandbox] key is not one this file has",
+            .duplicate_table => arena.print("config {s}: {s} is declared twice, and one table decides how the run is confined; remove one", .{ path, key }) catch "config: the [sandbox] table is declared twice",
             else => arena.print("config {s}: {s} in [sandbox] is not a value this key takes (enabled is true or false, writable is a list of directories), and a sandbox the run cannot honor does not start", .{ path, key }) catch "config: a [sandbox] value is not usable",
         };
     }
@@ -1196,6 +1197,7 @@ fn toolConfigError(arena: std.mem.Allocator, loaded: LoadedConfig) ?[]const u8 {
         return switch (problem.kind) {
             .unknown_tool => arena.print("config {s}: [tools.{s}] is not a tool; the tools are {s}", .{ path, name, config_mod.tool_names }) catch "config: a [tools] table names no tool",
             .bad_value => arena.print("config {s}: {s} in [tools.{s}] is not a value this key takes", .{ path, key, name }) catch "config: a [tools] value is not usable",
+            .duplicate_table => arena.print("config {s}: [tools.{s}] is declared twice, and one table says what that tool does; remove one", .{ path, name }) catch "config: a [tools] table is declared twice",
         };
     }
     if (loaded.disabled_tools.count() == chat_mod.tools().len)
@@ -3043,6 +3045,7 @@ fn reportConfigProblem(io: Io, arena: std.mem.Allocator, source: ConfigSource, p
             net.note(io, arena, "microagent: config {s}: '{s}' belongs to a remote preset table, and the tool table [tools.{s}] takes no other key; keeping the default\n", .{ configPathText(arena, source), key, chat_mod.safeText(arena, problem.where, net.quoted_value_bytes) }),
         .bad_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' has no command and no url, so it is skipped\n", .{ configPathText(arena, source), key }),
         .bad_server_name => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' is skipped; the name takes letters, digits, dash and underscore and no '__', because it is half of every mcp__<server>__<tool> the model is offered\n", .{ configPathText(arena, source), key }),
+        .duplicate_table => net.note(io, arena, "microagent: config {s}: the table {s} is declared twice, and the last one is the one in force; remove one\n", .{ configPathText(arena, source), key }),
         .mixed_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' names both a command and a url, or an option only the other form takes, so it is skipped; a table is a command server or a url server, and api_key_env, api_key_header and timeout belong to a url server alone\n", .{ configPathText(arena, source), key }),
         .bad_url => net.note(io, arena, "microagent: config {s}: the url of the MCP server '{s}' is not one this run will POST to, so it is skipped; use https, or http on this machine, with no userinfo in the url\n", .{ configPathText(arena, source), key }),
         .unusable_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' carries a value this run cannot use, so it is skipped rather than started without it\n", .{ configPathText(arena, source), key }),
