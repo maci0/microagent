@@ -181,18 +181,20 @@ and the schema must appear before the conversation.
 
 ### Harness prompt overhead
 
-Static request components in bytes, derived from this tree on 2026-11-13
-(no provider call). The default model is `deepseek/deepseek-v4-flash` and `max_tokens` is
-65536:
+Static request components in bytes, re-derived from this tree on 2026-12-05
+(no provider call). The tool-schema row is `tools_json.len`, so re-deriving it is reading that
+constant in `src/main.zig`; the bash tool's description was corrected after the 2026-11-13 table
+and that table's 5,422 bytes no longer described the tree. The default model is
+`deepseek/deepseek-v4-flash` and `max_tokens` is 65536:
 
 | | bytes |
 | --- | --- |
 | system prompt, as the `{"role":"system","content":"..."}` object | 3,784 |
-| the nine tool schemas (`tools_json` in `src/main.zig`) | 5,422 |
+| the nine tool schemas (`tools_json` in `src/main.zig`) | 5,506 |
 | the rest of the body: model, stream flags, `max_tokens`, JSON scaffolding, `]}` | 134 |
-| **static subtotal** | **9,340** |
+| **static subtotal** | **9,424** |
 
-The 9,340-byte subtotal includes all built-ins and the stock system prompt. It excludes skills,
+The 9,424-byte subtotal includes all built-ins and the stock system prompt. It excludes skills,
 MCP tools, `AGENTS.md`, the prompt addendum and optional request fields. A real request also
 includes a working-directory sentence whose size depends on the path. A config written from
 the shipped template supplies a non-empty addendum. These additions precede the conversation
