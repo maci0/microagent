@@ -30,6 +30,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `src/update.zig`, and the musl binary the Harbor adapter uploads. A rename in one of them used to
   pass every gate and leave an update that found no asset, or a benchmark that found no binary.
 
+- `make check-man` compares the man page's `.TH` date with the date `CHANGELOG.md` gives the
+  version the page names, and refuses a version heading with no date. A release bump that moved
+  the version and left the date behind used to install a page dated to the previous release.
+
 ## [0.31.0] - 2026-12-05
 
 ### Added
@@ -90,6 +94,37 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   or the release page unavailable the only recovery was an install from outside. The previous
   file is copied aside, flushed, and its directory entry published before the new binary is
   written, one generation only; config and session logs are untouched either way.
+
+- An ACP `tool_call_update` no longer repeats the call's arguments. `rawInput` travels on the
+  `tool_call` frame that opens the call and is left off the `in_progress`, `completed` and `failed`
+  frames after it, which a client merges into the call it already holds by `toolCallId`. A call is
+  emitted three times, and the arguments of a `write` are the file it writes, so every later status
+  carried a second copy of that text and validated it again. A client that read `rawInput` from a
+  status frame rather than the opening one reads it from the opening one now, and arguments that are
+  not a JSON value are still left out rather than written into the notification.
+
+- An ACP client whose stdin read fails is told so instead of the session ending as though the client
+  had hung up. End of stream is the one way the reader stops without a fault, and a frame past the
+  byte ceiling, a stream that refused the read and a buffer that could not be grown all stopped it
+  the same way: the protocol loop saw the mailbox finish and returned 0, so a client was left with a
+  session that ended and nothing saying why. The failure is reported on stderr now, as
+  `microagent: acp: reading the client's stdin failed (<error>)`.
+
+- A `session/new` that cannot write its reply, and a session start that fails after its MCP servers
+  are connected, no longer leave what they started running. The session was recorded before its
+  reply was built, so a writer that failed kept a session in the map whose id no client was ever
+  told: its MCP child processes and its open log survived the rest of the connection, and a client
+  that retried `session/new` accumulated one per attempt, since `session/close` can only name a
+  session the client knows. A failed reply and a failed start are torn down like every other end of
+  a session now.
+
+- An HTTP MCP call whose deadline does not fit in a whole millisecond count no longer times out the
+  moment it is sent. A `--budget` past `u64` milliseconds (the flag takes seconds, the run holds
+  nanoseconds) made the cast to milliseconds fail, and the failed cast was read as zero, which is
+  what the wait takes for an expiry: every HTTP MCP call answered with an instant timeout and the
+  server was marked dead for the rest of the run. The cast saturates now, so a deadline that far out
+  falls back to the server's own `http.timeout_ms`, while a deadline already behind the reading
+  keeps answering `Timeout` without sending anything.
 
 ### Fixed
 
