@@ -14,6 +14,17 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- Two more fuzz harnesses over the ACP params a client sends, which splice the fuzzer's raw bytes
+  into a `session/new` (the `cwd`, one entry per MCP server with its command line, environment and
+  headers, and the additional directories) and a `session/prompt` (the text, link and resource
+  blocks a prompt is flattened from) instead of building each field from a template. Each holds an
+  accepted shape to what its caller relies on (an absolute directory, a NUL-free argv, URL and
+  name, a header name without a colon or a line break, and every accepted block still in the
+  flattened text, which is never longer than the params could supply) rather than only failing on
+  a crash.
+
 ## [0.31.0] - 2026-12-05
 
 ### Added
