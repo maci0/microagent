@@ -987,6 +987,9 @@ test "a path spelled in the other normalization is inside the root" {
     const stored = std.Io.Dir.cwd().realPathFileAlloc(io, made, arena) catch return;
     // A filesystem that keeps one spelling cannot show the mismatch.
     if (!std.mem.endsWith(u8, stored, nfd)) return;
+    // ext4 and most Linux filesystems compare names byte for byte, so the
+    // other spelling names no directory and there is nothing to resolve.
+    tmp.dir.access(io, nfc, .{}) catch return error.SkipZigTest;
     const writable_roots = [_][]const u8{stored};
 
     // The path a user or a model typed, in the spelling the directory was

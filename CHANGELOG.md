@@ -14,6 +14,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- The unit suite passes on Linux again. The two tests that write a path in the other Unicode
+  normalization of a directory's name assumed the filesystem resolves one spelling to the other,
+  as APFS does; ext4 compares names byte for byte, so the other spelling named no directory and
+  both tests failed there, which kept 0.32.0 from being published. Each now skips when the other
+  spelling does not open the directory, and still runs where it does.
+
 ## [0.32.0] - 2026-12-05
 
 ### Added

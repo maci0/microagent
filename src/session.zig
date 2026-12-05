@@ -426,6 +426,9 @@ test "a home spelled in the other normalization still cuts the record" {
     const kernel = std.Io.Dir.cwd().realPathFileAlloc(io, made, arena) catch return;
     // A filesystem that stores one spelling cannot show the mismatch.
     if (!std.mem.endsWith(u8, kernel, nfd)) return;
+    // ext4 and most Linux filesystems compare names byte for byte, so the
+    // other spelling names no directory and there is nothing to resolve.
+    f.tmp.dir.access(io, nfc, .{}) catch return error.SkipZigTest;
     const typed = try std.fs.path.join(arena, &.{ base, nfc });
 
     var env: std.process.Environ.Map = .init(std.testing.allocator);
