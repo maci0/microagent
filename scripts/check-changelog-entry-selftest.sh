@@ -11,11 +11,16 @@
 # temporary directory the trap removes, with its own git identity, so nothing
 # about the checkout this runs in decides the answer.
 #
-# The cases are the four the gate can give a wrong answer to: a source change
-# with no entry, the same change with an entry, a change to prose alone, and a
-# checkout of the base itself. Each one is the whole of what the script reads,
-# so a later edit that keeps the passing path and drops a failing one goes red
-# here rather than in a review.
+# The cases are the seven the gate can give a wrong answer to: a source change
+# with no entry, the same change with an entry, a change to prose alone, a
+# checkout of the base itself, a change to the config template the binary
+# embeds, a file renamed out of the sources, and a new source file that is not
+# staged yet. Each one is the whole of what the script reads, so a later edit
+# that keeps the passing path and drops a failing one goes red here rather than
+# in a review. The last three are the paths the list of files a release note
+# describes used to be read in a way that could not see: a template that was
+# not in the list, a rename the diff reported under its destination alone, and
+# an untracked file neither the index nor the working tree names in a diff.
 #
 # Every case asks the exit status as well as the words. A refusal is the status
 # a caller acts on, and the message is only what a reader is given beside it: a
@@ -41,6 +46,7 @@ git -C "$work" config user.name test
 git -C "$work" config commit.gpgsign false
 mkdir -p "$work/src" "$work/scripts"
 printf 'const x = 1;\n' >"$work/src/main.zig"
+printf 'key = "a"\n' >"$work/config.example.toml"
 printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n\n- the first\n' >"$work/CHANGELOG.md"
 cp "$gate" "$work/scripts/check-changelog-entry.sh"
 git -C "$work" add -A
@@ -96,4 +102,36 @@ if [ "$status" -ne 0 ] || [ -n "$out" ]; then
 	fail "a change to prose alone was refused (status $status): $out"
 fi
 
-echo "check-changelog-entry-selftest: 4 cases passed"
+# 5. the config template is a build input: build.zig embeds it into the binary
+# and the first run writes it out, so an edit to it reaches a consumer.
+printf 'key = "b"\n' >"$work/config.example.toml"
+run
+if [ "$status" -ne 1 ]; then
+	fail "a change to config.example.toml with no changelog entry exited $status, not 1: $out"
+fi
+printf '%s' "$out" | grep -q 'config.example.toml' ||
+	fail "the refusal did not name the config template that changed: $out"
+git -C "$work" checkout -q -- config.example.toml
+
+# 6. a file renamed out of the sources still names the source path it left.
+mkdir -p "$work/docs"
+git -C "$work" mv src/main.zig docs/main.md
+run
+if [ "$status" -ne 1 ]; then
+	fail "a source file renamed into the prose with no changelog entry exited $status, not 1: $out"
+fi
+printf '%s' "$out" | grep -q 'src/main.zig' ||
+	fail "the refusal named only where the file arrived, not the source path it left: $out"
+git -C "$work" reset -q --hard
+
+# 7. a new source file that is not staged yet is a change like any other.
+printf 'const y = 1;\n' >"$work/src/new.zig"
+run
+if [ "$status" -ne 1 ]; then
+	fail "an untracked source file with no changelog entry exited $status, not 1: $out"
+fi
+printf '%s' "$out" | grep -q 'src/new.zig' ||
+	fail "the refusal did not name the untracked source file: $out"
+rm -f "$work/src/new.zig"
+
+echo "check-changelog-entry-selftest: 7 cases passed"

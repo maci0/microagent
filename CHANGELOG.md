@@ -46,6 +46,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   spelling of a directory `getcwd` reports decomposed used to leave the whole path, account name
   included, in every record written from under it.
 
+- `make check-unreleased` reads every path a release note describes out of the working tree, so a
+  change it exists to ask about no longer passes without an entry. Three did: an edit to
+  `config.example.toml` was in no list, though `build.zig` embeds it into the binary and a first
+  run writes it out; a file `git mv`'d out of `src/` into the prose was read under the destination
+  alone, because the diff detects the rename and names one end of it; and a new source file that
+  is written and not staged yet was in neither half of the comparison, which is the tree a
+  contributor runs `make check` on. The template is in the pathspec list now, the diff is asked
+  with `--no-renames` so a rename names both ends, and untracked files are read over the same
+  pathspecs, the pair the Makefile's file lists are built from.
+
 ## [0.31.0] - 2026-12-05
 
 ### Added

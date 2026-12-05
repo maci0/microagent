@@ -32,10 +32,45 @@ fi
 # The files a release note describes. CHANGELOG.md is excluded because it is the
 # answer, and the prose and the review notes describe the tree rather than a
 # behavior a consumer meets. What is left is the program, the build, the gates
-# and the workflows.
-changed="$(git diff --name-only "$base" -- \
-	src build.zig build.zig.zon Makefile scripts bench integrations .github \
-	ruff.toml .yamllint lint-requirements.in lint-requirements.txt)"
+# and the workflows. config.example.toml is in the list rather than beside the
+# prose: build.zig embeds it into the binary and the first run writes it out, so
+# an edit to the template reaches a consumer the way an edit under src/ does,
+# and a list that left it out is one an edit to it passes with no entry.
+#
+# The list is handed to both commands below as one word-split value, so the two
+# read the same paths: a second spelling is the one a path is added to.
+# because: the pathspec list has to arrive as several words, one per path
+# shellcheck disable=SC2086
+paths='src build.zig build.zig.zon Makefile scripts bench integrations .github
+	ruff.toml .yamllint lint-requirements.in lint-requirements.txt config.example.toml'
+
+# A rename prints the name the file arrived under and not the one it left, so
+# `git mv src/a.zig docs/a.md` reaches this as a documentation path that is not
+# read, and a file leaving the sources passes with no entry. --no-renames is
+# what names both ends.
+#
+# `git diff` reads what git holds, and a file a contributor has written and not
+# staged yet is in neither half of the comparison, so a change made of new
+# files used to pass here with no entry. `--others --exclude-standard` is the
+# untracked half the Makefile's TRACKED list is built from, over these same
+# pathspecs: a new source file is a change before it is staged, which is when
+# `make check` is run.
+# because: the pathspec list has to arrive as several words, one per path
+# shellcheck disable=SC2086
+committed="$(git diff --name-only --no-renames "$base" -- $paths)"
+# because: the pathspec list has to arrive as several words, one per path
+# shellcheck disable=SC2086
+untracked="$(git ls-files --others --exclude-standard -- $paths)"
+
+# Read apart and put together without a pipe, because no pipeline here runs
+# under `set -o pipefail`: a command substitution's status is its pipeline's
+# last command, so a git that failed would be read as an empty list and this
+# would pass a tree it never read.
+changed="$committed"
+if [ -n "$untracked" ]; then
+	changed="$changed
+$untracked"
+fi
 
 if [ -z "$changed" ]; then
 	exit 0
