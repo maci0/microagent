@@ -25,6 +25,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   flattened text, which is never longer than the params could supply) rather than only failing on
   a crash.
 
+- `make check-targets`, run by `make lint`, pins the release asset names three files spell on
+  their own: `RELEASE_TARGETS` in the Makefile, the names `microagent update` asks for in
+  `src/update.zig`, and the musl binary the Harbor adapter uploads. A rename in one of them used to
+  pass every gate and leave an update that found no asset, or a benchmark that found no binary.
+
 ## [0.31.0] - 2026-12-05
 
 ### Added
