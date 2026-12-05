@@ -19,6 +19,7 @@
 //! skill     <- net, chat    named instruction documents and the tool that loads one
 //! mcp       <- tool, net, chat      the MCP servers, over a child's pipes or over HTTP
 //! config    <- mcp, chat    the one config file: the prompt addendum, skills, MCP servers, the tool set
+//! acp       <- mcp, chat    the ACP v1 frames a client sends and the updates an agent sends back
 //! stream    <- chat         folding one provider frame into the response
 //! conversation <- skill, net, chat  the system prompt, the message array and its compaction
 //! clispec   <- net, chat    the CLI Spec document, -o, and the JSON error envelope
@@ -34,6 +35,12 @@
 //! `mcp` sits over `tool` because an MCP server's answer is a tool result under
 //! the same cap and the same note; and `conversation` sits over `skill` because
 //! the system prompt names the skills this run found.
+//!
+//! `acp` is the protocol boundary alone: the wire shapes a client's frames are
+//! read into and an agent's updates are written from, so it is tested with
+//! neither a provider nor a child process. The loop that answers one of its
+//! prompts needs the model, the tools and the MCP servers, so it lives here,
+//! `runAcp` below, rather than in that module.
 
 const std = @import("std");
 const builtin = @import("builtin");
