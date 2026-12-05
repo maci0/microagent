@@ -41,7 +41,13 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
 
 tmp="$(mktemp)"
-trap 'rm -f "$tmp" "$tmp.refs" "$tmp.rewritten"' EXIT
+# A directory beside it for the per-file answers below: a citation list this
+# size asks for the definitions in the same three files hundreds of times, and
+# reading them again for each citation spent most of the gate's runtime on
+# work it had already done. The answers are cached per file for the run.
+defs_dir="$tmp.defs"
+mkdir "$defs_dir"
+trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten"' EXIT
 unfixed=0
 
 # Where each function and constant is defined, per file: the line whose last
@@ -52,17 +58,26 @@ unfixed=0
 # tree spells a name that way. So a line is a definition when it matches one of
 # those and the name is a word on it.
 defs() {
-  awk '
-    match($0, /^[ \t]*(pub )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
-      rest = substr($0, RSTART, RLENGTH)
-      if (match(rest, /[A-Za-z_][A-Za-z0-9_]*[ \t]*$/)) {
-        name = substr(rest, RSTART, RLENGTH)
-        sub(/[ \t]+$/, "", name)
-        if (!(name in seen)) print name, FNR
-        seen[name] = 1
+  # Read once per file per run: the same source answers every citation that
+  # names it, and the list is what the whole run is asked for. The file is
+  # read as it stands at the first citation that names it, which is where a
+  # rewrite above (there is none: this script writes citations, not sources)
+  # would have been a stale answer.
+  cache="$defs_dir/$(printf '%s' "$1" | tr '/.' '__')"
+  if [ ! -f "$cache" ]; then
+    awk '
+      match($0, /^[ \t]*(pub )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
+        rest = substr($0, RSTART, RLENGTH)
+        if (match(rest, /[A-Za-z_][A-Za-z0-9_]*[ \t]*$/)) {
+          name = substr(rest, RSTART, RLENGTH)
+          sub(/[ \t]+$/, "", name)
+          if (!(name in seen)) print name, FNR
+          seen[name] = 1
+        }
       }
-    }
-  ' "$1"
+    ' "$1" > "$cache"
+  fi
+  cat "$cache"
 }
 
 for file in "$@"; do
