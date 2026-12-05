@@ -1324,7 +1324,7 @@ const reserved_provider_headers = [_][]const u8{
 fn providerHeaders(arena: std.mem.Allocator, raw: []const u8) ?[]const [2][]const u8 {
     const pairs = inlineTableOf(arena, raw, mcp_mod.validHeaderName) orelse return null;
     for (pairs, 0..) |pair, i| {
-        for (pair[1]) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return null;
+        if (!mcp_mod.validHeaderValue(pair[1])) return null;
         for (reserved_provider_headers) |name| if (std.ascii.eqlIgnoreCase(pair[0], name)) return null;
         for (pairs[0..i]) |earlier| if (std.ascii.eqlIgnoreCase(pair[0], earlier[0])) return null;
     }

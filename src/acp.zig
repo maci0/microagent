@@ -133,10 +133,15 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
                 for (header_value.array.items) |pair| {
                     const key = try stringField(pair, "name");
                     const value = try stringField(pair, "value");
-                    if (key.len == 0 or std.mem.indexOfScalar(u8, key, ':') != null or
-                        std.mem.indexOfAny(u8, key, "\r\n\x00") != null or
-                        std.mem.indexOfAny(u8, value, "\r\n\x00") != null)
-                        return error.InvalidParams;
+                    // The rule the config file's `headers` table is held to,
+                    // not a looser one: a name is a token and a value carries
+                    // no byte that ends the line. A client is outside this
+                    // program, so a header it writes is input at a boundary,
+                    // and the two spellings of this check had drifted: the
+                    // one here refused the two line endings and let every
+                    // other control byte into a header line that a value read
+                    // out of the config file could never reach.
+                    if (!mcp.validHeaderName(key) or !mcp.validHeaderValue(value)) return error.InvalidParams;
                     try headers.append(allocator, .{ key, value });
                 }
             }
@@ -1432,6 +1437,8 @@ const session_params_corpus = [_][]const u8{
     \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"","headers":[]}]}
     \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X-Key:","value":"v"}]}]}
     \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X-Key","value":"a\r\nHost: b"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X Key","value":"v"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X-Key","value":"a\u001bb"}]}]}
     \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"Content-Type","value":"application/json"},{"name":"X-Extra","value":"1"}]}]}
     \\{"cwd":"/tmp","additionalDirectories":["relative","/tmp/ok"],"mcpServers":[]}
     \\{"cwd":"/tmp","additionalDirectories":"/tmp","mcpServers":[]}

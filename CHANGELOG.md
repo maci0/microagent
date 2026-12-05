@@ -43,6 +43,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   version the page names, and refuses a version heading with no date. A release bump that moved
   the version and left the date behind used to install a page dated to the previous release.
 
+### Changed
+
+- CI installs the `uv` the Makefile names (`UV_VERSION`, read through `make required-uv-version`)
+  instead of the newest release setup-uv finds, and `make lint-versions` refuses a setup-linters
+  action that stops asking the Makefile for it. The lock still decides what lands in the linter
+  venv; the version of the program that reads it no longer changes on a push that changed no file.
+
 ### Fixed
 
 - A config table written twice is named on stderr, and a second `[sandbox]` or
@@ -74,6 +81,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   contributor runs `make check` on. The template is in the pathspec list now, the diff is asked
   with `--no-renames` so a rename names both ends, and untracked files are read over the same
   pathspecs, the pair the Makefile's file lists are built from.
+
+### Security
+
+- An HTTP MCP server an ACP client names in `session/new` is held to the header rule the config
+  file's `headers` table already was. A header name has to be a token (no space or control byte)
+  and a value may carry no control byte but tab, nor DEL. Before, the client's list was refused
+  only for a colon in the name or a CR, LF or NUL in either half, so an escape or other control
+  byte reached the header line this program writes. Both readers now call one pair of checks.
 
 ## [0.31.0] - 2026-12-05
 

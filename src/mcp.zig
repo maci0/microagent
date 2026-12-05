@@ -1661,14 +1661,28 @@ pub fn validEnvName(name: []const u8) bool {
     return true;
 }
 
-/// Whether text is an HTTP header field name: a token, which holds no colon,
-/// space or control character a header line could be split on.
+/// Whether text is an HTTP header field name: a token, holding no colon, no
+/// space and no control character a header line could be split on.
 pub fn validHeaderName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name_bytes) return false;
     for (name) |c| {
         const ok = std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
         if (!ok) return false;
     }
+    return true;
+}
+
+/// Whether text can be an HTTP header field value: no byte that would end the
+/// line it is written into, and no DEL. Tab is the one control a value may
+/// carry, and it is allowed for that reason.
+///
+/// This and the name rule above are the pair every header line this program
+/// writes is held to, so the config file's `headers` table and the header list
+/// an ACP client sends are judged by one rule rather than by two that drift. A
+/// value is bytes from outside either way, and a client is as much outside as
+/// a file is.
+pub fn validHeaderValue(value: []const u8) bool {
+    for (value) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
     return true;
 }
 

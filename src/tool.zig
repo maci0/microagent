@@ -7291,8 +7291,21 @@ fn expectNoProcessSurvived() !void {
     const script = try arena.print("sh -c 'sleep 30 & child=$!; kill -0 \"$child\" && echo \"$child\" > {s}; wait' & exit 0", .{pid_path});
     try std.testing.expectError(error.Timeout, runCapped(io, arena, &.{ "/bin/sh", "-c", script }, 4096, net.durationMs(300), null, null));
 
-    const raw = tmp.dir.readFileAlloc(io, pid_name, arena, .limited(64)) catch return error.GrandchildNotReported;
-    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10);
+    // The report is waited for rather than read once. The deadline can pass
+    // before the nested shell has started the grandchild it reports, and a
+    // single read then turned a host that was merely slow to fork into a
+    // failure the code did not cause: the file arrives a moment after the call
+    // has returned. An empty file is the same case one step later, a name
+    // created and not yet written. Only a window that ends with nothing
+    // readable is the case the test cannot observe, and that is still an
+    // error rather than a pass.
+    var waited: usize = 0;
+    const pid = while (true) : (waited += 1) {
+        const raw = tmp.dir.readFileAlloc(io, pid_name, arena, .limited(64)) catch "";
+        if (std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10)) |reported| break reported else |_| {}
+        if (waited >= 200) return error.GrandchildNotReported;
+        try io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake);
+    };
     // The shell only reports a child it has checked is alive. It may already
     // have been killed and reaped when runCapped returns.
     // The kill is delivered asynchronously and the orphan is reaped by init
