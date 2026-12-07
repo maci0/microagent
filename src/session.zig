@@ -705,9 +705,15 @@ pub fn close(io: Io, session: *?Session) void {
 /// reading of another is the difference between two unrelated origins, so the
 /// clock the caller took its stamp on is the clock this subtracts it from.
 pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
-    const delta = Io.Timestamp.now(io, clock).nanoseconds - since;
+    // Saturating subtraction, so a stamp at the bottom of the clock's range
+    // against a reading at the top saturates rather than trapping a checked
+    // build on an overflow the release build wraps. The millisecond count is
+    // then clamped the same way: a gap of 2^95 nanoseconds is past every
+    // `u64` millisecond, and a record carrying the largest elapsed time is
+    // worth more than a trap on the line that was about to record it.
+    const delta = Io.Timestamp.now(io, clock).nanoseconds -| since;
     if (delta <= 0) return 0;
-    return @intCast(@divTrunc(delta, std.time.ns_per_ms));
+    return std.math.lossyCast(u64, @divTrunc(delta, std.time.ns_per_ms));
 }
 
 /// One record per response, into the log this run opened.

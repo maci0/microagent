@@ -1666,7 +1666,11 @@ fn temperature(buf: []u8, from: []const u8, value: []const u8, out: *?f64) ?[]co
     const n = std.fmt.parseFloat(f64, v) catch
         return temperatureMessage(buf, from, value);
     if (!(n >= min_temperature and n <= max_temperature)) return temperatureMessage(buf, from, value);
-    out.* = n;
+    // `-0` reaches here: it is in range, and it is also a spelling of zero no
+    // provider has to read as the greedy decode the range promises. Stored as
+    // positive zero, it is written `0`, and the two spellings of the one value
+    // cannot diverge on the wire.
+    out.* = n + 0;
     return null;
 }
 
@@ -2985,7 +2989,7 @@ fn traceConfig(
         if (opts.budget_s) |b| arena.print("{d}", .{b}) catch "?" else "unset",
         if (opts.max_spend_tokens) |m| arena.print("{d}", .{m}) catch "?" else "unset",
         chat_mod.safeTextAll(arena, opts.reasoning_effort orelse "unset"),
-        chat_mod.safeTextAll(arena, if (opts.temperature) |t| arena.print("{d:.6}", .{t}) catch "?" else "unset"),
+        chat_mod.safeTextAll(arena, if (opts.temperature) |t| arena.print("{d}", .{t}) catch "?" else "unset"),
         chat_mod.safeTextAll(arena, if (opts.ca_bundle.len == 0) "unset" else opts.ca_bundle),
         chat_mod.safeTextAll(arena, if (opts.session_dir.len == 0) "off" else opts.session_dir),
         chat_mod.safeTextAll(arena, loaded.source orelse "none"),
@@ -4046,9 +4050,12 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
             try w.writeAll("}");
         }
     }
-    // Six decimals, so the field is a JSON number on every value the parser
-    // accepts rather than a spelling some of them would reach as `1e0`.
-    if (opts.temperature) |t| try w.print(",\"temperature\":{d:.6}", .{t});
+    // The value as parsed, at the precision it was given: a fixed six decimals
+    // rounds `1.9999999` up to the out-of-range `2.000000` and `0.0000004` down
+    // to a zero the operator did not ask for, and either is a number the run
+    // checks one way and the provider reads another. `{d}` spells `0` as `0`,
+    // which is a JSON number on every spelling the parser accepts.
+    if (opts.temperature) |t| try w.print(",\"temperature\":{d}", .{t});
     try w.writeAll(",\"messages\":");
     return jb.items();
 }
@@ -7467,8 +7474,9 @@ test "reasoning effort is only sent when asked for" {
 
 // A run that sends no sampling field is a run whose answers the provider
 // varies on its own, and a run that sends one has to send a JSON number the
-// provider reads back as the number it was given: `0` is written `0.000000`,
-// which is the same value and is spelled the same way on every machine.
+// provider reads back as the number it was given: `0` is written `0`, and a
+// value past six decimals is written as given rather than rounded to a value
+// the range check already refused or erased to one nobody asked for.
 test "the sampling field is sent only when asked for, and as a JSON number" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -7482,10 +7490,17 @@ test "the sampling field is sent only when asked for, and as a JSON number" {
 
     const greedy: Options = .{ .model = "m", .temperature = 0 };
     const body = try buildBody(gpa, greedy, msgs.items);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":0.000000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":-0") == null);
 
     const half: Options = .{ .model = "m", .temperature = 0.5 };
-    try std.testing.expect(std.mem.indexOf(u8, try buildBody(gpa, half, msgs.items), "\"temperature\":0.500000") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try buildBody(gpa, half, msgs.items), "\"temperature\":0.5") != null);
+    // A value the six-decimal spelling would round out of range or to zero
+    // keeps the digits it was given.
+    const near_top: Options = .{ .model = "m", .temperature = 1.9999999 };
+    try std.testing.expect(std.mem.indexOf(u8, try buildBody(gpa, near_top, msgs.items), "\"temperature\":1.9999999") != null);
+    const near_zero: Options = .{ .model = "m", .temperature = 0.0000004 };
+    try std.testing.expect(std.mem.indexOf(u8, try buildBody(gpa, near_zero, msgs.items), "\"temperature\":0.0000004") != null);
 
     // A provider that refuses the field answers 400 for the whole request, so
     // the retry is keyed on a run that sent one.
@@ -7504,6 +7519,11 @@ test "a temperature is a number in range, or a message naming both" {
     try std.testing.expectEqual(@as(?f64, 1.5), out.?);
     try std.testing.expect(temperature(&buf, "--temperature", "2", &out) == null);
     try std.testing.expectEqual(@as(?f64, 2), out.?);
+    // `-0` is in range and is zero, and it is stored as positive zero so the
+    // wire never carries a signed spelling of the greedy decode.
+    try std.testing.expect(temperature(&buf, "--temperature", "-0", &out) == null);
+    try std.testing.expectEqual(@as(?f64, 0), out);
+    try std.testing.expect(!std.math.signbit(out.?));
 
     // The two a provider would answer 400 for, and `nan`, which no comparison
     // is true of and so fails the same range check the out-of-range values do.

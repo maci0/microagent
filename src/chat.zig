@@ -554,7 +554,13 @@ pub fn countArg(v: ?std.json.Value) ?u64 {
     const value = v orelse return null;
     return switch (value) {
         .integer => |n| if (n > 0) @intCast(n) else 0,
-        .float => |f| std.math.lossyCast(u64, f),
+        // NaN is no count, not a zero one: `lossyCast` answers 0 for it, and a
+        // caller that defaults on null (a git limit) would take that 0 for a
+        // count the model sent and clamp it to one line, where the count it
+        // meant to send was unreadable. Every other float keeps the clamp the
+        // integer arm gives: a negative one and -0.0 are zero, and a large
+        // one saturates.
+        .float => |f| if (std.math.isNan(f)) null else std.math.lossyCast(u64, f),
         .number_string, .string => |s| std.fmt.parseInt(u64, std.mem.trim(u8, s, " \t\r\n"), 10) catch null,
         else => null,
     };
@@ -608,6 +614,8 @@ pub fn maybeNum(v: ?std.json.Value, unparsable: ?*usize) ?u64 {
         // earlier frame billed. The two spellings of a number have to agree or
         // the guard is a guard on half the input: `{"prompt_tokens": -1.0}`
         // parses as a float and reaches this arm rather than the one above.
+        // No other float is absent: -0.0 is zero (`-0.0 >= 0` holds), and NaN
+        // fails the `>= 0` comparison and is absent here as well.
         .float => |f| return if (f >= 0) std.math.lossyCast(u64, f) else null,
         // A declared field the provider omitted parses as JSON `null` rather
         // than as an absent optional, so both are null here. So is a boolean,
@@ -1602,6 +1610,11 @@ test "a count is read from every shape a frame can spell it in" {
         .{ std.json.Value{ .bool = true }, 0 },
     };
     inline for (cases) |c| try std.testing.expectEqual(c[1], num(c[0]));
+    // NaN is no count for the reader that can say so, and the zero `num`
+    // answers for it is the absent answer, not a count of zero: a caller that
+    // defaults on null takes its default rather than clamping to one line.
+    try std.testing.expectEqual(@as(?u64, null), countArg(.{ .float = std.math.nan(f64) }));
+    try std.testing.expectEqual(@as(u64, 0), num(.{ .float = std.math.nan(f64) }));
     // A container is not a count, and neither is it a zero to fold in.
     var items: std.json.Array = .init(std.testing.allocator);
     defer items.deinit();
@@ -1656,6 +1669,9 @@ test "a usage count that is not a count is absent, not zero" {
     // into the total the spend ceiling is checked against.
     try std.testing.expectEqual(@as(?u64, null), maybeNum(.{ .float = -1.0 }, &unparsable));
     try std.testing.expectEqual(@as(?u64, null), maybeNum(.{ .float = -0.5 }, &unparsable));
+    // NaN fails every comparison, so it is absent here too rather than the
+    // zero `lossyCast` would answer for it and fold over an earlier frame.
+    try std.testing.expectEqual(@as(?u64, null), maybeNum(.{ .float = std.math.nan(f64) }, &unparsable));
     try std.testing.expectEqual(@as(usize, 0), unparsable);
     // A non-negative float truncates, the way the integer arm does.
     try std.testing.expectEqual(@as(?u64, 5), maybeNum(.{ .float = 5.9 }, &unparsable));
