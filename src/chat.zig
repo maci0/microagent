@@ -1462,6 +1462,105 @@ fn fuzzSafeText(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expect(std.unicode.utf8ValidateSlice(roomier));
 }
 
+// `clamp` cuts untrusted tool output and streamed text on the way into a
+// request body, so the cut has to stay a prefix, stay inside the budget, and
+// never end inside a code point, on a base stranded from its combining mark,
+// or on a cluster continuation with nothing left to join. The tables above
+// only say which code points those are; the cut arithmetic that walks them
+// back is what a fuzzer has to reach at every byte of every shape, including
+// the invalid sequences the hand-written cases never cut at. `std.testing.fuzz`
+// runs this corpus on every `zig build test`, and through the fuzzer's
+// mutations when the test binary is built in fuzz mode.
+const clamp_corpus = [_][]const u8{
+    "",
+    "a",
+    "plain text cut here",
+    "caf\u{00e9} \u{65e5}\u{8a00}\u{1f600} fin",
+    "cafe\u{0301} n",
+    "\u{0915}\u{093e}\u{0916}",
+    "\u{05d0}\u{05b0}\u{05d0}",
+    "\u{0e01}\u{0e31}\u{0e01}",
+    "\u{1100}\u{1161}\u{11a8}x",
+    "a\r\nb\rc\nd",
+    "x\u{200c}y\u{200d}z",
+    "x\u{fe00}\u{fe0f}y",
+    "\u{1f469}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+    "x\u{1f44d}\u{1f3fd}y",
+    "x\u{2764}\u{fe0f}y",
+    "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}",
+    "a\u{1f1e6}\u{1f1fa}b",
+    "1\u{20e3}\u{0301}x",
+    "\u{0301}ab",
+    "\xc3\xa9",
+    "\xe6\x97\xa5",
+    "\xf0\x9f\x98\x80",
+    "\xc2",
+    "\xe6\x97",
+    "\xf0\x9f",
+    "\xed\xa0\x80",
+    "\xc0\xaf",
+    "\xf8\x88\x80\x80\x80",
+    "\xff\xfe",
+    "\xc3\x28",
+    "ok\xff",
+    "\x80\x80\x80\x80",
+    repeat(8, "a\u{0301}"),
+    repeat(8, "\x1f600"),
+    repeat(16, "\u{200d}"),
+};
+
+test "a fuzzed cut stays a whole prefix inside its budget" {
+    try std.testing.fuzz({}, fuzzClamp, .{ .corpus = &clamp_corpus });
+}
+
+fn fuzzClamp(_: void, smith: *std.testing.Smith) !void {
+    var raw: [4 * 1024]u8 = undefined;
+    const text: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+    // A budget the fuzzer picks, so cuts land inside a code point, inside a
+    // cluster and between them rather than only at whole lengths.
+    var budget_buf: [2]u8 = undefined;
+    const max = smith.slice(&budget_buf);
+    const kept = clamp(text, max);
+
+    // The result is a prefix of the input: the cut only ever gives bytes
+    // back, never invents or reorders them.
+    try std.testing.expect(kept.len <= @min(max, text.len));
+    try std.testing.expect(std.mem.startsWith(u8, text, kept));
+    // A budget at or past the whole text keeps it whole, whatever it holds.
+    if (max >= text.len) try std.testing.expectEqualStrings(text, kept);
+    // Whole text in, whole text out: no cut inside a code point. Invalid
+    // input is kept byte for byte below the budget instead -- `clamp` only
+    // walks back over bytes that are not another character's tail, so a cut
+    // there is a byte cut, and a shorter budget may land inside a sequence
+    // that was never valid text to begin with.
+    if (std.unicode.utf8ValidateSlice(text)) {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+        if (kept.len != 0) {
+            var start = kept.len - 1;
+            while (start > 0 and kept[start] & 0xc0 == 0x80) start -= 1;
+            try std.testing.expect(utf8SequenceLen(kept, start) == kept.len - start);
+        }
+    }
+    // A larger budget only adds: the shorter cut is a prefix of the longer,
+    // so a cut that dropped a base its mark needed, or kept a continuation
+    // whose base it dropped, shows up as the prefix breaking.
+    const roomier = clamp(text, max + 64);
+    try std.testing.expect(roomier.len >= kept.len);
+    try std.testing.expect(std.mem.startsWith(u8, roomier, kept));
+    if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(roomier));
+    // `partialTailLen` answers the same transport question from the other
+    // end: what it holds back is the start of one unfinished character, so
+    // everything before it is whole text and the byte it starts on names a
+    // character longer than what was held.
+    const held = partialTailLen(text);
+    try std.testing.expect(held <= utf8_max_sequence_bytes and held <= text.len);
+    if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(text[0 .. text.len - held]));
+    if (held != 0) {
+        const owed = std.unicode.utf8ByteSequenceLength(text[text.len - held]) catch 0;
+        try std.testing.expect(owed > held);
+    }
+}
+
 test "a cut keeps a base with a non-Latin mark, a jamo vowel and a CRLF whole" {
     // The mark tables were Latin-shaped blocks, so these cuts stranded the
     // base: a Devanagari vowel sign (Mc), a Hebrew point (Mn) and a Thai

@@ -27,6 +27,9 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   body spells under the length and count ceilings, and a refusal to a defect
   an independent scan can find. Both run their corpus on every
   `zig build test`.
+- A fuzz harness for the byte-budget cut (`clamp`) that truncates tool output
+  and streamed text for request bodies, asserting the kept bytes stay a
+  whole-text prefix inside the budget at every corpus cut.
 
 ### Fixed
 
