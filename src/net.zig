@@ -446,6 +446,7 @@ pub fn resolveSymlinkTarget(
 /// write into a note on every record. Anything else is a real failure and the
 /// caller decides whether the write still stands.
 pub fn syncDir(io: Io, dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
+    _ = io;
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
     const parent = std.fs.path.dirname(sub_path) orelse ".";
     const flags: std.posix.O = switch (builtin.target.os.tag) {
@@ -467,7 +468,18 @@ pub fn syncDir(io: Io, dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void
         .ACCES => return error.AccessDenied,
         else => return error.Unexpected,
     }
-    _ = io;
+}
+
+test "syncDir pushes an existing directory and reports a missing one" {
+    // A directory that does not exist is reported, on every platform with a
+    // directory sync. Windows and WASI return before any open, so they are
+    // skipped rather than asserted.
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    var missing: Io.Dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
+    defer missing.close(io);
+    try std.testing.expectError(error.Unexpected, syncDir(io, missing, "no/such/dir/file.txt"));
+    try syncDir(io, std.Io.Dir.cwd(), "src/main.zig");
 }
 
 /// Closes a descriptor this module opened for itself.

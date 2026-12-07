@@ -341,6 +341,28 @@ const Options = struct {
     /// protocol owns stdout in that mode; the JSON-RPC frames are the only
     /// bytes a client reads.
     acp_sink: ?*acp_mod.Sink = null,
+    /// Hex session ids drawn instead of `io.random`'s, one per id this run
+    /// mints. Null draws from the OS as before: these ids route a
+    /// conversation at the provider and name an ACP session to its client,
+    /// so a production run keeps cryptographic randomness. A test or a
+    /// simulated run hands its own slices in and gets ids it can spell in
+    /// advance, so two runs of the same scenario differ nowhere this run
+    /// chose. Exhaustion falls back to `io.random`, which a caller handing
+    /// fewer slices than ids minted would rather hear than a repeated id.
+    id_bytes: ?[]const [16]u8 = null,
+    /// How many of `id_bytes` this run has drawn. Mutable state on the
+    /// options a caller copies per session, so the copy a later session
+    /// starts from carries the cursor forward; see `nextIdBytes`.
+    id_cursor: usize = 0,
+    /// The instant this run's session log is named and stamped from.
+    ///
+    /// Null reads the wall clock, as a production run does. A test or a
+    /// simulated run hands one value in and every record in the log carries
+    /// it, so two runs of the same scenario write the same file name and the
+    /// same `ts` fields instead of differing only where the machine's clock
+    /// moved between them. See `session.openAt`, which is where the pin is
+    /// held.
+    session_pinned_ns: ?i128 = null,
     /// What the command line asked for. `--help` and `--version` stop the
     /// parse where they appear, before any option value is needed.
     action: Action = .run,
@@ -772,7 +794,7 @@ fn runMain(init: std.process.Init) !u8 {
     var input_buf: [max_repl_prompt_bytes]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &input_buf);
     const prefix = try bodyPrefix(arena, opts);
-    const ep = try endpoint(io, arena, opts);
+    const ep = try endpoint(io, arena, &opts);
     var session: ?session_mod.Session = null;
     defer session_mod.close(io, &session);
     var usage: chat_mod.Usage = .{};
@@ -795,7 +817,7 @@ fn runMain(init: std.process.Init) !u8 {
         }
         if (msgs.items.len == 0) {
             try conversation_mod.openConversation(gpa, &msgs, system_text, opts.prompt);
-            session = session_mod.open(io, arena, init.environ_map, opts.session_dir, opts.model);
+            session = sessionFromOpts(io, arena, init.environ_map, &opts);
         } else {
             try conversation_mod.appendMessage(gpa, &msgs, "user", opts.prompt);
         }
@@ -4191,12 +4213,39 @@ fn isOpenCode(arena: std.mem.Allocator, uri: std.Uri) !bool {
     return std.ascii.eqlIgnoreCase(try host.toRawMaybeAlloc(arena), "opencode.ai");
 }
 
-fn endpoint(io: Io, arena: std.mem.Allocator, opts: Options) !Endpoint {
+/// This run's session log, pinned when the run handed an instant in and
+/// reading the wall clock when it did not. `session.open` is the wall-clock
+/// spelling and `session.openAt` the pinned one; routing both production
+/// opens through here is what lets a simulated run pass one value and get a
+/// log whose name and every `ts` are functions of it, with no other call
+/// site to remember.
+fn sessionFromOpts(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, opts: *const Options) ?session_mod.Session {
+    if (opts.session_pinned_ns) |pinned| return session_mod.openAt(io, arena, env, opts.session_dir, opts.model, pinned);
+    return session_mod.open(io, arena, env, opts.session_dir, opts.model);
+}
+
+/// The next session-id bytes on `opts`, or fresh OS randomness when the run
+/// handed none in. The injected slices are consumed in order and never
+/// repeated: the cursor lives on the `Options` value the caller copies for
+/// the next session, so a second endpoint built from it draws the next slice
+/// rather than re-minting the first id. See `Options.id_bytes`.
+fn nextIdBytes(io: Io, opts: *Options) [16]u8 {
+    if (opts.id_bytes) |pool| {
+        if (opts.id_cursor < pool.len) {
+            defer opts.id_cursor += 1;
+            return pool[opts.id_cursor];
+        }
+    }
+    var random: [16]u8 = undefined;
+    io.random(&random);
+    return random;
+}
+
+fn endpoint(io: Io, arena: std.mem.Allocator, opts: *Options) !Endpoint {
     var uri = std.Uri.parse(opts.base_url) catch return error.InvalidUrl;
     var session_id: ?[]const u8 = null;
     if (opts.impersonate == .opencode or opts.impersonate == .codex or try isOpenCode(arena, uri)) {
-        var random: [16]u8 = undefined;
-        io.random(&random);
+        const random = nextIdBytes(io, opts);
         const hex = std.fmt.bytesToHex(random, .lower);
         session_id = if (opts.impersonate == .opencode)
             try arena.print("ses_{s}", .{hex})
@@ -4250,16 +4299,29 @@ test "OpenCode endpoints get a fresh session ID for each conversation" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     for ([_][]const u8{ "https://opencode.ai/zen/v1", "https://OPENCODE.AI/zen/go/v1", "https://opencode.ai/inference/openai/v1" }) |url| {
-        const first = try endpoint(std.testing.io, state.allocator(), .{ .base_url = url });
-        const second = try endpoint(std.testing.io, state.allocator(), .{ .base_url = url });
+        var first_opts: Options = .{ .base_url = url };
+        var second_opts: Options = .{ .base_url = url };
+        const first = try endpoint(std.testing.io, state.allocator(), &first_opts);
+        const second = try endpoint(std.testing.io, state.allocator(), &second_opts);
         try std.testing.expectEqual(@as(usize, 32), first.session_id.?.len);
         try std.testing.expect(!std.mem.eql(u8, first.session_id.?, second.session_id.?));
         for (first.session_id.?) |c| try std.testing.expect(std.ascii.isHex(c));
     }
     for ([_][]const u8{ "http://127.0.0.1/v1", "https://opencode.ai.example/v1" }) |url| {
-        const other = try endpoint(std.testing.io, state.allocator(), .{ .base_url = url });
+        var other_opts: Options = .{ .base_url = url };
+        const other = try endpoint(std.testing.io, state.allocator(), &other_opts);
         try std.testing.expect(other.session_id == null);
     }
+    // A caller that hands the run its id bytes gets those bytes, in order,
+    // and only those: two endpoints from one options value draw successive
+    // slices, so a simulated run spells its ids in advance and no id repeats.
+    const pool = [_][16]u8{ @splat(0xaa), @splat(0xbb) };
+    var seeded: Options = .{ .base_url = "https://opencode.ai/zen/v1", .id_bytes = &pool };
+    const one = try endpoint(std.testing.io, state.allocator(), &seeded);
+    const two = try endpoint(std.testing.io, state.allocator(), &seeded);
+    try std.testing.expectEqualStrings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", one.session_id.?);
+    try std.testing.expectEqualStrings("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", two.session_id.?);
+    try std.testing.expectEqual(@as(usize, 2), seeded.id_cursor);
 }
 
 /// One turn's completion, asked again while the provider reports a failure it
@@ -10916,17 +10978,31 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
 /// The `session/list` result. One page is all this agent keeps: an ACP
 /// session lives in memory for the connection, and a cursor from another
 /// connection names nothing here.
+///
+/// Sorted by session id: the map's iteration order is bucket order, which is
+/// a function of the hash seed and table growth rather than of the sessions
+/// themselves, so two runs of the same scenario list them in different
+/// orders and a replay diff points at this list instead of at the divergence
+/// it is meant to find. The sort is the same one `parseModelIds` uses, so a
+/// list this program emits is in the order a reader can spell in advance.
 fn acpListSessions(arena: std.mem.Allocator, conn: *AcpConn, cwd: []const u8) ![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    const w = &aw.writer;
-    try w.writeAll("{\"sessions\":[");
-    var first = true;
+    var matching: std.ArrayList(*AcpSession) = .empty;
     var it = conn.sessions.valueIterator();
     while (it.next()) |session_ptr| {
         const session = session_ptr.*;
         if (cwd.len != 0 and !std.mem.eql(u8, session.cwd, cwd)) continue;
-        if (!first) try w.writeAll(",");
-        first = false;
+        try matching.append(arena, session);
+    }
+    std.mem.sort(*AcpSession, matching.items, {}, struct {
+        fn lessThan(_: void, a: *AcpSession, b: *AcpSession) bool {
+            return std.mem.lessThan(u8, a.id, b.id);
+        }
+    }.lessThan);
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeAll("{\"sessions\":[");
+    for (matching.items, 0..) |session, i| {
+        if (i != 0) try w.writeAll(",");
         try w.writeAll("{\"sessionId\":");
         try chat_mod.writeJsonString(w, session.id);
         try w.writeAll(",\"cwd\":");
@@ -10935,6 +11011,33 @@ fn acpListSessions(arena: std.mem.Allocator, conn: *AcpConn, cwd: []const u8) ![
     }
     try w.writeAll("]}");
     return aw.written();
+}
+
+test "session/list spells sessions in id order, not map order" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var conn: AcpConn = .{ .io = std.testing.io, .gpa = std.testing.allocator, .arena = arena };
+    // Inserted out of order on purpose: bucket order is neither insertion
+    // nor sorted order, so an unsorted listing fails this whatever the
+    // buckets happen to give.
+    for ([_][]const u8{ "sess_z", "sess_a", "sess_m" }) |id| {
+        const session = try arena.create(AcpSession);
+        session.* = .{ .id = try arena.dupe(u8, id), .cwd = "/tree", .roots = &.{}, .system_text = "", .opts = .{} };
+        try conn.sessions.put(std.testing.allocator, session.id, session);
+    }
+    defer {
+        var sit = conn.sessions.valueIterator();
+        while (sit.next()) |ptr| _ = ptr;
+        conn.sessions.deinit(std.testing.allocator);
+    }
+    const listing = try acpListSessions(arena, &conn, "");
+    try std.testing.expectEqualStrings(
+        "{\"sessions\":[{\"sessionId\":\"sess_a\",\"cwd\":\"/tree\"},{\"sessionId\":\"sess_m\",\"cwd\":\"/tree\"},{\"sessionId\":\"sess_z\",\"cwd\":\"/tree\"}]}",
+        listing,
+    );
+    // The cwd filter keeps the sorted order of the survivors.
+    try std.testing.expectEqualStrings("{\"sessions\":[]}", try acpListSessions(arena, &conn, "/elsewhere"));
 }
 
 /// Replays a session this connection still holds as ACP message chunks. The
@@ -11134,8 +11237,12 @@ fn acpStartSession(
     for (request.mcp_servers) |server| {
         if (server.transport == .sse) return error.InvalidParams;
     }
-    var random: [16]u8 = undefined;
-    io.random(&random);
+    // One draw from the run's id pool, taken before `opts` below copies the
+    // base options: the cursor the copy carries is the one this draw leaves,
+    // so the endpoint this session builds next draws the following slice
+    // rather than re-minting this session's id as its provider id.
+    const base_mutable: *Options = @constCast(base_opts);
+    const random = nextIdBytes(io, base_mutable);
     const id = try arena.print("sess_{s}", .{std.fmt.bytesToHex(random, .lower)});
     const cwd = try arena.dupe(u8, request.cwd);
     const roots = try arena.dupe([]const u8, request.additional_directories);
@@ -11199,7 +11306,7 @@ fn acpRunPrompt(
 
     if (session.msgs.items.len == 0) {
         try conversation_mod.openConversation(conn.gpa, &session.msgs, session.system_text, text);
-        session.log = session_mod.open(io, conn.arena, environ, session.opts.session_dir, session.opts.model);
+        session.log = sessionFromOpts(io, conn.arena, environ, &session.opts);
     } else {
         try conversation_mod.appendMessage(conn.gpa, &session.msgs, "user", text);
     }
@@ -11208,7 +11315,7 @@ fn acpRunPrompt(
     defer prompt_arena_state.deinit();
     var usage: chat_mod.Usage = .{};
     const prefix = try bodyPrefix(conn.arena, session.opts);
-    const ep = try endpoint(io, conn.arena, session.opts);
+    const ep = try endpoint(io, conn.arena, &session.opts);
     const ended = run(client, io, conn.gpa, prompt_arena_state.allocator(), session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage) catch |err| {
         if (prompt.cancel.load(.acquire) or err == error.Cancelled or err == error.Canceled)
             return "{\"stopReason\":\"cancelled\"}";
