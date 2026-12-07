@@ -2916,17 +2916,19 @@ fn fetchModels(client: *std.http.Client, arena: std.mem.Allocator, uri: std.Uri,
     var redirect_buffer: [8 * 1024]u8 = undefined;
     var response = try request.receiveHead(&redirect_buffer);
     if (response.head.status != .ok) return error.HttpStatusNotOk;
-    const buffer = try arena.alloc(u8, max_models_body_bytes);
-    var body: std.Io.Writer = .fixed(buffer);
     var transfer: [64 * 1024]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
     var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
     const reader = response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
-    _ = reader.streamRemaining(&body) catch |err| switch (err) {
+    // Grown to the body actually received rather than reserved at the cap: this
+    // arena outlives the session, so a fixed 4 MiB slice pinned the cap for the
+    // process's life over a list that is usually a few kilobytes.
+    var reader_mut = reader;
+    return reader_mut.allocRemaining(arena, .limited(max_models_body_bytes)) catch |err| switch (err) {
         error.ReadFailed => return response.bodyErr().?,
-        error.WriteFailed => return error.ModelListTooLarge,
+        error.StreamTooLong => return error.ModelListTooLarge,
+        error.OutOfMemory => |e| return e,
     };
-    return body.buffered();
 }
 
 /// The provider's models joined to the session's list, or the list unchanged

@@ -2827,22 +2827,30 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
             else => return refusedAt(arena, n, list.len, "error: an edit must be an object"),
         };
         const path = chat.str(entry.get("path")) orelse return refusedAt(arena, n, list.len, "error: missing path");
-        if (credentialPath(io, arena, path)) |refused| {
-            return refusedAt(arena, n, list.len, try credentialRefusal(arena, .multi_edit, refused, true));
+        const key = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
+        // A file already in this batch was refused or admitted under its first
+        // spelling, and every later spelling of the same resolved file answers
+        // the three checks below the same way, so they run once per file rather
+        // than once per edit: a clean path paid a realpath and a symlink walk
+        // on every edit of a 64-edit batch over one file.
+        const seen: ?*PendingFile = for (files.items) |*f| {
+            if (std.mem.eql(u8, f.key, key)) break f;
+        } else null;
+        if (seen == null) {
+            if (credentialPath(io, arena, path)) |refused| {
+                return refusedAt(arena, n, list.len, try credentialRefusal(arena, .multi_edit, refused, true));
+            }
+            if (!sandbox.isPathWritable(io, arena, path, writable_roots)) {
+                const message = try outsideSandbox(arena, path);
+                return refusedAt(arena, n, list.len, message);
+            }
+            if (blockingPathAt(io, arena, path)) |refused| return refusedAt(arena, n, list.len, refused);
         }
-        if (!sandbox.isPathWritable(io, arena, path, writable_roots)) {
-            const message = try outsideSandbox(arena, path);
-            return refusedAt(arena, n, list.len, message);
-        }
-        if (blockingPathAt(io, arena, path)) |refused| return refusedAt(arena, n, list.len, refused);
         const old = chat.str(entry.get("old_string")) orelse return refusedAt(arena, n, list.len, "error: missing old_string");
         const new = chat.str(entry.get("new_string")) orelse return refusedAt(arena, n, list.len, "error: missing new_string");
         const all = if (entry.get("replace_all")) |v| v == .bool and v.bool else false;
 
-        const key = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
-        var file: *PendingFile = for (files.items) |*f| {
-            if (std.mem.eql(u8, f.key, key)) break f;
-        } else blk: {
+        var file: *PendingFile = seen orelse blk: {
             const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch |err|
                 return refusedAt(arena, n, list.len, readFailed(arena, path, err));
             try files.append(arena, .{ .key = key, .path = path, .text = raw });
