@@ -222,16 +222,38 @@ const Action = enum { run, help, version };
 ///
 /// The text a caller may have piped at something that read a few lines and
 /// left: nothing is waiting on the rest, so a closed stream costs the caller
-/// nothing.
-fn writeAction(io: Io, action: Action) void {
-    switch (action) {
-        .help => net.writeOut(io, help_text) catch {},
-        .version => if (clispec.json_mode)
-            clispec.writeVersion(io) catch {}
-        else
-            net.writeOut(io, "microagent " ++ version ++ "\n") catch {},
-        .run => {},
-    }
+/// nothing. Any other refusal -- a full disk, say -- is a failed command,
+/// not a finished one: exit 0 over bytes that never arrived tells a script
+/// the text it asked for was written. `writeText` is that rule for every
+/// piece of stdout text nobody is waiting on line by line, so `--help`,
+/// `--version` and the subcommand usages all fail the same way.
+fn writeText(io: Io, bytes: []const u8) bool {
+    net.writeOut(io, bytes) catch |err| {
+        if (err == error.BrokenPipe) return true;
+        net.writeErr(io, "microagent: could not write to stdout\n");
+        if (clispec.json_mode) clispec.writeError(io, "failure", "could not write to stdout", "");
+        return false;
+    };
+    return true;
+}
+
+/// True when the action was answered -- printed, or dropped on a broken pipe
+/// the way `writeText` allows -- and false when stdout refused it, which the
+/// caller reports with the failure exit code.
+fn writeAction(io: Io, action: Action) bool {
+    return switch (action) {
+        .help => writeText(io, help_text),
+        .version => if (clispec.json_mode) blk: {
+            clispec.writeVersion(io) catch |err| {
+                if (err == error.BrokenPipe) break :blk true;
+                net.writeErr(io, "microagent: could not write to stdout\n");
+                clispec.writeError(io, "failure", "could not write to stdout", "");
+                break :blk false;
+            };
+            break :blk true;
+        } else writeText(io, "microagent " ++ version ++ "\n"),
+        .run => true,
+    };
 }
 
 const Options = struct {
@@ -504,12 +526,10 @@ fn runMain(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, argv[1], "schema")) {
             const rest = argv[2..];
             if (rest.len == 1 and isFlag(rest[0], "-h", "--help")) {
-                try net.writeOut(io, clispec.schema_usage);
-                return 0;
+                return if (writeText(io, clispec.schema_usage)) 0 else 1;
             }
             if (rest.len == 1 and isFlag(rest[0], "-V", "--version")) {
-                writeAction(io, .version);
-                return 0;
+                return if (writeAction(io, .version)) 0 else 1;
             }
             const filter = try joinCommandPath(init.arena.allocator(), rest);
             clispec.writeSchema(io, init.arena.allocator(), filter) catch |err| switch (err) {
@@ -525,12 +545,10 @@ fn runMain(init: std.process.Init) !u8 {
         if (std.mem.eql(u8, argv[1], "setup")) {
             const rest = argv[2..];
             if (rest.len == 1 and isFlag(rest[0], "-h", "--help")) {
-                try net.writeOut(io, setup_mod.usage);
-                return 0;
+                return if (writeText(io, setup_mod.usage)) 0 else 1;
             }
             if (rest.len == 1 and isFlag(rest[0], "-V", "--version")) {
-                writeAction(io, .version);
-                return 0;
+                return if (writeAction(io, .version)) 0 else 1;
             }
             const flag = setup_mod.configArg(rest) catch return usageError(io, "setup takes --config <file>, --help, or --version", .{});
             const arena = init.arena.allocator();
@@ -568,22 +586,10 @@ fn runMain(init: std.process.Init) !u8 {
         if (helpTarget(rest)) |target| switch (target) {
             // The request `help` already is, so the scan below answers it.
             .self_text => {},
-            .update => {
-                update_mod.printUsage(io);
-                return 0;
-            },
-            .setup => {
-                try net.writeOut(io, setup_mod.usage);
-                return 0;
-            },
-            .schema => {
-                try net.writeOut(io, clispec.schema_usage);
-                return 0;
-            },
-            .acp => {
-                try net.writeOut(io, acp_usage);
-                return 0;
-            },
+            .update => return if (update_mod.printUsage(io)) 0 else 1,
+            .setup => return if (writeText(io, setup_mod.usage)) 0 else 1,
+            .schema => return if (writeText(io, clispec.schema_usage)) 0 else 1,
+            .acp => return if (writeText(io, acp_usage)) 0 else 1,
         } else if (rest.len == 1)
             return usageError(io, "help takes no argument '{s}'; subcommands are setup, update, schema, and acp", .{clip(rest[0])})
         else
@@ -604,8 +610,7 @@ fn runMain(init: std.process.Init) !u8 {
     // no way left to read that variable's own documentation. `microagent
     // update`, dispatched above, answers the same way.
     if (earlyAction(argv[1..])) |action| {
-        writeAction(io, action);
-        return 0;
+        return if (writeAction(io, action)) 0 else 1;
     }
 
     var opts: Options = .{};
@@ -631,8 +636,7 @@ fn runMain(init: std.process.Init) !u8 {
 
     var err_buf: [512]u8 = undefined;
     if (parseArgs(&err_buf, argv[1..], &opts)) |msg| return usageError(io, "{s}", .{msg});
-    writeAction(io, opts.action);
-    if (opts.action != .run) return 0;
+    if (opts.action != .run) return if (writeAction(io, opts.action)) 0 else 1;
     if (env_problem) |problem| reportEnvProblem(io, init.arena.allocator(), problem, opts.from_flag, &err_buf);
 
     if (opts.prompt.len == 0 and !opts.repl) return usageError(io, "no prompt: pass it as an argument or with --print", .{});
@@ -1367,8 +1371,13 @@ fn die(io: Io, comptime fallback: []const u8, comptime fmt: []const u8, args: an
     if (clispec.json_mode) {
         const detail = std.heap.page_allocator.print(fmt, args) catch fallback;
         const kind = if (comptime std.mem.eql(u8, fallback, "bad configuration")) "config" else "usage";
+        // A config error's remedy is in its message -- the file it could not
+        // read, the value it could not use -- so it carries no hint. The one
+        // hint this line used to give named the API key for every config
+        // failure, which on a missing file sent the reader to a credential
+        // when the path was the fault.
         const hint = if (comptime std.mem.eql(u8, fallback, "bad configuration"))
-            "the API key is --api-key, MICROAGENT_API_KEY, or api_key in the config file"
+            ""
         else
             "microagent --help";
         clispec.writeError(io, kind, detail, hint);
@@ -2152,34 +2161,22 @@ const known_words = [_][]const u8{
 /// a request for help, in both places, and a bare `--` ends the flags in both
 /// too, so `microagent -- --help` is a run rather than a request for help. A
 /// change to how one walks the command line is a change to both.
+///
+/// The walk stops where the parse stops. A word before the request that the
+/// parse refuses -- a flag nobody wrote, a value a ceiling will not take, a
+/// second prompt -- means no action is answered here, and the parse below
+/// reports that word with exit 2. Answering over it printed help or the
+/// version with exit 0 for `--nope --help`, a line a script could not tell
+/// from the help it asked for. To stop at the same places without keeping a
+/// second walk of the switches, the walk parses into a scratch `Options`
+/// with the real one: every refusal above is `parseArgs`'s own, and the
+/// action it settles on by the request word is the answer. Words after the
+/// request are never read, which is the parse's rule too.
 fn earlyAction(argv: []const []const u8) ?Action {
-    var i: usize = 0;
-    var prompt_seen = false;
-    while (i < argv.len) : (i += 1) {
-        const split = splitArg(argv[i]);
-        if (std.mem.eql(u8, split.name, "--")) return null;
-        if (isFlag(split.name, "-V", "--version")) return .version;
-        if (isFlag(split.name, "-h", "--help")) return .help;
-        if (valuedFlag(split.name)) |flag| {
-            // `--print` is the prompt flag, so its value is the prompt the
-            // walk below counts. Without this the two walks disagreed:
-            // `microagent -p task help` printed the help text and exited 0
-            // here, where `parseArgs` refuses the same command line because
-            // the task and the word `help` are two prompts.
-            if (flag.option == .prompt) prompt_seen = true;
-            if (split.joined != null) continue;
-            i += 1;
-            continue;
-        }
-        // The first bare word is the prompt, and `help` as that word is the
-        // request `parseArgs` answers to below, so this walk reaches the same
-        // answer. A word after it is a second prompt the parser refuses, and
-        // the flag decides what is printed, not the word.
-        if (split.name.len == 0 or split.name[0] == '-') continue;
-        if (!prompt_seen and std.mem.eql(u8, split.name, help_word)) return .help;
-        prompt_seen = true;
-    }
-    return null;
+    var scratch: Options = .{};
+    var buf: [512]u8 = undefined;
+    if (parseArgs(&buf, argv, &scratch) != null) return null;
+    return if (scratch.action == .run) null else scratch.action;
 }
 
 /// The one bare word that asks for the help text rather than naming a task.
@@ -6265,6 +6262,16 @@ test "the walk that answers help before reading the environment agrees with the 
         .{ .argv = &.{ "-p", "help" }, .want = null, .refused = false },
         .{ .argv = &.{ "--", "help" }, .want = null, .refused = false },
         .{ .argv = &.{"--nope"}, .want = null, .refused = true },
+        // A word before the request that the parse refuses is not answered
+        // over: the walk reaches the same refusal, so the error below names
+        // that word rather than printing help or the version with exit 0.
+        // Words after the request are never read, in both walks.
+        .{ .argv = &.{ "--nope", "--help" }, .want = null, .refused = true },
+        .{ .argv = &.{ "--nope", "--version" }, .want = null, .refused = true },
+        .{ .argv = &.{ "--modl", "x", "--help" }, .want = null, .refused = true },
+        .{ .argv = &.{ "--max-turns", "abc", "--help" }, .want = null, .refused = true },
+        .{ .argv = &.{ "--help", "--nope" }, .want = .help, .refused = false },
+        .{ .argv = &.{ "--version", "--nope" }, .want = .version, .refused = false },
         .{ .argv = &.{}, .want = null, .refused = false },
     };
     for (cases) |c| {
@@ -10380,16 +10387,16 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     const arena = init.arena.allocator();
 
     // `acp --help` and `acp --version` answer the same way the other
-    // subcommands do, before any config or key is read.
-    for (args) |arg| {
-        if (isFlag(arg, "-h", "--help")) {
-            try net.writeOut(io, acp_usage);
-            return 0;
-        }
-        if (isFlag(arg, "-V", "--version")) {
-            writeAction(io, .version);
-            return 0;
-        }
+    // subcommands do, before any config or key is read. The scan stops where
+    // the parse stops: at the first word the parse refuses, or the first
+    // prompt, with nothing answered. Scanning every word answered `--help`
+    // after a flag nobody wrote (exit 0 over a line the parse turns down)
+    // and swallowed a bare `help` into a server start, a prompt the parse
+    // then refused for wanting its input from a client.
+    if (earlyAction(args)) |action| {
+        if (action == .help and !writeText(io, acp_usage)) return 1;
+        if (action == .version and !writeAction(io, .version)) return 1;
+        return 0;
     }
 
     debug_enabled = debugEnabled(init.environ_map);

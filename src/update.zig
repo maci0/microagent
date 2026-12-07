@@ -665,9 +665,18 @@ fn unknownArgument(arena: std.mem.Allocator, arg: []const u8) []const u8 {
 }
 
 /// The subcommand's usage text on stdout, for `microagent update --help` and
-/// for `microagent help update`, so both spellings print one text.
-pub fn printUsage(io: std.Io) void {
-    net.writeOut(io, usage_text) catch {};
+/// for `microagent help update`, so both spellings print one text. False when
+/// stdout refused it for any reason but a broken pipe -- the reader who read
+/// a few lines and left costs nothing, a full disk does -- so the caller
+/// exits 1 rather than 0 over text that never arrived.
+pub fn printUsage(io: std.Io) bool {
+    net.writeOut(io, usage_text) catch |err| {
+        if (err == error.BrokenPipe) return true;
+        say(io, "microagent update: could not write to stdout", .{});
+        if (clispec.json_mode) clispec.writeError(io, "failure", "could not write to stdout", "");
+        return false;
+    };
+    return true;
 }
 
 /// Subcommand entry, called by main with the arguments after `update`.
@@ -680,15 +689,18 @@ pub fn run(
     args: []const []const u8,
 ) u8 {
     const check_only = switch (parseArgs(args)) {
-        .help => {
-            printUsage(io);
-            return 0;
-        },
+        .help => return if (printUsage(io)) 0 else 1,
         .version => {
             if (clispec.json_mode) {
-                clispec.writeVersion(io) catch return fail(io, "could not write the version", .{});
+                clispec.writeVersion(io) catch |err| {
+                    if (err == error.BrokenPipe) return 0;
+                    return fail(io, "could not write the version", .{});
+                };
             } else {
-                net.writeOut(io, tool_name ++ " " ++ version ++ "\n") catch {};
+                net.writeOut(io, tool_name ++ " " ++ version ++ "\n") catch |err| {
+                    if (err == error.BrokenPipe) return 0;
+                    return fail(io, "could not write the version", .{});
+                };
             }
             return 0;
         },
