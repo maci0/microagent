@@ -2624,6 +2624,26 @@ const max_models_json_depth: usize = 64;
 /// them for the life of the process. Past this, a new session is refused
 /// until one is closed.
 const max_acp_sessions: usize = 16;
+/// The most completed `session/new` and `session/prompt` results one ACP
+/// connection remembers so a redelivered frame -- a client that retries a
+/// request whose reply it never saw, or a relay that replays a frame -- is
+/// answered from the cache instead of running a second time. A second
+/// `session/new` would mint a second session (and start its MCP children)
+/// the client never asked for; a second prompt would send the same user
+/// text to the provider again, bill it again, and run its tools again.
+/// The bound is the retention window: past it the oldest result is dropped,
+/// so the memory a duplicate can pin is fixed rather than growing with the
+/// connection. Only a completed result is cached; a request still running
+/// is never marked done, and a failed one is not cached, so a retry of a
+/// request that failed still runs. The key is the request id and the frame
+/// hash: an id reused for different params is a different request, not a
+/// duplicate, and runs.
+const max_acp_completed: usize = 16;
+/// The most bytes one cached ACP result may hold. A result past this is not
+/// cached: caching it would let one large answer pin the retention window,
+/// and a redelivery of it runs again rather than answering from a copy
+/// that cost more memory than the run it saves.
+const max_acp_cached_result_bytes: usize = 64 * 1024;
 /// The most unread ACP frames the reader thread may queue. A prompt runs to
 /// completion before the next frame is read, so a client pipelining frames
 /// faster than prompts finish would otherwise grow this queue without bound;
@@ -10390,6 +10410,63 @@ const AcpSession = struct {
     log: ?session_mod.Session = null,
 };
 
+/// One completed `session/new` or `session/prompt` request and the result
+/// it answered with, kept so a redelivery of the same frame is answered
+/// without running again. `frame_hash` is a hash of the whole frame, id
+/// included; a redelivery sends the same bytes, so the hash names it,
+/// while the same id carrying different params hashes differently and
+/// runs as the new request it is.
+const AcpCompleted = struct {
+    frame_hash: u64,
+    result_json: []const u8,
+
+    fn deinit(self: *AcpCompleted, allocator: std.mem.Allocator) void {
+        allocator.free(self.result_json);
+    }
+};
+
+/// Hash of one client frame. A redelivery is the same bytes, so this is the
+/// dedup key's stable half; two frames that differ anywhere hash
+/// differently (collision aside) and are two requests.
+fn acpFrameHash(frame: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, frame);
+}
+
+/// The cached result for a redelivered `frame_hash`, if this connection
+/// already completed it. A hit replays the first reply and runs nothing:
+/// no second session, no second prompt, no second bill.
+fn acpCompletedResult(conn: *AcpConn, frame_hash: u64) ?[]const u8 {
+    for (conn.completed.items) |entry| {
+        if (entry.frame_hash == frame_hash) return entry.result_json;
+    }
+    return null;
+}
+
+/// Records one completed request's result for a redelivery, on the
+/// connection's owned allocator (the list's own). Bounded: past
+/// `max_acp_completed` the oldest entry is dropped and freed, and a result
+/// past `max_acp_cached_result_bytes` is not stored at all. A store that
+/// runs out of memory reports false -- the reply goes out uncached and a
+/// redelivery runs again, rather than the completed work being failed
+/// over a cache it does not need. A notification (null id) stores nothing.
+fn acpRememberCompleted(conn: *AcpConn, frame_hash: u64, id: ?std.json.Value, result_json: []const u8) bool {
+    if (id == null) return false;
+    if (result_json.len > max_acp_cached_result_bytes) return false;
+    const stored = conn.gpa.dupe(u8, result_json) catch return false;
+    conn.completed.append(conn.gpa, .{
+        .frame_hash = frame_hash,
+        .result_json = stored,
+    }) catch {
+        conn.gpa.free(stored);
+        return false;
+    };
+    while (conn.completed.items.len > max_acp_completed) {
+        var oldest = conn.completed.orderedRemove(0);
+        oldest.deinit(conn.gpa);
+    }
+    return true;
+}
+
 /// The connection-wide state a tool or a stream notification reads. The mutex
 /// is held only for one frame, so a client that stops reading blocks writes
 /// rather than the model.
@@ -10399,6 +10476,11 @@ const AcpConn = struct {
     arena: std.mem.Allocator,
     mutex: Io.Mutex = .init,
     sessions: std.StringHashMapUnmanaged(*AcpSession) = .empty,
+    /// Completed `session/new`/`session/prompt` results, oldest first, keyed
+    /// by frame hash + request id. Bounded by `max_acp_completed` and
+    /// `max_acp_cached_result_bytes`; see those constants. Written only by
+    /// the frame loop (the reader thread never touches it), so no lock.
+    completed: std.ArrayList(AcpCompleted) = .empty,
     /// The stdin reader and the running prompt share this so a cancel
     /// notification is seen while the provider is still streaming.
     mailbox: ?*AcpMailbox = null,
@@ -10893,6 +10975,8 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             session.msgs.deinit(gpa);
         }
         conn.sessions.deinit(gpa);
+        for (conn.completed.items) |*entry| entry.deinit(gpa);
+        conn.completed.deinit(gpa);
     }
 
     var mailbox: AcpMailbox = .{ .io = io, .gpa = gpa };
@@ -10944,6 +11028,23 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 acpError(&conn, null, acp_mod.ErrorCode.parse_error, "Parse error");
             continue;
         };
+
+        // A redelivery of a `session/new` or `session/prompt` frame this
+        // connection already completed: the first execution's result is the
+        // answer, and nothing runs again -- no second session started, no
+        // second prompt billed, no tool dispatched twice. Checked after the
+        // parse (a frame that does not parse runs nothing) and before any
+        // dispatch. A request still in flight is not in the cache -- prompts
+        // run to completion before the next frame is read -- and a failed
+        // one was never stored, so both run as they did.
+        const frame_hash = acpFrameHash(frame);
+        const dedupable = std.mem.eql(u8, request.method, "session/new") or std.mem.eql(u8, request.method, "session/prompt");
+        if (dedupable and request.id != null) {
+            if (acpCompletedResult(&conn, frame_hash)) |cached| {
+                acpResult(&conn, request.id, cached) catch {};
+                continue;
+            }
+        }
 
         if (std.mem.eql(u8, request.method, "session/cancel")) {
             if (request.params) |params| {
@@ -11049,13 +11150,19 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 // A reply whose write failed leaves the same unreachable
                 // session as a build that failed, so the slot is given
                 // back rather than kept for a client that never learned
-                // the id.
+                // the id. A reply that landed is remembered: a redelivery
+                // of this frame answers with this same session instead of
+                // starting a second one. Remembered only here, after the
+                // write, so a reply that never landed is not cached as
+                // done and the retry runs as a first attempt should.
                 acpResult(&conn, request.id, built) catch {
                     _ = conn.sessions.fetchRemove(session.id);
                     session.opts.mcp.shutdown(io);
                     session_mod.close(io, &session.log);
                     session.msgs.deinit(gpa);
+                    continue;
                 };
+                _ = acpRememberCompleted(&conn, frame_hash, request.id, built);
             } else |err| {
                 acpErrorFor(&conn, request, err);
             }
@@ -11126,11 +11233,23 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 }
                 continue;
             };
-            if (request.id) |rid| {
-                acpResultCaptured(&conn, rid, stop, &captured) catch {};
-            } else {
-                acpResult(&conn, request.id, stop) catch {};
-            }
+            // Remembered only once the prompt completed and its reply
+            // landed, so a redelivery replays this answer instead of
+            // sending the same text to the provider a second time. A
+            // prompt that failed above is never stored: its retry runs.
+            // Both ledgers remember it on landing: the by-id prompt replay
+            // captures the exact terminal line, and the by-frame-hash
+            // completed cache (checked before dispatch) replays the result.
+            const landed = blk: {
+                if (request.id) |rid| {
+                    acpResultCaptured(&conn, rid, stop, &captured) catch break :blk false;
+                } else {
+                    acpResult(&conn, request.id, stop) catch break :blk false;
+                }
+                break :blk true;
+            };
+            if (!landed) continue;
+            _ = acpRememberCompleted(&conn, frame_hash, request.id, stop);
             if (captured) |line| {
                 if (request.id) |rid| {
                     if (acpReplayKey(gpa, rid, request.method) catch null) |rk| {
@@ -11381,6 +11500,74 @@ fn acpListSessions(arena: std.mem.Allocator, conn: *AcpConn, cwd: []const u8) ![
     }
     try w.writeAll("]}");
     return aw.written();
+}
+
+// A redelivered `session/prompt` frame runs once: the second delivery is
+// answered with the first run's result, so the same user text is not sent
+// to the provider, billed, or run through tools a second time. The frame
+// hash is what tells a redelivery from a new prompt under a reused id: the
+// same bytes hit, different params under the same id miss and run.
+test "a redelivered ACP frame replays its completed result instead of running again" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var conn: AcpConn = .{ .io = std.testing.io, .gpa = std.testing.allocator, .arena = arena };
+    defer {
+        for (conn.completed.items) |*entry| entry.deinit(std.testing.allocator);
+        conn.completed.deinit(std.testing.allocator);
+    }
+
+    const frame = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"text\",\"text\":\"hi\"}]}}";
+    const changed = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"text\",\"text\":\"again\"}]}}";
+    try std.testing.expectEqual(acpFrameHash(frame), acpFrameHash(frame));
+    try std.testing.expect(acpFrameHash(frame) != acpFrameHash(changed));
+
+    // First completion is stored; the identical second delivery hits it.
+    const id: std.json.Value = .{ .integer = 7 };
+    try std.testing.expect(acpRememberCompleted(&conn, acpFrameHash(frame), id, "{\"stopReason\":\"end_turn\"}"));
+    try std.testing.expectEqualStrings("{\"stopReason\":\"end_turn\"}", acpCompletedResult(&conn, acpFrameHash(frame)).?);
+    // Not stored again: a hit adds no second entry, so the run happened once.
+    try std.testing.expectEqual(@as(usize, 1), conn.completed.items.len);
+
+    // A notification (null id) stores nothing: there is no reply to replay.
+    var fresh: AcpConn = .{ .io = std.testing.io, .gpa = std.testing.allocator, .arena = arena };
+    defer {
+        for (fresh.completed.items) |*entry| entry.deinit(std.testing.allocator);
+        fresh.completed.deinit(std.testing.allocator);
+    }
+    try std.testing.expect(!acpRememberCompleted(&fresh, acpFrameHash(frame), null, "{}"));
+    try std.testing.expect(fresh.completed.items.len == 0);
+}
+
+// The retention window is bounded: past `max_acp_completed` the oldest
+// result is dropped (and freed), so a long connection does not pin every
+// reply it ever sent, and a result past the byte cap is never stored.
+test "completed ACP results are bounded in count and size" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var conn: AcpConn = .{ .io = std.testing.io, .gpa = std.testing.allocator, .arena = arena };
+    defer {
+        for (conn.completed.items) |*entry| entry.deinit(std.testing.allocator);
+        conn.completed.deinit(std.testing.allocator);
+    }
+
+    const id: std.json.Value = .{ .integer = 1 };
+    var i: usize = 0;
+    while (i < max_acp_completed + 4) : (i += 1) {
+        const result = try arena.print("{{\"n\":{d}}}", .{i});
+        try std.testing.expect(acpRememberCompleted(&conn, 1000 + @as(u64, @intCast(i)), id, result));
+    }
+    try std.testing.expectEqual(@as(usize, max_acp_completed), conn.completed.items.len);
+    // The oldest were evicted; the newest is the one a redelivery replays.
+    try std.testing.expect(acpCompletedResult(&conn, 1000) == null);
+    try std.testing.expectEqualStrings("{\"n\":19}", acpCompletedResult(&conn, 1000 + @as(u64, @intCast(max_acp_completed + 3))).?);
+
+    // One result past the byte cap is not stored at all.
+    const big = try arena.alloc(u8, max_acp_cached_result_bytes + 1);
+    @memset(big, 'x');
+    try std.testing.expect(!acpRememberCompleted(&conn, 2000, id, big));
+    try std.testing.expect(acpCompletedResult(&conn, 2000) == null);
 }
 
 test "session/list spells sessions in id order, not map order" {
