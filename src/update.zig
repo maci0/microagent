@@ -271,7 +271,7 @@ fn say(io: std.Io, comptime fmt: []const u8, args: anytype) void {
 
 fn fail(io: std.Io, comptime fmt: []const u8, args: anytype) u8 {
     say(io, "microagent update: " ++ fmt, args);
-    if (clispec.json_mode) {
+    if (clispec.jsonMode()) {
         var buf: [line_bytes]u8 = undefined;
         const msg = std.mem.print(&buf, fmt, args) catch "update failed";
         clispec.writeError(io, "failure", msg, "");
@@ -471,7 +471,12 @@ fn fetchOnce(
     var head_len: usize = 0;
     var slots: [2]Timed = undefined;
     var select: std.Io.Select(Timed) = .init(io, &slots);
-    defer select.cancelDiscard();
+    defer while (select.cancel()) |outcome| switch (outcome) {
+        .answered => |result| {
+            _ = result catch {};
+        },
+        .expired => {},
+    };
     const timeout_ms = fetchTimeoutMs(limit);
     select.concurrent(.answered, exchange, .{ client, &capped, &head, &head_len, url, bearer }) catch |err| return giveUp(io, what, err);
     select.concurrent(.expired, std.Io.Timeout.sleep, .{ net.durationMs(timeout_ms), io }) catch |err| return giveUp(io, what, err);
@@ -673,7 +678,7 @@ pub fn printUsage(io: std.Io) bool {
     net.writeOut(io, usage_text) catch |err| {
         if (err == error.BrokenPipe) return true;
         say(io, "microagent update: could not write to stdout", .{});
-        if (clispec.json_mode) clispec.writeError(io, "failure", "could not write to stdout", "");
+        if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write to stdout", "");
         return false;
     };
     return true;
@@ -691,7 +696,7 @@ pub fn run(
     const check_only = switch (parseArgs(args)) {
         .help => return if (printUsage(io)) 0 else 1,
         .version => {
-            if (clispec.json_mode) {
+            if (clispec.jsonMode()) {
                 clispec.writeVersion(io) catch |err| {
                     if (err == error.BrokenPipe) return 0;
                     return fail(io, "could not write the version", .{});
@@ -707,7 +712,7 @@ pub fn run(
         .unknown => |arg| {
             const msg = unknownArgument(arena, arg);
             say(io, "microagent update: {s}", .{msg});
-            if (clispec.json_mode) {
+            if (clispec.jsonMode()) {
                 clispec.writeError(io, "usage", msg, "microagent update --help");
             } else {
                 net.writeErr(io, usage_text);
@@ -771,7 +776,7 @@ pub fn run(
     const is_current = std.mem.eql(u8, relation, "current");
 
     if (check_only or current or same_version or order == .gt) {
-        if (clispec.json_mode) {
+        if (clispec.jsonMode()) {
             clispec.writeUpdateStatus(io, arena, .{
                 .tag = rel.tag,
                 .page = rel.page,
@@ -786,7 +791,7 @@ pub fn run(
         return 0;
     }
     if (!tag_is_version) {
-        if (clispec.json_mode) {
+        if (clispec.jsonMode()) {
             clispec.writeUpdateStatus(io, arena, .{
                 .tag = rel.tag,
                 .page = rel.page,
@@ -827,7 +832,7 @@ pub fn run(
         error.ChecksumMismatch => fail(io, "checksum mismatch; refusing to install unverified binary", .{}),
         else => fail(io, "could not replace {s} ({s}); the binary was not replaced", .{ shown_exe, @errorName(err) }),
     };
-    if (clispec.json_mode) {
+    if (clispec.jsonMode()) {
         clispec.writeUpdateStatus(io, arena, .{
             .tag = rel.tag,
             .page = rel.page,
@@ -2075,7 +2080,15 @@ test "update: exchange sends a GET and reads the response body" {
     };
     var slots: [3]Event = undefined;
     var select: std.Io.Select(Event) = .init(io, &slots);
-    defer select.cancelDiscard();
+    defer while (select.cancel()) |outcome| switch (outcome) {
+        .served => |result| {
+            _ = result catch {};
+        },
+        .fetched => |result| {
+            _ = result catch {};
+        },
+        .expired => {},
+    };
     try select.concurrent(.served, Server.serve, .{ &listener, io });
     try select.concurrent(.fetched, exchange, .{ &client, &capped, &head, &head_len, url, null });
     // A missing send must fail the test instead of blocking both peers forever.

@@ -13,10 +13,21 @@ pub const OutputMode = enum { auto, text, json };
 
 /// Explicit `-o json` only. `auto` is text on a pipe because the tool declares
 /// `piped: text`.
-pub var json_mode: bool = false;
+///
+/// An atomic because a run reads it on worker tasks (an ACP prompt runs on
+/// the `Io` thread pool while the stdin reader thread also writes its
+/// failure line): a plain `bool` would be a data race between the one write
+/// in `select` and those reads, and an atomic store in `select` -- which
+/// still happens before any task is spawned, so start ordering already
+/// publishes it -- makes every read defined rather than merely ordered.
+var json_mode: std.atomic.Value(bool) = .init(false);
+
+pub fn jsonMode() bool {
+    return json_mode.load(.acquire);
+}
 
 pub fn select(mode: OutputMode) void {
-    json_mode = mode == .json;
+    json_mode.store(mode == .json, .release);
 }
 
 pub fn parseMode(value: []const u8) ?OutputMode {

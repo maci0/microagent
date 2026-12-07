@@ -239,7 +239,7 @@ fn writeText(io: Io, bytes: []const u8) bool {
     net.writeOut(io, bytes) catch |err| {
         if (err == error.BrokenPipe) return true;
         net.writeErr(io, "microagent: could not write to stdout\n");
-        if (clispec.json_mode) clispec.writeError(io, "failure", "could not write to stdout", "");
+        if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write to stdout", "");
         return false;
     };
     return true;
@@ -251,7 +251,7 @@ fn writeText(io: Io, bytes: []const u8) bool {
 fn writeAction(io: Io, action: Action) bool {
     return switch (action) {
         .help => writeText(io, help_text),
-        .version => if (clispec.json_mode) blk: {
+        .version => if (clispec.jsonMode()) blk: {
             clispec.writeVersion(io) catch |err| {
                 if (err == error.BrokenPipe) break :blk true;
                 net.writeErr(io, "microagent: could not write to stdout\n");
@@ -532,7 +532,7 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
             .environ_map = &environ_map,
             .preopens = .empty,
         }) catch |err| {
-            if (clispec.json_mode)
+            if (clispec.jsonMode())
                 clispec.writeError(threaded.io(), "failure", @errorName(err), "")
             else
                 net.note(threaded.io(), arena.allocator(), "microagent: {s}\n", .{@errorName(err)});
@@ -551,7 +551,7 @@ fn runMain(init: std.process.Init) !u8 {
     var it = init.minimal.args.iterate();
     while (it.next()) |arg| try args.append(gpa, arg);
 
-    debug_enabled = debugEnabled(init.environ_map);
+    setDebug(debugEnabled(init.environ_map));
 
     // `-o` is global and is read before the subcommand, which is where a caller
     // puts it. A valued flag's own value is not an output format, and a bare
@@ -584,7 +584,7 @@ fn runMain(init: std.process.Init) !u8 {
                 error.NoMatch => return usageError(io, "schema has no command '{s}'", .{clip(filter)}),
                 else => {
                     net.writeErr(io, "microagent: could not write the schema\n");
-                    if (clispec.json_mode) clispec.writeError(io, "failure", "could not write the schema", "");
+                    if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write the schema", "");
                     return 1;
                 },
             };
@@ -605,7 +605,7 @@ fn runMain(init: std.process.Init) !u8 {
             const created = writeDefaultConfig(io, arena, source);
             const changed = setup_mod.run(io, arena, path, default_model, max_config_bytes) catch |err| {
                 net.note(io, arena, "microagent: setup: {s}; configuration edits were not saved\n", .{@errorName(err)});
-                if (clispec.json_mode) {
+                if (clispec.jsonMode()) {
                     if (err == error.ConfigChangedDuringSetup)
                         clispec.writeError(io, "conflict", "the config changed while setup was running", "Review the current config before running setup again.")
                     else
@@ -613,7 +613,7 @@ fn runMain(init: std.process.Init) !u8 {
                 }
                 return 1;
             };
-            if (clispec.json_mode) clispec.writeSetup(io, arena, created or changed, path) catch {
+            if (clispec.jsonMode()) clispec.writeSetup(io, arena, created or changed, path) catch {
                 clispec.writeError(io, "failure", "could not write the setup result", "");
                 return 1;
             };
@@ -807,11 +807,11 @@ fn runMain(init: std.process.Init) !u8 {
             opts.prompt = (replPrompt(io, &input.interface) catch |err| {
                 if (err == error.StreamTooLong) {
                     net.note(io, arena, "microagent: REPL prompt exceeds the {d} byte input buffer\n", .{max_repl_prompt_bytes});
-                    if (clispec.json_mode) clispec.writeError(io, "usage", "REPL prompt exceeds the input buffer", "");
+                    if (clispec.jsonMode()) clispec.writeError(io, "usage", "REPL prompt exceeds the input buffer", "");
                     return 2;
                 }
                 net.note(io, arena, "microagent: reading REPL input failed: {s}\n", .{@errorName(err)});
-                if (clispec.json_mode) clispec.writeError(io, "failure", "reading REPL input failed", "");
+                if (clispec.jsonMode()) clispec.writeError(io, "failure", "reading REPL input failed", "");
                 return 1;
             }) orelse return 0;
         }
@@ -831,7 +831,7 @@ fn runMain(init: std.process.Init) !u8 {
                 @errorName(err),
             });
             net.writeErr(io, msg);
-            if (clispec.json_mode) clispec.writeError(io, "failure", "the run failed", "");
+            if (clispec.jsonMode()) clispec.writeError(io, "failure", "the run failed", "");
             return 1;
         };
         // A run that stopped at a ceiling still has the model's words on stdout,
@@ -839,7 +839,7 @@ fn runMain(init: std.process.Init) !u8 {
         // 0 would tell a script reading them that the task finished, which is the
         // one claim a ceiling-truncated answer cannot support.
         if (ended != .answered) {
-            if (clispec.json_mode) clispec.writeError(io, "incomplete", "the run stopped without an answer; stdout is a prefix", "");
+            if (clispec.jsonMode()) clispec.writeError(io, "incomplete", "the run stopped without an answer; stdout is a prefix", "");
             return exit_incomplete;
         }
         if (!opts.repl) return 0;
@@ -1417,7 +1417,7 @@ fn configError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
 }
 
 fn die(io: Io, comptime fallback: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
-    if (clispec.json_mode) {
+    if (clispec.jsonMode()) {
         const detail = std.heap.page_allocator.print(fmt, args) catch fallback;
         const kind = if (comptime std.mem.eql(u8, fallback, "bad configuration")) "config" else "usage";
         // A config error's remedy is in its message -- the file it could not
@@ -3019,7 +3019,7 @@ fn traceConfig(
     skill_roots: []const skill_mod.Root,
     key_source: []const u8,
 ) void {
-    if (!debug_enabled) return;
+    if (!debugOn()) return;
     net.note(io, arena,
         \\[mdebug] model={s} base_url={s}
         \\[mdebug] max_turns={d} max_tokens={d} budget_s={s} max_spend_tokens={s} reasoning_effort={s} temperature={s}
@@ -4575,7 +4575,7 @@ fn streamChatOnce(
             if (body_sent) noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
-        if (debug_enabled) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + msgs.len + body_close.len});
+        if (debugOn()) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + msgs.len + body_close.len});
 
         var response = withStallTimeout(io, opts.stall_timeout_s, std.http.Client.Request.receiveHead, .{ open, &redirect_buffer }) catch |err| {
             // `worthAnotherAttempt` returns false for a head whatever the
@@ -4584,7 +4584,7 @@ fn streamChatOnce(
             noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
-        if (debug_enabled) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
+        if (debugOn()) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
         if (response.head.status != .ok) {
             // The one retry the declaration above is for, on the status that
             // carries the refusal.
@@ -7849,8 +7849,19 @@ test "a tool argument is a string or it is refused" {
 }
 
 /// Cheap env-gated trace, for debugging a stuck stream. Set once from MDEBUG
-/// before any turn runs.
-var debug_enabled: bool = false;
+/// before any turn runs. An atomic because the reads run on the `Io` thread
+/// pool while the store is the main thread's: a plain `bool` is a data race
+/// even when the write happens to precede every read, and the acquire load
+/// is the read the store was meant to publish.
+var debug_enabled: std.atomic.Value(bool) = .init(false);
+
+fn debugOn() bool {
+    return debug_enabled.load(.acquire);
+}
+
+fn setDebug(on: bool) void {
+    debug_enabled.store(on, .release);
+}
 
 test "out-of-range numbers from the model saturate instead of trapping" {
     try std.testing.expectEqual(std.math.maxInt(u64), chat_mod.num(.{ .float = 1e30 }));
@@ -10519,7 +10530,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         return 0;
     }
 
-    debug_enabled = debugEnabled(init.environ_map);
+    setDebug(debugEnabled(init.environ_map));
 
     var opts: Options = .{};
     const env_model = envValue(init.environ_map, "MICROAGENT_MODEL");
@@ -10607,14 +10618,28 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     }
 
     var mailbox: AcpMailbox = .{ .io = io, .gpa = gpa };
-    defer mailbox.deinit();
     conn.mailbox = &mailbox;
     const reader = std.Thread.spawn(.{}, acpReaderThread, .{&mailbox}) catch {
         net.note(io, arena, "microagent: acp: could not start the stdin reader\n", .{});
-        if (clispec.json_mode) clispec.writeError(io, "failure", "could not start the ACP stdin reader", "");
+        if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not start the ACP stdin reader", "");
+        mailbox.deinit();
         return 1;
     };
-    reader.detach();
+    // The frame loop below runs until the reader finishes the mailbox (stdin
+    // closed or read failed) and then returns. The thread is joined after
+    // that return, never detached: detaching it let the process exit path
+    // free `mailbox` -- a stack value in this frame -- while the reader was
+    // still parked in `waitForRoom` or reading stdin, and a detached
+    // thread's access to a dead stack slot is use-after-free whatever the
+    // mailbox locks say, because the locks themselves are the freed memory.
+    // A return out of the frame loop therefore reaches the join through the
+    // unwind: the mailbox is already finished (the reader's EOF already set
+    // `done`, which is the only way `pop` returns null), so the join only
+    // waits for the reader to finish returning, and the `deinit` after it
+    // only frees the queued frames nobody consumed. Defers run LIFO, so
+    // `deinit` is registered first to run last.
+    defer mailbox.deinit();
+    defer reader.join();
     var initialized = false;
     var frame_arena = std.heap.ArenaAllocator.init(gpa);
     defer frame_arena.deinit();

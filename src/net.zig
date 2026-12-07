@@ -918,7 +918,19 @@ pub fn withDeadline(
     };
     var slots: [2]Outcome = undefined;
     var select: Io.Select(Outcome) = .init(io, &slots);
-    defer select.cancelDiscard();
+    // A completed operation is not discarded when the clock wins at the same
+    // instant: `cancelDiscard` would drop the payload -- and for the
+    // borrowed views these callers hand back, the value itself -- so a turn
+    // that finished inside its stall budget is reported as a timeout and
+    // retried. Reclaiming it there is a leak of a different shape, and the
+    // callers that hand back ownership (the request openers) already drain
+    // their selects the same way.
+    defer while (select.cancel()) |outcome| switch (outcome) {
+        .answered => |answer| {
+            _ = answer catch {};
+        },
+        .expired => {},
+    };
     try select.concurrent(.answered, operation, args);
     try select.concurrent(.expired, Io.Timeout.sleep, .{ timeout, io });
     return switch (try select.await()) {
