@@ -10552,6 +10552,12 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     if (parseArgs(&err_buf, args, &opts)) |msg| return usageError(io, "{s}", .{msg});
     if (opts.prompt.len != 0 or opts.repl) return usageError(io, "acp takes no prompt; it reads one from its client", .{});
     if (env_problem) |problem| reportEnvProblem(io, arena, problem, opts.from_flag, &err_buf);
+    // The long-lived mode: a client that kills this process with SIGINT or
+    // SIGTERM must take every tool subprocess and MCP server group with it.
+    // Without the handler the default disposition kills only the agent, its
+    // deferred shutdowns never run, and each published child group (tool
+    // commands, MCP servers per session) is orphaned and keeps running.
+    tool_mod.forwardInterruptsToToolGroup();
 
     const loaded = loadConfig(io, init, arena, opts.config);
     if (namedConfigError(loaded)) |msg| return configError(io, "{s}", .{msg});
