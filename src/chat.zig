@@ -131,6 +131,36 @@ pub const Usage = struct {
         self.reasoning +|= result.reasoning_tokens;
         self.total +|= result.total_tokens;
     }
+
+    /// Bytes priced as one token by `billedTokens` when a provider sends no
+    /// usage. Three rather than the textbook four: tokenizers do no better
+    /// than four bytes on the English that fills a prompt, so pricing at
+    /// three overstates the bill and a spend ceiling stops on the safe side.
+    const bytes_per_est_token: u64 = 3;
+
+    /// What a response cost a spend ceiling, when the provider's own total
+    /// says nothing about it.
+    ///
+    /// `total_tokens` is the provider's word, and a provider that sends no
+    /// usage block at all leaves it at zero with every counter at zero: the
+    /// turn really billed, the conversation really grew, and a ceiling fed
+    /// that zero never fires, so the run spends without bound under a cap the
+    /// operator set. Where the provider did report, its total stands: an
+    /// estimate below would only double-count what it already summed. Where
+    /// it did not, the bytes are priced instead, at three bytes to a token —
+    /// the conservative end of the usual four, so a ceiling trips early
+    /// rather than late on a run priced by estimate. The prompt side is the
+    /// request the run can measure before the provider answers: the prefix
+    /// is the run's `msgs` length at send time, and the response side is
+    /// every byte the stream charged (`streamed`: text, reasoning, call
+    /// names and arguments), because those bytes are what a later turn
+    /// re-sends as prompt. A missing prompt estimate (`msgs_len` zero)
+    /// prices the response alone.
+    pub fn billedTokens(result: *const ChatResult, msgs_len: usize) u64 {
+        if (result.total_tokens != 0) return result.total_tokens;
+        const est: u64 = @intCast(msgs_len +| result.streamed);
+        return est / bytes_per_est_token +| @intFromBool(est % bytes_per_est_token != 0);
+    }
 };
 
 /// The five counters, in the order every JSON usage writer here emits them: a
@@ -941,6 +971,134 @@ pub const safe_text_widening: usize = 4;
 pub fn safeTextAll(arena: std.mem.Allocator, s: []const u8) []const u8 {
     return safeText(arena, s, s.len *| safe_text_widening);
 }
+/// Streamed model text made safe to write to a terminal, or the text itself
+/// when there is nothing in it to escape.
+///
+/// `safeText` escapes every C0 control, which is right for the one-line
+/// diagnostics it serves and wrong here: an answer's newlines and tabs are
+/// the answer. So the three controls an answer is made of — newline, tab
+/// and carriage return — pass through, and every other byte a terminal acts
+/// on is escaped the same way `safeText` escapes it: the remaining C0
+/// controls and DEL as `\xNN` (ESC among them, which is what turns a
+/// smuggled `\x1b]8;;…` hyperlink or CSI sequence back into visible text),
+/// C1 controls as the code point they are, and the invisible-format code
+/// points `isInvisibleFormat` names. Multi-byte text, emoji included, passes
+/// byte for byte; an invalid byte becomes U+FFFD, as `safeText` writes it.
+/// Nothing is dropped and nothing is reordered, so a reader can still copy
+/// the answer off the screen — what was a control on the wire shows as its
+/// escape rather than acting.
+///
+/// The whole text is returned unallocated when it is already safe, which is
+/// the ordinary case: a streamed answer is budgeted in `writeOutPrefix`'s
+/// arena and allocating a second whole copy per chunk would double it.
+pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
+    var needs: ?usize = null;
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c == '\n' or c == '\t' or c == '\r') {
+            i += 1;
+            continue;
+        }
+        if (c < 0x20 or c == 0x7f) {
+            needs = i;
+            break;
+        }
+        if (c < 0x80) {
+            i += 1;
+            continue;
+        }
+        const len = utf8SequenceLen(s, i);
+        if (len == 0) {
+            needs = i;
+            break;
+        }
+        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+            needs = i;
+            break;
+        }
+        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
+            needs = i;
+            break;
+        };
+        if (isInvisibleFormat(cp)) {
+            needs = i;
+            break;
+        }
+        i += len;
+    }
+    const start = needs orelse return s;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(arena);
+    try out.appendSlice(arena, s[0..start]);
+    i = start;
+    while (i < s.len) {
+        const c = s[i];
+        if ((c >= 0x20 and c < 0x7f) or c == '\n' or c == '\t' or c == '\r') {
+            var end = i + 1;
+            while (end < s.len) : (end += 1) {
+                const d = s[end];
+                if (d == '\n' or d == '\t' or d == '\r') continue;
+                if (d < 0x20 or d >= 0x7f) break;
+            }
+            try out.appendSlice(arena, s[i..end]);
+            i = end;
+            continue;
+        }
+        if (c < 0x20 or c == 0x7f) {
+            try out.appendSlice(arena, &.{ '\\', 'x', hex_digits[c >> 4], hex_digits[c & 0x0f] });
+            i += 1;
+            continue;
+        }
+        const len = utf8SequenceLen(s, i);
+        if (len == 0) {
+            try out.appendSlice(arena, "\u{fffd}");
+            i += 1;
+            continue;
+        }
+        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+            try out.appendSlice(arena, &.{ '\\', 'x', hex_digits[s[i + 1] >> 4], hex_digits[s[i + 1] & 0x0f] });
+            i += len;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
+            i += len;
+            continue;
+        };
+        if (isInvisibleFormat(cp)) {
+            try appendCodepointEscape(&out, arena, cp);
+            i += len;
+            continue;
+        }
+        try out.appendSlice(arena, s[i .. i + len]);
+        i += len;
+    }
+    return out.items;
+}
+
+test "streamed answer text is made terminal-safe without touching plain text" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // Plain answer: returned as-is, no allocation, newlines/tabs/CR kept.
+    const plain = "line one\n\tindented\r\n done \u{65e5}\u{1f600}";
+    try std.testing.expectEqualStrings(plain, try terminalSafeAnswer(arena, plain));
+
+    // ESC (hyperlink/CSI smuggle), BEL, DEL, a C1 control (NEL U+0085), a
+    // bidi override, and an invalid byte all become visible escapes.
+    const hostile = "a\x1b]8;;http://evil\x07b\x7fc\u{0085}\u{202e}\xffd";
+    const shown = try terminalSafeAnswer(arena, hostile);
+    try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x07) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x7f) == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "\\x1b]8;;http://evil\\x07b\\x7fc") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "\\x85") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "\\u202e") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "\u{fffd}d") != null);
+}
+
 
 // The whole-value form is what every diagnostic quoting a path, a model id or a
 // variable's value now uses, so what it guarantees is pinned here: the escaping
@@ -1985,6 +2143,26 @@ test "the five usage counters are emitted in the order the wire names them" {
 // number beyond u64 saturates on the way in, and adding it to a total already
 // near the ceiling must saturate too: a plain `+` would wrap to a small number
 // and report a run that spent almost nothing.
+test "a provider that reports no usage is priced by bytes for the spend ceiling" {
+    // Reported total stands, whatever the byte count would say: estimating
+    // over it would double-count.
+    var reported: ChatResult = .{ .total_tokens = 42, .streamed = 9_000 };
+    try std.testing.expectEqual(@as(u64, 42), Usage.billedTokens(&reported, 9_000));
+
+    // No usage block: prompt bytes (the request as sent) plus response bytes,
+    // at three bytes to a token, rounded up. Below the report it would
+    // otherwise be zero and the ceiling would never fire.
+    var silent: ChatResult = .{ .streamed = 300 };
+    try std.testing.expectEqual(@as(u64, 100), Usage.billedTokens(&silent, 0));
+    try std.testing.expectEqual(@as(u64, 200), Usage.billedTokens(&silent, 300));
+    var two: ChatResult = .{ .streamed = 4 };
+    try std.testing.expectEqual(@as(u64, 2), Usage.billedTokens(&two, 0));
+    var tiny: ChatResult = .{ .streamed = 1 };
+    try std.testing.expectEqual(@as(u64, 1), Usage.billedTokens(&tiny, 0));
+    var nothing: ChatResult = .{};
+    try std.testing.expectEqual(@as(u64, 0), Usage.billedTokens(&nothing, 0));
+}
+
 test "a run total saturates instead of wrapping" {
     // Each counter in turn is taken to the ceiling and added ten more, because
     // a plain `+` on any one of them wraps to a small number and reports a run

@@ -226,6 +226,15 @@ pub const Prompt = struct {
     text: []const u8,
 };
 
+/// The most flattened prompt text one `session/prompt` may carry into the
+/// conversation. The frame cap bounds the wire, but a prompt is re-sent on
+/// every later turn for the life of the session, so its size is a recurring
+/// bill, not a one-time read: a client attaching a multi-megabyte resource
+/// would be charged for it on every turn after. Past this the prompt is
+/// refused rather than truncated, so a cut prompt never reads as the prompt
+/// the user sent.
+const max_prompt_bytes: usize = 256 * 1024;
+
 pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt {
     if (params != .object) return error.InvalidParams;
     _ = try stringField(params, "sessionId");
@@ -282,6 +291,7 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
         }
         return error.InvalidParams;
     }
+    if (out.items.len > max_prompt_bytes) return error.InvalidParams;
     return .{ .text = try out.toOwnedSlice(allocator) };
 }
 
@@ -690,8 +700,14 @@ fn fuzzParams(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expectEqual(session.mcp_servers.len, session.servers.len);
         // The servers are the params' own entries, in order: the same list
         // under both views, or a caller that rejects a transport sees a
-        // different server than the one it would connect.
-        const offered = value.object.get("mcpServers").?.array.items;
+        // different server than the one it would connect. An omitted or null
+        // `mcpServers` is the empty list the parser promises, so it offers
+        // nothing to compare against.
+        const offered: []const std.json.Value = blk: {
+            const list = value.object.get("mcpServers") orelse break :blk &.{};
+            if (list == .null) break :blk &.{};
+            break :blk list.array.items;
+        };
         try std.testing.expectEqual(offered.len, session.servers.len);
         for (session.servers, session.mcp_servers, offered) |entry, full, item| {
             try std.testing.expectEqualStrings(entry.name, full.entry.name);

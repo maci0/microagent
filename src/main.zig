@@ -4032,7 +4032,11 @@ fn runTurn(
     // above, so the record itself is the same either way; only the moment it
     // lands is not.
     session_mod.writeRecord(io, arena, session, model_ms, &result);
-    spent.* +|= result.total_tokens;
+    // Priced through `billedTokens`, not read off the provider's total: a
+    // provider that sends no usage block leaves `total_tokens` at zero, and
+    // a ceiling fed zeros never fires (`msgs` here is still the request as
+    // sent, before `finishTurn` appends this turn to it).
+    spent.* +|= chat_mod.Usage.billedTokens(&result, msgs.items.len);
     try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink);
     if (result.unusable_calls != 0 or result.over_cap_fragments != 0) {
         try conversation_mod.appendMessage(gpa, msgs, "user", "Some requested tool calls were not dispatched because their id/name or JSON arguments were invalid, or the parallel-call limit was exceeded. Reissue only the missing work as valid tool calls.");
@@ -4957,12 +4961,20 @@ fn streamChatOnce(
                 s.emitContent(bytes);
                 return;
             }
-            try net.writeOut(itself.io, bytes);
+            // The same terminal rule as `writeOutPrefix`: the tail of an
+            // answer is model text too, and it reaches the operator's screen
+            // by this flush rather than by the streaming writes.
+            const shown = if (std.Io.File.stdout().isTty(itself.io) catch false)
+                chat_mod.terminalSafeAnswer(itself.arena, bytes) catch bytes
+            else
+                bytes;
+            try net.writeOut(itself.io, shown);
         }
         io: Io,
+        arena: std.mem.Allocator,
         sink: ?*acp_mod.Sink,
     };
-    var emit: Emit = .{ .io = io, .sink = opts.acp_sink };
+    var emit: Emit = .{ .io = io, .arena = arena, .sink = opts.acp_sink };
     flushAnswer(arena, &out_buf, result.content.items.len > 0, &emit) catch |err| {
         net.note(io, arena, "microagent: the text streamed from {s} could not be written to stdout ({s}); the rest of this run's output is not on it either, and the run fails rather than finishing with a partial answer\n", .{ shown_url, @errorName(err) });
         return err;
@@ -5113,10 +5125,21 @@ fn writeOutPrefix(
     if (len == 0) return;
     if (sink) |s| {
         s.emitContent(out_buf.items[0..len]);
-    } else net.writeOut(io, out_buf.items[0..len]) catch |err| {
-        net.note(io, arena, "microagent: the text streamed from {s} could not be written to stdout ({s}); the rest of this run's output is not on it either, and the run fails rather than finishing with a partial answer\n", .{ shown_url, @errorName(err) });
-        return err;
-    };
+    } else {
+        // Model text to a terminal is escaped the way every diagnostic here
+        // is: a provider (or a prompt-injected tool result the model quotes
+        // back) that streams an ESC hyperlink or CSI sequence must not act
+        // on the operator's terminal. Piped stdout keeps the bytes exactly,
+        // so a caller parsing the answer sees what the model sent.
+        const shown = if (std.Io.File.stdout().isTty(io) catch false)
+            chat_mod.terminalSafeAnswer(arena, out_buf.items[0..len]) catch out_buf.items[0..len]
+        else
+            out_buf.items[0..len];
+        net.writeOut(io, shown) catch |err| {
+            net.note(io, arena, "microagent: the text streamed from {s} could not be written to stdout ({s}); the rest of this run's output is not on it either, and the run fails rather than finishing with a partial answer\n", .{ shown_url, @errorName(err) });
+            return err;
+        };
+    }
     net.dropPending(out_buf, null, len);
 }
 

@@ -92,6 +92,13 @@ const exposed_name_separator_bytes: usize = 2;
 /// The longest server description kept. A description is what the model picks
 /// a tool by, and every later turn pays for it.
 const max_mcp_description_bytes: usize = 1024;
+/// How many tools one server may put on the offer. The catalog byte cap
+/// bounds a `tools/list` answer, and the schema cap bounds one entry, but
+/// neither bounds the count: a server listing hundreds of tools at the
+/// schema ceiling fills megabytes of every later request, while a model's
+/// tool list that long is too long to choose from anyway. Past this, the
+/// first tools stand and the rest are skipped, as an unspellable name is.
+const max_tools_per_server: usize = 128;
 /// The window one compressed answer is inflated through. A server is asked
 /// for `gzip` and `deflate` on every request, so the window is a stack frame
 /// rather than something off the call's arena: an allocation failure is the
@@ -2266,6 +2273,10 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
         // run. The first listing wins, as it does for a name the server
         // spells twice under different schemas.
         if ((names.getOrPut(name) catch return null).found_existing) continue;
+        if (found.items.len >= max_tools_per_server) {
+            net.note(io, arena, "microagent: MCP server {s} offers more than {d} tools; the rest past {d} are skipped\n", .{ chat.safeTextAll(arena, server.name), max_tools_per_server, max_tools_per_server });
+            break;
+        }
         const kept_name = arena.dupe(u8, name) catch return null;
         const exposed = exposedToolName(io, arena, server.name, kept_name) catch |err| switch (err) {
             error.NameTooLong => continue,
@@ -2386,7 +2397,9 @@ fn fuzzTools(_: void, smith: *std.testing.Smith) !void {
             }
         }
     }
-    try std.testing.expectEqual(offered_names.count(), built.len);
+    // Past the per-server count ceiling the first tools stand and the rest
+    // are skipped, so the table holds the smaller of the offer and the ceiling.
+    try std.testing.expectEqual(@min(offered_names.count(), max_tools_per_server), built.len);
 
     for (built, 0..) |tool, i| {
         // The half of the exposed name the model calls with, so a `tools/call`
@@ -2475,6 +2488,32 @@ test "a schema over the ceiling is replaced, and one under it is the server's ow
     try std.testing.expect(omitted.len < max_schema_bytes);
     // A provider parses `parameters` as an object, so the replacement is one.
     try std.testing.expect(try std.json.parseFromSliceLeaky(std.json.Value, arena, omitted, .{}) == .object);
+}
+
+test "a server offering more tools than the ceiling keeps only the first of them" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    var scratch_state = std.heap.ArenaAllocator.init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    var listed_buf: std.ArrayList(u8) = .empty;
+    defer listed_buf.deinit(gpa);
+    try listed_buf.appendSlice(gpa, "{\"tools\":[");
+    for (0..max_tools_per_server + 5) |i| {
+        if (i != 0) try listed_buf.append(gpa, ',');
+        try listed_buf.appendSlice(gpa, try arena.print("{{\"name\":\"tool{d}\",\"inputSchema\":{{\"type\":\"object\"}}}}", .{i}));
+    }
+    try listed_buf.appendSlice(gpa, "]}");
+    const listed = try std.json.parseFromSliceLeaky(std.json.Value, arena, listed_buf.items, .{});
+
+    var server: Server = .{ .name = "srv", .run_arena = arena, .transport = .{ .stdio = undefined }, .tools = &.{} };
+    const built = buildTools(std.testing.io, arena, scratch, &server, listed) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, max_tools_per_server), built.len);
+    try std.testing.expectEqualStrings("tool0", built[0].name);
+    try std.testing.expectEqualStrings("tool127", built[built.len - 1].name);
 }
 
 // The fake server the connection tests drive. It answers the three calls a
