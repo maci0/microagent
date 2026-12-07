@@ -1132,8 +1132,10 @@ needs the same `MICROAGENT_API_KEY`, `MICROAGENT_BASE_URL` and `MICROAGENT_MODEL
 
 The agent advertises `close`, `delete`, `list` and `resume` session
 capabilities, text, resource-link and embedded-text prompts, and both stdio and
-HTTP MCP servers. `session/load` also replays user and assistant text for a
-session held by this connection, although `loadSession` is advertised as false.
+HTTP MCP servers. `loadSession` is advertised as false because a session lives
+in memory for the connection: `session/load` still replays user and assistant
+text for a session this connection holds, but it cannot restore one from a
+previous connection.
 Model text arrives as `agent_message_chunk`, each tool call as `tool_call`
 followed by `tool_call_update` statuses (`in_progress`, then `completed` or
 `failed` with its output). A `session/cancel` notification stops the provider

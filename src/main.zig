@@ -11234,7 +11234,11 @@ const acp_usage =
     \\a session, sends prompts as JSON-RPC frames, and receives streamed
     \\session/update notifications and one session/prompt result per turn.
     \\Configuration, credentials, skills and tools resolve exactly as they do
-    \\for a terminal run.
+    \\for a terminal run, and the run flags that set them are accepted here
+    \\too (--config, --model, --base-url, --api-key, --ca-bundle,
+    \\--reasoning-effort, --temperature, --budget, --max-spend-tokens,
+    \\--max-turns, --max-tokens, --stall-timeout). A prompt, --print and
+    \\--repl are refused: prompts arrive as session/prompt frames.
     \\
     \\  -h, --help     this text
     \\  -V, --version  version

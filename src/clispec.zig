@@ -523,12 +523,18 @@ fn writeUpdateCommand(doc: *Doc) !void {
 fn writeAcpCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "acp");
-    try doc.fieldStr("description", "Serve the Agent Client Protocol v1 on stdin and stdout until the client closes stdin, then exit 0. Frames are JSON-RPC, not this program's -o envelope, and -o does not change them. A terminal is not required. A retry is not safe: a session edits the tree and calls tools, and there is no idempotency key.");
+    try doc.fieldStr("description", "Serve the Agent Client Protocol v1 on stdin and stdout until the client closes stdin, then exit 0. Frames are JSON-RPC, not this program's -o envelope, and -o does not change them. Accepts the run flags that configure a session (--config, --model, --base-url, --api-key, --ca-bundle, --reasoning-effort, --temperature, --budget, --max-spend-tokens, --max-turns, --max-tokens, --stall-timeout); a prompt, --print, or --repl is refused. A terminal is not required. A retry is not safe: a session edits the tree and calls tools, and there is no idempotency key.");
     try doc.fieldStr("effects", "non_idempotent");
     try doc.fieldStr("output_kind", "opaque");
     try doc.fieldStr("media_type", "application/json");
     try doc.field("args");
     try doc.beginArr();
+    for ([_][]const u8{ "--config", "--model", "--base-url", "--api-key", "--ca-bundle", "--reasoning-effort", "--temperature", "--budget", "--max-spend-tokens", "--max-turns", "--max-tokens", "--stall-timeout" }) |flag| {
+        try doc.beginElemObj();
+        try doc.fieldStr("name", flag);
+        try doc.fieldStr("type", "string");
+        try doc.endObj();
+    }
     try doc.endArr();
     try writeKinds(doc, &.{ "usage", "config", "failure", "interrupted" });
     try doc.endObj();

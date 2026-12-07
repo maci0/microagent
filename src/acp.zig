@@ -119,7 +119,11 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
         },
         .http, .sse => {
             const url = try stringField(item, "url");
-            if (url.len == 0) return error.InvalidParams;
+            // The same rule the config path holds a remote url to: https, or
+            // http on this machine, with a host and no userinfo. Refusing it
+            // here, as invalid params, beats accepting the session and then
+            // skipping the server in `openRemote` with only a stderr note.
+            if (!mcp.validUrl(url)) return error.InvalidParams;
             var headers: std.ArrayList([2][]const u8) = .empty;
             if (item.object.get("headers")) |header_value| {
                 if (header_value != .array) return error.InvalidParams;
@@ -185,9 +189,13 @@ pub fn parseNewSession(allocator: std.mem.Allocator, params: std.json.Value) !Ne
 
     var servers: std.ArrayList(mcp.Entry) = .empty;
     var full: std.ArrayList(McpServer) = .empty;
-    const list = params.object.get("mcpServers") orelse return error.InvalidParams;
-    if (list != .array) return error.InvalidParams;
-    for (list.array.items) |item| {
+    const items: []const std.json.Value = blk: {
+        const list = params.object.get("mcpServers") orelse break :blk &.{};
+        if (list == .null) break :blk &.{};
+        if (list != .array) return error.InvalidParams;
+        break :blk list.array.items;
+    };
+    for (items) |item| {
         const server = try parseMcpServer(allocator, item);
         try servers.append(allocator, server.entry);
         try full.append(allocator, server);
@@ -277,9 +285,11 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
     return .{ .text = try out.toOwnedSlice(allocator) };
 }
 
-/// The session capabilities this agent advertises. `load` is false because a
-/// conversation lives in memory for the connection; `close` is true and
-/// idempotent, as the specification asks.
+/// The session capabilities this agent advertises. `load` is not one of them:
+/// a conversation lives in memory for the connection, so `session/load` only
+/// replays a session this connection still holds and cannot restore one from
+/// a previous connection. `close` is true and idempotent, as the
+/// specification asks.
 pub const session_capabilities_json =
     \\{"close":{},"delete":{},"list":{},"resume":{}}
 ;
@@ -486,7 +496,9 @@ fn toolKind(name: []const u8) []const u8 {
 
 /// Builds the `initialize` result. Protocol version negotiation is the
 /// client's version when this agent supports it, and this agent only supports
-/// version 1, so the answer is 1 either way.
+/// version 1, so the answer is 1 either way. `loadSession` stays false: a
+/// session lives in memory for the connection, so `session/load` replays one
+/// this connection still holds rather than restoring one from another.
 pub fn initializeResultJson(allocator: std.mem.Allocator, version: []const u8) ![]u8 {
     return allocator.print(
         \\{{"protocolVersion":{d},"agentCapabilities":{{"loadSession":false,"promptCapabilities":{s},"mcpCapabilities":{{"http":true,"sse":false}},"sessionCapabilities":{s}}},"agentInfo":{{"name":"{s}","title":"microagent","version":"{s}"}},"authMethods":[]}}
@@ -783,6 +795,21 @@ test "ACP session accepts stdio MCP servers and rejects invalid input" {
         \\{"cwd":"relative","mcpServers":[]}
     , .{});
     try std.testing.expectError(error.InvalidParams, parseNewSession(a, bad));
+    // An omitted `mcpServers` is the empty list, as the doc above promises;
+    // a present null is the same. Any other type is invalid params.
+    const omitted = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp"}
+    , .{});
+    const bare = try parseNewSession(a, omitted);
+    try std.testing.expectEqual(@as(usize, 0), bare.servers.len);
+    const nulled = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp","mcpServers":null}
+    , .{});
+    try std.testing.expectEqual(@as(usize, 0), (try parseNewSession(a, nulled)).servers.len);
+    const wrong_type = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp","mcpServers":"none"}
+    , .{});
+    try std.testing.expectError(error.InvalidParams, parseNewSession(a, wrong_type));
 }
 
 test "ACP session accepts http MCP servers and optional directories" {
@@ -799,6 +826,21 @@ test "ACP session accepts http MCP servers and optional directories" {
     try std.testing.expectEqualStrings("token", session.servers[0].api_key);
     try std.testing.expectEqualStrings("Authorization", session.servers[0].api_key_header);
     try std.testing.expectEqual(session.mcp_servers[0].transport, .http);
+    // A remote url this run will not POST to is refused here, where the
+    // caller can act on it, rather than accepted into the session and then
+    // skipped by `openRemote`.
+    const plain_http = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/workspace","mcpServers":[{"type":"http","name":"remote","url":"http://mcp.example.com/mcp"}]}
+    , .{});
+    try std.testing.expectError(error.InvalidParams, parseNewSession(a, plain_http));
+    const userinfo = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/workspace","mcpServers":[{"type":"http","name":"remote","url":"https://user:pw@mcp.example.com/mcp"}]}
+    , .{});
+    try std.testing.expectError(error.InvalidParams, parseNewSession(a, userinfo));
+    const loopback = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/workspace","mcpServers":[{"type":"http","name":"remote","url":"http://127.0.0.1:8080/mcp"}]}
+    , .{});
+    try std.testing.expectEqualStrings("http://127.0.0.1:8080/mcp", (try parseNewSession(a, loopback)).servers[0].url);
 }
 
 test "ACP prompts flatten text and resources, and refuse media this agent cannot use" {
