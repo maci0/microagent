@@ -3417,7 +3417,7 @@ const tool_clock: Io.Clock = .awake;
 /// says it did. `ok` is the ordinary one; the other two are what a reader of
 /// stderr is looking for, because a call that failed or was never run left
 /// nothing behind but the model's own record of it inside the conversation.
-const ToolOutcome = enum { ok, failed, not_run };
+const ToolOutcome = chat_mod.ToolOutcome;
 
 /// The run's time budget as an instant on the clock the loop already reads.
 /// Every part of a turn asks this, not just the top of the loop: a provider
@@ -4067,7 +4067,10 @@ fn runTurn(
     // the reason already on stderr.
     var result = streamChat(client, io, gpa, arena, opts, ep, prefix, budget, msgs.items) catch |err| switch (err) {
         error.Cancelled, error.Canceled => return .cut_off,
-        error.BudgetExhausted => return .cut_off,
+        error.BudgetExhausted => {
+            session_mod.writeFailure(io, arena, session, session_mod.elapsedMs(io, model_clock, asked), @errorName(err));
+            return .cut_off;
+        },
         error.ResponseTooLarge => {
             session_mod.writeFailure(io, arena, session, session_mod.elapsedMs(io, model_clock, asked), @errorName(err));
             return .cut_off;
@@ -4089,19 +4092,17 @@ fn runTurn(
     // is on `model_clock` and not the budget's, because a suspended machine
     // spent no time generating: see that constant.
     const model_ms = session_mod.elapsedMs(io, model_clock, asked);
-    // The record is written before the tools run, not after them. A turn that
-    // builds or tests holds the log for as long as the tools do, and a monitor
-    // following a run is told it is still going while the answer to the last
-    // response it has read is minutes old. The model time is already taken
-    // above, so the record itself is the same either way; only the moment it
-    // lands is not.
-    session_mod.writeRecord(io, arena, session, model_ms, &result);
+    // The record is written after `finishTurn` so it carries the tool calls
+    // this response dispatched (name/outcome/elapsed). The model time is
+    // already taken above, so `elapsed_ms` is unchanged; only the landing
+    // moment moves, and a monitor sees the turn complete rather than partial.
     // Priced through `billedTokens`, not read off the provider's total: a
     // provider that sends no usage block leaves `total_tokens` at zero, and
     // a ceiling fed zeros never fires (`msgs` here is still the request as
     // sent, before `finishTurn` appends this turn to it).
     spent.* +|= chat_mod.Usage.billedTokens(&result, msgs.items.len);
     try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink);
+    session_mod.writeRecord(io, arena, session, model_ms, &result);
     if (result.unusable_calls != 0 or result.over_cap_fragments != 0) {
         try conversation_mod.appendMessage(gpa, msgs, "user", "Some requested tool calls were not dispatched because their id/name or JSON arguments were invalid, or the parallel-call limit was exceeded. Reissue only the missing work as valid tool calls.");
         return .wants_tools;
@@ -4730,6 +4731,7 @@ fn streamChatOnce(
     var body_chunk: [64 * 1024]u8 = undefined;
     var dropped_optional = false;
     var attempt: u32 = 0;
+    var response_head_status: std.http.Status = .ok;
     // A rate limit, or a connection that died before the request was on the
     // wire, is the provider's weather rather than the review's verdict: retry
     // those rather than making gauntlet redo the whole review against a tree
@@ -4775,6 +4777,7 @@ fn streamChatOnce(
             noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
+        response_head_status = response.head.status;
         if (debugOn()) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
         if (response.head.status != .ok) {
             // The one retry the declaration above is for, on the status that
@@ -4860,7 +4863,7 @@ fn streamChatOnce(
         break :retry response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
     };
 
-    var result: chat_mod.ChatResult = .{};
+    var result: chat_mod.ChatResult = .{ .http_status = @backingInt(response_head_status), .attempts = attempt };
     errdefer result.deinit(gpa);
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
     errdefer chat_mod.deinitCalls(gpa, &calls);
@@ -5365,6 +5368,7 @@ fn finishTurn(
             // no half is reached on this path, and this outcome is the only
             // record a reader has of a call the budget refused to pay for.
             noteCallNotRun(io, arena, call);
+            result.tool_records.append(arena, .{ .name = call.name, .outcome = .not_run, .elapsed_ms = 0 }) catch {};
             noteToolOutcome(io, arena, call.name, .not_run, 0);
             if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, "failed", "error: not run, the run's time budget is exhausted");
             break :blk "error: not run, the run's time budget is exhausted";
@@ -5399,10 +5403,15 @@ fn finishTurn(
                 // failure as text) is named here, so a result reading
                 // `error: OutOfMemory` says which of the calls ran out.
                 const spelled = try arena.print("error: {s}: {s}", .{ chat_mod.safeText(arena, call.name, 40), @errorName(err) });
-                noteToolOutcome(io, arena, call.name, .failed, session_mod.elapsedMs(io, tool_clock, started_ns));
+                const failed_ms = session_mod.elapsedMs(io, tool_clock, started_ns);
+                result.tool_records.append(arena, .{ .name = call.name, .outcome = .failed, .elapsed_ms = failed_ms }) catch {};
+                noteToolOutcome(io, arena, call.name, .failed, failed_ms);
                 break :blk2 spelled;
             };
-            noteToolOutcome(io, arena, call.name, if (tool_mod.resultFailed(answer)) .failed else .ok, session_mod.elapsedMs(io, tool_clock, started_ns));
+            const outcome_ms = session_mod.elapsedMs(io, tool_clock, started_ns);
+            const outcome: ToolOutcome = if (tool_mod.resultFailed(answer)) .failed else .ok;
+            result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = outcome_ms }) catch {};
+            noteToolOutcome(io, arena, call.name, outcome, outcome_ms);
             if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (tool_mod.resultFailed(answer)) "failed" else "completed", answer);
             break :blk answer;
         };

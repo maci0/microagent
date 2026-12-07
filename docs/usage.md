@@ -1032,8 +1032,9 @@ price is two disk round trips per response, against seconds of provider time. A 
 is named on stderr and the run keeps appending: what is at risk is the guarantee, not the data.
 
 **There is no backup and no restore procedure, because there is nothing to restore from.** The
-log is an append-only record of counters, a working directory and a model name, never prompt or
-output text. No reader replays it, so a lost or deleted log loses an accounting trail, not work.
+log is an append-only record of counters, a working directory, a model name, the turn number,
+the provider HTTP status and attempt count, and the tool calls each turn dispatched (name,
+outcome, elapsed milliseconds), never prompt or output text or tool arguments. No reader replays it, so a lost or deleted log loses an accounting trail, not work.
 The RPO for that trail is whatever the operator backs up themselves: to keep the store across a
 machine loss, copy `~/.microagent/sessions`, and the config file beside it because it may hold an
 `api_key`, to your own backup. The RTO for restoring such a copy is a file copy: the store is

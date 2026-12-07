@@ -16,6 +16,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Added
 
+- Session log records now carry a 1-based `turn` number, the provider
+  `http_status` and `attempts`, and a `tool_calls` list (name, outcome,
+  elapsed milliseconds) for the calls each turn dispatched, written after
+  the tools run so the outcomes are in the durable record. A budget-cut
+  turn also gets a failure record instead of vanishing from the log.
 - Fuzz harnesses, through `std.testing.fuzz`, for the two parser surfaces that
   had none: the ACP `session/new` and `session/prompt` params a client sends,
   and the provider's `GET /models` answer `discover_models` reads. The params

@@ -94,6 +94,11 @@ pub const Session = struct {
     /// runs of the same scenario produce two identical file names carrying two
     /// different timelines.
     pinned_ns: ?i128 = null,
+    /// 1-based count of records written to this log. A monitor correlating
+    /// a later stderr tool line or ACP update with the record for the turn
+    /// that produced it has only `ts` until two turns land in the same
+    /// millisecond; the turn number is the join key.
+    turn: u64 = 0,
 };
 
 /// How many names `createSessionLog` tries before it gives the run no log. The
@@ -755,7 +760,7 @@ pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
 /// the log is dropped, so the run is not left appending to a file nothing reads
 /// and saying nothing about the gap.
 pub fn writeRecord(io: Io, arena: std.mem.Allocator, session: *?Session, elapsed_ms: u64, result: *const chat.ChatResult) void {
-    write(io, arena, session, .{ .elapsed_ms = elapsed_ms, .response = result });
+    write(io, arena, session, .{ .elapsed_ms = elapsed_ms, .response = result, .http_status = result.http_status, .attempts = result.attempts, .tool_calls = result.tool_records.items });
 }
 
 /// One turn whose provider call never answered, as a line of the same shape a
@@ -771,6 +776,14 @@ pub fn writeRecord(io: Io, arena: std.mem.Allocator, session: *?Session, elapsed
 pub fn writeFailure(io: Io, arena: std.mem.Allocator, session: *?Session, elapsed_ms: u64, failure: []const u8) void {
     write(io, arena, session, .{ .elapsed_ms = elapsed_ms, .failure = failure });
 }
+
+/// One call the turn dispatched, as the durable record spells it: the name
+/// the provider asked for, whether it succeeded, and how long it took on the
+/// run's own clock. The stderr outcome line has the same three facts but no
+/// timestamp or turn to join on, and ACP/pipe runs may never see stderr at
+/// all, so without this the session log can say a turn asked for tools but
+/// not which dependency failed.
+pub const ToolCallRecord = chat.ToolRecord;
 
 /// What one line says about one turn. A turn the provider answered carries the
 /// response; a turn it did not carries the reason and no response. One shape
@@ -788,10 +801,22 @@ pub const Record = struct {
     /// message, so it carries no provider bytes and needs nothing but the
     /// escaper every other string in the line gets.
     failure: []const u8 = "",
+    /// Calls dispatched for this response, spelled by `finishTurn` from the
+    /// same outcomes it writes to stderr. Empty on a failure record and on
+    /// a response that asked for no tools.
+    tool_calls: []const ToolCallRecord = &.{},
+    /// HTTP status of the successful head, or 0 when no head arrived. Lets
+    /// a monitor tell a 200 stream apart from a retry that landed on 200
+    /// only via `attempts`; a failure record carries it too where known.
+    http_status: u16 = 0,
+    /// Provider asks spent reaching the head (1 for a clean first try).
+    attempts: u32 = 0,
 };
 
 fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) void {
     const s = session.* orelse return;
+    session.*.?.turn += 1;
+    const turn = session.*.?.turn;
     // `s.dir` is the directory the run was given, escaped for the reason
     // `createSessionLog` gives.
     const shown = chat.safeTextAll(arena, s.dir);
@@ -809,7 +834,7 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // name a replay reproduces and a timeline it cannot. `open` does not pin,
     // so a production run is on the clock exactly as before.
     const ts_ms = recordStampMs(s.pinned_ns orelse Io.Clock.real.now(io).nanoseconds);
-    const line = sessionRecord(arena, ts_ms, s.cwd, s.model, record) catch |err| {
+    const line = sessionRecord(arena, ts_ms, turn, s.cwd, s.model, record) catch |err| {
         net.note(io, arena, "microagent: a session record for {s} could not be built ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
         close(io, session);
         return;
@@ -874,6 +899,7 @@ const session_record_scaffolding_bytes = 512;
 fn sessionRecord(
     allocator: std.mem.Allocator,
     ts_ms: i64,
+    turn: u64,
     cwd: []const u8,
     model: []const u8,
     record: Record,
@@ -884,7 +910,7 @@ fn sessionRecord(
     var jb = chat.JsonBuf.initCapacity(allocator, session_record_scaffolding_bytes +
         cwd.len + model.len + record.failure.len + streamStringBytes(record.response));
     const w = jb.writer();
-    try w.print("{{\"ts\":{d},\"cwd\":", .{ts_ms});
+    try w.print("{{\"ts\":{d},\"turn\":{d},\"cwd\":", .{ ts_ms, turn });
     try chat.writeJsonString(w, cwd);
     try w.writeAll(",\"model\":");
     try chat.writeJsonString(w, model);
@@ -929,10 +955,25 @@ fn sessionRecord(
         .reasoning = r.reasoning_tokens,
         .total = r.total_tokens,
     } else .{};
-    try w.print(",\"elapsed_ms\":{d},\"usage\":{{" ++ chat.usage_fields, .{
-        record.elapsed_ms, usage.prompt, usage.cached, usage.completion, usage.reasoning, usage.total,
+    try w.print(",\"elapsed_ms\":{d},\"http_status\":{d},\"attempts\":{d},\"usage\":{{" ++ chat.usage_fields, .{
+        record.elapsed_ms, record.http_status, record.attempts, usage.prompt, usage.cached, usage.completion, usage.reasoning, usage.total,
     });
-    try w.writeAll("}}\n");
+    try w.writeAll("}");
+    if (record.tool_calls.len != 0) {
+        try w.writeAll(",\"tool_calls\":[");
+        for (record.tool_calls, 0..) |call, idx| {
+            if (idx != 0) try w.writeAll(",");
+            try w.writeAll("{\"name\":");
+            try chat.writeJsonString(w, chat.safeText(allocator, call.name, 40));
+            try w.print(",\"outcome\":\"{s}\",\"elapsed_ms\":{d}}}", .{ switch (call.outcome) {
+                .ok => "ok",
+                .failed => "failed",
+                .not_run => "not_run",
+            }, call.elapsed_ms });
+        }
+        try w.writeAll("]");
+    }
+    try w.writeAll("}\n");
     return jb.items();
 }
 
@@ -994,14 +1035,19 @@ test "session record carries one response's counters, cwd and model time" {
     result.fingerprint = try arena.dupe(u8, "fp_9c1e");
     result.stream_error = try arena.dupe(u8, "rate_limit: slow down");
 
-    const line = try sessionRecord(arena, 1759000000000, "/home/me/proj", "deepseek/deepseek-v4-flash", .{ .elapsed_ms = 1234, .response = &result });
+    result.http_status = 200;
+    result.attempts = 2;
+    const line = try sessionRecord(arena, 1759000000000, 3, "/home/me/proj", "deepseek/deepseek-v4-flash", .{ .elapsed_ms = 1234, .response = &result, .http_status = 200, .attempts = 2, .tool_calls = &.{
+        .{ .name = "bash", .outcome = .failed, .elapsed_ms = 42 },
+        .{ .name = "search", .outcome = .ok, .elapsed_ms = 7 },
+    } });
     try std.testing.expectEqualStrings(
-        "{\"ts\":1759000000000,\"cwd\":\"/home/me/proj\",\"model\":\"deepseek/deepseek-v4-flash\"," ++
+        "{\"ts\":1759000000000,\"turn\":3,\"cwd\":\"/home/me/proj\",\"model\":\"deepseek/deepseek-v4-flash\"," ++
             "\"finish_reason\":\"stop\"," ++
             "\"served_model\":\"deepseek/deepseek-v4-flash-0726\",\"fingerprint\":\"fp_9c1e\"," ++
             "\"stream_error\":\"rate_limit: slow down\"," ++
-            "\"elapsed_ms\":1234,\"usage\":{\"prompt_tokens\":910,\"cached_tokens\":832," ++
-            "\"completion_tokens\":18,\"reasoning_tokens\":0,\"total_tokens\":928}}\n",
+            "\"elapsed_ms\":1234,\"http_status\":200,\"attempts\":2,\"usage\":{\"prompt_tokens\":910,\"cached_tokens\":832," ++
+            "\"completion_tokens\":18,\"reasoning_tokens\":0,\"total_tokens\":928},\"tool_calls\":[{\"name\":\"bash\",\"outcome\":\"failed\",\"elapsed_ms\":42},{\"name\":\"search\",\"outcome\":\"ok\",\"elapsed_ms\":7}]}\n",
         line,
     );
 }
@@ -1016,15 +1062,15 @@ test "a turn that never got a response is a record with the reason and no counte
     defer state.deinit();
     const arena = state.allocator();
 
-    const line = try sessionRecord(arena, 1759000000000, "/home/me/proj", "deepseek/deepseek-v4-flash", .{
+    const line = try sessionRecord(arena, 1759000000000, 1, "/home/me/proj", "deepseek/deepseek-v4-flash", .{
         .elapsed_ms = 900,
         .failure = "ConnectionRefused",
     });
     try std.testing.expectEqualStrings(
-        "{\"ts\":1759000000000,\"cwd\":\"/home/me/proj\",\"model\":\"deepseek/deepseek-v4-flash\"," ++
+        "{\"ts\":1759000000000,\"turn\":1,\"cwd\":\"/home/me/proj\",\"model\":\"deepseek/deepseek-v4-flash\"," ++
             "\"finish_reason\":\"\",\"served_model\":\"\",\"fingerprint\":\"\",\"stream_error\":\"\"," ++
             "\"error\":\"ConnectionRefused\"," ++
-            "\"elapsed_ms\":900,\"usage\":{\"prompt_tokens\":0,\"cached_tokens\":0," ++
+            "\"elapsed_ms\":900,\"http_status\":0,\"attempts\":0,\"usage\":{\"prompt_tokens\":0,\"cached_tokens\":0," ++
             "\"completion_tokens\":0,\"reasoning_tokens\":0,\"total_tokens\":0}}\n",
         line,
     );
@@ -1032,7 +1078,7 @@ test "a turn that never got a response is a record with the reason and no counte
     // The reason is this program's own vocabulary, but a caller that names its
     // own error is one `writeFailure` call away, and a newline in it would split
     // the record into two the monitor will not join back together.
-    const split = try sessionRecord(arena, 2, "/tmp", "m", .{ .elapsed_ms = 1, .failure = "a\"b\\c\nd" });
+    const split = try sessionRecord(arena, 2, 2, "/tmp", "m", .{ .elapsed_ms = 1, .failure = "a\"b\\c\nd" });
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, split, "\n"));
 
     // And a line a monitor already parses: the whole record is one JSON object,
@@ -1047,12 +1093,12 @@ test "session record escapes a directory that needs it" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     var result: chat.ChatResult = .{ .completion_tokens = 4 };
-    const line = try sessionRecord(state.allocator(), 1, "/tmp/a\"b\\c", "m", .{ .elapsed_ms = 5, .response = &result });
+    const line = try sessionRecord(state.allocator(), 1, 1, "/tmp/a\"b\\c", "m", .{ .elapsed_ms = 5, .response = &result });
     try std.testing.expectEqualStrings(
-        "{\"ts\":1,\"cwd\":\"/tmp/a\\\"b\\\\c\",\"model\":\"m\"," ++
+        "{\"ts\":1,\"turn\":1,\"cwd\":\"/tmp/a\\\"b\\\\c\",\"model\":\"m\"," ++
             "\"finish_reason\":\"\"," ++
             "\"served_model\":\"\",\"fingerprint\":\"\",\"stream_error\":\"\"," ++
-            "\"elapsed_ms\":5,\"usage\":{\"prompt_tokens\":0,\"cached_tokens\":0," ++
+            "\"elapsed_ms\":5,\"http_status\":0,\"attempts\":0,\"usage\":{\"prompt_tokens\":0,\"cached_tokens\":0," ++
             "\"completion_tokens\":4,\"reasoning_tokens\":0,\"total_tokens\":0}}\n",
         line,
     );
@@ -1177,6 +1223,7 @@ test "a store opened from a chosen instant is named from it and stamps its recor
         checked += 1;
         const parsed = std.json.parseFromSlice(std.json.Value, arena, entry, .{}) catch return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(i64, 4 + @as(i64, @intCast(checked))), parsed.value.object.get("elapsed_ms").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(checked)), parsed.value.object.get("turn").?.integer);
         // The same instant the file is named, on both sides of the assertion: a
         // stamp read off the machine here would be years away from this one and
         // only the equality catches it.
@@ -2192,7 +2239,7 @@ fn fuzzSessionRecord(_: void, smith: *std.testing.Smith) !void {
         .stream_error = stream_error,
     };
 
-    const line = try sessionRecord(arena, ts_ms, cwd, model, .{ .elapsed_ms = elapsed_ms, .response = &result });
+    const line = try sessionRecord(arena, ts_ms, 1, cwd, model, .{ .elapsed_ms = elapsed_ms, .response = &result });
 
     // One record, one line. The store is JSONL and a monitor reads it while the
     // run is still going, so a newline inside any of the strings splits the

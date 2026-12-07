@@ -200,6 +200,14 @@ test "only the tools that change a file say they write" {
     }
 }
 
+/// One dispatched call, as the session record spells it.
+pub const ToolOutcome = enum { ok, failed, not_run };
+pub const ToolRecord = struct {
+    name: []const u8,
+    outcome: ToolOutcome,
+    elapsed_ms: u64,
+};
+
 pub const ChatResult = struct {
     content: std.ArrayList(u8) = .empty,
     /// Replayed on assistant messages for interleaved thinking/tool calls.
@@ -266,6 +274,9 @@ pub const ChatResult = struct {
     /// Calls removed for missing ids/names or malformed arguments. The loop
     /// must recover the missing work even when no runnable call remains.
     unusable_calls: usize = 0,
+    http_status: u16 = 0,
+    attempts: u32 = 0,
+    tool_records: std.ArrayList(ToolRecord) = .empty,
 
     /// The response outlives the turn's arena, so what a turn keeps is
     /// allocated here and released with the turn rather than at process exit.
