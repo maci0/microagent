@@ -2550,6 +2550,18 @@ const max_model_id_bytes: usize = 256;
 const discover_timeout_ms: u64 = 10_000;
 /// Nesting past this is not a model list.
 const max_models_json_depth: usize = 64;
+/// The most ACP sessions one connection holds at once. Each session owns its
+/// MCP servers (children, pipes) and conversation; a client that only ever
+/// opens `session/new` without `session/close` would otherwise accumulate
+/// them for the life of the process. Past this, a new session is refused
+/// until one is closed.
+const max_acp_sessions: usize = 16;
+/// The most unread ACP frames the reader thread may queue. A prompt runs to
+/// completion before the next frame is read, so a client pipelining frames
+/// faster than prompts finish would otherwise grow this queue without bound;
+/// each frame is already capped, but their count was not. Past this the
+/// reader stops reading (backpressure on stdin) until the loop drains.
+const max_acp_queued_frames: usize = 128;
 
 /// A provider's model id as a selector may show it: printable ASCII without
 /// spaces, the spelling every OpenAI-compatible router uses.
@@ -10219,6 +10231,14 @@ const AcpMailbox = struct {
     fn push(self: *AcpMailbox, frame: []u8) !void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
+        // Backpressure, not growth: when the queue is full the reader waits
+        // here (holding only this frame) until the loop pops one. The frame
+        // itself stays owned by the caller until this returns, so a reader
+        // that gives up while waiting still frees it itself.
+        while (self.frames.items.len >= max_acp_queued_frames and !self.done) {
+            self.condition.wait(self.io, &self.mutex) catch return error.Canceled;
+        }
+        if (self.done) return error.Canceled;
         try self.frames.append(self.gpa, frame);
         self.condition.signal(self.io);
     }
@@ -10230,7 +10250,10 @@ const AcpMailbox = struct {
             self.condition.wait(self.io, &self.mutex) catch return null;
         }
         if (self.frames.items.len == 0) return null;
-        return self.frames.orderedRemove(0);
+        const frame = self.frames.orderedRemove(0);
+        // A slot freed may unblock a reader waiting in `push`.
+        self.condition.broadcast(self.io);
+        return frame;
     }
 
     fn finish(self: *AcpMailbox) void {
@@ -10238,6 +10261,17 @@ const AcpMailbox = struct {
         self.done = true;
         self.condition.broadcast(self.io);
         self.mutex.unlock(self.io);
+    }
+
+    /// Blocks until the queue has room for one more frame, or the mailbox is
+    /// finished. The reader waits here before reading the next frame, so a
+    /// full queue stops stdin reads (backpressure) rather than piling up.
+    fn waitForRoom(self: *AcpMailbox) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        while (self.frames.items.len >= max_acp_queued_frames and !self.done) {
+            self.condition.wait(self.io, &self.mutex) catch return;
+        }
     }
 
     fn setActive(self: *AcpMailbox, flag: ?*std.atomic.Value(bool), session_id: []const u8) void {
@@ -10294,9 +10328,11 @@ const AcpMailbox = struct {
 
     fn deinit(self: *AcpMailbox) void {
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
+        self.done = true;
+        self.condition.broadcast(self.io);
         for (self.frames.items) |frame| self.gpa.free(frame);
         self.frames.deinit(self.gpa);
+        self.mutex.unlock(self.io);
     }
 };
 
@@ -10309,6 +10345,7 @@ fn acpReaderThread(mailbox: *AcpMailbox) void {
     var arena = std.heap.ArenaAllocator.init(mailbox.gpa);
     defer arena.deinit();
     while (true) {
+        mailbox.waitForRoom();
         const frame = acpReadFrame(mailbox.io, &input.interface, mailbox.gpa, &pending, &scanned, null) catch {
             mailbox.finish();
             return;
@@ -10529,6 +10566,11 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 acpErrorFor(&conn, request, err);
                 continue;
             };
+            if (conn.sessions.count() >= max_acp_sessions) {
+                net.note(io, conn.arena, "microagent: acp: session limit ({d}) reached; close a session before opening another\n", .{max_acp_sessions});
+                acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Too many sessions");
+                continue;
+            }
             // Once per process, on the first session, so `initialize` never
             // waits on the provider.
             if (discover_pending) {
@@ -10537,6 +10579,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             }
             if (acpStartSession(io, &conn, &client, init.environ_map, &opts, arena, new_session, config_servers, skill_block, loaded.system_prompt_extra, loaded.agents_files)) |session| {
                 conn.sessions.put(gpa, session.id, session) catch {
+                    session.opts.mcp.shutdown(io);
                     acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
                     continue;
                 };
