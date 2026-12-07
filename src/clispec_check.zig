@@ -40,16 +40,26 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     if (commands.items.len == 0) return error.EmptyCommands;
     try expectErrors(root);
 
-    const filtered = try run(gpa, io, bin, &.{ "schema", "update" }, &env);
-    try expectExit(filtered, 0);
-    const one = try parseObject(arena, filtered.stdout);
-    const one_cmds = try fieldArr(one, "commands");
-    if (one_cmds.items.len != 1) return error.FilterMissed;
-    const update_cmd = switch (one_cmds.items[0]) {
-        .object => |o| o,
-        else => return error.NotObject,
-    };
-    try expectStr(update_cmd, "name", "update");
+    for ([_][]const u8{ "update", "upgrade" }) |name| {
+        const filtered = try run(gpa, io, bin, &.{ "schema", name }, &env);
+        try expectExit(filtered, 0);
+        const one = try parseObject(arena, filtered.stdout);
+        const one_cmds = try fieldArr(one, "commands");
+        if (one_cmds.items.len != 1) return error.FilterMissed;
+        const update_cmd = switch (one_cmds.items[0]) {
+            .object => |o| o,
+            else => return error.NotObject,
+        };
+        try expectStr(update_cmd, "name", name);
+    }
+
+    const update_help = try run(gpa, io, bin, &.{ "update", "--help" }, &env);
+    try expectExit(update_help, 0);
+    for ([_][]const []const u8{ &.{ "upgrade", "--help" }, &.{ "help", "upgrade" } }) |args| {
+        const alias_help = try run(gpa, io, bin, args, &env);
+        try expectExit(alias_help, 0);
+        if (!std.mem.eql(u8, update_help.stdout, alias_help.stdout)) return error.UpdateAliasHelp;
+    }
 
     const missing = try run(gpa, io, bin, &.{ "schema", "nope" }, &env);
     try expectExit(missing, 2);
@@ -89,6 +99,7 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
         &.{ "-o", "json", "acp", "--nope" },
         &.{ "-o", "json", "setup", "--nope" },
         &.{ "-o", "json", "update", "--nope" },
+        &.{ "-o", "json", "upgrade", "--nope" },
         &.{ "-o", "json", "schema", "nope" },
         &.{ "-o", "json", "--output=invalid" },
     }) |args| {

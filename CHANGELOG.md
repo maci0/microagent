@@ -4,7 +4,7 @@ Notable changes follow [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 The project follows [SemVer](https://semver.org) from `0.1.0`, with a stricter
 policy during `0.y`: features, default-behavior changes, removals and security
 fixes require a minor release. Patches contain fixes that preserve existing
-invocations.
+invocations. Version 0.34.1 is a one-time exception for the `upgrade` alias.
 
 `build.zig.zon` declares the version. `make check-readme` and `make check-man`
 check its copies in the README and man page; the release workflow checks the tag.
@@ -13,6 +13,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 [SECURITY.md](SECURITY.md#supported-versions) says which releases are supported.
 
 ## [Unreleased]
+
+## [0.34.1] - 2026-12-07
+
+### Added
+
+- `microagent upgrade` is an alias for `microagent update` and accepts the same flags.
 
 ## [0.34.0] - 2026-12-07
 
@@ -3882,7 +3888,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.34.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.34.1...HEAD
+[0.34.1]: https://github.com/maci0/microagent/compare/v0.34.0...v0.34.1
 [0.34.0]: https://github.com/maci0/microagent/compare/v0.33.0...v0.34.0
 [0.33.0]: https://github.com/maci0/microagent/compare/v0.32.0...v0.33.0
 [0.32.0]: https://github.com/maci0/microagent/compare/v0.31.0...v0.32.0

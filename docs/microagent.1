@@ -1,7 +1,7 @@
 .\" Man page for microagent. `make check-man` checks that every flag
 .\" `microagent --help` and `microagent update --help` list appears here, and
 .\" the unit suite checks that every environment variable the binary reads does.
-.TH MICROAGENT 1 "2026-12-07" "microagent 0.34.0" "User Commands"
+.TH MICROAGENT 1 "2026-12-07" "microagent 0.34.1" "User Commands"
 .SH NAME
 microagent \- tiny OpenAI-compatible coding agent
 .SH SYNOPSIS
@@ -16,6 +16,9 @@ microagent \- tiny OpenAI-compatible coding agent
 .B microagent update
 .RB [ \-c | \-\-check ]
 .br
+.B microagent upgrade
+.RB [ \-c | \-\-check ]
+.br
 .B microagent setup
 .RI [ "\-\-config file" ]
 .br
@@ -25,7 +28,7 @@ microagent \- tiny OpenAI-compatible coding agent
 .B microagent acp
 .br
 .B "microagent help"
-.RI [ "setup | update | schema | acp" ]
+.RI [ "setup | update | upgrade | schema | acp" ]
 .SH DESCRIPTION
 .B microagent
 is a coding agent for any OpenAI-compatible provider. It sends a task to the
@@ -255,6 +258,10 @@ and
 .B "microagent setup \-\-help"
 print setup usage without creating a config.
 .SH UPDATE SUBCOMMAND
+.B microagent upgrade
+is an alias for
+.BR "microagent update" .
+.PP
 .B microagent update
 downloads
 .I microagent\-<tag>\-<target>

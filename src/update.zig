@@ -676,6 +676,8 @@ const usage_text =
     \\usage: microagent update [-c | --check]
     \\       microagent update -h | -V
     \\
+    \\Alias: microagent upgrade.
+    \\
     \\Downloads microagent-<tag>-<target> and its .sha256 sidecar from the latest
     \\GitHub release and replaces this binary only when the digest matches.
     \\

@@ -59,6 +59,7 @@ const commands = [_]struct { name: []const u8, kind: CommandKind }{
     .{ .name = "help", .kind = .help },
     .{ .name = "setup", .kind = .setup },
     .{ .name = "update", .kind = .update },
+    .{ .name = "upgrade", .kind = .update },
     .{ .name = "acp", .kind = .acp },
 };
 
@@ -364,7 +365,7 @@ fn writeDocument(doc: *Doc, filter: []const u8) !void {
             .schema => try writeSchemaCommand(doc),
             .help => try writeHelpCommand(doc),
             .setup => try writeSetupCommand(doc),
-            .update => try writeUpdateCommand(doc),
+            .update => try writeUpdateCommand(doc, command.name),
             .acp => try writeAcpCommand(doc),
         }
     }
@@ -516,9 +517,9 @@ fn writeSetupCommand(doc: *Doc) !void {
     try doc.endObj();
 }
 
-fn writeUpdateCommand(doc: *Doc) !void {
+fn writeUpdateCommand(doc: *Doc, name: []const u8) !void {
     try doc.beginElemObj();
-    try doc.fieldStr("name", "update");
+    try doc.fieldStr("name", name);
     try doc.fieldStr("description", "Install the latest GitHub release when this build is older, and exit 0 when it is already current. --check reports and installs nothing. A retry is safe: the binary is replaced only after the checksum matches, and a current build is left in place.");
     try doc.fieldStr("effects", "idempotent");
     try doc.fieldStr("cardinality", "single");

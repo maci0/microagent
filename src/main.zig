@@ -673,7 +673,7 @@ fn runMain(init: std.process.Init) !u8 {
             .schema => return if (writeText(io, clispec.schema_usage)) 0 else 1,
             .acp => return if (writeText(io, acp_usage)) 0 else 1,
         } else if (rest.len == 1)
-            return usageError(io, "help takes no argument '{s}'; subcommands are setup, update, schema, and acp", .{clip(rest[0])})
+            return usageError(io, "help takes no argument '{s}'; subcommands are setup, update (or upgrade), schema, and acp", .{clip(rest[0])})
         else
             // The word that names no subcommand is named, the way the
             // single-argument case above names it: a count sends the reader
@@ -1305,10 +1305,11 @@ const help_text =
     \\usage: microagent [options] "<prompt>"
     \\       microagent --repl [options] ["<prompt>"]
     \\       microagent update [-c | --check]
+    \\       microagent upgrade [-c | --check]
     \\       microagent setup [--config <file>]
     \\       microagent schema [command]
     \\       microagent acp
-    \\       microagent help [setup | update | schema | acp]
+    \\       microagent help [setup | update | upgrade | schema | acp]
     \\
     \\      --repl             read one prompt per line; /quit or /exit or EOF
     \\                         exits, /help lists the session's commands.
@@ -1634,10 +1635,11 @@ test "the help text spells every invocation in the usage block" {
     const lines = [_][]const u8{
         "usage: microagent [options] \"<prompt>\"",
         "       microagent update [-c | --check]",
+        "       microagent upgrade [-c | --check]",
         "       microagent setup [--config <file>]",
         "       microagent schema [command]",
         "       microagent acp",
-        "       microagent help [setup | update | schema | acp]",
+        "       microagent help [setup | update | upgrade | schema | acp]",
     };
     for (lines) |line| {
         if (std.mem.indexOf(u8, help_text, line) == null) {
@@ -1674,7 +1676,7 @@ test "help names a subcommand's own text, and a word that names none is a usage 
     try std.testing.expectEqual(HelpFor.setup, helpTarget(&.{"setup"}).?);
     try std.testing.expectEqual(HelpFor.schema, helpTarget(&.{"schema"}).?);
     try std.testing.expect(subcommandArg("schema"));
-    try std.testing.expect(std.mem.indexOf(u8, help_text, "microagent help [setup | update | schema | acp]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, help_text, "microagent help [setup | update | upgrade | schema | acp]") != null);
     try std.testing.expect(std.mem.indexOf(u8, help_text, "\"help update\" is that") != null);
 }
 
@@ -2355,6 +2357,7 @@ const known_words = [_][]const u8{
     "-k",
     help_word,
     "update",
+    "upgrade",
     "setup",
     "schema",
 };
@@ -2388,11 +2391,15 @@ fn earlyAction(argv: []const []const u8) ?Action {
 /// `update` answers to `--help` and `-h` only, so the word is spelled here.
 const help_word = "help";
 
+fn isUpdateCommand(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "update") or std.mem.eql(u8, arg, "upgrade");
+}
+
 /// Bare words that name subcommands rather than tasks, and only in
 /// first position: the prompt parser never sees it, so a task of that name has
 /// to arrive after a flag or a `--`.
 fn subcommandArg(arg: []const u8) bool {
-    return std.mem.eql(u8, arg, "update") or std.mem.eql(u8, arg, "setup") or std.mem.eql(u8, arg, "schema");
+    return isUpdateCommand(arg) or std.mem.eql(u8, arg, "setup") or std.mem.eql(u8, arg, "schema");
 }
 
 /// What `microagent help` with the arguments after the word resolves to, or null
@@ -2404,7 +2411,7 @@ const HelpFor = enum { self_text, update, setup, schema, acp };
 fn helpTarget(rest: []const []const u8) ?HelpFor {
     if (rest.len != 1) return null;
     if (std.mem.eql(u8, rest[0], "setup")) return .setup;
-    if (std.mem.eql(u8, rest[0], "update")) return .update;
+    if (isUpdateCommand(rest[0])) return .update;
     if (std.mem.eql(u8, rest[0], "schema")) return .schema;
     if (std.mem.eql(u8, rest[0], "acp")) return .acp;
     if (isFlag(rest[0], "-h", "--help")) return .self_text;

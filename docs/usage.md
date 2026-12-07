@@ -47,10 +47,11 @@ microagent - tiny OpenAI-compatible coding agent
 usage: microagent [options] "<prompt>"
        microagent --repl [options] ["<prompt>"]
        microagent update [-c | --check]
+       microagent upgrade [-c | --check]
        microagent setup [--config <file>]
        microagent schema [command]
        microagent acp
-       microagent help [setup | update | schema | acp]
+       microagent help [setup | update | upgrade | schema | acp]
 
       --repl             read one prompt per line; /quit or /exit or EOF
                          exits, /help lists the session's commands.

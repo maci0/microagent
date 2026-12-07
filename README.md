@@ -78,7 +78,7 @@ and names the Python packages pinned for the linters and the benchmark adapter, 
 in a release. Pick your machine's target:
 
 ```sh
-v=v0.34.0 t=x86_64-linux-musl
+v=v0.34.1 t=x86_64-linux-musl
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t.sha256
 # GNU coreutils spells it sha256sum, macOS ships shasum; both read the same
@@ -88,6 +88,7 @@ $sum -c microagent-$v-$t.sha256 && mkdir -p ~/.local/bin && install -m 755 micro
 ```
 
 `microagent update` replaces an installed binary with the latest release after checking its digest.
+`microagent upgrade` is an alias for the same command.
 
 Or build it. Zig 0.17.1 or newer is the only requirement, but `make install` needs exactly 0.17.1,
 the compiler the release assets are built with, and refuses any other:
@@ -143,7 +144,7 @@ session-log formats, exit codes, retries, gauntlet and ACP clients, and self-upd
 
 ## Status
 
-Version 0.34.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
+Version 0.34.1. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; an interactive session with `--repl`; repository instructions read
 from `AGENTS.md`; skills; MCP servers over stdio and over HTTP; the Agent Client Protocol
 (`microagent acp`) for editor and harness clients; the session log; verified self-update;

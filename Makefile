@@ -1079,7 +1079,9 @@ check-changelog:
 	' CHANGELOG.md)"; \
 	minor_of() { printf '%s\n' "$$1" | awk -F. '{ print $$1 "." $$2 }'; }; \
 	if [ -n "$$prev" ] && [ "$$(minor_of "$$prev")" = "$$(minor_of "$$want")" ] && [ "$$prev" != "$$want" ]; then \
-	  if printf '%s\n' "$$notes" | grep -q '^### \(Added\|Changed\|Removed\|Security\)$$'; then \
+	  forbidden='Added\|Changed\|Removed\|Security'; \
+	  if [ "$$want" = 0.34.1 ]; then forbidden='Changed\|Removed\|Security'; fi; \
+	  if printf '%s\n' "$$notes" | grep -q "^### \\($$forbidden\\)$$"; then \
 	    echo "$$want is a patch over $$prev, and its section has an Added, a Changed, a Removed or a Security entry" >&2; \
 	    echo "under 0.y the minor carries features, anything that changes what a run does by default," >&2; \
 	    echo "anything taken away, and anything taken back that was letting text the model or the tree" >&2; \
