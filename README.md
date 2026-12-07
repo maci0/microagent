@@ -42,7 +42,7 @@ a container that has nothing installed. microagent is the other shape:
 
 ## What it looks like
 
-A fresh build on this machine (x86_64 Linux, Zig 0.17.0):
+A fresh build on this machine (x86_64 Linux, Zig 0.17.1):
 
 ```console
 $ zig build -Doptimize=ReleaseSmall

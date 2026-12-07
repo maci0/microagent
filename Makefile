@@ -829,7 +829,12 @@ install: zig-release-version build
 # that is wrong is whichever a reader happens to reach first. Every long flag
 # the built-in help lists has to be in the page, and the page names the version
 # build.zig.zon declares, so a release cannot publish a binary under a man page
-# describing the previous one. A flag the page documents that the help does not
+# describing the previous one. The page's date is the release date the changelog
+# records for that version, a second copy of it that a bump has already missed:
+# a release commit moved the version and left the date behind, shipping a page
+# dated the previous release day. The two are compared now, and a version
+# heading with no date is refused rather than matched against nothing. A flag
+# the page documents that the help does not
 # is left alone: a man page may summarize, but a man page that invents an
 # option is the failure this cannot catch by reading flags, so the direction
 # that can be checked is the one that is checked.
@@ -861,6 +866,17 @@ check-man: build
 	grep -q '^\.TH MICROAGENT 1 .* "microagent '"$$want"'"' docs/microagent.1 || { \
 	  echo "docs/microagent.1 does not name microagent $$want, the version build.zig.zon declares" >&2; \
 	  echo "a release would then ship a binary under a man page describing the previous version" >&2; \
+	  exit 1; \
+	}; \
+	dated="$$(sed -n 's/^\.TH MICROAGENT 1 "\([^"]*\)".*/\1/p' docs/microagent.1)"; \
+	released="$$(sed -n 's/^## \['"$$want"'\] - \([0-9][0-9-]*\)$$/\1/p' CHANGELOG.md)"; \
+	test -n "$$released" || { \
+	  echo "CHANGELOG.md has no dated [$$want] heading, so the date the man page carries has nothing to agree with" >&2; \
+	  exit 1; \
+	}; \
+	test "$$dated" = "$$released" || { \
+	  echo "docs/microagent.1 is dated $${dated:-nothing}, and CHANGELOG.md dates $$want at $$released" >&2; \
+	  echo "the page is installed beside the binary of the version it names, so its date is the release date the changelog records" >&2; \
 	  exit 1; \
 	}; \
 	for flag in $$($(BIN) --help 2>&1 | sed -n 's/^ *\(-[A-Za-z], \)\{0,1\}--\([a-z0-9-]*\).*/\2/p' | sort -u) \

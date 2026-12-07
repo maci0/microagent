@@ -23,6 +23,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   stderr.
 - `microagent update` names a `GITHUB_TOKEN` holding a control character on
   stderr and fetches anonymously, instead of dropping the token in silence.
+- The release workflow refuses an immutable GitHub release instead of failing
+  partway through replacing its assets or notes, and `make check-unreleased`
+  now asks for an entry when a change is new or untracked files only, or
+  edits `config.example.toml`, which the binary embeds. `make check-man`
+  now holds the man page date to the release date the changelog records
+  for the declared version.
 
 ## [0.26.0] - 2026-12-02
 
@@ -30,6 +36,9 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 - Configure provider client identities with `impersonate` and override the
   `User-Agent` header. Explicit headers take precedence over preset headers.
+- `microagent setup --version` (and `-V`) prints the version, honoring
+  `-o json` like the top-level `--version`. Before, setup refused it.
+  `microagent help acp` prints the ACP usage text.
 
 ### Changed
 

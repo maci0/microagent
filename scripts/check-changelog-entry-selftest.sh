@@ -11,11 +11,12 @@
 # temporary directory the trap removes, with its own git identity, so nothing
 # about the checkout this runs in decides the answer.
 #
-# The cases are the four the gate can give a wrong answer to: a source change
-# with no entry, the same change with an entry, a change to prose alone, and a
-# checkout of the base itself. Each one is the whole of what the script reads,
-# so a later edit that keeps the passing path and drops a failing one goes red
-# here rather than in a review.
+# The cases are the ones the gate can give a wrong answer to: a source change
+# with no entry, the same change with an entry, a change to prose alone, a
+# checkout of the base itself, a new source file git has never been told
+# about, and an edit to the embedded config template. Each one is the whole
+# of what the script reads, so a later edit that keeps the passing path and
+# drops a failing one goes red here rather than in a review.
 set -eu
 
 # because: CDPATH= is a per-command environment prefix, not an assignment
@@ -34,6 +35,7 @@ git -C "$work" config user.name test
 git -C "$work" config commit.gpgsign false
 mkdir -p "$work/src" "$work/scripts"
 printf 'const x = 1;\n' >"$work/src/main.zig"
+printf 'model = "x"\n' >"$work/config.example.toml"
 printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n\n- the first\n' >"$work/CHANGELOG.md"
 cp "$gate" "$work/scripts/check-changelog-entry.sh"
 git -C "$work" add -A
@@ -75,5 +77,21 @@ out="$(run)"
 if [ -n "$out" ]; then
 	fail "a change to prose alone was refused: $out"
 fi
+rm "$work/README.md"
 
-echo "check-changelog-entry-selftest: 4 cases passed"
+# 5. a new source file git has not been told about is a change before it is
+# staged, which is when `make check` is run.
+printf 'const x = 3;\n' >"$work/src/new.zig"
+out="$(run)"
+printf '%s' "$out" | grep -q 'src/new.zig' ||
+	fail "an untracked source file was not refused: $out"
+rm "$work/src/new.zig"
+
+# 6. the config template is embedded in the binary, so an edit to it reaches
+# a consumer the way an edit under src/ does.
+printf '# edited\n' >>"$work/config.example.toml"
+out="$(run)"
+printf '%s' "$out" | grep -q 'config.example.toml' ||
+	fail "an edit to config.example.toml was not refused: $out"
+
+echo "check-changelog-entry-selftest: 6 cases passed"
