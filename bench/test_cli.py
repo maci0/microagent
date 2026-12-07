@@ -758,6 +758,7 @@ def check_rate_limit(binary: Path, root: Path, url: str) -> None:
     Provider.rate_limited = 1
     result = invoke(binary, root, url, ["hello"], "")
     expect(result.returncode == 0 and len(Provider.seen) == 2, (result.stderr, len(Provider.seen)))
+    expect(Provider.paths == ["/v1/chat/completions"] * 2 and Provider.bodies[0] == Provider.bodies[1], result)
     note = "answered HTTP 429, retrying in "
     expect(note in result.stderr and "ms (attempt 2/16)" in result.stderr, result.stderr)
     waited = int(result.stderr.split(note, 1)[1].split("ms", 1)[0])
@@ -1467,6 +1468,11 @@ if __name__ == "__main__":
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            if sys.argv[2:] == ["--retry-check"]:
+                check_rate_limit(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+                check_response_head_retry(binary, Path(temp))
+                print("Provider retry checks passed")
+                raise SystemExit(0)
             check_refs(Path(temp))
             check_replay(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_replay_tool(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

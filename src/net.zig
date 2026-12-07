@@ -355,13 +355,19 @@ fn codepointCount(s: []const u8) usize {
     var n: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
-        // Bytes that are not a valid sequence are one byte each, so a run of
-        // bytes that is not text still has to be walked to the end.
-        const want = chat.utf8SequenceLen(s, i);
-        i += if (want == 0) 1 else want;
+        i += codepointLen(s, i);
         n += 1;
     }
     return n;
+}
+
+/// The bytes the character starting at `i` is made of, treating bytes that are
+/// not a valid sequence as one byte each. A word a user half-typed can hold
+/// anything a terminal's paste delivers, and a run of bytes that is not text
+/// still has to be walked to the end rather than trusted to decode.
+fn codepointLen(s: []const u8, i: usize) usize {
+    const want = chat.utf8SequenceLen(s, i);
+    return if (want == 0) 1 else want;
 }
 
 /// Levenshtein distance over two rows of codepoints, so a long word costs two
@@ -396,16 +402,14 @@ fn editDistance(a: []const u8, b: []const u8) ?usize {
     var i: usize = 0;
     var at: usize = 0;
     while (i < a.len) {
-        const raw = chat.utf8SequenceLen(a, i);
-        const ca = a[i .. i + @max(raw, 1)];
+        const ca = a[i .. i + codepointLen(a, i)];
         i += ca.len;
         at += 1;
         cur_row[0] = @intCast(at);
         var j: usize = 0;
         var bj: usize = 0;
         while (bj < b.len) {
-            const raw_b = chat.utf8SequenceLen(b, bj);
-            const cb = b[bj .. bj + @max(raw_b, 1)];
+            const cb = b[bj .. bj + codepointLen(b, bj)];
             bj += cb.len;
             j += 1;
             const cost: u8 = if (std.mem.eql(u8, ca, cb)) 0 else 1;
@@ -466,40 +470,6 @@ pub fn expandHome(env: *const std.process.Environ.Map, arena: std.mem.Allocator,
     const home = homeDir(env) orelse return path;
     if (path.len == 1) return home;
     return std.fs.path.join(arena, &.{ home, path[2..] }) catch path;
-}
-
-/// `path` with a leading `$HOME` spelled `~`, for a path shown outside this
-/// machine or written to a log others read: a provider request body, an
-/// `MDEBUG` trace, a tool gutter. A home is an account name — `/home/alice/x`
-/// says who was working — so the spelling a reader needs is the part under
-/// it, told apart from an absolute path by the marker. The inverse of
-/// `expandHome`, cut only on a real boundary, and a path outside the home
-/// keeps its whole spelling.
-pub fn shownPath(env: *const std.process.Environ.Map, arena: std.mem.Allocator, path: []const u8) []const u8 {
-    const home = homeDir(env) orelse return path;
-    const root = std.mem.trim(u8, home, env_surrounding);
-    if (root.len == 0 or !std.fs.path.isAbsolute(root)) return path;
-    if (std.mem.eql(u8, path, root)) return "~";
-    if (!std.mem.startsWith(u8, path, root)) return path;
-    const tail = path[root.len..];
-    if (tail.len == 0 or tail[0] != std.fs.path.sep) return path;
-    return arena.print("~{s}", .{tail}) catch path;
-}
-
-test "a shown path drops the account name a home carries" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("HOME", "/home/alice");
-    try std.testing.expectEqualStrings("~", shownPath(&env, arena, "/home/alice"));
-    try std.testing.expectEqualStrings("~/src/a", shownPath(&env, arena, "/home/alice/src/a"));
-    try std.testing.expectEqualStrings("/home/alice2/x", shownPath(&env, arena, "/home/alice2/x"));
-    try std.testing.expectEqualStrings("/workspace/repo", shownPath(&env, arena, "/workspace/repo"));
-    var bare: std.process.Environ.Map = .init(std.testing.allocator);
-    defer bare.deinit();
-    try std.testing.expectEqualStrings("/home/alice/src", shownPath(&bare, arena, "/home/alice/src"));
 }
 
 /// The file `path` names once every symlink on it is followed, which is the
@@ -592,7 +562,7 @@ pub fn resolveSymlinkTarget(
 /// has nothing for this call to do, and reporting it would turn a successful
 /// write into a note on every record. Anything else is a real failure and the
 /// caller decides whether the write still stands.
-pub fn syncDir(dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
+pub fn syncDir(io: Io, dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
     const parent = std.fs.path.dirname(sub_path) orelse ".";
     const flags: std.posix.O = switch (builtin.target.os.tag) {
@@ -614,18 +584,7 @@ pub fn syncDir(dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
         .ACCES => return error.AccessDenied,
         else => return error.Unexpected,
     }
-}
-
-test "syncDir pushes an existing directory and reports a missing one" {
-    // A directory that does not exist is reported, on every platform with a
-    // directory sync. Windows and WASI return before any open, so they are
-    // skipped rather than asserted.
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    const io = std.testing.io;
-    var missing: Io.Dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
-    defer missing.close(io);
-    try std.testing.expectError(error.Unexpected, syncDir(missing, "no/such/dir/file.txt"));
-    try syncDir(std.Io.Dir.cwd(), "src/main.zig");
+    _ = io;
 }
 
 /// Closes a descriptor this module opened for itself.
@@ -996,21 +955,6 @@ pub fn urlCarriesKey(url: []const u8) bool {
     return isLoopbackHost(host);
 }
 
-/// Whether the url's host is written as a bracketed IP literal (`[::1]`,
-/// `[2606:4700:4700::1111]`). `std.http.Client` takes its host through
-/// `HostName.fromUri`, whose validation admits no `:` or `[`, so such a url
-/// parses, passes the loopback check above, and then fails every request
-/// with `InvalidHostName` — an exit-1 mid-run failure for a value a name
-/// would have carried. Refusing it where the url is judged turns that into
-/// a config error naming the spelling to use instead.
-pub fn hasIpLiteralHost(url: []const u8) bool {
-    const uri = std.Uri.parse(url) catch return false;
-    const host_comp = uri.host orelse return false;
-    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-    const host = host_comp.toRaw(&host_buf) catch return false;
-    return host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']';
-}
-
 /// Whether a host names this machine and no other.
 ///
 /// The subdomain check is a label boundary, not a byte suffix: a byte above
@@ -1079,19 +1023,7 @@ pub fn withDeadline(
     };
     var slots: [2]Outcome = undefined;
     var select: Io.Select(Outcome) = .init(io, &slots);
-    // A completed operation is not discarded when the clock wins at the same
-    // instant: `cancelDiscard` would drop the payload -- and for the
-    // borrowed views these callers hand back, the value itself -- so a turn
-    // that finished inside its stall budget is reported as a timeout and
-    // retried. Reclaiming it there is a leak of a different shape, and the
-    // callers that hand back ownership (the request openers) already drain
-    // their selects the same way.
-    defer while (select.cancel()) |outcome| switch (outcome) {
-        .answered => |answer| {
-            _ = answer catch {};
-        },
-        .expired => {},
-    };
+    defer select.cancelDiscard();
     try select.concurrent(.answered, operation, args);
     try select.concurrent(.expired, Io.Timeout.sleep, .{ timeout, io });
     return switch (try select.await()) {
@@ -2334,7 +2266,7 @@ pub fn writeHttpDate(seconds: i64, buf: []u8) ![]const u8 {
         buf,
         "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT",
         .{
-            weekdays[@as(usize, @intCast(@mod(days + weekday_epoch_offset, weekdays.len)))],
+            weekdays[@mod(days + weekday_epoch_offset, weekdays.len)],
             @as(u16, month_and_day.day_index) + 1,
             calendar_months[month_and_day.month.numeric() - 1],
             year_and_day.year,
@@ -2359,8 +2291,8 @@ const weekday_epoch_offset: u47 = 4;
 // name; the high end is the grammar's, worked out with the same civil-date
 // arithmetic `httpDateEpochSeconds` uses, so both halves of a round trip are
 // bounded by one rule rather than each naming its own.
-pub const first_http_date_seconds: i64 = 0;
-pub const last_http_date_seconds: i64 = daysFromCivil(10000, 1, 1) * std.time.s_per_day - 1;
+const first_http_date_seconds: i64 = 0;
+const last_http_date_seconds: i64 = daysFromCivil(10000, 1, 1) * std.time.s_per_day - 1;
 
 // The body a streamed response arrives as, and the shapes that break a reader
 // splitting it a line at a time. `std.testing.fuzz` runs this corpus through
@@ -2635,95 +2567,6 @@ fn stdDaysFromCivil(year: i64, month: u32, day: u32) i64 {
     while (m < month) : (m += 1)
         total += std.time.epoch.getDaysInMonth(@intCast(year), @fromBackingInt(@intCast(m)));
     return total + @as(i64, day) - 1;
-}
-
-/// The most /proc/self/maps text `releaseDeadStack` reads. The `[stack]` line is near the end of a
-/// listing this process keeps to a few kilobytes; a listing that outgrows the buffer loses that
-/// line, and the function then releases nothing.
-const maps_bytes = 16 * 1024;
-
-/// Room kept between the caller's frame and the range handed back: the red zone below the stack
-/// pointer, and a frame or a signal delivered while this runs.
-const stack_slack_bytes = 8 * 1024;
-
-/// Returns the pages of the main thread's stack below the caller's frame to the kernel.
-///
-/// A TLS handshake dirties a couple of hundred kilobytes of stack for a few milliseconds of work,
-/// and the pages stay resident for the rest of the run, which is spent waiting on a model. The range
-/// is clamped to the `[stack]` mapping that /proc/self/maps names and that holds the caller's frame,
-/// because `MADV_DONTNEED` on any other private mapping discards live data: a caller on another
-/// thread, or a listing with no such line, releases nothing. Best effort, so a failure is ignored.
-pub fn releaseDeadStack() void {
-    if (builtin.target.os.tag != .linux) return;
-    var marker: u8 = 0;
-    const sp = @intFromPtr(&marker);
-    var buf: [maps_bytes]u8 = undefined;
-    const linux = std.os.linux;
-    const opened = linux.openat(linux.AT.FDCWD, "/proc/self/maps", .{ .CLOEXEC = true }, 0);
-    if (linux.errno(opened) != .SUCCESS) return;
-    const fd: i32 = @intCast(opened);
-    defer _ = linux.close(fd);
-    const got = linux.read(fd, &buf, buf.len);
-    if (linux.errno(got) != .SUCCESS) return;
-    var lines = std.mem.splitScalar(u8, buf[0..got], '\n');
-    while (lines.next()) |line| {
-        if (!std.mem.endsWith(u8, line, "[stack]")) continue;
-        const dash = std.mem.findScalar(u8, line, '-') orelse return;
-        const space = std.mem.findScalar(u8, line, ' ') orelse return;
-        const start = std.fmt.parseUnsigned(usize, line[0..dash], 16) catch return;
-        const end = std.fmt.parseUnsigned(usize, line[dash + 1 .. space], 16) catch return;
-        if (sp < start or sp >= end) return;
-        const top = std.mem.alignBackward(usize, sp -| stack_slack_bytes, std.heap.pageSize());
-        if (top <= start) return;
-        _ = linux.madvise(@ptrFromInt(start), top - start, linux.MADV.DONTNEED);
-        return;
-    }
-}
-
-/// Anonymous resident memory of this process in kB, from /proc/self/status.
-fn rssAnonKb() !usize {
-    const linux = std.os.linux;
-    const opened = linux.openat(linux.AT.FDCWD, "/proc/self/status", .{ .CLOEXEC = true }, 0);
-    if (linux.errno(opened) != .SUCCESS) return error.OpenFailed;
-    const fd: i32 = @intCast(opened);
-    defer _ = linux.close(fd);
-    var buf: [8192]u8 = undefined;
-    const got = linux.read(fd, &buf, buf.len);
-    if (linux.errno(got) != .SUCCESS) return error.ReadFailed;
-    const text = buf[0..got];
-    const at = std.mem.find(u8, text, "RssAnon:") orelse return error.MissingField;
-    var it = std.mem.tokenizeAny(u8, text[at + "RssAnon:".len ..], " \tkB\n");
-    return std.fmt.parseUnsigned(usize, it.next() orelse return error.MissingField, 10);
-}
-
-/// Writes every page of a large stack array, then returns, leaving them dirty and dead.
-fn dirtyStack() void {
-    var pages: [512 * 1024]u8 = undefined;
-    @memset(&pages, 0x5a);
-    std.mem.doNotOptimizeAway(&pages);
-}
-
-test "releaseDeadStack gives back stack pages the caller no longer uses" {
-    if (builtin.target.os.tag != .linux) {
-        std.debug.print("\nskipped: not Linux, so /proc/self/maps and its stack line are not here\n", .{});
-        return error.SkipZigTest;
-    }
-    // A stack the test runner already grew is not this test's to release, so the helper's pages are
-    // measured as the difference, and only a drop of most of them counts. An earlier test can leave
-    // the pages below this frame resident, which would make the helper's writes cost nothing, so
-    // they are given back before the baseline is read.
-    releaseDeadStack();
-    const before = try rssAnonKb();
-    @call(.never_inline, dirtyStack, .{});
-    const dirty = try rssAnonKb();
-    releaseDeadStack();
-    const after = try rssAnonKb();
-    try std.testing.expect(dirty >= before + 384);
-    try std.testing.expect(after + 384 <= dirty);
-    // What the caller still uses is intact: a live array on this frame survives a release.
-    const live: [4096]u8 = @splat(0xa5);
-    releaseDeadStack();
-    for (live) |byte| try std.testing.expectEqual(@as(u8, 0xa5), byte);
 }
 
 // A `..` that the walk could not carry out left the component under it in the

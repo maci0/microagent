@@ -77,6 +77,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   the check now runs on the hosts whose assets it verifies. The
   `setup-linters` action likewise fetches the ShellCheck tarball for the
   runner's own OS and architecture instead of the Linux x86_64 one.
+- Keep the provider URL intact when retrying a 429 or 5xx. The release
+  binary could discard live stack data and fail with `UnsupportedUriScheme`.
 
 ## [0.33.0] - 2026-12-05
 

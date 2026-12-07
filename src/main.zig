@@ -5231,7 +5231,6 @@ fn streamChatOnce(
             return err;
         };
         req_slot = req;
-        net.releaseDeadStack();
         const open = &req_slot.?;
         // Whether the body was complete before the failure, which decides the
         // stage: a turn already on the wire is a turn the provider may have
@@ -5277,8 +5276,8 @@ fn streamChatOnce(
             // already on the wire by the time a status is in hand, and a 408
             // or 425 is the server answering a request it has read. Sending it
             // again is a second billable completion of the same turn, so those
-            // end the turn the way a lost response head does. A 5xx is the
-            // server failing before it produced anything, and a 429 a rate
+            // end the turn. A 5xx is the server failing before it produced
+            // anything, and a 429 is a rate
             // limiter refusing before the model ran.
             const limited = response.head.status == .too_many_requests;
             if (limited) rate_limited += 1;
