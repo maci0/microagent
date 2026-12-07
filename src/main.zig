@@ -10148,11 +10148,6 @@ fn acpWrite(conn: *AcpConn, bytes: []const u8) !void {
     try net.writeOut(conn.io, bytes);
 }
 
-fn acpWriteAlloc(conn: *AcpConn, body: *std.ArrayList(u8)) !void {
-    defer body.deinit(conn.gpa);
-    try acpWrite(conn, body.items);
-}
-
 /// A JSON-RPC notification. The frame is built on the connection's arena; a
 /// caller inside a prompt builds it in its own callback and passes it here.
 fn acpNotify(conn: *AcpConn, method: []const u8, params_json: []const u8) !void {

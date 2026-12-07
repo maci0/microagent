@@ -252,19 +252,13 @@ fn codepointCount(s: []const u8) usize {
     var n: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
-        i += codepointLen(s, i);
+        // Bytes that are not a valid sequence are one byte each, so a run of
+        // bytes that is not text still has to be walked to the end.
+        const want = chat.utf8SequenceLen(s, i);
+        i += if (want == 0) 1 else want;
         n += 1;
     }
     return n;
-}
-
-/// The bytes the character starting at `i` is made of, treating bytes that are
-/// not a valid sequence as one byte each. A word a user half-typed can hold
-/// anything a terminal's paste delivers, and a run of bytes that is not text
-/// still has to be walked to the end rather than trusted to decode.
-fn codepointLen(s: []const u8, i: usize) usize {
-    const want = chat.utf8SequenceLen(s, i);
-    return if (want == 0) 1 else want;
 }
 
 /// Levenshtein distance over two rows of codepoints, so a long word costs two
@@ -299,14 +293,16 @@ fn editDistance(a: []const u8, b: []const u8) ?usize {
     var i: usize = 0;
     var at: usize = 0;
     while (i < a.len) {
-        const ca = a[i .. i + codepointLen(a, i)];
+        const raw = chat.utf8SequenceLen(a, i);
+        const ca = a[i .. i + @max(raw, 1)];
         i += ca.len;
         at += 1;
         cur_row[0] = @intCast(at);
         var j: usize = 0;
         var bj: usize = 0;
         while (bj < b.len) {
-            const cb = b[bj .. bj + codepointLen(b, bj)];
+            const raw_b = chat.utf8SequenceLen(b, bj);
+            const cb = b[bj .. bj + @max(raw_b, 1)];
             bj += cb.len;
             j += 1;
             const cost: u8 = if (std.mem.eql(u8, ca, cb)) 0 else 1;

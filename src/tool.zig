@@ -1752,12 +1752,6 @@ fn eqlIgnoreCase(a: []const u8, b: []const u8) bool {
     return ai == a.len and bi == b.len;
 }
 
-/// The code point at `i`, or 1 when the byte there starts no valid sequence.
-fn charLenAt(s: []const u8, i: usize) usize {
-    const len = chat.utf8SequenceLen(s, i);
-    return if (len == 0) 1 else len;
-}
-
 fn startsWithIgnoreCase(s: []const u8, prefix: []const u8) bool {
     if (prefix.len == 0) return true;
     var i: usize = 0;
@@ -1788,7 +1782,8 @@ fn endsWithIgnoreCase(s: []const u8, suffix: []const u8) bool {
     while (true) {
         if (suffixMatchesAt(s, suffix, i)) return true;
         if (i >= s.len) return false;
-        i += charLenAt(s, i);
+        const raw = chat.utf8SequenceLen(s, i);
+        i += @max(raw, 1);
     }
 }
 

@@ -25,7 +25,6 @@ pub const ErrorCode = struct {
     pub const invalid_params: i32 = -32602;
     pub const internal_error: i32 = -32603;
     pub const request_cancelled: i32 = -32800;
-    pub const auth_required: i32 = -32000;
     pub const resource_not_found: i32 = -32002;
 };
 
@@ -74,7 +73,6 @@ pub const McpServer = struct {
 pub const NewSession = struct {
     cwd: []const u8,
     servers: []mcp.Entry,
-    transports: []const Transport = &.{},
     additional_directories: []const []const u8 = &.{},
     /// The original entries, for a caller that needs to reject a transport
     /// this build does not speak.
@@ -204,13 +202,9 @@ pub fn parseNewSession(allocator: std.mem.Allocator, params: std.json.Value) !Ne
         }
     }
 
-    const transports = try allocator.alloc(Transport, full.items.len);
-    for (full.items, transports) |server, *out| out.* = server.transport;
-
     return .{
         .cwd = cwd,
         .servers = try servers.toOwnedSlice(allocator),
-        .transports = transports,
         .additional_directories = try dirs.toOwnedSlice(allocator),
         .mcp_servers = try full.toOwnedSlice(allocator),
     };
@@ -282,19 +276,6 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
     }
     return .{ .text = try out.toOwnedSlice(allocator) };
 }
-
-/// The stop reasons ACP defines.
-pub const StopReason = enum {
-    end_turn,
-    max_tokens,
-    max_turn_requests,
-    refusal,
-    cancelled,
-
-    pub fn wire(self: StopReason) []const u8 {
-        return @tagName(self);
-    }
-};
 
 /// The session capabilities this agent advertises. `load` is false because a
 /// conversation lives in memory for the connection; `close` is true and
@@ -401,11 +382,6 @@ pub fn writeResult(w: *std.Io.Writer, id: std.json.Value, result_json: []const u
     try w.writeAll(",\"result\":");
     try w.writeAll(result_json);
     try w.writeAll("}\n");
-}
-
-/// Writes a JSON-RPC error line.
-pub fn writeErrorResponse(w: *std.Io.Writer, id: ?std.json.Value, code: i32, message: []const u8) !void {
-    try writeErrorDataResponse(w, id, code, message, null);
 }
 
 /// Writes a JSON-RPC error line with ACP's optional `data` object. Unknown
@@ -644,7 +620,7 @@ test "ACP session accepts http MCP servers and optional directories" {
     try std.testing.expectEqualStrings("https://example.test/mcp", session.servers[0].url);
     try std.testing.expectEqualStrings("token", session.servers[0].api_key);
     try std.testing.expectEqualStrings("Authorization", session.servers[0].api_key_header);
-    try std.testing.expectEqual(session.transports[0], .http);
+    try std.testing.expectEqual(session.mcp_servers[0].transport, .http);
 }
 
 test "ACP prompts flatten text and resources, and refuse media this agent cannot use" {
@@ -672,7 +648,7 @@ test "ACP results and errors keep the request id" {
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"sessionId\":\"s\"}}\n", w.buffered());
     var ebuf: [256]u8 = undefined;
     var ew: std.Io.Writer = .fixed(&ebuf);
-    try writeErrorResponse(&ew, std.json.Value{ .string = "x" }, ErrorCode.invalid_params, "bad");
+    try writeErrorDataResponse(&ew, std.json.Value{ .string = "x" }, ErrorCode.invalid_params, "bad", null);
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "\"id\":\"x\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "-32602") != null);
 }
