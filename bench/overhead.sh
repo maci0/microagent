@@ -35,7 +35,10 @@ printf '%-14s %10s %10s %10s %10s\n' agent startup_ms peak_kb wall_s tokens
 printf '%s\n' "---------------------------------------------------------"
 
 for agent in $agents; do
-	command -v "$agent" >/dev/null 2>&1 || continue
+	if ! command -v "$agent" >/dev/null 2>&1; then
+		printf '%s: %s is not on PATH, skipping it\n' "$0" "$agent" >&2
+		continue
+	fi
 	# One work directory per agent, and hyperfine's export inside it: a fixed
 	# machine-wide path is written by two runs at once and read by the other,
 	# so each row's startup number is the other row's measurement.

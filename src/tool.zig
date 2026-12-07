@@ -7157,7 +7157,7 @@ fn skipWithoutDelegatedProgram(result: []const u8) error{SkipZigTest}!void {
     const first_line = result[0 .. std.mem.indexOfScalar(u8, result, '\n') orelse result.len];
     if (!std.mem.startsWith(u8, first_line, "error: ")) return;
     if (std.mem.indexOf(u8, first_line, marker) == null) return;
-    std.debug.print("\nskipped: the program this test delegates to is not on PATH, so it ran nothing\n", .{});
+    std.debug.print("\nskipped: {s}, so it ran nothing\n", .{first_line});
     return error.SkipZigTest;
 }
 
