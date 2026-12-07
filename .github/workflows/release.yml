@@ -148,8 +148,17 @@ jobs:
           # draft was never public: finishing it is what the run was for, and
           # the assets are rebuilt byte-identical, so the rerun converges on the
           # same published release. A published one is refused, because a
-          # consumer has it and replacing it is not this workflow's call.
+          # consumer has it and replacing it is not this workflow's call. An
+          # immutable one is refused first, whatever its draft flag says: the
+          # finish below uploads with --clobber and edits the notes, and an
+          # immutable release forbids both, so the API would refuse the rerun
+          # mid-finish rather than here, naming neither the release nor why.
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            is_immutable="$(gh release view "${GITHUB_REF_NAME}" --json isImmutable --jq .isImmutable)"
+            if [ "$is_immutable" = "true" ]; then
+              echo "release ${GITHUB_REF_NAME} is immutable; refusing to replace its assets or notes" >&2
+              exit 1
+            fi
             is_draft="$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft)"
             if [ "$is_draft" != "true" ]; then
               echo "release ${GITHUB_REF_NAME} is already published; refusing to replace it" >&2
