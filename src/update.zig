@@ -586,7 +586,7 @@ fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     // already replaced, so the invocation comes back missing entirely. The
     // bytes are durable before the rename, so this is the last step the
     // install can fail at.
-    try net.syncDir(io, dir, target);
+    try net.syncDir(dir, target);
 }
 
 /// The one gate between a download and the running binary: `exe` is replaced only when `sidecar`

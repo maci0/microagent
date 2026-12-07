@@ -852,7 +852,7 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // The same failure costs the same as the file sync, a note and a kept log,
     // because the bytes are on disk and the next record syncs the directory
     // again. A directory that cannot be synced at all is not an error.
-    net.syncDir(io, std.Io.Dir.cwd(), s.dir) catch |err| {
+    net.syncDir(std.Io.Dir.cwd(), s.dir) catch |err| {
         net.note(io, arena, "microagent: the session log under {s} could not be recorded in its directory ({s}); records in it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
     };
 }

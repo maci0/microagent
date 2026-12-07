@@ -445,8 +445,7 @@ pub fn resolveSymlinkTarget(
 /// has nothing for this call to do, and reporting it would turn a successful
 /// write into a note on every record. Anything else is a real failure and the
 /// caller decides whether the write still stands.
-pub fn syncDir(io: Io, dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
-    _ = io;
+pub fn syncDir(dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
     const parent = std.fs.path.dirname(sub_path) orelse ".";
     const flags: std.posix.O = switch (builtin.target.os.tag) {
@@ -478,8 +477,8 @@ test "syncDir pushes an existing directory and reports a missing one" {
     const io = std.testing.io;
     var missing: Io.Dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
     defer missing.close(io);
-    try std.testing.expectError(error.Unexpected, syncDir(io, missing, "no/such/dir/file.txt"));
-    try syncDir(io, std.Io.Dir.cwd(), "src/main.zig");
+    try std.testing.expectError(error.Unexpected, syncDir(missing, "no/such/dir/file.txt"));
+    try syncDir(std.Io.Dir.cwd(), "src/main.zig");
 }
 
 /// Closes a descriptor this module opened for itself.

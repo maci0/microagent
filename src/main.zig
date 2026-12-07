@@ -3306,7 +3306,7 @@ fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) bo
     // was written, and the next run writes it again only if it notices the
     // name is gone. The bytes are already durable, so a directory that cannot
     // be synced is named and the file is left where the link put it.
-    net.syncDir(io, std.Io.Dir.cwd(), path) catch |err| {
+    net.syncDir(std.Io.Dir.cwd(), path) catch |err| {
         net.note(io, arena, "microagent: config {s}: the template was written but its directory could not be flushed ({s}); it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
         return true;
     };
@@ -10620,14 +10620,13 @@ fn acpResult(conn: *AcpConn, id: ?std.json.Value, result_json: []const u8) !void
 
 /// `acpResult` plus the exact line written, so the prompt path can remember
 /// the terminal response for a redelivery. The copy is made from what was
-/// written, so a replay is byte-identical to the first answer.
+/// written, so a replay is byte-identical to the first answer; a copy that
+/// cannot be made costs the replay, never the answer.
 fn acpResultCaptured(conn: *AcpConn, id: std.json.Value, result_json: []const u8, captured: *?[]u8) !void {
     var aw: std.Io.Writer.Allocating = .init(conn.gpa);
     defer aw.deinit();
     try acp_mod.writeResult(&aw.writer, id, result_json);
     try acpWrite(conn, aw.written());
-    // Best effort, after the write: a copy that cannot be made costs the
-    // replay, never the answer.
     captured.* = conn.gpa.dupe(u8, aw.written()) catch null;
 }
 
@@ -10662,9 +10661,8 @@ fn acpErrorDataCaptured(conn: *AcpConn, id: std.json.Value, code: i32, message: 
     acpWrite(conn, aw.written()) catch {};
 }
 
-/// The `acpErrorFor` twin for the prompt path: same code and message for an
-/// error, with the written line captured so a redelivery replays it.
-fn acpErrorForCaptured(conn: *AcpConn, request: acp_mod.Request, err: anyerror, captured: *?[]u8) void {
+/// With `captured`, the written line is recorded so a redelivery replays it.
+fn acpErrorForCaptured(conn: *AcpConn, request: acp_mod.Request, err: anyerror, captured: ?*?[]u8) void {
     const code: i32 = switch (err) {
         error.InvalidParams, error.FrameTooDeep => acp_mod.ErrorCode.invalid_params,
         error.InvalidRequest => acp_mod.ErrorCode.invalid_request,
@@ -10678,24 +10676,17 @@ fn acpErrorForCaptured(conn: *AcpConn, request: acp_mod.Request, err: anyerror, 
         error.RequestCancelled => "Request cancelled",
         else => "Internal error",
     };
-    acpErrorDataCaptured(conn, request.id.?, code, message, captured);
+    if (captured) |cap| {
+        if (request.id) |id| {
+            acpErrorDataCaptured(conn, id, code, message, cap);
+            return;
+        }
+    }
+    acpError(conn, request.id, code, message);
 }
 
 fn acpErrorFor(conn: *AcpConn, request: acp_mod.Request, err: anyerror) void {
-    const code: i32 = switch (err) {
-        error.InvalidParams, error.FrameTooDeep => acp_mod.ErrorCode.invalid_params,
-        error.InvalidRequest => acp_mod.ErrorCode.invalid_request,
-        error.RequestCancelled => acp_mod.ErrorCode.request_cancelled,
-        else => acp_mod.ErrorCode.internal_error,
-    };
-    const message: []const u8 = switch (err) {
-        error.InvalidParams => "Invalid params",
-        error.FrameTooDeep => "Frame too deep",
-        error.InvalidRequest => "Invalid request",
-        error.RequestCancelled => "Request cancelled",
-        else => "Internal error",
-    };
-    acpError(conn, request.id, code, message);
+    acpErrorForCaptured(conn, request, err, null);
 }
 
 /// Frames read from stdin, handed to the protocol loop. A dedicated reader
@@ -10833,7 +10824,7 @@ fn acpReaderThread(mailbox: *AcpMailbox) void {
     defer arena.deinit();
     while (true) {
         mailbox.waitForRoom();
-        const frame = acpReadFrame(mailbox.io, &input.interface, mailbox.gpa, &pending, &scanned, null) catch {
+        const frame = acpReadFrame(&input.interface, mailbox.gpa, &pending, &scanned, null) catch {
             mailbox.finish();
             return;
         } orelse {
@@ -11053,7 +11044,6 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                     continue;
                 };
                 if (conn.mailbox) |mb| mb.cancelActive(sid);
-                _ = conn.sessions.get(sid);
             }
             continue;
         }
@@ -11123,7 +11113,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             // fails after `put` left a live session (and its MCP children)
             // the client was never told about, reachable by no close it can
             // ask for and holding a slot against the session limit.
-            if (acpStartSession(io, &conn, &client, init.environ_map, &opts, arena, new_session, config_servers, skill_block, loaded.system_prompt_extra, loaded.agents_files)) |session| {
+            if (acpStartSession(io, &client, init.environ_map, &opts, arena, new_session, config_servers, skill_block, loaded.system_prompt_extra, loaded.agents_files)) |session| {
                 var aw: std.Io.Writer.Allocating = .init(fa);
                 defer aw.deinit();
                 const built = blk: {
@@ -11214,22 +11204,20 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             // redelivery is free to run again once the refusal lifts. A
             // notification (no id) answers as before and remembers nothing.
             var captured: ?[]u8 = null;
-            const stop = acpRunPrompt(io, &conn, &client, init.environ_map, session, prompt.text) catch |err| {
-                if (request.id) |rid| {
-                    acpErrorForCaptured(&conn, request, err, &captured);
-                    _ = rid;
-                } else {
-                    acpErrorFor(&conn, request, err);
+            const remember = struct {
+                fn apply(alloc: std.mem.Allocator, replays: *std.ArrayList(AcpReplay), id: std.json.Value, method: []const u8, line: []u8) void {
+                    if (acpReplayKey(alloc, id, method) catch null) |rk| {
+                        acpReplayRemember(alloc, replays, rk, line) catch {
+                            alloc.free(rk);
+                            alloc.free(line);
+                        };
+                    } else alloc.free(line);
                 }
+            }.apply;
+            const stop = acpRunPrompt(io, &conn, &client, init.environ_map, session, prompt.text) catch |err| {
+                acpErrorForCaptured(&conn, request, err, &captured);
                 if (captured) |line| {
-                    if (request.id) |rid| {
-                        if (acpReplayKey(gpa, rid, request.method) catch null) |rk| {
-                            acpReplayRemember(gpa, &prompt_replays, rk, line) catch {
-                                gpa.free(rk);
-                                gpa.free(line);
-                            };
-                        } else gpa.free(line);
-                    } else gpa.free(line);
+                    if (request.id) |rid| remember(gpa, &prompt_replays, rid, request.method, line) else gpa.free(line);
                 }
                 continue;
             };
@@ -11251,14 +11239,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             if (!landed) continue;
             _ = acpRememberCompleted(&conn, frame_hash, request.id, stop);
             if (captured) |line| {
-                if (request.id) |rid| {
-                    if (acpReplayKey(gpa, rid, request.method) catch null) |rk| {
-                        acpReplayRemember(gpa, &prompt_replays, rk, line) catch {
-                            gpa.free(rk);
-                            gpa.free(line);
-                        };
-                    } else gpa.free(line);
-                } else gpa.free(line);
+                if (request.id) |rid| remember(gpa, &prompt_replays, rid, request.method, line) else gpa.free(line);
             }
             continue;
         }
@@ -11583,11 +11564,7 @@ test "session/list spells sessions in id order, not map order" {
         session.* = .{ .id = try arena.dupe(u8, id), .cwd = "/tree", .roots = &.{}, .system_text = "", .opts = .{} };
         try conn.sessions.put(std.testing.allocator, session.id, session);
     }
-    defer {
-        var sit = conn.sessions.valueIterator();
-        while (sit.next()) |ptr| _ = ptr;
-        conn.sessions.deinit(std.testing.allocator);
-    }
+    defer conn.sessions.deinit(std.testing.allocator);
     const listing = try acpListSessions(arena, &conn, "");
     try std.testing.expectEqualStrings(
         "{\"sessions\":[{\"sessionId\":\"sess_a\",\"cwd\":\"/tree\"},{\"sessionId\":\"sess_m\",\"cwd\":\"/tree\"},{\"sessionId\":\"sess_z\",\"cwd\":\"/tree\"}]}",
@@ -11655,8 +11632,7 @@ const acp_usage =
 /// thread passes null; the test that pins the scan at one look per byte passes
 /// its counter. A restart-from-the-front scan cannot be told apart from this
 /// one by the frames it returns, so the count is the only thing that pins it.
-fn acpReadFrame(io: Io, reader: *std.Io.Reader, gpa: std.mem.Allocator, pending: *std.ArrayList(u8), scanned: *usize, searched: ?*usize) !?[]u8 {
-    _ = io;
+fn acpReadFrame(reader: *std.Io.Reader, gpa: std.mem.Allocator, pending: *std.ArrayList(u8), scanned: *usize, searched: ?*usize) !?[]u8 {
     while (true) {
         const was = scanned.*;
         if (net.nextLineEnd(pending.items, scanned)) |end| {
@@ -11736,7 +11712,7 @@ test "an ACP frame split one byte per read keeps the bytes past its newline" {
     defer for (frames[0..got]) |frame| gpa.free(frame);
     var looked: usize = 0;
     while (got < frames.len) {
-        const frame = try acpReadFrame(std.testing.io, &source.reader, gpa, &pending, &scanned, &looked) orelse break;
+        const frame = try acpReadFrame(&source.reader, gpa, &pending, &scanned, &looked) orelse break;
         frames[got] = frame;
         got += 1;
     }
@@ -11783,7 +11759,6 @@ test "an ACP session connects the config's servers and lets a client server repl
 
 fn acpStartSession(
     io: Io,
-    conn: *AcpConn,
     client: *std.http.Client,
     environ: *std.process.Environ.Map,
     base_opts: *const Options,
@@ -11794,7 +11769,6 @@ fn acpStartSession(
     system_extra: []const u8,
     agents_files: ?[]const []const u8,
 ) !*AcpSession {
-    _ = conn;
     for (request.mcp_servers) |server| {
         if (server.transport == .sse) return error.InvalidParams;
     }

@@ -2516,7 +2516,7 @@ pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const
     // old inode is gone with the rename and the new directory entry never
     // reached disk. The bytes are durable before the rename, so a directory
     // sync that fails here is reported as the write's own failure.
-    try net.syncDir(io, dir, target);
+    try net.syncDir(dir, target);
 }
 
 fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
