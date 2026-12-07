@@ -5,6 +5,8 @@ Summary: measurement methods, scripts and published figures
 Your goal is to check published figures in `docs/benchmark.md` and `docs/performance.md` against
 `bench/`, committed results, baselines and `integrations/harbor/`.
 
+If none of that surface exists, print the skip result and stop.
+
 Read and follow the [shared review protocol](README.md#review-protocol) in
 `reviews/README.md` before starting. This file is a
 reusable checklist, not a review report.
@@ -72,11 +74,13 @@ result schemas, task checks, harness mappings, then methodology and wording.
    stopped emitting needs context when documenting current output. A row with
    no identifiable writer or run provenance needs investigation, not deletion.
 
-5. **Scripts the document's methodology does not account for.** The header
-   states which scripts produced the numbers below it. A third committed driver
-   writing its own committed results file, and documented only in its own header
-   comment, is a finding: a reader told every number came from the named
-   scripts is entitled to know which did not.
+5. **Scripts that write committed results the documents never name.** The
+   documents state which scripts produced the numbers. Check each committed
+   results file (`bench/results.jsonl`, `bench/gauntlet-results.jsonl`) against
+   its writer (`bench/run.sh`, `bench/gauntlet.sh` — `bench/harbor.sh` writes
+   none): a writer documented only in its own header comment, with no mention
+   in `docs/benchmark.md`, is a finding — a reader told every number came from
+   the named scripts is entitled to know which did not.
 
 6. **One measured fact spelled in two documents.** The binary's size lives in
    the `docs/benchmark.md` size table, and `integrations/harbor/README.md` links

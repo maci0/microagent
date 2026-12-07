@@ -5,6 +5,8 @@ Summary: action pins, permissions, gates and release artifacts
 Your goal is to check `.github/workflows/`, `.github/actions/` and `.github/dependabot.yml` for
 pinning, permissions, shell failures, release gates and artifact publication.
 
+If `.github/` is absent, print the skip result and stop.
+
 Read and follow the [shared review protocol](README.md#review-protocol) in
 `reviews/README.md` before starting. This file is a
 reusable checklist, not a review report.
@@ -73,14 +75,15 @@ gates, shell failures and injection, then duplication, caches and comment drift.
    `push` tags matching a glob. Read the glob against the conditions
    `make check-release` enforces (the tag it matches against `build.zig.zon`, the
    stranded `[Unreleased]` entries it refuses, and the `check-changelog`,
-   `check-changelog-links` and `check-readme` it calls; `check-changelog`
-   enforces the 0.y bump rule) and against the tag `build.zig.zon` declares: a
-   valid release tag excluded by the trigger publishes nothing. A broad trigger
-   is acceptable when the gate rejects invalid tags before publication. A release
-   job omitting a required gate is a finding. The first publish step must
-   refuse to replace a published release and must finish a draft an earlier run left,
-   and the read-back step after it must compare the published assets against `dist/`
-   rather than trusting the upload's return.
+   `check-changelog-links` and `check-readme` it calls; the 0.y minor/patch rule
+   lives in `check-changelog` itself, which `check-release` calls) and against
+   the tag `build.zig.zon` declares: a valid release tag excluded by the trigger
+   publishes nothing. A broad trigger is acceptable when the gate rejects invalid
+   tags before publication. A release job omitting a required gate is a finding.
+   The first publish step must refuse to replace a published release and must
+   finish a draft an earlier run left, and the read-back step after it must
+   compare the published assets against `dist/` rather than trusting the
+   upload's return.
 
 7. **A runner label or matrix row the fleet no longer answers to.** Every `os:` in the
    `test` matrix names a live image; GitHub retires labels, and a retired one leaves

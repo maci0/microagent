@@ -3,7 +3,8 @@ Summary: credentials, requests, response limits and update integrity
 # Network client
 
 Your goal is to trace outbound requests and responses through `src/net.zig`, `src/main.zig`,
-`src/mcp.zig`, `src/update.zig` and the stream parser.
+`src/mcp.zig`, `src/update.zig` and the stream parser in `src/stream.zig`. If
+there are no outbound requests, print the skip result and stop.
 
 Read and follow the [shared review protocol](README.md#review-protocol) in
 `reviews/README.md` before starting. This file is a
@@ -39,11 +40,11 @@ failures, update integrity, then terminal and log output.
    supplies a different URL is the defect this item looks for.
 
 2. **A redirect, or a scheme change, that carries the key to a new host.** Read
-   the redirect handling in each of the four callers, which do not spell it the
-   same way: the chat request, the ACP model list (`fetchModels` in
-   `src/main.zig`) and the remote MCP request (`exchange` in `src/mcp.zig`) each
-   set `.redirect_behavior = .unhandled`, while the
-   download's `exchange` in `src/update.zig` opens the request itself and passes
+   the redirect handling in each caller, which does not spell it the same way:
+   the chat request in `src/main.zig`, the ACP model list (`fetchModels` in
+   `src/main.zig`) and the remote MCP request (`exchange` in `src/mcp.zig`)
+   each set `.redirect_behavior = .unhandled`, while
+   update's `exchange` in `src/update.zig` opens the request itself and passes
    `.redirect_behavior = @fromBackingInt(@intCast(default_redirects))`, the allowance a
    payload-less GET gets by default: an asset is answered by a `302` to the
    release CDN, so following one is a requirement of the download. The download
@@ -61,9 +62,9 @@ failures, update integrity, then terminal and log output.
    what happens when the variable is unset, when the path is empty, when it is
    relative, and when the file does not exist: a bundle that fails to load and a
    bundle that is silently dropped both leave the client on the platform's own
-   roots, and only one of them tells the operator. A path the code expands
-   (`expandHome`, `resolveSymlinkTarget`) that can leave the tree it was meant
-   to stay in is the same item.
+   roots, and only one of them tells the operator. `caBundlePath` itself does no
+   expansion; if a path here is joined to `HOME` or resolved through a link,
+   that step is the finding to trace, not a helper named in this prompt.
 
 4. **A response read with no ceiling.** Every read of a remote body needs a
    named bound. Check each one against the constants already in the tree:
@@ -90,10 +91,13 @@ failures, update integrity, then terminal and log output.
 
 6. **An untrusted value spliced into a header or a request line.** Header
    names and values arrive from the config file, from the environment and from
-   an MCP server's own metadata. `net.hasHeaderControlBytes`,
-   `net.quoted_value_bytes` and the MCP header validation are the code's own
-   defence; find a path that adds a header without passing through them, and a
-   URL assembled by string concatenation rather than parsed, since a URL with a
+   an MCP server's own metadata. The validators are `net.hasHeaderControlBytes`
+   in `src/net.zig` for values, `mcp.validHeaderName` in `src/mcp.zig` for
+   names and `config.providerHeaders` in `src/config.zig` for the provider
+   header table; `net.quoted_value_bytes` is only the display cap
+   `quoteUntrusted` sizes its buffer from, not a validator. Find a path that
+   adds a header without passing through the matching validator, and a URL
+   assembled by string concatenation rather than parsed, since a URL with a
    newline in it is two requests.
 
 7. **A parser the response can drive out of bounds.** The response body is

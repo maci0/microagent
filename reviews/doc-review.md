@@ -2,8 +2,10 @@ Summary: commands, paths, links, pins and workflow claims
 
 # Documentation accuracy
 
-Your goal is to check commands, paths, links, pins and workflow claims in the README, contributor guide,
-usage and performance guides, man page, and config template.
+Your goal is to review the documentation accuracy of the commands, paths, links,
+pins and workflow claims in the README, contributor guide, usage and performance
+guides, man page, and config template. If that surface is absent, print the
+skip result and stop.
 
 Read and follow the [shared review protocol](README.md#review-protocol) in
 `reviews/README.md` before starting. This file is a

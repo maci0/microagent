@@ -3,7 +3,8 @@ Summary: documented boundaries, controls, references and gaps
 # Threat-model accuracy
 
 Your goal is to check `docs/threat-model.md` against the code implementing each entry point,
-boundary, mitigation and remaining gap.
+boundary, mitigation and remaining gap. If the document is absent, print the
+skip result and stop.
 
 Read and follow the [shared review protocol](README.md#review-protocol) in
 `reviews/README.md` before starting. This file is a
@@ -27,9 +28,11 @@ closed gaps still listed as open, inconsistent rankings, then review metadata.
    search for that name (`parseArgs`, `caBundlePath`, `envValue`, `runTool`,
    `parseRelease`) and correct the line, because a line number moves on every edit and a
    function name does not. `make check-refs` verifies each pair against the symbol's
-   definition; a bare line is outside it. Repair a row that names only a line by finding
-   the enclosing `fn` and writing `` `fn`, `src/file.zig:<definition>`, at `src/file.zig:NNN` ``,
-   so the next pass has an anchor that a line move cannot invalidate.
+   definition; a bare line is outside it. Repair a row that names only a line by
+   finding the enclosing `fn` and writing the pair the document already uses —
+   `` `fn`, `src/file.zig:<definition line>`, followed by where it is used `` — so
+   the next pass has an anchor that a line move cannot invalidate. `make check-refs
+   FIX=1` rewrites paired citations only; pair the bare ones first.
 
 2. **Controls claimed where the code has none.** The "Mitigations in the code" table is
    the load-bearing part of the document. For each row, read the named function and

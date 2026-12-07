@@ -3,7 +3,8 @@ Summary: flags, defaults, precedence, exit codes and JSON
 # CLI and output contract
 
 Your goal is to check argument parsing, configuration precedence, help, usage reference, man page,
-CLI schema, exit codes and emitted JSON against each other.
+CLI schema, exit codes and emitted JSON against each other. If there is no
+CLI surface to check, print the skip result and stop.
 
 Read and follow the [shared review protocol](README.md#review-protocol) in
 `reviews/README.md` before starting. This file is a
@@ -22,12 +23,14 @@ then JSON drift and wording.
 ## Checklist
 
 1. **Options the parser takes but nothing documents.** Every branch in `parseArgs` in
-   `src/main.zig` and in the update argument loop at `src/update.zig` names a flag. Find
+   `src/main.zig` and the `parseArgs` loop in `src/update.zig` names a flag. Find
    the branches that no line of `help_text` or of the update help text mentions, and the
    help lines with no branch. A branch reaches a flag by one of two routes: the
    `valued_flags` table for valued flags, and the
    `isFlag(name, short, long)` calls and other switch branches. Read
    the table and switch branches themselves, including mode and subcommand dispatch.
+   `update.parseArgs` spells neither route: compare each of its three words and
+   both spellings against `known_words` and `usage_text` in `src/update.zig`.
    Compare their complete inventory with the help, `microagent schema`, usage
    reference and man page; do not assume only two switches exist.
 
@@ -40,20 +43,27 @@ then JSON drift and wording.
 
 3. **Precedence that the code and the docs disagree about.** The help states that a flag
    wins over the environment variable for the same option. Trace one option end to end
-   (for example `--max-turns` with `MICROAGENT_MAX_TURNS`, `--reasoning-effort` with
-   `MICROAGENT_REASONING_EFFORT`) from the parse loop through the run of `envValue`
+   — for example `--max-turns` with `MICROAGENT_MAX_TURNS`, `--reasoning-effort` with
+   `MICROAGENT_REASONING_EFFORT` — from the parse loop through the run of `envValue`
    overrides in `main` and the config resolution, and confirm the order in the code is the
    order the docs promise. Find those overrides by searching `envValue(`, not by line
    number: they move whenever a variable is added. One option does not come from that
    run: `--ca-bundle` is filled by `net.caBundlePath`, so a trace that reads only
-   `envValue(` skips the variable the help names beside it.
+   `envValue(` skips the variable the help names beside it. Check every option the
+   same way once before trusting the pattern: `--ca-bundle` also reads the
+   `SSL_CERT_FILE` fallback in `net.caBundlePath`, another variable a
+   `MICROAGENT_CA_BUNDLE`-only trace misses.
 
 4. **Empty-string semantics drift.** `help_text` names a specific set of variables that
-   keep their default when set to the empty string, and a second set that falls through to
-   the next source. `empty_is_unset_vars` in `src/main.zig` is the code's own list of the
+   keep their default when set to the empty string, and a second set — `MICROAGENT_CONFIG`,
+   `MICROAGENT_SESSION_DIR`, `MICROAGENT_SKILLS` — where empty means off, plus
+   `MICROAGENT_CA_BUNDLE` and `MICROAGENT_API_KEY`, which fall through to the next
+   source. `empty_is_unset_vars` in `src/main.zig` is the code's own list of the
    first set, so check each variable the help names against that list and against
    `envValue`. A new variable that reads the environment but is missing from
    the empty-string paragraph in the help is the common form of this defect.
+   Also check the union list `env_vars` beside it: a variable absent from
+   `env_vars` cannot be caught by either document check the tests hold.
 
 5. **Defaults quoted in the help with no single source in the code.** Read the figures
    the help text carries at face value and check each against the constant the
@@ -61,21 +71,28 @@ then JSON drift and wording.
    `--max-tokens` each name a default the help builds from
    `max_turns_default`, `default_stall_timeout_s` and `default_max_tokens` in
    `src/main.zig`, so a figure that moved is a number in one of those, never a
-   literal to copy into this prompt. The session directory, the config path, and the
-   update repository each carry a literal in the help text. Find the value the code
-   actually falls back to and flag any literal that has drifted. A default that appears
-   only in the help and only in the code is a defect even when the two agree today: it is
-   the next edit that breaks them apart.
+   literal to copy into this prompt. The session directory resolves through
+   `session_mod.sessionDir` and the config path through the config loader in
+   `src/main.zig`; the update repository is `default_repo` and `release_api_url`
+   in `src/update.zig`. Find the value the code actually falls back to and flag
+   any literal that has drifted. A default that appears only in the help and
+   only in the code is a defect even when the two agree today: it is the next
+   edit that breaks them apart.
 
 6. **Exit codes that the error paths do not return.** The help's "exit status" paragraph
    promises five: 0 for a finished run, 1 for a failed run, 2 for a wrong command line,
-   3 for a run stopped at a ceiling, and 130 for an interrupted one. Check all five.
-   `usageError`, `configError`, and every other `noreturn` error
-   printer in the two files must exit with the code its class of failure implies, and a
-   code the help names with no path that returns it is a finding the other direction.
-   The update subcommand returns codes rather than printing them, so its `run` function
-   is where a wrong one shows: `.unknown` carries 2 today, and the parse arms and the
-   install path are where a code the update help names with no return is a finding.
+   3 for a run stopped at a ceiling, and 130 for an interrupted one. Check all
+   five. Trace each to the branch that returns it: 2 is `usageError` and
+   `configError` in `src/main.zig`, 1 is the exit the top-level handler there returns
+   on an error, 3 is `exit_incomplete` — the `runMain` return for any
+   `TurnEnd` other than `.answered`, including the `incompleteAnswer` shapes
+   (`content_filter`, empty, `length`) — and 130 is `onInterrupt` in
+   `src/tool.zig`, installed by `forwardInterruptsToToolGroup`. A code the help names with no path that returns it is a finding the
+   other direction. The update subcommand returns codes rather than printing
+   them, so its `run` function in `src/update.zig` is where a wrong one shows:
+   `.unknown` carries 2 today, and the parse arms and the install path are where a
+   code the update help names with no return is a finding. Do not cite the main
+   help's three or 130 for update: read `usage_text` there for its own set.
 
 7. **Subcommand and mode contracts.** Compare setup, update, schema, ACP and REPL
    dispatch with their help and documented examples. For update, check `--check`,
