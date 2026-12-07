@@ -83,6 +83,10 @@ REPRO_GLOBAL ?= $(CURDIR)/.scratch/repro-global
 # installs ShellCheck 0.11, which provides every optional check below.
 RUFF_VERSION := 0.16.4
 YAMLLINT_VERSION := 1.38.0
+# ShellCheck is not in lint-requirements.txt (not a Python package), so its
+# pin lives here alone and setup-linters reads the same value out: a second
+# spelling in that action is a pin that can drift from the gate's.
+SHELLCHECK_VERSION := 0.11.0
 
 # The default target is the build, so a bare `make` in a fresh clone is the
 # first thing in the README and it has to do what the README says.
@@ -123,7 +127,7 @@ preflight:
 	    zig) \
 	      echo "$$tool is not on PATH: install the version build.zig.zon names as .minimum_zig_version, from https://ziglang.org/download/" >&2 ;; \
 	    shellcheck) \
-	      echo "$$tool is not on PATH: a system package, 'apt-get install -y shellcheck', or 'brew install shellcheck'" >&2 ;; \
+	      echo "$$tool is not on PATH: install ShellCheck $(SHELLCHECK_VERSION), the version the gate runs (see .github/actions/setup-linters)" >&2 ;; \
 	    ruff) \
 	      echo "$$tool is not on PATH: 'uv tool install ruff@$(RUFF_VERSION)'" >&2 ;; \
 	    yamllint) \
@@ -643,6 +647,12 @@ lint-shell:
 	  echo "  # shellcheck disable=SC2086" >&2; \
 	  echo "'disable=' and 'disable=all' are refused: the first silences nothing and the second silences every check the gate enables" >&2; \
 	  exit 1; }; \
+	have="$$(shellcheck --version | awk '/version:/{print $$2}')"; \
+	test "$$have" = '$(SHELLCHECK_VERSION)' || { \
+	  echo "shellcheck $$have, the gate runs $(SHELLCHECK_VERSION): a different version raises different findings, so a green run here is not the run CI gates with" >&2; \
+	  echo "install $(SHELLCHECK_VERSION) (see .github/actions/setup-linters for the hashed release binary)" >&2; \
+	  exit 1; \
+	}; \
 	known="$$(shellcheck --list-optional | sed -n 's/^name:  *//p')"; \
 	test -n "$$known" || { echo "shellcheck --list-optional printed nothing, so SHELLCHECK_CHECKS cannot be checked against it" >&2; exit 1; }; \
 	for name in $$(printf '%s' '$(SHELLCHECK_CHECKS)' | tr ',' ' '); do \

@@ -3,6 +3,20 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // A bare `zig build` is the README's first command, so it cannot leave the
+    // compiler question to the Makefile: `make install` and `release-assets`
+    // refuse a zig other than the pin through `zig-release-version`, and a
+    // build that installs bytes a checksum never described is the same defect
+    // spelled without make. Debug and test builds keep the looser rule
+    // `zig-version` states (a newer compiler may still compile and test), so
+    // the refusal keys on the optimization mode that puts a binary on a
+    // machine, not on the compile itself.
+    if (optimize != .debug) {
+        const pinned = std.SemanticVersion.parse(@import("build.zig.zon").minimum_zig_version) catch
+            @panic("build.zig.zon names no .minimum_zig_version to build a release with");
+        if (!std.meta.eql(@import("builtin").zig_version, pinned))
+            @panic("release builds need the zig build.zig.zon pins; this compiler is a different binary");
+    }
     const zig_lib = fixedSpawnLibrary(b);
 
     const exe = b.addExecutable(.{

@@ -102,7 +102,13 @@ test -n "$assets" || {
 	exit 2
 }
 
-first="${assets# }"
+# The asset order is sorted once here rather than left to the glob above: the
+# files and relationships sections below and the verification code walk this
+# list, and a glob's order is the shell's collation. One sort, three readers.
+# because: assets is a space-separated list and each name is one word
+# shellcheck disable=SC2086
+assets="$(printf '%s\n' $assets | sort)"
+first="$(printf '%s\n' "$assets" | head -n 1)"
 tag="${first#microagent-}"
 tag="${tag%%-*}"
 # build.zig.zon carries no v and a tag does, so the version the package and
@@ -250,7 +256,7 @@ sha1() {
 file_digests=
 # because: assets is a space-separated list and each name is one word
 # shellcheck disable=SC2086
-for name in $(printf '%s\n' $assets | sort); do
+for name in $assets; do
 	file_digest=$(sha1 < "$dist/$name")
 	file_digests="$file_digests$file_digest"
 done
@@ -337,6 +343,8 @@ EOF
 	printf '\n  ],\n'
 	printf '  "files": [\n'
 	separator=
+	# because: assets is a space-separated list and each name is one word
+	# shellcheck disable=SC2086
 	for name in $assets; do
 		printf '%s' "$separator"
 		printf '    {\n'
@@ -373,6 +381,8 @@ EOF
 	printf '      "relatedSpdxElement": "SPDXRef-Package-microagent",\n'
 	printf '      "relationshipType": "DESCRIBES"\n'
 	printf '    }'
+	# because: assets is a space-separated list and each name is one word
+	# shellcheck disable=SC2086
 	for name in $assets; do
 		printf ',\n'
 		printf '    {\n'
