@@ -10698,7 +10698,15 @@ const AcpMailbox = struct {
     gpa: std.mem.Allocator,
     mutex: Io.Mutex = .init,
     condition: Io.Condition = .init,
-    frames: std.ArrayList([]u8) = .empty,
+    // A ring over a fixed-capacity buffer: `frames_buf` holds `queued` frames
+    // starting at `head`, wrapping at the buffer end. Popping the oldest is
+    // O(1) rather than the O(n) shift `orderedRemove(0)` did on every frame,
+    // and the buffer is sized to `max_acp_queued_frames` at compile time, so
+    // the queue never reallocates. The bound check and the backpressure are
+    // unchanged.
+    frames_buf: [max_acp_queued_frames][]u8 = undefined,
+    head: usize = 0,
+    queued: usize = 0,
     done: bool = false,
     cancel_mutex: Io.Mutex = .init,
     active: ?*std.atomic.Value(bool) = null,
@@ -10713,22 +10721,27 @@ const AcpMailbox = struct {
         // here (holding only this frame) until the loop pops one. The frame
         // itself stays owned by the caller until this returns, so a reader
         // that gives up while waiting still frees it itself.
-        while (self.frames.items.len >= max_acp_queued_frames and !self.done) {
+        while (self.queued >= max_acp_queued_frames and !self.done) {
             self.condition.wait(self.io, &self.mutex) catch return error.Canceled;
         }
         if (self.done) return error.Canceled;
-        try self.frames.append(self.gpa, frame);
+        const tail = (self.head + self.queued) % self.frames_buf.len;
+        self.frames_buf[tail] = frame;
+        self.queued += 1;
         self.condition.signal(self.io);
     }
 
     fn pop(self: *AcpMailbox) ?[]u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.frames.items.len == 0 and !self.done) {
+        while (self.queued == 0 and !self.done) {
             self.condition.wait(self.io, &self.mutex) catch return null;
         }
-        if (self.frames.items.len == 0) return null;
-        const frame = self.frames.orderedRemove(0);
+        if (self.queued == 0) return null;
+        const frame = self.frames_buf[self.head];
+        self.frames_buf[self.head] = undefined;
+        self.head = (self.head + 1) % self.frames_buf.len;
+        self.queued -= 1;
         // A slot freed may unblock a reader waiting in `push`.
         self.condition.broadcast(self.io);
         return frame;
@@ -10747,7 +10760,7 @@ const AcpMailbox = struct {
     fn waitForRoom(self: *AcpMailbox) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.frames.items.len >= max_acp_queued_frames and !self.done) {
+        while (self.queued >= max_acp_queued_frames and !self.done) {
             self.condition.wait(self.io, &self.mutex) catch return;
         }
     }
@@ -10808,11 +10821,45 @@ const AcpMailbox = struct {
         self.mutex.lockUncancelable(self.io);
         self.done = true;
         self.condition.broadcast(self.io);
-        for (self.frames.items) |frame| self.gpa.free(frame);
-        self.frames.deinit(self.gpa);
+        var i: usize = 0;
+        while (i < self.queued) : (i += 1) {
+            self.gpa.free(self.frames_buf[(self.head + i) % self.frames_buf.len]);
+        }
         self.mutex.unlock(self.io);
     }
 };
+
+// The queue is a ring: push/pop pairs wrap the head around the buffer end
+// twice, then a full queue drains in arrival order from a wrapped head.
+// `pop` blocks while the queue is empty and unfinished, so the drain calls
+// `finish` first and the full queue is exactly the cap, never past it.
+test "the ACP mailbox queue delivers frames in order across the ring wrap" {
+    const gpa = std.testing.allocator;
+    var mailbox: AcpMailbox = .{ .io = std.testing.io, .gpa = gpa };
+    defer mailbox.deinit();
+    var i: usize = 0;
+    while (i < max_acp_queued_frames * 2 + 5) : (i += 1) {
+        try mailbox.push(try std.fmt.allocPrint(gpa, "f{d}", .{i}));
+        const got = mailbox.pop().?;
+        defer gpa.free(got);
+        const want = try std.fmt.allocPrint(gpa, "f{d}", .{i});
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, got);
+    }
+    i = 0;
+    while (i < max_acp_queued_frames) : (i += 1) {
+        try mailbox.push(try std.fmt.allocPrint(gpa, "g{d}", .{i}));
+    }
+    mailbox.finish();
+    i = 0;
+    while (mailbox.pop()) |frame| : (i += 1) {
+        const want = try std.fmt.allocPrint(gpa, "g{d}", .{i});
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, frame);
+        gpa.free(frame);
+    }
+    try std.testing.expectEqual(max_acp_queued_frames, i);
+}
 
 fn acpReaderThread(mailbox: *AcpMailbox) void {
     var input_storage: [64 * 1024]u8 = undefined;
