@@ -355,6 +355,40 @@ pub fn expandHome(env: *const std.process.Environ.Map, arena: std.mem.Allocator,
     return std.fs.path.join(arena, &.{ home, path[2..] }) catch path;
 }
 
+/// `path` with a leading `$HOME` spelled `~`, for a path shown outside this
+/// machine or written to a log others read: a provider request body, an
+/// `MDEBUG` trace, a tool gutter. A home is an account name — `/home/alice/x`
+/// says who was working — so the spelling a reader needs is the part under
+/// it, told apart from an absolute path by the marker. The inverse of
+/// `expandHome`, cut only on a real boundary, and a path outside the home
+/// keeps its whole spelling.
+pub fn shownPath(env: *const std.process.Environ.Map, arena: std.mem.Allocator, path: []const u8) []const u8 {
+    const home = homeDir(env) orelse return path;
+    const root = std.mem.trim(u8, home, env_surrounding);
+    if (root.len == 0 or !std.fs.path.isAbsolute(root)) return path;
+    if (std.mem.eql(u8, path, root)) return "~";
+    if (!std.mem.startsWith(u8, path, root)) return path;
+    const tail = path[root.len..];
+    if (tail.len == 0 or tail[0] != std.fs.path.sep) return path;
+    return arena.print("~{s}", .{tail}) catch path;
+}
+
+test "a shown path drops the account name a home carries" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/home/alice");
+    try std.testing.expectEqualStrings("~", shownPath(&env, arena, "/home/alice"));
+    try std.testing.expectEqualStrings("~/src/a", shownPath(&env, arena, "/home/alice/src/a"));
+    try std.testing.expectEqualStrings("/home/alice2/x", shownPath(&env, arena, "/home/alice2/x"));
+    try std.testing.expectEqualStrings("/workspace/repo", shownPath(&env, arena, "/workspace/repo"));
+    var bare: std.process.Environ.Map = .init(std.testing.allocator);
+    defer bare.deinit();
+    try std.testing.expectEqualStrings("/home/alice/src", shownPath(&bare, arena, "/home/alice/src"));
+}
+
 /// The file `path` names once every symlink on it is followed, which is the
 /// file opening `path` would have written to and the only one a rename may
 /// replace.

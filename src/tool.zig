@@ -1153,7 +1153,7 @@ const max_gutter_line_bytes = 5 + max_tool_name_bytes + 1 + 1 + max_detail_bytes
 fn noteToolCall(io: Io, arena: std.mem.Allocator, tool: chat.Tool, args: std.json.ObjectMap, environ_map: ?*const std.process.Environ.Map) void {
     var buf: [max_gutter_line_bytes]u8 = undefined;
     const bold = if (environ_map) |env| net.colorEnabled(env) else true;
-    net.writeErr(io, toolCallLine(arena, &buf, tool, args, bold and (Io.File.stderr().isTty(io) catch false)) catch return);
+    net.writeErr(io, toolCallLine(arena, &buf, tool, args, environ_map, bold and (Io.File.stderr().isTty(io) catch false)) catch return);
 }
 
 /// The path of a `multi_edit` call's first edit, which is what its gutter line shows: the call has
@@ -1166,18 +1166,27 @@ fn firstEditPath(args: std.json.ObjectMap) []const u8 {
     return chat.str(first.object.get("path")) orelse "";
 }
 
-fn toolCallLine(arena: std.mem.Allocator, buf: []u8, tool: chat.Tool, args: std.json.ObjectMap, bold: bool) ![]const u8 {
+fn toolCallLine(arena: std.mem.Allocator, buf: []u8, tool: chat.Tool, args: std.json.ObjectMap, env: ?*const std.process.Environ.Map, bold: bool) ![]const u8 {
     // The interesting argument is not the same one for every tool: a structural
     // search is identified by its pattern, a bash call by its command, a git
-    // call by its subcommand, which `toolGit` reads as `cmd`.
+    // call by its subcommand, which `toolGit` reads as `cmd`. A `path` detail
+    // is clipped to `~` under the home: the gutter is a captured log line, and
+    // a home spelling names the account. Command/pattern text is the model's
+    // own argument, left whole.
+    const path_detail = chat.str(args.get("path")) orelse firstEditPath(args);
+    const clipped = if (env) |e| net.shownPath(e, arena, path_detail) else path_detail;
     const detail = if (tool == .multi_edit)
-        firstEditPath(args)
+        clipped
     else if (tool == .git)
         (chat.str(args.get("cmd")) orelse "")
     else if (tool == .ast)
         (chat.str(args.get("pattern")) orelse "")
+    else if (chat.str(args.get("command")) != null)
+        (chat.str(args.get("command")) orelse "")
+    else if (chat.str(args.get("pattern")) != null)
+        (chat.str(args.get("pattern")) orelse "")
     else
-        (chat.str(args.get("command")) orelse chat.str(args.get("pattern")) orelse chat.str(args.get("path")) orelse "");
+        clipped;
     // One spelling of "text the operator can be shown", shared with the
     // diagnostics: cut on a codepoint boundary, controls as `\xNN`, and a byte
     // that is not text as U+FFFD. A tool argument is whatever the model decided
@@ -3979,8 +3988,8 @@ test "the gutter bolds the tool name only when asked" {
 
     var args: std.json.ObjectMap = .empty;
     try args.put(arena, "command", .{ .string = "ls -la" });
-    try std.testing.expectEqualStrings("\u{23fa} \u{1b}[1mbash\u{1b}[0m: ls -la\n", try toolCallLine(arena, &buf, .bash, args, true));
-    try std.testing.expectEqualStrings("\u{23fa} bash: ls -la\n", try toolCallLine(arena, &buf, .bash, args, false));
+    try std.testing.expectEqualStrings("\u{23fa} \u{1b}[1mbash\u{1b}[0m: ls -la\n", try toolCallLine(arena, &buf, .bash, args, null, true));
+    try std.testing.expectEqualStrings("\u{23fa} bash: ls -la\n", try toolCallLine(arena, &buf, .bash, args, null, false));
 }
 
 test "the tool gutter stays one line whatever the model sent" {
@@ -3997,7 +4006,7 @@ test "the tool gutter stays one line whatever the model sent" {
     try args.put(arena, "command", .{ .string = "rg -n 'foo'\nnext line\u{1b}[31mred\xff" });
     try std.testing.expectEqualStrings(
         "\u{23fa} bash: rg -n 'foo'\\x0anext line\\x1b[31mred\u{fffd}\n",
-        try toolCallLine(arena, &buf, .bash, args, false),
+        try toolCallLine(arena, &buf, .bash, args, null, false),
     );
 
     // The argument named depends on the tool, and an argument that is not text
@@ -4013,7 +4022,7 @@ test "the tool gutter stays one line whatever the model sent" {
         try one.put(arena, c.key, .{ .string = c.detail });
         try std.testing.expectEqualStrings(
             try arena.print("\u{23fa} {s}: {s}\n", .{ c.tool.name(), c.detail }),
-            try toolCallLine(arena, &buf, c.tool, one, false),
+            try toolCallLine(arena, &buf, c.tool, one, null, false),
         );
 
         // A number where the name is would have been read as the detail, and
@@ -4022,7 +4031,7 @@ test "the tool gutter stays one line whatever the model sent" {
         try numbered.put(arena, c.key, .{ .integer = 7 });
         try std.testing.expectEqualStrings(
             try arena.print("\u{23fa} {s}: \n", .{c.tool.name()}),
-            try toolCallLine(arena, &buf, c.tool, numbered, false),
+            try toolCallLine(arena, &buf, c.tool, numbered, null, false),
         );
     }
 
@@ -4034,7 +4043,7 @@ test "the tool gutter stays one line whatever the model sent" {
     try long_args.put(arena, "command", .{ .string = chat.repeat(300, "日") });
     for (chat.tools()) |tool| {
         try std.testing.expect(tool.name().len <= 40);
-        const long_line = try toolCallLine(arena, &buf, tool, long_args, false);
+        const long_line = try toolCallLine(arena, &buf, tool, long_args, null, false);
         try std.testing.expect(long_line.len <= max_gutter_line_bytes);
         try std.testing.expect(std.unicode.utf8ValidateSlice(long_line));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, long_line, "\n"));
@@ -4151,7 +4160,7 @@ fn fuzzToolCall(_: void, smith: *std.testing.Smith) !void {
     // on stderr.
     const line = if (chat.Tool.fromName(name)) |tool| blk: {
         var buf: [max_gutter_line_bytes]u8 = undefined;
-        break :blk try toolCallLine(arena, &buf, tool, args, false);
+        break :blk try toolCallLine(arena, &buf, tool, args, null, false);
     } else try unknownTool(arena, name);
     try std.testing.expect(line.len <= max_gutter_line_bytes + 32);
     try std.testing.expect(std.unicode.utf8ValidateSlice(line));
@@ -6245,20 +6254,20 @@ test "a blame line keeps its date on every line, however the number is padded" {
 
     try std.testing.expectEqualStrings(
         "c290f01 (2026-09-29 23:23:33 +0800  1) pub fn main() void {}",
-        try redactBlameNames(arena, "c290f01 (Marcel W. Wysocki 2026-09-29 23:23:33 +0800  1) pub fn main() void {}"),
+        try redactBlameNames(arena, "c290f01 (Rosa Fixture 2026-09-29 23:23:33 +0800  1) pub fn main() void {}"),
     );
     try std.testing.expectEqualStrings(
         "04aa06f3 (2026-09-29 01:37:52 +0800    1) //! Every tool",
-        try redactBlameNames(arena, "04aa06f3 (Marcel W. Wysocki 2026-09-29 01:37:52 +0800    1) //! Every tool"),
+        try redactBlameNames(arena, "04aa06f3 (Rosa Fixture 2026-09-29 01:37:52 +0800    1) //! Every tool"),
     );
     try std.testing.expectEqualStrings(
         "50f8f504 (2026-09-29 06:44:53 +0800 2000)     // it",
-        try redactBlameNames(arena, "50f8f504 (Marcel W. Wysocki 2026-09-29 06:44:53 +0800 2000)     // it"),
+        try redactBlameNames(arena, "50f8f504 (Rosa Fixture 2026-09-29 06:44:53 +0800 2000)     // it"),
     );
     // A negative zone is the same five bytes with a different sign.
     try std.testing.expectEqualStrings(
         "50f8f504 (2026-09-29 06:44:53 -0730   42) x",
-        try redactBlameNames(arena, "50f8f504 (Marcel W. Wysocki 2026-09-29 06:44:53 -0730   42) x"),
+        try redactBlameNames(arena, "50f8f504 (Rosa Fixture 2026-09-29 06:44:53 -0730   42) x"),
     );
 
     // A name is not ASCII, and the fields the cut is counted back from are:
@@ -6353,7 +6362,7 @@ const blame_corpus = [_][]const u8{
     "one\ntwo\nthree",
     "one (two\nthree) 2026-09-30 03:29:32 +0800 1) four",
     "\x00 (Name 2026-09-30 03:29:32 +0800 1) \x00",
-    "caf\u{00e9} (Marcel W. Wysocki 2026-09-29 23:23:33 +0800  1) main",
+    "caf\u{00e9} (Rosa Fixture 2026-09-29 23:23:33 +0800  1) main",
     "\u{1f469}\u{200d}\u{1f4bb} (\u{200b} 2026-09-30 03:29:32 +0800 1) ",
     "abc1234 (Rosa Fixture 2026-09-30 03:29:32 +0800 1) \xff\xfe",
     chat.repeat(8, "abc1234 (Rosa Fixture 2026-09-30 03:29:32 +0800 1) x\n"),
@@ -8413,12 +8422,12 @@ test "a multi_edit gutter line names the first file it touches" {
     try edits.append(.{ .object = edit });
     var args: std.json.ObjectMap = .empty;
     try args.put(arena, "edits", .{ .array = edits });
-    try std.testing.expectEqualStrings("\u{23fa} multi_edit: src/a.zig\n", try toolCallLine(arena, &buf, .multi_edit, args, false));
+    try std.testing.expectEqualStrings("\u{23fa} multi_edit: src/a.zig\n", try toolCallLine(arena, &buf, .multi_edit, args, null, false));
 
     // A call with no usable list still gets a line, with nothing after the name.
     var bare: std.json.ObjectMap = .empty;
     try bare.put(arena, "edits", .{ .string = "x" });
-    try std.testing.expectEqualStrings("\u{23fa} multi_edit: \n", try toolCallLine(arena, &buf, .multi_edit, bare, false));
+    try std.testing.expectEqualStrings("\u{23fa} multi_edit: \n", try toolCallLine(arena, &buf, .multi_edit, bare, null, false));
 }
 
 test "todo numbers the list it is given and counts what is done" {

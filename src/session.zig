@@ -334,21 +334,8 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
 /// equal to the home is the marker rather than a `.` a reader would have to
 /// recognize.
 fn recordCwd(arena: std.mem.Allocator, env: *const std.process.Environ.Map, resolved: []const u8) []const u8 {
-    const home = net.homeDir(env) orelse return resolved;
-    const root = std.mem.trim(u8, home, net.env_surrounding);
-    if (root.len == 0 or !std.fs.path.isAbsolute(root)) return resolved;
-    if (std.mem.eql(u8, resolved, root)) return home_marker;
-    // Check the prefix before slicing: shorter and unrelated paths are outside the home.
-    if (!std.mem.startsWith(u8, resolved, root)) return resolved;
-    const tail = resolved[root.len..];
-    if (tail[0] != std.fs.path.sep) return resolved;
-    return arena.print("{s}{s}{s}", .{ home_marker, std.fs.path.sep_str, tail[1..] }) catch resolved;
+    return net.shownPath(env, arena, resolved);
 }
-
-/// The marker a `cwd` carries in front of the part under the home, so a reader
-/// tells a home-relative directory from an absolute one. Not a path: no
-/// directory is named this, and a reader that resolved it would find nothing.
-const home_marker = "~";
 
 test "a record's cwd is the part of the working directory under the home" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
