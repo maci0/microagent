@@ -465,7 +465,7 @@ fn cstrlen(s: [*:0]const u8) usize {
     while (true) : (at += word_bytes) {
         const word = @as(*const usize, @ptrFromInt(at)).*;
         const zeros = (word -% lane_ones) & ~word & lane_highs;
-        if (zeros != 0) return at - start + @ctz(zeros) / 8;
+        if (zeros != 0) return at - start + @ctz(zeros) / @bitSizeOf(u8);
     }
 }
 
@@ -1314,7 +1314,7 @@ const help_text =
     \\                         (default ~/.microagent/sessions; empty writes none)
     \\
     \\skills (the `skills` list in the config, or MICROAGENT_SKILLS as a
-    \\colon-separated list that wins over it; default $HOME/.microagent/skills):
+    \\path-delimiter-separated list that wins over it; default $HOME/.microagent/skills):
     \\  a skill is a directory holding SKILL.md, with an optional frontmatter
     \\  block naming it and saying when it applies. The run lists what it found
     \\  in the system prompt, and the model loads one body at a time with the

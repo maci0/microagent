@@ -147,7 +147,7 @@ session log:
                          (default ~/.microagent/sessions; empty writes none)
 
 skills (the `skills` list in the config, or MICROAGENT_SKILLS as a
-colon-separated list that wins over it; default $HOME/.microagent/skills):
+path-delimiter-separated list that wins over it; default $HOME/.microagent/skills):
   a skill is a directory holding SKILL.md, with an optional frontmatter
   block naming it and saying when it applies. The run lists what it found
   in the system prompt, and the model loads one body at a time with the
@@ -634,7 +634,7 @@ The roots are the config's `skills` list, else `$HOME/.microagent/skills`:
 skills = ["./skills", "~/.microagent/skills"]   # [] turns skills off
 ```
 
-`MICROAGENT_SKILLS` (colon-separated) names the roots for one run and wins over the file; an empty
+`MICROAGENT_SKILLS` (separated by the platform path delimiter, `:` here) names the roots for one run and wins over the file; an empty
 value turns skills off. A relative path resolves against the working directory, and a leading `~` or
 `~/` is the home directory: nothing expands it on the way in, because these are values in a file or a
 variable rather than words a shell reads. `~user` names another account and is left alone. The

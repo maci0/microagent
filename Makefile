@@ -1698,14 +1698,14 @@ check-sbom:
 	  echo "$$doc declares '$$declared' where LICENSE names '$$wanted'" >&2; \
 	  exit 1; \
 	}; \
-	pins="$$(awk '/^[A-Za-z0-9_.-]+==/ { print $$1 }' lint-requirements.txt $(HARBOR_DIR)/requirements.lock | sort -u | wc -l)"; \
+	pins="$$(awk '/^[A-Za-z0-9_.-]+==/ { print $$1 }' lint-requirements.txt $(HARBOR_DIR)/requirements.lock | sort -u | wc -l | tr -d ' ')"; \
 	named="$$(grep -c '"referenceLocator": "pkg:pypi/' "$$doc")"; \
 	test "$$pins" -eq "$$named" || { \
 	  echo "the manifests pin $$pins packages and $$doc names $$named of them" >&2; \
 	  exit 1; \
 	}; \
 	declared_pins="$$(grep -c '"comment": "Declared in ' "$$doc")"; \
-	roots="$$(awk '/^[A-Za-z0-9_.-]+==/ { print $$1 }' lint-requirements.in $(HARBOR_DIR)/requirements.txt | sort -u | wc -l)"; \
+	roots="$$(awk '/^[A-Za-z0-9_.-]+==/ { print $$1 }' lint-requirements.in $(HARBOR_DIR)/requirements.txt | sort -u | wc -l | tr -d ' ')"; \
 	test "$$declared_pins" -eq "$$roots" || { \
 	  echo "$$doc records $$declared_pins pins as declared where the manifests record $$roots as their roots: the role each pin carries is read out of the manifests, so a pin described as a direct dependency is one the manifest does not name" >&2; \
 	  exit 1; \

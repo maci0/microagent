@@ -2158,7 +2158,7 @@ pub fn writeHttpDate(seconds: i64, buf: []u8) ![]const u8 {
         buf,
         "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT",
         .{
-            weekdays[@mod(days + weekday_epoch_offset, weekdays.len)],
+            weekdays[@as(usize, @intCast(@mod(days + weekday_epoch_offset, weekdays.len)))],
             @as(u16, month_and_day.day_index) + 1,
             calendar_months[month_and_day.month.numeric() - 1],
             year_and_day.year,

@@ -203,7 +203,7 @@ pins="$(
 test -n "$pins" || { echo "no manifest names a package, so the inventory would claim the tree pins nothing" >&2; exit 1; }
 # The count is taken here rather than in the closing report, where a pipeline
 # inside a command substitution hides whether either half of it failed.
-pin_count="$(printf '%s\n' "$pins" | wc -l)"
+pin_count="$(printf '%s\n' "$pins" | wc -l | tr -d ' ')"
 
 # The digest of one file, through the command the sidecars beside these assets
 # were written with. SHA256_CMD is that command, which the Makefile resolved

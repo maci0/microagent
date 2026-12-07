@@ -132,9 +132,10 @@ pub const Root = struct { path: []const u8, named: bool };
 ///
 /// The environment wins over the file for the reason it does on the config
 /// file: naming the directories for one run is the more explicit statement.
-/// The variable's separator is `:`, the one PATH uses, because that is what an
-/// operator already reaches for when naming directories in an environment
-/// variable.
+/// The variable's separator is the platform path delimiter (`:` on the
+/// platforms this ships on, `;` where the delimiter differs), the one PATH
+/// uses, because that is what an operator already reaches for when naming
+/// directories in an environment variable.
 ///
 /// A root that could not be recorded is named, and the roots after it are not
 /// searched: a run holding a short list is a run whose skill listing is short,
@@ -149,7 +150,7 @@ pub fn roots(
         const list = std.mem.trim(u8, raw, net.env_surrounding);
         if (list.len == 0) return &.{};
         var out: std.ArrayList(Root) = .empty;
-        var parts = std.mem.splitScalar(u8, list, ':');
+        var parts = std.mem.splitScalar(u8, list, std.fs.path.delimiter);
         while (parts.next()) |part| {
             const path = std.mem.trim(u8, part, net.env_surrounding);
             if (path.len == 0) continue;
