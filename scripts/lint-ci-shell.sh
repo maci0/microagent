@@ -45,7 +45,13 @@ set -eu
 # a typo of a variable the step never meant. They are declared, one no-op
 # default per name, at the top of every extracted body: a name outside this
 # list is still reported, which is the half of the rule that catches a typo.
-RUNNER_VARS="CI GITHUB_ACTION GITHUB_ACTION_PATH GITHUB_ACTION_REPOSITORY
+# `github_expr` is declared with them: it is the extractor's stand-in for a
+# `${{ ... }}` expression, and a quoted expansion of a declared variable is
+# what keeps such a subject from reading as a constant (SC2194) while a bare
+# word beside it would be an unquoted expansion (SC2086). It is this
+# checker's own name, not one the runner exports, so it is kept apart from
+# the list below rather than written among them as if it were.
+RUNNER_VARS="github_expr CI GITHUB_ACTION GITHUB_ACTION_PATH GITHUB_ACTION_REPOSITORY
 GITHUB_ACTIONS GITHUB_ACTOR GITHUB_ACTOR_ID GITHUB_API_URL GITHUB_BASE_REF
 GITHUB_ENV GITHUB_EVENT_NAME GITHUB_EVENT_PATH GITHUB_GRAPHQL_URL
 GITHUB_HEAD_REF GITHUB_JOB GITHUB_OUTPUT GITHUB_PATH GITHUB_REF

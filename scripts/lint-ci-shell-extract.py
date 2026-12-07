@@ -37,6 +37,54 @@ except ImportError:
 GITHUB_EXPR = re.compile(r"\$\{\{(?:'[^']*'|[^'}])*\}\}")
 
 
+def substitute_expressions(value: str) -> str:
+    """`value` with every `${{ ... }}` expression replaced by its stand-in.
+
+    The stand-in is a quoted expansion of a variable the checker's prelude
+    declares, `"$github_expr"`, outside single quotes: a plain word there
+    reads as a constant to a `case` subject (SC2194), which is the
+    `case "${{ runner.os }}-${{ runner.arch }}"` in setup-linters, and a bare
+    expansion there is unquoted (SC2086). Inside single quotes the expansion
+    would not expand, so the plain word stands: Actions substitutes before
+    the shell reads the literal either way, and a `$` there is a literal the
+    checker would flag as one that does not expand (SC2016). Quote state is
+    tracked across the body, comment text included not at all, so an
+    apostrophe in a comment does not leave the rest of the body reading as
+    single-quoted.
+    """
+    out: list[str] = []
+    index = 0
+    in_single = in_double = False
+    while index < len(value):
+        match = GITHUB_EXPR.match(value, index)
+        if match is not None:
+            # Inside double quotes the stand-in is the expansion alone:
+            # `"$github_expr"` written there unquotes it (SC2027). Outside
+            # them it is quoted, so a bare `TARGET=${{ ... }}` is not the
+            # unquoted expansion SC2086 reports.
+            out.append("github_expr" if in_single else "$github_expr" if in_double else '"$github_expr"')
+            out.append("\\\n" * match.group().count("\n"))
+            index = match.end()
+            continue
+        char = value[index]
+        if char == "#" and not in_single and not in_double and (index == 0 or value[index - 1] in " \t\n;|&()"):
+            end = value.find("\n", index)
+            out.append(value[index:] if end < 0 else value[index:end])
+            index = len(value) if end < 0 else end
+            continue
+        out.append(char)
+        if char == "\\" and not in_single and index + 1 < len(value):
+            out.append(value[index + 1])
+            index += 2
+            continue
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        index += 1
+    return "".join(out)
+
+
 def fields(node: object) -> dict[str, object]:
     """The keys of a YAML mapping node, or nothing for any other node."""
     if not isinstance(node, yaml.MappingNode):
@@ -65,10 +113,7 @@ def extract(directory: Path, prelude: str, head: int, filenames: list[str]) -> N
                         sys.exit(f"{filename}:{body.start_mark.line + 1}: run must be a YAML scalar")
                     count += 1
                     name = f"{index:06d}.{count:06d}"
-                    value = GITHUB_EXPR.sub(
-                        lambda match: "github_expr" + "\\\n" * match.group().count("\n"),
-                        body.value,
-                    )
+                    value = substitute_expressions(body.value)
                     (directory / f"{name}.sh").write_text(
                         f"# shellcheck shell=bash\n{prelude}\n{value}\n", encoding="utf-8"
                     )

@@ -330,12 +330,27 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
         (">-\n          printf '%s\\n'\n          ok", "printf '%s\\n' ok"),
         ("|\n          cat <<EOF\n          run: hello\n          EOF", "cat <<EOF\nrun: hello\nEOF\n"),
         ("|\n\n          echo ok", "\necho ok\n"),
-        ("echo \"${{ format('{0}', 'ok') }}\"", 'echo "github_expr"'),
-        ("echo \"${{ 'it''s }} quoted' }}\"", 'echo "github_expr"'),
+        ("echo \"${{ format('{0}', 'ok') }}\"", 'echo "$github_expr"'),
+        ("echo \"${{ 'it''s }} quoted' }}\"", 'echo "$github_expr"'),
         (
             "|-\n          echo \"${{\n            format('{0}', 'ok')\n          }}\"\n          echo ok",
-            'echo "github_expr\\\n\\\n"\necho ok',
+            'echo "$github_expr\\\n\\\n"\necho ok',
         ),
+        # A `case` subject is where the plain word was read as a constant
+        # (SC2194): the expansion must reach the checker as one, quoted so a
+        # bare subject is not the unquoted expansion SC2086 reports either.
+        (
+            (
+                '|-\n          case "${{ runner.os }}-${{ runner.arch }}" in\n'
+                "            Linux-X64) echo ok ;;\n          esac"
+            ),
+            'case "$github_expr-$github_expr" in\n  Linux-X64) echo ok ;;\nesac',
+        ),
+        # Unquoted and single-quoted forms: the first is quoted so it is not
+        # SC2086, the second keeps the plain word because an expansion in
+        # single quotes does not expand (SC2016).
+        ("echo ${{ runner.os }}", 'echo "$github_expr"'),
+        ("echo '${{ runner.os }}'", "echo 'github_expr'"),
     )
     workflow.write_text(
         header + "jobs:\n" + job + "".join(f"      - run: {scalar}\n" for scalar, _ in values), encoding="utf-8"
