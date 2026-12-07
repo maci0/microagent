@@ -1099,7 +1099,6 @@ test "streamed answer text is made terminal-safe without touching plain text" {
     try std.testing.expect(std.mem.indexOf(u8, shown, "\u{fffd}d") != null);
 }
 
-
 // The whole-value form is what every diagnostic quoting a path, a model id or a
 // variable's value now uses, so what it guarantees is pinned here: the escaping
 // is complete (nothing past the input is invented, nothing in it is dropped) and

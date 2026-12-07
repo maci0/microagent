@@ -25,7 +25,10 @@ from pathlib import Path
 try:
     import yaml
 except ImportError:
-    sys.exit("lint-ci-shell.sh: Python needs PyYAML; install lint-requirements.txt into a venv on PATH")
+    sys.exit(
+        "lint-ci-shell.sh: Python needs PyYAML; install the pinned lint-requirements.txt "
+        "with '--require-hashes' into a venv on PATH (see CONTRIBUTING.md)"
+    )
 
 # A `${{ ... }}` expression is not shell, and shellcheck reads it as a syntax
 # error whatever it says. It is replaced rather than left, because the point of

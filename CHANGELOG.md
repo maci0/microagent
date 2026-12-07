@@ -30,9 +30,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 - A fuzz harness for the byte-budget cut (`clamp`) that truncates tool output
   and streamed text for request bodies, asserting the kept bytes stay a
   whole-text prefix inside the budget at every corpus cut.
+- `make list-tests [FILTER=...]`, listing every declared unit-test name (or
+  only those `FILTER` names) for use as `make test FILTER=...`, and
+  `make preflight`/`make lint-versions` now name the pinned
+  `lint-requirements.txt` venv for a missing or wrong `ruff`/`yamllint`
+  instead of an unpinned `uv tool install`.
 
 ### Fixed
 
+- `make check` on a clean clone no longer stops at `fmt-check` on a doubled
+  blank line in `src/chat.zig`.
 - A duplicate ACP `session/prompt` frame (same JSON-RPC id, as a client retry
   after a lost reply sends it) now replays the first run's response instead of
   running the prompt again: the provider is billed and tools are dispatched

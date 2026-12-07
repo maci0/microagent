@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize fmt fmt-check fmt-python lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test list-tests watch test-sanitize fmt fmt-check fmt-python lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -130,10 +130,8 @@ preflight:
 	      echo "$$tool is not on PATH: install the version build.zig.zon names as .minimum_zig_version, from https://ziglang.org/download/" >&2 ;; \
 	    shellcheck) \
 	      echo "$$tool is not on PATH: install ShellCheck $(SHELLCHECK_VERSION), the version the gate runs (see .github/actions/setup-linters)" >&2 ;; \
-	    ruff) \
-	      echo "$$tool is not on PATH: 'uv tool install ruff@$(RUFF_VERSION)'" >&2 ;; \
-	    yamllint) \
-	      echo "$$tool is not on PATH: 'uv tool install yamllint==$(YAMLLINT_VERSION)'" >&2 ;; \
+	    ruff|yamllint) \
+	      echo "$$tool is not on PATH: install the pinned linters into a venv on PATH: 'uv venv .scratch/lintenv --python 3.12 && uv pip install --python .scratch/lintenv/bin/python --require-hashes -r lint-requirements.txt && export PATH=\"$$PWD/.scratch/lintenv/bin:$$PATH\"' (see CONTRIBUTING.md; CI installs that file)" >&2 ;; \
 	    git) \
 	      echo "$$tool is not on PATH: every linter's file list is read from it with 'git ls-files', so a clone without it lints nothing" >&2 ;; \
 	    python3) \
@@ -143,7 +141,7 @@ preflight:
 	  esac; \
 	done; \
 	if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import yaml' >/dev/null 2>&1; then \
-	  echo "python3 cannot import PyYAML: install lint-requirements.txt into a venv on PATH (see CONTRIBUTING.md)" >&2; \
+	  echo "python3 cannot import PyYAML: 'uv venv .scratch/lintenv --python 3.12 && uv pip install --python .scratch/lintenv/bin/python --require-hashes -r lint-requirements.txt && export PATH=\"$$PWD/.scratch/lintenv/bin:$$PATH\"' (see CONTRIBUTING.md)" >&2; \
 	  bad=1; \
 	fi; \
 	for tool in $(PREFLIGHT_SKIPPED_TOOLS); do \
@@ -166,6 +164,7 @@ help:
 	  'musl                  static musl binary for integrations/harbor, for this host ($(MUSL_ARCH))' \
 	  'version               the version build.zig.zon declares' \
 	  'test [FILTER=...]     the whole unit test suite, or only the tests FILTER names' \
+	  'list-tests [FILTER=...]  every declared test name (or only those FILTER names), for use as FILTER' \
 	  'test-cli              built CLI against a loopback provider (also in unfiltered test)' \
 	  'watch [FILTER=...]    the same tests again on every source change, until Ctrl-C' \
 	  'test-sanitize         optimized tests with Zig runtime safety checks' \
@@ -303,9 +302,16 @@ musl: zig-release-version
 REFUSE_UNKNOWN_FILTER = if [ -n "$(FILTER)" ]; then \
 	  grep -h -o -E '^test "[^"]+"' $(ZIG_SOURCES) | grep -F -- "$(FILTER)" >/dev/null || { \
 	    printf 'no declared test is named like "%s"\n' "$(FILTER)" >&2; \
-	    printf "  list the names with: grep -h -o -E '^test \"[^\"]+\"' $(ZIG_SOURCES)\n" >&2; \
+	    printf '  list the names with: make list-tests\n' >&2; \
 	    exit 2; }; \
 	fi
+
+# The names `make test FILTER=...` and `make watch FILTER=...` accept, one per
+# line. Without a target a contributor who does not know a test's exact words
+# has to reconstruct this grep, and `zig build test -Dtest-filter=...` spelled
+# directly reports success having run none of them.
+list-tests:
+	@grep -h -o -E '^test "[^"]+"' $(ZIG_SOURCES) | sed 's/^test "//; s/"$$//' | if [ -n "$(FILTER)" ]; then grep -F -- "$(FILTER)"; else cat; fi
 
 test:
 	@$(REFUSE_UNKNOWN_FILTER); \

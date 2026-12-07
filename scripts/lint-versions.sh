@@ -38,9 +38,9 @@ have_yamllint="$(yamllint --version | awk '{print $NF}')"
 have_shellcheck="$(shellcheck --version | awk '/^version:/{print $2}')"
 bad=0
 [ "$have_ruff" = "$RUFF_VERSION" ] || {
-  echo "ruff $have_ruff, the gate runs $RUFF_VERSION: install it with 'uv tool install ruff@$RUFF_VERSION'" >&2; bad=1; }
+  echo "ruff $have_ruff, the gate runs $RUFF_VERSION: install the pinned file 'uv pip install --require-hashes -r lint-requirements.txt' into a venv on PATH (see CONTRIBUTING.md)" >&2; bad=1; }
 [ "$have_yamllint" = "$YAMLLINT_VERSION" ] || {
-  echo "yamllint $have_yamllint, the gate runs $YAMLLINT_VERSION: install it with 'uv tool install yamllint==$YAMLLINT_VERSION'" >&2; bad=1; }
+  echo "yamllint $have_yamllint, the gate runs $YAMLLINT_VERSION: install the pinned file 'uv pip install --require-hashes -r lint-requirements.txt' into a venv on PATH (see CONTRIBUTING.md)" >&2; bad=1; }
 [ "$have_shellcheck" = "$SHELLCHECK_VERSION" ] || {
   echo "shellcheck ${have_shellcheck:-no version printed}, the gate runs $SHELLCHECK_VERSION: install the upstream binary of that version (see .github/actions/setup-linters/action.yml)" >&2; bad=1; }
 # CI installs ShellCheck from the version named in the Makefile, read out of
