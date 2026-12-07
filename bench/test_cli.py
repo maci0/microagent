@@ -452,6 +452,42 @@ class SilentTLS(BaseRequestHandler):
             pass
 
 
+def check_response_head_retry(binary: Path, root: Path) -> None:
+    class DropHead(Provider):
+        drops = 0
+
+        def do_POST(self) -> None:
+            if len(Provider.seen) >= self.drops:
+                super().do_POST()
+                return
+            Provider.seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+            self.close_connection = True
+
+    Provider.reset()
+    with ThreadingHTTPServer(("127.0.0.1", 0), DropHead) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/v1"
+            DropHead.drops = 1
+            result = invoke(binary, root, url, ["retry this turn"], "")
+            expect(result.returncode == 0 and result.stdout.startswith("answer"), result)
+            expect("HttpConnectionClosing" in result.stderr and "attempt 2/3" in result.stderr, result)
+            expect(len(Provider.seen) == 2 and Provider.seen[0] == Provider.seen[1], Provider.seen)
+
+            DropHead.drops = 3
+            result = invoke(binary, root, url, ["stop at the retry cap"], "")
+            expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 3, result)
+            expect("will not be sent again" in result.stderr, result)
+
+            result = invoke(binary, root, url, ["--budget", "1", "skip unaffordable retry"], "")
+            expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 1, result)
+            expect("would pass the run's budget" in result.stderr, result)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 def check_failed_turn_record(binary: Path, root: Path, url: str) -> None:
     """A turn the provider never finished still leaves one session record.
 
@@ -1070,6 +1106,7 @@ if __name__ == "__main__":
             check_setup(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_setup_terminal(binary, Path(temp))
             check(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_response_head_retry(binary, Path(temp))
             check_timeouts(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_response_cap(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_failed_turn_record(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

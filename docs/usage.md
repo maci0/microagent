@@ -1087,9 +1087,10 @@ anything older cannot be recovered, only re-measured from the provider's billing
   at once. A 400 does too, with one exception: when reasoning effort or temperature is set,
   the request is sent once more without the optional reasoning and temperature fields, since some
   providers refuse those fields rather than the request.
-- **A sent turn is never re-sent.** When the whole turn was sent and no response arrives, the
-  provider may already have generated and billed the completion, so the run ends with the connection
-  error on stderr rather than paying twice. A failure the provider reports is named in its own words;
+- **A connection close before any response headers retries the current turn.** An
+  `HttpConnectionClosing` error uses the same attempt limit, backoff and time budget. The
+  provider may have processed the original POST, so a retry can incur another charge. A stalled
+  or truncated response head still ends the turn. A failure the provider reports is named in its own words;
   one that arrives before any content, with no tool call half assembled, is asked again on the same
   1 s and 2 s schedule, since nothing was generated to pay for. One that arrives part way through a
   stream ends the run: whatever reached stdout is a prefix of an answer it abandoned.
