@@ -104,7 +104,7 @@ usage: microagent [options] "<prompt>"
                          (env MICROAGENT_MAX_SPEND_TOKENS)
       --reasoning-effort <level>
                          reasoning level sent to the provider: minimal,
-                         low, medium, high, or none to disable (env
+                         low, medium, high, xhigh, or none to disable (env
                          MICROAGENT_REASONING_EFFORT, config key reasoning_effort)
       --temperature <n>   temperature sent to the provider, 0 to 2. Left
                          out, the provider samples at its own default, so
@@ -464,7 +464,7 @@ api_key  = "sk-..."   # in the clear: chmod 600, and keep it out of a workspace
 reasoning_effort = "high" # optional, for models that support it
 ```
 
-`reasoning_effort` accepts `minimal`, `low`, `medium`, `high`, or `none` to disable thinking.
+`reasoning_effort` accepts `minimal`, `low`, `medium`, `high`, `xhigh`, or `none` to disable thinking.
 Only set it for a model that supports the chosen value. `--reasoning-effort` overrides
 `MICROAGENT_REASONING_EFFORT`, which overrides the config; omitted or empty uses the provider's
 default. Invalid level names stop the run before a request. OpenCode receives `reasoning_effort`

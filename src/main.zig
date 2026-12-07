@@ -1205,7 +1205,7 @@ const help_text =
     \\                         (env MICROAGENT_MAX_SPEND_TOKENS)
     \\      --reasoning-effort <level>
     \\                         reasoning level sent to the provider: minimal,
-    \\                         low, medium, high, or none to disable (env
+    \\                         low, medium, high, xhigh, or none to disable (env
     \\                         MICROAGENT_REASONING_EFFORT, config key reasoning_effort)
     \\      --temperature <n>   temperature sent to the provider, 0 to 2. Left
     \\                         out, the provider samples at its own default, so
@@ -1626,15 +1626,16 @@ fn debugEnabled(env: *const std.process.Environ.Map) bool {
 /// The levels the help text names for reasoning.effort, checked where the
 /// value is set. An unknown level reaches the provider as a 400 and costs a
 /// whole turn to learn that a level was mistyped.
-const reasoning_efforts = [_][]const u8{ "minimal", "low", "medium", "high", "none" };
+const reasoning_efforts = [_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "none" };
 /// The same list as the sentence an error needs, derived
 /// with `comptimePrint`: a level added above is named by the message without either being told.
-const reasoning_effort_names = std.fmt.comptimePrint("{s}, {s}, {s}, {s}, {s}", .{
+const reasoning_effort_names = std.fmt.comptimePrint("{s}, {s}, {s}, {s}, {s}, {s}", .{
     reasoning_efforts[0],
     reasoning_efforts[1],
     reasoning_efforts[2],
     reasoning_efforts[3],
     reasoning_efforts[4],
+    reasoning_efforts[5],
 });
 
 /// The level, written through `out`, or the message saying it is not one.

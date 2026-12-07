@@ -604,7 +604,7 @@ def check_opencode(binary: Path, root: Path, url: str) -> None:
 def check_reasoning_config(binary: Path, root: Path, url: str) -> None:
     Provider.reset()
     path = root / "reasoning.toml"
-    for level in ("minimal", "low", "medium", "high", "none"):
+    for level in ("minimal", "low", "medium", "high", "xhigh", "none"):
         path.write_text(f'reasoning_effort = "{level}"\n')
         result = invoke(binary, root, url, ["reasoning config"], "", MICROAGENT_CONFIG=str(path))
         expect(result.returncode == 0 and len(Provider.seen) == 1, result.stderr)

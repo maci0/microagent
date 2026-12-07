@@ -93,7 +93,7 @@ INCOMPLETE_EXIT_CODE = 3
 # The levels the binary accepts for reasoning.effort, kept beside the defaults
 # so a mistyped one is refused before a container is started rather than inside
 # one.
-REASONING_EFFORTS = ("minimal", "low", "medium", "high", "none")
+REASONING_EFFORTS = ("minimal", "low", "medium", "high", "xhigh", "none")
 
 
 def binary_path() -> Path:

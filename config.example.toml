@@ -40,7 +40,7 @@
 # discover_models = true
 
 # Optional reasoning level for models that support it: minimal, low, medium,
-# high, or none to disable. Leave unset to use the provider's default.
+# high, xhigh, or none to disable. Leave unset to use the provider's default.
 # reasoning_effort = "high"
 
 # Extra headers on every provider request, file only. A header the client sets

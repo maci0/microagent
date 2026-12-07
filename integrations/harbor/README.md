@@ -94,7 +94,7 @@ command that regenerates the lock is in the comment at the top of
 | `MICROAGENT_CONFIG` | set by the adapter, not read from the host: the container gets a config that turns the four remote tool presets off, disabling those remote tools; other network access depends on the task environment |
 | `MICROAGENT_BUDGET_SECONDS` | elapsed-time budget inside the container, read from the monotonic clock (default 600), capped at `MICROAGENT_AGENT_TIMEOUT_SEC` less 360 s |
 | `MICROAGENT_MAX_TURNS` | `--max-turns` passed to the binary (default 1200; the binary's own default is 1000) |
-| `MICROAGENT_REASONING_EFFORT` | `minimal`, `low`, `medium`, `high` or `none`; reasoning models otherwise spend the whole budget thinking. A level the binary does not have stops the run here |
+| `MICROAGENT_REASONING_EFFORT` | `minimal`, `low`, `medium`, `high`, `xhigh` or `none`; reasoning models otherwise spend the whole budget thinking. A level the binary does not have stops the run here |
 | `MICROAGENT_MAX_TOKENS` | generation ceiling passed to the binary (its own default when unset); a low account balance is answered with `402 ... you can only afford N`, and asking for less is the only lever |
 | `MICROAGENT_MAX_SPEND_TOKENS` | billed-token ceiling passed to the binary (no ceiling when unset), which warns on stderr once 80% of it is spent. Applies independently to each trial; it does not impose an aggregate sweep budget |
 | `MICROAGENT_STALL_TIMEOUT` | seconds the response socket may stay silent before the read fails, passed to the binary (its own 120 s default when unset). Raise it for a provider slow to a first token on a large prompt: NVIDIA NIM took over two minutes on one, and the run died of the default rather than of its own answer |
@@ -114,7 +114,7 @@ naming the variable:
 - generation and stall ceilings above `4294967295`, or turn, budget and spend
   ceilings above `18446744073709551615`;
 - a `MICROAGENT_REASONING_EFFORT` that is not one of `minimal`, `low`,
-  `medium`, `high`, `none`;
+  `medium`, `high`, `xhigh`, `none`;
 - a `MICROAGENT_BASE_URL` with no scheme or host, an invalid port, or http to
   anything but loopback;
 - control characters inside `MICROAGENT_API_KEY` or `MICROAGENT_BASE_URL`.
