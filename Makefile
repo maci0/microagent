@@ -79,8 +79,10 @@ REPRO_GLOBAL ?= $(CURDIR)/.scratch/repro-global
 # version is a green run CI disagrees with. Spelled once, here:
 # `lint-versions` checks a local install against them, and checks that
 # lint-requirements.in, which lint-requirements.txt is compiled from, names the
-# same two, because the ci.yml lint job installs that file. setup-linters
-# installs ShellCheck 0.11, which provides every optional check below.
+# same two, because the ci.yml lint job installs that file. ShellCheck is
+# pinned the same way: setup-linters installs this version from an upstream
+# release, and `lint-versions` checks a local install and that download
+# against it, so a newer local release is not a green run CI disagrees with.
 RUFF_VERSION := 0.16.4
 YAMLLINT_VERSION := 1.38.0
 # ShellCheck is not in lint-requirements.txt (not a Python package), so its
@@ -448,7 +450,7 @@ lint: lint-versions lint-versions-selftest lint-lock check-sbom lint-shell lint-
 # ruff.toml targets, so a floor raised in one and not the other is a red gate
 # rather than two locks resolving for different interpreters.
 lint-versions:
-	@RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions.sh $(HARBOR_DIR)/requirements.txt
+	@SHELLCHECK_VERSION='$(SHELLCHECK_VERSION)' RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions.sh $(HARBOR_DIR)/requirements.txt
 
 # That lint-versions.sh refuses what it is there to refuse, asked by perturbing
 # each file it reads and requiring the gate to go red on it.
@@ -467,7 +469,7 @@ lint-versions:
 # lint-versions.sh last changed. It runs in under two seconds. `check-refs`
 # runs check-refs-self-test.sh in `lint` for the same reason.
 lint-versions-selftest:
-	@RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions-selftest.sh $(HARBOR_DIR)/requirements.txt
+	@SHELLCHECK_VERSION='$(SHELLCHECK_VERSION)' RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions-selftest.sh $(HARBOR_DIR)/requirements.txt
 
 # Each dependency set's lock is compared against the manifest it was compiled
 # from; what the three checks are is scripts/lint-lock.sh's to say. Both are

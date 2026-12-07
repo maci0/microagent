@@ -22,6 +22,7 @@ set -eu
 : "${1:?usage: lint-versions.sh <path to the Harbor requirements.txt>}"
 : "${RUFF_VERSION:?RUFF_VERSION is required}"
 : "${YAMLLINT_VERSION:?YAMLLINT_VERSION is required}"
+: "${SHELLCHECK_VERSION:?SHELLCHECK_VERSION is required}"
 
 manifest="$1"
 test -f "$manifest" || { echo "no $manifest, so the interpreter the Harbor lock resolves for cannot be checked" >&2; exit 1; }
@@ -34,11 +35,27 @@ test -f "$harbor_readme" || { echo "no $harbor_readme, so the interpreter the be
 
 have_ruff="$(ruff --version | awk '{print $2}')"
 have_yamllint="$(yamllint --version | awk '{print $NF}')"
+have_shellcheck="$(shellcheck --version | awk '/^version:/{print $2}')"
 bad=0
 [ "$have_ruff" = "$RUFF_VERSION" ] || {
   echo "ruff $have_ruff, the gate runs $RUFF_VERSION: install it with 'uv tool install ruff@$RUFF_VERSION'" >&2; bad=1; }
 [ "$have_yamllint" = "$YAMLLINT_VERSION" ] || {
   echo "yamllint $have_yamllint, the gate runs $YAMLLINT_VERSION: install it with 'uv tool install yamllint==$YAMLLINT_VERSION'" >&2; bad=1; }
+[ "$have_shellcheck" = "$SHELLCHECK_VERSION" ] || {
+  echo "shellcheck ${have_shellcheck:-no version printed}, the gate runs $SHELLCHECK_VERSION: install the upstream binary of that version (see .github/actions/setup-linters/action.yml)" >&2; bad=1; }
+# CI installs ShellCheck from the version named in the Makefile, read out of
+# it in that action, so the Makefile pin is the only spelling and a bump
+# there moves CI with it. What can still drift is the action stopping to
+# read that pin, or its download URL ceasing to be built from the value it
+# read: a literal version in the URL is a second pin a bump can miss, and a
+# read of any other variable installs a tool the gate never named. Reading
+# the action back catches both, the way the ruff pins below are read back.
+shellcheck_ci_source="$(grep -F "s/^SHELLCHECK_VERSION := //p' Makefile" .github/actions/setup-linters/action.yml || true)"
+shellcheck_ci_url="$(sed -n 's|.*shellcheck/releases/download/v\([^/]*\)/.*|\1|p' .github/actions/setup-linters/action.yml)"
+# because: '$v' is the literal text the action's URL carries, compared as text, not a variable to expand here
+# shellcheck disable=SC2016
+{ [ -n "$shellcheck_ci_source" ] && [ "$shellcheck_ci_url" = '$v' ]; } || {
+  echo ".github/actions/setup-linters/action.yml does not install shellcheck $SHELLCHECK_VERSION from the Makefile pin (reads the Makefile pin: ${shellcheck_ci_source:-no}, download v${shellcheck_ci_url:-unreadable}): it has to read SHELLCHECK_VERSION out of the Makefile and build its download URL from that value alone" >&2; bad=1; }
 ruff_pin="$(sed -n 's/^ruff==\([^ ]*\).*/\1/p' lint-requirements.txt)"
 yamllint_pin="$(sed -n 's/^yamllint==\([^ ]*\).*/\1/p' lint-requirements.txt)"
 { [ "$ruff_pin" = "$RUFF_VERSION" ] && [ "$yamllint_pin" = "$YAMLLINT_VERSION" ]; } || {

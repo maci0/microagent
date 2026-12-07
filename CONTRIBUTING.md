@@ -52,9 +52,11 @@ export PATH="$PWD/.scratch/lintenv/bin:$PATH"
 ```
 
 CI installs ShellCheck 0.11.0 from an upstream release with a pinned SHA-256.
-The optional checks need ShellCheck 0.11.0 or newer (`brew install shellcheck`,
-or use the upstream binary). `make lint-versions` checks the Python tool pins
-against the Makefile. Ruff targets Python 3.12, the Harbor adapter's floor.
+`make lint-versions` checks the installed ShellCheck against the version
+the Makefile names and CI installs, so a laptop on a newer release is told
+to install that one (`brew install shellcheck`, or use the upstream binary).
+It checks the Python tool pins against the Makefile too. Ruff targets
+Python 3.12, the Harbor adapter's floor.
 
 ## Before you push
 

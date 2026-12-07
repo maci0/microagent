@@ -29,6 +29,7 @@ set -eu
 : "${1:?usage: lint-versions-selftest.sh <path to the Harbor requirements.txt>}"
 : "${RUFF_VERSION:?RUFF_VERSION is required}"
 : "${YAMLLINT_VERSION:?YAMLLINT_VERSION is required}"
+: "${SHELLCHECK_VERSION:?SHELLCHECK_VERSION is required}"
 
 manifest="$1"
 # Every file a case below edits, named here once and iterated by the backup, the
@@ -86,7 +87,7 @@ done
 # is what each case prints when it does not.
 refused=
 lint_versions() {
-  if RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" \
+  if SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" \
     sh scripts/lint-versions.sh "$manifest" >/dev/null 2>&1; then
     refused=no
   else
@@ -166,6 +167,19 @@ expect "the lint venv's interpreter" "$linter_action" drop_venv_floor
 # PATH.
 drop_harbor_venv_floor() { edit_in_place "$harbor_readme" 's/uv venv --python 3\.12/uv venv --python 3.11/'; }
 expect "the benchmark venv's interpreter" "$harbor_readme" drop_harbor_venv_floor
+
+# The ShellCheck pin CI installs, read out of the same action the venv floor
+# above is read out of. The action reads the Makefile pin and builds its URL
+# from that value, so there is no literal version to bump: what has to be
+# refused instead is the read going away, or the URL taking a literal of its
+# own, either of which leaves CI gating with a different shellcheck than
+# the Makefile names and nothing else in the tree saying so.
+drop_shellcheck_source() { edit_in_place "$linter_action" "s|SHELLCHECK_VERSION := //p|SHELLCHECK := //p|"; }
+expect "the shellcheck Makefile read in setup-linters" "$linter_action" drop_shellcheck_source
+# because: the sed program matches the action's literal $v, escaped for sed, in single quotes on purpose
+# shellcheck disable=SC2016
+drop_shellcheck_url() { edit_in_place "$linter_action" 's|shellcheck/releases/download/v\$v/|shellcheck/releases/download/v0.0.1/|'; }
+expect "the shellcheck download URL in setup-linters" "$linter_action" drop_shellcheck_url
 
 # The version pins, the other thing the script refuses. RUFF_VERSION names the
 # version the gate runs and the four places that have to agree with it are the
