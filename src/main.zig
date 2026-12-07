@@ -10542,7 +10542,12 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
                 continue;
             };
-            acpResult(&conn, request.id, result) catch {};
+            // State follows the write: a reply the client never received
+            // must not mark the connection initialized, or every later
+            // method runs as if the handshake had completed.
+            acpResult(&conn, request.id, result) catch {
+                continue;
+            };
             initialized = true;
             continue;
         }
@@ -10572,51 +10577,44 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 discover_pending = false;
                 opts.models = try discoverModels(io, &client, arena, opts);
             }
+            // The reply is built before the session is stored: a build that
+            // fails after `put` left a live session (and its MCP children)
+            // the client was never told about, reachable by no close it can
+            // ask for and holding a slot against the session limit.
             if (acpStartSession(io, &conn, &client, init.environ_map, &opts, arena, new_session, config_servers, skill_block, loaded.system_prompt_extra, loaded.agents_files)) |session| {
+                var aw: std.Io.Writer.Allocating = .init(fa);
+                defer aw.deinit();
+                const built = blk: {
+                    aw.writer.writeAll("{\"sessionId\":") catch break :blk error.InternalError;
+                    chat_mod.writeJsonString(&aw.writer, session.id) catch break :blk error.InternalError;
+                    aw.writer.writeAll(",\"modes\":") catch break :blk error.InternalError;
+                    const modes = acp_mod.modesJson(fa, session.mode) catch break :blk error.InternalError;
+                    aw.writer.writeAll(modes) catch break :blk error.InternalError;
+                    aw.writer.writeAll(",\"configOptions\":") catch break :blk error.InternalError;
+                    const model_options = acp_mod.configOptionsJson(fa, session.opts.model, session.opts.models, session.mode) catch break :blk error.InternalError;
+                    aw.writer.writeAll(model_options) catch break :blk error.InternalError;
+                    aw.writer.writeAll("}") catch break :blk error.InternalError;
+                    break :blk aw.written();
+                } catch {
+                    session.opts.mcp.shutdown(io);
+                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
+                    continue;
+                };
                 conn.sessions.put(gpa, session.id, session) catch {
                     session.opts.mcp.shutdown(io);
                     acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
                     continue;
                 };
-                var aw: std.Io.Writer.Allocating = .init(fa);
-                defer aw.deinit();
-                aw.writer.writeAll("{\"sessionId\":") catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
+                // A reply whose write failed leaves the same unreachable
+                // session as a build that failed, so the slot is given
+                // back rather than kept for a client that never learned
+                // the id.
+                acpResult(&conn, request.id, built) catch {
+                    _ = conn.sessions.fetchRemove(session.id);
+                    session.opts.mcp.shutdown(io);
+                    session_mod.close(io, &session.log);
+                    session.msgs.deinit(gpa);
                 };
-                chat_mod.writeJsonString(&aw.writer, session.id) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll(",\"modes\":") catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                const modes = acp_mod.modesJson(fa, session.mode) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll(modes) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll(",\"configOptions\":") catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                const model_options = acp_mod.configOptionsJson(fa, session.opts.model, session.opts.models, session.mode) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll(model_options) catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                aw.writer.writeAll("}") catch {
-                    acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
-                    continue;
-                };
-                acpResult(&conn, request.id, aw.written()) catch {};
             } else |err| {
                 acpErrorFor(&conn, request, err);
             }
