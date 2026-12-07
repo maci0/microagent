@@ -484,7 +484,15 @@ pub const Server = struct {
     ) !?std.json.Value {
         var timeout_ms = http.timeout_ms;
         if (timeout.toDurationFromNow(io)) |left| {
-            const left_ms = std.math.cast(u64, @divTrunc(left.raw.nanoseconds, std.time.ns_per_ms)) orelse 0;
+            // Saturating, like `Budget.remainingMs`: a caller clock past
+            // every `u64` millisecond (a deadline centuries out, carried in
+            // `i96` nanoseconds) is no wait at all, and reading it as zero
+            // would answer `error.Timeout` for a call that had almost its
+            // whole window left. A left that is already spent is negative
+            // and clamps to zero here, which is the expiry the check below
+            // reads; only the overflow end saturates.
+            const left_ns = @divTrunc(left.raw.nanoseconds, std.time.ns_per_ms);
+            const left_ms: u64 = if (left_ns < 0) 0 else std.math.cast(u64, left_ns) orelse std.math.maxInt(u64);
             timeout_ms = @min(timeout_ms, left_ms);
             // A caller clock with under a millisecond left resolves to a whole
             // zero, which `race` reads as an expiry. Nothing has been sent, so
@@ -4489,6 +4497,36 @@ test "a remote server that never answers a call times out and is not asked again
     try std.testing.expect(took_ms < 5_000);
     try std.testing.expect(resolved.server.dead);
     try std.testing.expectEqualStrings("error: MCP server slow is no longer running (Timeout)", try Servers.call(io, arena, resolved, "{}", net.durationMs(400)));
+}
+
+// A caller deadline centuries out is carried in `i96` nanoseconds and is
+// wider than a `u64` millisecond count. `post` saturates that count rather
+// than reading the narrowing failure as zero: zero is the expiry the check
+// below acts on, so the old cast answered `Timeout` for a call that had
+// almost its whole window left, without sending anything. The deadline is
+// phrased on `.awake`, the clock `durationMs` hands a relative timeout on,
+// and a millisecond later than this read is still past every `u64` count.
+test "a remote call under a far-future deadline is sent, not read as expired" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+
+    const fake = try FakeMcp.start(gpa, io, .normal);
+    defer fake.finish();
+    var servers = try connectFake(io, arena, &client, fake, .{ .name = "far" });
+    defer servers.shutdown(io);
+    const resolved = servers.resolve("mcp__far__echo") orelse return error.TestUnexpectedResult;
+
+    const far_deadline: Io.Timeout = .{ .deadline = .{
+        .raw = .{ .nanoseconds = Io.Timestamp.now(io, .awake).nanoseconds + std.math.maxInt(u64) * std.time.ns_per_s },
+        .clock = .awake,
+    } };
+    try std.testing.expectEqualStrings("pong", try Servers.call(io, arena, resolved, "{}", far_deadline));
+    try std.testing.expect(!resolved.server.dead);
 }
 
 // The reader every remote answer goes through, fed bytes the way a server
