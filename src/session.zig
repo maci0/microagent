@@ -123,13 +123,13 @@ const max_session_suffix_bytes = std.fmt.count("{d}", .{session_name_attempts - 
 /// to a directory that already exists, so an operator who pointed
 /// MICROAGENT_SESSION_DIR at a shared store keeps the mode they gave it.
 ///
-/// The directory mode reaches the sandbox through `ensureDir` below rather
-/// than by being exported: the sandbox creates the same directory earlier than
-/// this module does, on a run with `enabled = true`, and a mode applied to a
-/// directory that already exists is not applied at all, so whoever creates it
-/// first decides it for both. Handing out the mode let the sandbox spell its own
-/// create beside it, and the two copies agreed only until one of them was
-/// edited. `log_file_mode` is read by this module alone.
+/// The directory mode reaches other creators through `ensureDir` below rather
+/// than by being exported: the wiring in `main` creates the same directory
+/// earlier than this module does, on a run with `enabled = true`, and a mode
+/// applied to a directory that already exists is not applied at all, so
+/// whoever creates it first decides it for both. Handing out the mode let a
+/// caller spell its own create beside it, and the two copies agreed only
+/// until one of them was edited. `log_file_mode` is read by this module alone.
 pub const log_file_mode: Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o600)));
 const log_dir_mode: Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o700)));
 
@@ -138,12 +138,12 @@ const log_dir_mode: Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix
 ///
 /// Two callers make this directory and both must apply the same mode, because a
 /// mode is not applied to a directory that already exists: whoever runs first
-/// decides it for both. The sandbox makes it before the writable roots are
-/// resolved, on a run with `enabled = true`, and the store opens it after. A
-/// mode constant exported for the sandbox to spell beside its own call would be
-/// the same creator written twice, and the two copies answer to one constant
-/// only until one of them is edited; this is the single call instead, so the
-/// sandbox holds no copy of the mode and cannot drift from it.
+/// decides it for both. The wiring in `main` makes it before the writable
+/// roots are resolved, on a run with `enabled = true`, and the store opens it
+/// after. A mode constant exported for a caller to spell beside its own call
+/// would be the same creator written twice, and the two copies answer to one
+/// constant only until one of them is edited; this is the single call instead,
+/// so no caller holds a copy of the mode and cannot drift from it.
 ///
 /// The message is the caller's, with `{s}` for the directory and `{s}` for the
 /// error, because the two failures are different facts: a sandbox-enabled run
@@ -154,6 +154,31 @@ pub fn ensureDir(io: Io, arena: std.mem.Allocator, session_dir: []const u8, comp
         net.note(io, arena, fmt, .{ chat.safeTextAll(arena, session_dir), @errorName(err) });
         return err;
     };
+}
+
+// The wiring in `main` creates the store directory before the sandbox roots
+// are resolved, and a mode is not applied to a directory that already exists,
+// so the mode this creates it with is the mode the store gets. A run with
+// `enabled = true` made it 0o755 until the first creator shared this call,
+// and the names of the last 200 runs were readable by every other account on
+// the machine on a store whose logs are 0o600.
+test "the session directory ensureDir creates carries the store's own mode" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const parent = buf[0..try tmp.dir.realPath(io, &buf)];
+    const sdir = try std.fs.path.join(arena, &.{ parent, "store", "sessions" });
+
+    try ensureDir(io, arena, sdir, "{s} {s}\n");
+
+    const stat = try std.Io.Dir.cwd().statFile(io, sdir, .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), stat.permissions.toMode() & 0o777);
 }
 
 /// This run's log, under a name nothing already holds.

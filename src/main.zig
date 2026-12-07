@@ -13,7 +13,7 @@
 //! ```text
 //! chat                      the value types a turn is made of, its JSON writer
 //! net       <- chat         sinks, deadlines, the CA bundle, which urls may carry a credential
-//! sandbox   <- net, chat, session   which directories a run may write under, and the kernel rules
+//! sandbox   <- net, chat      which directories a run may write under, and the kernel rules
 //! session   <- net, chat    the per-run JSONL log: naming, pruning, appending
 //! tool      <- net, chat, sandbox   every tool and the process runner they share
 //! skill     <- net, chat    named instruction documents and the tool that loads one
@@ -24,16 +24,23 @@
 //! clispec   <- net, chat    the CLI Spec document, -o, and the JSON error envelope
 //! update    <- clispec, net, chat    verified self-update
 //! setup     <- config, tool, net, chat, mcp    interactive configuration
+//! acp       <- mcp, chat        ACP v1 wire shapes; the loop answering a
+//!                               prompt stays in `main`
 //! main      <- all of the above
 //! ```
 //!
-//! The three arrows that are not obvious from a file name: `sandbox` sits over
-//! `session` because the session directory is a writable root the store creates
-//! on a different schedule than the sandbox resolves them, and the mode that
-//! directory is created with belongs to the store rather than to the sandbox;
-//! `mcp` sits over `tool` because an MCP server's answer is a tool result under
-//! the same cap and the same note; and `conversation` sits over `skill` because
-//! the system prompt names the skills this run found.
+//! Outside that graph, by design: `copy` is a `memcpy` built with
+//! `-fno-builtin` and linked only for its exported symbol, and
+//! `clispec_check` is a second executable that drives the built binary, so
+//! neither is imported by a module above.
+//!
+//! The two arrows that are not obvious from a file name: `mcp` sits over
+//! `tool` because an MCP server's answer is a tool result under the same cap
+//! and the same note; and `conversation` sits over `skill` because the system
+//! prompt names the skills this run found. The session directory is a
+//! writable root on a different schedule than the sandbox resolves roots, so
+//! `main` creates it through `session.ensureDir` first and `sandbox` never
+//! imports the store.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -51,6 +58,7 @@ comptime {
 const Io = std.Io;
 
 const build_options = @import("build_options");
+const acp_mod = @import("acp.zig");
 const chat_mod = @import("chat.zig");
 const clispec = @import("clispec.zig");
 const config_mod = @import("config.zig");
@@ -458,6 +466,24 @@ fn environMap(arena: std.mem.Allocator, environ: std.process.Environ) !std.proce
     return map;
 }
 
+/// Creates the session directory with the store's own mode before the sandbox
+/// resolves it as a writable root, so `sandbox` holds no copy of that mode and
+/// no import of `session`. A mode is not applied to a directory that already
+/// exists, so this first creator decides it for the store opened after; a
+/// failure here keeps going, and the store names the same directory when it
+/// cannot be made either.
+fn ensureSessionDir(io: Io, arena: std.mem.Allocator, environ_map: ?*const std.process.Environ.Map, session_dir: ?[]const u8) !void {
+    const sdir = session_dir orelse return;
+    if (sdir.len == 0) return;
+    const expanded = if (environ_map) |env| net.expandHome(env, arena, sdir) else sdir;
+    const cwd = try std.fs.path.resolve(arena, &.{"."});
+    const resolved = if (std.fs.path.isAbsolute(expanded))
+        try std.fs.path.resolve(arena, &.{expanded})
+    else
+        try std.fs.path.resolve(arena, &.{ cwd, expanded });
+    session_mod.ensureDir(io, arena, resolved, "microagent: sandbox: the session directory {s} could not be created ({s}); it is still a writable root, and a tool call that writes under it will fail on its own\n") catch {};
+}
+
 pub fn main(minimal: std.process.Init.Minimal) !void {
     const status = status: {
         defer if (builtin.mode == .debug) {
@@ -705,6 +731,7 @@ fn runMain(init: std.process.Init) !u8 {
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
     if (opts.sandbox.enabled) {
+        try ensureSessionDir(io, arena, init.environ_map, opts.session_dir);
         opts.writable_roots = try sandbox_mod.resolveWritableRoots(io, arena, init.environ_map, opts.sandbox.writable, opts.session_dir);
         if (!sandbox_mod.applySandbox(io, arena, opts.writable_roots)) {
             // Not enforced: Landlock needs Linux 5.13 or newer and Seatbelt refused the profile. Saying so is
@@ -10110,8 +10137,6 @@ test "the base url and the name of where it came from never disagree" {
     try std.testing.expectEqualStrings("config file", resolveBaseUrl("  ", "", false, "https://a").source);
 }
 
-const acp_mod = @import("acp.zig");
-
 /// One session the ACP connection is serving. The conversation is the same
 /// OpenAI-shaped message array a terminal run builds, so a prompt continues
 /// exactly the way `--repl` does; only the output path differs.
@@ -10493,6 +10518,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
     if (opts.sandbox.enabled) {
+        try ensureSessionDir(io, arena, init.environ_map, opts.session_dir);
         opts.writable_roots = try sandbox_mod.resolveWritableRoots(io, arena, init.environ_map, opts.sandbox.writable, opts.session_dir);
         if (!sandbox_mod.applySandbox(io, arena, opts.writable_roots)) net.note(io, arena, sandbox_unenforced_note, .{});
     }

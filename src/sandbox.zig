@@ -9,17 +9,16 @@
 //! than handing back a run with no sandbox at all.
 //!
 //! It sits above `net` and `chat`, below `tool` -- every tool call is reached
-//! by model-supplied text, so the check is one place rather than one per tool --
-//! and above `session`, because the session directory is a writable root the
-//! store creates on a different schedule than the sandbox resolves them, and the
-//! mode that store directory is created with is that store's constant rather
-//! than one spelled here beside it.
+//! by model-supplied text, so the check is one place rather than one per tool.
+//! It does not sit over `session`: the caller creates the session directory
+//! (with the store's own mode, through `session.ensureDir`) before resolving
+//! roots, so this module holds no copy of that mode and no edge up to the
+//! store it merely names a root for.
 
 const std = @import("std");
 const builtin = @import("builtin");
 const net = @import("net.zig");
 const chat = @import("chat.zig");
-const session = @import("session.zig");
 
 const Io = std.Io;
 
@@ -85,17 +84,10 @@ pub fn resolveWritableRoots(
                 try std.fs.path.resolve(arena, &.{sdir_exp})
             else
                 try std.fs.path.resolve(arena, &.{ cwd, sdir_exp });
-            session.ensureDir(io, arena, resolved_sdir, "microagent: sandbox: the session directory {s} could not be created ({s}); it is still a writable root, and a tool call that writes under it will fail on its own\n") catch {
-                // The store is opened after this, and a mode is not applied to
-                // a directory that already exists, so a failure here is not one
-                // the store's own create can come back from: it decides, and
-                // the run that made no directory leaves a root the sandbox
-                // permits and nothing under it to write. The store names this
-                // directory when it cannot be made either, so the line is a
-                // repeat of one the operator gets rather than the only one,
-                // and a sandbox-enabled run on a store it cannot create says
-                // so before any tool call is refused.
-            };
+            // The caller creates this directory before resolving roots (see
+            // the module doc): a mode is not applied to a directory that
+            // already exists, so whoever creates it first decides it, and
+            // that creator is the store, reached from the wiring in `main`.
             try appendRoot(io, arena, &roots, trimTrailingSep(resolved_sdir));
         }
     }
@@ -588,29 +580,9 @@ test "resolveWritableRoots resolves cwd, tmp, session_dir, and custom roots" {
     }
 }
 
-// The store is opened after the roots are resolved, and a mode is not applied
-// to a directory that already exists, so the mode this creates it with is the
-// mode the store gets. A run with `enabled = true` made it a 0o755, and the
-// names of the last 200 runs were readable by every other account on the
-// machine on a store whose logs are 0o600.
-test "the session directory this creates carries the store's own mode" {
-    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer state.deinit();
-    const arena = state.allocator();
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const parent = buf[0..try tmp.dir.realPath(io, &buf)];
-    const sdir = try std.fs.path.join(arena, &.{ parent, "store", "sessions" });
-
-    _ = try resolveWritableRoots(io, arena, null, &.{}, sdir);
-
-    const stat = try std.Io.Dir.cwd().statFile(io, sdir, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), stat.permissions.toMode() & 0o777);
-}
+// Resolving roots no longer creates the session directory: the wiring in
+// `main` does, through `session.ensureDir`, before this runs. The mode that
+// creation carries is pinned where the store owns it, in `session.zig`.
 
 // The sandbox grants a directory, and a directory on macOS is reached through
 // `/private` as often as not: `/tmp` is a link to `/private/tmp`, and
