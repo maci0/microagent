@@ -34,10 +34,15 @@ pub fn build(b: *std.Build) void {
             .unwind_tables = if (optimize == .debug) null else .none,
         }),
     });
-    // A fixed-address image, not a position-independent one. Address-space randomization protects
-    // nothing this program keeps secret, and a PIE pays for it on every start: the loader applies
-    // over a thousand relative relocations (about 11,000 instructions) and dirties the pages they
-    // land in, which is resident memory the run holds for its whole life.
+    // A fixed-address image, not a position-independent one, on the platforms
+    // that honour it: Linux. Address-space randomization protects nothing this
+    // program keeps secret, and a PIE pays for it on every start: the loader
+    // applies over a thousand relative relocations (about 11,000 instructions)
+    // and dirties the pages they land in, which is resident memory the run
+    // holds for its whole life. macOS ignores `pie = false` and links a PIE
+    // Mach-O regardless, so the shipped `*-macos` assets are position
+    // independent: the cost above is paid there and bought by nothing here,
+    // because Apple forces every executable into one.
     //
     // There is no stack canary: Zig's -fstack-protector needs a libc to call
     // __stack_chk_fail through, and nothing here links one, so the flag is a

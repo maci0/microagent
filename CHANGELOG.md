@@ -29,6 +29,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   edits `config.example.toml`, which the binary embeds. `make check-man`
   now holds the man page date to the release date the changelog records
   for the declared version.
+- `make check-assets` reads each asset's magic and machine with POSIX `dd`
+  instead of GNU `od -j`/`-N`, which BSD `od` on macOS does not spell, so
+  the check now runs on the hosts whose assets it verifies. The
+  `setup-linters` action likewise fetches the ShellCheck tarball for the
+  runner's own OS and architecture instead of the Linux x86_64 one.
 
 ## [0.26.0] - 2026-12-02
 

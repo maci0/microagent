@@ -17,9 +17,29 @@ runs:
         set -euo pipefail
         v="$(sed -n 's/^SHELLCHECK_VERSION := //p' Makefile)"
         test -n "$v" || { echo "Makefile names no SHELLCHECK_VERSION to install" >&2; exit 1; }
-        curl -fL "https://github.com/koalaman/shellcheck/releases/download/v$v/shellcheck-v$v.linux.x86_64.tar.xz" \
+        # The tarball names the runner's own OS and arch, read from
+        # `runner.os`/`runner.arch` rather than written as the Linux x86_64
+        # pair this step used to name outright: that pair fetched a Linux
+        # binary on every job, so the step worked only while every caller ran
+        # on Ubuntu x86_64 and would have installed an unrunnable linter on a
+        # macOS or ARM64 job. ShellCheck's release names `darwin` for macOS
+        # and `aarch64`/`x86_64` for the arch, so the mapping is spelled here
+        # once per platform an action caller may run on; a platform with no
+        # row fails the step rather than fetching the wrong binary quietly.
+        # Each arch carries the digest of the tarball that version publishes
+        # for it, so a fetched artifact that is not the one pinned is refused
+        # on every platform alike.
+        case "${{ runner.os }}-${{ runner.arch }}" in
+          Linux-X64) plat=linux.x86_64; digest=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198 ;;
+          Linux-ARM64) plat=linux.aarch64; digest=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588 ;;
+          macOS-X64) plat=darwin.x86_64; digest=3c89db4edcab7cf1c27bff178882e0f6f27f7afdf54e859fa041fca10febe4c6 ;;
+          macOS-ARM64) plat=darwin.aarch64; digest=56affdd8de5527894dca6dc3d7e0a99a873b0f004d7aabc30ae407d3f48b0a79 ;;
+          *) echo "no ShellCheck tarball is pinned for ${{ runner.os }}/${{ runner.arch }}" >&2; exit 1 ;;
+        esac
+        curl -fL "https://github.com/koalaman/shellcheck/releases/download/v$v/shellcheck-v$v.$plat.tar.xz" \
           -o "$RUNNER_TEMP/shellcheck.tar.xz"
-        printf '%s  %s\n' 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198 "$RUNNER_TEMP/shellcheck.tar.xz" | sha256sum -c -
+        if command -v sha256sum >/dev/null 2>&1; then sum=sha256sum; else sum="shasum -a 256"; fi
+        printf '%s  %s\n' "$digest" "$RUNNER_TEMP/shellcheck.tar.xz" | $sum -c -
         tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
         echo "$RUNNER_TEMP/shellcheck-v$v" >> "$GITHUB_PATH"
 
