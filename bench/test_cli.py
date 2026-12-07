@@ -854,6 +854,59 @@ def check_acp_environment(binary: Path, root: Path, url: str) -> None:
         expect("MICROAGENT_API_KEY" not in seen and "GITHUB_TOKEN" not in seen, (name, seen))
 
 
+def check_acp_duplicate_prompt(binary: Path, root: Path, url: str) -> None:
+    """A prompt frame delivered twice runs once: the redelivery replays.
+
+    A client retrying after a lost reply repeats the frame with its JSON-RPC
+    id. The first run already billed the provider, dispatched its tools and
+    appended the user message, so a second run of the same frame bills and
+    dispatches again and carries the message twice. The duplicate instead
+    gets the first run's response line, byte for byte. A new id is a new
+    prompt, and the integer 1 is not the string "1".
+    """
+    Provider.reset()
+
+    def reply_line(c: AcpClient, want: int) -> bytes:
+        """The response line for `want`, past any update notifications."""
+        while True:
+            line = c.line("session/prompt")
+            if json.loads(line).get("id") == want:
+                return line
+
+    client = AcpClient(binary, root, url)
+    try:
+        client.call("initialize", {"protocolVersion": 1})
+        session = client.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+        prompt = [{"type": "text", "text": "run this once"}]
+        client.next_id += 1
+        dup_id = client.next_id
+        frame = {
+            "jsonrpc": "2.0",
+            "id": dup_id,
+            "method": "session/prompt",
+            "params": {"sessionId": session, "prompt": prompt},
+        }
+        # `seen` is never cleared between checks; count from here.
+        before = len(Provider.seen)
+        client.stdin.write((json.dumps(frame) + "\n").encode())
+        client.stdin.flush()
+        first = reply_line(client, dup_id)
+        expect(len(Provider.seen) == before + 1, Provider.seen[before:])
+        # The exact bytes again, as a retry after a lost reply sends them.
+        client.stdin.write((json.dumps(frame) + "\n").encode())
+        client.stdin.flush()
+        second = reply_line(client, dup_id)
+        expect(second == first, (first, second))
+        expect(len(Provider.seen) == before + 1, Provider.seen[before:])
+        # A fresh id is a fresh prompt and runs.
+        client.call("session/prompt", {"sessionId": session, "prompt": prompt})
+        expect(len(Provider.seen) == before + 2, Provider.seen[before:])
+        users = [m for m in Provider.seen[-1]["messages"] if m.get("role") == "user"]
+        expect(len(users) == 2, users)
+    finally:
+        client.close()
+
+
 def check_tool_table_keys(binary: Path, root: Path, url: str) -> None:
     """A key that only a preset table takes is named with the table it went in.
 
@@ -1028,6 +1081,7 @@ if __name__ == "__main__":
             check_acp_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_discover_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_environment(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_acp_duplicate_prompt(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_tool_table_keys(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_compressed_error(binary, Path(temp))
             check_harbor_numbers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

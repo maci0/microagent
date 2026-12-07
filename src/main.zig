@@ -2630,6 +2630,14 @@ const max_acp_sessions: usize = 16;
 /// each frame is already capped, but their count was not. Past this the
 /// reader stops reading (backpressure on stdin) until the loop drains.
 const max_acp_queued_frames: usize = 128;
+/// The most completed `session/prompt` responses remembered for a redelivered
+/// frame. A client retrying after a lost reply preserves its JSON-RPC id; the
+/// first execution already billed the provider and ran tools, so the duplicate
+/// replays the stored response instead of running again. The ring is the
+/// retention window: one entry per prompt, the oldest evicted past this, so
+/// the ledger cannot grow without bound. Sized with the mailbox queue: a
+/// duplicate can only be queued while its original is within that horizon.
+const max_acp_prompt_replays: usize = 128;
 
 /// A provider's model id as a selector may show it: printable ASCII without
 /// spaces, the spelling every OpenAI-compatible router uses.
@@ -10449,6 +10457,74 @@ fn acpNotify(conn: *AcpConn, method: []const u8, params_json: []const u8) !void 
     try acpWrite(conn, aw.written());
 }
 
+/// One completed prompt's terminal response line, remembered so a redelivery
+/// of the same JSON-RPC request replays the answer instead of re-running.
+/// `key` is the canonical id+method; `line` is the whole JSON-RPC response
+/// (result or error), owned by the ledger.
+const AcpReplay = struct { key: []u8, line: []u8 };
+
+fn acpReplayKey(gpa: std.mem.Allocator, id: std.json.Value, method: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try acp_mod.writeResult(&aw.writer, id, "{}");
+    // The result above is a throwaway envelope whose only job is spelling the
+    // id byte-for-byte ("1" and 1 stay distinct); the method rides after it.
+    try aw.writer.writeAll("\n");
+    try aw.writer.writeAll(method);
+    return aw.toOwnedSlice();
+}
+
+fn acpReplayFind(entries: []const AcpReplay, key: []const u8) ?[]u8 {
+    for (entries) |e| if (std.mem.eql(u8, e.key, key)) return e.line;
+    return null;
+}
+
+fn acpReplayRemember(gpa: std.mem.Allocator, entries: *std.ArrayList(AcpReplay), key: []u8, line: []u8) !void {
+    try entries.append(gpa, .{ .key = key, .line = line });
+    if (entries.items.len > max_acp_prompt_replays) {
+        const old = entries.orderedRemove(0);
+        gpa.free(old.key);
+        gpa.free(old.line);
+    }
+}
+
+test "a redelivered prompt replays its answer, and the ledger stays bounded" {
+    const gpa = std.testing.allocator;
+    var entries: std.ArrayList(AcpReplay) = .empty;
+    defer {
+        for (entries.items) |e| {
+            gpa.free(e.key);
+            gpa.free(e.line);
+        }
+        entries.deinit(gpa);
+    }
+    const key_int = try acpReplayKey(gpa, .{ .integer = 3 }, "session/prompt");
+    defer gpa.free(key_int);
+    const key_str = try acpReplayKey(gpa, .{ .string = "3" }, "session/prompt");
+    defer gpa.free(key_str);
+    // JSON-RPC keeps 3 and "3" apart, and a different method is a different
+    // request under the same id: the key agrees with the response spelling.
+    try std.testing.expect(!std.mem.eql(u8, key_int, key_str));
+    const key_other = try acpReplayKey(gpa, .{ .integer = 3 }, "session/new");
+    defer gpa.free(key_other);
+    try std.testing.expect(!std.mem.eql(u8, key_int, key_other));
+    try std.testing.expect(acpReplayFind(entries.items, key_int) == null);
+    try acpReplayRemember(gpa, &entries, try gpa.dupe(u8, key_int), try gpa.dupe(u8, "answer\n"));
+    try std.testing.expectEqualStrings("answer\n", acpReplayFind(entries.items, key_int).?);
+    try std.testing.expect(acpReplayFind(entries.items, key_str) == null);
+    // Past the window the oldest entry is evicted and freed (the testing
+    // allocator fails this test on any leak), so the ledger cannot grow
+    // without bound and the evicted request runs again.
+    var i: usize = 0;
+    while (i < max_acp_prompt_replays) : (i += 1) {
+        const k = try std.fmt.allocPrint(gpa, "k{d}", .{i});
+        const line = try std.fmt.allocPrint(gpa, "a{d}", .{i});
+        try acpReplayRemember(gpa, &entries, k, line);
+    }
+    try std.testing.expectEqual(max_acp_prompt_replays, entries.items.len);
+    try std.testing.expect(acpReplayFind(entries.items, key_int) == null);
+}
+
 fn acpResult(conn: *AcpConn, id: ?std.json.Value, result_json: []const u8) !void {
     // A missing id is a notification. JSON-RPC forbids a response, and
     // unwrapping the id would crash the connection on a method that is
@@ -10458,6 +10534,19 @@ fn acpResult(conn: *AcpConn, id: ?std.json.Value, result_json: []const u8) !void
     defer aw.deinit();
     try acp_mod.writeResult(&aw.writer, request_id, result_json);
     try acpWrite(conn, aw.written());
+}
+
+/// `acpResult` plus the exact line written, so the prompt path can remember
+/// the terminal response for a redelivery. The copy is made from what was
+/// written, so a replay is byte-identical to the first answer.
+fn acpResultCaptured(conn: *AcpConn, id: std.json.Value, result_json: []const u8, captured: *?[]u8) !void {
+    var aw: std.Io.Writer.Allocating = .init(conn.gpa);
+    defer aw.deinit();
+    try acp_mod.writeResult(&aw.writer, id, result_json);
+    try acpWrite(conn, aw.written());
+    // Best effort, after the write: a copy that cannot be made costs the
+    // replay, never the answer.
+    captured.* = conn.gpa.dupe(u8, aw.written()) catch null;
 }
 
 fn acpError(conn: *AcpConn, id: ?std.json.Value, code: i32, message: []const u8) void {
@@ -10479,6 +10568,35 @@ fn acpUnknownSession(conn: *AcpConn, id: ?std.json.Value, session_id: []const u8
     chat_mod.writeJsonString(w, session_id) catch return;
     w.writeAll("}") catch return;
     acpErrorData(conn, id, acp_mod.ErrorCode.resource_not_found, "Resource not found", aw.written());
+}
+
+/// `acpErrorData` plus the exact line written (or null when nothing was:
+/// the build failed, so there is no terminal response to replay).
+fn acpErrorDataCaptured(conn: *AcpConn, id: std.json.Value, code: i32, message: []const u8, captured: *?[]u8) void {
+    var aw: std.Io.Writer.Allocating = .init(conn.gpa);
+    defer aw.deinit();
+    acp_mod.writeErrorDataResponse(&aw.writer, id, code, message, null) catch return;
+    captured.* = conn.gpa.dupe(u8, aw.written()) catch null;
+    acpWrite(conn, aw.written()) catch {};
+}
+
+/// The `acpErrorFor` twin for the prompt path: same code and message for an
+/// error, with the written line captured so a redelivery replays it.
+fn acpErrorForCaptured(conn: *AcpConn, request: acp_mod.Request, err: anyerror, captured: *?[]u8) void {
+    const code: i32 = switch (err) {
+        error.InvalidParams, error.FrameTooDeep => acp_mod.ErrorCode.invalid_params,
+        error.InvalidRequest => acp_mod.ErrorCode.invalid_request,
+        error.RequestCancelled => acp_mod.ErrorCode.request_cancelled,
+        else => acp_mod.ErrorCode.internal_error,
+    };
+    const message: []const u8 = switch (err) {
+        error.InvalidParams => "Invalid params",
+        error.FrameTooDeep => "Frame too deep",
+        error.InvalidRequest => "Invalid request",
+        error.RequestCancelled => "Request cancelled",
+        else => "Internal error",
+    };
+    acpErrorDataCaptured(conn, request.id.?, code, message, captured);
 }
 
 fn acpErrorFor(conn: *AcpConn, request: acp_mod.Request, err: anyerror) void {
@@ -10801,6 +10919,16 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     defer mailbox.deinit();
     defer reader.join();
     var initialized = false;
+    // Completed prompt responses, oldest first, for redelivered frames.
+    // Freed with the loop's other per-connection state at return.
+    var prompt_replays: std.ArrayList(AcpReplay) = .empty;
+    defer {
+        for (prompt_replays.items) |e| {
+            gpa.free(e.key);
+            gpa.free(e.line);
+        }
+        prompt_replays.deinit(gpa);
+    }
     var frame_arena = std.heap.ArenaAllocator.init(gpa);
     defer frame_arena.deinit();
 
@@ -10935,6 +11063,26 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/prompt")) {
+            // A redelivery of a prompt already answered replays its stored
+            // response. The first run billed the provider and dispatched its
+            // tools; running the frame again would do both a second time,
+            // and re-append the user message the first run already carries.
+            // The check is by request id and method, built the way a response
+            // spells the id, so the integer 1 and the string "1" stay the
+            // different requests JSON-RPC says they are. Notifications have
+            // no id to key on and always run, as they did before.
+            var replay_key: ?[]u8 = null;
+            if (request.id) |rid| {
+                replay_key = acpReplayKey(gpa, rid, request.method) catch null;
+                if (replay_key) |rk| {
+                    if (acpReplayFind(prompt_replays.items, rk)) |line| {
+                        gpa.free(rk);
+                        acpWrite(&conn, line) catch {};
+                        continue;
+                    }
+                }
+            }
+            if (replay_key) |rk| gpa.free(rk);
             const params = request.params orelse {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
@@ -10951,11 +11099,48 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 acpErrorFor(&conn, request, err);
                 continue;
             };
+            // The terminal line is remembered only once the prompt is over:
+            // before that there is nothing complete to replay, and a frame
+            // delivered while its prompt runs is read only after this loop
+            // answers it, by which time the entry below is in place. A
+            // pre-run refusal is not remembered: nothing ran, so a
+            // redelivery is free to run again once the refusal lifts. A
+            // notification (no id) answers as before and remembers nothing.
+            var captured: ?[]u8 = null;
             const stop = acpRunPrompt(io, &conn, &client, init.environ_map, session, prompt.text) catch |err| {
-                acpErrorFor(&conn, request, err);
+                if (request.id) |rid| {
+                    acpErrorForCaptured(&conn, request, err, &captured);
+                    _ = rid;
+                } else {
+                    acpErrorFor(&conn, request, err);
+                }
+                if (captured) |line| {
+                    if (request.id) |rid| {
+                        if (acpReplayKey(gpa, rid, request.method) catch null) |rk| {
+                            acpReplayRemember(gpa, &prompt_replays, rk, line) catch {
+                                gpa.free(rk);
+                                gpa.free(line);
+                            };
+                        } else gpa.free(line);
+                    } else gpa.free(line);
+                }
                 continue;
             };
-            acpResult(&conn, request.id, stop) catch {};
+            if (request.id) |rid| {
+                acpResultCaptured(&conn, rid, stop, &captured) catch {};
+            } else {
+                acpResult(&conn, request.id, stop) catch {};
+            }
+            if (captured) |line| {
+                if (request.id) |rid| {
+                    if (acpReplayKey(gpa, rid, request.method) catch null) |rk| {
+                        acpReplayRemember(gpa, &prompt_replays, rk, line) catch {
+                            gpa.free(rk);
+                            gpa.free(line);
+                        };
+                    } else gpa.free(line);
+                } else gpa.free(line);
+            }
             continue;
         }
 

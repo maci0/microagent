@@ -33,6 +33,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- A duplicate ACP `session/prompt` frame (same JSON-RPC id, as a client retry
+  after a lost reply sends it) now replays the first run's response instead of
+  running the prompt again: the provider is billed and tools are dispatched
+  once, and the user message is carried once. The last 128 completed prompt
+  responses are remembered per connection; older ids run again.
 - A config path named by `--config` or `MICROAGENT_CONFIG` that cannot be
   read (missing, a directory, over the 64 KB cap) now stops the run before
   any request with exit 2 instead of silently running on the built-in
