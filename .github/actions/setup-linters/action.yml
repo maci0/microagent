@@ -8,40 +8,31 @@ description: install the ShellCheck, ruff and yamllint versions the gate runs, p
 runs:
   using: composite
   steps:
-    # Ubuntu's ShellCheck 0.9 lacks optional checks the gate enables. The version
-    # is read from the Makefile's SHELLCHECK_VERSION, the one pin `lint-shell`
-    # gates with, so a bump there cannot leave this install behind it.
+    # Ubuntu's ShellCheck 0.9 lacks optional checks the gate enables. The
+    # version is declared once, in the Makefile's SHELLCHECK_VERSION, and read
+    # through `required-shellcheck-version` here the way the toolchain version is
+    # read out of build.zig.zon above: `make lint-shell` enables optional checks
+    # by name and refuses a name the installed release does not list, so the
+    # version that decides the gate is the one the Makefile names rather than a
+    # second spelling of it in this file. The digest stays a literal because it
+    # is what pins the bytes: a bump that does not bring the new artifact's
+    # sha256 with it fails the install instead of quietly running another
+    # release than the gate enabled its checks from.
     - name: install ShellCheck
       shell: bash
       run: |
         set -euo pipefail
-        v="$(sed -n 's/^SHELLCHECK_VERSION := //p' Makefile)"
-        test -n "$v" || { echo "Makefile names no SHELLCHECK_VERSION to install" >&2; exit 1; }
-        # The tarball names the runner's own OS and arch, read from
-        # `runner.os`/`runner.arch` rather than written as the Linux x86_64
-        # pair this step used to name outright: that pair fetched a Linux
-        # binary on every job, so the step worked only while every caller ran
-        # on Ubuntu x86_64 and would have installed an unrunnable linter on a
-        # macOS or ARM64 job. ShellCheck's release names `darwin` for macOS
-        # and `aarch64`/`x86_64` for the arch, so the mapping is spelled here
-        # once per platform an action caller may run on; a platform with no
-        # row fails the step rather than fetching the wrong binary quietly.
-        # Each arch carries the digest of the tarball that version publishes
-        # for it, so a fetched artifact that is not the one pinned is refused
-        # on every platform alike.
-        case "${{ runner.os }}-${{ runner.arch }}" in
-          Linux-X64) plat=linux.x86_64; digest=8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198 ;;
-          Linux-ARM64) plat=linux.aarch64; digest=12b331c1d2db6b9eb13cfca64306b1b157a86eb69db83023e261eaa7e7c14588 ;;
-          macOS-X64) plat=darwin.x86_64; digest=3c89db4edcab7cf1c27bff178882e0f6f27f7afdf54e859fa041fca10febe4c6 ;;
-          macOS-ARM64) plat=darwin.aarch64; digest=56affdd8de5527894dca6dc3d7e0a99a873b0f004d7aabc30ae407d3f48b0a79 ;;
-          *) echo "no ShellCheck tarball is pinned for ${{ runner.os }}/${{ runner.arch }}" >&2; exit 1 ;;
-        esac
-        curl -fL "https://github.com/koalaman/shellcheck/releases/download/v$v/shellcheck-v$v.$plat.tar.xz" \
-          -o "$RUNNER_TEMP/shellcheck.tar.xz"
-        if command -v sha256sum >/dev/null 2>&1; then sum=sha256sum; else sum="shasum -a 256"; fi
-        printf '%s  %s\n' "$digest" "$RUNNER_TEMP/shellcheck.tar.xz" | $sum -c -
-        tar -xJf "$RUNNER_TEMP/shellcheck.tar.xz" -C "$RUNNER_TEMP"
-        echo "$RUNNER_TEMP/shellcheck-v$v" >> "$GITHUB_PATH"
+        version="$(make --no-print-directory required-shellcheck-version)"
+        if [ -z "$version" ]; then
+          echo "the Makefile declares no SHELLCHECK_VERSION to install" >&2
+          exit 1
+        fi
+        archive="$RUNNER_TEMP/shellcheck.tar.xz"
+        curl -fL "https://github.com/koalaman/shellcheck/releases/download/v${version}/shellcheck-v${version}.linux.x86_64.tar.xz" \
+          -o "$archive"
+        printf '%s  %s\n' 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 "$archive" | sha256sum -c -
+        tar -xJf "$archive" -C "$RUNNER_TEMP"
+        echo "$RUNNER_TEMP/shellcheck-v${version}" >> "$GITHUB_PATH"
 
     # The file is installed with --require-hashes, so an artifact whose
     # sha256 is not the one written down there fails the job instead of
@@ -61,9 +52,31 @@ runs:
     # setup-uv's cache key already carries the runner's os and arch, which
     # matters because ruff and yamllint are installed from platform-specific
     # wheels.
+    # The uv this installs is read out of the Makefile through
+    # `required-uv-version`, the way the toolchain version is read out of
+    # build.zig.zon above. setup-uv installs the newest release it can find
+    # when the step names no version, so a pin nothing names makes the program
+    # that resolves and installs lint-requirements.txt a different one on a push
+    # that changed no file: an unpinned uv decides which hashes are read from
+    # which resolution, and a rollback of it is a change nobody wrote down. The
+    # lock still decides what lands in the venv, so the uv version is not part
+    # of the artifacts; it is the one input a runner used to pick for itself.
+    - name: read the pinned uv version
+      id: uv
+      shell: bash
+      run: |
+        set -euo pipefail
+        version="$(make --no-print-directory required-uv-version)"
+        if [ -z "$version" ]; then
+          echo "the Makefile declares no UV_VERSION to install" >&2
+          exit 1
+        fi
+        echo "version=$version" >> "$GITHUB_OUTPUT"
+
     - name: install uv
       uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       with:
+        version: ${{ steps.uv.outputs.version }}
         enable-cache: true
         cache-dependency-glob: lint-requirements.txt
         # The default prune drops downloaded wheels, which are the whole point.

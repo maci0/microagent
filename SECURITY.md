@@ -22,7 +22,10 @@ behavior, with secrets removed. There is no published response-time commitment.
 `microagent` is a local CLI that can read files, run commands and send repository
 content to a provider or configured remote tools. It stores configuration and session
 logs on disk. The API keys, source tree and operator's host are assets at risk.
-ACP clients can also supply prompts and MCP servers over standard input.
+ACP clients can also supply prompts and MCP servers over standard input. A run against
+a Claude-named model also asks the provider to cache the conversation for an hour by
+default; `prompt_cache = "off"` in the config file sends no cache marker.
 
-See the [threat model](docs/threat-model.md) for trust boundaries, controls and
-known gaps.
+This file is the reporting path and the supported-version policy. The
+[threat model](docs/threat-model.md) is where the surface, the boundaries and the
+known gaps are tracked.

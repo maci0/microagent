@@ -1,13 +1,24 @@
 # microagent configuration: the provider settings, the system prompt addendum,
 # the repository instructions, the skills, the MCP servers, the command filter,
 # the sandbox and the tool set.
+#
 # Copy to ~/.microagent/config.toml, or point MICROAGENT_CONFIG or --config at
-# it. Every key is optional. A missing key, a bad value or a missing file keeps
-# the built-in default, and the first line this file gets wrong is named on
-# stderr. The run stops instead on a [tools.<name>] table it cannot honor, a
-# model outside models, a reasoning_effort that names no level, and a base_url
-# or api_key it refuses. A flag beats its environment variable, which beats
-# this file.
+# it. A run that finds no file at the default path writes this file there and is
+# configured by it, so a copy and a first run's template come to the same thing.
+# Every key is optional: a missing key, a bad value or a named file that is not
+# there keeps the built-in default, and the first line this file gets wrong is
+# named on stderr. Every table is not: a table this build does not know is
+# somebody else's and is passed over with every key under it, since a file may
+# carry sections for another tool and a newer config has to stay usable on an
+# older binary. So a misspelled table name is a setting left at its default in
+# silence, and the tables this file reads are [sandbox], [tools.<name>],
+# [[mcp]] and [model_limits."<model>"]. A table written twice is named, since
+# the two are one setting and only the last is in force. The run stops instead
+# on a [tools.<name>] table it cannot honor, a [sandbox] line it cannot use (an
+# unusable `enabled` would leave the
+# run unconfined while this file says otherwise), a model outside models,
+# invalid model_limits, an invalid reasoning_effort, or a base_url or api_key it
+# refuses. A flag beats its environment variable, which beats this file.
 #
 # A list may span lines, one element per line, each with an optional trailing
 # `#` comment. A list left without its closing bracket is refused by name, and
@@ -52,6 +63,18 @@
 # Provider client identity and companion headers. File only. Values are none
 # (default), opencode, claude-code, codex, or gemini-cli. Explicit headers win.
 # impersonate = "opencode"
+
+# Prompt cache TTL for Claude models (an ID segment starting with `claude`).
+# "1h" (default) writes at 2x input price, "5m" at 1.25x, "off" sends no cache
+# markers. File only.
+# prompt_cache = "5m"
+
+# HTTP 429 retries. Attempts include the first request (default 16, at least
+# 1). The wait before each retry is a Fibonacci number of steps (1, 1, 2, 3, 5,
+# ...) of rate_limit_backoff_ms (default 1000), capped at 60 s, plus up to half
+# again at random; a longer Retry-After wins. --budget bounds the total. File only.
+# rate_limit_attempts = 16
+# rate_limit_backoff_ms = 1000
 
 # Text appended to the system prompt after a blank line, at most 16 KB. A basic
 # string ("..." with the escapes \b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX), a
@@ -202,10 +225,20 @@ runnable check behind for non-trivial logic.
 # (kernel 5.13+) and a Seatbelt profile on macOS confine microagent and every
 # child it spawns (bash, MCP servers); write, edit, multi_edit and an ast
 # rewrite also check their path in process. `writable` without `enabled = true`
-# confines nothing, and the run says so on stderr. In an entry a leading `~` or
+# confines nothing, and the run says so on stderr. A line under this table this
+# reader cannot use -- `enabled = "true"`, `enable = true` -- stops the run
+# instead, because it would otherwise write anywhere while this file says it
+# does not. In an entry a leading `~` or
 # `~/` is the home directory and a relative path resolves against the working
 # directory, so "build" names the working directory's build.
 #
 # [sandbox]
 # enabled = true
 # writable = [".", "/tmp"]
+
+# Limits for one model ID. Either limit can stand alone. The context window
+# covers the estimated prompt plus output. --max-tokens and
+# MICROAGENT_MAX_TOKENS override the model's output cap.
+# [model_limits."vendor/model"]
+# context_window = 262144
+# max_tokens = 65536

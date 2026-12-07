@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import subprocess
@@ -33,6 +34,11 @@ class Provider(BaseHTTPRequestHandler):
     """
 
     seen: ClassVar[list[dict[str, Any]]] = []
+    # The raw body of each POST, byte for byte and in arrival order. `seen`
+    # answers what a run asked; this answers whether two runs asked with the
+    # same bytes, which a parsed object cannot: key order and whitespace belong
+    # to the client, and a reordered body is a different run.
+    bodies: ClassVar[list[bytes]] = []
     paths: ClassVar[list[str]] = []
     # The request headers of each POST, lower-cased names, in arrival order.
     headers: ClassVar[list[dict[str, str]]] = []
@@ -55,6 +61,13 @@ class Provider(BaseHTTPRequestHandler):
     # "" is the ordinary response: a case sets it to the arguments of a call
     # it wants to see dispatched, and clears it again after its own assertions.
     tool_call_args = ""
+    # Answer HTTP 400 to a top-level cache marker ("top") or to any ("any").
+    refuse_cache = ""
+    # Answer HTTP 429 to this many requests first, with this `retry-after`
+    # ("" sends none), then HTTP 503 to the next `server_errors`.
+    rate_limited = 0
+    retry_after = "3"
+    server_errors = 0
 
     @classmethod
     def reset(cls) -> None:
@@ -73,6 +86,10 @@ class Provider(BaseHTTPRequestHandler):
         cls.response_calls = False
         cls.reasoning_content = None
         cls.tool_call_args = ""
+        cls.refuse_cache = ""
+        cls.rate_limited = 0
+        cls.retry_after = "3"
+        cls.server_errors = 0
         cls.get_headers = []
         cls.models_body = None
 
@@ -93,6 +110,57 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     @staticmethod
+    def refusal_status() -> int:
+        """The status refusing the request just recorded, or 0 to answer it:
+        400 to the cache marker `refuse_cache` names, 429 for each of the
+        first `rate_limited` requests, then 503 for the next `server_errors`.
+        Its own method because `do_POST` is at the lint limit.
+        """
+        body = Provider.seen[-1]
+        refused = {"": False, "top": "cache_control" in body, "any": "cache_control" in json.dumps(body)}
+        if refused[Provider.refuse_cache]:
+            return 400
+        if len(Provider.seen) <= Provider.rate_limited:
+            return 429
+        if len(Provider.seen) <= Provider.rate_limited + Provider.server_errors:
+            return 503
+        return 0
+
+    def bulk_response(self) -> None:
+        """`response_bytes` of content or tool-call arguments: past the client's
+        16 MB ceiling with no terminator, else ending in `[DONE]`. Its own method for the reason
+        `tool_call_frame` is one: `do_POST` is at the lint limit.
+        """
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        cap = 16 * 1024 * 1024
+        try:
+            if Provider.response_bytes > cap:
+                call = {
+                    "index": 0,
+                    "id": "pending",
+                    "function": {"name": "bash", "arguments": '{"command":"touch ceiling-marker"}'},
+                }
+                self.wfile.write(
+                    ("data: " + json.dumps({"choices": [{"delta": {"tool_calls": [call]}}]}) + "\n\n").encode()
+                )
+            delta = (
+                {"tool_calls": [{"index": 64, "function": {"arguments": "x" * 65536}}]}
+                if Provider.response_calls
+                else {"content": "x" * 65536}
+            )
+            chunk = ("data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\n").encode()
+            for _ in range(Provider.response_bytes // 65536):
+                self.wfile.write(chunk)
+            if Provider.response_bytes > cap:
+                self.rfile.read(1)  # No terminator: the byte ceiling must close the stream.
+            else:
+                self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The client has enforced its ceiling.
+
+    @staticmethod
     def tool_call_frame() -> dict[str, Any]:
         """The one tool call a case asks for, as the choice that carries it.
 
@@ -106,36 +174,19 @@ class Provider(BaseHTTPRequestHandler):
         expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
         Provider.paths.append(self.path)
         Provider.headers.append({k.lower(): v for k, v in self.headers.items()})
-        Provider.seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
+        raw = self.rfile.read(int(self.headers["content-length"]))
+        Provider.bodies.append(raw)
+        Provider.seen.append(json.loads(raw))
         if Provider.response_bytes:
-            self.send_response(200)
-            self.send_header("content-type", "text/event-stream")
+            self.bulk_response()
+            return
+        status = self.refusal_status()
+        if status:
+            self.send_response(status)
+            if status == 429 and Provider.retry_after:
+                self.send_header("retry-after", Provider.retry_after)
+            self.send_header("content-length", "0")
             self.end_headers()
-            cap = 16 * 1024 * 1024
-            try:
-                if Provider.response_bytes > cap:
-                    call = {
-                        "index": 0,
-                        "id": "pending",
-                        "function": {"name": "bash", "arguments": '{"command":"touch ceiling-marker"}'},
-                    }
-                    self.wfile.write(
-                        ("data: " + json.dumps({"choices": [{"delta": {"tool_calls": [call]}}]}) + "\n\n").encode()
-                    )
-                delta = (
-                    {"tool_calls": [{"index": 64, "function": {"arguments": "x" * 65536}}]}
-                    if Provider.response_calls
-                    else {"content": "x" * 65536}
-                )
-                chunk = ("data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\n").encode()
-                for _ in range(Provider.response_bytes // 65536):
-                    self.wfile.write(chunk)
-                if Provider.response_bytes > cap:
-                    self.rfile.read(1)  # No terminator: the byte ceiling must close the stream.
-                else:
-                    self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # The client has enforced its ceiling.
             return
         if Provider.hang:
             if Provider.hang_body:
@@ -206,10 +257,33 @@ def expect(condition: object, detail: object) -> None:
         raise AssertionError(detail)
 
 
+# The one part of a tool's outcome line that comes off a clock: how long the
+# call took. A measurement rather than behavior, so the replay check holds it to
+# a placeholder and compares the rest of the line, which is what pins the tool's
+# name, its outcome and the order the calls ran in.
+MEASURED_OUTCOME = re.compile(r"^(  (?:ok|FAILED|not run) \S+ in )\d+(ms)$", re.MULTILINE)
+# The two fields of a session record that come off a clock: the stamp the record
+# carries and the model time beside it. Every other byte of the line is what the
+# run did, and a replay has to reproduce it.
+MEASURED_RECORD = re.compile(r'"(ts|elapsed_ms)":\d+')
+
+
+def without_measurements(text: str) -> str:
+    """`text` with the readings a run takes off a clock held to a placeholder.
+
+    Two kinds, and only two: the duration on a tool's outcome line, and the
+    stamp and model time of a session record. Both are how long something took,
+    which no run reproduces twice; everything around them is a decision the run
+    made and has to come back as the same bytes.
+    """
+    return MEASURED_RECORD.sub(r'"\1":N', MEASURED_OUTCOME.sub(r"\1N\2", text))
+
+
 def invoke(
     binary: Path, root: Path, url: str, args: list[str], prompts: str, **extra_env: str
 ) -> subprocess.CompletedProcess[str]:
     Provider.seen.clear()
+    Provider.bodies.clear()
     Provider.paths.clear()
     Provider.headers.clear()
     # A wholly synthetic environment keeps user credentials and settings out.
@@ -236,6 +310,86 @@ def invoke(
     )
     expect("error(gpa)" not in result.stderr, result.stderr)
     return result
+
+
+def check_replay(binary: Path, root: Path, url: str) -> None:
+    """The same scenario twice is the same run, byte for byte.
+
+    Determinism has one piece of evidence: two runs of one scenario diffed.
+    The provider answers the same frames every run, and `invoke` fixes the
+    working directory, the store and the environment, so what is left that can
+    differ is this program's own nondeterminism: a value drawn off OS entropy,
+    a hash map's order reaching a request body, a wall-clock reading that found
+    its way onto stdout. Both runs share the one directory, so the system
+    prompt names one working directory too and a diff is a leak rather than a
+    different scenario. The bodies are compared as bytes rather than as parsed
+    objects, because the two runs must send one request, not two that happen to
+    agree once parsed.
+    """
+    # A directory of its own, because the store under it collects one log per
+    # run and the checks that follow count the logs in theirs.
+    work = root / "replay"
+    work.mkdir(exist_ok=True, parents=True)
+    Provider.reset()
+    first = invoke(binary, work, url, ["say hi"], "")
+    first_bodies = list(Provider.bodies)
+    second = invoke(binary, work, url, ["say hi"], "")
+    second_bodies = list(Provider.bodies)
+    expect(first.returncode == 0 and second.returncode == 0, (first.stderr, second.stderr))
+    expect(first.stdout == second.stdout, (first.stdout, second.stdout))
+    expect(first.stderr == second.stderr, (first.stderr, second.stderr))
+    expect(len(first_bodies) == 1 and len(second_bodies) == 1, (first_bodies, second_bodies))
+    expect(first_bodies == second_bodies, (first_bodies, second_bodies))
+
+
+def session_logs(store: Path) -> set[Path]:
+    """The session records under `store`, or nothing when the run made none."""
+    if not store.exists():
+        return set()
+    return {entry for entry in store.iterdir() if entry.name.endswith(".jsonl")}
+
+
+def check_replay_tool(binary: Path, root: Path, url: str) -> None:
+    """A run that dispatches tools is the same run twice, down to the requests it
+    sends and the records it leaves behind.
+
+    `check_replay` covers a turn that only answers: stdout, stderr and the one
+    request a prompt builds. It cannot cover what only a tool call reaches --
+    the gutter and outcome lines, the next request carrying the tool result back
+    to the provider, and the records the session log holds -- and those are
+    where a value this program did not read from the provider could leak into a
+    run: an order taken from a hash map, a name off the clock, a draw off OS
+    entropy. Two turns, so the second request is the one that carries the first
+    turn's result. The readings a run takes off a clock -- how long a call took,
+    the stamp a record carries -- are held to a placeholder; every other byte
+    has to match, so a diff names the leak rather than the stopwatch.
+    """
+    work = root / "replay-tool"
+    store = work / "sessions"
+    store.mkdir(parents=True, exist_ok=True)
+    Provider.reset()
+    Provider.tool_call_args = json.dumps({"command": "echo tool-ok"})
+    try:
+        runs = []
+        for _ in range(2):
+            written = session_logs(store)
+            result = invoke(binary, work, url, ["--max-turns", "2", "use a tool"], "")
+            opened = sorted(session_logs(store) - written)
+            # One log per run, named off the clock: the two runs must write
+            # beside each other rather than over one another, or the record
+            # compared below is the second run's twice.
+            expect(len(opened) == 1, (opened, result.stderr))
+            record = opened[0]
+            runs.append((result, list(Provider.bodies), record.read_text(encoding="utf-8")))
+    finally:
+        Provider.tool_call_args = ""
+    (first, first_bodies, first_log), (second, second_bodies, second_log) = runs
+    expect(first.returncode == 3 and second.returncode == 3, (first.stderr, second.stderr))
+    expect(len(first_bodies) == 2 and len(second_bodies) == 2, (first_bodies, second_bodies))
+    expect(first_bodies == second_bodies, (first_bodies, second_bodies))
+    expect(without_measurements(first.stdout) == without_measurements(second.stdout), (first.stdout, second.stdout))
+    expect(without_measurements(first.stderr) == without_measurements(second.stderr), (first.stderr, second.stderr))
+    expect(without_measurements(first_log) == without_measurements(second_log), (first_log, second_log))
 
 
 def check_refs(root: Path) -> None:
@@ -338,7 +492,15 @@ def check_setup(binary: Path, root: Path, url: str) -> None:
 def check_setup_terminal(binary: Path, root: Path) -> None:
     path = root / "terminal-config.toml"
     for cancel in (False, True):
-        master, slave = pty.openpty()
+        try:
+            master, slave = pty.openpty()
+        except OSError as err:
+            # A host with no pseudo-terminal (a container without /dev/ptmx, a
+            # sandboxed runner) cannot exercise the terminal path at all, and
+            # the checks after this one do not need a terminal: a traceback
+            # here stops the whole run before any of them has started.
+            print(f"no pseudo-terminal on this host ({err}): the setup terminal check is skipped", file=sys.stderr)
+            return
         try:
             # because: the explicitly supplied local binary is the program under test
             with subprocess.Popen(  # noqa: S603
@@ -587,6 +749,45 @@ def check_tool_outcomes(binary: Path, root: Path, url: str) -> None:
     Provider.tool_call_args = ""
 
 
+def check_rate_limit(binary: Path, root: Path, url: str) -> None:
+    """A 429 waits the provider's `Retry-After` (3 s, past the first backoff of 1-1.5 s) plus up to half
+    again, out of sixteen attempts by default; one that never lifts ends the run once the next wait no
+    longer fits the budget, or after the attempts `rate_limit_attempts` allows. The 429s spend none of
+    the retries a 5xx gets."""
+    Provider.reset()
+    Provider.rate_limited = 1
+    result = invoke(binary, root, url, ["hello"], "")
+    expect(result.returncode == 0 and len(Provider.seen) == 2, (result.stderr, len(Provider.seen)))
+    note = "answered HTTP 429, retrying in "
+    expect(note in result.stderr and "ms (attempt 2/16)" in result.stderr, result.stderr)
+    waited = int(result.stderr.split(note, 1)[1].split("ms", 1)[0])
+    expect(3000 <= waited <= 4500, result.stderr)
+    # The second wait (3 s or more) never fits in what 6 s leaves after the
+    # first (3-4.5 s); the first may not either on a slow start.
+    Provider.seen.clear()
+    Provider.rate_limited = 100
+    result = invoke(binary, root, url, ["--budget", "6", "hello"], "")
+    expect(result.returncode != 0 and len(Provider.seen) in (1, 2), (result.stderr, len(Provider.seen)))
+    expect("wait before another attempt is past what is left of this run's budget" in result.stderr, result.stderr)
+    # With no header the configured step sets the wait: fib(1) of 1 ms is 1 ms.
+    path = root / "rate-limit.toml"
+    path.write_text("rate_limit_attempts = 2\nrate_limit_backoff_ms = 1\n")
+    Provider.seen.clear()
+    Provider.retry_after = ""
+    result = invoke(binary, root, url, ["hello"], "", MICROAGENT_CONFIG=str(path))
+    expect(result.returncode != 0 and len(Provider.seen) == 2, (result.stderr, len(Provider.seen)))
+    expect("retrying in 1ms (attempt 2/2)" in result.stderr and "http 429" in result.stderr, result.stderr)
+    # Three 429s then a 503: the 503 still gets its own retry.
+    path.write_text("rate_limit_backoff_ms = 1\n")
+    Provider.seen.clear()
+    Provider.rate_limited = 3
+    Provider.server_errors = 1
+    result = invoke(binary, root, url, ["hello"], "", MICROAGENT_CONFIG=str(path))
+    expect(result.returncode == 0 and len(Provider.seen) == 5, (result.stderr, len(Provider.seen)))
+    expect("(attempt 4/16)" in result.stderr and "answered HTTP 503, retrying in" in result.stderr, result.stderr)
+    Provider.reset()
+
+
 def check_endpoint_paths(binary: Path, root: Path, url: str) -> None:
     Provider.reset()
     for suffix, expected in (
@@ -760,6 +961,10 @@ class AcpClient:
         # buffered reader already pulled off the pipe.
         self.pending = b""
         self.next_id = 0
+        # Frames the last `call` read that did not answer it. A notification is
+        # expected here during a prompt; an error is not, and a case asserts on
+        # this list rather than letting `call` drop one in silence.
+        self.notifications: list[dict[str, Any]] = []
 
     def line(self, method: str) -> bytes:
         while b"\n" not in self.pending:
@@ -771,32 +976,111 @@ class AcpClient:
         line, self.pending = self.pending.split(b"\n", 1)
         return line
 
+    def write(self, frame: dict[str, Any] | str) -> None:
+        """Write one frame as given; a `str` is a frame built by hand."""
+        text = frame if isinstance(frame, str) else json.dumps(frame)
+        self.stdin.write((text + "\n").encode())
+        self.stdin.flush()
+
+    def next_frame(self, method: str) -> dict[str, Any]:
+        """The next frame on the wire, whether or not it answers a request."""
+        return json.loads(self.line(method))
+
     def call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
         """The reply to one request; notifications in between are skipped."""
         self.next_id += 1
-        frame = {"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params}
-        self.stdin.write((json.dumps(frame) + "\n").encode())
-        self.stdin.flush()
+        self.notifications = []
+        self.write({"jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params})
         while True:
-            reply: dict[str, Any] = json.loads(self.line(method))
+            reply = self.next_frame(method)
             if reply.get("id") == self.next_id:
                 return reply
+            self.notifications.append(reply)
 
     def close(self) -> None:
+        """End of input is a clean exit: 0, no signal and no leak report."""
         self.stdin.close()
-        self.proc.wait(timeout=10)
+        returncode = self.proc.wait(timeout=10)
         self.stdout.close()
+        expect(returncode == 0, f"acp exited {returncode} at end of input")
 
 
 def model_option(result: dict[str, Any]) -> dict[str, Any]:
     return next(o for o in result["configOptions"] if o["id"] == "model")
 
 
+def check_model_limits(binary: Path, root: Path, url: str) -> None:
+    Provider.reset()
+    path = root / "model-limits.toml"
+    path.write_text(
+        'model = "a"\n[model_limits."a"]\ncontext_window = 9000\nmax_tokens = 1024\n'
+        '[model_limits."b"]\ncontext_window = 2\n'
+    )
+    env = {"MICROAGENT_CONFIG": str(path)}
+
+    result = invoke(binary, root, url, ["hello"], "", **env)
+    expect(result.returncode == 0 and Provider.seen[0]["max_tokens"] == 1024, result)
+    result = invoke(binary, root, url, ["hello"], "", MICROAGENT_MAX_TOKENS="512", **env)
+    expect(result.returncode == 0 and Provider.seen[0]["max_tokens"] == 512, result)
+    result = invoke(binary, root, url, ["--max-tokens", "1536", "hello"], "", MICROAGENT_MAX_TOKENS="512", **env)
+    expect(result.returncode == 0 and Provider.seen[0]["max_tokens"] == 1536, result)
+    result = invoke(binary, root, url, ["--max-tokens", "9000", "hello"], "", **env)
+    expect(result.returncode == 0 and 0 < Provider.seen[0]["max_tokens"] < 9000, result)
+    result = invoke(binary, root, url, ["--model", "b", "hello"], "", **env)
+    expect(result.returncode == 3 and not Provider.seen and "leaves no output room" in result.stderr, result)
+    path.write_text('[model_limits."a"]\nmax_tokens = 0\n')
+    result = invoke(binary, root, url, ["hello"], "", **env)
+    expect(result.returncode == 2 and not Provider.seen and "model_limits" in result.stderr, result)
+
+
+def check_claude_cache(binary: Path, root: Path, url: str) -> None:
+    """A Claude model's request carries cache markers with the configured TTL, 1 hour unless
+    `prompt_cache` says otherwise; `"off"` and any other model's request carry none."""
+    claude = "anthropic/claude-sonnet-5.5"
+    path = root / "prompt-cache.toml"
+    cases = ((claude, None, "1h"), (claude, "5m", "5m"), (claude, "off", None), ("gpt-5", None, None))
+    for model, setting, ttl in cases:
+        Provider.reset()
+        path.write_text("" if setting is None else f'prompt_cache = "{setting}"\n')
+        result = invoke(binary, root, url, ["--model", model, "hello"], "", MICROAGENT_CONFIG=str(path))
+        expect(result.returncode == 0, result)
+        body = Provider.seen[0]
+        system = body["messages"][0]["content"]
+        if ttl is not None:
+            marker = {"type": "ephemeral", "ttl": ttl}
+            expect(body.get("cache_control") == marker, body)
+            expect(isinstance(system, list) and system[0].get("cache_control") == marker, system)
+        else:
+            expect("cache_control" not in body and isinstance(system, str), body)
+
+    # A 400 sheds one marker at a time, top-level first, the operator's
+    # reasoning kept; the next turn sends only the markers the provider took.
+    args = ["--model", claude, "--reasoning-effort", "high", "--max-turns", "2", "run it"]
+    for mode, notes in (
+        ("top", ["top-level cache marker"]),
+        ("any", ["top-level cache marker", "system message's cache marker"]),
+    ):
+        Provider.reset()
+        Provider.refuse_cache = mode
+        Provider.tool_call_args = json.dumps({"command": "exit 0"})
+        result = invoke(binary, root, url, args, "")
+        expect(result.returncode == 3 and len(Provider.seen) == len(notes) + 2, (result.stderr, Provider.seen))
+        expect(all(f"retrying without the {note}" in result.stderr for note in notes), result.stderr)
+        *_, resent, next_turn = Provider.seen
+        for body in (resent, next_turn):
+            system_cached = isinstance(body["messages"][0]["content"], list)
+            expect("cache_control" not in body and system_cached == (mode == "top"), body)
+            expect(body.get("reasoning") == {"effort": "high"}, body)
+    Provider.reset()
+
+
 def check_acp_models(binary: Path, root: Path, url: str) -> None:
     """`models` is the ACP model selector and `model` its default."""
     Provider.reset()
     path = root / "models.toml"
-    path.write_text('model = "b"\nmodels = ["a", "b"]\n')
+    path.write_text(
+        'model = "b"\nmodels = ["a", "b"]\n[model_limits."b"]\ncontext_window = 100000\nmax_tokens = 8192\n'
+    )
     Provider.seen.clear()
     client = AcpClient(binary, root, url, MICROAGENT_CONFIG=str(path))
     try:
@@ -805,13 +1089,18 @@ def check_acp_models(binary: Path, root: Path, url: str) -> None:
         model = model_option(new)
         expect(model["currentValue"] == "b" and [o["value"] for o in model["options"]] == ["a", "b"], model)
         session = new["sessionId"]
+        prompt = [{"type": "text", "text": "which model"}]
+        client.call("session/prompt", {"sessionId": session, "prompt": prompt})
+        expect(Provider.seen[0]["model"] == "b" and Provider.seen[0]["max_tokens"] == 8192, Provider.seen)
         switched = client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "a"})
         expect(model_option(switched["result"])["currentValue"] == "a", switched)
         refused = client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "c"})
         expect(refused.get("error", {}).get("code") == -32602, refused)
-        prompt = [{"type": "text", "text": "which model"}]
         client.call("session/prompt", {"sessionId": session, "prompt": prompt})
-        expect(bool(Provider.seen) and Provider.seen[0]["model"] == "a", Provider.seen)
+        expect(Provider.seen[1]["model"] == "a" and Provider.seen[1]["max_tokens"] == 65536, Provider.seen)
+        client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "b"})
+        client.call("session/prompt", {"sessionId": session, "prompt": prompt})
+        expect(Provider.seen[2]["max_tokens"] == 8192, Provider.seen)
     finally:
         client.close()
 
@@ -1096,6 +1385,82 @@ def check_harbor_connection_values(binary: Path, root: Path, url: str) -> None:
             expect(adapter.base_url() == value and adapter.api_key() == "fixture", value)
 
 
+def check_acp_envelopes(binary: Path, root: Path, url: str) -> None:
+    """A request is answered once, and a notification is not answered at all.
+
+    JSON-RPC matches a reply to a request by id. A frame that never parsed into
+    a request has no id to echo, so it is answered with the reserved null one;
+    a notification has no id and gets no reply, even when the method it names
+    refuses its params. A client sent a null-id error for its notification has
+    a reply it cannot match to anything, and a client answered twice for one
+    request has one it cannot use. `session/cancel` is the method ACP sends as
+    a notification and a client may also send as a request: as a request it is
+    answered like any other.
+    """
+    Provider.reset()
+    client = AcpClient(binary, root, url)
+    try:
+        # A request before `initialize` is refused, and the refusal carries the
+        # id the client used rather than an unmatched null.
+        early = client.call("session/list", {})
+        expect(early.get("error", {}).get("code") == -32600, early)
+
+        # An envelope the parser refuses is the one case answered with a null
+        # id, because there is no request id behind it to keep.
+        client.write('{"jsonrpc":"1.0","id":9,"method":"initialize"}')
+        envelope = client.next_frame("invalid envelope")
+        expect(envelope.get("id") is None, envelope)
+        expect(envelope.get("error", {}).get("code") == -32600, envelope)
+
+        expect("result" in client.call("initialize", {"protocolVersion": 1}), "initialize went unanswered")
+
+        # A method this agent does not serve is `method not found`, not a
+        # request the connection drops.
+        unknown = client.call("session/nope", {})
+        expect(unknown.get("error", {}).get("code") == -32601, unknown)
+
+        # A notification with params the method refuses is dropped in silence;
+        # the frame that follows it on the wire is the next request's reply.
+        client.write({"jsonrpc": "2.0", "method": "session/set_config_option", "params": {}})
+        listed = client.call("session/list", {})
+        expect("result" in listed, listed)
+        expect(not client.notifications, client.notifications)
+
+        # A cancel sent as a request is answered `{}`; the cancel itself is
+        # already done, and the idempotence is what the answer means.
+        cancelled = client.call("session/cancel", {"sessionId": "no-such-session"})
+        expect(cancelled.get("result") == {}, cancelled)
+    finally:
+        client.close()
+
+
+def check_acp_session_paths(binary: Path, root: Path, url: str) -> None:
+    """A session is resumed or loaded only under the tree it was created in.
+
+    Both methods name the session's working directory again. A load replays the
+    conversation into the client, so answering one that names a different tree
+    shows history whose paths the tools no longer run against; a resume hands
+    back state a client acts on for the same reason. An id this connection does
+    not hold is a missing resource, named in `data` so the client knows which
+    one it asked for.
+    """
+    Provider.reset()
+    client = AcpClient(binary, root, url)
+    try:
+        client.call("initialize", {"protocolVersion": 1})
+        session = client.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+        for method in ("session/load", "session/resume"):
+            refused = client.call(method, {"sessionId": session, "cwd": str(root / "elsewhere")})
+            expect(refused.get("error", {}).get("code") == -32602, (method, refused))
+            accepted = client.call(method, {"sessionId": session, "cwd": str(root)})
+            expect("result" in accepted, (method, accepted))
+        missing = client.call("session/prompt", {"sessionId": "no-such-session", "prompt": []})
+        expect(missing.get("error", {}).get("code") == -32002, missing)
+        expect(missing.get("error", {}).get("data") == {"sessionId": "no-such-session"}, missing)
+    finally:
+        client.close()
+
+
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
@@ -1103,6 +1468,8 @@ if __name__ == "__main__":
         thread.start()
         try:
             check_refs(Path(temp))
+            check_replay(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_replay_tool(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_setup(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_setup_terminal(binary, Path(temp))
             check(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
@@ -1115,10 +1482,15 @@ if __name__ == "__main__":
             check_opencode(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_reasoning_config(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_provider_headers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_model_limits(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_claude_cache(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_rate_limit(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_discover_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_environment(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_duplicate_prompt(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_acp_envelopes(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_acp_session_paths(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_tool_table_keys(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_compressed_error(binary, Path(temp))
             check_harbor_numbers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

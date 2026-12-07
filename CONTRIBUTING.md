@@ -39,7 +39,11 @@ make OPT=ReleaseFast     # build used for CPU-counter measurements
 ### Linters
 
 `make check` needs `shellcheck`, `ruff`, `yamllint`, `git` and `python3` on `PATH`.
-That Python must import PyYAML to decode workflow `run:` bodies. `make preflight`
+That Python must import PyYAML to decode workflow `run:` bodies, and it must be 3.12
+or newer: `bench/test_cli.py` imports `tomllib`, which arrives in 3.11, and a stock
+macOS ships Apple's 3.9 as `python3`, so the CLI check there stops on an import
+rather than on a test. `make python-floor` asks the interpreter that question and
+names the floor, read from `ruff.toml`'s `target-version`. `make preflight`
 reports missing tools and installation commands. It also notes missing `rg` and
 `ast-grep`: tests using them skip rather than fail, so install both to cover those paths.
 
@@ -51,12 +55,12 @@ uv pip install --python .scratch/lintenv/bin/python --require-hashes -r lint-req
 export PATH="$PWD/.scratch/lintenv/bin:$PATH"
 ```
 
-CI installs ShellCheck 0.11.0 from an upstream release with a pinned SHA-256.
-`make lint-versions` checks the installed ShellCheck against the version
-the Makefile names and CI installs, so a laptop on a newer release is told
-to install that one (`brew install shellcheck`, or use the upstream binary).
-It checks the Python tool pins against the Makefile too. Ruff targets
-Python 3.12, the Harbor adapter's floor.
+CI installs the ShellCheck `make required-shellcheck-version` names, from an
+upstream release with a pinned SHA-256. Run that version locally too: 0.11
+passes a pipeline in a command substitution that 0.12's
+`check-extra-masked-returns` refuses (`brew install shellcheck`, or use the
+upstream binary). `make lint-versions` checks the Python tool pins against the
+Makefile. Ruff targets Python 3.12, the Harbor adapter's floor.
 
 ## Before you push
 
@@ -68,14 +72,18 @@ make test                   # unit tests plus the Python CLI/integration suite
 make test-sanitize          # optimized unit tests with Zig runtime safety checks
 make watch FILTER="..."     # rerun unit tests on source changes; Ctrl-C stops
 make preflight              # check installed tools
+make check-zig              # zig ast-check over every Zig source and the manifest
 make lint                   # all lint, lock, inventory and citation checks
 make lint-ci                # workflow shell, action pins and runner semantics
 make check-asset-run        # cross-build and start this host's published asset
 make instructions CHECK=--check   # instruction counts against baseline bands
 ```
 
-`make help` lists all targets. `make fmt` applies `zig fmt` and `ruff format`;
-`make fmt-check` checks formatting without changing files.
+`make help` lists all targets. `make fmt` applies `zig fmt` and `ruff format`,
+and `make fmt-check` checks formatting without changing files. `make check-zig`
+runs the compiler's own `zig ast-check` over each Zig file on its own, which
+reports the errors a build never reaches: `zig build` analyzes only what one of
+its targets uses, and `zig fmt` reads only a file's layout.
 
 ### The gate
 
@@ -83,7 +91,7 @@ make instructions CHECK=--check   # instruction counts against baseline bands
 
 1. `preflight` and `zig-version`.
 2. `check-unreleased`, `check-changelog-history`, `check-readme`, `check-help`, `check-man`.
-3. `fmt-check` and `lint`.
+3. `check-zig`, `fmt-check` and `lint`.
 4. `test`, `test-sanitize`, `check-binary OPT=ReleaseSmall`.
 
 `lint` covers version pins and their self-tests, Python locks, the SPDX generator,
@@ -220,7 +228,8 @@ no consumer-visible effect, explain the exception in the pull request.
 Contributors do not tag or publish. For a release rehearsal:
 
 1. Update `build.zig.zon`, the README's version/install examples and the `.TH`
-   version in `docs/microagent.1`.
+   version and date in `docs/microagent.1`. The date is the release date the
+   changelog heading records, and `check-man` compares the two.
 2. Move Unreleased notes to a dated `## [X.Y.Z]` heading and leave an empty
    `## [Unreleased]` heading. Add the release's compare reference and point
    `[Unreleased]` at the new tag.

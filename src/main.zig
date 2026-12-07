@@ -19,6 +19,7 @@
 //! skill     <- net, chat    named instruction documents and the tool that loads one
 //! mcp       <- tool, net, chat      the MCP servers, over a child's pipes or over HTTP
 //! config    <- mcp, chat    the one config file: the prompt addendum, skills, MCP servers, the tool set
+//! acp       <- mcp, chat    the ACP v1 frames a client sends and the updates an agent sends back
 //! stream    <- chat         folding one provider frame into the response
 //! conversation <- skill, net, chat  the system prompt, the message array and its compaction
 //! clispec   <- net, chat    the CLI Spec document, -o, and the JSON error envelope
@@ -41,6 +42,20 @@
 //! writable root on a different schedule than the sandbox resolves roots, so
 //! `main` creates it through `session.ensureDir` first and `sandbox` never
 //! imports the store.
+//!
+//! The three arrows that are not obvious from a file name: `sandbox` sits over
+//! `session` because the session directory is a writable root the store creates
+//! on a different schedule than the sandbox resolves them, and the mode that
+//! directory is created with belongs to the store rather than to the sandbox;
+//! `mcp` sits over `tool` because an MCP server's answer is a tool result under
+//! the same cap and the same note; and `conversation` sits over `skill` because
+//! the system prompt names the skills this run found.
+//!
+//! `acp` is the protocol boundary alone: the wire shapes a client's frames are
+//! read into and an agent's updates are written from, so it is tested with
+//! neither a provider nor a child process. The loop that answers one of its
+//! prompts needs the model, the tools and the MCP servers, so it lives here,
+//! `runAcp` below, rather than in that module.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -208,7 +223,7 @@ const max_error_body_bytes: usize = 16 * 1024;
 
 const tools_json =
     \\[
-    \\{"type":"function","function":{"name":"bash","description":"Run a POSIX sh (`/bin/sh -c`) command in the current directory, which is where every call starts: no shell and no `cd` carries over, so do not prefix one. The name is `bash` and the shell is not: write POSIX sh, since bash-only syntax (`[[ ]]`, arrays, `local`, `$'...'`, process substitution) fails on every platform this runs on.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds, default 120000, at most 600000"}},"required":["command"]}}},
+    \\{"type":"function","function":{"name":"bash","description":"Run a POSIX sh (`/bin/sh -c`) command in the current directory, which is where every call starts: no shell and no `cd` carries over, so do not prefix one. The name is `bash` and the shell is not: `/bin/sh` is bash on macOS, which takes `[[ ]]`, arrays, `local` and `$'...'`, and dash or busybox ash on Linux, which does not, so bash-only syntax passes on one host this runs on and fails on the next; write POSIX sh.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds, default 120000, at most 600000"}},"required":["command"]}}},
     \\{"type":"function","function":{"name":"read","description":"Read a file as text. Refuses credentials files (.env, private keys, keystores, anything under .secrets or .ssh).","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File to read"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"Max lines"}},"required":["path"]}}},
     \\{"type":"function","function":{"name":"write","description":"Create or overwrite a file, creating parent directories. Refuses credentials files, as `read` does.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File to create or overwrite"},"content":{"type":"string","description":"The whole text the file is left holding, up to 64 MB"}},"required":["path","content"]}}},
     \\{"type":"function","function":{"name":"edit","description":"Replace an exact string in a file. old_string must occur once unless replace_all is set; new_string must not contain old_string. Refuses credentials files.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"old_string":{"type":"string","description":"Text to find, matched exactly and not as a pattern"},"new_string":{"type":"string","description":"Text that replaces it"},"replace_all":{"type":"boolean","description":"Replace every occurrence rather than refusing an ambiguous match"}},"required":["path","old_string","new_string"]}}},
@@ -271,6 +286,8 @@ const Options = struct {
     /// Every model an ACP session may switch to, `model` among them; empty
     /// for `model` alone.
     models: []const []const u8 = &.{},
+    model_limits: []const config_mod.ModelLimits = &.{},
+    context_window: ?u32 = null,
     /// The OpenAI-compatible endpoint. Empty until the config file, the
     /// environment or the command line names one, and a run with none is
     /// refused rather than sent to an endpoint nobody chose.
@@ -283,6 +300,7 @@ const Options = struct {
     max_turns: usize = max_turns_default,
     /// Sent as `max_tokens`, the ceiling on one response's generated tokens.
     max_tokens: u32 = default_max_tokens,
+    max_tokens_from_env: bool = false,
     /// Seconds connection setup or a request write/read may block.
     stall_timeout_s: u32 = default_stall_timeout_s,
     /// Passed to the provider as `reasoning.effort`. Unset by default: on a
@@ -296,6 +314,17 @@ const Options = struct {
     /// it can say what it asked for, and 0 is the one setting under which two
     /// runs of the same conversation and the same model answer alike.
     temperature: ?f64 = null,
+    /// The TTL a Claude request's cache markers ask for (`cacheTtl`); null
+    /// sends none.
+    prompt_cache: ?config_mod.CacheTtl = .@"1h",
+    /// Which of the cache markers this request still carries, lowered one step
+    /// per HTTP 400 (`shedOptional`).
+    cache_markers: Markers = .both,
+    /// Attempts at a request refused with HTTP 429, and the Fibonacci step of
+    /// the waits between them (`retryWaitMs`); config `rate_limit_attempts`
+    /// and `rate_limit_backoff_ms`.
+    rate_limit_attempts: u32 = 16,
+    rate_limit_backoff_ms: u32 = 1000,
     /// Stop starting turns once this much time has passed on the monotonic
     /// clock, so a run ends deliberately inside a caller's per-review timeout
     /// instead of being killed in the middle of one. A clock step inside the
@@ -583,7 +612,12 @@ fn runMain(init: std.process.Init) !u8 {
             clispec.writeSchema(io, init.arena.allocator(), filter) catch |err| switch (err) {
                 error.NoMatch => return usageError(io, "schema has no command '{s}'", .{clip(filter)}),
                 else => {
-                    net.writeErr(io, "microagent: could not write the schema\n");
+                    // The cause is the one thing an operator can act on: a
+                    // closed stdout and an out-of-memory are the same sentence
+                    // without it, and the envelope keeps its own wording so a
+                    // reader of the structured error sees one kind and not
+                    // two.
+                    net.note(io, init.arena.allocator(), "microagent: could not write the schema ({s})\n", .{@errorName(err)});
                     if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write the schema", "");
                     return 1;
                 },
@@ -675,7 +709,7 @@ fn runMain(init: std.process.Init) !u8 {
     reasoningEffortFromEnv(init.environ_map, "MICROAGENT_REASONING_EFFORT", &opts.reasoning_effort, &env_problem);
     temperatureFromEnv(init.environ_map, "MICROAGENT_TEMPERATURE", &opts.temperature, &env_problem);
     ceilingFromEnv(usize, init.environ_map, "MICROAGENT_MAX_TURNS", .max_turns, &opts.max_turns, &env_problem);
-    ceilingFromEnv(u32, init.environ_map, "MICROAGENT_MAX_TOKENS", .max_tokens, &opts.max_tokens, &env_problem);
+    readMaxTokens(init.environ_map, &opts, &env_problem);
     ceilingFromEnv(u32, init.environ_map, "MICROAGENT_STALL_TIMEOUT", .stall_timeout, &opts.stall_timeout_s, &env_problem);
     opts.ca_bundle = net.caBundlePath(init.environ_map);
     optionalCeilingFromEnv(init.environ_map, "MICROAGENT_BUDGET_SECONDS", .budget, &opts.budget_s, &env_problem);
@@ -694,7 +728,7 @@ fn runMain(init: std.process.Init) !u8 {
     const arena = init.arena.allocator();
     const loaded = loadConfig(io, init, arena, opts.config);
     if (namedConfigError(loaded)) |msg| return configError(io, "{s}", .{msg});
-    if (toolConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
+    if (runConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
     // The file is the weakest of the three sources, so it answers only where
     // neither the flag nor a variable did.
     try applyModels(io, arena, &opts, opts.from_flag.contains(.model) or env_model != null, loaded);
@@ -714,15 +748,15 @@ fn runMain(init: std.process.Init) !u8 {
     opts.api_key = key.value;
     // The message names every source a key may come from, because the one the
     // user wrote is the one they are looking at.
-    if (opts.api_key.len == 0) return configError(io, "no API key: pass --api-key, set {s}, or set api_key in the config file", .{key_var});
+    if (opts.api_key.len == 0) return configErrorHint(io, api_key_hint, "no API key: pass --api-key, set {s}, or set api_key in the config file", .{key_var});
     // The key is written into an `Authorization` header line, so a byte below
     // 0x20 or DEL ends that line and everything after it is a header of the
     // caller's own making. A file edited by hand or an `export` fed a stray
     // newline is the ordinary way one arrives, and the rule is the one a remote
     // MCP key is already held to.
     if (net.hasHeaderControlBytes(opts.api_key))
-        return configError(io, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
-    if (opts.base_url.len == 0) return configError(io, "no base url: pass {s}, set {s}, or set base_url in the config file", .{ base_url_flag, base_url_var });
+        return configErrorHint(io, api_key_hint, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
+    if (opts.base_url.len == 0) return configErrorHint(io, base_url_hint, "no base url: pass {s}, set {s}, or set base_url in the config file", .{ base_url_flag, base_url_var });
     // Refused as a url before it is refused as a leak, because that is what it
     // is: a caller who left the scheme off is told their key was about to go
     // out in the clear, which is a security warning about a value that never
@@ -730,14 +764,14 @@ fn runMain(init: std.process.Init) !u8 {
     // and the temperature name theirs, so an operator is sent to the variable
     // or the config key they wrote rather than to a flag the command line never
     // carried.
-    if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configError(io, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url_source });
+    if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url_source });
     // The url is written into the request line as parsed, so a control byte in
     // one ends that line and everything after it is a request line of the
     // caller's own making. The key is held to the same rule above.
     if (net.hasHeaderControlBytes(opts.base_url))
-        return configError(io, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url_source});
+        return configErrorHint(io, base_url_hint, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url_source});
     if (!net.urlCarriesKey(opts.base_url))
-        return configError(io, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
+        return configErrorHint(io, base_url_hint, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
     if (net.hasIpLiteralHost(opts.base_url))
         return configError(io, "{s} from {s} names its host as an IP literal in brackets, which this http client cannot dial; use a host name instead (localhost reaches the same loopback gateway)", .{ clip(displayUrl(arena, opts.base_url)), base_url_source });
 
@@ -751,6 +785,9 @@ fn runMain(init: std.process.Init) !u8 {
     defer msgs.deinit(gpa);
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
+    opts.prompt_cache = loaded.prompt_cache;
+    opts.rate_limit_attempts = loaded.rate_limit_attempts;
+    opts.rate_limit_backoff_ms = loaded.rate_limit_backoff_ms;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
@@ -1133,6 +1170,36 @@ test "the repository instructions are followed to the cap, not dropped past it" 
     // Turned off by an empty value, and a named path that is not there.
     try std.testing.expectEqual(@as(?[]const u8, null), readAgentsFile(io, arena, tmp.dir, "", true));
     try std.testing.expectEqual(@as(?[]const u8, null), readAgentsFile(io, arena, tmp.dir, "none.md", true));
+
+    // An editor on Windows writes a byte order mark ahead of the text, and it
+    // belongs to no value: the block the prompt carries has to open on the
+    // first word the file spells, not on a character nothing renders. The
+    // other readers of an operator's text file already strip it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "marked.md", .data = chat_mod.bom ++ "house rules\n" });
+    try std.testing.expectEqualStrings("house rules\n", readAgentsFile(io, arena, tmp.dir, "marked.md", true).?);
+    // A file at the cap is a file that fits, whether or not it opens with the
+    // mark: the cap is on the text and not on the encoding of it.
+    var marked: std.ArrayList(u8) = .empty;
+    defer marked.deinit(arena);
+    try marked.appendSlice(arena, chat_mod.bom);
+    try marked.appendNTimes(arena, 'm', max_agents_bytes - chat_mod.bom.len);
+    try tmp.dir.writeFile(io, .{ .sub_path = "marked-at-cap.md", .data = marked.items });
+    const at_cap = readAgentsFile(io, arena, tmp.dir, "marked-at-cap.md", true).?;
+    try std.testing.expectEqual(@as(usize, max_agents_bytes - chat_mod.bom.len), at_cap.len);
+    try std.testing.expect(std.mem.allEqual(u8, at_cap, 'm'));
+    // Past the cap, the whole-character cut still holds and the mark is
+    // stripped from the answer rather than from the size the cap measures: the
+    // byte the cap lands inside is dropped with the character it starts.
+    marked.clearRetainingCapacity();
+    try marked.appendSlice(arena, chat_mod.bom);
+    try marked.appendNTimes(arena, 'n', max_agents_bytes - 1 - chat_mod.bom.len);
+    try marked.appendSlice(arena, "\u{65e5}");
+    try tmp.dir.writeFile(io, .{ .sub_path = "marked-big.md", .data = marked.items });
+    const marked_big = readAgentsFile(io, arena, tmp.dir, "marked-big.md", true).?;
+    try std.testing.expect(std.unicode.utf8ValidateSlice(marked_big));
+    try std.testing.expect(!std.mem.startsWith(u8, marked_big, chat_mod.bom));
+    try std.testing.expect(std.mem.allEqual(u8, marked_big, 'n'));
+    try std.testing.expectEqual(@as(usize, max_agents_bytes - 1 - chat_mod.bom.len), marked_big.len);
 }
 
 /// The system prompt: one string built from the built-in prompt, the working
@@ -1177,6 +1244,24 @@ fn systemText(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, cw
     return text.items;
 }
 
+fn runConfigError(arena: std.mem.Allocator, loaded: LoadedConfig) ?[]const u8 {
+    if (loaded.sandbox_problem) |problem| {
+        const path = chat_mod.safeTextAll(arena, loaded.source orelse "");
+        const key = chat_mod.safeText(arena, problem.key, net.quoted_value_bytes);
+        return switch (problem.kind) {
+            .unknown_key => arena.print("config {s}: [sandbox] has no key '{s}'; it takes enabled and writable, and a sandbox the run cannot honor does not start", .{ path, key }) catch "config: a [sandbox] key is not one this file has",
+            .duplicate_table => arena.print("config {s}: {s} is declared twice, and one table decides how the run is confined; remove one", .{ path, key }) catch "config: the [sandbox] table is declared twice",
+            else => arena.print("config {s}: {s} in [sandbox] is not a value this key takes (enabled is true or false, writable is a list of directories), and a sandbox the run cannot honor does not start", .{ path, key }) catch "config: a [sandbox] value is not usable",
+        };
+    }
+    if (loaded.model_limits_problem) |problem| {
+        const path = chat_mod.safeTextAll(arena, loaded.source orelse "");
+        const name = chat_mod.safeText(arena, problem, net.quoted_value_bytes);
+        return arena.print("config {s}: invalid or duplicate model_limits entry for '{s}'; use one table per model with positive integer limits and max_tokens below context_window", .{ path, name }) catch "config: invalid model_limits";
+    }
+    return toolConfigError(arena, loaded);
+}
+
 /// The reason the config makes this run unable to start, or null. A tool
 /// table the run cannot honor stops it: a misspelled name that left the tool
 /// on, or a value that left an option at its default, is a run configured
@@ -1190,6 +1275,7 @@ fn toolConfigError(arena: std.mem.Allocator, loaded: LoadedConfig) ?[]const u8 {
         return switch (problem.kind) {
             .unknown_tool => arena.print("config {s}: [tools.{s}] is not a tool; the tools are {s}", .{ path, name, config_mod.tool_names }) catch "config: a [tools] table names no tool",
             .bad_value => arena.print("config {s}: {s} in [tools.{s}] is not a value this key takes", .{ path, key, name }) catch "config: a [tools] value is not usable",
+            .duplicate_table => arena.print("config {s}: [tools.{s}] is declared twice, and one table says what that tool does; remove one", .{ path, name }) catch "config: a [tools] table is declared twice",
         };
     }
     if (loaded.disabled_tools.count() == chat_mod.tools().len)
@@ -1375,13 +1461,13 @@ const help_text =
     \\  microagent --print "$(cat task.txt)"
     \\  microagent -- "explain why -Werror is failing in src/net.zig"
     \\
-    \\exit status: 0 the run finished, 1 the run failed, 2 the command line was
-    \\wrong, 3 the run stopped without an answer (--max-turns, --max-spend-tokens,
-    \\or a budget that ran out, or a last response that carried no text, was cut
-    \\at --max-tokens or the response byte ceiling, or the provider stopped
-    \\generating it) so the answer on
-    \\stdout is a prefix of the work rather than an answer, 130 interrupted
-    \\(Ctrl+C or kill), which takes the tool subprocess with it.
+    \\exit status: 0 the run finished, 1 the run failed, 2 the command line or the
+    \\configuration was wrong, 3 the run stopped without an answer (--max-turns,
+    \\--max-spend-tokens, or a budget that ran out, or a last response that
+    \\carried no text, was cut at --max-tokens or the response byte ceiling, or
+    \\the provider stopped generating it) so the answer on stdout is a prefix of
+    \\the work rather than an answer, 130 interrupted (Ctrl+C or kill), which
+    \\takes the tool subprocess with it.
     \\
     \\output: stdout carries the model's text and one JSON line per response,
     \\{"type":"usage","usage":{...}}, and nothing else. stderr carries the tool
@@ -1426,9 +1512,15 @@ const help_text =
     \\
 ;
 
+/// The hint every error envelope carries unless the call site has a more
+/// useful one for the value it names.
+const help_hint = "microagent --help";
+const api_key_hint = "the API key is --api-key, MICROAGENT_API_KEY, or api_key in the config file";
+const base_url_hint = "the base url is --base-url, MICROAGENT_BASE_URL, or base_url in the config file";
+
 /// Exit 2 with the argument error and a help pointer on stderr.
 fn usageError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
-    die(io, "bad arguments", fmt, args);
+    die(io, "bad arguments", help_hint, fmt, args);
 }
 
 /// A configuration value the program cannot use, whether it arrived on a flag
@@ -1436,22 +1528,20 @@ fn usageError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
 /// argument, but the message names the value and the file or variable it came
 /// from, because a bad env var is otherwise invisible at the call site.
 fn configError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
-    die(io, "bad configuration", fmt, args);
+    die(io, "bad configuration", help_hint, fmt, args);
 }
 
-fn die(io: Io, comptime fallback: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
+/// A configuration error whose envelope can point at the flag, variable or
+/// config key that holds the value, rather than at the usage text for the
+/// whole program.
+fn configErrorHint(io: Io, hint: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
+    die(io, "bad configuration", hint, fmt, args);
+}
+
+fn die(io: Io, comptime fallback: []const u8, hint: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
     if (clispec.jsonMode()) {
         const detail = std.heap.page_allocator.print(fmt, args) catch fallback;
         const kind = if (comptime std.mem.eql(u8, fallback, "bad configuration")) "config" else "usage";
-        // A config error's remedy is in its message -- the file it could not
-        // read, the value it could not use -- so it carries no hint. The one
-        // hint this line used to give named the API key for every config
-        // failure, which on a missing file sent the reader to a credential
-        // when the path was the fault.
-        const hint = if (comptime std.mem.eql(u8, fallback, "bad configuration"))
-            ""
-        else
-            "microagent --help";
         clispec.writeError(io, kind, detail, hint);
         std.process.exit(2);
     }
@@ -1680,8 +1770,16 @@ test "the help text states the default paths the run builds" {
 /// trim for themselves at the point of parsing, and `githubBearer` trims for
 /// the same reason; this makes the environment itself the one place the
 /// whitespace is removed.
+///
+/// Whitespace here is `net.trimEnvValue`'s: the ASCII set plus the Unicode
+/// spaces a copied value carries. A key pasted out of a page ends in NO-BREAK
+/// SPACE more often than in a space, and `hasHeaderControlBytes` cannot refuse
+/// it -- it is not a control, it renders as nothing, and the header goes out
+/// with `C2 A0` in the key, so every request is refused with the key looking
+/// right on screen. That is the same failure as the newline above, arriving one
+/// character set over.
 fn envValue(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
-    const v = std.mem.trim(u8, env.get(name) orelse return null, net.env_surrounding);
+    const v = net.trimEnvValue(env.get(name) orelse return null);
     return if (v.len == 0) null else v;
 }
 
@@ -1717,7 +1815,7 @@ const reasoning_effort_names = std.fmt.comptimePrint("{s}, {s}, {s}, {s}, {s}, {
 /// value read from a variable is reported against the variable rather than
 /// against a flag the command line never carried.
 fn reasoningEffort(buf: []u8, from: []const u8, value: []const u8, out: *?[]const u8) ?[]const u8 {
-    const v = std.mem.trim(u8, value, net.env_surrounding);
+    const v = net.trimEnvValue(value);
     for (reasoning_efforts) |level| if (std.mem.eql(u8, v, level)) {
         out.* = v;
         return null;
@@ -1788,7 +1886,7 @@ fn temperatureFromEnv(
 /// number is written through `out` and a bad value is a message, for the same
 /// reason `reasoningEffort` returns one.
 fn ceiling(comptime T: type, buf: []u8, from: []const u8, value: []const u8, out: *T) ?[]const u8 {
-    const n = std.fmt.parseInt(T, std.mem.trim(u8, value, net.env_surrounding), 10) catch
+    const n = std.fmt.parseInt(T, net.trimEnvValue(value), 10) catch
         return std.mem.print(buf, "{s} must be a number, got '{s}'", .{ from, clip(value) }) catch
             "must be a number";
     if (n == 0) return std.mem.print(buf, "{s} must be at least 1", .{from}) catch
@@ -1829,6 +1927,15 @@ fn ceilingFromEnv(
     const v = envValue(env, name) orelse return;
     if (ceiling(T, &.{}, name, v, out) != null) {
         if (problem.* == null) problem.* = .{ .option = option, .name = name, .value = v };
+    }
+}
+
+fn readMaxTokens(env: *const std.process.Environ.Map, opts: *Options, problem: *?EnvProblem) void {
+    var value: u32 = 0;
+    ceilingFromEnv(u32, env, "MICROAGENT_MAX_TOKENS", .max_tokens, &value, problem);
+    if (value != 0) {
+        opts.max_tokens = value;
+        opts.max_tokens_from_env = true;
     }
 }
 
@@ -2400,6 +2507,18 @@ test "a key carrying a control character is refused, from every source" {
     // A key that is only whitespace-bearing in the ordinary sense is a key.
     const clean = resolveKey(&bare, "sk-a key", "");
     try std.testing.expect(!net.hasHeaderControlBytes(clean.value));
+
+    // A key copied out of a page ends in NO-BREAK SPACE more often than in a
+    // space, and that one is not a control: `hasHeaderControlBytes` accepts it,
+    // it renders as nothing, and the header went out with `C2 A0` in the key,
+    // so every request was refused with the key looking right on screen. The
+    // trim is the one place that can catch it, because the value is otherwise a
+    // key this run has no reason to refuse.
+    try env.put(key_var, "sk-a-key\u{00a0}");
+    const copied = resolveKey(&env, "", "");
+    try std.testing.expectEqualStrings(key_var, copied.source);
+    try std.testing.expectEqualStrings("sk-a-key", copied.value);
+    try std.testing.expect(std.mem.indexOfScalar(u8, copied.value, 0xa0) == null);
 }
 
 /// Every environment variable the program reads, which is what a user has to
@@ -2514,12 +2633,17 @@ const LoadedConfig = struct {
     /// The provider settings the file named, empty when it named none.
     model: []const u8,
     models: []const []const u8,
+    model_limits: []const config_mod.ModelLimits,
+    model_limits_problem: ?[]const u8,
     discover_models: bool,
     base_url: []const u8,
     api_key: []const u8,
     reasoning_effort: []const u8,
     headers: []const [2][]const u8,
     impersonate: config_mod.Impersonate,
+    prompt_cache: ?config_mod.CacheTtl,
+    rate_limit_attempts: u32,
+    rate_limit_backoff_ms: u32,
     /// The skill directories the config file named, or null when it named
     /// none, which is how the caller tells "use the default root" from "the
     /// file turned skills off".
@@ -2532,6 +2656,10 @@ const LoadedConfig = struct {
     disabled_tools: std.EnumSet(chat_mod.Tool),
     /// The `[tools.*]` mistake the run stops on, if there is one.
     tool_problem: ?config_mod.ToolProblem,
+    /// The `[sandbox]` mistake the run stops on, if there is one: the table
+    /// states how the run is confined, so a line in it this reader could not
+    /// use is a run that would be unconfined while the file says otherwise.
+    sandbox_problem: ?config_mod.Problem,
     /// Sandbox settings to confine filesystem writes.
     sandbox: config_mod.Sandbox,
     source: ?[]const u8,
@@ -2550,17 +2678,23 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .agents_files = parsed.agents_files,
         .model = parsed.model,
         .models = parsed.models,
+        .model_limits = parsed.model_limits,
+        .model_limits_problem = parsed.model_limits_problem,
         .discover_models = parsed.discover_models,
         .base_url = parsed.base_url,
         .api_key = parsed.api_key,
         .reasoning_effort = parsed.reasoning_effort,
         .headers = parsed.headers,
         .impersonate = parsed.impersonate,
+        .prompt_cache = parsed.prompt_cache,
+        .rate_limit_attempts = parsed.rate_limit_attempts,
+        .rate_limit_backoff_ms = parsed.rate_limit_backoff_ms,
         .skills = parsed.skills,
         .mcp = parsed.mcp,
         .deny_commands = parsed.deny_commands,
         .disabled_tools = parsed.disabled_tools,
         .tool_problem = parsed.tool_problem,
+        .sandbox_problem = parsed.sandbox_problem,
         .sandbox = parsed.sandbox,
         .source = source,
         .read_error = null,
@@ -2596,6 +2730,18 @@ fn applyModels(io: Io, arena: std.mem.Allocator, opts: *Options, from_operator: 
         error.OutOfMemory => return error.OutOfMemory,
         error.ModelNotListed => configError(io, "config key model '{s}' is not one of the config key models", .{chat_mod.safeText(arena, loaded.model, net.quoted_value_bytes)}),
     };
+    opts.model_limits = loaded.model_limits;
+    selectModel(opts, opts.model);
+}
+
+fn selectModel(opts: *Options, model: []const u8) void {
+    opts.model = model;
+    const limits = for (opts.model_limits) |limits| {
+        if (std.mem.eql(u8, limits.model, model)) break limits;
+    } else config_mod.ModelLimits{ .model = model };
+    opts.context_window = limits.context_window;
+    if (!opts.from_flag.contains(.max_tokens) and !opts.max_tokens_from_env)
+        opts.max_tokens = limits.max_tokens orelse default_max_tokens;
 }
 
 test "the run's model and the list a client may switch among" {
@@ -2774,6 +2920,119 @@ test "a provider's model list is read for valid ids, once each, sorted" {
     @memset(long_id, 'x');
     const long = try arena.print("{{\"data\":[{{\"id\":\"{s}\"}}]}}", .{long_id});
     try std.testing.expectEqual(@as(usize, 0), (try parseModelIds(arena, long)).len);
+}
+
+// The `GET /models` answer is a JSON document written by whatever endpoint the
+// base url names, and it is the one provider body parsed outside the stream
+// this run folds a turn from: the ids it carries become the model selector an
+// ACP client chooses among. The two things it has to keep doing are the unit
+// test above, so this harness holds the fuzzer's bytes to the property rather
+// than to the examples: an answer this reader accepts names at most the cap,
+// once each, in a spelling a request can carry, and every id survives the
+// escaper the selector is written with. The corpus is the shapes such an
+// endpoint really sends and the ones that walk the edges of the reader: an
+// empty list, a list with metadata beside the id, a repeat, ids out of order,
+// each way an entry can fail to name a model, a top level that is not the
+// object the schema promises, a document cut mid-token, bytes that are not
+// text, the depth the scan bounds, a name at the byte cap and one past it, and
+// an answer with more entries than the selector takes, all naming one model.
+// `std.testing.fuzz` runs this corpus on every `zig build test`, and through
+// the fuzzer's mutations when the test binary is built in fuzz mode.
+const model_list_corpus = [_][]const u8{
+    "",
+    " ",
+    "null",
+    "[]",
+    "{}",
+    "{\"data\":[]}",
+    "{\"object\":\"list\",\"data\":[]}",
+    "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o\",\"object\":\"model\",\"created\":1,\"owned_by\":\"openai\"}]}",
+    "{\"data\":[{\"id\":\"z\"},{\"id\":\"a\"},{\"id\":\"m\"}]}",
+    "{\"data\":[{\"id\":\"a/b\"},{\"id\":\"a/b\"},{\"id\":\"a/b\"}]}",
+    "{\"data\":[{\"id\":\"\"}]}",
+    "{\"data\":[{\"id\":\" \"}]}",
+    "{\"data\":[{\"id\":7}]}",
+    "{\"data\":[{\"id\":null}]}",
+    "{\"data\":[{\"id\":true}]}",
+    "{\"data\":[{\"id\":[\"a\"]}]}",
+    "{\"data\":[{\"id\":{\"name\":\"a\"}}]}",
+    "{\"data\":[{\"id\":\"has space\"},{\"id\":\"tab\\there\"},{\"id\":\"new\\nline\"}]}",
+    "{\"data\":[{\"id\":\"nvidia/nemotron:free\"},{\"id\":\"grok/grok-4.7\"}]}",
+    "{\"data\":[{\"id\":\"caf\\u00e9\"},{\"id\":\"\\ud83d\\ude80\"}]}",
+    "{\"data\":[{\"id\":\"a\\u0000b\"}]}",
+    "{\"data\":[\"bare\",7,null,[],{}]}",
+    "{\"data\":[{\"name\":\"no id\"},{\"id\":\"only-id\"}]}",
+    "{\"data\":{\"id\":\"not an array\"}}",
+    "{\"data\":[{\"id\":\"a\"}],\"data\":[{\"id\":\"b\"}]}",
+    "{\"id\":\"a\"}",
+    "{\"data\":",
+    "{\"data\":[",
+    "{\"data\":[{\"id\":\"cut",
+    "{\"data\":[{\"id\":\"a\"}]",
+    "not json",
+    "\xff\xfe\x00",
+    "{\"data\":[{\"id\":\"a\"}]}\x00",
+    &chat_mod.repeat(max_models_json_depth + 2, "[").*,
+    "{\"data\":[" ++ chat_mod.repeat(max_models_json_depth + 2, "[").*,
+    "{\"data\":[{\"id\":\"" ++ chat_mod.repeat(max_model_id_bytes, "x").* ++ "\"}]}",
+    "{\"data\":[{\"id\":\"" ++ chat_mod.repeat(max_model_id_bytes + 1, "x").* ++ "\"}]}",
+    chat_mod.repeat(max_discovered_models + 8, "{\"id\":\"m\"},").* ++ "{}]}",
+};
+
+test "a fuzzed model list offers only ids a request can carry, once each" {
+    try std.testing.fuzz({}, fuzzModelList, .{ .corpus = &model_list_corpus });
+
+    // The corpus has to reach an accepted list, or every property above is held
+    // against nothing: one answer names two models, and the order they come
+    // back in is the selector's.
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const ids = try parseModelIds(state.allocator(), "{\"data\":[{\"id\":\"b\"},{\"id\":\"a\"}]}");
+    try std.testing.expectEqual(@as(usize, 2), ids.len);
+}
+
+fn fuzzModelList(_: void, smith: *std.testing.Smith) !void {
+    const gpa = std.testing.allocator;
+    var scratch: [8 * 1024]u8 = undefined;
+    const body: []const u8 = if (smith.in) |seed| seed else scratch[0..smith.slice(&scratch)];
+
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // An answer this reader refuses is the case discovery already has a path
+    // for: the configured list stands and the run says the answer was not one.
+    // What the harness holds is the answers it accepts.
+    const ids = parseModelIds(arena, body) catch return;
+
+    // The cap is the selector's, not the answer's: an endpoint naming a
+    // hundred thousand models must not spend the run's memory on names nobody
+    // will choose.
+    try std.testing.expect(ids.len <= max_discovered_models);
+
+    // Every id is one a request can name and is named once. Sorted and
+    // strictly ascending is that same claim, and it is what the selector is
+    // built from, so a repeat left in the list would offer one model twice.
+    var previous: ?[]const u8 = null;
+    for (ids) |id| {
+        try std.testing.expect(validModelId(id));
+        try std.testing.expect(std.unicode.utf8ValidateSlice(id));
+        for (id) |c| try std.testing.expect(c > ' ' and c <= '~');
+        if (previous) |p| try std.testing.expect(std.mem.lessThan(u8, p, id));
+        previous = id;
+    }
+
+    // A discovered id reaches an ACP client as a JSON string in the model
+    // list, so it goes through the request body's own escaper and has to come
+    // back as itself. A writer and a reader that disagree about one id is a
+    // selector naming a model no turn can ask for.
+    for (ids) |id| {
+        var quoted: std.Io.Writer.Allocating = .init(arena);
+        try chat_mod.writeJsonString(&quoted.writer, id);
+        const read = std.json.parseFromSliceLeaky(std.json.Value, arena, quoted.written(), .{}) catch return error.TestUnexpectedResult;
+        if (read != .string) return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(id, read.string);
+    }
 }
 
 /// The list an ACP session may switch among once discovery answered: the
@@ -2991,11 +3250,12 @@ fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: 
         // headroom is what makes the ceiling the size a file may be.
         const text = std.Io.Dir.cwd().readFileAlloc(io, p, arena, .limited(max_config_bytes + 1)) catch |err| blk: {
             // The default path with nothing at it is a first run, and a first
-            // run gets the template: the commented file the repository ships,
-            // written where the next edit will find it. A path somebody named
-            // is never created for them, and a file that is there is never
-            // touched.
-            if (err == error.FileNotFound and !source.named) _ = writeDefaultConfig(io, arena, source);
+            // run gets the template: the file the repository ships, written
+            // where the next edit will find it. A path somebody named is never
+            // created for them, and a file that is there is never touched.
+            if (err == error.FileNotFound and !source.named and writeDefaultConfig(io, arena, source)) {
+                break :blk config_template;
+            }
             if (source.named) {
                 read_error = arena.print("config {s}: {s}; the file named for this run could not be read, so it is not started on the built-in defaults (fix the path or its permissions, or name no file to use the defaults)", .{ configPathText(arena, source), @errorName(err) }) catch "config could not be read; the run was not started on the built-in defaults";
             } else if (configReadWorthReporting(source.named, err))
@@ -3165,6 +3425,7 @@ fn reportConfigProblem(io: Io, arena: std.mem.Allocator, source: ConfigSource, p
             net.note(io, arena, "microagent: config {s}: '{s}' belongs to a remote preset table, and the tool table [tools.{s}] takes no other key; keeping the default\n", .{ configPathText(arena, source), key, chat_mod.safeText(arena, problem.where, net.quoted_value_bytes) }),
         .bad_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' has no command and no url, so it is skipped\n", .{ configPathText(arena, source), key }),
         .bad_server_name => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' is skipped; the name takes letters, digits, dash and underscore and no '__', because it is half of every mcp__<server>__<tool> the model is offered\n", .{ configPathText(arena, source), key }),
+        .duplicate_table => net.note(io, arena, "microagent: config {s}: the table {s} is declared twice, and the last one is the one in force; remove one\n", .{ configPathText(arena, source), key }),
         .mixed_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' names both a command and a url, or an option only the other form takes, so it is skipped; a table is a command server or a url server, and api_key_env, api_key_header and timeout belong to a url server alone\n", .{ configPathText(arena, source), key }),
         .bad_url => net.note(io, arena, "microagent: config {s}: the url of the MCP server '{s}' is not one this run will POST to, so it is skipped; use https, or http on this machine, with no userinfo in the url\n", .{ configPathText(arena, source), key }),
         .unusable_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' carries a value this run cannot use, so it is skipped rather than started without it\n", .{ configPathText(arena, source), key }),
@@ -3217,7 +3478,7 @@ fn traceConfig(
     net.note(io, arena,
         \\[mdebug] model={s} base_url={s}
         \\[mdebug] max_turns={d} max_tokens={d} budget_s={s} max_spend_tokens={s} reasoning_effort={s} temperature={s}
-        \\[mdebug] ca_bundle={s} session_dir={s}
+        \\[mdebug] context_window={s} ca_bundle={s} session_dir={s}
         \\[mdebug] config={s} system_prompt_extra_bytes={d}
         \\[mdebug] skills={d} skill_roots={s}
         \\[mdebug] mcp_servers={d} mcp_tools={d}
@@ -3233,6 +3494,7 @@ fn traceConfig(
         if (opts.max_spend_tokens) |m| arena.print("{d}", .{m}) catch "?" else "unset",
         chat_mod.safeTextAll(arena, opts.reasoning_effort orelse "unset"),
         chat_mod.safeTextAll(arena, if (opts.temperature) |t| arena.print("{d}", .{t}) catch "?" else "unset"),
+        if (opts.context_window) |window| arena.print("{d}", .{window}) catch "?" else "unset",
         chat_mod.safeTextAll(arena, if (opts.ca_bundle.len == 0) "unset" else net.shownPath(env, arena, opts.ca_bundle)),
         chat_mod.safeTextAll(arena, if (opts.session_dir.len == 0) "off" else net.shownPath(env, arena, opts.session_dir)),
         chat_mod.safeTextAll(arena, if (loaded.source) |s| net.shownPath(env, arena, s) else "none"),
@@ -3281,7 +3543,9 @@ fn configReadWorthReporting(named: bool, err: anyerror) bool {
     return named or err != error.FileNotFound;
 }
 
-/// The commented template the release ships, embedded at build time.
+/// The template the release ships, embedded at build time. A first run writes
+/// it to the default path and applies the same bytes, so the run that installs
+/// it and every run after it are configured alike.
 const config_template = build_options.config_template;
 
 /// Writes the config template to the default path, for the first run that found
@@ -3354,7 +3618,7 @@ fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) bo
         net.note(io, arena, "microagent: config {s}: the template was written but its directory could not be flushed ({s}); it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
         return true;
     };
-    net.note(io, arena, "microagent: config {s}: no file there, so the commented template was written; edit it to configure the run\n", .{shown});
+    net.note(io, arena, "microagent: config {s}: no file there, so the template was written and this run is using it; edit it to configure the run\n", .{shown});
     return true;
 }
 
@@ -3379,7 +3643,7 @@ const ConfigSource = struct { path: ?[]const u8, named: bool };
 fn configSource(env: *const std.process.Environ.Map, arena: std.mem.Allocator, config: []const u8) ConfigSource {
     if (config.len > 0) return .{ .path = std.fs.path.resolve(arena, &.{net.expandHome(env, arena, config)}) catch config, .named = true };
     if (env.get("MICROAGENT_CONFIG")) |raw| {
-        const path = std.mem.trim(u8, raw, net.env_surrounding);
+        const path = net.trimEnvValue(raw);
         if (path.len == 0) return .{ .path = null, .named = false };
         return .{ .path = std.fs.path.resolve(arena, &.{net.expandHome(env, arena, path)}) catch path, .named = true };
     }
@@ -4067,13 +4331,48 @@ fn runTurn(
     history: *CallHistory,
     rounds: *usize,
 ) !TurnEnd {
+    var request_opts = opts;
+    var request_prefix = prefix;
+    if (opts.context_window) |window| {
+        // A provider's tokenizer and chat template are unavailable locally.
+        const bytes_per_token = 3;
+        const framing_bytes = prefix.len + body_close.len + if (cacheTtl(ep.refused.apply(opts)) != null) cached_system_extra else 0;
+        const reserved = @min(opts.max_tokens, window / 2);
+        const message_budget = (@as(usize, window - reserved) *| bytes_per_token) -| framing_bytes;
+        if (message_budget < conversation_mod.conversation_soft_limit and msgs.items.len > message_budget) {
+            // The floor is this turn's alone, unlike the 400 KB pass's, which
+            // `run` remembers for the run. That pass may skip a parse it has
+            // already learnt nothing from, because a prompt it then sends too
+            // long only costs bytes. Here the budget is the provider's own
+            // window, so a skipped pass is a request the provider refuses: the
+            // next turn can append a tool result the previous pass never saw,
+            // and the conversation can be over the window while still under a
+            // floor remembered from a shorter one. A pass with nothing to
+            // elide is the price of that, and it is paid only on a run already
+            // sending more than its window holds.
+            var floor: usize = 0;
+            try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, message_budget);
+        }
+        const bytes = framing_bytes +| msgs.items.len;
+        const prompt_estimate = bytes / bytes_per_token + @intFromBool(bytes % bytes_per_token != 0);
+        const available = window -| prompt_estimate;
+        if (available == 0) {
+            net.note(io, arena, "microagent: estimated prompt ({d} tokens) leaves no output room in context_window ({d} tokens)\n", .{ prompt_estimate, window });
+            return .max_tokens;
+        }
+        if (available < opts.max_tokens) {
+            request_opts.max_tokens = @intCast(available);
+            request_prefix = try bodyPrefix(arena, request_opts);
+        }
+    }
+
     // Stamped on `model_clock`, which `elapsedMs` below is read on: the two
     // ends of one duration on one clock, not the difference between origins.
     const asked = Io.Timestamp.now(io, model_clock).nanoseconds;
     // A turn the budget cut off is not a turn: half a tool call's arguments is
     // not a tool call, so nothing of it is appended and the run ends here with
     // the reason already on stderr.
-    var result = streamChat(client, io, gpa, arena, opts, ep, prefix, budget, msgs.items) catch |err| switch (err) {
+    var result = streamChat(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items) catch |err| switch (err) {
         error.Cancelled, error.Canceled => return .cut_off,
         error.BudgetExhausted => {
             session_mod.writeFailure(io, arena, session, session_mod.elapsedMs(io, model_clock, asked), @errorName(err));
@@ -4147,7 +4446,7 @@ fn runTurn(
     // leaves stdout holding the model's words or nothing at all while exit 0
     // says the task finished. The reason is named before the run reports itself
     // unfinished, so a caller sees which of the four it was.
-    if (incompleteAnswer(arena, &result, opts.max_tokens)) |notice| {
+    if (incompleteAnswer(arena, &result, request_opts.max_tokens)) |notice| {
         net.note(io, arena, "microagent: {s}\n", .{notice});
         if (std.mem.eql(u8, result.finish_reason, "content_filter")) return .refusal;
         if (std.mem.eql(u8, result.finish_reason, "length")) return .max_tokens;
@@ -4305,6 +4604,13 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
     // checks one way and the provider reads another. `{d}` spells `0` as `0`,
     // which is a JSON number on every spelling the parser accepts.
     if (opts.temperature) |t| try w.print(",\"temperature\":{d}", .{t});
+    // Automatic caching of the growing conversation, for a provider that reads
+    // a top-level marker (OpenRouter, or a gateway forwarding it to Anthropic's
+    // Messages API).
+    if (cacheTtl(opts)) |ttl| if (opts.cache_markers == .both) {
+        try w.writeAll(",\"cache_control\":");
+        try w.writeAll(cacheControlJson(ttl));
+    };
     try w.writeAll(",\"messages\":");
     return jb.items();
 }
@@ -4312,14 +4618,155 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
 /// The two bytes that close the conversation array and the request object.
 const body_close = "]}";
 
-/// Whether this run sends a request field a provider may not accept:
-/// `reasoning` and `temperature`. Both are optional settings of the operator's
-/// choosing, and one that answers HTTP 400 for either of them is answered for
-/// the whole request, so the turn is sent once more without both rather than
-/// failing a run whose task the model never got to see.
-fn optionalRequestFields(opts: Options) bool {
+/// Claude caches nothing without a marker. The TTL is a body field; no header
+/// is needed.
+fn cacheControlJson(ttl: config_mod.CacheTtl) []const u8 {
+    return switch (ttl) {
+        inline else => |t| "{\"type\":\"ephemeral\",\"ttl\":\"" ++ @tagName(t) ++ "\"}",
+    };
+}
+
+/// The cache markers a request carries, in the order a 400 sheds them: the
+/// top-level one, then the system message's.
+const Markers = enum { none, system, both };
+
+/// The TTL this request's cache markers carry, or null for none: `prompt_cache`
+/// is off, a 400 shed both markers, or the model is not Claude.
+fn cacheTtl(opts: Options) ?config_mod.CacheTtl {
+    if (!namesClaude(opts.model) or opts.cache_markers == .none) return null;
+    return opts.prompt_cache;
+}
+
+/// Whether a segment of `model`, split at `/`, `.` and `:`, starts with
+/// `claude`: `claude-sonnet-5.5`, `anthropic/claude-…`, `bedrock/anthropic.claude-…`
+/// and `vertex_ai/claude-…` do, and a fine-tune named `Qwen3-8B-Claude-Distill`,
+/// served by a template that wants string content, does not.
+fn namesClaude(model: []const u8) bool {
+    var segments = std.mem.tokenizeAny(u8, model, "/.:");
+    while (segments.next()) |segment| {
+        if (std.ascii.startsWithIgnoreCase(segment, "claude")) return true;
+    }
+    return false;
+}
+
+/// The system message's content as a one-element text array with a cache
+/// marker, the only placement every gateway reads (LiteLLM documents no
+/// other). The marker covers the tools and the system prompt, which no turn
+/// changes. Written at send time, so the stored conversation and every other
+/// model's requests stay string-content.
+const cached_system_open = "[{\"type\":\"text\",\"text\":\"";
+fn cachedSystemClose(ttl: config_mod.CacheTtl) []const u8 {
+    return switch (ttl) {
+        inline else => |t| "\",\"cache_control\":" ++ comptime cacheControlJson(t) ++ "}]",
+    };
+}
+/// The bytes the rewrite adds: each piece replaces one quote. Every TTL is
+/// spelled in two characters, so the count is one constant.
+const cached_system_extra = blk: {
+    const close_len = cachedSystemClose(.@"1h").len;
+    for (std.enums.values(config_mod.CacheTtl)) |ttl| std.debug.assert(cachedSystemClose(ttl).len == close_len);
+    break :blk cached_system_open.len - 1 + close_len - 1;
+};
+
+/// The escaped text of the opening system message, `msgs[start..end]`, or null
+/// when the conversation does not open with one.
+const SystemSpan = struct { start: usize, end: usize };
+
+fn systemContentSpan(msgs: []const u8) ?SystemSpan {
+    const head = "[{\"role\":\"system\",\"content\":\"";
+    if (!std.mem.startsWith(u8, msgs, head)) return null;
+    var i = head.len;
+    while (i < msgs.len) : (i += 1) switch (msgs[i]) {
+        '\\' => i += 1,
+        '"' => return .{ .start = head.len, .end = i },
+        else => {},
+    };
+    return null;
+}
+
+/// The conversation as sent: `msgs` itself, or with the system message's
+/// content rewritten by `cached_system_open`/`cachedSystemClose`.
+const WireMessages = struct {
+    msgs: []const u8,
+    span: ?SystemSpan,
+    close: []const u8,
+
+    fn init(msgs: []const u8, ttl: ?config_mod.CacheTtl) WireMessages {
+        const t = ttl orelse return .{ .msgs = msgs, .span = null, .close = "" };
+        return .{ .msgs = msgs, .span = systemContentSpan(msgs), .close = cachedSystemClose(t) };
+    }
+
+    fn len(self: WireMessages) usize {
+        return self.msgs.len + if (self.span != null) cached_system_extra else 0;
+    }
+
+    fn write(self: WireMessages, w: *std.Io.Writer) !void {
+        const s = self.span orelse return w.writeAll(self.msgs);
+        try w.writeAll(self.msgs[0 .. s.start - 1]);
+        try w.writeAll(cached_system_open);
+        try w.writeAll(self.msgs[s.start..s.end]);
+        try w.writeAll(self.close);
+        try w.writeAll(self.msgs[s.end + 1 ..]);
+    }
+};
+
+/// The request to send after an HTTP 400, one step per 400, or null when the
+/// request carries nothing a provider may refuse without the request being
+/// wrong. The cache markers go first, the top-level one before the system
+/// message's: the operator did not ask for them, and a gateway may refuse a
+/// marker, its placement or its TTL. `reasoning` and `temperature`, the
+/// operator's own settings, go only when the request without markers is
+/// refused too. Any of these beats failing a run whose task the model never saw.
+const Shed = struct { opts: Options, fields: []const u8 };
+
+fn shedOptional(opts: Options) ?Shed {
+    var next = opts;
+    if (cacheTtl(opts) != null) {
+        next.cache_markers = if (opts.cache_markers == .both) .system else .none;
+        return .{ .opts = next, .fields = if (opts.cache_markers == .both) "the top-level cache marker" else "the system message's cache marker" };
+    }
+    if (sendsOptionalFields(opts)) {
+        next.reasoning_effort = null;
+        next.temperature = null;
+        return .{ .opts = next, .fields = "the optional request fields" };
+    }
+    return null;
+}
+
+fn sendsOptionalFields(opts: Options) bool {
     return opts.reasoning_effort != null or opts.temperature != null;
 }
+
+/// What a provider has refused so far: the markers it accepts and whether it
+/// refused the optional fields. Lowered only by a request that succeeded after
+/// a 400 (`note`), so later requests skip what is known to fail.
+const Refused = struct {
+    markers: Markers = .both,
+    fields: bool = false,
+
+    /// `opts` without what this provider is known to refuse.
+    fn apply(self: Refused, opts: Options) Options {
+        var next = opts;
+        next.cache_markers = @fromBackingInt(@intCast(@min(@backingInt(opts.cache_markers), @backingInt(self.markers))));
+        if (self.fields) {
+            next.reasoning_effort = null;
+            next.temperature = null;
+        }
+        return next;
+    }
+
+    /// Records what the success of `sent`, after 400s to `first`, proves. A
+    /// success that needed the fields dropped proves nothing about the markers,
+    /// which went first, so only the fields are recorded and the next request
+    /// tries the markers again without them.
+    fn note(self: *Refused, first: Options, sent: Options) void {
+        if (sendsOptionalFields(first) and !sendsOptionalFields(sent)) {
+            self.fields = true;
+        } else if (cacheTtl(first) != null) {
+            self.markers = sent.cache_markers;
+        }
+    }
+};
 
 /// The request body as one buffer, for the callers that need the bytes in hand:
 /// the tests that read a body back, and anything comparing two of them. The
@@ -4327,10 +4774,12 @@ fn optionalRequestFields(opts: Options) bool {
 /// same three parts the stream sends, in the same order.
 fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u8 {
     const prefix = try bodyPrefix(arena, opts);
-    const body = try arena.alloc(u8, prefix.len + messages.len + body_close.len);
-    @memcpy(body[0..prefix.len], prefix);
-    @memcpy(body[prefix.len..][0..messages.len], messages);
-    @memcpy(body[prefix.len + messages.len ..], body_close);
+    const wire = WireMessages.init(messages, cacheTtl(opts));
+    const body = try arena.alloc(u8, prefix.len + wire.len() + body_close.len);
+    var w: std.Io.Writer = .fixed(body);
+    try w.writeAll(prefix);
+    try wire.write(&w);
+    try w.writeAll(body_close);
     return body;
 }
 
@@ -4348,11 +4797,11 @@ fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u
 /// completely sent: without the flag the caller would class that as a
 /// pre-wire failure and re-POST a turn the provider has already generated
 /// and billed.
-fn sendRequest(open: *std.http.Client.Request, chunk: []u8, prefix: []const u8, msgs: []const u8, on_the_wire: *bool) !void {
-    open.transfer_encoding = .{ .content_length = prefix.len + msgs.len + body_close.len };
+fn sendRequest(open: *std.http.Client.Request, chunk: []u8, prefix: []const u8, msgs: WireMessages, on_the_wire: *bool) !void {
+    open.transfer_encoding = .{ .content_length = prefix.len + msgs.len() + body_close.len };
     var bw = try open.sendBodyUnflushed(chunk);
     try bw.writer.writeAll(prefix);
-    try bw.writer.writeAll(msgs);
+    try msgs.write(&bw.writer);
     try bw.writer.writeAll(body_close);
     try bw.end();
     // Everything above wrote into the connection's send buffer; from here the
@@ -4406,6 +4855,10 @@ const Endpoint = struct {
     /// The body's type, the stream accept, the OpenCode session when there is
     /// one, then the config file's `headers`, every turn of the run.
     extra: []const std.http.Header = &.{},
+    /// What this provider refused with HTTP 400, so later turns leave it out.
+    /// Per run in the CLI, per prompt under ACP, where the endpoint is built
+    /// per prompt.
+    refused: *Refused,
 };
 
 fn isOpenCode(arena: std.mem.Allocator, uri: std.Uri) !bool {
@@ -4481,6 +4934,11 @@ fn endpoint(io: Io, arena: std.mem.Allocator, opts: *Options) !Endpoint {
     for (opts.headers) |header| try extra.append(arena, .{ .name = header[0], .value = header[1] });
     return .{
         .uri = uri,
+        .refused = refused: {
+            const refused = try arena.create(Refused);
+            refused.* = .{};
+            break :refused refused;
+        },
         .extra = extra.items,
         // What the notes below name, and what the userinfo a base url may carry
         // never reaches: the run's log is not the place for a password.
@@ -4729,17 +5187,27 @@ fn streamChatOnce(
     // The optional request fields are the ones a provider may refuse without
     // the request being wrong: `reasoning` is ours, not theirs, and NVIDIA's
     // NIM answers a request carrying it with
-    // `400 Validation: Unsupported parameter(s): reasoning`. One retry without
-    // them, on a 400, is the difference between "this provider cannot run the
-    // harness" and a run.
-    var prefix_now = prefix;
+    // `400 Validation: Unsupported parameter(s): reasoning`. Resending without
+    // them, one step per 400 (`shedOptional`), is the difference between "this
+    // provider cannot run the harness" and a run. A request leaves out what the provider already
+    // refused, rather than paying a refused request every turn.
+    const first_opts = ep.refused.apply(opts);
+    var req_opts = first_opts;
+    var prefix_now = if (std.meta.eql(ep.refused.*, Refused{})) prefix else try bodyPrefix(arena, req_opts);
+    // Set when a 400 lowered this request; a 200 after that records what it
+    // proves for the rest of the run.
+    var shed_any = false;
+    var wire = WireMessages.init(msgs, cacheTtl(req_opts));
     // One buffer for the request writer to run through: the body itself is
     // written straight from the prefix and the conversation, so this only ever
     // holds a flush's worth.
     var body_chunk: [64 * 1024]u8 = undefined;
-    var dropped_optional = false;
     var attempt: u32 = 0;
     var response_head_status: std.http.Status = .ok;
+    // Requests a rate limiter refused (429), counted apart from `attempt` so
+    // that a run paced through many 429s keeps its retries for a 5xx or a
+    // dropped connection, and a 429 does not spend theirs.
+    var rate_limited: u32 = 0;
     // A rate limit, or a connection that died before the request was on the
     // wire, is the provider's weather rather than the review's verdict: retry
     // those rather than making gauntlet redo the whole review against a tree
@@ -4770,13 +5238,13 @@ fn streamChatOnce(
         // billed, so the retry has to become the head rule rather than the
         // sending one.
         var body_sent = false;
-        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, &body_chunk, prefix_now, msgs, &body_sent }) catch |err| {
+        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, &body_chunk, prefix_now, wire, &body_sent }) catch |err| {
             const stage: request_stage = if (body_sent) .head else .sending;
             if (worthAnotherAttempt(stage, err) and waitBeforeRetry(io, arena, shown_url, attempt, "sending the request body to", err, budget)) continue;
             if (body_sent) noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
-        if (debugOn()) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + msgs.len + body_close.len});
+        if (debugOn()) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + wire.len() + body_close.len});
 
         var response = withStallTimeout(io, opts.stall_timeout_s, std.http.Client.Request.receiveHead, .{ open, &redirect_buffer }) catch |err| {
             // A clean close before any response headers can be a stale connection.
@@ -4788,55 +5256,54 @@ fn streamChatOnce(
         response_head_status = response.head.status;
         if (debugOn()) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
         if (response.head.status != .ok) {
-            // The one retry the declaration above is for, on the status that
+            // The resends the declaration above is for, on the status that
             // carries the refusal.
-            if (response.head.status == .bad_request and !dropped_optional and optionalRequestFields(opts)) {
-                dropped_optional = true;
+            if (response.head.status == .bad_request) if (shedOptional(req_opts)) |shed| {
                 // The count is the attempt within one request body, so a body
                 // that changed restarts it. Carrying it over spent one of the
                 // three attempts the transient-failure schedule below is
-                // documented to have, and a provider that then answered 429
-                // got one retry where it gets two.
+                // documented to have, and a provider that then answered 503
+                // got one retry where it gets two. The 429 count restarts too.
                 attempt = 0;
-                var plain = opts;
-                plain.reasoning_effort = null;
-                plain.temperature = null;
-                prefix_now = try bodyPrefix(arena, plain);
-                net.note(io, arena, "microagent: {s} refused the optional request fields (HTTP 400); retrying once without them\n", .{shown_url});
+                rate_limited = 0;
+                req_opts = shed.opts;
+                shed_any = true;
+                prefix_now = try bodyPrefix(arena, req_opts);
+                wire = WireMessages.init(msgs, cacheTtl(req_opts));
+                net.note(io, arena, "microagent: {s} answered HTTP 400; retrying without {s}\n", .{ shown_url, shed.fields });
                 continue;
-            }
+            };
             // `retryablePostStatus` rather than `retryableStatus`: the body is
-            // already on the wire by the time a status is in hand, and a 408,
-            // 425 or 429 is the provider answering a request it has accepted.
-            // Sending it again is a second billable completion of the same
-            // turn, so those end the turn.
-            // A 5xx is the server failing before it produced anything, which is
-            // the same shape as an error frame with nothing behind it.
-            if (net.retryablePostStatus(response.head.status) and attempt < max_attempts) {
-                // A rate limit carries the wait the provider wants, and its own
-                // backoff is the wrong one to spend: this run's schedule is 1 s
-                // and 2 s, the two waits between three attempts, and a provider
-                // that says "come back in 30" is still refusing at second 2, so
-                // each retry is a second billable
-                // refusal. The header wins where it is a number this run is
-                // willing to wait, and the schedule stands where it is not.
-                const wait = retryWaitMs(response.head.bytes, net.nowSeconds(io), attempt);
+            // already on the wire by the time a status is in hand, and a 408
+            // or 425 is the server answering a request it has read. Sending it
+            // again is a second billable completion of the same turn, so those
+            // end the turn the way a lost response head does. A 5xx is the
+            // server failing before it produced anything, and a 429 a rate
+            // limiter refusing before the model ran.
+            const limited = response.head.status == .too_many_requests;
+            if (limited) rate_limited += 1;
+            const tries = if (limited) rate_limited else attempt;
+            const attempts = if (limited) opts.rate_limit_attempts else max_attempts;
+            if (net.retryablePostStatus(response.head.status) and tries < attempts) {
+                var random: [8]u8 = undefined;
+                io.random(&random);
+                const step: u64 = if (limited) opts.rate_limit_backoff_ms else server_error_backoff_ms;
+                const wait = retryWaitMs(response.head.bytes, net.nowSeconds(io), tries, step, std.mem.readInt(u64, &random, .little));
                 // Three outcomes, each with its own reason. They are spelled
                 // out rather than as a block with a `break` out of it, because
                 // the break landed on the budget note below and reported a
                 // cause that was not the one that had just been given.
                 if (!budget.canAffordWait(io, wait)) {
-                    // The provider asked for longer than this run has left.
-                    // Waiting the full ask would put the run to sleep inside
-                    // the caller's timeout, and retrying early is the second
-                    // billable refusal the header was meant to prevent, so the
-                    // turn is given up here with the reason below.
-                    net.note(io, arena, "microagent: {s} answered HTTP {d} asking for {d}ms, which is past what is left of this run's budget; the turn is given up\n", .{
+                    // The wait is longer than this run has left. Sleeping it
+                    // would put the run to sleep inside the caller's timeout,
+                    // and retrying early is the refusal the wait was meant to
+                    // avoid, so the turn is given up here with the reason below.
+                    net.note(io, arena, "microagent: {s} answered HTTP {d}, and the {d}ms wait before another attempt is past what is left of this run's budget; the turn is given up\n", .{
                         shown_url, @backingInt(response.head.status), wait,
                     });
                 } else {
                     net.note(io, arena, "microagent: {s} answered HTTP {d}, retrying in {d}ms (attempt {d}/{d})\n", .{
-                        shown_url, @backingInt(response.head.status), wait, attempt + 1, max_attempts,
+                        shown_url, @backingInt(response.head.status), wait, tries + 1, attempts,
                     });
                     // The same rule `waitBeforeRetry` follows: a sleep that
                     // failed is not a sleep, and continuing would answer a
@@ -4845,6 +5312,9 @@ fn streamChatOnce(
                     // prevent. The turn is given up instead, with this reason
                     // on stderr and the status below still reported.
                     if (waitMs(io, wait)) |_| {
+                        // The loop counts every request in `attempt`; a 429's
+                        // is counted in `rate_limited` instead.
+                        if (limited) attempt -= 1;
                         continue;
                     } else |wait_err| {
                         net.note(io, arena, "microagent: the {d}ms wait {s} asked for could not be taken ({s}); the turn is given up rather than retried at once\n", .{
@@ -4868,6 +5338,7 @@ fn streamChatOnce(
             net.writeErr(io, msg);
             return error.ApiError;
         }
+        if (shed_any) ep.refused.note(first_opts, req_opts);
         break :retry response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
     };
 
@@ -5542,9 +6013,12 @@ fn logUsage(io: Io, arena: std.mem.Allocator, usage: *chat_mod.Usage, result: *c
 }
 
 const max_attempts: u32 = 3;
-/// The ceiling on the wait between attempts. The base and the doubling count
-/// are the shared ones in `net`; only the cap is this run's, and `update`
-/// names a shorter one for a fetch with nobody waiting on it.
+/// The Fibonacci step between attempts at a request a server failed (5xx).
+/// A 429 uses the configured `rate_limit_backoff_ms` instead.
+const server_error_backoff_ms: u64 = 1000;
+/// The ceiling on the wait between attempts, for the doubling schedule in
+/// `net` (connection failures, where `update` names a shorter one for a fetch
+/// with nobody waiting on it) and for `fibonacciBackoffMs` (refused statuses).
 const max_backoff_ms: u64 = 60_000;
 
 /// How far one attempt got with the request before it failed.
@@ -5605,27 +6079,34 @@ fn waitBeforeRetry(io: Io, arena: std.mem.Allocator, url: []const u8, attempt: u
     return true;
 }
 
-/// The wait before attempt `attempt + 1` to a response the provider refused:
-/// the one its `Retry-After` names, and the run's own backoff where the header
-/// names none this run is willing to wait.
+/// fib(`attempt`) steps of `step_ms` (1, 1, 2, 3, 5, 8, ... steps), capped at
+/// `max_backoff_ms`. The loop stops at the cap, so no step or attempt count
+/// overflows it.
+fn fibonacciBackoffMs(attempt: u32, step_ms: u64) u64 {
+    var previous: u64 = 0;
+    var current: u64 = 1;
+    var n: u32 = 1;
+    while (n < attempt and current *| step_ms < max_backoff_ms) : (n += 1) {
+        const next = previous + current;
+        previous = current;
+        current = next;
+    }
+    return @min(current *| step_ms, max_backoff_ms);
+}
+
+/// The wait before attempt `attempt + 1` at a request the provider refused: the
+/// longer of the Fibonacci backoff for the attempt (`fibonacciBackoffMs`) and
+/// the provider's `Retry-After`, plus up to half of that again from `random`.
 ///
-/// The header wins where it names a wait, and the schedule stands where it does
-/// not, because the schedule is 1 s and 2 s and a provider that says "come
-/// back in 30" is still refusing at second 2. Zero is not a wait, so a header
-/// that reads as one does not get to spend the backoff's place. A `Retry-After`
-/// date the run's clock has already passed is the ordinary way to reach it: the
-/// date form is the one a CDN or gateway computes against its own clock sends,
-/// and two machines' clocks a minute apart is a smaller disagreement than the
-/// run is likely to have with either of them. A literal `retry-after: 0`
-/// reaches it too. Either way the header named a wait that has already
-/// elapsed, which is a reason to try again and not a reason to try again at
-/// once: taking the zero sent all three attempts within milliseconds of each
-/// other, three billable refusals from a provider that had asked for a pause,
-/// and the backoff this schedule exists for never ran at all.
-fn retryWaitMs(head: []const u8, now_seconds: i64, attempt: u32) u64 {
-    const backoff = net.retryBackoffMs(attempt, max_backoff_ms);
-    const asked = net.retryAfterMs(head, now_seconds) orelse return backoff;
-    return if (asked > 0) asked else backoff;
+/// The header is a floor, not the wait: a broker pacing many parallel runs
+/// answers each with the same `Retry-After`, and runs that all return after
+/// exactly that collide again, every attempt. The growing backoff gives the
+/// limiter longer each time, and the jitter, added after the floor, spreads the
+/// runs apart whichever of the two is longer. A header naming zero or a date
+/// already passed adds nothing, and the backoff stands.
+fn retryWaitMs(head: []const u8, now_seconds: i64, attempt: u32, step_ms: u64, random: u64) u64 {
+    const floor = @max(net.retryAfterMs(head, now_seconds) orelse 0, fibonacciBackoffMs(attempt, step_ms));
+    return floor + random % (floor / 2 + 1);
 }
 
 /// The wait a backoff or a `Retry-After` asks for. It sleeps on
@@ -6895,6 +7376,44 @@ test "the streamed body is the prefix, the conversation and the close" {
     try std.testing.expectEqualStrings(body_close, body[prefix.len + messages.len ..]);
 }
 
+test "a Claude request caches the system message and the conversation for an hour" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var msgs: std.ArrayList(u8) = .empty;
+    try conversation_mod.openConversation(arena, &msgs, "be \"terse\" \\ ok", "hi");
+
+    const body = try buildBody(arena, .{ .model = "anthropic/Claude-Sonnet-5.5" }, msgs.items);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const top = parsed.object.get("cache_control").?.object;
+    try std.testing.expectEqualStrings("1h", top.get("ttl").?.string);
+    const messages = parsed.object.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), messages.len);
+    const part = messages[0].object.get("content").?.array.items[0].object;
+    try std.testing.expectEqualStrings("be \"terse\" \\ ok", part.get("text").?.string);
+    try std.testing.expectEqualStrings("ephemeral", part.get("cache_control").?.object.get("type").?.string);
+    try std.testing.expectEqualStrings("1h", part.get("cache_control").?.object.get("ttl").?.string);
+    try std.testing.expectEqualStrings("hi", messages[1].object.get("content").?.string);
+
+    // Every other model's body is the stored conversation, byte for byte.
+    const plain = try buildBody(arena, .{ .model = "gpt-5" }, msgs.items);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "cache_control") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, msgs.items) != null);
+    // `prompt_cache` sets the TTL of both markers, and off sends neither.
+    const five = try buildBody(arena, .{ .model = "claude-haiku-5-5", .prompt_cache = .@"5m" }, msgs.items);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, five, "\"ttl\":\"5m\""));
+    try std.testing.expectEqual((try buildBody(arena, .{ .model = "claude-haiku-5-5" }, msgs.items)).len, five.len);
+    const off = try buildBody(arena, .{ .model = "claude-haiku-5-5", .prompt_cache = null }, msgs.items);
+    try std.testing.expect(std.mem.indexOf(u8, off, "cache_control") == null);
+    for ([_][]const u8{ "claude-sonnet-5-5", "anthropic/claude-opus-5.5", "bedrock/us.anthropic.claude-haiku-4-5-v1:0", "vertex_ai/Claude-3" }) |model|
+        try std.testing.expect(namesClaude(model));
+    for ([_][]const u8{ "Qwen3-8B-Claude-4.5-Opus-Distill", "gpt-5", "" }) |model|
+        try std.testing.expect(!namesClaude(model));
+    // A conversation without an opening system message gets only the top-level marker.
+    const no_system = try buildBody(arena, .{ .model = "claude-haiku-5-5" }, "[{\"role\":\"user\",\"content\":\"hi\"}");
+    try std.testing.expect(std.mem.endsWith(u8, no_system, ",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"));
+}
+
 // The routing half: a `skill` call reaches the run's set rather than the tool
 // module's seven names, and a body on disk comes back. Without this the name
 // comparison could be dropped and the call would read `unknown tool 'skill'`
@@ -7810,9 +8329,70 @@ test "the sampling field is sent only when asked for, and as a JSON number" {
 
     // A provider that refuses the field answers 400 for the whole request, so
     // the retry is keyed on a run that sent one.
-    try std.testing.expect(!optionalRequestFields(plain));
-    try std.testing.expect(optionalRequestFields(greedy));
-    try std.testing.expect(optionalRequestFields(.{ .model = "m", .reasoning_effort = "low" }));
+    try std.testing.expect(shedOptional(plain) == null);
+    try std.testing.expect(shedOptional(greedy).?.opts.temperature == null);
+    try std.testing.expect(shedOptional(.{ .model = "m", .reasoning_effort = "low" }).?.opts.reasoning_effort == null);
+}
+
+test "a 400 sheds the cache markers before the operator's own fields" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const gpa = arena_state.allocator();
+    const msgs = "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"hi\"}";
+
+    const asked: Options = .{ .model = "claude-haiku-5-5", .reasoning_effort = "high", .temperature = 0 };
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, try buildBody(gpa, asked, msgs), "cache_control"));
+
+    // First the top-level marker: the system message keeps its own.
+    const top = shedOptional(asked).?;
+    try std.testing.expectEqualStrings("the top-level cache marker", top.fields);
+    const top_body = try buildBody(gpa, top.opts, msgs);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, top_body, "cache_control"));
+    try std.testing.expect(std.mem.indexOf(u8, top_body, "cache_control").? > std.mem.indexOf(u8, top_body, "\"messages\":").?);
+
+    // Then the system message's, still with the operator's fields.
+    const system = shedOptional(top.opts).?;
+    try std.testing.expectEqualStrings("high", system.opts.reasoning_effort.?);
+    try std.testing.expectEqual(@as(?f64, 0), system.opts.temperature);
+    const body = try buildBody(gpa, system.opts, msgs);
+    try std.testing.expect(std.mem.indexOf(u8, body, "cache_control") == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning\":{\"effort\":\"high\"}") != null);
+
+    const fields = shedOptional(system.opts).?;
+    try std.testing.expect(fields.opts.reasoning_effort == null and fields.opts.temperature == null);
+    try std.testing.expect(shedOptional(fields.opts) == null);
+}
+
+test "a success after a 400 records only what it proves the provider refused" {
+    const asked: Options = .{ .model = "claude-haiku-5-5", .reasoning_effort = "high" };
+    const top = shedOptional(asked).?.opts;
+    const none = shedOptional(top).?.opts;
+    const bare = shedOptional(none).?.opts;
+
+    // Markers shed alone: the markers the provider took are recorded.
+    var refused: Refused = .{};
+    refused.note(asked, top);
+    try std.testing.expectEqual(Markers.system, refused.markers);
+    refused.note(top, none);
+    try std.testing.expectEqual(Markers.none, refused.markers);
+    try std.testing.expect(!refused.fields);
+    try std.testing.expect(cacheTtl(refused.apply(asked)) == null);
+    try std.testing.expectEqualStrings("high", refused.apply(asked).reasoning_effort.?);
+
+    // Fields shed too: the markers went untested on their own, so only the
+    // fields are recorded and the next request sends the markers without them.
+    refused = .{};
+    refused.note(asked, bare);
+    try std.testing.expectEqual(Markers.both, refused.markers);
+    try std.testing.expect(refused.fields);
+    const next = refused.apply(asked);
+    try std.testing.expect(next.reasoning_effort == null and cacheTtl(next) != null and next.cache_markers == .both);
+
+    // Another model sheds only fields.
+    refused = .{};
+    const plain: Options = .{ .model = "gpt-5", .temperature = 0 };
+    refused.note(plain, shedOptional(plain).?.opts);
+    try std.testing.expect(refused.fields and refused.markers == .both);
 }
 
 test "a temperature is a number in range, or a message naming both" {
@@ -7868,18 +8448,17 @@ test "a refused value is reported against where it came from, flag or variable" 
 // is a change to what a billable request is worth repeating, and three examples
 // of each side is not enough to see it happen. `net` names the whole set, and
 // this test is the one that says the run agrees with it rather than with a
-// sample. The 408, 425 and 429 that `retryableStatus` still retries are a GET's
-// answer, not this one's: the body is on the wire by the time the status
-// arrives, and each of the three is the provider answering a request it has
-// already accepted.
+// sample. The 408 and 425 that `retryableStatus` still retries are a GET's
+// answer, not this one's: each is the server answering a request it has
+// already read. A 429 is a rate limiter refusing before the model runs.
 test "only weather-shaped statuses are retried, and a 409 is not one" {
-    for ([_]std.http.Status{ .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout }) |status| {
+    for ([_]std.http.Status{ .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout, .too_many_requests }) |status| {
         std.testing.expect(net.retryablePostStatus(status)) catch |err| {
             std.debug.print("the run would not retry {d}\n", .{@backingInt(status)});
             return err;
         };
     }
-    for ([_]std.http.Status{ .request_timeout, .too_early, .too_many_requests }) |status| {
+    for ([_]std.http.Status{ .request_timeout, .too_early }) |status| {
         std.testing.expect(!net.retryablePostStatus(status)) catch |err| {
             std.debug.print("the run would re-send a turn the provider already accepted ({d})\n", .{@backingInt(status)});
             return err;
@@ -8244,6 +8823,19 @@ test "a Retry-After date becomes a wait, read against the clock it names" {
     try std.testing.expectEqual(@as(?u64, net.max_retry_after_ms), net.retryAfterMs(retryAfterDateHead(&head, now, 3600), now));
 }
 
+test "the backoff is Fibonacci steps of the configured size, capped" {
+    const expected = [_]u64{ 1, 1, 2, 3, 5, 8, 13, 21, 34, 55 };
+    for (expected, 1..) |steps, attempt| {
+        try std.testing.expectEqual(steps * 1000, fibonacciBackoffMs(@intCast(attempt), 1000));
+        try std.testing.expectEqual(steps * 250, fibonacciBackoffMs(@intCast(attempt), 250));
+    }
+    try std.testing.expectEqual(@as(u64, 1000), fibonacciBackoffMs(0, 1000));
+    try std.testing.expectEqual(max_backoff_ms, fibonacciBackoffMs(11, 1000));
+    try std.testing.expectEqual(max_backoff_ms, fibonacciBackoffMs(std.math.maxInt(u32), 1));
+    try std.testing.expectEqual(max_backoff_ms, fibonacciBackoffMs(2, std.math.maxInt(u32)));
+    try std.testing.expectEqual(@as(u64, 1), fibonacciBackoffMs(1, 1));
+}
+
 // The parser reading a past date as zero is right: the wait it names has
 // elapsed. Spending that zero as the run's wait is not, and the two are read
 // apart here. The date form is what a CDN or gateway computes against its own
@@ -8252,44 +8844,51 @@ test "a Retry-After date becomes a wait, read against the clock it names" {
 // the zero sent all three attempts within milliseconds of each other: three
 // billable refusals from a provider that had asked for a pause, and the backoff
 // that exists for exactly that never ran.
-test "a Retry-After that names no wait falls back to the backoff, not to zero" {
+test "a refused request waits a growing, jittered backoff, never less than Retry-After" {
     const now = net.nowSeconds(std.testing.io);
     var head: [160]u8 = undefined;
+    const one = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 1\r\n\r\n";
+    const zero = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\n\r\n";
+    const none = "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n";
 
-    // A real wait is the provider's, taken whole: the header wins over the
-    // schedule because the schedule is 1 s and 2 s and a provider asking for
-    // thirty is still refusing at second two.
-    try std.testing.expectEqual(@as(u64, 30_000), retryWaitMs(retryAfterDateHead(&head, now, 30), now, 1));
-    try std.testing.expectEqual(
-        @as(u64, 30_000),
-        retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 30\r\n\r\n", now, 1),
-    );
+    // A header naming more than the backoff wins: a provider asking for thirty
+    // is still refusing at second two.
+    try std.testing.expectEqual(@as(u64, 30_000), retryWaitMs(retryAfterDateHead(&head, now, 30), now, 1, 1000, 0));
+    try std.testing.expectEqual(@as(u64, 30_000), retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 30\r\n\r\n", now, 1, 1000, 0));
 
-    // A date the run's clock has already passed, and a literal zero, both name
-    // no wait at all. Each is the schedule for the attempt, which is what the
-    // three attempts between a first refusal and a fourth would be without a
-    // header saying otherwise.
-    for ([_]i64{ -5, -1, 0 }) |past| {
-        try std.testing.expectEqual(
-            net.retryBackoffMs(1, max_backoff_ms),
-            retryWaitMs(retryAfterDateHead(&head, now, past), now, 1),
-        );
+    // A broker's short Retry-After is a floor, not the wait: the backoff grows
+    // past it attempt after attempt, so runs it paces do not all come back
+    // after the same second.
+    const seconds = [_]u64{ 1, 1, 2, 3, 5, 8, 13, 21, 34, 55, 60, 60, 60, 60, 60 };
+    for (seconds, 1..) |s, attempt| {
+        try std.testing.expectEqual(s * 1000, retryWaitMs(one, now, @intCast(attempt), 1000, 0));
     }
-    try std.testing.expectEqual(
-        net.retryBackoffMs(1, max_backoff_ms),
-        retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\n\r\n", now, 1),
-    );
+    // The step is the operator's: half a second makes every wait half as long,
+    // and the header's floor still holds.
+    try std.testing.expectEqual(@as(u64, 1500), retryWaitMs(none, now, 4, 500, 0));
+    try std.testing.expectEqual(@as(u64, 1000), retryWaitMs(one, now, 1, 500, 0));
 
-    // The schedule moves with the attempt, so the fallback is a backoff rather
-    // than a constant that happens to be nonzero.
-    try std.testing.expectEqual(@as(u64, 1000), retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\n\r\n", now, 1));
-    try std.testing.expectEqual(@as(u64, 2000), retryWaitMs("HTTP/1.1 429 Too Many Requests\r\nretry-after: 0\r\n\r\n", now, 2));
+    // The jitter adds up to half the floor and no more, so two runs at the
+    // same attempt draw different waits within one window, and it is added
+    // after the header too: runs told to come back in 20 s do not all return
+    // at second 20.
+    try std.testing.expectEqual(@as(u64, 4500), retryWaitMs(one, now, 4, 1000, 1500));
+    try std.testing.expectEqual(@as(u64, 3000), retryWaitMs(one, now, 4, 1000, 1501));
+    const twenty = "HTTP/1.1 429 Too Many Requests\r\nretry-after: 20\r\n\r\n";
+    try std.testing.expectEqual(@as(u64, 25_000), retryWaitMs(twenty, now, 1, 1000, 5000));
+    try std.testing.expectEqual(@as(u64, 30_000), retryWaitMs(twenty, now, 1, 1000, 10_000));
+    for ([_]u64{ 0, 1, 999, 12345, std.math.maxInt(u64) }) |random| {
+        const wait = retryWaitMs(none, now, 3, 1000, random);
+        try std.testing.expect(wait >= 2000 and wait <= 3000);
+    }
 
-    // No header is the same case as a header naming nothing.
-    try std.testing.expectEqual(
-        net.retryBackoffMs(2, max_backoff_ms),
-        retryWaitMs("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n", now, 2),
-    );
+    // A date already passed, a literal zero and no header name no wait: the
+    // backoff stands rather than an immediate retry.
+    for ([_]i64{ -5, -1, 0 }) |past| {
+        try std.testing.expectEqual(@as(u64, 1000), retryWaitMs(retryAfterDateHead(&head, now, past), now, 1, 1000, 0));
+    }
+    try std.testing.expectEqual(@as(u64, 1000), retryWaitMs(zero, now, 1, 1000, 0));
+    try std.testing.expectEqual(@as(u64, 2000), retryWaitMs(none, now, 3, 1000, 0));
 }
 
 /// A 429 head whose `Retry-After` is an IMF-fixdate naming an instant
@@ -8687,17 +9286,23 @@ test "a named config that cannot be read stops the run, a read one does not" {
         .agents_files = null,
         .model = "",
         .models = &.{},
+        .model_limits = &.{},
+        .model_limits_problem = null,
         .discover_models = false,
         .base_url = "",
         .api_key = "",
         .reasoning_effort = "",
         .headers = &.{},
         .impersonate = .none,
+        .prompt_cache = null,
+        .rate_limit_attempts = 0,
+        .rate_limit_backoff_ms = 0,
         .skills = null,
         .mcp = &.{},
         .deny_commands = &.{},
         .disabled_tools = .empty,
         .tool_problem = null,
+        .sandbox_problem = null,
         .sandbox = .{},
         .source = "/nope.toml",
         .read_error = "config /nope.toml: FileNotFound; the file named for this run could not be read",
@@ -9006,6 +9611,62 @@ test "the first run writes the tracked template where the config is looked for" 
     // the config written above it is the one it does not touch.
     try std.testing.expectEqualStrings("", try tmp.dir.readFileAlloc(io, "blocked", arena, .limited(max_config_bytes)));
     try std.testing.expectEqualStrings("model = \"mine\"\n", try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_config_bytes)));
+}
+
+// The run that writes the template is configured by it, so the first run of a
+// fresh install and every run after it send one system prompt. The template's
+// addendum is a live setting, and a first run that skipped it answered in the
+// stock prose while the second answered in the shipped one, with nothing on the
+// machine edited between them.
+test "the first run is configured by the template it writes" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const path = try std.fs.path.join(arena, &.{ dir, ".microagent", "config.toml" });
+
+    var process_arena: std.heap.ArenaAllocator = .init(gpa);
+    defer process_arena.deinit();
+    var empty_map: std.process.Environ.Map = .init(gpa);
+    defer empty_map.deinit();
+    // The default path is the one read here, so an environment naming no config
+    // and a home that is not this one are what `loadConfig` consults.
+    try empty_map.put("HOME", dir);
+    const init: std.process.Init = .{
+        .minimal = .{ .environ = .empty, .args = .{ .vector = &.{} } },
+        .arena = &process_arena,
+        .gpa = gpa,
+        .io = io,
+        .environ_map = &empty_map,
+        .preopens = .empty,
+    };
+
+    const first = loadConfig(io, init, arena, "");
+    // The file is there afterwards, and the run that reads the built-in prompt
+    // is the one before the write and no other.
+    const stat = try std.Io.Dir.cwd().statFile(io, path, .{});
+    try std.testing.expect(stat.kind == .file);
+    const shipped = config_mod.parse(arena, config_template);
+    try std.testing.expect(shipped.problem == null);
+    try std.testing.expectEqualStrings(shipped.system_prompt_extra, first.system_prompt_extra);
+    try std.testing.expect(first.system_prompt_extra.len != 0);
+    try std.testing.expectEqualStrings(path, first.source.?);
+
+    // The second run reads the file, and the two agree on every setting the
+    // template carries.
+    const second = loadConfig(io, init, arena, "");
+    try std.testing.expectEqualStrings(first.system_prompt_extra, second.system_prompt_extra);
+    try std.testing.expectEqualStrings(first.model, second.model);
+    try std.testing.expectEqual(first.rate_limit_attempts, second.rate_limit_attempts);
+    try std.testing.expectEqual(first.rate_limit_backoff_ms, second.rate_limit_backoff_ms);
+    try std.testing.expectEqual(first.disabled_tools.count(), second.disabled_tools.count());
 }
 
 // The block the read produced rides between the addendum and the skills, so a
@@ -10201,6 +10862,58 @@ test "a config the tool tables make unusable stops the run with the fix named" {
     try std.testing.expect(toolConfigError(arena, load(arena, one)) == null);
 }
 
+// The one table whose unusable lines stop the run, because the alternative is
+// a run writing anywhere while the file says it is confined. `writable` on its
+// own is a file that confines nothing and says so on stderr, which is a
+// different statement from a file whose `enabled` this reader could not use: a
+// `[sandbox]` line it cannot honor leaves it unable to tell which of the two
+// the operator meant, and the branch that guessed "off" is the one nobody
+// reads the stderr of.
+test "a [sandbox] line the reader cannot use stops the run with the key named" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const load = struct {
+        fn of(a: std.mem.Allocator, text: []const u8) LoadedConfig {
+            return fromConfig(config_mod.parse(a, text), "/home/u/.microagent/config.toml");
+        }
+    }.of;
+
+    try std.testing.expect(runConfigError(arena, load(arena, "")) == null);
+    try std.testing.expect(runConfigError(arena, load(arena, "[sandbox]\nenabled = true\nwritable = [\".\", \"/tmp\"]\n")) == null);
+    // `writable` without `enabled` confines nothing and is said so on stderr by
+    // `inertWritableMessage`; it is not a line this reader could not read.
+    try std.testing.expect(runConfigError(arena, load(arena, "[sandbox]\nwritable = [\"/tmp\"]\n")) == null);
+
+    // A value that is not `true` or `false` names the key, the file, and both
+    // spellings that would have worked.
+    const value = runConfigError(arena, load(arena, "[sandbox]\nenabled = \"true\"\n")).?;
+    try std.testing.expect(std.mem.indexOf(u8, value, "/home/u/.microagent/config.toml") != null);
+    try std.testing.expect(std.mem.indexOf(u8, value, "enabled in [sandbox]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, value, "enabled is true or false") != null);
+
+    // A key the table does not have is the misspelling that would have left the
+    // run unconfined.
+    const typo = runConfigError(arena, load(arena, "[sandbox]\nenable = true\n")).?;
+    try std.testing.expect(std.mem.indexOf(u8, typo, "[sandbox] has no key 'enable'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, typo, "enabled and writable") != null);
+
+    // A `writable` that is not a list is named the same way, so a root the
+    // operator wrote down is not silently one the run does not grant.
+    const list = runConfigError(arena, load(arena, "[sandbox]\nenabled = true\nwritable = \"/var/tmp\"\n")).?;
+    try std.testing.expect(std.mem.indexOf(u8, list, "writable in [sandbox]") != null);
+
+    // The key is the file's own bytes, so it is escaped before it is printed.
+    const hostile = runConfigError(arena, load(arena, "[sandbox]\na\x1b[2Jb = true\n")).?;
+    try std.testing.expect(std.mem.indexOfScalar(u8, hostile, 0x1b) == null);
+
+    // A file that gets the sandbox wrong and another table wrong stops on the
+    // sandbox, which is the one whose default is not safe to run on.
+    const both = runConfigError(arena, load(arena, "[sandbox]\nenable = true\n[tools.serach]\nenabled = false\n")).?;
+    try std.testing.expect(std.mem.indexOf(u8, both, "[sandbox]") != null);
+}
+
 test "a call to a tool the config switched off is refused where it is dispatched" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -10406,7 +11119,7 @@ test "a call the budget refuses announces itself before its outcome" {
 /// the value is worse than no name at all.
 fn resolveBaseUrl(from_env: ?[]const u8, from_flag: []const u8, flag_set: bool, from_config: []const u8) Key {
     if (flag_set and from_flag.len != 0) return .{ .value = from_flag, .source = base_url_flag };
-    if (from_env) |v| if (std.mem.trim(u8, v, net.env_surrounding).len != 0) return .{ .value = v, .source = base_url_var };
+    if (from_env) |v| if (net.trimEnvValue(v).len != 0) return .{ .value = v, .source = base_url_var };
     if (from_config.len != 0) return .{ .value = from_config, .source = "config file" };
     return .{ .value = from_flag, .source = base_url_flag };
 }
@@ -10523,6 +11236,11 @@ const AcpConn = struct {
     /// The stdin reader and the running prompt share this so a cancel
     /// notification is seen while the provider is still streaming.
     mailbox: ?*AcpMailbox = null,
+    /// Whether a frame has already been lost on the way to the client. A
+    /// closed stdout fails every write after the first, and one line per frame
+    /// would be a note for every chunk of every answer; the first one is the
+    /// news, and the rest say nothing a reader does not already know.
+    write_failed: bool = false,
 };
 
 /// The per-prompt sink. `cancel` is set by the input loop when the client
@@ -10533,6 +11251,12 @@ const AcpPrompt = struct {
     session: *AcpSession,
     cancel: std.atomic.Value(bool) = .init(false),
     sink: acp_mod.Sink = undefined,
+    /// The notification frame this prompt is streaming, kept across chunks so
+    /// a prompt that streams thousands of them allocates the frame once. It is
+    /// the prompt's because the prompt is the only thing that builds it, and a
+    /// connection serving prompt after prompt would otherwise keep every one
+    /// of them at its widest.
+    frame: std.ArrayList(u8) = .empty,
 
     fn init(self: *AcpPrompt) void {
         self.sink = .{
@@ -10543,18 +11267,25 @@ const AcpPrompt = struct {
         };
     }
 
+    fn deinit(self: *AcpPrompt) void {
+        self.frame.deinit(self.conn.gpa);
+    }
+
     fn content(ctx: *anyopaque, bytes: []const u8) void {
         const self: *AcpPrompt = @ptrCast(@alignCast(ctx));
-        const json = acp_mod.messageUpdateJson(std.heap.page_allocator, self.session.id, "agent_message_chunk", bytes) catch return;
-        defer std.heap.page_allocator.free(json);
-        acpNotify(self.conn, "session/update", json) catch {};
+        acpSendMessageChunk(self.conn, &self.frame, self.session.id, "agent_message_chunk", bytes) catch {};
     }
 
     fn toolCall(ctx: *anyopaque, id: []const u8, name: []const u8, args: []const u8, status: []const u8, output: []const u8) void {
         const self: *AcpPrompt = @ptrCast(@alignCast(ctx));
-        const json = acp_mod.toolUpdateJson(std.heap.page_allocator, self.session.id, id, name, args, status, output) catch return;
-        defer std.heap.page_allocator.free(json);
-        acpNotify(self.conn, "session/update", json) catch {};
+        self.frame.clearRetainingCapacity();
+        var aw = std.Io.Writer.Allocating.fromArrayList(self.conn.gpa, &self.frame);
+        acp_mod.writeToolUpdateNotification(&aw.writer, self.conn.gpa, self.session.id, id, name, args, status, output) catch {
+            self.frame = aw.toArrayList();
+            return;
+        };
+        self.frame = aw.toArrayList();
+        acpWrite(self.conn, self.frame.items) catch {};
     }
 
     fn cancelled(ctx: *anyopaque) bool {
@@ -10563,10 +11294,46 @@ const AcpPrompt = struct {
     }
 };
 
+/// One `session/update` frame for a message chunk, built into `frame` and
+/// written under the connection's write lock.
+///
+/// The frame buffer belongs to the caller and keeps its capacity, so the two
+/// allocations this used to make per chunk -- the params on `page_allocator`,
+/// one mapping each, and the envelope around them -- are one buffer that is
+/// allocated when the chunk that first needed it arrived. The bytes on the
+/// wire do not change: `writeMessageUpdateNotification` writes the same frame
+/// the params builder did.
+fn acpSendMessageChunk(conn: *AcpConn, frame: *std.ArrayList(u8), session_id: []const u8, kind: []const u8, text: []const u8) !void {
+    // The buffer keeps its capacity between chunks and starts empty each time:
+    // `fromArrayList` takes the list's length as the frame's, so a frame that
+    // was not cleared would be the previous frame with this one after it.
+    frame.clearRetainingCapacity();
+    var aw = std.Io.Writer.Allocating.fromArrayList(conn.gpa, frame);
+    acp_mod.writeMessageUpdateNotification(&aw.writer, session_id, kind, text) catch |err| {
+        frame.* = aw.toArrayList();
+        return err;
+    };
+    frame.* = aw.toArrayList();
+    try acpWrite(conn, frame.items);
+}
+
 fn acpWrite(conn: *AcpConn, bytes: []const u8) !void {
     conn.mutex.lockUncancelable(conn.io);
     defer conn.mutex.unlock(conn.io);
-    try net.writeOut(conn.io, bytes);
+    net.writeOut(conn.io, bytes) catch |err| {
+        // A client that stopped reading is the one failure of this connection
+        // that used to be nowhere: every call site above drops the error, so a
+        // dead editor left a server that streamed into a closed pipe, spent a
+        // provider bill on answers nobody received, and said nothing. The
+        // prompt still runs -- its session log and its tools are the client's
+        // work, not the frame's -- and the operator is told once why no frame
+        // after this one arrives.
+        if (!conn.write_failed) {
+            conn.write_failed = true;
+            net.note(conn.io, conn.arena, "microagent: acp: a frame could not be written to the client's stdout ({s}); every frame after it is dropped too, and the prompts this connection is serving still run\n", .{@errorName(err)});
+        }
+        return err;
+    };
 }
 
 /// A JSON-RPC notification. The frame is built on the connection's arena; a
@@ -10674,9 +11441,24 @@ fn acpError(conn: *AcpConn, id: ?std.json.Value, code: i32, message: []const u8)
 }
 
 fn acpErrorData(conn: *AcpConn, id: ?std.json.Value, code: i32, message: []const u8, data_json: ?[]const u8) void {
+    // A notification has no response by definition, even when the method it
+    // names rejects its params: an `id:null` error is a reply the client
+    // cannot match to a request it made. Only a frame that never parsed into
+    // a request is answered that way, and `acpEnvelopeError` writes it.
+    const request_id = id orelse return;
     var aw: std.Io.Writer.Allocating = .init(conn.gpa);
     defer aw.deinit();
-    acp_mod.writeErrorDataResponse(&aw.writer, id, code, message, data_json) catch return;
+    acp_mod.writeErrorDataResponse(&aw.writer, request_id, code, message, data_json) catch return;
+    acpWrite(conn, aw.written()) catch {};
+}
+
+/// Answers a frame that did not parse as a JSON-RPC request. JSON-RPC reserves
+/// `id:null` for exactly this case, where the request's own id could not be
+/// read.
+fn acpEnvelopeError(conn: *AcpConn, code: i32, message: []const u8) void {
+    var aw: std.Io.Writer.Allocating = .init(conn.gpa);
+    defer aw.deinit();
+    acp_mod.writeErrorDataResponse(&aw.writer, null, code, message, null) catch return;
     acpWrite(conn, aw.written()) catch {};
 }
 
@@ -10713,6 +11495,7 @@ fn acpErrorForCaptured(conn: *AcpConn, request: acp_mod.Request, err: anyerror, 
         error.FrameTooDeep => "Frame too deep",
         error.InvalidRequest => "Invalid request",
         error.RequestCancelled => "Request cancelled",
+        error.MissingProvider => "No provider is configured: set an API key and base URL",
         else => "Internal error",
     };
     if (captured) |cap| {
@@ -10726,6 +11509,34 @@ fn acpErrorForCaptured(conn: *AcpConn, request: acp_mod.Request, err: anyerror, 
 
 fn acpErrorFor(conn: *AcpConn, request: acp_mod.Request, err: anyerror) void {
     acpErrorForCaptured(conn, request, err, null);
+}
+
+/// Ends a session: its MCP servers down, its log closed, its message array
+/// freed. A session ends in three places (a `session/close`, a `session/delete`,
+/// and the connection itself closing), and three copies of one teardown
+/// sequence was the drift risk a fourth field on `AcpSession` would have
+/// inherited, so the sequence is spelled once and every end calls it.
+fn acpEndSession(io: Io, gpa: std.mem.Allocator, session: *AcpSession) void {
+    session.opts.mcp.shutdown(io);
+    session_mod.close(io, &session.log);
+    session.msgs.deinit(gpa);
+}
+
+/// The params and `sessionId` a session method names, or null after answering
+/// `Invalid params`. Seven methods of `runAcp` open with these two checks and
+/// the same answer, so the pair is read once here.
+const AcpSessionParams = struct { params: std.json.Value, sid: []const u8 };
+
+fn acpSessionParams(conn: *AcpConn, request: acp_mod.Request) ?AcpSessionParams {
+    const params = request.params orelse {
+        acpError(conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
+        return null;
+    };
+    const sid = acp_mod.stringField(params, "sessionId") catch {
+        acpError(conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
+        return null;
+    };
+    return .{ .params = params, .sid = sid };
 }
 
 /// Frames read from stdin, handed to the protocol loop. A dedicated reader
@@ -10746,7 +11557,7 @@ const AcpMailbox = struct {
     frames_buf: [max_acp_queued_frames][]u8 = undefined,
     head: usize = 0,
     queued: usize = 0,
-    done: bool = false,
+    done: std.atomic.Value(bool) = .init(false),
     cancel_mutex: Io.Mutex = .init,
     active: ?*std.atomic.Value(bool) = null,
     active_id: ?[]const u8 = null,
@@ -10760,10 +11571,10 @@ const AcpMailbox = struct {
         // here (holding only this frame) until the loop pops one. The frame
         // itself stays owned by the caller until this returns, so a reader
         // that gives up while waiting still frees it itself.
-        while (self.queued >= max_acp_queued_frames and !self.done) {
+        while (self.queued >= max_acp_queued_frames and !self.done.load(.acquire)) {
             self.condition.wait(self.io, &self.mutex) catch return error.Canceled;
         }
-        if (self.done) return error.Canceled;
+        if (self.done.load(.acquire)) return error.Canceled;
         const tail = (self.head + self.queued) % self.frames_buf.len;
         self.frames_buf[tail] = frame;
         self.queued += 1;
@@ -10773,7 +11584,7 @@ const AcpMailbox = struct {
     fn pop(self: *AcpMailbox) ?[]u8 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.queued == 0 and !self.done) {
+        while (self.queued == 0 and !self.done.load(.acquire)) {
             self.condition.wait(self.io, &self.mutex) catch return null;
         }
         if (self.queued == 0) return null;
@@ -10788,7 +11599,7 @@ const AcpMailbox = struct {
 
     fn finish(self: *AcpMailbox) void {
         self.mutex.lockUncancelable(self.io);
-        self.done = true;
+        self.done.store(true, .release);
         self.condition.broadcast(self.io);
         self.mutex.unlock(self.io);
     }
@@ -10799,7 +11610,7 @@ const AcpMailbox = struct {
     fn waitForRoom(self: *AcpMailbox) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.queued >= max_acp_queued_frames and !self.done) {
+        while (self.queued >= max_acp_queued_frames and !self.done.load(.acquire)) {
             self.condition.wait(self.io, &self.mutex) catch return;
         }
     }
@@ -10858,7 +11669,7 @@ const AcpMailbox = struct {
 
     fn deinit(self: *AcpMailbox) void {
         self.mutex.lockUncancelable(self.io);
-        self.done = true;
+        self.done.store(true, .release);
         self.condition.broadcast(self.io);
         var i: usize = 0;
         while (i < self.queued) : (i += 1) {
@@ -10910,10 +11721,12 @@ fn acpReaderThread(mailbox: *AcpMailbox) void {
     defer arena.deinit();
     while (true) {
         mailbox.waitForRoom();
-        const frame = acpReadFrame(&input.interface, mailbox.gpa, &pending, &scanned, null) catch {
+        const frame = (acpReadFrame(&input.interface, mailbox.gpa, &pending, &scanned, null) catch |err| {
+            _ = arena.reset(.retain_capacity);
+            net.note(mailbox.io, arena.allocator(), "microagent: acp: reading the client's stdin failed ({s}); the frame was not answered and the session ends\n", .{@errorName(err)});
             mailbox.finish();
             return;
-        } orelse {
+        }) orelse {
             mailbox.finish();
             return;
         };
@@ -10972,7 +11785,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     reasoningEffortFromEnv(init.environ_map, "MICROAGENT_REASONING_EFFORT", &opts.reasoning_effort, &env_problem);
     temperatureFromEnv(init.environ_map, "MICROAGENT_TEMPERATURE", &opts.temperature, &env_problem);
     ceilingFromEnv(usize, init.environ_map, "MICROAGENT_MAX_TURNS", .max_turns, &opts.max_turns, &env_problem);
-    ceilingFromEnv(u32, init.environ_map, "MICROAGENT_MAX_TOKENS", .max_tokens, &opts.max_tokens, &env_problem);
+    readMaxTokens(init.environ_map, &opts, &env_problem);
     ceilingFromEnv(u32, init.environ_map, "MICROAGENT_STALL_TIMEOUT", .stall_timeout, &opts.stall_timeout_s, &env_problem);
     opts.ca_bundle = net.caBundlePath(init.environ_map);
     optionalCeilingFromEnv(init.environ_map, "MICROAGENT_BUDGET_SECONDS", .budget, &opts.budget_s, &env_problem);
@@ -10992,7 +11805,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
 
     const loaded = loadConfig(io, init, arena, opts.config);
     if (namedConfigError(loaded)) |msg| return configError(io, "{s}", .{msg});
-    if (toolConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
+    if (runConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
     try applyModels(io, arena, &opts, opts.from_flag.contains(.model) or env_model != null, loaded);
     if (opts.reasoning_effort == null and loaded.reasoning_effort.len != 0) {
         if (reasoningEffort(&err_buf, "config key reasoning_effort", loaded.reasoning_effort, &opts.reasoning_effort)) |msg|
@@ -11008,13 +11821,13 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     // protocol has to answer `initialize` regardless. The provider settings
     // are checked again when a prompt actually reaches the model.
     if (opts.api_key.len != 0 and net.hasHeaderControlBytes(opts.api_key))
-        return configError(io, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
+        return configErrorHint(io, api_key_hint, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
     if (opts.base_url.len != 0) {
-        if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configError(io, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
+        if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
         if (net.hasHeaderControlBytes(opts.base_url))
-            return configError(io, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url.source});
+            return configErrorHint(io, base_url_hint, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url.source});
         if (!net.urlCarriesKey(opts.base_url))
-            return configError(io, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
+            return configErrorHint(io, base_url_hint, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
         if (net.hasIpLiteralHost(opts.base_url))
             return configError(io, "{s} from {s} names its host as an IP literal in brackets, which this http client cannot dial; use a host name instead (localhost reaches the same loopback gateway)", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
     }
@@ -11025,6 +11838,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
 
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
+    opts.prompt_cache = loaded.prompt_cache;
+    opts.rate_limit_attempts = loaded.rate_limit_attempts;
+    opts.rate_limit_backoff_ms = loaded.rate_limit_backoff_ms;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
     var discover_pending = loaded.discover_models;
     opts.disabled_tools = loaded.disabled_tools;
@@ -11047,12 +11863,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     var conn: AcpConn = .{ .io = io, .gpa = gpa, .arena = arena };
     defer {
         var sit = conn.sessions.valueIterator();
-        while (sit.next()) |session_ptr| {
-            const session = session_ptr.*;
-            session.opts.mcp.shutdown(io);
-            session_mod.close(io, &session.log);
-            session.msgs.deinit(gpa);
-        }
+        while (sit.next()) |session_ptr| acpEndSession(io, gpa, session_ptr.*);
         conn.sessions.deinit(gpa);
         for (conn.completed.items) |*entry| entry.deinit(gpa);
         conn.completed.deinit(gpa);
@@ -11066,21 +11877,19 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         mailbox.deinit();
         return 1;
     };
-    // The frame loop below runs until the reader finishes the mailbox (stdin
-    // closed or read failed) and then returns. The thread is joined after
-    // that return, never detached: detaching it let the process exit path
-    // free `mailbox` -- a stack value in this frame -- while the reader was
-    // still parked in `waitForRoom` or reading stdin, and a detached
-    // thread's access to a dead stack slot is use-after-free whatever the
-    // mailbox locks say, because the locks themselves are the freed memory.
-    // A return out of the frame loop therefore reaches the join through the
-    // unwind: the mailbox is already finished (the reader's EOF already set
-    // `done`, which is the only way `pop` returns null), so the join only
-    // waits for the reader to finish returning, and the `deinit` after it
-    // only frees the queued frames nobody consumed. Defers run LIFO, so
-    // `deinit` is registered first to run last.
-    defer mailbox.deinit();
-    defer reader.join();
+    // The reader frees its buffers after `finish`, so a reader that has
+    // returned is joined and then `mailbox` is handed back, which checks for
+    // leaks under it. A reader still blocked on stdin (a cancelled wait, an
+    // error) is left to process exit, and its mailbox with it: it owns the
+    // frame list and may `push` into it after this function returns, so
+    // freeing the list here would hand a live thread memory the allocator has
+    // already taken back. Nothing of it is lost but the frames it queued, and
+    // the process is on its way out either way.
+    var reader_finished = false;
+    defer if (reader_finished) {
+        reader.join();
+        mailbox.deinit();
+    } else reader.detach();
     var initialized = false;
     // Completed prompt responses, oldest first, for redelivered frames.
     // Freed with the loop's other per-connection state at return.
@@ -11096,15 +11905,18 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     defer frame_arena.deinit();
 
     while (true) {
-        const frame = mailbox.pop() orelse return 0;
+        const frame = mailbox.pop() orelse {
+            reader_finished = mailbox.done.load(.acquire);
+            return 0;
+        };
         defer gpa.free(frame);
         _ = frame_arena.reset(.retain_capacity);
         const fa = frame_arena.allocator();
         const request = acp_mod.parseRequest(fa, frame) catch |err| {
             if (err == error.InvalidRequest or err == error.FrameTooDeep)
-                acpError(&conn, null, acp_mod.ErrorCode.invalid_request, "Invalid request")
+                acpEnvelopeError(&conn, acp_mod.ErrorCode.invalid_request, "Invalid request")
             else
-                acpError(&conn, null, acp_mod.ErrorCode.parse_error, "Parse error");
+                acpEnvelopeError(&conn, acp_mod.ErrorCode.parse_error, "Parse error");
             continue;
         };
 
@@ -11133,6 +11945,10 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 };
                 if (conn.mailbox) |mb| mb.cancelActive(sid);
             }
+            // ACP sends this as a notification, which gets no reply. A client
+            // that sent it as a request still gets one: every request is
+            // answered, and the cancel is already done.
+            acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
 
@@ -11197,47 +12013,20 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 discover_pending = false;
                 opts.models = try discoverModels(io, &client, arena, opts);
             }
-            // The reply is built before the session is stored: a build that
-            // fails after `put` left a live session (and its MCP children)
-            // the client was never told about, reachable by no close it can
-            // ask for and holding a slot against the session limit.
             if (acpStartSession(io, &client, init.environ_map, &opts, arena, new_session, config_servers, skill_block, loaded.system_prompt_extra, loaded.agents_files)) |session| {
-                var aw: std.Io.Writer.Allocating = .init(fa);
-                defer aw.deinit();
-                const built = blk: {
-                    aw.writer.writeAll("{\"sessionId\":") catch break :blk error.InternalError;
-                    chat_mod.writeJsonString(&aw.writer, session.id) catch break :blk error.InternalError;
-                    aw.writer.writeAll(",\"modes\":") catch break :blk error.InternalError;
-                    const modes = acp_mod.modesJson(fa, session.mode) catch break :blk error.InternalError;
-                    aw.writer.writeAll(modes) catch break :blk error.InternalError;
-                    aw.writer.writeAll(",\"configOptions\":") catch break :blk error.InternalError;
-                    const model_options = acp_mod.configOptionsJson(fa, session.opts.model, session.opts.models, session.mode) catch break :blk error.InternalError;
-                    aw.writer.writeAll(model_options) catch break :blk error.InternalError;
-                    aw.writer.writeAll("}") catch break :blk error.InternalError;
-                    break :blk aw.written();
-                } catch {
-                    session.opts.mcp.shutdown(io);
+                const built = acpNewSessionResult(fa, session) catch {
+                    acpEndSession(io, gpa, session);
                     acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
                     continue;
                 };
                 conn.sessions.put(gpa, session.id, session) catch {
-                    session.opts.mcp.shutdown(io);
+                    acpEndSession(io, gpa, session);
                     acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
                     continue;
                 };
-                // A reply whose write failed leaves the same unreachable
-                // session as a build that failed, so the slot is given
-                // back rather than kept for a client that never learned
-                // the id. A reply that landed is remembered: a redelivery
-                // of this frame answers with this same session instead of
-                // starting a second one. Remembered only here, after the
-                // write, so a reply that never landed is not cached as
-                // done and the retry runs as a first attempt should.
                 acpResult(&conn, request.id, built) catch {
                     _ = conn.sessions.fetchRemove(session.id);
-                    session.opts.mcp.shutdown(io);
-                    session_mod.close(io, &session.log);
-                    session.msgs.deinit(gpa);
+                    acpEndSession(io, gpa, session);
                     continue;
                 };
                 _ = acpRememberCompleted(&conn, frame_hash, request.id, built);
@@ -11268,14 +12057,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 }
             }
             if (replay_key) |rk| gpa.free(rk);
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
@@ -11318,35 +12102,27 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             // completed cache (checked before dispatch) replays the result.
             const landed = blk: {
                 if (request.id) |rid| {
-                    acpResultCaptured(&conn, rid, stop, &captured) catch break :blk false;
+                    acpResultCaptured(&conn, rid, stop.frame, &captured) catch break :blk false;
                 } else {
-                    acpResult(&conn, request.id, stop) catch break :blk false;
+                    acpResult(&conn, request.id, stop.frame) catch break :blk false;
                 }
                 break :blk true;
             };
             if (!landed) continue;
-            _ = acpRememberCompleted(&conn, frame_hash, request.id, stop);
+            _ = acpRememberCompleted(&conn, frame_hash, request.id, stop.frame);
             if (captured) |line| {
                 if (request.id) |rid| remember(gpa, &prompt_replays, rid, request.method, line) else gpa.free(line);
             }
             continue;
         }
 
-        if (std.mem.eql(u8, request.method, "session/close")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            if (conn.sessions.fetchRemove(sid)) |removed| {
-                const session = removed.value;
-                session.opts.mcp.shutdown(io);
-                session_mod.close(io, &session.log);
-                session.msgs.deinit(gpa);
-            }
+        // `close` and `delete` end a session the same way, and both then answer
+        // `{}`. A client that closes a session it already closed, or deletes
+        // one this connection never held, is answered as though it were there:
+        // the end is idempotent, which is what the capability advertises.
+        if (std.mem.eql(u8, request.method, "session/close") or std.mem.eql(u8, request.method, "session/delete")) {
+            const named = acpSessionParams(&conn, request) orelse continue;
+            if (conn.sessions.fetchRemove(named.sid)) |removed| acpEndSession(io, gpa, removed.value);
             acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
@@ -11374,34 +12150,10 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             continue;
         }
 
-        if (std.mem.eql(u8, request.method, "session/delete")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            if (conn.sessions.fetchRemove(sid)) |removed| {
-                const session = removed.value;
-                session.opts.mcp.shutdown(io);
-                session_mod.close(io, &session.log);
-                session.msgs.deinit(gpa);
-            }
-            acpResult(&conn, request.id, "{}") catch {};
-            continue;
-        }
-
         if (std.mem.eql(u8, request.method, "session/resume")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
@@ -11424,18 +12176,22 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/load")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
             };
+            // As with `session/resume`, a load names the session's working
+            // directory again; a different one would replay history from a
+            // tree its tools no longer run in.
+            if (params.object.get("cwd")) |cwd_value| {
+                if (cwd_value != .string or !std.mem.eql(u8, cwd_value.string, session.cwd)) {
+                    acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
+                    continue;
+                }
+            }
             acpReplayHistory(&conn, session) catch {
                 acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
                 continue;
@@ -11449,14 +12205,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/set_config_option")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
@@ -11483,13 +12234,12 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                     acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                     continue;
                 };
-                session.opts.model = chosen;
+                selectModel(&session.opts, chosen);
             } else if (std.mem.eql(u8, config_id, "mode")) {
-                if (!std.mem.eql(u8, value.string, "auto") and !std.mem.eql(u8, value.string, "code")) {
+                session.mode = acp_mod.parseMode(value.string) orelse {
                     acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                     continue;
-                }
-                session.mode = if (std.mem.eql(u8, value.string, "code")) "code" else "auto";
+                };
             } else {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
@@ -11503,27 +12253,21 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/set_mode")) {
-            const params = request.params orelse {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
-            const sid = acp_mod.stringField(params, "sessionId") catch {
-                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
-                continue;
-            };
+            const named = acpSessionParams(&conn, request) orelse continue;
+            const params = named.params;
+            const sid = named.sid;
             const session = conn.sessions.get(sid) orelse {
                 acpUnknownSession(&conn, request.id, sid);
                 continue;
             };
-            const mode = acp_mod.stringField(params, "modeId") catch {
+            const mode_value = acp_mod.stringField(params, "modeId") catch {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
             };
-            if (!std.mem.eql(u8, mode, "auto") and !std.mem.eql(u8, mode, "code")) {
+            session.mode = acp_mod.parseMode(mode_value) orelse {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
-            }
-            session.mode = if (std.mem.eql(u8, mode, "code")) "code" else "auto";
+            };
             acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
@@ -11662,6 +12406,27 @@ test "session/list spells sessions in id order, not map order" {
     try std.testing.expectEqualStrings("{\"sessions\":[]}", try acpListSessions(arena, &conn, "/elsewhere"));
 }
 
+/// The `session/new` result: the id the client names the session by, the modes
+/// it may switch to and the config options it may set.
+///
+/// Built as one value rather than written straight into the frame, because a
+/// writer that failed used to leave the session in the map with no reply
+/// naming it: a session no client can `session/close`, holding its MCP child
+/// processes and its open log for the life of the connection.
+fn acpNewSessionResult(arena: std.mem.Allocator, session: *const AcpSession) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    defer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("{\"sessionId\":");
+    try chat_mod.writeJsonString(w, session.id);
+    try w.writeAll(",\"modes\":");
+    try w.writeAll(try acp_mod.modesJson(arena, session.mode));
+    try w.writeAll(",\"configOptions\":");
+    try w.writeAll(try acp_mod.configOptionsJson(arena, session.opts.model, session.opts.models, session.mode));
+    try w.writeAll("}");
+    return aw.written();
+}
+
 /// Replays a session this connection still holds as ACP message chunks. The
 /// conversation is the OpenAI-shaped array the run keeps; only the visible
 /// user and assistant text is replayed, because that is what `session/load`
@@ -11675,15 +12440,15 @@ fn acpReplayHistory(conn: *AcpConn, session: *AcpSession) !void {
     const parsed = try std.json.parseFromSlice(std.json.Value, conn.gpa, complete, .{});
     defer parsed.deinit();
     if (parsed.value != .array) return;
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(conn.gpa);
     for (parsed.value.array.items) |message| {
         if (message != .object) continue;
         const role = chat_mod.str(message.object.get("role")) orelse continue;
         const content = chat_mod.str(message.object.get("content")) orelse continue;
         if (content.len == 0) continue;
         const kind = if (std.mem.eql(u8, role, "user")) "user_message_chunk" else if (std.mem.eql(u8, role, "assistant")) "agent_message_chunk" else continue;
-        const json = try acp_mod.messageUpdateJson(conn.gpa, session.id, kind, content);
-        defer conn.gpa.free(json);
-        try acpNotify(conn, "session/update", json);
+        try acpSendMessageChunk(conn, &frame, session.id, kind, content);
     }
 }
 
@@ -11702,6 +12467,7 @@ const acp_usage =
     \\
     \\  -h, --help     this text
     \\  -V, --version  version
+    \\  -o, --output   accepted; ACP frames are unchanged
     \\
 ;
 
@@ -11845,6 +12611,41 @@ test "an ACP session connects the config's servers and lets a client server repl
     try std.testing.expectEqual(@as(usize, 1), (try sessionServers(arena, &.{}, &client)).len);
 }
 
+// The one line a prompt of an ACP connection leaves behind has to answer, for
+// every prompt, whether it succeeded, how long it took and which session it
+// belonged to. Tool outcomes are already on stderr; the prompt itself was not,
+// so a connection that answered a hundred prompts looked from a log like one
+// that never received any.
+test "one ACP prompt answers did it work, how long, and which session" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const usage: chat_mod.Usage = .{ .prompt = 910, .cached = 832, .completion = 18, .reasoning = 0, .total = 928 };
+    try std.testing.expectEqualStrings(
+        "microagent: acp: session sess_1: prompt finished in 1834ms (end_turn), 910 prompt / 18 completion / 928 total tokens\n",
+        try acpPromptLine(arena, "sess_1", 1834, "end_turn", "", usage),
+    );
+    // A prompt the loop gave up on names the fault and the time it spent before
+    // it, in the same shape, so a reader grepping `prompt failed` still finds
+    // the failure it found before this line carried the session.
+    try std.testing.expectEqualStrings(
+        "microagent: acp: session sess_2: prompt failed after 42ms (ConnectionResetByPeer)\n",
+        try acpPromptLine(arena, "sess_2", 42, "", "ConnectionResetByPeer", .{}),
+    );
+    // The session id is the client's bytes: an escape sequence in one is
+    // written as the characters it is, and a name as long as a client likes is
+    // cut, so the line stays one line and a terminal is not driven by it.
+    const escaped = try acpPromptLine(arena, "s\x1b[31m1", 5, "cancelled", "", .{});
+    try std.testing.expect(std.mem.indexOf(u8, escaped, "\x1b") == null);
+    try std.testing.expect(std.mem.indexOf(u8, escaped, "\\x1b[31m") != null);
+    try std.testing.expect(std.mem.endsWith(u8, escaped, "\n"));
+
+    const long = try acpPromptLine(arena, "s" ++ chat_mod.repeat(400, "y").*, 7, "cancelled", "", .{});
+    try std.testing.expect(long.len < 260);
+    try std.testing.expect(std.mem.endsWith(u8, long, "\n"));
+}
+
 fn acpStartSession(
     io: Io,
     client: *std.http.Client,
@@ -11874,10 +12675,21 @@ fn acpStartSession(
     defer dir.close(io);
     try std.process.setCurrentDir(io, dir);
     // The kernel grant was fixed for the launch directory before the first
-    // session and cannot be widened, so a session elsewhere is told up front
-    // rather than finding out from a refused write.
-    if (base_opts.sandbox.enabled and !sandbox_mod.isPathWritable(io, arena, cwd, base_opts.writable_roots))
-        net.note(io, arena, "microagent: sandbox: session directory {s} is outside the writable roots fixed at launch; writes there are refused\n", .{cwd});
+    // session and cannot be widened, so every directory a session declares is
+    // told up front rather than finding out from a refused write: the
+    // session's `cwd` and the additional directories the client listed, which
+    // are otherwise kept on the session and never read. The path is the
+    // client's own bytes, so it is escaped the way every other untrusted value
+    // reaching a one-line diagnostic is.
+    if (base_opts.sandbox.enabled) {
+        var declared = try arena.alloc([]const u8, roots.len + 1);
+        declared[0] = cwd;
+        for (roots, 1..) |root, at| declared[at] = root;
+        for (declared) |dir_path| {
+            if (sandbox_mod.isPathWritable(io, arena, dir_path, base_opts.writable_roots)) continue;
+            net.note(io, arena, "microagent: sandbox: session directory {s} is outside the writable roots fixed at launch; writes there are refused\n", .{chat_mod.safeTextAll(arena, dir_path)});
+        }
+    }
 
     const agents_block = try agentsBlock(io, arena, std.Io.Dir.cwd(), agents_files);
     const system_text = try systemText(arena, environ, cwd, system_extra, agents_block, skill_block, base_opts.disabled_tools);
@@ -11887,6 +12699,12 @@ fn acpStartSession(
     opts.prompt = "";
     opts.repl = false;
     opts.mcp = mcp_mod.connect(io, arena, environ, client, try sessionServers(arena, config_servers, request.servers), version);
+    // Every way out of here that is not a session leaves the servers it just
+    // started running, holding a process group and a pipe apiece, and a
+    // connection where the client retries `session/new` accumulates them for
+    // as long as it is open: the run's own shutdown only reaches the servers
+    // of sessions that exist.
+    errdefer opts.mcp.shutdown(io);
 
     const session = try arena.create(AcpSession);
     session.* = .{
@@ -11899,7 +12717,60 @@ fn acpStartSession(
     return session;
 }
 
-/// Runs one prompt and returns the ACP stop reason as a JSON result object.
+/// How one prompt ended: the frame the client is answered with and the word in
+/// it, so the operator's line and the client's answer cannot disagree about
+/// which ending this was.
+const AcpPromptStop = struct {
+    frame: []const u8,
+    reason: []const u8,
+    /// What the prompt's responses cost, summed over its turns. A terminal run
+    /// reports this on stdout as its usage line; an ACP client owns stdout, so
+    /// the line on stderr is the only place these counters reach an operator.
+    usage: chat_mod.Usage = .{},
+};
+
+/// The one ending that is not a stop reason the model chose: a prompt the
+/// client cancelled answers `cancelled` on either the provider path or the
+/// turn after it.
+const acp_cancelled_stop: AcpPromptStop = .{ .frame = "{\"stopReason\":\"cancelled\"}", .reason = "cancelled" };
+
+/// The line one prompt leaves on stderr, which is where a connection serving
+/// prompt after prompt answers the three questions a run read from a log is
+/// read for: did this one succeed, how long did it take, and what did it cost.
+/// A terminal run answers them with the usage line on stdout and the gutter
+/// that names each call, and tool outcomes are drawn here too; without this
+/// line a prompt that answered is one the operator never sees, and the only
+/// prompt of a session that shows up is a failed one.
+///
+/// `failure` is this program's own `@errorName` for a prompt the loop gave up
+/// on, and empty for one that reached a stop reason. The session id is the
+/// client's bytes, so it is escaped and bounded like every other name here: the
+/// line stays one line whatever a client named its session.
+fn acpPromptLine(
+    arena: std.mem.Allocator,
+    session_id: []const u8,
+    elapsed_ms: u64,
+    reason: []const u8,
+    failure: []const u8,
+    usage: chat_mod.Usage,
+) ![]u8 {
+    const sid = chat_mod.safeText(arena, session_id, net.shown_name_bytes);
+    if (failure.len != 0)
+        return arena.print("microagent: acp: session {s}: prompt failed after {d}ms ({s})\n", .{ sid, elapsed_ms, failure });
+    return arena.print("microagent: acp: session {s}: prompt finished in {d}ms ({s}), {d} prompt / {d} completion / {d} total tokens\n", .{
+        sid, elapsed_ms, reason, usage.prompt, usage.completion, usage.total,
+    });
+}
+
+fn noteAcpPrompt(io: Io, arena: std.mem.Allocator, session_id: []const u8, elapsed_ms: u64, reason: []const u8, failure: []const u8, usage: chat_mod.Usage) void {
+    const line = acpPromptLine(arena, session_id, elapsed_ms, reason, failure, usage) catch return;
+    net.writeErr(io, line);
+}
+
+/// Runs one prompt and answers it, then says on stderr how it went. The timing
+/// and the note are here rather than around `acpPromptTurn` so that every end
+/// of a prompt -- a stop reason, a cancel and a failure alike -- is reported by
+/// the same pair, and a path added inside the turn cannot end one silently.
 fn acpRunPrompt(
     io: Io,
     conn: *AcpConn,
@@ -11907,7 +12778,29 @@ fn acpRunPrompt(
     environ: *std.process.Environ.Map,
     session: *AcpSession,
     text: []const u8,
-) ![]const u8 {
+) !AcpPromptStop {
+    // `tool_clock`, the one that stops for a suspend: a machine that was asleep
+    // was not answering this prompt, so the wait it slept through is not part
+    // of how long the prompt took.
+    const started_ns = Io.Timestamp.now(io, tool_clock).nanoseconds;
+    const stop = acpPromptTurn(io, conn, client, environ, session, text) catch |err| {
+        noteAcpPrompt(io, conn.arena, session.id, session_mod.elapsedMs(io, tool_clock, started_ns), "", @errorName(err), .{});
+        return err;
+    };
+    noteAcpPrompt(io, conn.arena, session.id, session_mod.elapsedMs(io, tool_clock, started_ns), stop.reason, "", stop.usage);
+    return stop;
+}
+
+/// The prompt itself: the conversation, the provider and the tool loop, ending
+/// in the frame the client is answered with.
+fn acpPromptTurn(
+    io: Io,
+    conn: *AcpConn,
+    client: *std.http.Client,
+    environ: *std.process.Environ.Map,
+    session: *AcpSession,
+    text: []const u8,
+) !AcpPromptStop {
     if (session.opts.api_key.len == 0 or session.opts.base_url.len == 0)
         return error.MissingProvider;
     // The cwd is process-wide, so a connection serving several sessions
@@ -11918,6 +12811,7 @@ fn acpRunPrompt(
 
     var prompt: AcpPrompt = .{ .conn = conn, .session = session };
     prompt.init();
+    defer prompt.deinit();
     session.opts.acp_sink = &prompt.sink;
     defer session.opts.acp_sink = null;
     prompt.cancel.store(false, .release);
@@ -11934,23 +12828,35 @@ fn acpRunPrompt(
         try conversation_mod.appendMessage(conn.gpa, &session.msgs, "user", text);
     }
 
+    // The prefix and the endpoint are one prompt's, and they are built from
+    // this prompt's arena rather than the connection's. `conn.arena` is the
+    // process's and is never freed, and an ACP connection serves prompt after
+    // prompt for as long as the editor keeps it open: the prefix is the tool
+    // schema, a few kilobytes before any MCP server adds its own, so building
+    // it per prompt on the connection's arena was that many bytes retained for
+    // every prompt the connection ever answered. Nothing outside `run` reads
+    // either one, and the endpoint's refusal memory is already per prompt under
+    // ACP, which is the lifetime this arena has.
     var prompt_arena_state = std.heap.ArenaAllocator.init(conn.gpa);
     defer prompt_arena_state.deinit();
     var usage: chat_mod.Usage = .{};
-    const prefix = try bodyPrefix(conn.arena, session.opts);
-    const ep = try endpoint(io, conn.arena, &session.opts);
-    const ended = run(client, io, conn.gpa, prompt_arena_state.allocator(), session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage) catch |err| {
+    const prompt_arena = prompt_arena_state.allocator();
+    const prefix = try bodyPrefix(prompt_arena, session.opts);
+    const ep = try endpoint(io, prompt_arena, &session.opts);
+    const ended = run(client, io, conn.gpa, prompt_arena, session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage) catch |err| {
         if (prompt.cancel.load(.acquire) or err == error.Cancelled or err == error.Canceled)
-            return "{\"stopReason\":\"cancelled\"}";
-        net.note(io, conn.gpa, "microagent: acp: prompt failed: {s}\n", .{@errorName(err)});
+            return acp_cancelled_stop;
+        // The caller names this one on stderr with the prompt's time beside it,
+        // which is why the reason travels back as an error rather than a line
+        // written here.
         return err;
     };
-    if (prompt.cancel.load(.acquire)) return "{\"stopReason\":\"cancelled\"}";
+    if (prompt.cancel.load(.acquire)) return acp_cancelled_stop;
     return switch (ended) {
-        .answered => "{\"stopReason\":\"end_turn\"}",
-        .wants_tools => "{\"stopReason\":\"max_turn_requests\"}",
-        .cut_off => "{\"stopReason\":\"max_turn_requests\"}",
-        .max_tokens => "{\"stopReason\":\"max_tokens\"}",
-        .refusal => "{\"stopReason\":\"refusal\"}",
+        .answered => .{ .frame = "{\"stopReason\":\"end_turn\"}", .reason = "end_turn", .usage = usage },
+        .wants_tools => .{ .frame = "{\"stopReason\":\"max_turn_requests\"}", .reason = "max_turn_requests", .usage = usage },
+        .cut_off => .{ .frame = "{\"stopReason\":\"max_turn_requests\"}", .reason = "max_turn_requests", .usage = usage },
+        .max_tokens => .{ .frame = "{\"stopReason\":\"max_tokens\"}", .reason = "max_tokens", .usage = usage },
+        .refusal => .{ .frame = "{\"stopReason\":\"refusal\"}", .reason = "refusal", .usage = usage },
     };
 }

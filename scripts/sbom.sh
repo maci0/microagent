@@ -121,7 +121,7 @@ commit="$(git log -1 --format=%H)" || {
 	exit 1
 }
 test -n "$commit" || { echo "this tree has no commit, so there is nothing for the inventory to name" >&2; exit 1; }
-copyright="$(sed -n 's/^\(Copyright .*\)$/\1/p' LICENSE | head -1)"
+copyright="$(sed -n '/^Copyright /{p;q;}' LICENSE)"
 test -n "$copyright" || { echo "LICENSE names no copyright line, so the inventory would carry NOASSERTION where the grant is" >&2; exit 1; }
 # The grant, as the SPDX identifier the document records, read out of LICENSE
 # rather than written here: an inventory that claims MIT over a relicensed tree
@@ -181,7 +181,7 @@ fi
 # linter's two packages and the benchmark harness's ninety: a document that
 # called boto3 a linter would describe a role nothing in this tree gives it,
 # and a role read out of the lock cannot drift from the lock.
-pins="$(
+pins_listed="$(
 	for manifest in $manifests; do
 		awk -v manifest="$manifest" '
 			function flush() { if (cur != "") print cur "|" manifest "|" parents; cur = ""; parents = ""; wrapped = 0 }
@@ -197,9 +197,10 @@ pins="$(
 			/^[[:space:]]*# via[[:space:]]*$/ { wrapped = 1; next }
 			wrapped && /^[[:space:]]*#   [^ ]/ { for (i = 1; i <= NF; i++) if ($i != "#") parents = parents " " $i; next }
 			END { flush() }
-		' "$manifest"
-	done | sort -u -t'|' -k1,1
+		' "$manifest" || exit 1
+	done
 )"
+pins="$(printf '%s\n' "$pins_listed" | sort -u -t'|' -k1,1)"
 test -n "$pins" || { echo "no manifest names a package, so the inventory would claim the tree pins nothing" >&2; exit 1; }
 # The count is taken here rather than in the closing report, where a pipeline
 # inside a command substitution hides whether either half of it failed.

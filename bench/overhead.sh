@@ -103,7 +103,7 @@ for agent in $agents; do
 	fi
 	wall=$(echo "$end $start" | awk '{printf "%.1f", ($1-$2)/1000000000}')
 	# Only microagent prints a machine-readable cumulative total.
-	tokens=$(grep -o '"total_tokens":[0-9]*' "$work/out" 2>/dev/null | tail -1 | cut -d: -f2)
+	tokens=$(awk '{ s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v }' "$work/out" 2>/dev/null)
 	[ -z "$tokens" ] && tokens=-
 	if [ "$rc" -ne 0 ]; then
 		wall="fail($rc)"

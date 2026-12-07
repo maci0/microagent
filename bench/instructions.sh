@@ -14,6 +14,14 @@
 # product question, which is how long a run takes; this one answers the code
 # question, which is how much work the run is.
 #
+# That claim is checked here rather than assumed, on the samples each row
+# already takes. A count perf could only watch for part of the run is a scaled
+# estimate, not what the path retired, and a row whose own repeats move by as
+# much as the band it is judged in says nothing about the code. Both are
+# refused: exit 2 and the reason, the same code this script uses for a build
+# that failed or a filter that selected nothing. A gate that answered "pass" or
+# "fail" on either would be a verdict about the machine.
+#
 # Each row is a test whose body is that path and little else. The baseline row
 # is the same binary with no test selected, and every other row is reported net
 # of it, so what is left is the path rather than process start.
@@ -92,7 +100,7 @@ ROWS
 rows="$work/rows"
 
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$root/.zig-cache/global}"
-opts=$(find "$root/.zig-cache/c" -maxdepth 2 -name options.zig -type f 2>/dev/null | head -n 1)
+opts=$(find "$root/.zig-cache/c" -maxdepth 2 -name options.zig -type f -print -quit 2>/dev/null)
 [ -f "$opts" ] || {
 	printf '%s\n' "bench/instructions.sh: run 'zig build test' once first" >&2
 	exit 2
@@ -100,9 +108,9 @@ opts=$(find "$root/.zig-cache/c" -maxdepth 2 -name options.zig -type f 2>/dev/nu
 # `zig env` knows where its own lib is; guessing from the binary path breaks
 # the moment zig is installed somewhere else.
 zigenv=$("$zig" env)
-lib=$(printf '%s' "$zigenv" | sed -n 's/.*\.lib_dir = "\([^"]*\)".*/\1/p' | head -n 1)
+lib=$(printf '%s' "$zigenv" | sed -n '/\.lib_dir = "/{s/.*\.lib_dir = "\([^"]*\)".*/\1/p;q;}')
 if [ -z "$lib" ] || [ ! -d "$lib" ]; then
-	std=$(printf '%s' "$zigenv" | sed -n 's/.*\.std_dir = "\([^"]*\)".*/\1/p' | head -n 1)
+	std=$(printf '%s' "$zigenv" | sed -n '/\.std_dir = "/{s/.*\.std_dir = "\([^"]*\)".*/\1/p;q;}')
 	# `dirname` of an empty word is `.`, a directory this script is standing
 	# in, so the empty reading is refused here. Left to the build it is
 	# `--zig-lib-dir .`, and the compiler's message about a lib_dir says
@@ -158,7 +166,7 @@ measure() {
 		sed -n '1,20p' "$work/test.log" >&2
 		return 3
 	fi
-	matched=$(sed -n 's/^All \([0-9][0-9]*\) tests\{0,1\} passed\..*/\1/p' "$work/test.log" | tail -n 1)
+	matched=$(awk '/^All [0-9]+ tests? passed\./ { v = $2 } END { print v }' "$work/test.log")
 	expected=2
 	[ "${2:-}" = baseline ] && expected=1
 	if [ "$matched" != "$expected" ]; then
@@ -166,6 +174,8 @@ measure() {
 		return 3
 	fi
 	i=0
+	warm_low=
+	warm_high=
 	samples="$work/samples"
 	: >"$samples"
 	while [ "$i" -lt "$runs" ]; do
@@ -174,49 +184,100 @@ measure() {
 			sed -n '1,20p' "$work/perf.log" >&2
 			return 3
 		fi
-		# A multiplexed counter reports a scaled count and says so with a
-		# percentage in parentheses: running below enabled time, the printed
-		# number is the count times that share. Reading it as the count
-		# understates the row by whatever the machine took away, which is
-		# how a regression hides inside the band. Refused, not rescaled:
-		# the rescaling is perf's guess at a count nobody measured.
-		if grep -E '[0-9,]+[[:space:]]+instructions.*\([0-9][0-9.]*%\)' "$work/perf.log" >/dev/null 2>&1; then
-			printf 'bench/instructions.sh: perf scaled the instruction count for filter %s, so the sample is not a count\n' "$filter" >&2
-			grep -E 'instructions' "$work/perf.log" >&2
-			return 3
-		fi
-		sample=$(grep -oE '[0-9,]+[[:space:]]+instructions' "$work/perf.log" | grep -oE '^[0-9,]+' | tr -d ',')
+		# The count and the share of the run the counter was enabled for, on
+		# one line. perf appends `( 49.86% )` to the event's line when the
+		# kernel could not schedule the counter for the whole run, and the
+		# figure beside it is then an extrapolation from the part it saw
+		# rather than what the path retired. Read as a plain count it moves
+		# with whatever else the machine was counting, and a gated row
+		# compared against a baseline recorded at 100% is then a verdict
+		# about the other events rather than about the code.
+		counted=$(awk '
+			{
+				for (i = 1; i < NF; i++) {
+					if ($i !~ /^[0-9,]+$/ || $(i + 1) !~ /^instructions/) continue
+					count = $i
+					gsub(/,/, "", count)
+					enabled = ""
+					for (j = i + 2; j <= NF; j++) if ($j ~ /^[0-9]+([.][0-9]+)?%$/) enabled = $j
+					print count "|" enabled
+					exit
+				}
+			}' "$work/perf.log")
+		sample=${counted%%|*}
+		enabled=${counted#*|}
 		case "$sample" in
 		'' | *[!0-9]*)
 			printf 'bench/instructions.sh: perf reported no single instruction count for filter %s\n' "$filter" >&2
+			sed -n '1,20p' "$work/perf.log" >&2
 			return 3
 			;;
 		esac
+		# 99.9 rather than 100: perf rounds the share it prints, and a counter
+		# enabled for 99.95% of the run is a count of the run. Below it the
+		# figure is scaled, and a scaled count is not comparable to the
+		# recorded baseline or to another row.
+		if [ -n "$enabled" ]; then
+			whole=$(awk -v e="$enabled" 'BEGIN { sub(/%$/, "", e); print (e >= 99.9) ? "yes" : "no" }')
+			if [ "$whole" != yes ]; then
+				printf 'bench/instructions.sh: the counter was enabled for only %s of the run on filter %s, so perf reported a scaled estimate rather than the instructions the path retired; run it on a machine that can count the whole run\n' \
+					"$enabled" "$filter" >&2
+				return 3
+			fi
+		fi
 		printf '%s\n' "$sample" >>"$samples"
+		# Tracked in run order, before the sort below: the first sample is the
+		# one that pays for the page faults on a binary that was just written
+		# (see the median below), so it is the warm samples after it that say
+		# how far the machine moves a number this script treats as a property
+		# of the code. With one sample there is no spread to judge.
+		if [ "$i" -gt 0 ]; then
+			if [ -z "${warm_low:-}" ] || [ "$sample" -lt "$warm_low" ]; then warm_low=$sample; fi
+			if [ -z "${warm_high:-}" ] || [ "$sample" -gt "$warm_high" ]; then warm_high=$sample; fi
+		fi
 		i=$((i + 1))
 	done
+	warm_spread=0
+	if [ -n "${warm_low:-}" ]; then warm_spread=$((warm_high - warm_low)); fi
 	[ -s "$samples" ] || {
 		printf 'bench/instructions.sh: perf counted no instructions for filter %s, so the row has no number to compare\n' "$filter" >&2
 		return 3
 	}
-	sort -n "$samples" | awk '{ v[NR] = $1 } END {
+	sort -n -o "$samples" "$samples"
+	# The median, and the spread of the warm samples beside it. The median is
+	# the row's number; the spread is the noise floor of the machine that took
+	# it, which the caller compares against the band the row is judged in. A
+	# run whose samples move by as much as the band has no verdict to give,
+	# whatever its median says.
+	median=$(awk '{ v[NR] = $1 } END {
 		if (NR % 2) print v[(NR + 1) / 2]
 		else print int((v[NR / 2] + v[NR / 2 + 1]) / 2)
-	}'
+	}' "$samples")
+	printf '%s %s\n' "$median" "$warm_spread"
 }
 
 # The baseline is meant to select no test: it is the same binary with nothing
 # run, which is what every other row is measured net of.
-baseline=$(measure zzzz_no_such_test baseline) || exit 2
+baseline_row=$(measure zzzz_no_such_test baseline) || exit 2
+baseline=${baseline_row%% *}
 printf '%-32s %14s %14s\n' path instructions instr_per_unit
 printf '%s\n' "--------------------------------------------------------------------------"
 printf '%-32s %14s %14s\n' baseline "$baseline" -
+
+# Every row this run measured, so the baseline can be checked the other way
+# round as well: a path recorded there that no row here measures is a guard
+# that left with the row that carried it. `--check` compares each measured row
+# against the file below, and a row dropped from this list took its own guard
+# with it while nothing said so: the gate got smaller and stayed green.
+: >"$work/measured"
 
 regressed=0
 improved=0
 while IFS='|' read -r name filter units; do
 	[ -n "$name" ] || continue
-	value=$(measure "$filter") || exit 2
+	value_row=$(measure "$filter") || exit 2
+	value=${value_row%% *}
+	spread=${value_row#* }
 	# A row that retires fewer instructions than the binary that ran no test at
 	# all has measured less than process start, so the difference is noise
 	# rather than a count of work, and the column has no number to print for
@@ -229,7 +290,22 @@ while IFS='|' read -r name filter units; do
 	else
 		per=-
 	fi
+	# The noise floor, measured rather than assumed: the spread of this row's
+	# own repeats, in the same per-unit figure as the band. When the machine
+	# moves a row by as much as the band allows, the median says nothing about
+	# the code and the row is refused instead of printed: a number a reader
+	# trusts out of a run that did not repeat is the verdict this file exists
+	# to prevent. With `RUNS=1` there is no repeat to compare, and the row is
+	# judged on the one sample the caller asked for.
+	if [ "$per" != - ] && [ "$per" -gt 0 ] && [ "$spread" -gt 0 ]; then
+		if awk -v s="$spread" -v u="$units" -v per="$per" -v tol="$tolerance" 'BEGIN { exit !(s / u > per * tol / 100) }'; then
+			printf 'bench/instructions.sh: row %s repeats by %s instructions over %s units, which is a wider spread than the +/-%s%% band it is judged in (%s per unit): the machine moved the number, so this run has no verdict to give\n' \
+				"$name" "$spread" "$units" "$tolerance" "$per" >&2
+			exit 2
+		fi
+	fi
 	printf '%-32s %14s %14s\n' "$name" "$value" "$per"
+	printf '%s\n' "$name" >>"$work/measured"
 
 	if [ "${1:-}" = --check ]; then
 		[ "$per" != - ] || {
@@ -261,20 +337,23 @@ while IFS='|' read -r name filter units; do
 	fi
 done <"$rows"
 
-# The checked rows and the recorded rows are one set or the measurement is
-# refused. A row deleted from bench/instructions.baseline (or from $rows
-# above) otherwise leaves the gate green over one fewer case, and a baseline
-# row nothing measures is a stale record the next reader re-records by belief.
-# Compared both ways, as sorted tabs, so a duplicate name fails too.
+# The other direction of the comparison: every path the baseline records has to
+# have been measured by a row in this file. A row renamed or deleted outright
+# leaves its baseline line matching nothing, and the per-row check inside the
+# loop never looks at a name it did not measure, so the guard for that path is
+# gone while `--check` still exits 0. Refused rather than warned: a gate that
+# silently guards fewer paths than its own record is the fault this file exists
+# to catch. The fix is one edit, in the same change: whatever retires a row
+# deletes its line here too, and says why in the baseline's header.
 if [ "${1:-}" = --check ]; then
-	want_names=$(awk -F'\t' '$1 !~ /^#/ && NF { print $1 }' "$root/bench/instructions.baseline" | sort) || exit 2
-	row_names=$(awk -F'|' 'NF { print $1 }' "$rows" | sort) || exit 2
-	if [ "$want_names" != "$row_names" ]; then
-		printf '%s\n' 'bench/instructions.sh: bench/instructions.baseline and this script name different rows, so the band was not checked over every row:' >&2
-		printf '%s\n' "$want_names" | sed 's/^/  baseline: /' >&2
-		printf '%s\n' "$row_names" | sed 's/^/  measured: /' >&2
+	awk -F'\t' '!/^#/ && NF >= 2 && $1 !~ /^[[:space:]]*$/ { print $1 }' \
+		"$root/bench/instructions.baseline" >"$work/recorded"
+	while IFS= read -r recorded; do
+		grep -Fxq -- "$recorded" "$work/measured" && continue
+		printf 'bench/instructions.sh: bench/instructions.baseline records %s, and no row here measures it: that path is unguarded, so delete its baseline line in the change that stops measuring it, or name the row that still does\n' \
+			"$recorded" >&2
 		exit 2
-	fi
+	done <"$work/recorded"
 fi
 
 if [ "${regressed:-0}" -ne 0 ]; then

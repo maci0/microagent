@@ -78,6 +78,335 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `setup-linters` action likewise fetches the ShellCheck tarball for the
   runner's own OS and architecture instead of the Linux x86_64 one.
 
+## [0.33.0] - 2026-12-05
+
+### Fixed
+
+- The unit suite passes on Linux again. The two tests that write a path in the other Unicode
+  normalization of a directory's name assumed the filesystem resolves one spelling to the other,
+  as APFS does; ext4 compares names byte for byte, so the other spelling named no directory and
+  both tests failed there, which kept 0.32.0 from being published. Each now skips when the other
+  spelling does not open the directory, and still runs where it does.
+
+## [0.32.0] - 2026-12-05
+
+### Added
+
+- Two more fuzz harnesses over the ACP params a client sends, which splice the fuzzer's raw bytes
+  into a `session/new` (the `cwd`, one entry per MCP server with its command line, environment and
+  headers, and the additional directories) and a `session/prompt` (the text, link and resource
+  blocks a prompt is flattened from) instead of building each field from a template. Each holds an
+  accepted shape to what its caller relies on (an absolute directory, a NUL-free argv, URL and
+  name, a header name without a colon or a line break, and every accepted block still in the
+  flattened text, which is never longer than the params could supply) rather than only failing on
+  a crash.
+
+- Two more fuzz harnesses over the two parsers that turn outside bytes into a name: the provider's
+  `GET /models` answer, whose ids become the ACP model selector, and the percent-encoded `file://`
+  path an ACP client links, whose escapes are read back into a name the run's own tools open. The
+  first holds an accepted list to the selector it becomes (at most `max_discovered_models` ids, each
+  printable ASCII and named once, and every id round-tripped through the request body's escaper);
+  the second holds the decoder to the spelling a URI sends it in (each escape costs three bytes and
+  comes back as one, and escaping the `%` of what came out decodes to the same bytes), so a dropped
+  or invented byte is a path naming a file nobody linked rather than a silent pass.
+
+- `make check-targets`, run by `make lint`, pins the release asset names three files spell on
+  their own: `RELEASE_TARGETS` in the Makefile, the names `microagent update` asks for in
+  `src/update.zig`, and the musl binary the Harbor adapter uploads. A rename in one of them used to
+  pass every gate and leave an update that found no asset, or a benchmark that found no binary.
+
+- `make check-man` compares the man page's `.TH` date with the date `CHANGELOG.md` gives the
+  version the page names, and refuses a version heading with no date. A release bump that moved
+  the version and left the date behind used to install a page dated to the previous release.
+
+### Changed
+
+- CI installs the `uv` the Makefile names (`UV_VERSION`, read through `make required-uv-version`)
+  instead of the newest release setup-uv finds, and `make lint-versions` refuses a setup-linters
+  action that stops asking the Makefile for it. The lock still decides what lands in the linter
+  venv; the version of the program that reads it no longer changes on a push that changed no file.
+
+### Fixed
+
+- A config table written twice is named on stderr, and a second `[sandbox]` or
+  `[tools.<name>]` table stops the run. The reader kept whichever table came last without a word,
+  so `enabled = false` in one `[tools.<name>]` table and a pasted later table saying `true` left
+  the tool on, and a `[sandbox]` table written twice confined the run by the second one alone. The
+  two tables that decide what the run may do now stop it, like a `[sandbox]` line and a
+  `[tools.<name>]` key the reader cannot use; any other table is passed over with the last one in
+  force and the table named. A key written twice in one table is unchanged: the last line wins.
+  Both files also say what the reader has always done with a table it does not know, which is to
+  pass it over with every key under it, so a misspelled `[sandbx]` left the sandbox off in silence.
+
+- A path whose name the filesystem stores in one Unicode normalization is writable through the
+  other spelling again. `isPathWritable` compared the path as it was spelled against the roots, so
+  on APFS a `write` under a directory created with a decomposed `ö` was refused as outside the
+  sandbox when the path carried the precomposed character, although the kernel opens that same
+  directory. The check now compares the deepest existing ancestor in the spelling `realpath`
+  reports, which is the spelling the root carries, and the part that does not exist yet is under
+  it. The `cwd` of a session record cuts the home the same way: a `HOME` holding the precomposed
+  spelling of a directory `getcwd` reports decomposed used to leave the whole path, account name
+  included, in every record written from under it.
+
+- `make check-unreleased` reads every path a release note describes out of the working tree, so a
+  change it exists to ask about no longer passes without an entry. Three did: an edit to
+  `config.example.toml` was in no list, though `build.zig` embeds it into the binary and a first
+  run writes it out; a file `git mv`'d out of `src/` into the prose was read under the destination
+  alone, because the diff detects the rename and names one end of it; and a new source file that
+  is written and not staged yet was in neither half of the comparison, which is the tree a
+  contributor runs `make check` on. The template is in the pathspec list now, the diff is asked
+  with `--no-renames` so a rename names both ends, and untracked files are read over the same
+  pathspecs, the pair the Makefile's file lists are built from.
+
+### Security
+
+- An HTTP MCP server an ACP client names in `session/new` is held to the header rule the config
+  file's `headers` table already was. A header name has to be a token (no space or control byte)
+  and a value may carry no control byte but tab, nor DEL. Before, the client's list was refused
+  only for a colon in the name or a CR, LF or NUL in either half, so an escape or other control
+  byte reached the header line this program writes. Both readers now call one pair of checks.
+
+## [0.31.0] - 2026-12-05
+
+### Added
+
+- `microagent acp` says on stderr how every prompt ended: the session it belonged to, how long it
+  took, the stop reason or the failure, and the tokens its responses cost. A terminal run answers
+  the same questions with its stdout usage line, and an ACP client owns stdout, so a connection that
+  answered prompt after prompt left no line at all: a script following one could not tell a server
+  that was working from one that was idle. A frame that cannot be written to the client's stdout is
+  now named once instead of dropped in silence, which is the one failure a dead client used to
+  leave unsaid while the prompts it asked for kept running.
+
+- The CLI check runs one scenario twice in one directory and requires the two runs' stdout,
+  stderr and request bodies to be byte for byte identical, so a value drawn off OS entropy, a hash
+  map's order reaching a request, or a wall-clock reading on stdout is a diff rather than a run
+  that looked fine.
+
+- The CLI check's replay scenario covers a run that dispatches tools, not only one that answers.
+  Two turns against the loopback provider, so the second request carries the first turn's tool
+  result, and the two runs' stdout, stderr, request bodies and session records have to match once
+  the two readings a run takes off a clock (how long a call took, the stamp a record carries) are
+  held to a placeholder. A tool path that leaked a value drawn off OS entropy, a name off the clock
+  or a hash map's order into a request or a record is a diff now rather than a run that looked fine.
+
+- The Zig sources are checked by the compiler's own front end, not by the build
+  alone. `zig fmt` reads a file's layout and stops, and `zig build` analyzes only
+  what one of its targets reaches, so a declaration nothing calls was compiled
+  by neither and an unused local inside it passed a push; so did a `src/*.zig`
+  that has not been wired into `build.zig` yet, which the build never opens.
+  `make check-zig` runs `zig ast-check` over each tracked `.zig` and `.zon` file
+  on its own, reporting every compile error that needs no target and no type
+  information. `make check` runs it, and so does the step beside `fmt-check` in
+  ci.yml and release.yml, so it gates a push and a tag.
+
+- `microagent acp` reads a `session/new` whose `mcpServers` is omitted as a session with no
+  client servers, which is what the parser's own documentation already promised. Before, a client
+  with no servers to offer had to send an empty list the ACP schema calls required.
+
+- The `python3` `make test` runs the bench scripts on is asked its version before the CLI check
+  starts. `bench/test_cli.py` imports `tomllib`, which arrives in 3.11, and a stock macOS ships
+  Apple's 3.9 as `python3`, so the check stopped on an import traceback after the whole Zig suite
+  had already run instead of naming the interpreter it needed. `make python-floor` reads the floor
+  out of `ruff.toml`'s `target-version`, the one line `lint-versions` already holds the linter
+  venv, both locks and setup-linters to, and names the interpreter, the floor and the remedy.
+
+### Changed
+
+- An ACP prompt's `session/update` frames are built into one buffer the prompt keeps, instead of
+  two allocations per frame, one of them a `page_allocator` mapping each. A streaming answer is
+  thousands of frames, so the chunk that first needed the frame now allocates it and every chunk
+  after it reuses it: measured on this machine at 6.6 us per frame against 1.4 us, about 100 ms per
+  20,000 frames, and 40,000 fewer `mmap`/`munmap` syscalls per prompt. The bytes on the wire do not
+  change; the params builders and the frame writer are pinned to each other by a test, and
+  `session/load`'s replay builds its frames the same way.
+
+- `microagent update` keeps the binary it replaced beside the installed one as `<name>.prev`. A
+  release that installs but cannot start left the host with no working copy, and with the network
+  or the release page unavailable the only recovery was an install from outside. The previous
+  file is copied aside, flushed, and its directory entry published before the new binary is
+  written, one generation only; config and session logs are untouched either way.
+
+- An ACP `tool_call_update` no longer repeats the call's arguments. `rawInput` travels on the
+  `tool_call` frame that opens the call and is left off the `in_progress`, `completed` and `failed`
+  frames after it, which a client merges into the call it already holds by `toolCallId`. A call is
+  emitted three times, and the arguments of a `write` are the file it writes, so every later status
+  carried a second copy of that text and validated it again. A client that read `rawInput` from a
+  status frame rather than the opening one reads it from the opening one now, and arguments that are
+  not a JSON value are still left out rather than written into the notification.
+
+- An ACP client whose stdin read fails is told so instead of the session ending as though the client
+  had hung up. End of stream is the one way the reader stops without a fault, and a frame past the
+  byte ceiling, a stream that refused the read and a buffer that could not be grown all stopped it
+  the same way: the protocol loop saw the mailbox finish and returned 0, so a client was left with a
+  session that ended and nothing saying why. The failure is reported on stderr now, as
+  `microagent: acp: reading the client's stdin failed (<error>)`.
+
+- A `session/new` that cannot write its reply, and a session start that fails after its MCP servers
+  are connected, no longer leave what they started running. The session was recorded before its
+  reply was built, so a writer that failed kept a session in the map whose id no client was ever
+  told: its MCP child processes and its open log survived the rest of the connection, and a client
+  that retried `session/new` accumulated one per attempt, since `session/close` can only name a
+  session the client knows. A failed reply and a failed start are torn down like every other end of
+  a session now.
+
+- An HTTP MCP call whose deadline does not fit in a whole millisecond count no longer times out the
+  moment it is sent. A `--budget` past `u64` milliseconds (the flag takes seconds, the run holds
+  nanoseconds) made the cast to milliseconds fail, and the failed cast was read as zero, which is
+  what the wait takes for an expiry: every HTTP MCP call answered with an instant timeout and the
+  server was marked dead for the rest of the run. The cast saturates now, so a deadline that far out
+  falls back to the server's own `http.timeout_ms`, while a deadline already behind the reading
+  keeps answering `Timeout` without sending anything.
+
+### Fixed
+
+- A `HOME` spelled with a trailing separator, which a container image or a wrapper that writes the
+  environment from a file can export, no longer keeps the account name in a session log: the
+  separator is not part of the home, so a run in `/home/me/src` records `~/src` where it recorded
+  the whole absolute path.
+
+- A benchmark row recorded after a crashed append wrote onto the fragment the crash left. The
+  recorder appends the row and its newline as one write, so a process killed part way through
+  leaves a tail that neither ends the line nor parses as a row; the restart's append then landed on
+  that same line, and the row it recorded was one no reader could parse — the measurement lost
+  rather than duplicated, in the file every later run reads. The tail is repaired under the same
+  lock, before anything is compared or written: a fragment that is not a row is dropped, and a
+  whole row whose newline never landed is terminated, which makes it the row that run already
+  recorded so the repeat is skipped instead of appended.
+
+- An ACP session that ended while its stdin reader was still blocked freed the reader's mailbox
+  under it. The reader thread owns the frame list it pushes into, and the protocol loop freed that
+  list before detaching the thread, so a frame arriving as the loop returned was written into
+  memory the allocator had already taken back. A reader that has finished is joined and its mailbox
+  handed back as before; one still blocked on stdin is detached, and its mailbox is left to process
+  exit rather than freed under a live thread.
+
+- The instruction gate no longer gives a verdict on a measurement that did not repeat. A perf
+  counter the kernel could only schedule for part of a run is printed with the share it covered
+  beside it, and the figure is then an extrapolation from the part it saw rather than what the path
+  retired; `bench/instructions.sh` read it as a plain count, so a row measured over half the run
+  moved with whatever else shared the hardware while the gate answered pass or fail. A share below
+  99.9% is refused now, and so is a row whose own repeats spread wider than the +/-10% band it is
+  judged in. Both exit 2, the code the gate already used for a row it could not measure, instead of
+  a verdict nothing supports.
+
+- An ACP connection built each prompt's request prefix and endpoint on the arena the process keeps
+  for its whole life, so a long-lived editor session retained the tool schema — a few kilobytes
+  before any MCP server adds its own — plus the endpoint's URL, headers and session id for every
+  prompt it ever answered. Both are built from the prompt's own arena now, which is where the rest
+  of a prompt's allocation already lived and which is handed back when the prompt ends.
+
+- A JSON error envelope whose message or hint ran past its budget cut the text at a byte, not at a
+  character: a message quoting a long value that ended in, say, `日本語` kept one byte of a
+  three-byte character, which the JSON writer spelled as U+FFFD, so `-o json` callers read a
+  replacement glyph in the middle of the value the error was reporting. The cut backs up to the
+  character before the budget now, and the envelope's buffer is sized for the escaped form of its
+  worst case, where a message of C0 control characters used to overflow it and leave the run exiting
+  2 with nothing on stderr.
+
+- A bench results file with one unreadable line no longer stops every later measurement from being
+  recorded. `record_run_row` reads the file to skip a row it already holds, and a line that was not a
+  JSON object (a run killed between the row and its newline, or a half-written line from an editor)
+  raised there, so every `bench/run.sh` and `bench/gauntlet.sh` invocation after it exited nonzero and
+  appended nothing until someone repaired the file by hand. Such a line is passed over now: it cannot
+  be the row the run is about to record, and the rows beside it are read as before.
+
+- A configuration error's `-o json` envelope names the option its message names. A missing or invalid
+  base url answered with the API key's hint, so a caller was sent to the wrong flag; the hint now
+  names `--base-url`, `MICROAGENT_BASE_URL`, or `base_url` for those errors and keeps the API key's
+  hint where the key is the value at fault. The help's exit-status list says exit 2 covers a bad
+  configuration as well as a bad command line, and `setup`, `update` and `acp` list the global `-o`
+  they already accept.
+
+- Two copies of `bench/run.sh` or `bench/gauntlet.sh` recording under one run id at the same moment
+  no longer append two rows for one measurement. `record_run_row` read the results file, found the
+  row absent and appended it as two steps, so a restarted run that overlapped the copy it replaced
+  left the row twice and a mean over that run averaged one number twice. The read and the append are
+  one step under an exclusive `flock` on the file now, so the second copy reads after the first has
+  written and skips the row it already holds. A filesystem that refuses `flock` keeps the unlocked
+  behaviour rather than losing the row.
+
+- The run that finds no config at the default path is configured by the template it writes there.
+  The template's `system_prompt_extra` is a live setting and not a commented example, and the run
+  that wrote the file went on with the built-in defaults, so the first run of a fresh install sent
+  the stock system prompt and every run after it sent the shipped one, with nothing on the machine
+  edited in between. The bytes just written are this run's config now, so the two agree, and the
+  line naming the new file says the run is using it.
+
+- `microagent acp` answers a `session/cancel` that arrives as a request with an empty result, and
+  sends no reply for a notification whose params it rejects, as JSON-RPC requires; before, the
+  request went unanswered and the rejected notification got an `id: null` error no client can match
+  to anything. A prompt with no provider configured names that rather than `Internal error`, and
+  `session/load` refuses a `cwd` that is not the session's, as `session/resume` already did.
+
+- The CLI check's setup-terminal scenario says so and returns when the host has no
+  pseudo-terminal. `bench/test_cli.py` opened one with no guard, so a container without `/dev/ptmx`
+  or a sandboxed runner ended `make test` on an `OSError: out of pty devices` traceback, before any
+  of the twenty checks that follow it had run; the remaining checks need no terminal, and the skip
+  is printed by name on stderr the way the memory probe already reports its Linux-only skip.
+
+## [0.30.0] - 2026-12-05
+
+### Fixed
+
+- A `file://` link in an ACP prompt reaches the model as the path its tools can open: the URI's
+  percent-encoding is read back, so `file:///tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt` is handed to the
+  model as `/tmp/café résumé.txt`, the name the filesystem holds, with the URI as sent still named
+  beside it. Before, the path arrived with its escapes intact, so a link to any file whose name
+  carries a space or a non-ASCII character named a file no tool could open. A URI that is not
+  `file://` is passed through unchanged.
+
+## [0.29.0] - 2026-12-04
+
+### Added
+
+- Config keys `rate_limit_attempts` (default 16, the first request included) and
+  `rate_limit_backoff_ms` (default 1000) set how often and how patiently an HTTP 429 is retried.
+
+### Changed
+
+- An HTTP 429 gets sixteen attempts, not three, counted apart from the three a 5xx or a dropped
+  connection gets. A retried 5xx or 429 waits the longer of a Fibonacci backoff (1, 1, 2, 3, 5,
+  ... steps, capped at 60 s) and `Retry-After`, plus up to half of that again at random, so a
+  5xx's second wait is 1-1.5 s where it was 2 s. Before, a broker answering many parallel runs
+  with `Retry-After: 1` had every run send three requests in two seconds, one second apart, and
+  fail together.
+
+## [0.28.0] - 2026-12-04
+
+### Added
+
+- Requests for a Claude model (an ID segment, split at `/`, `.` and `:`, starting with `claude`)
+  carry 1-hour prompt cache markers: on the system message, now sent as a one-element text array,
+  and as a top-level `cache_control`. Before, Claude behind a gateway cached nothing. The config key
+  `prompt_cache` sets the TTL: `"1h"` (default), `"5m"` or `"off"`. A provider that answers HTTP
+  400 gets the turn again without the top-level marker, then without the system message's, its
+  `reasoning` and `temperature` kept unless that request is refused too. The rest of the run (under
+  ACP, the prompt) leaves out what the provider refused.
+  Other models' request bodies are unchanged.
+
+### Changed
+
+- A provider that refuses `reasoning` or `temperature` with HTTP 400 and takes the request without
+  them gets neither for the rest of the run (under ACP, the prompt). Before, every turn paid a
+  refused request first.
+
+### Fixed
+
+- An HTTP 429 from the provider is retried like a 5xx: up to three attempts, waiting the
+  `Retry-After` it names (at most 120 s, never past `--budget`) or 1 s then 2 s. Before, one
+  rate-limit refusal ended the run.
+- `microagent acp` no longer crashes at the end of its input: the process waits for the stdin
+  reader to free its buffers before freeing what the reader still uses. Before, it could segfault
+  on exit; a debug build did so on every run and reported the reader's buffers as leaked.
+
+## [0.27.0] - 2026-12-03
+
+### Added
+
+- Set context windows and output caps per model in `[model_limits."model-id"]`.
+  CLI runs and ACP model switches use the selected model's settings.
+
 ## [0.26.0] - 2026-12-02
 
 ### Added
@@ -3549,7 +3878,14 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.33.0...HEAD
+[0.33.0]: https://github.com/maci0/microagent/compare/v0.32.0...v0.33.0
+[0.32.0]: https://github.com/maci0/microagent/compare/v0.31.0...v0.32.0
+[0.31.0]: https://github.com/maci0/microagent/compare/v0.30.0...v0.31.0
+[0.30.0]: https://github.com/maci0/microagent/compare/v0.29.0...v0.30.0
+[0.29.0]: https://github.com/maci0/microagent/compare/v0.28.0...v0.29.0
+[0.28.0]: https://github.com/maci0/microagent/compare/v0.27.0...v0.28.0
+[0.27.0]: https://github.com/maci0/microagent/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/maci0/microagent/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/maci0/microagent/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/maci0/microagent/compare/v0.23.0...v0.24.0

@@ -188,5 +188,15 @@ expect "the shellcheck download URL in setup-linters" "$linter_action" drop_shel
 drop_ruff_pin() { edit_in_place "$linter_lock" "s/^ruff==$ruff_pin_seen/ruff==0.0.1/"; }
 expect "the ruff pin in lint-requirements.txt" "$linter_lock" drop_ruff_pin
 
+# The uv setup-linters installs the hashed linters with, the one pin in that
+# action an install can move on its own: a `version:` naming a literal, or none
+# at all, leaves setup-uv installing whichever release is newest, so the program
+# that resolves lint-requirements.txt changes on a push that changed no file and
+# the hashes are read by a resolution nobody reviewed. The version is the
+# Makefile's, asked for through `required-uv-version`, so a case that stopped
+# being refused here is a runner picking its own uv again.
+drop_uv_pin() { edit_in_place "$linter_action" 's/^        version: .*steps\.uv\.outputs\.version }}$/        version: latest/'; }
+expect "the uv version setup-linters installs" "$linter_action" drop_uv_pin
+
 test "$bad" -eq 0
 echo "lint-versions refuses every tree it is asked to refuse, and accepts the one it should"

@@ -58,15 +58,16 @@ runs:
     # recompiling it from nothing.
     #
     # The hashed set is every input the build reads, not only src/: build.zig
-    # embeds config.example.toml into the binary and names the other four test
-    # inputs through addFileInput, so an edit to any of them reruns the tests
-    # that read them by path without touching a line under src/, and a key that
-    # left one out would restore the previous commit's cache entry for every
-    # push that changed nothing but that file. The five are docs/usage.md,
+    # embeds config.example.toml into the binary and names five tracked files
+    # as run-step inputs, so an edit to any of them changes what the build
+    # reads without touching a line under src/, and a key that left one out
+    # would restore the previous commit's cache entry for every push that
+    # changed nothing but that file. The five are docs/usage.md,
     # docs/microagent.1, config.example.toml,
     # integrations/harbor/microagent_agent.py and
-    # integrations/harbor/README.md: the addFileInput list and the embed, so
-    # the key hashes the same set build.zig declares. Zig's cache is
+    # integrations/harbor/README.md, the paths in build.zig's addFileInput
+    # loop, so the key hashes what those steps read and the embed it reads: a
+    # path added to that loop belongs here too. Zig's cache is
     # content-addressed, so a stale restore costs a recompile rather than a
     # wrong binary; the key is here so the restore is a hit instead.
     - name: restore the project build cache
@@ -75,8 +76,9 @@ runs:
         path: .zig-cache
         key: >-
           zig-local-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}-${{
-          hashFiles('build.zig', 'build.zig.zon', 'src/**', 'docs/usage.md', 'docs/microagent.1',
-          'config.example.toml', 'integrations/harbor/microagent_agent.py',
+          hashFiles('build.zig', 'build.zig.zon', 'src/**', 'docs/usage.md',
+          'docs/microagent.1', 'config.example.toml',
+          'integrations/harbor/microagent_agent.py',
           'integrations/harbor/README.md') }}
         restore-keys: |
           zig-local-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}-

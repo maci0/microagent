@@ -147,12 +147,12 @@ pub fn roots(
     configured: ?[]const []const u8,
 ) []const Root {
     if (env.get("MICROAGENT_SKILLS")) |raw| {
-        const list = std.mem.trim(u8, raw, net.env_surrounding);
+        const list = net.trimEnvValue(raw);
         if (list.len == 0) return &.{};
         var out: std.ArrayList(Root) = .empty;
         var parts = std.mem.splitScalar(u8, list, std.fs.path.delimiter);
         while (parts.next()) |part| {
-            const path = std.mem.trim(u8, part, net.env_surrounding);
+            const path = net.trimEnvValue(part);
             if (path.len == 0) continue;
             out.append(arena, resolvedRoot(env, arena, path)) catch |err| {
                 lostRoots(io, arena, path, "MICROAGENT_SKILLS", err);

@@ -15,6 +15,11 @@ const chat = @import("chat.zig");
 /// a date: ACP increments it only for breaking changes.
 pub const protocol_version: i64 = 1;
 
+/// The deepest document a client frame may nest before it is refused. A
+/// `std.json.Value` is built on the stack, so this is the ceiling that keeps a
+/// frame from one client from being a stack overflow in the run.
+const max_frame_depth: usize = 256;
+
 /// The implementation name and version reported by `initialize`.
 pub const agent_name = "microagent";
 
@@ -145,15 +150,7 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
                 for (header_value.array.items) |pair| {
                     const key = try stringField(pair, "name");
                     const value = try stringField(pair, "value");
-                    // The same rules the config path holds a header to: the
-                    // name is a token (no colon, space or control byte a
-                    // header line could be split on), and the value holds no
-                    // control byte other than tab, because the HTTP client
-                    // writes both verbatim onto the request line, where a
-                    // control byte would end the line the value rides on.
-                    // Hold the params to the same rule.
-                    if (!mcp.validHeaderName(key)) return error.InvalidParams;
-                    for (value) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return error.InvalidParams;
+                    if (!mcp.validHeaderName(key) or !mcp.validHeaderValue(value)) return error.InvalidParams;
                     try headers.append(allocator, .{ key, value });
                 }
             }
@@ -209,12 +206,9 @@ pub fn parseNewSession(allocator: std.mem.Allocator, params: std.json.Value) !Ne
 
     var servers: std.ArrayList(mcp.Entry) = .empty;
     var full: std.ArrayList(McpServer) = .empty;
-    const items: []const std.json.Value = blk: {
-        const list = params.object.get("mcpServers") orelse break :blk &.{};
-        if (list == .null) break :blk &.{};
-        if (list != .array) return error.InvalidParams;
-        break :blk list.array.items;
-    };
+    const list = params.object.get("mcpServers");
+    if (list) |l| if (l != .array) return error.InvalidParams;
+    const items = if (list) |l| l.array.items else &[_]std.json.Value{};
     for (items) |item| {
         const server = try parseMcpServer(allocator, item);
         try servers.append(allocator, server.entry);
@@ -273,8 +267,17 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
             const uri = try stringField(block, "uri");
             const name = try optionalStringField(block, "name") orelse uri;
             // A local file link reaches the model as the path its tools can
-            // open, not only as a URI it would have to translate itself.
-            const shown = if (std.mem.startsWith(u8, uri, "file:///")) uri["file://".len..] else uri;
+            // open, not only as a URI it would have to translate itself, and
+            // a URI carries that path percent-encoded: the escapes are read
+            // back here, so `file:///tmp/caf%C3%A9.txt` reaches the model as
+            // /tmp/café.txt, the name the filesystem holds, rather than as
+            // the `%C3%A9` spelling that opens nothing. The URI as it was
+            // sent is still spelled after it, so the two forms of one link
+            // are both in front of the model.
+            const shown = if (std.mem.startsWith(u8, uri, "file:///"))
+                try chat.percentDecode(allocator, uri["file://".len..])
+            else
+                uri;
             try out.appendSlice(allocator, "\n[resource: ");
             try out.appendSlice(allocator, name);
             try out.appendSlice(allocator, " (");
@@ -333,10 +336,19 @@ pub const mode_ids_json =
     \\[{"id":"auto","name":"Auto","description":"Read, edit and run commands with the configured tools"},{"id":"code","name":"Code","description":"Read, edit and run commands with the configured tools"}]
 ;
 
-/// `mode` is the session's current mode. Both `auto` and `code` are accepted;
-/// anything else is reported as `auto`, which is what a new session starts in.
+/// The session modes this agent accepts, spelled the way `mode_ids_json` lists
+/// them. `null` is a value outside that list: `session/set_mode` and
+/// `session/set_config_option` refuse it, and a report falls back to `auto`,
+/// which is what a new session starts in.
+pub fn parseMode(value: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, value, "code")) return "code";
+    if (std.mem.eql(u8, value, "auto")) return "auto";
+    return null;
+}
+
+/// `mode` is the session's current mode.
 pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
-    const current = if (std.mem.eql(u8, mode, "code")) "code" else "auto";
+    const current = parseMode(mode) orelse "auto";
     return allocator.print("{{\"currentModeId\":\"{s}\",\"availableModes\":{s}}}", .{ current, mode_ids_json });
 }
 
@@ -349,7 +361,7 @@ pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
 pub fn configOptionsJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     const w = &aw.writer;
-    const current = if (std.mem.eql(u8, mode, "code")) "code" else "auto";
+    const current = parseMode(mode) orelse "auto";
     // `auto` and `code` are the modes `session/set_mode` accepts. Omitting
     // either leaves a client that reads only `configOptions` disagreeing
     // with the session's own mode.
@@ -438,13 +450,54 @@ pub fn writeErrorDataResponse(w: *std.Io.Writer, id: ?std.json.Value, code: i32,
     try w.writeAll("}}\n");
 }
 
-/// Writes an ACP notification line. `session_id` and `update_json` are the
-/// `params` fields; `update_json` is a complete JSON object.
-pub fn writeNotification(w: *std.Io.Writer, method: []const u8, params_json: []const u8) !void {
+/// The envelope every notification shares, up to the point its params begin.
+fn writeNotificationPrefix(w: *std.Io.Writer, method: []const u8) !void {
     try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":");
     try chat.writeJsonString(w, method);
     try w.writeAll(",\"params\":");
+}
+
+/// Writes an ACP notification line. `session_id` and `update_json` are the
+/// `params` fields; `update_json` is a complete JSON object.
+pub fn writeNotification(w: *std.Io.Writer, method: []const u8, params_json: []const u8) !void {
+    try writeNotificationPrefix(w, method);
     try w.writeAll(params_json);
+    try w.writeAll("}\n");
+}
+
+/// The method every `session/update` frame names. The chunk frames below write
+/// it themselves so the whole frame is one pass into the caller's buffer.
+const session_update = "session/update";
+
+/// Writes one whole `session/update` frame for a message chunk: envelope,
+/// params and newline.
+///
+/// This is the frame the streaming path writes once per content chunk, which
+/// is why it is a writer rather than a builder that returns an owned slice: the
+/// caller keeps one buffer for the prompt and every chunk lands in it, so a
+/// prompt that streams thousands of chunks allocates the frame once instead of
+/// once per chunk.
+pub fn writeMessageUpdateNotification(w: *std.Io.Writer, session_id: []const u8, kind: []const u8, text: []const u8) !void {
+    try writeNotificationPrefix(w, session_update);
+    try writeMessageUpdate(w, session_id, kind, text);
+    try w.writeAll("}\n");
+}
+
+/// Writes one whole `session/update` frame for a tool call or update. Same
+/// contract as `writeMessageUpdateNotification`, for the frames a tool call
+/// emits: `pending`, `in_progress` and its terminal status.
+pub fn writeToolUpdateNotification(
+    w: *std.Io.Writer,
+    allocator: std.mem.Allocator,
+    session_id: []const u8,
+    id: []const u8,
+    name: []const u8,
+    args_json: []const u8,
+    status: []const u8,
+    output: []const u8,
+) !void {
+    try writeNotificationPrefix(w, session_update);
+    try writeToolUpdate(w, allocator, session_id, id, name, args_json, status, output);
     try w.writeAll("}\n");
 }
 
@@ -463,7 +516,13 @@ fn writeId(w: *std.Io.Writer, id: std.json.Value) !void {
 /// `agent_message_chunk`, `agent_thought_chunk` or `user_message_chunk`.
 pub fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, kind: []const u8, text: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
-    const w = &aw.writer;
+    errdefer aw.deinit();
+    try writeMessageUpdate(&aw.writer, session_id, kind, text);
+    return aw.toOwnedSlice();
+}
+
+/// The `session/update` params for a message chunk, into the caller's writer.
+fn writeMessageUpdate(w: *std.Io.Writer, session_id: []const u8, kind: []const u8, text: []const u8) !void {
     try w.writeAll("{\"sessionId\":");
     try chat.writeJsonString(w, session_id);
     try w.writeAll(",\"update\":{\"sessionUpdate\":");
@@ -471,10 +530,20 @@ pub fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, k
     try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
     try chat.writeJsonString(w, text);
     try w.writeAll("}}}");
-    return aw.toOwnedSlice();
 }
 
 /// Builds the `session/update` params for a tool call or update.
+///
+/// `args_json` travels only on the `pending` frame, which is the `tool_call`
+/// one: ACP's client merges every later `tool_call_update` into the call it
+/// already holds by `toolCallId`, so the arguments are on record from the
+/// first frame and repeating them is bytes on the wire and a second parse of
+/// the same bytes for a client that already has them. The arguments of one
+/// call are what the model streamed, which for a `write` is the file it is
+/// writing, and every status would otherwise carry a copy of it and validate
+/// it again: a call is emitted three times, `pending`, `in_progress` and its
+/// terminal status. The parse behind `std.json.validate` is a walk of the
+/// whole value, so it is done once per call rather than once per frame.
 pub fn toolUpdateJson(
     allocator: std.mem.Allocator,
     session_id: []const u8,
@@ -485,7 +554,23 @@ pub fn toolUpdateJson(
     output: []const u8,
 ) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
-    const w = &aw.writer;
+    errdefer aw.deinit();
+    try writeToolUpdate(&aw.writer, allocator, session_id, id, name, args_json, status, output);
+    return aw.toOwnedSlice();
+}
+
+/// The `session/update` params for a tool call or update, into the caller's
+/// writer. `allocator` is only the one `std.json.validate` walks with.
+fn writeToolUpdate(
+    w: *std.Io.Writer,
+    allocator: std.mem.Allocator,
+    session_id: []const u8,
+    id: []const u8,
+    name: []const u8,
+    args_json: []const u8,
+    status: []const u8,
+    output: []const u8,
+) !void {
     try w.writeAll("{\"sessionId\":");
     try chat.writeJsonString(w, session_id);
     const initial = std.mem.eql(u8, status, "pending");
@@ -500,20 +585,23 @@ pub fn toolUpdateJson(
         try chat.writeJsonString(w, name);
         try w.writeAll(",\"kind\":");
         try chat.writeJsonString(w, toolKind(name));
+        // The one frame the arguments travel on, and the one place they are
+        // validated: a `rawInput` that is not JSON is left out rather than
+        // written into the notification, and a later status has nothing to
+        // validate against.
+        if (args_json.len != 0 and (std.json.validate(allocator, args_json) catch false)) {
+            try w.writeAll(",\"rawInput\":");
+            try w.writeAll(args_json);
+        }
     }
     try w.writeAll(",\"status\":");
     try chat.writeJsonString(w, status);
-    if (args_json.len != 0 and (std.json.validate(allocator, args_json) catch false)) {
-        try w.writeAll(",\"rawInput\":");
-        try w.writeAll(args_json);
-    }
     if (output.len != 0) {
         try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
         try chat.writeJsonString(w, output);
         try w.writeAll("}}]");
     }
     try w.writeAll("}}");
-    return aw.toOwnedSlice();
 }
 
 fn toolKind(name: []const u8) []const u8 {
@@ -834,7 +922,7 @@ test "ACP session accepts stdio MCP servers and rejects invalid input" {
     , .{});
     try std.testing.expectError(error.InvalidParams, parseNewSession(a, bad));
     // An omitted `mcpServers` is the empty list, as the doc above promises;
-    // a present null is the same. Any other type is invalid params.
+    // an explicit null is invalid params (the field's type is an array). Any other non-array type is also invalid params.
     const omitted = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"cwd":"/tmp"}
     , .{});
@@ -843,7 +931,7 @@ test "ACP session accepts stdio MCP servers and rejects invalid input" {
     const nulled = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"cwd":"/tmp","mcpServers":null}
     , .{});
-    try std.testing.expectEqual(@as(usize, 0), (try parseNewSession(a, nulled)).servers.len);
+    try std.testing.expectError(error.InvalidParams, parseNewSession(a, nulled));
     const wrong_type = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"cwd":"/tmp","mcpServers":"none"}
     , .{});
@@ -904,6 +992,215 @@ test "ACP session accepts http MCP servers and optional directories" {
     try std.testing.expectEqualStrings("http://127.0.0.1:8080/mcp", (try parseNewSession(a, loopback)).servers[0].url);
 }
 
+/// The fuzz seeds below split their bytes into fields with `mcp.splitOnNul`,
+/// which owns the rule and is shared with the harnesses that call a server, so
+/// a seed is split into fields one way rather than two.
+
+// `session/new` is the one request on this connection that decides what this
+// run starts and where it may work: the client's bytes become a cwd, a set of
+// extra roots, and the command line, arguments, environment and URLs of the MCP
+// servers the run spawns or calls. The cases above say what the ordinary
+// spellings do; the corpus here is those spellings plus the ones a wrong or
+// hostile client sends, and the mutations are the fields nobody wrote down. The
+// parts are one line each, nul separated: cwd, server name, command, argument,
+// environment name, environment value, url, header name, header value,
+// directory.
+const session_corpus = [_][]const u8{
+    "/workspace\x00tools\x00/bin/server\x00--stdio\x00KEY\x00secret\x00https://example.test/mcp\x00Authorization\x00Bearer t\x00/tmp/shared",
+    "/workspace\x00tools\x00/bin/server\x00--stdio\x00\x00\x00\x00\x00\x00",
+    "/\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+    "relative\x00tools\x00\x00\x00\x00\x00\x00\x00\x00",
+    "..\\..\\windows\x00slow\x00cmd.exe\x00/a\x00A=B\x00\x00http://127.0.0.1:9/mcp\x00X-Key:\x00a\r\nHost: x\x00../etc",
+    "/tmp/\x1b[31m\x00\x1b[31m\x00/bin/sh\x00-c\x00\u{65e5}\x00\u{8a00}\x00https://\u{202e}mcp\x00\x00\x00/tmp/\u{feff}",
+};
+
+test "a fuzzed session request names the servers it asked for, in its own order" {
+    try std.testing.fuzz({}, fuzzSessionParams, .{ .corpus = &session_corpus });
+}
+
+fn fuzzSessionParams(_: void, smith: *std.testing.Smith) !void {
+    var raw: [4 * 1024]u8 = undefined;
+    const bytes: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+    const parts = mcp.splitOnNul(bytes, 10);
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // Half the runs put the client's directory bytes under a root, so the
+    // accept path is reached with the fuzzer's bytes in it; the other half
+    // sends them as they are, which is the refusal a relative path gets.
+    const cwd: []const u8 = if (smith.index(2) == 0) try arena.print("/{s}", .{parts[0]}) else parts[0];
+
+    // A cwd with a nul in it is the one thing no absolute path can be: the
+    // spawn would cut the path at that byte. Half the runs send one, so the
+    // refusal every string field makes is reached with bytes rather than with
+    // a hand-written frame, and the rest reach the assertions below.
+    const nul = smith.index(2) == 0;
+    const cwd_field: []const u8 = if (nul) try arena.print("{s}\x00tail", .{cwd}) else cwd;
+
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeAll("{\"cwd\":");
+    try chat.writeJsonString(w, cwd_field);
+
+    const dir_count = smith.index(3);
+    var dirs: [2][]const u8 = undefined;
+    try w.writeAll(",\"additionalDirectories\":[");
+    for (0..dir_count) |at| {
+        dirs[at] = if (smith.index(2) == 0) try arena.print("/{s}", .{parts[9]}) else parts[9];
+        if (at != 0) try w.writeAll(",");
+        try chat.writeJsonString(w, dirs[at]);
+    }
+    try w.writeAll("],\"mcpServers\":[");
+    const count = smith.index(3);
+    var names: [2][]const u8 = undefined;
+    var kinds: [2]Transport = undefined;
+    for (0..count) |at| {
+        if (at != 0) try w.writeAll(",");
+        // A numbered name, so a result that reorders or drops servers is one
+        // this check can name rather than a set it happens to match.
+        names[at] = try arena.print("{s}{d}", .{ parts[1], at });
+        const kind: Transport = switch (smith.index(3)) {
+            0 => .stdio,
+            1 => .http,
+            else => .sse,
+        };
+        kinds[at] = kind;
+        try w.writeAll("{\"name\":");
+        try chat.writeJsonString(w, names[at]);
+        switch (kind) {
+            .stdio => {
+                try w.writeAll(",\"command\":");
+                try chat.writeJsonString(w, parts[2]);
+                const arg_count = smith.index(3);
+                try w.writeAll(",\"args\":[");
+                for (0..arg_count) |arg_at| {
+                    if (arg_at != 0) try w.writeAll(",");
+                    try chat.writeJsonString(w, parts[3]);
+                }
+                try w.writeAll("],\"env\":[");
+                if (smith.index(2) == 0) {
+                    try w.writeAll("{\"name\":");
+                    try chat.writeJsonString(w, parts[4]);
+                    try w.writeAll(",\"value\":");
+                    try chat.writeJsonString(w, parts[5]);
+                    try w.writeAll("}");
+                }
+                try w.writeAll("]");
+            },
+            .http, .sse => {
+                try w.writeAll(",\"type\":");
+                try chat.writeJsonString(w, @tagName(kind));
+                try w.writeAll(",\"url\":");
+                try chat.writeJsonString(w, parts[6]);
+                const header_count = smith.index(3);
+                try w.writeAll(",\"headers\":[");
+                for (0..header_count) |header_at| {
+                    if (header_at != 0) try w.writeAll(",");
+                    try w.writeAll("{\"name\":");
+                    try chat.writeJsonString(w, parts[7]);
+                    try w.writeAll(",\"value\":");
+                    try chat.writeJsonString(w, parts[8]);
+                    try w.writeAll("}");
+                }
+                try w.writeAll("]");
+            },
+        }
+        try w.writeAll("}");
+    }
+    try w.writeAll("]}");
+
+    // The harness wrote the document, so a parse failure here is the harness
+    // rather than the client's bytes.
+    const params = std.json.parseFromSliceLeaky(std.json.Value, arena, aw.written(), .{}) catch
+        return error.TestUnexpectedResult;
+
+    const session = parseNewSession(arena, params) catch |err| switch (err) {
+        // The fields this request cannot use: a cwd or directory that is not
+        // absolute, a server with no name, no command or no url, an
+        // environment name holding the `=` of its own spelling, a header name
+        // holding the colon of its line or a line break in either half.
+        error.InvalidParams => return,
+        else => return err,
+    };
+
+    // A cwd this file accepted is one a child can be started in: absolute, and
+    // the client's bytes rather than a path the parser invented.
+    try std.testing.expect(std.fs.path.isAbsolute(session.cwd));
+    try std.testing.expectEqualStrings(cwd, session.cwd);
+    try std.testing.expectEqual(dir_count, session.additional_directories.len);
+    for (session.additional_directories, 0..) |dir, at| {
+        try std.testing.expect(std.fs.path.isAbsolute(dir));
+        try std.testing.expectEqualStrings(dirs[at], dir);
+    }
+
+    // One entry per server the client sent, in the order it sent them: a
+    // server dropped here is a tool set the model was told it has and does
+    // not, and one reordered is a session whose listing does not match its
+    // request.
+    try std.testing.expectEqual(count, session.servers.len);
+    try std.testing.expectEqual(count, session.mcp_servers.len);
+    for (session.servers, 0..) |entry, at| {
+        try std.testing.expectEqualStrings(names[at], entry.name);
+        try std.testing.expectEqualStrings(names[at], session.mcp_servers[at].entry.name);
+        try std.testing.expectEqual(kinds[at], session.mcp_servers[at].transport);
+        // Every pair a spawn is handed is one that can be handed over: a name
+        // or value carrying a NUL cuts the command line at that byte.
+        for (entry.env) |pair| {
+            try std.testing.expect(std.mem.indexOfScalar(u8, pair[0], 0) == null);
+            try std.testing.expect(std.mem.indexOfScalar(u8, pair[1], 0) == null);
+            try std.testing.expect(std.mem.indexOfScalar(u8, pair[0], '=') == null);
+        }
+        for (entry.headers) |pair| {
+            try std.testing.expect(std.mem.indexOfScalar(u8, pair[0], 0) == null);
+            try std.testing.expect(std.mem.indexOfScalar(u8, pair[1], 0) == null);
+            try std.testing.expect(std.mem.indexOfAny(u8, pair[0], "\r\n") == null);
+            try std.testing.expect(std.mem.indexOfAny(u8, pair[1], "\r\n") == null);
+        }
+        switch (kinds[at]) {
+            .stdio => {
+                // A stdio entry is a process this run starts: the command and
+                // every argument are the client's bytes, a command that is
+                // empty is one the spawn cannot run, and the url of a stdio
+                // entry is nothing rather than a leftover.
+                try std.testing.expect(entry.command.len != 0);
+                try std.testing.expectEqualStrings(parts[2], entry.command);
+                try std.testing.expect(std.mem.indexOfScalar(u8, entry.command, 0) == null);
+                for (entry.args) |arg| try std.testing.expectEqualStrings(parts[3], arg);
+                try std.testing.expectEqualStrings("", entry.url);
+            },
+            .http, .sse => {
+                try std.testing.expect(entry.url.len != 0);
+                try std.testing.expectEqualStrings(parts[6], entry.url);
+                try std.testing.expectEqualStrings("", entry.command);
+                // A bearer token the client sent is carried as the token
+                // itself: the MCP client writes the scheme back, so keeping
+                // the whole header would put `Bearer Bearer t` on the wire.
+                if (entry.headers.len != 0 and std.ascii.eqlIgnoreCase(parts[7], "authorization") and
+                    std.ascii.startsWithIgnoreCase(parts[8], "Bearer "))
+                {
+                    try std.testing.expectEqualStrings(parts[8]["Bearer ".len..], entry.api_key);
+                    // The header the token rides in is the one the client
+                    // spelled, in its own case, not a default this file chose.
+                    try std.testing.expectEqualStrings(parts[7], entry.api_key_header);
+                }
+            },
+        }
+    }
+
+    // The same request twice: the parser holds no state, so the session these
+    // bytes name is the one they name whatever came before it.
+    const again = try parseNewSession(arena, params);
+    try std.testing.expectEqualStrings(session.cwd, again.cwd);
+    try std.testing.expectEqual(session.servers.len, again.servers.len);
+    for (session.servers, again.servers) |entry, repeat| {
+        try std.testing.expectEqualStrings(entry.name, repeat.name);
+        try std.testing.expectEqualStrings(entry.command, repeat.command);
+        try std.testing.expectEqualStrings(entry.url, repeat.url);
+    }
+}
+
 test "ACP prompts flatten text and resources, and refuse media this agent cannot use" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -921,17 +1218,298 @@ test "ACP prompts flatten text and resources, and refuse media this agent cannot
     try std.testing.expectError(error.InvalidParams, parsePrompt(a, image));
 }
 
+test "an ACP file link reaches the model as the path the filesystem holds" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A space and an accent, spelled the way a URI has to spell them. The
+    // model is handed the decoded path, which is the name `read` and `edit`
+    // can open, and the URI as it was sent is still named beside it.
+    const encoded = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt","name":"a"}]}
+    , .{});
+    const prompt = try parsePrompt(a, encoded);
+    try std.testing.expect(std.mem.indexOf(u8, prompt.text, "(/tmp/caf\u{e9} r\u{e9}sum\u{e9}.txt from ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt.text, "file:///tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt") != null);
+
+    // A link with nothing to read back is the path alone, and a URI that is
+    // not a local file stays the URI it is: only a `file://` path claims to be
+    // a path, and decoding an identifier nobody opens would corrupt it.
+    const plain = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/a","name":"a"}]}
+    , .{});
+    const plain_prompt = try parsePrompt(a, plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain_prompt.text, "(/tmp/a from file:///tmp/a)") != null);
+    const remote = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"https://example.test/a%20b","name":"a"}]}
+    , .{});
+    const remote_prompt = try parsePrompt(a, remote);
+    try std.testing.expect(std.mem.indexOf(u8, remote_prompt.text, "https://example.test/a%20b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, remote_prompt.text, "a b") == null);
+}
+
+// `session/prompt` is the request a client sends once per turn, and its params
+// are what this file flattens into the text the model reads: text blocks are
+// the turn itself, a `resource_link` is a path the agent's own tools are
+// expected to open, and a resource's text is the client's own prose. The corpus
+// is one entry per block kind the protocol defines — text, a local file link
+// (with an escape, without one, an escape of an escape and one that stops
+// mid-token), a remote link, a resource carrying text, one carrying bytes —
+// plus the attributes a real client sends: an accent and a space a URI has to
+// spell, a name with terminal bytes, a right-to-left override and a byte-order
+// mark. The mutations are the attributes nobody wrote down. The parts are one
+// line each, nul separated: uri, name, text, session id.
+const prompt_corpus = [_][]const u8{
+    "\x00\x00hello\x00s",
+    "file:///tmp/a.txt\x00a\x00\x00s",
+    "file:///tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt\x00a\x00\x00s",
+    "https://example.test/a%20b\x00a\x00\x00s",
+    "file:///tmp/%2541%2\x00\x00\x00s",
+    "file:///tmp/\x00\x00\x00s",
+    "/tmp/a.txt\x00\x00\x00s",
+    "\x1b[31m\x00\x1b[31m\x00\x1b[31m\x00\x1b[31m",
+    "\u{65e5}\u{8a00}\x00\u{202e}gnp\x00\u{feff}\x00s",
+    "\x00\x00\x00\x00",
+};
+
+/// The block kinds a prompt carries. The first five are the ones this agent
+/// flattens; the last three are the refusals the protocol's own kinds and a
+/// resource with no content spell.
+const PromptBlock = enum { text, link, link_file, resource_text, resource_blob, resource_empty, image, audio };
+
+test "a fuzzed prompt is flattened from the blocks the client sent, or refused" {
+    try std.testing.fuzz({}, fuzzPromptParams, .{ .corpus = &prompt_corpus });
+}
+
+fn fuzzPromptParams(_: void, smith: *std.testing.Smith) !void {
+    var raw: [4 * 1024]u8 = undefined;
+    const bytes: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+    const parts = mcp.splitOnNul(bytes, 4);
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const count = 1 + smith.index(3);
+    // Beside each block, what the harness wrote for it: the kind, the uri the
+    // link names, the name the client gave it, and the text it carries. The
+    // expectations below are these, not a second reading of the parser under
+    // test.
+    var kinds: [3]PromptBlock = undefined;
+    var uris: [3][]const u8 = undefined;
+    var names: [3][]const u8 = undefined;
+    var texts: [3][]const u8 = undefined;
+    var refused = false;
+    // A session id with a nul in it is one this file refuses, because every
+    // string it reads is checked for the byte that would cut it in two. Half
+    // the runs send one, so the refusal reaches the fuzzer.
+    const nul = smith.index(2) == 0;
+    const session: []const u8 = if (nul) try arena.print("{s}\x00tail", .{parts[3]}) else parts[3];
+
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    const w = &aw.writer;
+    try w.writeAll("{\"sessionId\":");
+    try chat.writeJsonString(w, session);
+    try w.writeAll(",\"prompt\":[");
+    for (0..count) |at| {
+        if (at != 0) try w.writeAll(",");
+        const kind: PromptBlock = @fromBackingInt(@intCast(smith.index(std.enums.values(PromptBlock).len)));
+        kinds[at] = kind;
+        uris[at] = "";
+        names[at] = "";
+        texts[at] = "";
+        switch (kind) {
+            .text => {
+                texts[at] = parts[2];
+                try w.writeAll("{\"type\":\"text\",\"text\":");
+                try chat.writeJsonString(w, parts[2]);
+                try w.writeAll("}");
+            },
+            .link, .link_file => {
+                // Half the links are the client's uri as it stands and half are
+                // the same bytes under a local root, so the percent-decoding
+                // path that hands the model a path its `read` can open is
+                // reached with the fuzzer's bytes in it.
+                const uri: []const u8 = if (kind == .link_file) try arena.print("file:///{s}", .{parts[0]}) else parts[0];
+                uris[at] = uri;
+                const with_name = smith.index(2) == 0;
+                // A link with no name of its own is named by its uri, which is
+                // the name the model sees for it.
+                names[at] = if (with_name) parts[1] else uri;
+                try w.writeAll("{\"type\":\"resource_link\",\"uri\":");
+                try chat.writeJsonString(w, uri);
+                if (with_name) {
+                    try w.writeAll(",\"name\":");
+                    try chat.writeJsonString(w, parts[1]);
+                }
+                try w.writeAll("}");
+            },
+            .resource_text => {
+                uris[at] = parts[0];
+                texts[at] = parts[2];
+                try w.writeAll("{\"type\":\"resource\",\"resource\":{\"uri\":");
+                try chat.writeJsonString(w, parts[0]);
+                try w.writeAll(",\"text\":");
+                try chat.writeJsonString(w, parts[2]);
+                try w.writeAll("}}");
+            },
+            .resource_blob => {
+                uris[at] = parts[0];
+                try w.writeAll("{\"type\":\"resource\",\"resource\":{\"uri\":");
+                try chat.writeJsonString(w, parts[0]);
+                try w.writeAll(",\"blob\":\"AA==\"}}");
+            },
+            .resource_empty => {
+                refused = true;
+                try w.writeAll("{\"type\":\"resource\",\"resource\":{\"uri\":");
+                try chat.writeJsonString(w, parts[0]);
+                try w.writeAll("}}");
+            },
+            .image, .audio => {
+                // The two kinds ACP defines that this agent advertises no
+                // capability for. The data is never read, so the block is the
+                // kind alone.
+                refused = true;
+                try w.writeAll("{\"type\":");
+                try chat.writeJsonString(w, @tagName(kind));
+                try w.writeAll("}");
+            },
+        }
+    }
+    try w.writeAll("]}");
+
+    // The harness wrote the document, so a parse failure here is the harness
+    // rather than the client's bytes.
+    const params = std.json.parseFromSliceLeaky(std.json.Value, arena, aw.written(), .{}) catch
+        return error.TestUnexpectedResult;
+
+    const prompt = parsePrompt(arena, params) catch |err| switch (err) {
+        error.InvalidParams => {
+            // The only requests this file refuses are the ones holding a block
+            // it cannot flatten, or a string field carrying the nul that would
+            // cut it in two. A prompt of blocks it reads, with no nul in any of
+            // them, is never refused, so a refusal here has to be one the
+            // harness wrote.
+            try std.testing.expect(refused or nul);
+            return;
+        },
+        error.OutOfMemory => return err,
+    };
+    try std.testing.expect(!refused and !nul);
+
+    // The same params twice: the parser holds no state, and the turn the model
+    // reads cannot depend on how many prompts came before it.
+    const again = try parsePrompt(arena, params);
+    try std.testing.expectEqualStrings(prompt.text, again.text);
+
+    var resources: usize = 0;
+    var only_text = true;
+    var want_text: std.ArrayList(u8) = .empty;
+    defer want_text.deinit(std.testing.allocator);
+    for (kinds[0..count], 0..) |kind, at| {
+        if (kind != .text) only_text = false;
+        switch (kind) {
+            .text => {
+                // Text blocks are the client's turn: concatenated in the order
+                // it sent them, and never dropped, because a dropped block is a
+                // turn the model answers without part of what was asked.
+                try want_text.appendSlice(std.testing.allocator, texts[at]);
+                if (texts[at].len != 0)
+                    try std.testing.expect(std.mem.indexOf(u8, prompt.text, texts[at]) != null);
+            },
+            .link, .link_file => {
+                resources += 1;
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, uris[at]) != null);
+                if (names[at].len != 0)
+                    try std.testing.expect(std.mem.indexOf(u8, prompt.text, names[at]) != null);
+                if (kind == .link_file) {
+                    // A local file link reaches the model as the path its own
+                    // tools can open, so the decoded spelling is in the turn
+                    // and never only the `%XX` one. Reading the escapes back
+                    // can only ever shorten a uri, so a link cannot grow the
+                    // turn past the bytes the client sent.
+                    const decoded = try chat.percentDecode(arena, uris[at]["file://".len..]);
+                    try std.testing.expect(std.mem.indexOf(u8, prompt.text, decoded) != null);
+                    try std.testing.expect(decoded.len <= uris[at].len);
+                }
+            },
+            .resource_text => {
+                resources += 1;
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, uris[at]) != null);
+                if (texts[at].len != 0)
+                    try std.testing.expect(std.mem.indexOf(u8, prompt.text, texts[at]) != null);
+            },
+            .resource_blob => {
+                resources += 1;
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, uris[at]) != null);
+            },
+            // The refusal arms returned above: a prompt holding one is one this
+            // file does not flatten at all.
+            .resource_empty, .image, .audio => unreachable,
+        }
+    }
+    // Nothing is dropped on the way out either: every resource block is named
+    // in the turn the model reads. A text block's own bytes can spell the
+    // marker, so this is the count the harness wrote and no fewer.
+    try std.testing.expect(std.mem.count(u8, prompt.text, "[resource: ") >= resources);
+    // A prompt of text and nothing else flattens to exactly the text the client
+    // sent: no separator, no prefix and no rewrite is added between blocks.
+    if (only_text) try std.testing.expectEqualStrings(want_text.items, prompt.text);
+}
+
+// A reply is matched to its request by id alone, so the id, the code, the
+// message and any `data` are the whole answer. Each line is compared as the
+// bytes a client parses rather than as fragments: a reply that dropped the
+// message, left a quote in it unescaped, or wrote the error object outside the
+// envelope still contains the id and the code the old checks looked for, so
+// those checks passed on a reply a client could not read.
 test "ACP results and errors keep the request id" {
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     const id = std.json.Value{ .integer = 7 };
     try writeResult(&w, id, "{\"sessionId\":\"s\"}");
     try std.testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"sessionId\":\"s\"}}\n", w.buffered());
-    var ebuf: [256]u8 = undefined;
+    var ebuf: [512]u8 = undefined;
     var ew: std.Io.Writer = .fixed(&ebuf);
     try writeErrorDataResponse(&ew, std.json.Value{ .string = "x" }, ErrorCode.invalid_params, "bad", null);
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "\"id\":\"x\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, ew.buffered(), "-32602") != null);
+    var nbuf: [512]u8 = undefined;
+    var nw: std.Io.Writer = .fixed(&nbuf);
+    try writeErrorDataResponse(&nw, null, ErrorCode.invalid_request, "Invalid request", "{\"sessionId\":\"missing\"}");
+    try std.testing.expectEqualStrings(
+        "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid request\"," ++
+            "\"data\":{\"sessionId\":\"missing\"}}}\n",
+        nw.buffered(),
+    );
+}
+
+test "the tool arguments ride on the tool_call frame, once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const args = "{\"path\":\"a.txt\",\"content\":\"hello\"}";
+    // The frame that opens the call carries the arguments, under the name ACP
+    // gives them, so a client has them from the first update it reads.
+    const initial = try toolUpdateJson(a, "s", "call-1", "write", args, "pending", "");
+    try std.testing.expect(std.mem.indexOf(u8, initial, "\"sessionUpdate\":\"tool_call\"") != null);
+    const raw = try std.fmt.allocPrint(a, "\"rawInput\":{s}", .{args});
+    try std.testing.expect(std.mem.indexOf(u8, initial, raw) != null);
+    // The status frames are updates to a call the client already holds, so the
+    // arguments are not re-sent and not re-parsed: a call is emitted three
+    // times, and a `write` streams the file it writes as its arguments.
+    for ([_][]const u8{ "in_progress", "completed", "failed" }) |status| {
+        const update = try toolUpdateJson(a, "s", "call-1", "write", args, status, "output");
+        try std.testing.expect(std.mem.indexOf(u8, update, "\"sessionUpdate\":\"tool_call_update\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, update, "\"rawInput\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, update, args) == null);
+        try std.testing.expect(std.mem.indexOf(u8, update, "\"content\":[{\"type\":\"content\"") != null);
+    }
+    // Arguments that are not a JSON value are left out of the one frame that
+    // carries them, rather than written into the notification whole.
+    const broken = try toolUpdateJson(a, "s", "call-2", "bash", "{\"command\": \"ls -", "pending", "");
+    try std.testing.expect(std.mem.indexOf(u8, broken, "\"rawInput\"") == null);
 }
 
 test "ACP initialize advertises version, capabilities and the binary's own version" {
@@ -955,6 +1533,9 @@ test "ACP config options name the same modes the session advertises" {
     const code = try configOptionsJson(arena.allocator(), "model-x", &.{}, "code");
     try std.testing.expect(std.mem.indexOf(u8, code, "\"currentValue\":\"code\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, code, "\"currentValue\":\"auto\"") == null);
+    try std.testing.expectEqualStrings("code", parseMode("code").?);
+    try std.testing.expectEqualStrings("auto", parseMode("auto").?);
+    try std.testing.expect(parseMode("other") == null);
     const state = try sessionStateJson(arena.allocator(), "model-x", &.{}, "code");
     try std.testing.expect(std.mem.indexOf(u8, state, "\"currentModeId\":\"code\"") != null);
     const fallback = try modesJson(arena.allocator(), "other");
@@ -1006,4 +1587,423 @@ pub fn parseRequest(allocator: std.mem.Allocator, frame_in: []const u8) !Request
         else => return error.InvalidRequest,
     };
     return .{ .id = id, .method = method.string, .params = params };
+}
+
+test "ACP session reads an omitted mcpServers list as no servers" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // ACP's schema requires the field, but a client with no servers to offer
+    // should not have to send a list it does not use: the omission connects
+    // none, exactly as an empty list does.
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp"}
+    , .{});
+    const session = try parseNewSession(a, value);
+    try std.testing.expectEqualStrings("/tmp", session.cwd);
+    try std.testing.expectEqual(@as(usize, 0), session.servers.len);
+    try std.testing.expectEqual(@as(usize, 0), session.mcp_servers.len);
+    const empty = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp","mcpServers":[]}
+    , .{});
+    try std.testing.expectEqual(@as(usize, 0), (try parseNewSession(a, empty)).servers.len);
+    // An explicit null is not the omitted list: the field's type is an array.
+    const nulled = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp","mcpServers":null}
+    , .{});
+    try std.testing.expectError(error.InvalidParams, parseNewSession(a, nulled));
+}
+
+// The frame the streaming path writes is the same frame the builder would
+// have: the envelope, the params and the newline, byte for byte. A client
+// cannot tell which of the two wrote it, so the reuse behind the writer is
+// invisible on the wire.
+test "a notification frame writer and the params builder write the same bytes" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const params = try messageUpdateJson(a, "session/1", "agent_message_chunk", "he said \"hi\"\n");
+    var whole: std.Io.Writer.Allocating = .init(a);
+    try writeNotification(&whole.writer, "session/update", params);
+    var frame: std.Io.Writer.Allocating = .init(a);
+    try writeMessageUpdateNotification(&frame.writer, "session/1", "agent_message_chunk", "he said \"hi\"\n");
+    const frame_bytes = frame.written();
+    try std.testing.expectEqualStrings(whole.written(), frame_bytes);
+    try std.testing.expectEqual('\n', frame_bytes[frame_bytes.len - 1]);
+
+    var tool_whole: std.Io.Writer.Allocating = .init(a);
+    try writeNotification(&tool_whole.writer, "session/update", try toolUpdateJson(a, "session/1", "call/1", "read", "{\"path\":\"a.zig\"}", "completed", "file text"));
+    var tool_frame: std.Io.Writer.Allocating = .init(a);
+    try writeToolUpdateNotification(&tool_frame.writer, a, "session/1", "call/1", "read", "{\"path\":\"a.zig\"}", "completed", "file text");
+    try std.testing.expectEqualStrings(tool_whole.written(), tool_frame.written());
+
+    // One line of JSON, ending where the frame ends rather than where a
+    // previous frame in the same buffer left off.
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, frame_bytes, .{});
+    try std.testing.expectEqualStrings("2.0", parsed.object.get("jsonrpc").?.string);
+    try std.testing.expectEqualStrings("session/update", parsed.object.get("method").?.string);
+}
+
+// `session/new` and `session/prompt` are the two client frames that carry
+// structured params: a directory, one entry per MCP server the run will start,
+// and the blocks a prompt is flattened from. The envelope around them is
+// fuzzed above, which stops at `params`; what a client puts inside it is read
+// only by the parsers here, and a mistake in one of them is a run started in
+// the wrong directory, a child process spawned from a command line nobody
+// wrote, or a server skipped with a line on stderr instead of a session
+// answered. `fuzzSessionParams` and `fuzzPromptParams` above build each field
+// from a template; these splice the fuzzer's raw bytes into the params instead,
+// and hold every accepted shape to the properties the callers rely on whether
+// or not it crashed.
+//
+// `std.testing.fuzz` runs these corpora on every `zig build test`, and through
+// the fuzzer's mutations when the test binary is built in fuzz mode.
+const session_params_corpus = [_][]const u8{
+    "",
+    "{",
+    "[]",
+    "null",
+    "\"cwd\"",
+    "{}",
+    \\{"cwd":"/tmp","mcpServers":[]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"tools","command":"/bin/server","args":["--stdio"],"env":[{"name":"KEY","value":"secret"}]}]}
+    \\{"cwd":"/workspace","mcpServers":[{"type":"stdio","name":"s","command":"/bin/s","args":[]}]}
+    \\{"cwd":"/workspace","additionalDirectories":["/tmp/shared"],"mcpServers":[{"type":"http","name":"remote","url":"https://example.test/mcp","headers":[{"name":"Authorization","value":"Bearer token"}]}]}
+    \\{"cwd":"/workspace","mcpServers":[{"type":"http","name":"remote","url":"https://example.test/mcp","headers":[{"name":"X-Api-Key","value":"k"}]}]}
+    \\{"cwd":"/workspace","mcpServers":[{"type":"sse","name":"events","url":"https://example.test/sse"}]}
+    \\{"cwd":"relative","mcpServers":[]}
+    \\{"cwd":"/tmp"}
+    \\{"cwd":"/tmp","mcpServers":{}}
+    \\{"cwd":"/tmp","mcpServers":[{}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"","command":"/bin/s","args":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"a__b","command":"/bin/s","args":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"","args":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":"--stdio"}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[1,null,"ok"]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[],"env":[{"name":"A=B","value":"x"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[],"env":[{"name":"K","value":"v"},{"name":7,"value":"v"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[],"env":{}}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"grpc","name":"n","command":"/bin/s","args":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"","headers":[]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X-Key:","value":"v"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X-Key","value":"a\r\nHost: b"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X Key","value":"v"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"X-Key","value":"a\u001bb"}]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"r","url":"https://e.test/mcp","headers":[{"name":"Content-Type","value":"application/json"},{"name":"X-Extra","value":"1"}]}]}
+    \\{"cwd":"/tmp","additionalDirectories":["relative","/tmp/ok"],"mcpServers":[]}
+    \\{"cwd":"/tmp","additionalDirectories":"/tmp","mcpServers":[]}
+    \\{"cwd":"/tmp\u0000/x","mcpServers":[]}
+    \\{"cwd":"C:\\\\tmp","mcpServers":[]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[],"env":[{"name":"K","value":"v"}],"extra":{"deep":[1,{"a":[]}]}}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"\u001b[31mred","command":"/bin/s","args":["\u0000"]}]}
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[]}]} trailing
+    \\{"cwd":"/tmp","mcpServers":[{"name":"n","command":"/bin/s","args":[]}]}{"cwd":"/"}
+};
+
+test "a fuzzed session/new names a directory and entries the run can act on" {
+    try std.testing.fuzz({}, fuzzSplicedSessionParams, .{ .corpus = &session_params_corpus });
+}
+
+fn fuzzSplicedSessionParams(_: void, smith: *std.testing.Smith) !void {
+    var raw: [16 * 1024]u8 = undefined;
+    const bytes: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // Params are what `parseRequest` handed on, which is a value built from a
+    // document no deeper than `max_frame_depth`. Bytes that are not one are
+    // spliced into every field an entry has instead, so a mutated brace costs
+    // the run a different shape rather than the walk inside `parseMcpServer`.
+    const params = paramsValue(arena, bytes) orelse try splicedSessionParams(arena, bytes);
+
+    const session = parseNewSession(arena, params) catch |err| switch (err) {
+        // The refusal a caller answers with `-32602`. Params this parser could
+        // not read are params it cannot read a second time, so a refusal that
+        // depended on when it was asked is a frame two runs disagree on.
+        error.InvalidParams => {
+            try std.testing.expectError(error.InvalidParams, parseNewSession(arena, params));
+            return;
+        },
+        else => return err,
+    };
+
+    // The directory is the one the run switches to before it does anything
+    // else: absolute, and free of the byte that would end it inside a syscall.
+    try std.testing.expect(std.fs.path.isAbsolute(session.cwd));
+    try std.testing.expect(std.mem.indexOfScalar(u8, session.cwd, 0) == null);
+
+    // Two views of one list. A caller indexes `mcp_servers` beside `servers`,
+    // so one that is shorter than the other hands a caller another server's
+    // transport, or reads past the end.
+    try std.testing.expectEqual(session.servers.len, session.mcp_servers.len);
+
+    // The roots a session may touch are the paths its tools open, so each is
+    // one an absolute open can take and nothing else.
+    for (session.additional_directories) |dir| {
+        try std.testing.expect(std.fs.path.isAbsolute(dir));
+        try std.testing.expect(std.mem.indexOfScalar(u8, dir, 0) == null);
+    }
+
+    for (session.mcp_servers, session.servers) |server, entry| {
+        const transport = server.transport;
+        try std.testing.expectEqualStrings(server.entry.name, entry.name);
+        try std.testing.expectEqualStrings(server.entry.command, entry.command);
+
+        // A name is what the server is reported under and the half of every
+        // exposed tool name that says which server owns it.
+        try std.testing.expect(entry.name.len != 0);
+        try std.testing.expect(std.mem.indexOfScalar(u8, entry.name, 0) == null);
+        switch (transport) {
+            .stdio => {
+                // The child's argv, which a NUL would cut short: the command
+                // would run as a prefix of itself, and an argument would reach
+                // it looking like the one before.
+                try std.testing.expect(entry.command.len != 0);
+                try std.testing.expect(std.mem.indexOfScalar(u8, entry.command, 0) == null);
+                try std.testing.expectEqual(@as(usize, 0), entry.url.len);
+                for (entry.args) |arg| try std.testing.expect(std.mem.indexOfScalar(u8, arg, 0) == null);
+                // The variables the child is handed on top of the scrubbed
+                // environment: a key with an `=` in it is a second variable
+                // smuggled past the name the entry spells.
+                for (entry.env) |pair| {
+                    try std.testing.expect(pair[0].len != 0);
+                    try std.testing.expect(std.mem.indexOfScalar(u8, pair[0], '=') == null);
+                    try std.testing.expect(std.mem.indexOfScalar(u8, pair[0], 0) == null);
+                    try std.testing.expect(std.mem.indexOfScalar(u8, pair[1], 0) == null);
+                }
+            },
+            .http, .sse => {
+                // The header list this build sends, with the key header it
+                // always has: a name or a value carrying a line break is a
+                // second request spliced into the first.
+                try std.testing.expect(entry.url.len != 0);
+                try std.testing.expect(std.mem.indexOfScalar(u8, entry.url, 0) == null);
+                try std.testing.expect(entry.api_key_header.len != 0);
+                try std.testing.expect(std.mem.indexOfAny(u8, entry.api_key_header, ":\r\n\x00") == null);
+                for (entry.headers) |header| {
+                    try std.testing.expect(header[0].len != 0);
+                    try std.testing.expect(std.mem.indexOfAny(u8, header[0], ":\r\n\x00") == null);
+                    try std.testing.expect(std.mem.indexOfAny(u8, header[1], "\r\n\x00") == null);
+                }
+            },
+        }
+    }
+
+    // The same params read twice name the same session: this parser holds no
+    // state across calls, and a client that reconnects with the frame it sent
+    // once gets the session it asked for rather than the last one's shape.
+    const twice = try parseNewSession(arena, params);
+    try std.testing.expectEqualStrings(session.cwd, twice.cwd);
+    try std.testing.expectEqual(session.servers.len, twice.servers.len);
+    try std.testing.expectEqual(session.additional_directories.len, twice.additional_directories.len);
+    for (session.servers, twice.servers) |first, second| try std.testing.expectEqualStrings(first.name, second.name);
+}
+
+/// The bytes in every member of a `session/new`, for a seed that is not a
+/// document. A fuzzer that only ever produced params objects would stop at the
+/// first mutated brace, never reaching the checks the entries are held to.
+fn splicedSessionParams(arena: std.mem.Allocator, bytes: []const u8) !std.json.Value {
+    var jb = chat.JsonBuf.init(arena);
+    const w = jb.writer();
+    try w.writeAll("{\"cwd\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"mcpServers\":[{\"name\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"command\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"args\":[");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("],\"env\":[{\"name\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"value\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("}]},{\"type\":\"http\",\"name\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"url\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"headers\":[{\"name\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"value\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("}]}],\"additionalDirectories\":[");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("]}");
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, jb.items(), .{});
+}
+
+const prompt_params_corpus = [_][]const u8{
+    "",
+    "{",
+    "[]",
+    "null",
+    "{}",
+    \\{"sessionId":"s","prompt":[]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"hello"}]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/a","name":"a"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt","name":"a"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"https://example.test/a%20b"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource","resource":{"uri":"file:///tmp/b","text":"body"}}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource","resource":{"uri":"file:///tmp/b","blob":"AA=="}}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource","resource":{"uri":"file:///tmp/b"}}]}
+    \\{"sessionId":"s","prompt":[{"type":"image","mimeType":"image/png","data":"AA=="}]}
+    \\{"sessionId":"s","prompt":[{"type":"audio","mimeType":"audio/wav","data":"AA=="}]}
+    \\{"sessionId":"s","prompt":[{"type":"text"}]}
+    \\{"sessionId":"s","prompt":[{"text":"no type"}]}
+    \\{"sessionId":"s","prompt":["bare"]}
+    \\{"sessionId":"s","prompt":"not an array"}
+    \\{"sessionId":7,"prompt":[]}
+    \\{"prompt":[]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"has\u0000nul"}]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":""},{"type":"text","text":"\u001b[31m"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///%"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///%zz%2"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource_link","uri":"file:///tmp/%00"}]}
+    \\{"sessionId":"s","prompt":[{"type":"resource","resource":{"uri":"file:///tmp/b","text":"x","blob":"AA=="}}]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"caf\u00e9 \u65e5\u8a00"},{"type":"resource_link","uri":"file:///tmp/b"}]}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"x"}],"extra":{"deep":[1,{"a":[]}]}}
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"x"}]} trailing
+    \\{"sessionId":"s","prompt":[{"type":"text","text":"x"}]}{"sessionId":"t"}
+};
+
+test "a fuzzed prompt keeps every block the client attached, whole" {
+    try std.testing.fuzz({}, fuzzSplicedPromptParams, .{ .corpus = &prompt_params_corpus });
+}
+
+fn fuzzSplicedPromptParams(_: void, smith: *std.testing.Smith) !void {
+    var raw: [16 * 1024]u8 = undefined;
+    const bytes: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const params = paramsValue(arena, bytes) orelse try splicedPromptParams(arena, bytes);
+
+    const prompt = parsePrompt(arena, params) catch |err| switch (err) {
+        // Text and `resource_link` are the blocks this build advertises. An
+        // image, an audio block or a prompt that is not a block is refused
+        // with `-32602`, and the same params are refused again.
+        error.InvalidParams => {
+            try std.testing.expectError(error.InvalidParams, parsePrompt(arena, params));
+            return;
+        },
+        else => return err,
+    };
+
+    const blocks = params.object.get("prompt").?.array.items;
+    var given: usize = 0;
+    for (blocks) |block| {
+        const kind = try stringField(block, "type");
+        if (std.mem.eql(u8, kind, "text")) {
+            // A text block is the prompt: what the client wrote is what the
+            // model reads, with nothing cut.
+            const text = try stringField(block, "text");
+            try std.testing.expect(std.mem.indexOf(u8, prompt.text, text) != null);
+            given += text.len;
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "resource_link")) {
+            const uri = try stringField(block, "uri");
+            try std.testing.expect(std.mem.indexOf(u8, prompt.text, uri) != null);
+            if (std.mem.startsWith(u8, uri, "file:///")) {
+                // The decoded path is the name this run's tools can open, and
+                // the URI stays beside it so the two spellings of one link are
+                // both in front of the model.
+                const shown = try chat.percentDecode(arena, uri["file://".len..]);
+                try std.testing.expect(shown.len <= uri.len);
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, shown) != null);
+            }
+            given += uri.len;
+            continue;
+        }
+        if (std.mem.eql(u8, kind, "resource")) {
+            const resource = block.object.get("resource").?;
+            const uri = try stringField(resource, "uri");
+            try std.testing.expect(std.mem.indexOf(u8, prompt.text, uri) != null);
+            // A text resource carries its bytes; a blob is named by its uri and
+            // its size instead of spending the context on base64 the model
+            // cannot read.
+            if (resource.object.get("text")) |text_value| {
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, text_value.string) != null);
+                given += text_value.string.len;
+            }
+            continue;
+        }
+        // Every accepted block is one of the three above, so a kind this
+        // harness does not know is an acceptance `parsePrompt` does not make.
+        return error.TestUnexpectedResult;
+    }
+
+    // Nothing accepted is dropped and nothing is invented: the flattening
+    // carries at least the text and URIs it was given, and it is a flattening
+    // of the blocks rather than a copy of the params object.
+    try std.testing.expect(prompt.text.len >= given);
+    try std.testing.expect(prompt.text.len <= paramsTextBound(arena, params));
+
+    // The same params read twice flatten to the same text: the parser keeps no
+    // state across calls, so a prompt sent twice reaches the model the same
+    // way.
+    const twice = try parsePrompt(arena, params);
+    try std.testing.expectEqualStrings(prompt.text, twice.text);
+}
+
+/// An upper bound on the text one prompt can flatten to, counted from the
+/// params themselves: every string under `prompt` can appear in the answer at
+/// most twice (the decoded path and the URI it came from), and the brackets
+/// and labels this parser writes around one string are under 128 bytes. A
+/// flattening that grew a string it was given, or carried the whole object it
+/// was handed, is past this.
+fn paramsTextBound(arena: std.mem.Allocator, params: std.json.Value) usize {
+    var total: usize = 0;
+    var stack: std.ArrayList(std.json.Value) = .empty;
+    stack.append(arena, params) catch return std.math.maxInt(usize);
+    while (stack.pop()) |value| switch (value) {
+        .string => |s| total +|= 2 * s.len + 128,
+        .array => |a| stack.appendSlice(arena, a.items) catch return std.math.maxInt(usize),
+        .object => |o| {
+            var it = o.iterator();
+            while (it.next()) |entry| stack.append(arena, entry.value_ptr.*) catch return std.math.maxInt(usize);
+        },
+        else => {},
+    };
+    return total;
+}
+
+/// The bytes in every block a `session/prompt` can carry, for a seed that is
+/// not a document. The bytes reach a text block, a link's URI and a resource's
+/// URI and text, so one seed covers the three arms `parsePrompt` flattens.
+fn splicedPromptParams(arena: std.mem.Allocator, bytes: []const u8) !std.json.Value {
+    var jb = chat.JsonBuf.init(arena);
+    const w = jb.writer();
+    try w.writeAll("{\"sessionId\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"prompt\":[{\"type\":\"text\",\"text\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("},{\"type\":\"resource_link\",\"uri\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("},{\"type\":\"resource\",\"resource\":{\"uri\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll(",\"text\":");
+    try chat.writeJsonString(w, bytes);
+    try w.writeAll("}}]}");
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, jb.items(), .{});
+}
+
+/// The params a frame carries, or null for bytes the envelope parser refuses
+/// before this one sees them. The depth cap is the envelope's: a
+/// `std.json.Value` is built on the stack, and a document nested past
+/// `max_frame_depth` never reaches these parsers.
+fn paramsValue(arena: std.mem.Allocator, bytes: []const u8) ?std.json.Value {
+    var scanner = std.json.Scanner.initCompleteInput(arena, bytes);
+    defer scanner.deinit();
+    while (true) {
+        const token = scanner.next() catch return null;
+        if (token == .end_of_document) break;
+        if (scanner.stackHeight() > max_frame_depth) return null;
+    }
+    return std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch null;
 }

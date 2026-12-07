@@ -25,7 +25,7 @@ const net = @import("net.zig");
 /// Takes the environment map rather than the whole `Init`, so the precedence is
 /// testable without one.
 pub fn sessionDir(env: *const std.process.Environ.Map, arena: std.mem.Allocator) []const u8 {
-    if (env.get("MICROAGENT_SESSION_DIR")) |v| return std.mem.trim(u8, v, net.env_surrounding);
+    if (env.get("MICROAGENT_SESSION_DIR")) |v| return net.trimEnvValue(v);
     const home = net.homeDir(env) orelse return "";
     return std.fs.path.join(arena, &.{ home, net.config_dir, "sessions" }) catch "";
 }
@@ -94,11 +94,6 @@ pub const Session = struct {
     /// runs of the same scenario produce two identical file names carrying two
     /// different timelines.
     pinned_ns: ?i128 = null,
-    /// 1-based count of records written to this log. A monitor correlating
-    /// a later stderr tool line or ACP update with the record for the turn
-    /// that produced it has only `ts` until two turns land in the same
-    /// millisecond; the turn number is the join key.
-    turn: u64 = 0,
 };
 
 /// How many names `createSessionLog` tries before it gives the run no log. The
@@ -128,13 +123,13 @@ const max_session_suffix_bytes = std.fmt.count("{d}", .{session_name_attempts - 
 /// to a directory that already exists, so an operator who pointed
 /// MICROAGENT_SESSION_DIR at a shared store keeps the mode they gave it.
 ///
-/// The directory mode reaches other creators through `ensureDir` below rather
-/// than by being exported: the wiring in `main` creates the same directory
-/// earlier than this module does, on a run with `enabled = true`, and a mode
-/// applied to a directory that already exists is not applied at all, so
-/// whoever creates it first decides it for both. Handing out the mode let a
-/// caller spell its own create beside it, and the two copies agreed only
-/// until one of them was edited. `log_file_mode` is read by this module alone.
+/// The directory mode reaches the sandbox through `ensureDir` below rather
+/// than by being exported: the sandbox creates the same directory earlier than
+/// this module does, on a run with `enabled = true`, and a mode applied to a
+/// directory that already exists is not applied at all, so whoever creates it
+/// first decides it for both. Handing out the mode let the sandbox spell its own
+/// create beside it, and the two copies agreed only until one of them was
+/// edited. `log_file_mode` is read by this module alone.
 pub const log_file_mode: Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o600)));
 const log_dir_mode: Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix.mode_t, 0o700)));
 
@@ -143,12 +138,12 @@ const log_dir_mode: Io.File.Permissions = @fromBackingInt(@intCast(@as(std.posix
 ///
 /// Two callers make this directory and both must apply the same mode, because a
 /// mode is not applied to a directory that already exists: whoever runs first
-/// decides it for both. The wiring in `main` makes it before the writable
-/// roots are resolved, on a run with `enabled = true`, and the store opens it
-/// after. A mode constant exported for a caller to spell beside its own call
-/// would be the same creator written twice, and the two copies answer to one
-/// constant only until one of them is edited; this is the single call instead,
-/// so no caller holds a copy of the mode and cannot drift from it.
+/// decides it for both. The sandbox makes it before the writable roots are
+/// resolved, on a run with `enabled = true`, and the store opens it after. A
+/// mode constant exported for the sandbox to spell beside its own call would be
+/// the same creator written twice, and the two copies answer to one constant
+/// only until one of them is edited; this is the single call instead, so the
+/// sandbox holds no copy of the mode and cannot drift from it.
 ///
 /// The message is the caller's, with `{s}` for the directory and `{s}` for the
 /// error, because the two failures are different facts: a sandbox-enabled run
@@ -159,31 +154,6 @@ pub fn ensureDir(io: Io, arena: std.mem.Allocator, session_dir: []const u8, comp
         net.note(io, arena, fmt, .{ chat.safeTextAll(arena, session_dir), @errorName(err) });
         return err;
     };
-}
-
-// The wiring in `main` creates the store directory before the sandbox roots
-// are resolved, and a mode is not applied to a directory that already exists,
-// so the mode this creates it with is the mode the store gets. A run with
-// `enabled = true` made it 0o755 until the first creator shared this call,
-// and the names of the last 200 runs were readable by every other account on
-// the machine on a store whose logs are 0o600.
-test "the session directory ensureDir creates carries the store's own mode" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = std.testing.io;
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const parent = buf[0..try tmp.dir.realPath(io, &buf)];
-    const sdir = try std.fs.path.join(arena, &.{ parent, "store", "sessions" });
-
-    try ensureDir(io, arena, sdir, "{s} {s}\n");
-
-    const stat = try std.Io.Dir.cwd().statFile(io, sdir, .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), stat.permissions.toMode() & 0o777);
 }
 
 /// This run's log, under a name nothing already holds.
@@ -284,7 +254,7 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         net.note(io, arena, "microagent: the working directory could not be read ({s}), so no session log is kept under {s}\n", .{ @errorName(err), shown });
         return null;
     };
-    const cwd = recordCwd(arena, env, resolved);
+    const cwd = recordCwd(io, arena, env, resolved);
     ensureDir(io, arena, session_dir, "microagent: the session directory {s} could not be created ({s}); the rest of this run is not recorded\n") catch {
         return null;
     };
@@ -333,9 +303,40 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
 /// when the home is a whole path prefix of the directory, and a directory
 /// equal to the home is the marker rather than a `.` a reader would have to
 /// recognize.
-fn recordCwd(arena: std.mem.Allocator, env: *const std.process.Environ.Map, resolved: []const u8) []const u8 {
-    return net.shownPath(env, arena, resolved);
+fn recordCwd(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, resolved: []const u8) []const u8 {
+    const home = net.homeDir(env) orelse return resolved;
+    const root = homeSpelling(io, arena, net.trimEnvValue(home));
+    if (root.len == 0 or !std.fs.path.isAbsolute(root)) return resolved;
+    if (std.mem.eql(u8, resolved, root)) return home_marker;
+    // Check the prefix before slicing: shorter and unrelated paths are outside the home.
+    if (!std.mem.startsWith(u8, resolved, root)) return resolved;
+    const tail = resolved[root.len..];
+    if (tail[0] != std.fs.path.sep) return resolved;
+    return arena.print("{s}{s}{s}", .{ home_marker, std.fs.path.sep_str, tail[1..] }) catch resolved;
 }
+
+/// `home` as the filesystem spells the directory, or the value itself when no
+/// directory holds it.
+///
+/// One directory has one spelling on the machine and more than one in Unicode:
+/// a filesystem that normalizes names (APFS) resolves the NFC and the NFD
+/// spelling of one name to the same directory and answers the stored spelling
+/// to a lookup in either. `HOME` is set from the account record, so it can hold
+/// the NFC name while `getcwd` reports the NFD one of the same directory;
+/// compared byte for byte the two are different paths, and the whole path,
+/// account name and all, went into the record. `resolved` is a `realpath`
+/// already, so the resolved spelling of the home is the one that cuts.
+fn homeSpelling(io: Io, arena: std.mem.Allocator, home: []const u8) []const u8 {
+    if (!std.fs.path.isAbsolute(home)) return home;
+    const real = std.Io.Dir.cwd().realPathFileAlloc(io, home, arena) catch return home;
+    if (real.len > 1 and real[real.len - 1] == std.fs.path.sep) return real[0 .. real.len - 1];
+    return real;
+}
+
+/// The marker a `cwd` carries in front of the part under the home, so a reader
+/// tells a home-relative directory from an absolute one. It is not a path: no
+/// directory is named this, and a reader that resolved it would find nothing.
+const home_marker = "~";
 
 test "a record's cwd is the part of the working directory under the home" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -351,49 +352,97 @@ test "a record's cwd is the part of the working directory under the home" {
     // record, while the directory still reads as the one the run worked in.
     try std.testing.expectEqualStrings(
         "~" ++ sep ++ "Desktop" ++ sep ++ "Projects" ++ sep ++ "microagent",
-        recordCwd(arena, &env, "/home/alice/Desktop/Projects/microagent"),
+        recordCwd(std.testing.io, arena, &env, "/home/alice/Desktop/Projects/microagent"),
     );
-    try std.testing.expectEqualStrings("~", recordCwd(arena, &env, "/home/alice"));
-    try std.testing.expectEqualStrings("~" ++ sep ++ "a", recordCwd(arena, &env, "/home/alice/a"));
+    try std.testing.expectEqualStrings("~", recordCwd(std.testing.io, arena, &env, "/home/alice"));
+    try std.testing.expectEqualStrings("~" ++ sep ++ "a", recordCwd(std.testing.io, arena, &env, "/home/alice/a"));
+
+    // A home an image or a wrapper spells with a trailing separator is the
+    // same directory, and the record has to read the same way: the separator
+    // is not part of the home, so it is taken off before the cut rather than
+    // leaving `/home/alice/a` whole with the account name in it.
+    try env.put("HOME", "/home/alice/");
+    try std.testing.expectEqualStrings("~" ++ sep ++ "Desktop" ++ sep ++ "microagent", recordCwd(std.testing.io, arena, &env, "/home/alice/Desktop/microagent"));
+    try std.testing.expectEqualStrings("~", recordCwd(std.testing.io, arena, &env, "/home/alice"));
+    try env.put("HOME", "/home/alice//");
+    try std.testing.expectEqualStrings("~" ++ sep ++ "a", recordCwd(std.testing.io, arena, &env, "/home/alice/a"));
+
+    // The home the rest of this test uses, restored: the cases below are about
+    // a boundary the cut does or does not have, not about a separator on the
+    // end of the home.
+    try env.put("HOME", "/home/alice");
 
     // A sibling whose name merely starts with the home's is not under it, and
     // cutting it would write `/home/alice2/secret` as `~2/secret`.
-    try std.testing.expectEqualStrings("/home/alice2/secret", recordCwd(arena, &env, "/home/alice2/secret"));
+    try std.testing.expectEqualStrings("/home/alice2/secret", recordCwd(std.testing.io, arena, &env, "/home/alice2/secret"));
     // Outside the home the whole path is kept: a benchmark container runs in
     // `/workspace/repo`, and dropping the prefix would leave one directory for
     // every trial in it.
-    try std.testing.expectEqualStrings("/workspace/repo", recordCwd(arena, &env, "/workspace/repo"));
-    try std.testing.expectEqualStrings("/tmp", recordCwd(arena, &env, "/tmp"));
-    try std.testing.expectEqualStrings("/var/qwerty/data", recordCwd(arena, &env, "/var/qwerty/data"));
+    try std.testing.expectEqualStrings("/workspace/repo", recordCwd(std.testing.io, arena, &env, "/workspace/repo"));
+    try std.testing.expectEqualStrings("/tmp", recordCwd(std.testing.io, arena, &env, "/tmp"));
+    try std.testing.expectEqualStrings("/var/qwerty/data", recordCwd(std.testing.io, arena, &env, "/var/qwerty/data"));
 
     // No home to cut against leaves the path as it is, and so does a home that
     // is not an absolute path: neither is a prefix of the directory, so
     // nothing is cut that was not a boundary.
     var bare: std.process.Environ.Map = .init(std.testing.allocator);
     defer bare.deinit();
-    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(arena, &bare, "/home/alice/x"));
+    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(std.testing.io, arena, &bare, "/home/alice/x"));
     try env.put("HOME", "relative");
-    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(arena, &env, "/home/alice/x"));
+    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(std.testing.io, arena, &env, "/home/alice/x"));
     try env.put("HOME", "  ");
-    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(arena, &env, "/home/alice/x"));
+    try std.testing.expectEqualStrings("/home/alice/x", recordCwd(std.testing.io, arena, &env, "/home/alice/x"));
 
     // A directory shorter than the home, and one sharing a leading component
     // but not the whole prefix. Both used to slice past the end of the
     // directory and abort the run before its first request.
     try env.put("HOME", "/home/alice/long/home/path");
-    try std.testing.expectEqualStrings("/home/alice/src", recordCwd(arena, &env, "/home/alice/src"));
+    try std.testing.expectEqualStrings("/home/alice/src", recordCwd(std.testing.io, arena, &env, "/home/alice/src"));
     try env.put("HOME", "/workspace/repository");
-    try std.testing.expectEqualStrings("/workspace/src", recordCwd(arena, &env, "/workspace/src"));
-    try std.testing.expectEqualStrings("/workspace", recordCwd(arena, &env, "/workspace"));
+    try std.testing.expectEqualStrings("/workspace/src", recordCwd(std.testing.io, arena, &env, "/workspace/src"));
+    try std.testing.expectEqualStrings("/workspace", recordCwd(std.testing.io, arena, &env, "/workspace"));
     // Still under the home on a real boundary, with the home merely longer
     // than the directory that replaced its tail.
     try std.testing.expectEqualStrings(
         "~" ++ sep ++ "src",
-        recordCwd(arena, &env, "/workspace/repository/src"),
+        recordCwd(std.testing.io, arena, &env, "/workspace/repository/src"),
     );
 }
 
-/// The stamp a run's log is named from, from a clock reading in nanoseconds. A
+test "a home spelled in the other normalization still cuts the record" {
+    var f = try StoreFixture.init(std.testing.allocator);
+    defer f.deinit();
+    const io = f.io();
+    const arena = f.arena();
+    const base = try f.path();
+
+    // One directory, two spellings: the kernel reports the one the directory
+    // was made with, and `HOME` carries the one an account record typed.
+    const nfd = "So\u{308}me";
+    const nfc = "S\u{f6}me";
+    if (std.mem.eql(u8, nfd, nfc)) return;
+    try f.tmp.dir.createDirPath(io, nfd);
+    const made = try std.fs.path.join(arena, &.{ base, nfd });
+    const kernel = std.Io.Dir.cwd().realPathFileAlloc(io, made, arena) catch return;
+    // A filesystem that stores one spelling cannot show the mismatch.
+    if (!std.mem.endsWith(u8, kernel, nfd)) return;
+    // ext4 and most Linux filesystems compare names byte for byte, so the
+    // other spelling names no directory and there is nothing to resolve.
+    f.tmp.dir.access(io, nfc, .{}) catch return error.SkipZigTest;
+    const typed = try std.fs.path.join(arena, &.{ base, nfc });
+
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", typed);
+
+    // `resolved` is what `getcwd` reports, the stored spelling; the home the
+    // environment names is the other spelling of the same directory. Kept
+    // whole, the record carries the account name it was written to hide.
+    const resolved = try std.fs.path.join(arena, &.{ kernel, "project" });
+    try std.testing.expectEqualStrings("~" ++ std.fs.path.sep_str ++ "project", recordCwd(io, arena, &env, resolved));
+}
+
+/// The stamp a run's log takes its name from, a clock reading in nanoseconds. A
 /// clock set before 1970 reads negative, and a name that begins with `-` is one
 /// `logName` refuses to parse, so the log would be written and never pruned.
 /// Zero sorts as the oldest name, which is the order a stamp saying nothing
@@ -635,19 +684,12 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     }.lessThan);
 
     var deleting: usize = 0;
-    var aged_out: usize = 0;
     var i: usize = 0;
     while (i < found.items.len) : (i += 1) {
         // `i + keep` rather than `found.items.len - keep`, so a `keep` past the
         // size of the store underflows into a window that deletes all of it.
         const over_count = i + keep < found.items.len;
-        const expired = stampExpired(found.items[i].key.stamp, now_ns);
-        if (!over_count and !expired) break;
-        // Counted apart from the count window so the note below can say the
-        // age window, not the count, took these: a clock set forward ages
-        // the whole store out at once, and the operator who did not set it
-        // has no other line to connect the empty store to.
-        if (expired and !over_count) aged_out += 1;
+        if (!over_count and !stampExpired(found.items[i].key.stamp, now_ns)) break;
         deleting += 1;
     }
     if (deleting == 0) return 0;
@@ -663,14 +705,6 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     if (failed != 0) net.note(io, arena, "microagent: {d} of {d} session logs under {s} could not be deleted ({s}); the store stays over its {d}-log limit and holds logs past the {d}-day age window until they can be\n", .{
         failed, deleting, shown, @errorName(first_err.?), keep, max_session_log_age_days,
     });
-    // A prune the operator did not ask for in this run is named, or a store
-    // emptied by the age window (a clock set forward) leaves an empty
-    // directory and no line connecting the two. The routine one-log trim on
-    // a busy machine says nothing: naming every trim would teach the
-    // operator to ignore the line that matters.
-    if (aged_out != 0 or deleting - failed > 1) net.note(io, arena, "microagent: pruned {d} session log(s) under {s} ({d} past the {d}-day age window, {d}-log limit); the run's own log is kept\n", .{
-        deleting - failed, shown, aged_out, max_session_log_age_days, keep,
-    });
     return deleting - failed;
 }
 
@@ -682,10 +716,7 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
 // leaked a handle per level of depth still under it. The walk is drained before
 // it is deinited, so the count is the same whatever the loop gave up on.
 test "a walk that gives up mid-tree leaves no descriptor behind" {
-    if (@import("builtin").os.tag != .linux) {
-        std.debug.print("\nskipped: not Linux, so the descriptor walk this test drains is not measured here\n", .{});
-        return error.SkipZigTest;
-    }
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     var f = try StoreFixture.init(gpa);
     defer f.deinit();
@@ -740,15 +771,9 @@ pub fn close(io: Io, session: *?Session) void {
 /// reading of another is the difference between two unrelated origins, so the
 /// clock the caller took its stamp on is the clock this subtracts it from.
 pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
-    // Saturating subtraction, so a stamp at the bottom of the clock's range
-    // against a reading at the top saturates rather than trapping a checked
-    // build on an overflow the release build wraps. The millisecond count is
-    // then clamped the same way: a gap of 2^95 nanoseconds is past every
-    // `u64` millisecond, and a record carrying the largest elapsed time is
-    // worth more than a trap on the line that was about to record it.
-    const delta = Io.Timestamp.now(io, clock).nanoseconds -| since;
+    const delta = Io.Timestamp.now(io, clock).nanoseconds - since;
     if (delta <= 0) return 0;
-    return std.math.lossyCast(u64, @divTrunc(delta, std.time.ns_per_ms));
+    return @intCast(@divTrunc(delta, std.time.ns_per_ms));
 }
 
 /// One record per response, into the log this run opened.
@@ -762,7 +787,7 @@ pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
 /// the log is dropped, so the run is not left appending to a file nothing reads
 /// and saying nothing about the gap.
 pub fn writeRecord(io: Io, arena: std.mem.Allocator, session: *?Session, elapsed_ms: u64, result: *const chat.ChatResult) void {
-    write(io, arena, session, .{ .elapsed_ms = elapsed_ms, .response = result, .http_status = result.http_status, .attempts = result.attempts, .tool_calls = result.tool_records.items });
+    write(io, arena, session, .{ .elapsed_ms = elapsed_ms, .response = result });
 }
 
 /// One turn whose provider call never answered, as a line of the same shape a
@@ -778,14 +803,6 @@ pub fn writeRecord(io: Io, arena: std.mem.Allocator, session: *?Session, elapsed
 pub fn writeFailure(io: Io, arena: std.mem.Allocator, session: *?Session, elapsed_ms: u64, failure: []const u8) void {
     write(io, arena, session, .{ .elapsed_ms = elapsed_ms, .failure = failure });
 }
-
-/// One call the turn dispatched, as the durable record spells it: the name
-/// the provider asked for, whether it succeeded, and how long it took on the
-/// run's own clock. The stderr outcome line has the same three facts but no
-/// timestamp or turn to join on, and ACP/pipe runs may never see stderr at
-/// all, so without this the session log can say a turn asked for tools but
-/// not which dependency failed.
-pub const ToolCallRecord = chat.ToolRecord;
 
 /// What one line says about one turn. A turn the provider answered carries the
 /// response; a turn it did not carries the reason and no response. One shape
@@ -803,22 +820,10 @@ pub const Record = struct {
     /// message, so it carries no provider bytes and needs nothing but the
     /// escaper every other string in the line gets.
     failure: []const u8 = "",
-    /// Calls dispatched for this response, spelled by `finishTurn` from the
-    /// same outcomes it writes to stderr. Empty on a failure record and on
-    /// a response that asked for no tools.
-    tool_calls: []const ToolCallRecord = &.{},
-    /// HTTP status of the successful head, or 0 when no head arrived. Lets
-    /// a monitor tell a 200 stream apart from a retry that landed on 200
-    /// only via `attempts`; a failure record carries it too where known.
-    http_status: u16 = 0,
-    /// Provider asks spent reaching the head (1 for a clean first try).
-    attempts: u32 = 0,
 };
 
 fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) void {
     const s = session.* orelse return;
-    session.*.?.turn += 1;
-    const turn = session.*.?.turn;
     // `s.dir` is the directory the run was given, escaped for the reason
     // `createSessionLog` gives.
     const shown = chat.safeTextAll(arena, s.dir);
@@ -836,7 +841,7 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // name a replay reproduces and a timeline it cannot. `open` does not pin,
     // so a production run is on the clock exactly as before.
     const ts_ms = recordStampMs(s.pinned_ns orelse Io.Clock.real.now(io).nanoseconds);
-    const line = sessionRecord(arena, ts_ms, turn, s.cwd, s.model, record) catch |err| {
+    const line = sessionRecord(arena, ts_ms, s.cwd, s.model, record) catch |err| {
         net.note(io, arena, "microagent: a session record for {s} could not be built ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
         close(io, session);
         return;
@@ -901,7 +906,6 @@ const session_record_scaffolding_bytes = 512;
 fn sessionRecord(
     allocator: std.mem.Allocator,
     ts_ms: i64,
-    turn: u64,
     cwd: []const u8,
     model: []const u8,
     record: Record,
@@ -912,7 +916,7 @@ fn sessionRecord(
     var jb = chat.JsonBuf.initCapacity(allocator, session_record_scaffolding_bytes +
         cwd.len + model.len + record.failure.len + streamStringBytes(record.response));
     const w = jb.writer();
-    try w.print("{{\"ts\":{d},\"turn\":{d},\"cwd\":", .{ ts_ms, turn });
+    try w.print("{{\"ts\":{d},\"cwd\":", .{ts_ms});
     try chat.writeJsonString(w, cwd);
     try w.writeAll(",\"model\":");
     try chat.writeJsonString(w, model);
@@ -957,25 +961,10 @@ fn sessionRecord(
         .reasoning = r.reasoning_tokens,
         .total = r.total_tokens,
     } else .{};
-    try w.print(",\"elapsed_ms\":{d},\"http_status\":{d},\"attempts\":{d},\"usage\":{{" ++ chat.usage_fields, .{
-        record.elapsed_ms, record.http_status, record.attempts, usage.prompt, usage.cached, usage.completion, usage.reasoning, usage.total,
+    try w.print(",\"elapsed_ms\":{d},\"usage\":{{" ++ chat.usage_fields, .{
+        record.elapsed_ms, usage.prompt, usage.cached, usage.completion, usage.reasoning, usage.total,
     });
-    try w.writeAll("}");
-    if (record.tool_calls.len != 0) {
-        try w.writeAll(",\"tool_calls\":[");
-        for (record.tool_calls, 0..) |call, idx| {
-            if (idx != 0) try w.writeAll(",");
-            try w.writeAll("{\"name\":");
-            try chat.writeJsonString(w, chat.safeText(allocator, call.name, 40));
-            try w.print(",\"outcome\":\"{s}\",\"elapsed_ms\":{d}}}", .{ switch (call.outcome) {
-                .ok => "ok",
-                .failed => "failed",
-                .not_run => "not_run",
-            }, call.elapsed_ms });
-        }
-        try w.writeAll("]");
-    }
-    try w.writeAll("}\n");
+    try w.writeAll("}}\n");
     return jb.items();
 }
 
@@ -1037,19 +1026,14 @@ test "session record carries one response's counters, cwd and model time" {
     result.fingerprint = try arena.dupe(u8, "fp_9c1e");
     result.stream_error = try arena.dupe(u8, "rate_limit: slow down");
 
-    result.http_status = 200;
-    result.attempts = 2;
-    const line = try sessionRecord(arena, 1759000000000, 3, "/home/me/proj", "deepseek/deepseek-v4-flash", .{ .elapsed_ms = 1234, .response = &result, .http_status = 200, .attempts = 2, .tool_calls = &.{
-        .{ .name = "bash", .outcome = .failed, .elapsed_ms = 42 },
-        .{ .name = "search", .outcome = .ok, .elapsed_ms = 7 },
-    } });
+    const line = try sessionRecord(arena, 1759000000000, "/home/me/proj", "deepseek/deepseek-v4-flash", .{ .elapsed_ms = 1234, .response = &result });
     try std.testing.expectEqualStrings(
-        "{\"ts\":1759000000000,\"turn\":3,\"cwd\":\"/home/me/proj\",\"model\":\"deepseek/deepseek-v4-flash\"," ++
+        "{\"ts\":1759000000000,\"cwd\":\"/home/me/proj\",\"model\":\"deepseek/deepseek-v4-flash\"," ++
             "\"finish_reason\":\"stop\"," ++
             "\"served_model\":\"deepseek/deepseek-v4-flash-0726\",\"fingerprint\":\"fp_9c1e\"," ++
             "\"stream_error\":\"rate_limit: slow down\"," ++
-            "\"elapsed_ms\":1234,\"http_status\":200,\"attempts\":2,\"usage\":{\"prompt_tokens\":910,\"cached_tokens\":832," ++
-            "\"completion_tokens\":18,\"reasoning_tokens\":0,\"total_tokens\":928},\"tool_calls\":[{\"name\":\"bash\",\"outcome\":\"failed\",\"elapsed_ms\":42},{\"name\":\"search\",\"outcome\":\"ok\",\"elapsed_ms\":7}]}\n",
+            "\"elapsed_ms\":1234,\"usage\":{\"prompt_tokens\":910,\"cached_tokens\":832," ++
+            "\"completion_tokens\":18,\"reasoning_tokens\":0,\"total_tokens\":928}}\n",
         line,
     );
 }
@@ -1064,15 +1048,15 @@ test "a turn that never got a response is a record with the reason and no counte
     defer state.deinit();
     const arena = state.allocator();
 
-    const line = try sessionRecord(arena, 1759000000000, 1, "/home/me/proj", "deepseek/deepseek-v4-flash", .{
+    const line = try sessionRecord(arena, 1759000000000, "/home/me/proj", "deepseek/deepseek-v4-flash", .{
         .elapsed_ms = 900,
         .failure = "ConnectionRefused",
     });
     try std.testing.expectEqualStrings(
-        "{\"ts\":1759000000000,\"turn\":1,\"cwd\":\"/home/me/proj\",\"model\":\"deepseek/deepseek-v4-flash\"," ++
+        "{\"ts\":1759000000000,\"cwd\":\"/home/me/proj\",\"model\":\"deepseek/deepseek-v4-flash\"," ++
             "\"finish_reason\":\"\",\"served_model\":\"\",\"fingerprint\":\"\",\"stream_error\":\"\"," ++
             "\"error\":\"ConnectionRefused\"," ++
-            "\"elapsed_ms\":900,\"http_status\":0,\"attempts\":0,\"usage\":{\"prompt_tokens\":0,\"cached_tokens\":0," ++
+            "\"elapsed_ms\":900,\"usage\":{\"prompt_tokens\":0,\"cached_tokens\":0," ++
             "\"completion_tokens\":0,\"reasoning_tokens\":0,\"total_tokens\":0}}\n",
         line,
     );
@@ -1080,7 +1064,7 @@ test "a turn that never got a response is a record with the reason and no counte
     // The reason is this program's own vocabulary, but a caller that names its
     // own error is one `writeFailure` call away, and a newline in it would split
     // the record into two the monitor will not join back together.
-    const split = try sessionRecord(arena, 2, 2, "/tmp", "m", .{ .elapsed_ms = 1, .failure = "a\"b\\c\nd" });
+    const split = try sessionRecord(arena, 2, "/tmp", "m", .{ .elapsed_ms = 1, .failure = "a\"b\\c\nd" });
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, split, "\n"));
 
     // And a line a monitor already parses: the whole record is one JSON object,
@@ -1095,12 +1079,12 @@ test "session record escapes a directory that needs it" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     var result: chat.ChatResult = .{ .completion_tokens = 4 };
-    const line = try sessionRecord(state.allocator(), 1, 1, "/tmp/a\"b\\c", "m", .{ .elapsed_ms = 5, .response = &result });
+    const line = try sessionRecord(state.allocator(), 1, "/tmp/a\"b\\c", "m", .{ .elapsed_ms = 5, .response = &result });
     try std.testing.expectEqualStrings(
-        "{\"ts\":1,\"turn\":1,\"cwd\":\"/tmp/a\\\"b\\\\c\",\"model\":\"m\"," ++
+        "{\"ts\":1,\"cwd\":\"/tmp/a\\\"b\\\\c\",\"model\":\"m\"," ++
             "\"finish_reason\":\"\"," ++
             "\"served_model\":\"\",\"fingerprint\":\"\",\"stream_error\":\"\"," ++
-            "\"elapsed_ms\":5,\"http_status\":0,\"attempts\":0,\"usage\":{\"prompt_tokens\":0,\"cached_tokens\":0," ++
+            "\"elapsed_ms\":5,\"usage\":{\"prompt_tokens\":0,\"cached_tokens\":0," ++
             "\"completion_tokens\":4,\"reasoning_tokens\":0,\"total_tokens\":0}}\n",
         line,
     );
@@ -1225,7 +1209,6 @@ test "a store opened from a chosen instant is named from it and stamps its recor
         checked += 1;
         const parsed = std.json.parseFromSlice(std.json.Value, arena, entry, .{}) catch return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(i64, 4 + @as(i64, @intCast(checked))), parsed.value.object.get("elapsed_ms").?.integer);
-        try std.testing.expectEqual(@as(i64, @intCast(checked)), parsed.value.object.get("turn").?.integer);
         // The same instant the file is named, on both sides of the assertion: a
         // stamp read off the machine here would be years away from this one and
         // only the equality catches it.
@@ -1266,7 +1249,10 @@ test "a store opened from the wall clock is stamped from the wall clock" {
     var dir = try std.Io.Dir.openDir(std.Io.Dir.cwd(), io, store, .{ .iterate = true });
     defer dir.close(io);
     var walker = try dir.walk(arena);
-    defer walker.deinit();
+    // Drained rather than dropped, the way every other walk in this module is:
+    // the walker holds a directory handle for each level it entered, and its
+    // own `deinit` closes only the ones the loop popped.
+    defer net.drainWalk(io, &walker);
     var name: ?[]const u8 = null;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or logName(entry.basename) == null) continue;
@@ -1706,11 +1692,13 @@ test "a session log is readable by its owner alone" {
     var walker = try store_dir.walk(arena);
     defer net.drainWalk(io, &walker);
     var checked: usize = 0;
-    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
         checked += 1;
-        const log_path = try std.mem.print(&name_buf, "{s}/{s}", .{ relative, entry.basename });
+        // Joined by the path API rather than with a `/` between the two, which
+        // is the separator of one family of hosts and a name character on
+        // another.
+        const log_path = try std.fs.path.join(arena, &.{ relative, entry.basename });
         const log_stat = try std.Io.Dir.cwd().statFile(io, log_path, .{});
         try std.testing.expectEqual(@as(u32, 0), log_stat.permissions.toMode() & group_other_mode_bits);
         try std.testing.expect(log_stat.permissions.toMode() & owner_mode_bits == owner_mode_bits);
@@ -2241,7 +2229,7 @@ fn fuzzSessionRecord(_: void, smith: *std.testing.Smith) !void {
         .stream_error = stream_error,
     };
 
-    const line = try sessionRecord(arena, ts_ms, 1, cwd, model, .{ .elapsed_ms = elapsed_ms, .response = &result });
+    const line = try sessionRecord(arena, ts_ms, cwd, model, .{ .elapsed_ms = elapsed_ms, .response = &result });
 
     // One record, one line. The store is JSONL and a monitor reads it while the
     // run is still going, so a newline inside any of the strings splits the

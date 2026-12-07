@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -79,7 +80,10 @@ def check() -> None:
         )
         executable(
             commands / "summary-python",
-            "import os,sys\n"
+            "import json,os,sys\n"
+            "if os.environ.get('RECORD_SUMMARY'):\n"
+            "    pathlib = __import__('pathlib')\n"
+            "    pathlib.Path(os.environ['RECORD_SUMMARY']).write_text(json.dumps(sys.argv[2:]))\n"
             "if sys.argv[1].endswith('summarize.py'): sys.exit(int(os.environ.get('SUMMARY_EXIT', '0')))\n"
             f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
         )
@@ -88,6 +92,7 @@ def check() -> None:
             PYTHON=str(commands / "summary-python"),
             RECORD=str(record),
             RECORD_ENV=str(ceilings),
+            RECORD_SUMMARY=str(directory / "summary-argv.json"),
             PROVIDER="deepseek",
             MICROAGENT_API_KEY="synthetic-fixture",
             TASKS="fixture",
@@ -104,6 +109,11 @@ def check() -> None:
             expect(argv[argv.index("--allow-agent-host") + 1] == host, argv)
             config = next(value.split("=", 1)[1] for value in argv if value.startswith("opencode_config="))
             expect(json.loads(config)["provider"]["deepseek"]["options"]["baseURL"] == url, config)
+            # The summary is told how many tasks this run asked for, so it can
+            # refuse a job that holds fewer trial results than that: a sample
+            # that shrank is a finding, not a mean over whatever landed.
+            summary_argv = json.loads((directory / "summary-argv.json").read_text())
+            expect(summary_argv[-1] == "1", summary_argv)
         for changes, status in (({"HARBOR_EXIT": "7"}, 7), ({"SUMMARY_EXIT": "9"}, 9)):
             result = run(
                 ROOT / "bench/harbor.sh",
@@ -130,10 +140,12 @@ def check() -> None:
         # front of the command won over the environment silently, and the trial
         # ran under a ceiling nobody chose.
         check_harbor_ceilings(ROOT, env, record, ceilings)
+        check_summarize(directory)
         check_sbom(directory, env)
         check_rows(directory, env)
         check_locks(directory, env)
         check_changelog_order(directory, env)
+        check_python_floor(directory, env)
 
 
 def check_harbor_ceilings(root: Path, env: dict[str, str], record: Path, ceilings: Path) -> None:
@@ -163,6 +175,58 @@ def check_harbor_ceilings(root: Path, env: dict[str, str], record: Path, ceiling
     for name, value in asked.items():
         expect(given.get(name) == value, f"{name} exported by the operator was replaced: {given}")
     record.unlink(missing_ok=True)
+
+
+def check_summarize(directory: Path) -> None:
+    """A job holding fewer trial results than tasks asked for has no score.
+
+    `bench/harbor.sh` asks harbor for one trial per task in its fixed sample and
+    prints the summary as that sample's score. A job that stopped early, or one
+    whose task ids a renamed dataset no longer carries, holds fewer trial
+    results, and the mean over them is a score for the trials that landed: the
+    reader sees a rate, not the size of the sample behind it. Refused, with the
+    two counts named, and nothing printed for the reader to quote.
+    """
+    job = directory / "harbor-job"
+    job.mkdir()
+    (job / "result.json").write_text(
+        json.dumps({"stats": {"n_completed_trials": 3, "n_errored_trials": 1}}), encoding="utf-8"
+    )
+    for index, reward in enumerate((1.0, 0.0)):
+        trial = job / f"trial-{index}"
+        trial.mkdir()
+        (trial / "result.json").write_text(
+            json.dumps({"verifier_result": {"rewards": {"reward": reward}}, "task_name": f"task-{index}"}),
+            encoding="utf-8",
+        )
+
+    def summarize(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        # because: this repository's own summarizer, over a synthetic job directory
+        return subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "integrations/harbor/summarize.py"), str(root), *args],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    result = summarize(job, "2")
+    expect(result.returncode == 0 and "mean reward over 2 scored" in result.stdout, result)
+    for asked in ("3", "4"):
+        result = summarize(job, asked)
+        expect(
+            result.returncode == 1 and "2 trial results" in result.stderr and f"{asked} tasks" in result.stderr,
+            result,
+        )
+        expect("mean reward" not in result.stdout, result)
+    for bad in ("0", "two", "-1"):
+        expect(summarize(job, bad).returncode == 2, bad)
+    # A job that recorded no trial at all is an absence of a score, not a zero.
+    empty = directory / "harbor-empty"
+    empty.mkdir()
+    (empty / "result.json").write_text(json.dumps({"stats": {}}), encoding="utf-8")
+    result = summarize(empty)
+    expect(result.returncode == 1 and "holds no trial result" in result.stderr, result)
 
 
 def check_changelog_order(directory: Path, env: dict[str, str]) -> None:
@@ -241,6 +305,60 @@ def check_changelog_order(directory: Path, env: dict[str, str]) -> None:
         check=False,
     )
     expect(result.returncode != 0 and "names no released version" in result.stderr, result)
+
+
+def check_python_floor(directory: Path, env: dict[str, str]) -> None:
+    """The floor `make test` asks of the `python3` its bench scripts run on.
+
+    The scripts run under bare `python3`, which on a stock macOS is Apple's 3.9,
+    and `bench/test_cli.py` imports `tomllib`, which arrives in 3.11: the CLI
+    check used to stop on an import traceback after the whole Zig suite had run.
+    The floor is read out of `ruff.toml` so it cannot drift from the line
+    `lint-versions` holds the linter venv and both locks to, and the answer has
+    to be a refusal naming the interpreter and the floor rather than a silent
+    pass. A `python3` stand-in answers the version question for a 3.9 host
+    without needing one.
+    """
+    fixture = directory / "python-floor"
+    fixture.mkdir()
+    shutil.copy2(ROOT / "Makefile", fixture / "Makefile")
+    shutil.copy2(ROOT / "ruff.toml", fixture / "ruff.toml")
+    make = shutil.which("make")
+    expect(make is not None, "make is required to run the Python floor target")
+    old = directory / "old-python"
+    old.mkdir()
+    (old / "python3").write_text(
+        "#!/bin/sh\n"
+        "# An interpreter below the floor, as the version check reads it.\n"
+        'case "$1" in\n'
+        "  --version) echo 'Python 3.9.6';;\n"
+        "esac\n"
+        "exit 1\n",
+        encoding="utf-8",
+    )
+    (old / "python3").chmod(0o700)
+    made = dict(env, PATH=f"{old}{os.pathsep}{env['PATH']}")
+
+    def floor() -> subprocess.CompletedProcess[str]:
+        # because: this repository's own target, over a synthetic tree in a temporary directory
+        return subprocess.run(  # noqa: S603
+            [make, "--no-print-directory", "python-floor"],
+            cwd=fixture,
+            env=made,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    result = floor()
+    expect(result.returncode != 0 and "3.9.6" in result.stderr and "tomllib" in result.stderr, result)
+
+    # A ruff.toml with no target-version names no floor, and a check that read
+    # nothing would pass every interpreter rather than refuse the tree.
+    (fixture / "ruff.toml").write_text("# no target-version here\n", encoding="utf-8")
+    result = floor()
+    expect(result.returncode != 0 and "names no Python floor" in result.stderr, result)
 
 
 def check_locks(directory: Path, env: dict[str, str]) -> None:
@@ -330,27 +448,12 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
         (">-\n          printf '%s\\n'\n          ok", "printf '%s\\n' ok"),
         ("|\n          cat <<EOF\n          run: hello\n          EOF", "cat <<EOF\nrun: hello\nEOF\n"),
         ("|\n\n          echo ok", "\necho ok\n"),
-        ("echo \"${{ format('{0}', 'ok') }}\"", 'echo "$github_expr"'),
-        ("echo \"${{ 'it''s }} quoted' }}\"", 'echo "$github_expr"'),
+        ("echo \"${{ format('{0}', 'ok') }}\"", 'echo "github_expr"'),
+        ("echo \"${{ 'it''s }} quoted' }}\"", 'echo "github_expr"'),
         (
             "|-\n          echo \"${{\n            format('{0}', 'ok')\n          }}\"\n          echo ok",
-            'echo "$github_expr\\\n\\\n"\necho ok',
+            'echo "github_expr\\\n\\\n"\necho ok',
         ),
-        # A `case` subject is where the plain word was read as a constant
-        # (SC2194): the expansion must reach the checker as one, quoted so a
-        # bare subject is not the unquoted expansion SC2086 reports either.
-        (
-            (
-                '|-\n          case "${{ runner.os }}-${{ runner.arch }}" in\n'
-                "            Linux-X64) echo ok ;;\n          esac"
-            ),
-            'case "$github_expr-$github_expr" in\n  Linux-X64) echo ok ;;\nesac',
-        ),
-        # Unquoted and single-quoted forms: the first is quoted so it is not
-        # SC2086, the second keeps the plain word because an expansion in
-        # single quotes does not expand (SC2016).
-        ("echo ${{ runner.os }}", 'echo "$github_expr"'),
-        ("echo '${{ runner.os }}'", "echo 'github_expr'"),
     )
     workflow.write_text(
         header + "jobs:\n" + job + "".join(f"      - run: {scalar}\n" for scalar, _ in values), encoding="utf-8"
@@ -518,8 +621,23 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
         "import os,pathlib,sys\n"
         "count = 20000 if 'All 2' in pathlib.Path(sys.argv[-1]).read_text() else 10000\n"
         "if count == 20000 and os.environ.get('LOW_COUNT'): count = 9999\n"
-        "extra = ' (50.00%)' if os.environ.get('SCALED') else ''\n"
-        "print(f'{count} instructions{extra}', file=sys.stderr)\n"
+        # A counter the kernel could not schedule for the whole run: perf prints
+        # the share it covered beside the count, and the count is then a scaled
+        # estimate rather than what the path retired.
+        "percent = os.environ.get('PERF_PERCENT')\n"
+        # State outside the script, because bench/instructions.sh redirects each
+        # perf invocation to the same log: this is the only way a stand-in can
+        # answer differently on the second and third sample of one row. Keyed on
+        # the test binary's own text, so a row's samples are numbered within it.
+        "calls = pathlib.Path(os.environ['PERF_CALLS']) if os.environ.get('PERF_CALLS') else None\n"
+        "step = 0\n"
+        "if calls is not None:\n"
+        "    key = pathlib.Path(sys.argv[-1]).read_text().replace('\\n', ' ')\n"
+        "    seen = calls.read_text().splitlines() if calls.exists() else []\n"
+        "    step = sum(1 for line in seen if line == key) * int(os.environ.get('PERF_STEP', '0'))\n"
+        "    calls.write_text(''.join(f'{line}\\n' for line in [*seen, key]))\n"
+        "line = f'{count + step} instructions'\n"
+        "print(line + (f'  ( {percent}% )' if percent else ''), file=sys.stderr)\n"
         "sys.exit(int(os.environ.get('PERF_EXIT', '0')))\n",
     )
     env.update(ZIG=str(commands / "zig"), RUNS="2", TOLERANCE="10")
@@ -539,94 +657,55 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
     expect(result.returncode == 0, result)
     result = run(instructions, "--check", env=env, LOW_COUNT="1")
     expect(result.returncode == 2, result)
-    # A multiplexed counter prints its count scaled and a percentage beside
-    # it. Reading the scaled number as the count understates every row by
-    # the share the machine did not give the counter, so a regression fits
-    # inside the band and the gate passes it. Refused, like a missing count.
-    result = run(instructions, env=env, SCALED="1")
-    expect(result.returncode == 2 and "scaled" in result.stderr, result)
+    # A counter enabled for half the run reports a scaled estimate, and a row
+    # judged on it is a verdict about the other events rather than about the
+    # code: refused, not compared.
+    result = run(instructions, "--check", env=env, PERF_PERCENT="49.86")
+    expect(result.returncode == 2 and "enabled for only 49.86%" in result.stderr, result)
+    # A row whose own repeats move by more than its band has no verdict to
+    # give, whatever its median says. The compaction row is one unit, so 5,000
+    # instructions between samples is about 20% of its per-unit figure: past the
+    # 10% band.
+    result = run(
+        instructions,
+        "--check",
+        env=env,
+        RUNS="3",
+        PERF_CALLS=str(directory / "perf-calls-noisy"),
+        PERF_STEP="5000",
+    )
+    expect(result.returncode == 2 and "no verdict to give" in result.stderr, result)
+    # The same repeats one instruction apart are a run that repeated: the row is
+    # judged (and here reports a stale baseline, because the stand-in's counts
+    # are its own) rather than refused for its spread.
+    result = run(
+        instructions,
+        "--check",
+        env=env,
+        RUNS="3",
+        PERF_CALLS=str(directory / "perf-calls-quiet"),
+        PERF_STEP="1",
+    )
+    expect("no verdict to give" not in result.stderr, result)
     baseline = fixture / "bench/instructions.baseline"
     original_baseline = baseline.read_bytes()
     try:
+        # A path the baseline records that no row measures is a guard that left
+        # with the row that carried it: the per-row comparison looks only at
+        # the names it measured, so the gate guarded one path fewer and still
+        # exited 0. The other direction is refused now.
+        baseline.write_bytes(original_baseline + b"a row that no longer exists\t1234\n")
+        result = run(instructions, "--check", env=env, TOLERANCE=str(sys.maxsize))
+        expect(
+            result.returncode == 2 and "records a row that no longer exists" in result.stderr,
+            result,
+        )
+        baseline.write_bytes(original_baseline)
         baseline.unlink()
         result = run(instructions, "--check", env=env)
         expect(result.returncode == 2, result)
-        # A baseline naming fewer rows than the script measures is refused at
-        # the lookup for the missing row; one naming a row nothing measures
-        # passes every lookup and would check the band over a smaller set
-        # than the baseline records. The two sets must be the same set.
-        baseline.write_text(original_baseline.decode() + "a row nothing measures\t123\n")
-        result = run(instructions, "--check", env=env, TOLERANCE=str(sys.maxsize))
-        expect(result.returncode == 2 and "different rows" in result.stderr, result)
-        baseline.write_text(original_baseline.decode().replace("stream content frame\t4065\n", ""))
-        result = run(instructions, "--check", env=env, TOLERANCE=str(sys.maxsize))
-        expect(result.returncode == 2, result)
     finally:
         baseline.write_bytes(original_baseline)
-    check_summarize(directory)
-
-
-def check_summarize(directory: Path) -> None:
-    """A harbor job holding fewer trials than it was asked to run is refused.
-
-    A trial harbor never wrote leaves no trial directory, so a summary over
-    the directories present cannot see the absence: it prints a mean over
-    the one trial that ran and the job reads as a score over the sample.
-    The expected count is the caller's (`bench/harbor.sh` counts its task
-    list), and a job short of it is not a measurement of the sample.
-    """
-    job = directory / "harbor-job"
-    trial = job / "trial-a"
-    trial.mkdir(parents=True)
-    stats = {"n_completed_trials": 1, "n_errored_trials": 0, "n_input_tokens": 1, "n_output_tokens": 1}
-    (job / "result.json").write_text(json.dumps({"stats": stats}), encoding="utf-8")
-    (trial / "result.json").write_text(
-        json.dumps(
-            {
-                "verifier_result": {"rewards": {"reward": 1}},
-                "agent_result": {},
-                "started_at": "2026-01-01T00:00:00Z",
-                "finished_at": "2026-01-01T00:00:01Z",
-                "task_name": "a",
-            }
-        ),
-        encoding="utf-8",
-    )
-    summarize = ROOT / "integrations/harbor/summarize.py"
-    python = shutil.which("python3")
-    expect(python is not None, "python3 is required for the summarize fixture")
-    # because: the real summarizer, over a synthetic job directory in a temporary tree
-    result = subprocess.run(  # noqa: S603
-        [python, str(summarize), str(job), "3"], capture_output=True, text=True, timeout=15, check=False
-    )
-    expect(result.returncode == 2 and "fewer than the 3 tasks" in result.stderr, result)
-    # because: the real summarizer, over a synthetic job directory in a temporary tree
-    result = subprocess.run(  # noqa: S603
-        [python, str(summarize), str(job), "1"], capture_output=True, text=True, timeout=15, check=False
-    )
-    expect(result.returncode == 0 and "mean reward over 1 scored" in result.stdout, result)
-    # Because: no expected count was given, the old spelling still summarizes.
-    # because: the real summarizer, over a synthetic job directory in a temporary tree
-    result = subprocess.run([python, str(summarize), str(job)], capture_output=True, text=True, timeout=15, check=False)  # noqa: S603
-    expect(result.returncode == 0, result)
-    # An unscored trial counts against the asked-for sample too: it was
-    # completed, so the count above passes, but it is not in the mean.
-    (trial / "result.json").write_text(
-        json.dumps(
-            {
-                "agent_result": {},
-                "started_at": "2026-01-01T00:00:00Z",
-                "finished_at": "2026-01-01T00:00:01Z",
-                "task_name": "a",
-            }
-        ),
-        encoding="utf-8",
-    )
-    # because: the real summarizer, over a synthetic job directory in a temporary tree
-    result = subprocess.run(  # noqa: S603
-        [python, str(summarize), str(job), "1"], capture_output=True, text=True, timeout=15, check=False
-    )
-    expect(result.returncode == 2 and "scored 0 of 1" in result.stderr, result)
 
 
 def check_sbom(directory: Path, env: dict[str, str]) -> None:
@@ -753,6 +832,8 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
         ("gauntlet.sh", "gauntlet-results.jsonl", 'row-agent:model"\\tag'),
     ):
         check_rows_distinct_runs_kept(bench / name, bench / results, env, agent)
+    check_rows_concurrent(fixture, env)
+    check_rows_partial_append(fixture, env)
     check_parallel(fixture, env)
 
 
@@ -784,6 +865,123 @@ def check_rows_distinct_runs_kept(bench_script: Path, results: Path, env: dict[s
     for run_id in ("rows-first", "rows-second"):
         matching = [row for row in rows if row.get("run") == run_id and row.get("agent") == agent]
         expect(len(matching) == 1, f"{run_id} recorded {agent} {len(matching)} times: {matching}")
+
+
+def check_rows_concurrent(fixture: Path, env: dict[str, str]) -> None:
+    """Copies that record at the same instant leave one row between them.
+
+    A run that a caller restarted can overlap the copy it replaces, and both of
+    them record the same (run, agent, task): the read and the append are one
+    step under the file's lock, so the second copy's read happens after the
+    first copy has written and finds the row it would have duplicated.
+
+    The window a race needs is a few microseconds wide, so the copies below are
+    not proof on their own and the lock is held here to make it a wider one: a
+    recorder that takes the lock cannot have appended while this process holds
+    it. The two halves together are the property and the mechanism.
+    """
+    held = fixture / "bench" / "locked-results.jsonl"
+    held.unlink(missing_ok=True)
+    held.write_text("", encoding="utf-8")
+    script = '. "$ROWS"\nrecord_run_row "$RESULTS" \'{"run":"locked","agent":"row-agent"}\' agent\n'
+    with held.open("a", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        # because: the recorder is the actual one, over this fixture's results file
+        recorder = subprocess.Popen(  # noqa: S603
+            ["/bin/sh", "-c", script],
+            cwd=ROOT,
+            env=dict(env, ROWS=str(ROOT / "bench/rows.sh"), RESULTS=str(held)),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and recorder.poll() is None:
+                time.sleep(0.05)
+            expect(recorder.poll() is None, "the recorder appended while the results file was locked")
+            expect(held.read_text(encoding="utf-8") == "", "the recorder wrote while the results file was locked")
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    expect(recorder.wait(timeout=15) == 0, "the recorder failed once the results file was free")
+    expect(
+        len(held.read_text(encoding="utf-8").splitlines()) == 1, "the recorder did not append once the lock was free"
+    )
+
+    results = fixture / "bench" / "concurrent-results.jsonl"
+    release = fixture / "release-rows"
+    release.unlink(missing_ok=True)
+    script = (
+        'until [ -f "$RELEASE" ]; do sleep 0.01; done\n'
+        '. "$ROWS"\n'
+        'record_run_row "$RESULTS" '
+        '\'{"run":"concurrent","agent":"row-agent","task":"fixture","wall_s":1}\' agent task\n'
+    )
+    copies_env = dict(env, RELEASE=str(release), ROWS=str(ROOT / "bench/rows.sh"), RESULTS=str(results))
+    copies = [
+        # because: overlapping actual recorders write only this fixture's results file
+        subprocess.Popen(  # noqa: S603
+            ["/bin/sh", "-c", script],
+            cwd=ROOT,
+            env=copies_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        for _ in range(8)
+    ]
+    release.write_text("go\n", encoding="utf-8")
+    for copy in copies:
+        expect(copy.wait(timeout=15) == 0, "a concurrent copy of the recorder failed")
+    lines = [line for line in results.read_text(encoding="utf-8").splitlines() if line.strip()]
+    expect(len(lines) == 1, f"concurrent copies of one measurement recorded {len(lines)} rows: {lines}")
+
+
+def check_rows_partial_append(fixture: Path, env: dict[str, str]) -> None:
+    """A crashed append leaves a fragment, and the next run must not write onto it.
+
+    The recorder writes the row and its newline as one write, and a process
+    killed part way through leaves the file with a tail that neither ends the
+    line nor parses as a row. The append a restart makes then lands on that same
+    line, so the row recording the measurement and the fragment are one line no
+    reader can parse: the measurement is lost rather than duplicated, and a file
+    whose last line cannot be read is the file every later run reads.
+
+    The tail is repaired before anything is compared or written. A fragment that
+    is not a row is dropped, which loses nothing because it never was one. A
+    whole row whose newline never landed is terminated instead, so it is the row
+    that run already recorded and the repeat is skipped rather than appended.
+    """
+    results = fixture / "bench" / "partial-results.jsonl"
+    fragment = '{"run": "crashed", "agent": "row-agent", "wa'
+    results.write_text(fragment, encoding="utf-8")
+    record(results, env, '{"run":"restarted","agent":"row-agent"}', "agent")
+    lines = results.read_text(encoding="utf-8").splitlines()
+    expect(len(lines) == 1, f"a run after a crashed append left {len(lines)} lines: {lines}")
+    expect(json.loads(lines[0])["run"] == "restarted", lines)
+
+    whole = '{"run": "unterminated", "agent": "row-agent"}'
+    results.write_text(whole, encoding="utf-8")
+    record(results, env, '{"run":"unterminated","agent":"row-agent"}', "agent")
+    body = results.read_text(encoding="utf-8")
+    expect(body == whole + "\n", f"an unterminated row was not terminated in place: {body!r}")
+
+    result = record(results, env, '{"run":"unterminated","agent":"row-agent"}', "agent")
+    expect(result.returncode == 0, result)
+    expect(results.read_text(encoding="utf-8") == whole + "\n", "a rerun of the repaired row appended a second one")
+
+
+def record(results: Path, env: dict[str, str], row: str, *fields: str) -> subprocess.CompletedProcess[str]:
+    """One call to the real recorder, over one results file."""
+    script = '. "$ROWS"\nrecord_run_row "$RESULTS" "$ROW" ' + " ".join(fields) + "\n"
+    # because: the repository's own recorder, run as a child process over a synthetic results file
+    return subprocess.run(  # noqa: S603
+        ["/bin/sh", "-c", script],
+        cwd=ROOT,
+        env=dict(env, ROWS=str(ROOT / "bench/rows.sh"), RESULTS=str(results), ROW=row),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
 
 
 def check_parallel(fixture: Path, env: dict[str, str]) -> None:

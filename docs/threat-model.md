@@ -5,7 +5,7 @@ carries a file reference, so the next pass can re-verify it against the code rat
 against this document. Flags, environment variables and the config file are documented in
 [usage.md](usage.md).
 
-Documentation checked: 2026-12-07 against `0.26.0`
+Documentation checked: 2026-12-07 against `0.33.0`
 ([build.zig.zon](../build.zig.zon)), plus the unreleased fixes below. This pass
 re-verified the deltas since `0.24.0`: ACP sessions now also connect the
 config's and enabled presets' servers (`sessionServers`, `src/main.zig:11830`),
@@ -76,6 +76,7 @@ No owner or review cadence is assigned in this repository.
 | 16 | A Harbor task container holds the provider key | task container → host credentials | medium: needs a task image written by a third party, which is the ordinary case for a benchmark run | the provider key read out of the container environment, a bill on the operator's account | the endpoint is checked on the host before a container starts (`base_url`, [microagent_agent.py:254](../integrations/harbor/microagent_agent.py)); nothing else about the task is, because executing a third-party task is what the adapter is for (boundary 13, and the abuse case "a poisoned task container") |
 | 17 | `setup` writes the config the next run trusts | stdin → config file | low: needs the operator piping a hostile line to the wizard, or a key answer read out of a shell history or a screen recording | a `base_url` pointed at a machine in the middle, which row 3 then makes the key theft; the key itself already on disk, as row 8 says | the answer is refused if it carries a control byte or is not UTF-8 (`answer`, `src/setup.zig:72`); a url answer is held to `https`-or-loopback and an `api_key_env` to a name a spawn can carry (`validUrl`, `src/mcp.zig:1623`; `validEnvName`, `src/mcp.zig:1640`); the wizard writes changed content atomically at `0600` after a final unchanged-file check (`run`, `src/setup.zig:196`); it writes no `[[mcp]]` table and no `deny_commands` entry, so its questions do not directly configure a child program (`setValue`, `src/config.zig:134`) |
 | 18 | A stuck model re-sends the whole conversation for an answer it already has | model → provider | medium: needs a provider or a model that loops, which takes no hostile input at all | a bill at the default thousand-turn ceiling, re-sending every earlier turn's tool output each time | three consecutive repeat rounds of built-in non-writing calls end the run with exit 3 (`stuck_repeat_turns`, `src/main.zig:3899`; `repeatedTurn`, `src/main.zig:4017`; the rule is in the mitigations table); the turn and response ceilings still stand behind it (gap 8) |
+| 19 | The provider keeps a cached copy of the conversation, by default, for an hour | agent → provider | none needed: it is the default for every model whose name starts with `claude` | the file contents and tool output the model read stay at a third party for at least the TTL after the request returns, and a cache write is billed above an uncached turn | the markers carry the TTL `prompt_cache` names, `1h` unless the file says otherwise (`CacheTtl`, `src/config.zig:64`), are sent to a Claude-named model only (`cacheTtl`, `src/main.zig:4357`; `namesClaude`, `src/main.zig:4366`), and `prompt_cache = "off"` sends neither marker; a provider that refuses one has it shed before the request is called wrong (`shedOptional`, `src/main.zig:4444`) |
 
 `microagent` is a local CLI with no network listener or database. It stores
 configuration and session logs locally and exposes the operator's machine to
@@ -165,7 +166,7 @@ prompt text (boundary 14).
   `MICROAGENT_BASE_URL` with no scheme, or a plaintext one off loopback, is refused there
   rather than by the binary inside the container, which already holds the key.
 - CI builds release assets with the workflow's own token and publishes them with
-  `gh release create` ([release.yml:168](../.github/workflows/release.yml)). That account
+  `gh release create` ([release.yml:174](../.github/workflows/release.yml)). That account
   is the trust anchor for every future `microagent update`.
 
 ## Trust boundaries
@@ -205,6 +206,10 @@ prompt text (boundary 14).
 6. **GitHub → host.** `update` downloads bytes and writes them over the running executable
    (`fetch`, `src/update.zig:411`; `installIfVerified`, `src/update.zig:670`).
    Validation point: `installIfVerified`, `src/update.zig:670`.
+ Everything the run sends also
+stays with the provider when a cache marker is set: for a Claude-named model the
+conversation is cached for the TTL `prompt_cache` names, `1h` by default, and the
+session ID is the only name that copy carries (`cacheTtl`, `src/main.zig:4357`).
 7. **Secrets → process.** The key enters from `argv`, the environment or a file, lives in
    process memory for the run, and leaves only in the `authorization` header. It is never
    written to the session log. It is also absent from every tool and MCP server
@@ -252,7 +257,7 @@ prompt text (boundary 14).
     model, key, prompt addendum, repository instructions, skills, sandbox, built-in tools
     and four remote presets (`questions`, `src/setup.zig:146`). The wizard preserves
     existing `[[mcp]]` tables and `deny_commands`; it does not author them
-    (`setValue`, `src/config.zig:134`). Each answer is trimmed, checked for UTF-8 and
+    (`setValue`, `src/config.zig:139`). Each answer is trimmed, checked for UTF-8 and
     header control bytes; displayed current values are escaped and the key is hidden
     (`answer`, `src/setup.zig:72`). URL answers require HTTPS or loopback HTTP without
     userinfo, and `api_key_env` must be a valid environment name
@@ -312,6 +317,7 @@ Harbor one: the key crosses into a third-party container at startup, before the 
 | Run logs (pruning) | logs older than the windows, or an fsynced trail, deleted without a trace | the pruner (`pruneSessionsTo`, `src/session.zig:591`) names any prune past the age window, or of more than one log at once, on stderr with both counts; routine one-log trims are silent |
 | Run logs | working directory below the home and no account name, model, token counts, finish reason | `~/.microagent/sessions`, capped at 200 logs, one per run (`pruneSessions`, `src/session.zig:561`; `max_session_logs`, `src/session.zig:449`; the `cwd` a record carries, `recordCwd`, `src/session.zig:336`) |
 | Token spend | `--max-turns` defaults to 1000 turns; the opt-in `--max-spend-tokens` bounds reported token use, not currency, and a provider sending no usage block is priced by bytes instead of zero (`billedTokens`, `src/chat.zig:159`) | `max_turns_default`, `src/main.zig:132`; `default_max_tokens`, `src/main.zig:147`; `spendCeilingReached`, `src/main.zig:3526` |
+| The conversation as a third party keeps it | the cache markers make the provider retain the request prefix, file contents and tool output included, for the TTL they name | on the provider's side, not on this host: `1h` by default for a Claude-named model until the run drops the markers (`CacheTtl`, `src/config.zig:64`; `cacheTtl`, `src/main.zig:4357`); `prompt_cache = "off"` sends none ([usage.md](usage.md#prompt-cache)) |
 
 ## Threats per boundary
 
@@ -452,8 +458,24 @@ Harbor one: the key crosses into a third-party container at startup, before the 
   redirect is the whole of this control.
 - A base URL carrying `user:password@` has that userinfo replaced wherever the URL is
   printed (`displayUrl`, `src/main.zig:1930`; `redactUserinfo`, `src/main.zig:1937`).
+- A Claude-named model also gets cache markers by default, so the provider is asked to
+  keep that conversation for an hour rather than for the length of the request: the
+  top-level marker caches the growing conversation and the system-message marker the
+  tools and the prompt (`bodyPrefix`, `src/main.zig:4280`; `cacheTtl`, `src/main.zig:4357`).
+  Nothing about the request changes, only how long the other side is asked to hold it,
+  which is a retention decision the operator makes with `prompt_cache = "off"` and is
+  not otherwise asked about. A 400 sheds the top-level marker, then the system one,
+  before reasoning and temperature, so a gateway that refuses a marker does not end the
+  run (`shedOptional`, `src/main.zig:4444`).
+- Redirects are not followed. `.redirect_behavior = .unhandled` (`streamChatOnce`, `src/main.zig:4844`) makes
+  a 3xx an error status, so a provider answering with a `Location` cannot walk the key off
+  to whoever it names. The header carrying the key is the one the request writer reads
+  (`authHeaders`, `src/main.zig:4543`), not a separately privileged field, so the unhandled
+  redirect is the whole of this control.
+- A base URL carrying `user:password@` has that userinfo replaced wherever the URL is
+  printed (`displayUrl`, `src/main.zig:1952`; `redactUserinfo`, `src/main.zig:1959`).
 - `MICROAGENT_CA_BUNDLE`, `SSL_CERT_FILE` and `--ca-bundle` decide who vouches for that
-  host. (`loadCaBundle`, `src/net.zig:87`) adds the named file's certificates to the
+  host. (`loadCaBundle`, `src/net.zig:190`) adds the named file's certificates to the
   client's store in place of the system store, so a bundle naming one root
   is enough to terminate the connection that carries the key. The path is operator or
   environment input, and nothing constrains what the file contains. The same path governs `update` (`run`, `src/update.zig:766`),
@@ -555,6 +577,23 @@ Further fixes recorded in the changelog cover these classes:
 - the same exclusion set anchored at the repository root, so `deploy/credentials` and
   `deploy/.secrets/openrouter` stayed in the patch, and a directory entry excluded without
   its contents (`credential_pathspecs`, `src/tool.zig:1938`);
+- the same exclusion set spelled in another case: the name rule, `read`, `write` and
+  `search` fold ASCII case, so an upper-cased private key name or extension was refused
+  there, while `ast` handed `ast-grep` the globs as written and returned those lines into
+  a tool result that is re-sent every turn. Every letter is now a two-case class on that
+  path (`foldedCredentialGlob`, `src/tool.zig:1877`; `credential_globs_folded`, `src/tool.zig:1903`);
+- an `ast --rewrite` that wrote a credentials file while the refusal told the model to
+  fetch it through `bash` (`credentialRefusal`, `src/tool.zig:2262`);
+- a key minted for one provider reaching another without a word (`resolveKey`, `src/main.zig:2375`);
+- a tool call that closed both its pipes and then slept, holding the turn past the
+  deadline the call already had (`waitBounded`, `src/tool.zig:3369`);
+- a credential exclusion list the `git` tool carried but git read differently: the leading
+  `!` is a gitignore negation prefix and an ordinary character inside a pathspec, so every
+  entry named a file called `!.env` and excluded nothing, and a committed `.env` came back
+  whole as a tool result (`credential_pathspecs`, `src/tool.zig:1976`);
+- the same exclusion set anchored at the repository root, so `deploy/credentials` and
+  `deploy/.secrets/openrouter` stayed in the patch, and a directory entry excluded without
+  its contents (`credential_pathspecs`, `src/tool.zig:1976`);
 - an arguments tool with no ceiling on the payload it wrote: `write` held the file it left
   behind to nothing at all while `edit` and `multi_edit` held theirs to 64 MB, so a provider
   ignoring its own `max_tokens` could fill a volume (`max_edited_bytes`, `src/tool.zig:48`);
@@ -720,6 +759,9 @@ needed separate verification against actual behavior.
 | A stdio MCP server that stops answering, or whose `initialize` answer is refused, is reaped on the spot: the child is stopped, its process group SIGKILLed, its interrupt slot retired and its read buffer handed back, and the reap is idempotent so shutdown still lands. Every death is followed by it, including a lazy preset's first handshake, which never passed through `request` | a dead server holding a process group, one of the 64 interrupt slots and a pipe nobody reads for every remaining turn of a long run; the slot it holds is one `onInterrupt` needs to stop a child | `reap`, `src/mcp.zig:231`; `retireIfDead`, `src/mcp.zig:250`; deferred in `request`, `src/mcp.zig:347`, at `src/mcp.zig:366`, and called from `Servers.call`, `src/mcp.zig:969`, whose first statement is that call |
 | `setup` writes the config it is editing `0600` through the same atomic write an editing tool uses, and only when the bytes on disk still match what the wizard read, so an `api_key` typed at the prompt lands on disk the way a hand-edited one does and never wider, and an edit found by the final reread aborts the save; the reread is not a lock | a config the wizard saves holding `api_key` coming back at the umask's default mode, and an earlier edit being replaced without a comparison | `run`, `src/setup.zig:196`; `writeFileAtomic`, `src/tool.zig:2501`, reached from `src/setup.zig:177`; the reread-and-compare that guards it is at `src/setup.zig:172-173` |
 | `setup` refuses a control byte or invalid UTF-8 in every answer, holds a url answer to the same `https`-or-loopback rule a remote MCP endpoint is and an `api_key_env` answer to a name a spawn can carry, and re-parses the whole file before writing it | an escape sequence typed at the wizard reaching the terminal through the echoed current value, and a hostile line becoming a TOML key the reader takes | `answer`, `src/setup.zig:72`; `string`, `src/setup.zig:119`, at `src/setup.zig:89` and `src/setup.zig:93`; `validUrl`, `src/mcp.zig:1611`; `validEnvName`, `src/mcp.zig:1624`; the re-parse is at `src/setup.zig:170` |
+| A `[sandbox]` line this reader cannot use stops the run before the first request, naming the file and the key: an `enabled` that is not `true` or `false`, a `writable` that is not a list, or a key the table does not have. `writable` without `enabled` stays the note above, because it is a spelling the reader understood | a misspelled `enable`, or a quoted `"true"` a file meant as `enabled = true`, leaving the run unconfined while the file says it is confined: the likelier reading of a sandbox that is on by accident, and the one the default mode makes cheapest to reach | `runConfigError`, `src/main.zig:1169`; `sandboxOnly`, `src/config.zig:855`; applied in `runMain`, `src/main.zig:495`, at `src/main.zig:732`, and in `runAcp`, `src/main.zig:11107`, at `src/main.zig:11189` |
+| The cache TTL is a config key rather than a constant, `off` sends no marker, and a marker the provider refuses is shed before the request is treated as wrong | an operator who did not learn that the provider keeps the conversation past the request, and a gateway that refuses a marker ending the run | `CacheTtl`, `src/config.zig:64`; `cacheTtl`, `src/main.zig:4357`; `shedOptional`, `src/main.zig:4444` |
+| Values validated where they are set | a mistyped level or ceiling reaching the wire as a 400 | `ceiling`, `src/main.zig:1799`; `optionalCeiling`, `src/main.zig:1973` |
 
 ## Gaps, ranked by exploitability and impact
 
@@ -1000,3 +1042,11 @@ Their substantive findings remain in the controls, gaps and fixed classes above:
   harnesses (`fuzzParams`, `src/acp.zig:680`; `fuzzModelIds`,
   `src/main.zig:2804`; `fuzzClamp`, `src/chat.zig:1674`), now also named
   in the fuzz-corpora row.
+- Repaired 76 citations left stale by changes above them in `src/main.zig`, recorded the
+  `[sandbox]` table that stops the run rather than starting an unconfined one, and
+  documented the provider-side cache a run asks for by default.
+- Repaired the 150 citations moved by the ACP frame-buffer and credential-trim changes
+  and read the 38 bare line references against the code they now point into, then moved
+  the checked version to `0.30.0`. The config entry point now names `impersonate`,
+  `prompt_cache`, `[model_limits]` and the 429 retry keys; the ACP entry point names the
+  `file:///` links it percent-decodes.

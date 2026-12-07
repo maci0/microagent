@@ -1834,8 +1834,10 @@ fn isCredentialName(name: []const u8) bool {
 /// than spelled beside them, so a name added to those is excluded here too.
 ///
 /// The names are case-sensitive globs, which is why `search` also passes
-/// `--glob-case-insensitive`; `ast-grep` has no such flag, so a tree searched
-/// with `ast` can still match a file whose name is spelled in another case.
+/// `--glob-case-insensitive`. `ast-grep` has no such flag, so it is handed
+/// `credential_globs_folded` below instead: the same set with every ASCII letter
+/// spelled as a two-case class, which excludes `ID_RSA` and `prod.PEM` there the
+/// way the name rule and `search` already do.
 const credential_glob_table: [credential_globs_capacity][]const u8 = blk: {
     var list: [credential_globs_capacity][]const u8 = undefined;
     var n: usize = 0;
@@ -1865,6 +1867,47 @@ const credential_glob_table: [credential_globs_capacity][]const u8 = blk: {
 const credential_globs_capacity = credential_names.len + credential_extensions.len + credential_dirs.len + 3;
 
 const credential_globs: []const []const u8 = credential_glob_table[0..credential_globs_capacity];
+
+/// The exclusion set as `ast-grep` receives it: the globs above with every ASCII
+/// letter spelled as a class of both cases, so `!id_rsa` becomes
+/// `![iI][dD]_[rR][sS][aA]`.
+///
+/// `ast-grep` has no case-insensitivity flag, and it matches its globs against
+/// the path as the walk spelled it: `--globs '!id_rsa'` excluded `id_rsa` and
+/// left `ID_RSA` in the results, and `--globs '!*.pem'` left `prod.PEM`. The
+/// name rule folds case, `read` and `write` fold case, and `search` passes
+/// `--glob-case-insensitive`, so `ast` was the one tool that returned the lines
+/// of a differently-cased credential file -- and a tool result is re-sent to the
+/// provider on every later turn. A gitignore-style glob reads `[xX]` as a
+/// character class and both backends take it, so the fold happens here, once,
+/// rather than in a flag only one of them has.
+fn foldedCredentialGlob(comptime glob: []const u8) []const u8 {
+    // The concatenation below allocates a new comptime string per byte of the
+    // pattern, and the loop of the caller runs once per entry: a few thousand
+    // branches over the whole table, which is past the default quota.
+    @setEvalBranchQuota(100_000);
+    var out: []const u8 = "";
+    for (glob) |c| {
+        // Only ASCII letters: `!`, `*`, `.` and `_` are the rest of the set and
+        // are copied through, so a character class a pattern already carried
+        // would be copied rather than reinterpreted. None does today, and the
+        // test below asserts every other byte survived unchanged.
+        if (std.ascii.isAlphabetic(c)) {
+            out = out ++ [4]u8{ '[', std.ascii.toLower(c), std.ascii.toUpper(c), ']' };
+        } else {
+            out = out ++ [1]u8{c};
+        }
+    }
+    return out;
+}
+
+const credential_glob_folded_table: [credential_globs_capacity][]const u8 = blk: {
+    var list: [credential_globs_capacity][]const u8 = undefined;
+    for (credential_glob_table, 0..) |glob, i| list[i] = foldedCredentialGlob(glob);
+    break :blk list;
+};
+
+const credential_globs_folded: []const []const u8 = credential_glob_folded_table[0..credential_globs_capacity];
 
 /// The matches `search` takes from one file, as `--max-count`. A file with more
 /// than this is cut at the count, and the cut is not marked in the result.
@@ -2032,6 +2075,58 @@ test "every git pathspec exclusion is spelled the way git reads it" {
     try std.testing.expect(hasPathspec(":(exclude,icase)", "**/", ".env", false));
     try std.testing.expect(hasPathspec(":(exclude,icase)", "", ".secrets", true));
     try std.testing.expect(hasPathspec(":(exclude,icase)", "**/", ".secrets", true));
+}
+
+test "the ast-grep exclusion set folds the case of every credential glob" {
+    // `ast-grep` matches its globs case-sensitively and has no flag to change
+    // that, so the set it receives spells each ASCII letter as a class of both
+    // cases. That only holds if every letter went in and nothing else did: one
+    // pattern left unfolded is a credential file `ast` returns the lines of,
+    // and one byte folded that is not a letter is a pattern that matches a file
+    // name carrying a `[` and nothing else.
+    try std.testing.expectEqual(credential_globs.len, credential_globs_folded.len);
+    for (credential_globs, credential_globs_folded) |glob, folded| {
+        // Unfolded, the pair is the same string: the fold is a spelling of the
+        // set, not a second rule beside it.
+        var i: usize = 0;
+        for (glob) |c| {
+            if (std.ascii.isAlphabetic(c)) {
+                // Lowercase first, then uppercase, so the class is what the
+                // fold wrote and not a set the pattern's own author chose.
+                try std.testing.expect(folded.len >= i + 4);
+                try std.testing.expectEqual(@as(u8, '['), folded[i]);
+                try std.testing.expectEqual(std.ascii.toLower(c), folded[i + 1]);
+                try std.testing.expectEqual(std.ascii.toUpper(c), folded[i + 2]);
+                try std.testing.expectEqual(@as(u8, ']'), folded[i + 3]);
+                i += 4;
+            } else {
+                try std.testing.expect(folded.len > i);
+                try std.testing.expectEqual(c, folded[i]);
+                i += 1;
+            }
+        }
+        try std.testing.expectEqual(folded.len, i);
+    }
+    // The spellings the two-case rule exists for, written out rather than
+    // derived, so a set that folds nothing is visible here.
+    try std.testing.expect(hasFoldedGlob("!id_rsa", "![iI][dD]_[rR][sS][aA]"));
+    try std.testing.expect(hasFoldedGlob("!*.pem", "!*.[pP][eE][mM]"));
+    try std.testing.expect(hasFoldedGlob("!.env", "!.[eE][nN][vV]"));
+}
+
+/// Whether the folded set holds `folded` *and* the plain set holds `plain`
+/// beside it: the two sets are one rule in two spellings, so an entry folded
+/// into something the plain set does not carry would not be an exclusion of it.
+fn hasFoldedGlob(plain: []const u8, folded: []const u8) bool {
+    var has_plain = false;
+    var has_folded = false;
+    for (credential_globs) |glob| {
+        if (std.mem.eql(u8, glob, plain)) has_plain = true;
+    }
+    for (credential_globs_folded) |glob| {
+        if (std.mem.eql(u8, glob, folded)) has_folded = true;
+    }
+    return has_plain and has_folded;
 }
 
 /// Whether the set holds the pathspec `prefix` ++ `depth` ++ `pattern` ++ the
@@ -2770,11 +2865,14 @@ const PendingFile = struct {
 /// to begin with and happens to hold `new_string` for another reason; the
 /// edit is skipped and the summary counts it as resumed rather than applied,
 /// which is visible in the answer the model reads and re-read with a `read`
-/// rather than a silent skip. The rule is scoped to `multi_edit` and its
-/// retry: `edit` alone refuses an `old_string` that is not there, because a
-/// single replacement has no earlier files to leave the model with a batch to
-/// finish, and reporting "already applied" for a typo'd `old_string` would
-/// hide the typo.
+/// rather than a silent skip. Both tools ask it, because both make the same
+/// replacement: `multi_edit` needs the answer to finish a batch a failed write
+/// left half-applied, and `edit` needs it for the retry it has instead of a
+/// batch — the second `edit` of one change would otherwise be refused with
+/// `old_string not found` for the change it just made. The cost is that the
+/// narrow case above reaches `edit` too: a typo'd `old_string` in a file that
+/// already holds `new_string` is reported as already applied rather than
+/// refused, and the `read` the answer invites is what tells the two apart.
 fn alreadyApplied(raw: []const u8, old: []const u8, new: []const u8, all: bool) ?usize {
     if (old.len == 0 or new.len == 0) return null;
     if (std.mem.eql(u8, old, new)) return null;
@@ -2966,7 +3064,7 @@ fn toolTodo(arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
 }
 
 /// Text search through ripgrep. `--max-count` bounds the matches per file, and
-/// nothing marks a result cut by it: `withCaptureNote` reports only the byte
+/// nothing marks a result cut by it: `captureResult` reports only the byte
 /// cap, so this is a bound that makes an unbounded answer unlikely rather than
 /// one the run announces.
 fn toolSearch(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_ms: ?u64, environ_map: ?*const std.process.Environ.Map) ![]const u8 {
@@ -3034,8 +3132,11 @@ fn toolAst(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ "ast-grep", "run", "--pattern", pattern, "--lang", lang });
-    try argv.ensureUnusedCapacity(arena, credential_globs.len * 2);
-    for (credential_globs) |g| {
+    // The folded set, not `credential_globs`: `ast-grep` matches its globs
+    // case-sensitively, so the plain set left `ID_RSA` and `prod.PEM` in the
+    // results while every other tool refused them.
+    try argv.ensureUnusedCapacity(arena, credential_globs_folded.len * 2);
+    for (credential_globs_folded) |g| {
         argv.appendAssumeCapacity("--globs");
         argv.appendAssumeCapacity(g);
     }
@@ -7281,8 +7382,21 @@ fn expectNoProcessSurvived() !void {
     const script = try arena.print("sh -c 'sleep 30 & child=$!; kill -0 \"$child\" && echo \"$child\" > {s}; wait' & exit 0", .{pid_path});
     try std.testing.expectError(error.Timeout, runCapped(io, arena, &.{ "/bin/sh", "-c", script }, 4096, net.durationMs(300), null, null));
 
-    const raw = tmp.dir.readFileAlloc(io, pid_name, arena, .limited(64)) catch return error.GrandchildNotReported;
-    const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10);
+    // The report is waited for rather than read once. The deadline can pass
+    // before the nested shell has started the grandchild it reports, and a
+    // single read then turned a host that was merely slow to fork into a
+    // failure the code did not cause: the file arrives a moment after the call
+    // has returned. An empty file is the same case one step later, a name
+    // created and not yet written. Only a window that ends with nothing
+    // readable is the case the test cannot observe, and that is still an
+    // error rather than a pass.
+    var waited: usize = 0;
+    const pid = while (true) : (waited += 1) {
+        const raw = tmp.dir.readFileAlloc(io, pid_name, arena, .limited(64)) catch "";
+        if (std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, raw, " \t\r\n"), 10)) |reported| break reported else |_| {}
+        if (waited >= 200) return error.GrandchildNotReported;
+        try io.sleep(.{ .nanoseconds = 10 * std.time.ns_per_ms }, .awake);
+    };
     // The shell only reports a child it has checked is alive. It may already
     // have been killed and reaped when runCapped returns.
     // The kill is delivered asynchronously and the orphan is reaped by init

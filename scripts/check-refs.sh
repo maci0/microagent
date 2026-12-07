@@ -41,7 +41,13 @@ root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$root"
 
 tmp="$(mktemp)"
-trap 'rm -f "$tmp" "$tmp.refs" "$tmp.rewritten"' EXIT
+# A directory beside it for the per-file answers below: a citation list this
+# size asks for the definitions in the same three files hundreds of times, and
+# reading them again for each citation spent most of the gate's runtime on
+# work it had already done. The answers are cached per file for the run.
+defs_dir="$tmp.defs"
+mkdir "$defs_dir"
+trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten"' EXIT
 unfixed=0
 
 # Where each function and constant is defined, per file: the line whose last
@@ -52,17 +58,26 @@ unfixed=0
 # tree spells a name that way. So a line is a definition when it matches one of
 # those and the name is a word on it.
 defs() {
-  awk '
-    match($0, /^[ \t]*(pub )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
-      rest = substr($0, RSTART, RLENGTH)
-      if (match(rest, /[A-Za-z_][A-Za-z0-9_]*[ \t]*$/)) {
-        name = substr(rest, RSTART, RLENGTH)
-        sub(/[ \t]+$/, "", name)
-        if (!(name in seen)) print name, FNR
-        seen[name] = 1
+  # Read once per file per run: the same source answers every citation that
+  # names it, and the list is what the whole run is asked for. The file is
+  # read as it stands at the first citation that names it, which is where a
+  # rewrite above (there is none: this script writes citations, not sources)
+  # would have been a stale answer.
+  cache="$defs_dir/$(printf '%s' "$1" | tr '/.' '__')"
+  if [ ! -f "$cache" ]; then
+    awk '
+      match($0, /^[ \t]*(pub )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
+        rest = substr($0, RSTART, RLENGTH)
+        if (match(rest, /[A-Za-z_][A-Za-z0-9_]*[ \t]*$/)) {
+          name = substr(rest, RSTART, RLENGTH)
+          sub(/[ \t]+$/, "", name)
+          if (!(name in seen)) print name, FNR
+          seen[name] = 1
+        }
       }
-    }
-  ' "$1"
+    ' "$1" > "$cache"
+  fi
+  cat "$cache"
 }
 
 for file in "$@"; do
@@ -127,8 +142,8 @@ for file in "$@"; do
     fi
 
     if [ -n "$sym" ]; then
-      # Read the whole definitions stream so no producer is cut off by SIGPIPE.
-      got="$(defs "$path" | awk -v s="$sym" '$1 == s { print $2 }')"
+      path_defs="$(defs "$path")"
+      got="$(printf '%s\n' "$path_defs" | awk -v s="$sym" '$1 == s { print $2 }')"
       if [ -z "$got" ]; then
         printf '%s: cites %s, which %s does not define\n' "$file" "$sym" "$path" >> "$tmp"
         unfixed=1
@@ -228,8 +243,7 @@ for file in "$@"; do
     # it from then on.
     if [ -z "$sym" ]; then
       end="${span##*-}"
-      body="$(awk -v a="$want" -v b="$end" 'FNR >= a && FNR <= b { print }' "$path" |
-        awk 'BEGIN { code = 0 } { line = $0; sub(/^[ \t]+/, "", line); if (line != "" && line !~ /^\/\//) code = 1 } END { print code }')"
+      body="$(awk -v a="$want" -v b="$end" 'BEGIN { code = 0 } FNR >= a && FNR <= b { line = $0; sub(/^[ \t]+/, "", line); if (line != "" && line !~ /^\/\//) code = 1 } END { print code }' "$path")"
       if [ "$body" != 1 ]; then
         # because: the backticks are literal Markdown in the message, not a command substitution
         # shellcheck disable=SC2016

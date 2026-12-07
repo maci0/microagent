@@ -202,13 +202,13 @@ examples:
   microagent --print "$(cat task.txt)"
   microagent -- "explain why -Werror is failing in src/net.zig"
 
-exit status: 0 the run finished, 1 the run failed, 2 the command line was
-wrong, 3 the run stopped without an answer (--max-turns, --max-spend-tokens,
-or a budget that ran out, or a last response that carried no text, was cut
-at --max-tokens or the response byte ceiling, or the provider stopped
-generating it) so the answer on
-stdout is a prefix of the work rather than an answer, 130 interrupted
-(Ctrl+C or kill), which takes the tool subprocess with it.
+exit status: 0 the run finished, 1 the run failed, 2 the command line or the
+configuration was wrong, 3 the run stopped without an answer (--max-turns,
+--max-spend-tokens, or a budget that ran out, or a last response that
+carried no text, was cut at --max-tokens or the response byte ceiling, or
+the provider stopped generating it) so the answer on stdout is a prefix of
+the work rather than an answer, 130 interrupted (Ctrl+C or kill), which
+takes the tool subprocess with it.
 
 output: stdout carries the model's text and one JSON line per response,
 {"type":"usage","usage":{...}}, and nothing else. stderr carries the tool
@@ -275,7 +275,9 @@ Three variables are the exception: `MICROAGENT_CONFIG`, `MICROAGENT_SESSION_DIR`
 
 Every variable is trimmed before it is read, `HOME` included, and one holding only whitespace reads
 as empty, so a trailing newline a wrapper exported from a file does not end up in a header, a url
-or a default path. An empty `HOME` is no home rather than a path off the root.
+or a default path. Whitespace means Unicode's: a key pasted out of a page often ends in a no-break
+space, which looks like the space that was meant and is not one, and a header carrying it is refused
+whatever the rest of the key says. An empty `HOME` is no home rather than a path off the root.
 
 `MDEBUG=1` prints the configuration the run resolved, which is how you tell which of the up to three
 sources answered for each option: model, base url (credentials in it redacted), the ceilings, the
@@ -369,8 +371,8 @@ This is the whole list of places one run reaches, and of what it writes down.
 system prompt, the text of every skill the model loaded, and every tool result so far. A tool result
 is whatever the tree held, so file contents, build logs and `bash` output all go to the host the base
 url names, and are re-sent on every later turn. The request body also carries the model name, tool
-schemas, `max_tokens`, optional reasoning and temperature settings, and retained assistant
-reasoning. Headers are authorization, content type, accepted response type, the user agent and
+schemas, `max_tokens`, optional reasoning and temperature settings, a Claude model's
+[cache markers](#prompt-cache), and retained assistant reasoning. Headers are authorization, content type, accepted response type, the user agent and
 every entry of the config's `headers` table; OpenCode also receives a random `x-opencode-session`
 ID shared by the turns in one process, which holds no machine name, account name or other local
 identifier. Under ACP with `discover_models = true`, the first session also sends one
@@ -419,7 +421,34 @@ prompt content stable between turns and invocations with the same directory and 
 
 Caching depends on the provider and model. JSON member order alone does not guarantee a cache hit:
 the provider decides how to turn the request into model tokens, whether to cache them, and how long
-to retain them. The client sends neither `prompt_cache_key` nor `cache_control`.
+to retain them. The client never sends `prompt_cache_key`.
+
+Claude caches nothing unless the request marks it. For a model ID with a segment, split at `/`, `.`
+and `:`, that starts with `claude` (any case: `claude-sonnet-5.5`, `anthropic/claude-sonnet-5.5`,
+`bedrock/us.anthropic.claude-haiku-4-5-v1:0`; not `Qwen3-8B-Claude-Distill`), every request carries
+two markers, `{"type":"ephemeral","ttl":"1h"}`:
+
+- on the system message, sent as a one-element text array, which caches the tools and the system
+  prompt. LiteLLM and OpenRouter both read this placement and pass it on to Anthropic, Vertex AI and
+  Bedrock.
+- as a top-level `cache_control`, which caches the growing conversation where the provider reads it
+  (OpenRouter, or a gateway that forwards it to Anthropic's Messages API).
+
+The TTL is a body field; no header is needed. A 1-hour write costs twice the base input price and a
+read a tenth or less, so the tools and system prompt cost less from the third request within the hour
+(2 + 0.1 + 0.1 against 3). Each request also writes its new conversation tail at twice the price,
+and the last tail is never read, so a short run whose final turn adds a large tool result can cost
+more than an uncached one.
+`prompt_cache` in the config file sets the TTL: `"1h"` (the default), `"5m"` (writes cost 1.25
+times the input price; for runs whose requests start less than five minutes apart) or `"off"`. Any
+other value is named on stderr and keeps `"1h"`.
+Anthropic's own OpenAI-compatible endpoint (`api.anthropic.com/v1/chat/completions`) does not cache
+at all; reach Claude through a gateway. A provider that answers a marked request with HTTP 400, for
+example one that refuses the 1-hour TTL on an older model, gets the turn again without the
+top-level marker, then without the system message's, and the rest of the run (under ACP, the rest
+of the prompt) leaves out what it refused ([Failure handling](#failure-handling)). A local fine-tune whose name starts with
+`claude` gets the markers too; set `prompt_cache = "off"` if its server mishandles them. Other
+models' requests carry no marker and send the stored conversation unchanged.
 
 Changing the model, tool set, working directory, system prompt addendum, repository instructions,
 or skills can change the reusable prefix. Conversation compaction also changes earlier messages.
@@ -433,22 +462,30 @@ servers, the tool set, denied shell commands, and workspace sandbox settings. It
 `MICROAGENT_CONFIG`, else `~/.microagent/config.toml`. A named path may start with `~` or `~/`, which
 is the home directory: a shell expands the tilde in a command line before the flag is read, but a
 value that came out of `MICROAGENT_CONFIG` never went through one, so microagent expands it here.
-[`config.example.toml`](../config.example.toml) is a commented template.
+[`config.example.toml`](../config.example.toml) is the same file, and a run that finds nothing at the
+default path writes it there.
 
 A missing file means the defaults, and a run that finds nothing at the default path writes the
-commented template there (mode 600, under `~/.microagent` at mode 700) and names the path on
-stderr, so the next edit has a file to make. A path named by `--config` or `MICROAGENT_CONFIG` is
-never created, and a file that is already there is never touched. A file at the default path that
-cannot be read, is a directory, or is over the 64 KB cap is named on stderr and the run continues on
-the defaults; a path named by `--config` or `MICROAGENT_CONFIG` that cannot be read stops the run
-before any request (exit 2), because the settings it names -- provider, sandbox, tools -- would
-otherwise be dropped in silence for the built-in defaults. A
+template there (mode 600, under `~/.microagent` at mode 700) and names the path on
+stderr, so the next edit has a file to make. The run that writes it is configured by it too, so the
+first run and every run after it send the same system prompt. A path named by `--config` or
+`MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
+directory, or is over the 64 KB cap is named on stderr and the run continues on the defaults. A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
 under another name (`caveman`, `ponytail`, `[style]`, `[commands]`, `command_filter`,
-`sandbox = true`) is reported the same way. Some mistakes stop the run instead, before the first
-request: a [`[tools.<name>]`](#tool-set) table the run cannot honor, and the
+`sandbox = true`) is reported the same way. A table written twice is reported too: the two are one
+setting, and only the last of them is in force, which is what pasting a new table below the old one
+leaves behind. A table this build does not know is somebody else's and is passed over with every key
+under it, because a file may carry sections for another tool and a newer config has to stay usable on
+an older binary: the tables this file reads are `[sandbox]`, `[tools.<name>]`, `[[mcp]]` and
+`[model_limits."<model>"]`, so a misspelled *table* name leaves the setting at its default without a
+word, and it is worth checking the table names against this list before wondering why `[sandbx]` did
+nothing. Some mistakes stop the run instead, before the first
+request: a [`[tools.<name>]`](#tool-set) table the run cannot honor, a [`[sandbox]`](#sandbox) line
+it cannot use (the default is a run that is not confined, so a sandbox the file asked for and this
+reader could not honor is not one to start), and the
 [provider settings](#provider-settings) it refuses (a `model` outside `models`, a `reasoning_effort`
 that names no level, a `base_url` or `api_key` that fails its check).
 
@@ -471,8 +508,9 @@ Only set it for a model that supports the chosen value. `--reasoning-effort` ove
 `MICROAGENT_REASONING_EFFORT`, which overrides the config; omitted or empty uses the provider's
 default. Invalid level names stop the run before a request. OpenCode receives `reasoning_effort`
 for a level, or `thinking.type = "disabled"` for `none`; other endpoints receive `reasoning.effort`
-or `reasoning.enabled = false`. If the provider rejects optional reasoning or temperature fields
-with HTTP 400, the existing fallback reports the rejection and retries without those settings.
+or `reasoning.enabled = false`. If the provider rejects a request carrying optional reasoning or
+temperature fields with HTTP 400, the fallback reports the rejection and retries without them; cache
+markers on the same request are dropped first ([Failure handling](#failure-handling)).
 
 `headers` is an inline table of headers sent on every provider request, for an upstream
 that needs one the client would otherwise not send, such as a Grok CLI proxy that refuses a
@@ -522,6 +560,35 @@ repeated refuses the list, which is named on stderr. ACP sessions advertise ever
 `model` config option and `session/set_config_option` accepts only those; a terminal run uses the
 default. Per-model `base_url`, `api_key` or `headers` are not built: every listed model goes to the
 one provider.
+
+`[model_limits."model-id"]` sets limits for an exact model ID on that provider.
+An ID of only letters, digits, `_` and `-` may go unquoted; quote any other. Keep `model` and `models` at the top of the file, before the tables.
+
+```toml
+model = "vendor/large"
+models = ["vendor/large", "vendor/small"]
+
+[model_limits."vendor/large"]
+context_window = 1048576
+max_tokens = 131072
+
+[model_limits."vendor/small"]
+context_window = 32768
+max_tokens = 8192
+```
+
+Either limit can stand alone. Both take positive integers. A context window
+must be at least two tokens, and a configured `max_tokens` must be smaller
+than its window. Invalid or duplicate tables stop startup. CLI runs and ACP
+sessions use the selected model's limits. The requested output cap comes from
+`--max-tokens`, then `MICROAGENT_MAX_TOKENS`, then the model table, then 65,536.
+
+With a context window set, microagent estimates the prompt at one token per
+three serialized request bytes, including tools and conversation history.
+It compacts old tool results earlier when needed to make room for output,
+then lowers the requested output cap to fit the estimated remaining window.
+If the estimate leaves zero output tokens, it stops before sending the
+request. The provider uses its own tokenizer and enforces the exact limit.
 
 `discover_models = true` adds the provider's own list. When an ACP client opens its first session,
 microagent sends one `GET <base_url>/models` with the key and the `headers` table and adds each
@@ -850,7 +917,7 @@ The writable roots are always `.` (the working directory), `/tmp`, and the sessi
 
 `writable` entries are read the way this program reads its own paths: a leading `~` or `~/` is the home directory, and a relative path is resolved against the working directory, so `writable = ["build"]` names the working directory's `build` rather than the one the process was started in. Every root is canonicalized, so a path through a symlink names the directory the link resolves to.
 
-`writable` on its own confines nothing: a file that declares it without `enabled = true` prints `microagent: config ...: [sandbox] writable names N path(s) the sandbox is not in force for, because enabled is not true` and runs unconfined.
+`writable` on its own confines nothing: a file that declares it without `enabled = true` prints `microagent: config ...: [sandbox] writable names N path(s) the sandbox is not in force for, because enabled is not true` and runs unconfined. A `[sandbox]` line the reader cannot use stops the run before the first request instead, because the run it would otherwise start writes anywhere while the file says it does not: `enabled = "true"` exits 2 with `config ...: enabled in [sandbox] is not a value this key takes (enabled is true or false, ...)`, and `enable = true` exits 2 with `config ...: [sandbox] has no key 'enable'`.
 
 When enabled, writes outside those roots are blocked:
 - **Landlock (Linux 5.13+):** rules applied to microagent before the first task mark `/` read-only and the writable roots read-write. Every child process inherits them across `execve`: `bash`, MCP servers and the build tools they start.
@@ -867,7 +934,7 @@ them off ([tool set](#tool-set)).
 
 | tool | what it does |
 | --- | --- |
-| `bash` | `/bin/sh -c`, so write POSIX sh: bash-only syntax (`[[ ]]`, arrays, `$'...'`, process substitution) works only where the host's `/bin/sh` happens to accept it. 120 s default timeout (the model may ask for up to 600 s), output capped at 24 KB. A command naming a credentials file or matching the command filter is refused, and the child inherits no provider credential ([tool environment](#tool-environment)). |
+| `bash` | `/bin/sh -c`, so write POSIX sh: bash-only syntax (`[[ ]]`, arrays, `local`, `$'...'`, process substitution) works on macOS, where `/bin/sh` is bash, and fails on Linux, where it is dash or busybox ash, so a command written that way works on one host of this program and breaks on the next. 120 s default timeout (the model may ask for up to 600 s), output capped at 24 KB. A command naming a credentials file or matching the command filter is refused, and the child inherits no provider credential ([tool environment](#tool-environment)). |
 | `read` | read a file, with optional line offset and limit. Refuses credentials (`.env`, key and keystore files, anything under `.secrets` or `.ssh`), including a symlink to one, and refuses any path under `/proc/` whose last component is `environ` or `cmdline`. |
 | `write` | create or overwrite a file, creating parents. Refuses a credentials path, a path outside sandbox roots when enabled, a call with no `content`, and `content` past the 64 MB ceiling `edit` holds the file it leaves behind to. |
 | `edit` | exact string replacement. Refuses a credentials path, a path outside sandbox roots when enabled, an ambiguous match unless `replace_all`, and an edit that would leave `old_string` matchable in the result, so a repeated call cannot apply the change twice. |
@@ -1079,14 +1146,27 @@ anything older cannot be recovered, only re-measured from the provider's billing
 
 ## Failure handling
 
-- **Transient failures retry.** Any 5xx, or a connection that dies before the
-  request reached the provider, is retried twice, with 1 s and 2 s of backoff (or the provider's
-  `Retry-After`, capped at 120 s), before the run exits non-zero. A 408, 425, 429 or 409 is not:
-  each of those is the provider answering a request it has already accepted, and sending the turn
-  again would be a second billable completion of the same turn. Any other rejection (401, 404) fails
-  at once. A 400 does too, with one exception: when reasoning effort or temperature is set,
-  the request is sent once more without the optional reasoning and temperature fields, since some
-  providers refuse those fields rather than the request.
+- **Transient failures retry.** A 5xx or a connection that dies before the request reached the
+  provider is retried twice between them, and a 429 rate limit fifteen times, counted apart from
+  those, so a run paced through many 429s still has its retries for a 5xx or a dropped connection.
+  A dropped connection waits 1 s, then 2 s. The waits after a 5xx or 429 follow the Fibonacci
+  sequence (1, 1, 2, 3, 5, 8, 13, 21, 34, 55 steps of 1 s, each capped at 60 s). A `Retry-After`
+  (capped at 120 s) longer than that wait replaces it. Either way up to half of the wait is added
+  again at random, so parallel runs a limiter refuses together do not retry together. For a 429,
+  `rate_limit_attempts` (default 16, the first request included) and `rate_limit_backoff_ms` (the
+  step, default 1000) in the config file set both. With the defaults and no `Retry-After` the
+  waits add up to about 7.4 minutes before jitter; a provider sending `Retry-After: 120` every time
+  stretches them to 30 minutes before jitter. The counts are per request body, and a turn
+  re-asked after a provider error frame starts them again for each of its up to three asks.
+  No wait goes past `--budget`: the run exits non-zero instead.
+  A 408, 425 or 409 is not: each of those is the provider answering a request it has already read,
+  and sending the turn again would be a second billable completion of the same turn. Any other rejection (401, 404) fails
+  at once. A 400 does too, unless the request carries a field some providers refuse rather than the
+  request. Then it is sent again with one less thing per 400: the top-level cache marker, the
+  system message's cache marker (neither of which the operator asked for), then the reasoning and
+  temperature fields, which they did. When a resend succeeds, the rest of the run (under ACP, the
+  prompt) leaves out what that success proves refused: the markers it shed, or, when it needed the
+  fields dropped, only the fields, so the next turn tries the markers again without them.
 - **A connection close before any response headers retries the current turn.** An
   `HttpConnectionClosing` error uses the same attempt limit, backoff and time budget. The
   provider may have processed the original POST, so a retry can incur another charge. A stalled
@@ -1177,10 +1257,24 @@ request and any tool call that has not started, and the outstanding
 `end_turn`, `max_turn_requests`, `max_tokens`, `refusal` or `cancelled`.
 
 A session's `cwd` is the directory the tools run in, and every file path the
-client sends must be absolute. The client-supplied MCP `env` and header values
+client sends must be absolute. `mcpServers` may be omitted when the client has
+none to offer, and `session/load` and `session/resume` refuse a `cwd` other than
+the session's own. The client-supplied MCP `env` and header values
 are used to launch or reach those servers and are never echoed in a session
 update. Image and audio prompt blocks are refused because this agent advertises
 neither capability.
+
+stdout carries JSON-RPC frames and nothing else, so what a terminal run reports on stdout is on
+stderr here: every prompt leaves one line when it ends, whether it reached a stop reason or failed,
+with the session it belonged to, how long it took, and the tokens its responses cost.
+
+```text
+microagent: acp: session sess_1: prompt finished in 1834ms (end_turn), 910 prompt / 18 completion / 928 total tokens
+microagent: acp: session sess_2: prompt failed after 42ms (ConnectionResetByPeer)
+```
+
+Tool calls keep the same gutter and outcome lines they carry in a terminal run. A frame that cannot
+be written to the client's stdout is named once, because a closed pipe drops every frame after it.
 
 ## Setup
 

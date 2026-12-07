@@ -23,7 +23,110 @@ const chat = @import("chat.zig");
 /// value it exported. It is spelled here, in the module every reader imports,
 /// so trimming an environment value has one set behind it rather than one per
 /// reader.
+///
+/// ASCII only, because this is the byte set `std.mem.trim` takes. The value a
+/// reader trims is not always ASCII: `trimEnvValue` below is what every reader
+/// calls, and it takes the rest of Unicode's whitespace off first.
 pub const env_surrounding = " \t\r\n";
+
+/// The rest of what Unicode calls whitespace, each as the UTF-8 it is spelled
+/// with. A value typed at a prompt carries none of these; a value copied does:
+/// a key pasted out of a web page or a chat message usually ends in NO-BREAK
+/// SPACE, which looks like the space that was meant and is not one, and a file
+/// saved by a word processor ends its lines with LINE SEPARATOR or PARAGRAPH
+/// SEPARATOR rather than with `\n`. None of them is in `env_surrounding`, so a
+/// key carrying one went into the `Authorization` header with its bytes in it
+/// and every request was refused, with nothing to see: they are not
+/// controls, so `hasHeaderControlBytes` accepts them, and they render as
+/// nothing, so the value on screen looks right. OGHAM SPACE MARK, EN
+/// QUAD..HAIR SPACE, NARROW NO-BREAK SPACE, MEDIUM MATHEMATICAL SPACE and
+/// IDEOGRAPHIC SPACE are the same character with another history, and the last
+/// is the one a value copied out of a Japanese or Chinese page carries.
+///
+/// Every entry is a whole character, so the trim below matches a character and
+/// never the tail of one: U+00A0 is `C2 A0`, whose lead byte `C2` no
+/// continuation byte can be, and each three-byte entry starts with `E2` or
+/// `E3`, which are lead bytes rather than the tail of a longer sequence.
+const unicode_spaces = [_][]const u8{
+    "\u{00a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}",
+    "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}",
+    "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}",
+};
+
+/// An environment value with the whitespace a value arrives wrapped in taken
+/// off both ends: the ASCII set above, and the Unicode spaces a copied value
+/// carries. Every variable this program reads goes through here, so a stray
+/// space cannot reach a header, a url, a number or a default path, which is
+/// what `docs/usage.md` says happens to every variable.
+///
+/// A space is only taken off an end. One inside a value is text the operator
+/// wrote: `sk-a key` is a key with a space in it, and joining it into `sk-akey`
+/// would invent a credential nobody typed.
+///
+/// The two sets are applied until neither has anything left to take, because
+/// one pass lets each kind hide the other: `" \u{3000} "` keeps its ideographic
+/// space when the Unicode pass runs first and its ASCII space when that pass
+/// runs second, and a value of nothing but whitespace would then read as a
+/// value.
+///
+/// A path written with a no-break space where a space was meant resolves one
+/// character short under this, which is the one case the trim costs: what it
+/// buys is a key copied out of a page, and a directory whose name really ends
+/// in U+00A0 is the rarer of the two by far.
+pub fn trimEnvValue(value: []const u8) []const u8 {
+    var s = value;
+    while (true) {
+        s = std.mem.trim(u8, s, env_surrounding);
+        var taken = false;
+        for (unicode_spaces) |space| {
+            if (std.mem.startsWith(u8, s, space)) {
+                s = s[space.len..];
+                taken = true;
+                break;
+            }
+        }
+        if (taken) continue;
+        for (unicode_spaces) |space| {
+            if (std.mem.endsWith(u8, s, space)) {
+                s = s[0 .. s.len - space.len];
+                taken = true;
+                break;
+            }
+        }
+        if (!taken) return s;
+    }
+}
+
+test "every variable is trimmed of the whitespace a copy carries, and only at its ends" {
+    // The key a copy out of a page leaves: the space that was meant, spelled
+    // as the one Unicode calls NO-BREAK SPACE. `std.mem.trim` with the ASCII
+    // set is what this replaced, and it hands the three bytes on.
+    const pasted = "sk-or-v1-abc\u{00a0}";
+    try std.testing.expect(!std.mem.eql(u8, "sk-or-v1-abc", std.mem.trim(u8, pasted, env_surrounding)));
+    try std.testing.expectEqualStrings("sk-or-v1-abc", trimEnvValue(pasted));
+
+    // A file from a word processor names its break with U+2028, and a value
+    // copied out of a CJK page is padded with U+3000.
+    try std.testing.expectEqualStrings("https://api.example.test/v1", trimEnvValue("\u{2028}https://api.example.test/v1\u{3000}"));
+    try std.testing.expectEqualStrings("sk-x", trimEnvValue("\u{00a0}\u{3000} sk-x \t\u{202f}"));
+
+    // Both kinds at once, which one pass over either set cannot do: the ASCII
+    // space keeps the ideographic space out of the Unicode pass's reach and
+    // the other way round.
+    try std.testing.expectEqualStrings("", trimEnvValue(" \u{3000} \u{00a0}\n"));
+    try std.testing.expectEqualStrings("x", trimEnvValue("\u{00a0} \u{3000}x\u{3000} \u{00a0}"));
+
+    // An interior space is the operator's own text, and a byte that is no
+    // character at all is left where it is: a tail of U+00A0 written as its
+    // bare second byte is not a space, it is a byte no sequence starts.
+    try std.testing.expectEqualStrings("sk-a key", trimEnvValue("sk-a key"));
+    try std.testing.expectEqualStrings("/tmp/a\xa0", trimEnvValue("/tmp/a\xa0\n"));
+
+    // Every value that already read right still does.
+    try std.testing.expectEqualStrings("", trimEnvValue(""));
+    try std.testing.expectEqualStrings("", trimEnvValue(" \r\n\t"));
+    try std.testing.expectEqualStrings("/home/me", trimEnvValue(" /home/me\n"));
+}
 
 /// The default `User-Agent`; provider requests can override it in config headers.
 ///
@@ -160,7 +263,7 @@ pub fn note(io: Io, arena: std.mem.Allocator, comptime fmt: []const u8, args: an
 /// nothing but whitespace, which is not a path any filesystem holds.
 pub fn caBundlePath(env: *const std.process.Environ.Map) []const u8 {
     for ([_][]const u8{ "MICROAGENT_CA_BUNDLE", "SSL_CERT_FILE" }) |name| {
-        const p = std.mem.trim(u8, env.get(name) orelse continue, env_surrounding);
+        const p = trimEnvValue(env.get(name) orelse continue);
         if (p.len > 0) return p;
     }
     return "";
@@ -180,7 +283,7 @@ pub fn caBundlePath(env: *const std.process.Environ.Map) []const u8 {
 /// value is not a setting, the same rule every other variable here follows.
 pub fn colorEnabled(env: *const std.process.Environ.Map) bool {
     if (env.get("NO_COLOR")) |v| {
-        if (std.mem.trim(u8, v, env_surrounding).len > 0) return false;
+        if (trimEnvValue(v).len > 0) return false;
     }
     if (env.get("TERM")) |t| {
         if (std.mem.eql(u8, t, "dumb")) return false;
@@ -321,16 +424,26 @@ fn editDistance(a: []const u8, b: []const u8) ?usize {
 /// them.
 pub const config_dir = ".microagent";
 
-/// `$HOME`, trimmed, or null when it is not set or holds nothing but
-/// whitespace. Every path built under it is a path no filesystem holds when
-/// the value carries the newline a wrapper that populates the environment from
-/// a file left on it, and that is the same wrapper `envValue` exists for.
-/// Empty reads as unset rather than as a root-relative path, so a `HOME=` left
-/// behind by a script cannot turn `$HOME/.microagent/config.toml` into
-/// `/.microagent/config.toml`.
+/// `$HOME`, trimmed and with no separator left on its end, or null when it is
+/// not set or holds nothing but whitespace. Every path built under it is a path
+/// no filesystem holds when the value carries the newline a wrapper that
+/// populates the environment from a file left on it, and that is the same
+/// wrapper `envValue` exists for. Empty reads as unset rather than as a
+/// root-relative path, so a `HOME=` left behind by a script cannot turn
+/// `$HOME/.microagent/config.toml` into `/.microagent/config.toml`.
+///
+/// A trailing separator names the same directory, and it is not part of the
+/// home: a caller that cuts the home off the front of a path checks the
+/// boundary after it, and `/home/alice/` does not prefix `/home/alice/src`
+/// with a separator between the two, so the whole absolute path was kept and
+/// the account name with it. `/` is all separator, so it keeps the one it has
+/// rather than being cut to nothing.
 pub fn homeDir(env: *const std.process.Environ.Map) ?[]const u8 {
-    const v = std.mem.trim(u8, env.get("HOME") orelse return null, env_surrounding);
-    return if (v.len == 0) null else v;
+    const v = trimEnvValue(env.get("HOME") orelse return null);
+    if (v.len == 0) return null;
+    var root = v;
+    while (root.len > 1 and root[root.len - 1] == std.fs.path.sep) root = root[0 .. root.len - 1];
+    return root;
 }
 
 /// `path` with a leading `~` or `~/` replaced by the home directory, for a
@@ -1024,10 +1137,8 @@ pub fn retryBackoffMs(attempt: u32, max_wait_ms: u64) u64 {
 /// is refused for both rather than split per method.
 ///
 /// 408, 425 and 429 are in the set because a GET can be asked again for free.
-/// A POST the provider already parsed is not one of those: by the time the
-/// status is in hand the body is on the wire, and each of the three means the
-/// provider received it. `retryablePostStatus` is the half of this set that is
-/// safe to send a second time.
+/// `retryablePostStatus` is the part of this set that is safe to send a POST
+/// a second time.
 pub fn retryableStatus(status: std.http.Status) bool {
     return switch (@backingInt(status)) {
         408, 425, 429 => true,
@@ -1038,12 +1149,12 @@ pub fn retryableStatus(status: std.http.Status) bool {
 /// Statuses worth sending a POST again. A 5xx is the server failing before it
 /// produced anything, which is the same shape as an error frame that arrives
 /// with nothing behind it: nothing was generated, so the turn is asked again.
-/// 408, 425 and 429 are not, because each one is an answer to a request the
-/// provider has already accepted, and the completion behind it may already have
-/// been generated and billed. Re-sending that body is a second bill, so the
-/// turn is given up the way a lost response head is.
+/// A 429 is a rate limiter refusing the request before the model sees it, and
+/// it usually names the wait in `Retry-After`. 408 and 425 are not retried:
+/// each answers a request the server already read, and the completion behind
+/// it may have been generated and billed.
 pub fn retryablePostStatus(status: std.http.Status) bool {
-    return @backingInt(status) >= 500;
+    return @backingInt(status) >= 500 or status == .too_many_requests;
 }
 
 /// The longest `Retry-After` the agent run will sit out. A provider asking for
@@ -1340,10 +1451,10 @@ test "a key is only sent over a scheme that keeps it off the wire" {
 // The statuses and the transport errors decide whether a turn is asked again,
 // and a set that grows by accident retries a request the server has already
 // answered and refuses. 404 is the one exclusion, and it is pinned here
-// because it is deliberate rather than an oversight. 408, 425 and 429 are the
+// because it is deliberate rather than an oversight. 408 and 425 are the
 // other one: they are worth repeating for a GET, and they are exactly the
 // statuses a POST must not be sent again on, because each is an answer to a
-// body the provider has already accepted.
+// body the server has already read.
 test "only a busy or a broken server is asked again" {
     for ([_]std.http.Status{ .request_timeout, .too_early, .too_many_requests, .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout }) |status| {
         std.testing.expect(retryableStatus(status)) catch |err| {
@@ -1364,15 +1475,16 @@ test "only a busy or a broken server is asked again" {
     try std.testing.expect(retryableStatus(@fromBackingInt(@intCast(600))));
     try std.testing.expect(!retryableStatus(@fromBackingInt(@intCast(499))));
 
-    // A POST is the half of the set that bills. The 5xx range is worth sending
-    // again, because the server failed before it produced anything; the three
-    // statuses above it are not, because each one means the provider already
-    // has the body. The ends of the range are named here too, so a predicate
-    // that drifts back to the GET's set fails here rather than in the run.
-    for ([_]std.http.Status{ .request_timeout, .too_early, .too_many_requests }) |status| {
+    // A POST is the half of the set that bills. The 5xx range and a 429 are
+    // worth sending again, because nothing was generated; 408 and 425 are not,
+    // because each one means the server already read the body. The ends of the
+    // range are named here too, so a predicate that drifts back to the GET's
+    // set fails here rather than in the run.
+    for ([_]std.http.Status{ .request_timeout, .too_early }) |status| {
         try std.testing.expect(retryableStatus(status));
         try std.testing.expect(!retryablePostStatus(status));
     }
+    try std.testing.expect(retryablePostStatus(.too_many_requests));
     try std.testing.expect(retryablePostStatus(@fromBackingInt(@intCast(500))));
     try std.testing.expect(retryablePostStatus(@fromBackingInt(@intCast(599))));
     try std.testing.expect(retryablePostStatus(@fromBackingInt(@intCast(600))));
@@ -1752,6 +1864,22 @@ test "the home directory is trimmed, and an empty one is no home" {
     // default path is built under.
     try env.put("HOME", "/home/me\n");
     try std.testing.expectEqualStrings("/home/me", homeDir(&env).?);
+
+    // A trailing separator names the same directory, and a caller that cuts
+    // the home off the front of a path checks the boundary after it: left on,
+    // `/home/me/` is not a separator-ending prefix of `/home/me/src`, so the
+    // whole path was kept along with the account name in it.
+    try env.put("HOME", "/home/me/");
+    try std.testing.expectEqualStrings("/home/me", homeDir(&env).?);
+    try env.put("HOME", "/home/me//");
+    try std.testing.expectEqualStrings("/home/me", homeDir(&env).?);
+
+    // The root is all separator, so it keeps the one it has rather than being
+    // cut to nothing.
+    try env.put("HOME", "/");
+    try std.testing.expectEqualStrings("/", homeDir(&env).?);
+    try env.put("HOME", "//");
+    try std.testing.expectEqualStrings("/", homeDir(&env).?);
 
     // Empty is unset, not a root-relative path: `HOME=` left behind by a
     // script must not turn ~/.microagent/config.toml into /.microagent/...

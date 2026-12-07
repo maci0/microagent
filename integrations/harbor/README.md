@@ -76,6 +76,13 @@ the other requested budgets fit without reduction.
 
 A kimi arm exists and needs `PROVIDER=deepseek` or `PROVIDER=nvidia`.
 
+The per-task summary at the end of a run is `integrations/harbor/summarize.py`
+given the number of tasks the script asked harbor for. A job holding fewer trial
+results than that is refused, naming both counts, rather than printed as a mean
+over the trials that landed: a task id a dataset stopped carrying, or a job that
+stopped early, otherwise reads as a score for the whole sample. Run it by hand
+the same way, `summarize.py <jobs-dir>/<job> <tasks>`.
+
 Harbor itself is pinned in [requirements.txt](requirements.txt), because the
 adapter subclasses its agent API, and a score is comparable only against the
 Harbor release that produced it. The install above reads

@@ -11,12 +11,23 @@
 # temporary directory the trap removes, with its own git identity, so nothing
 # about the checkout this runs in decides the answer.
 #
-# The cases are the ones the gate can give a wrong answer to: a source change
+# The cases are the seven the gate can give a wrong answer to: a source change
 # with no entry, the same change with an entry, a change to prose alone, a
-# checkout of the base itself, a new source file git has never been told
-# about, and an edit to the embedded config template. Each one is the whole
-# of what the script reads, so a later edit that keeps the passing path and
-# drops a failing one goes red here rather than in a review.
+# checkout of the base itself, a change to the config template the binary
+# embeds, a file renamed out of the sources, and a new source file that is not
+# staged yet. Each one is the whole of what the script reads, so a later edit
+# that keeps the passing path and drops a failing one goes red here rather than
+# in a review. The last three are the paths the list of files a release note
+# describes used to be read in a way that could not see: a template that was
+# not in the list, a rename the diff reported under its destination alone, and
+# an untracked file neither the index nor the working tree names in a diff.
+#
+# Every case asks the exit status as well as the words. A refusal is the status
+# a caller acts on, and the message is only what a reader is given beside it: a
+# run that reads the message alone calls a gate that prints its refusal and
+# exits 0 a refusal, and the gate is then green on every tree it exists to
+# refuse while this file reports all four cases passed. The same run cannot
+# tell a pass from a run that ended early and printed nothing.
 set -eu
 
 # because: CDPATH= is a per-command environment prefix, not an assignment
@@ -35,7 +46,7 @@ git -C "$work" config user.name test
 git -C "$work" config commit.gpgsign false
 mkdir -p "$work/src" "$work/scripts"
 printf 'const x = 1;\n' >"$work/src/main.zig"
-printf 'model = "x"\n' >"$work/config.example.toml"
+printf 'key = "a"\n' >"$work/config.example.toml"
 printf '# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n\n- the first\n' >"$work/CHANGELOG.md"
 cp "$gate" "$work/scripts/check-changelog-entry.sh"
 git -C "$work" add -A
@@ -47,17 +58,30 @@ git -C "$work" checkout -q -b trunk
 git -C "$work" checkout -q -b topic
 git -C "$work" branch --set-upstream-to=trunk
 
-run() { sh "$work/scripts/check-changelog-entry.sh" 2>&1 || true; }
+# The status and the words are kept apart, and every case reads both. The
+# answer is left in a variable rather than returned, so no case has to call the
+# gate in a condition: `set -e` is suspended for the duration of a command in
+# an `if`, which would mean a case that thought it was checking a failure was
+# running with the exit-on-error off.
+status=0
+out=
+run() {
+	status=0
+	out="$(sh "$work/scripts/check-changelog-entry.sh" 2>&1)" || status=$?
+}
 
 # 1. a checkout of the base changes nothing, so it passes with no entry.
-out="$(run)"
-if [ -n "$out" ]; then
-	fail "a tree that matches its base was refused: $out"
+run
+if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+	fail "a tree that matches its base was refused (status $status): $out"
 fi
 
 # 2. a source change with no entry is the case the gate exists for.
 printf 'const x = 2;\n' >"$work/src/main.zig"
-out="$(run)"
+run
+if [ "$status" -ne 1 ]; then
+	fail "a source change with no changelog entry exited $status, not 1: $out"
+fi
 printf '%s' "$out" | grep -q 'no entry under \[Unreleased\]' ||
 	fail "a source change with no changelog entry was not refused: $out"
 printf '%s' "$out" | grep -q 'src/main.zig' ||
@@ -65,33 +89,49 @@ printf '%s' "$out" | grep -q 'src/main.zig' ||
 
 # 3. the same change with an entry passes.
 printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- the value\n\n## [0.1.0]\n\n- the first\n' >"$work/CHANGELOG.md"
-out="$(run)"
-if [ -n "$out" ]; then
-	fail "a source change that has an entry was refused: $out"
+run
+if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+	fail "a source change that has an entry was refused (status $status): $out"
 fi
 
 # 4. prose alone is not a change a release note describes.
 git -C "$work" checkout -q -- src CHANGELOG.md
 printf 'the notes\n' >"$work/README.md"
-out="$(run)"
-if [ -n "$out" ]; then
-	fail "a change to prose alone was refused: $out"
+run
+if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+	fail "a change to prose alone was refused (status $status): $out"
 fi
-rm "$work/README.md"
 
-# 5. a new source file git has not been told about is a change before it is
-# staged, which is when `make check` is run.
-printf 'const x = 3;\n' >"$work/src/new.zig"
-out="$(run)"
-printf '%s' "$out" | grep -q 'src/new.zig' ||
-	fail "an untracked source file was not refused: $out"
-rm "$work/src/new.zig"
-
-# 6. the config template is embedded in the binary, so an edit to it reaches
-# a consumer the way an edit under src/ does.
-printf '# edited\n' >>"$work/config.example.toml"
-out="$(run)"
+# 5. the config template is a build input: build.zig embeds it into the binary
+# and the first run writes it out, so an edit to it reaches a consumer.
+printf 'key = "b"\n' >"$work/config.example.toml"
+run
+if [ "$status" -ne 1 ]; then
+	fail "a change to config.example.toml with no changelog entry exited $status, not 1: $out"
+fi
 printf '%s' "$out" | grep -q 'config.example.toml' ||
-	fail "an edit to config.example.toml was not refused: $out"
+	fail "the refusal did not name the config template that changed: $out"
+git -C "$work" checkout -q -- config.example.toml
 
-echo "check-changelog-entry-selftest: 6 cases passed"
+# 6. a file renamed out of the sources still names the source path it left.
+mkdir -p "$work/docs"
+git -C "$work" mv src/main.zig docs/main.md
+run
+if [ "$status" -ne 1 ]; then
+	fail "a source file renamed into the prose with no changelog entry exited $status, not 1: $out"
+fi
+printf '%s' "$out" | grep -q 'src/main.zig' ||
+	fail "the refusal named only where the file arrived, not the source path it left: $out"
+git -C "$work" reset -q --hard
+
+# 7. a new source file that is not staged yet is a change like any other.
+printf 'const y = 1;\n' >"$work/src/new.zig"
+run
+if [ "$status" -ne 1 ]; then
+	fail "an untracked source file with no changelog entry exited $status, not 1: $out"
+fi
+printf '%s' "$out" | grep -q 'src/new.zig' ||
+	fail "the refusal did not name the untracked source file: $out"
+rm -f "$work/src/new.zig"
+
+echo "check-changelog-entry-selftest: 7 cases passed"

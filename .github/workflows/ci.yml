@@ -59,7 +59,8 @@ jobs:
           - os: macos-15-intel
             release_target: x86_64-macos
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    # The Intel runner takes about 15 minutes with the sanitizer build.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -70,6 +71,16 @@ jobs:
 
       - name: format is clean
         run: make fmt-check
+
+      # `zig fmt` reads the layout of a file and stops there, and the build
+      # analyzes only what one of its targets reaches, so a declaration nothing
+      # calls is compiled by neither. `make check-zig` puts the compiler's own
+      # front end over each file on its own, which is what catches an unused
+      # local in that declaration before a reviewer has to. `make check` runs
+      # the same target, so this is the step that keeps the defect from merging
+      # rather than the one that reports it afterwards.
+      - name: every Zig source is free of the errors a build does not reach
+        run: make check-zig
 
       # `make check` runs this, and CONTRIBUTING.md asks a contributor for the
       # same entry. This workflow does not run `make check` whole, because the

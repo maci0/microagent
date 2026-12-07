@@ -211,7 +211,18 @@ pub fn compactMessages(
     scratch: std.mem.Allocator,
     floor: *usize,
 ) !void {
-    if (msgs.items.len <= conversation_soft_limit) return;
+    return compactMessagesAt(io, gpa, msgs, scratch, floor, conversation_soft_limit);
+}
+
+pub fn compactMessagesAt(
+    io: Io,
+    gpa: std.mem.Allocator,
+    msgs: *std.ArrayList(u8),
+    scratch: std.mem.Allocator,
+    floor: *usize,
+    soft_limit: usize,
+) !void {
+    if (msgs.items.len <= soft_limit) return;
     if (msgs.items.len <= floor.*) return;
 
     var arena_state = std.heap.ArenaAllocator.init(scratch);
@@ -250,11 +261,11 @@ pub fn compactMessages(
         },
     };
 
-    const target = conversation_soft_limit / 2;
+    const target = soft_limit / 2;
     var size = msgs.items.len;
     const wanted = msgs.items.len - target;
     size -= try elideToolResults(arena, array, min_elided_bytes, wanted);
-    if (size > conversation_soft_limit) {
+    if (size > soft_limit) {
         // The pass above stopped short of the target, which it only does when
         // it ran out of eligible results: stopping at the target elides at
         // least `wanted` bytes, which lands the conversation under half the
@@ -264,7 +275,7 @@ pub fn compactMessages(
         // context the provider refuses. Anything longer than the marker it
         // becomes is worth replacing, and the model is told the results are
         // gone rather than finding an elision it never saw.
-        net.note(io, arena, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ size, min_elided_bytes, conversation_soft_limit });
+        net.note(io, arena, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ size, min_elided_bytes, soft_limit });
         size -= try elideToolResults(arena, array, min_marker_bytes, wanted -| (msgs.items.len - size));
     }
     if (size == msgs.items.len) {
@@ -273,12 +284,12 @@ pub fn compactMessages(
         // sending it, and an operator watching a bill needs to know the prompt
         // is no longer bounded rather than finding out in the provider's error.
         net.note(io, arena, "microagent: the conversation is {d} bytes and holds no tool output to elide, so it is sent whole from here; every further turn re-sends all of it\n", .{msgs.items.len});
-        floor.* = msgs.items.len +| conversation_soft_limit;
+        floor.* = msgs.items.len +| soft_limit;
         return;
     }
     // Something was elided, so the next turn starts from the usual threshold
     // and the run compacts on the schedule it did before.
-    floor.* = conversation_soft_limit;
+    floor.* = soft_limit;
 
     // The elided size is what the message list is about to be rewritten to, so
     // the buffer is sized before the first byte rather than walking the doubling

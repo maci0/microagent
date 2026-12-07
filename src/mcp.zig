@@ -398,16 +398,48 @@ pub const Server = struct {
         return self.answerIn(value, id);
     }
 
-    /// The nesting a frame cannot exceed, from its own bytes.
+    /// Whether a frame nests `{}` or `[]` deeper than `max_frame_depth`, read
+    /// from its own bytes.
     ///
-    /// Every level of `{}` or `[]` nesting is opened by a distinct byte, so a
-    /// document holding `n` of them is at most `n` levels deep whatever else it
-    /// contains. A `{` inside a string counts here and opens nothing there, so
-    /// the count can only be looser than the depth, never tighter: a frame at
-    /// or below the ceiling has proved it, and a frame above it has proved
-    /// nothing and still has to be walked.
-    fn mayExceedFrameDepth(frame: []const u8) bool {
-        return std.mem.count(u8, frame, "{") + std.mem.count(u8, frame, "[") > max_frame_depth;
+    /// The walk tracks whether it is inside a string, because a brace in one
+    /// opens nothing: only a structural byte raises the depth. That is the
+    /// depth itself for every frame the parse accepts, not a bound on it, so a
+    /// frame the walk clears is parsed once and nothing else. The walk is a
+    /// byte loop, while `refuseDeepFrame` below tokenizes the whole frame: a
+    /// `tools/list` answer with a few hundred objects in it is past the ceiling
+    /// on its byte count, so counting bytes sent every ordinary answer to the
+    /// tokenizer and then to the parse, two walks of the same frame.
+    ///
+    /// An unterminated string is the one case where this reads a shallower
+    /// frame than a JSON parser would, and it is a frame no parser accepts: it
+    /// reports the syntax error rather than recursing, and every container the
+    /// parse opened before that point is outside a string here and counted.
+    fn exceedsFrameDepth(frame: []const u8) bool {
+        var depth: usize = 0;
+        var in_string = false;
+        var escaped = false;
+        for (frame) |c| {
+            if (in_string) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    in_string = false;
+                }
+                continue;
+            }
+            switch (c) {
+                '"' => in_string = true,
+                '{', '[' => {
+                    depth += 1;
+                    if (depth > max_frame_depth) return true;
+                },
+                '}', ']' => depth -|= 1,
+                else => {},
+            }
+        }
+        return false;
     }
 
     /// Reads a frame, refusing one nested past `max_frame_depth`.
@@ -427,13 +459,13 @@ pub const Server = struct {
         // the mark ahead of the first reply only, and the JSON parser refuses
         // it there, so the connection died on a healthy server's first answer.
         const frame = chat.stripBom(frame_in);
-        if (mayExceedFrameDepth(frame)) return self.refuseDeepFrame(frame, scratch);
+        if (exceedsFrameDepth(frame)) return self.refuseDeepFrame(frame, scratch);
         return std.json.parseFromSliceLeaky(std.json.Value, scratch, frame, .{});
     }
 
-    /// The depth walk, for the frames the count above could not clear. A frame
-    /// that is not JSON at all is left to the parse to report, which is what
-    /// says so; a frame that is JSON and too deep is refused here.
+    /// The depth walk, for the frames the byte walk above read as too deep. A
+    /// frame that is not JSON at all is left to the parse to report, which is
+    /// what says so; a frame that is JSON and too deep is refused here.
     fn refuseDeepFrame(self: *Server, frame: []const u8, scratch: std.mem.Allocator) !std.json.Value {
         var scanner = std.json.Scanner.initCompleteInput(scratch, frame);
         defer scanner.deinit();
@@ -1643,14 +1675,28 @@ pub fn validEnvName(name: []const u8) bool {
     return true;
 }
 
-/// Whether text is an HTTP header field name: a token, which holds no colon,
-/// space or control character a header line could be split on.
+/// Whether text is an HTTP header field name: a token, holding no colon, no
+/// space and no control character a header line could be split on.
 pub fn validHeaderName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name_bytes) return false;
     for (name) |c| {
         const ok = std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
         if (!ok) return false;
     }
+    return true;
+}
+
+/// Whether text can be an HTTP header field value: no byte that would end the
+/// line it is written into, and no DEL. Tab is the one control a value may
+/// carry, and it is allowed for that reason.
+///
+/// This and the name rule above are the pair every header line this program
+/// writes is held to, so the config file's `headers` table and the header list
+/// an ACP client sends are judged by one rule rather than by two that drift. A
+/// value is bytes from outside either way, and a client is as much outside as
+/// a file is.
+pub fn validHeaderValue(value: []const u8) bool {
+    for (value) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
     return true;
 }
 
@@ -1661,7 +1707,7 @@ pub fn withKeys(arena: std.mem.Allocator, environ_map: *const std.process.Enviro
     const out = try arena.dupe(Entry, entries);
     for (out) |*entry| {
         if (entry.api_key_env.len == 0) continue;
-        const value = std.mem.trim(u8, environ_map.get(entry.api_key_env) orelse continue, net.env_surrounding);
+        const value = net.trimEnvValue(environ_map.get(entry.api_key_env) orelse continue);
         entry.api_key = try arena.dupe(u8, value);
     }
     return out;
@@ -1965,11 +2011,10 @@ test "concurrent handshakes each keep their own tool table on the shared run are
     defer servers.shutdown(io);
 
     try std.testing.expectEqual(count, servers.items.len);
-    for (entries, 0..) |entry, index| {
+    for (entries) |entry| {
         // Every server named its own tool `echo`, so a table that crossed
         // servers resolves under the wrong exposed name, or not at all.
         const exposed = try arena.print("mcp__{s}__echo", .{entry.name});
-        _ = index;
         const resolved = servers.resolve(exposed) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqualStrings(entry.name, resolved.server.name);
         try std.testing.expectEqualStrings("pong", try Servers.call(io, arena, resolved, "{\"text\":\"hi\"}", net.durationMs(10_000)));
@@ -2845,31 +2890,35 @@ test "deeply nested MCP answers are refused before serialization in every transp
     try std.testing.expect(!server.dead);
 }
 
-// The byte count `mayExceedFrameDepth` reads stands in for a walk of the frame,
-// so the two have to agree about every frame: a frame the count clears must be
-// one the walk would clear too, or a reply past the ceiling reaches the parse
-// that cannot be stopped. A count is a bound rather than the depth, so the
-// direction that would let one through is a count below a depth, and a brace
-// inside a string is the case that makes a count differ from a depth at all.
-test "the frame depth bound a byte count stands in for is never tighter than the depth" {
+// The byte walk `exceedsFrameDepth` reads has to agree with the parsed depth
+// about every frame: a frame the walk clears must be one the parser reads no
+// deeper than the ceiling, or a reply past the ceiling reaches the parse that
+// cannot be stopped. A brace inside a string is the case that makes a byte
+// count differ from a depth, so it is the case this pins.
+test "the frame depth the byte walk reads is the depth the parser sees" {
     const nested = chat.repeat((max_frame_depth + 1), "[").* ++ "0" ++ chat.repeat((max_frame_depth + 1), "]").*;
-    // Deep enough that the walk refuses it, and the count must agree.
-    try std.testing.expect(Server.mayExceedFrameDepth(nested));
-    // A frame at the ceiling parses, and the count must not send it to the walk.
+    // Deep enough that the walk refuses it, so it still reaches `refuseDeepFrame`.
+    try std.testing.expect(Server.exceedsFrameDepth(nested));
+    // A frame at the ceiling parses, and the walk must not send it to the tokenizer.
     const at_limit = "{\"id\":1,\"result\":{\"structuredContent\":" ++ chat.repeat((max_frame_depth - 2), "[").* ++ "0" ++ chat.repeat((max_frame_depth - 2), "]").* ++ "}}";
-    try std.testing.expect(!Server.mayExceedFrameDepth(at_limit));
-    // Braces that are text rather than structure: the count counts them and the
-    // walk does not, so the count sends this frame to the walk, and the walk
-    // accepts it. The bound is loose here and never tight, which is the
-    // direction that has to hold: a count below a depth would let a reply past
-    // the ceiling through to the parse.
+    try std.testing.expect(!Server.exceedsFrameDepth(at_limit));
+    // Braces that are text rather than structure open nothing, so the walk
+    // counts the depth and not the bytes: this frame is three levels deep and
+    // is parsed once, without the tokenizing pass the count used to buy it.
     const text_braces = "{\"id\":1,\"result\":{\"structuredContent\":\"" ++ chat.repeat(max_frame_depth, "{").* ++ "\"}}";
-    try std.testing.expect(Server.mayExceedFrameDepth(text_braces));
+    try std.testing.expect(!Server.exceedsFrameDepth(text_braces));
+    // An escaped quote does not end the string it is in, so the braces after
+    // one are text too and a walk that closed the string there would read the
+    // depth of the braces that follow.
+    const escaped_quote = "{\"id\":1,\"result\":{\"structuredContent\":\"\\\"" ++ chat.repeat(max_frame_depth, "{").* ++ "\"}}";
+    try std.testing.expect(!Server.exceedsFrameDepth(escaped_quote));
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     var server: Server = .{ .name = "counted", .run_arena = state.allocator(), .transport = undefined, .tools = &.{} };
-    _ = try server.answerFor(state.allocator(), text_braces, 1);
-    try std.testing.expect(!server.dead);
+    for ([_][]const u8{ text_braces, escaped_quote }) |frame| {
+        _ = try server.answerFor(state.allocator(), frame, 1);
+        try std.testing.expect(!server.dead);
+    }
 }
 
 test "an MCP stdio line at the frame ceiling is accepted and one byte over is refused" {
@@ -3684,14 +3733,22 @@ fn fuzzEntryNames(_: void, smith: *std.testing.Smith) !void {
 
 /// Up to `count` runs of the seed's bytes between nul bytes, with what is left
 /// after the last one as the final part, so a seed with fewer separators is a
-/// run of parts some of which are empty rather than an index past the seed.
-fn splitOnNul(bytes: []const u8, comptime count: usize) [count][]const u8 {
+/// run of parts some of which are empty rather than an index past the seed. No
+/// part ever carries a nul: it is the separator, so the tail of a seed with more
+/// of them than parts stops at the next one. A harness that wants a nul inside
+/// a field spells one there itself, which is a request no part can make by
+/// accident.
+///
+/// Shared with `acp.zig`, whose harnesses split a client's request the same
+/// way: one spelling of "which bytes are which field", so a seed means the same
+/// thing to both.
+pub fn splitOnNul(bytes: []const u8, comptime count: usize) [count][]const u8 {
     var parts: [count][]const u8 = undefined;
     var rest = bytes;
     var i: usize = 0;
     while (i < count) : (i += 1) {
         if (i + 1 == count) {
-            parts[i] = rest;
+            parts[i] = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse rest.len];
             break;
         }
         const at = std.mem.indexOfScalar(u8, rest, 0) orelse {

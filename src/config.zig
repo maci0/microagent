@@ -58,6 +58,11 @@ const std = @import("std");
 const chat = @import("chat.zig");
 const mcp_mod = @import("mcp.zig");
 
+/// How long Claude keeps the prompt prefix a request marks. A 1-hour write
+/// costs twice the input price, a 5-minute one 1.25 times; a read a tenth or
+/// less either way.
+pub const CacheTtl = enum { @"1h", @"5m" };
+
 pub const Impersonate = enum {
     none,
     opencode,
@@ -215,6 +220,12 @@ const Server = struct {
     invalid: bool = false,
 };
 
+pub const ModelLimits = struct {
+    model: []const u8,
+    context_window: ?u32 = null,
+    max_tokens: ?u32 = null,
+};
+
 /// What the file said, with the defaults for everything it did not say.
 pub const Config = struct {
     /// Text appended to the system prompt after a blank line, empty for none.
@@ -233,6 +244,8 @@ pub const Config = struct {
     /// The model ids an ACP client may switch the session among, empty for
     /// only `model`. Each is non-empty and named once.
     models: []const []const u8 = &.{},
+    model_limits: []const ModelLimits = &.{},
+    model_limits_problem: ?[]const u8 = null,
     /// Ask the provider's `GET <base_url>/models` for more ids to add to
     /// `models` when an ACP client opens its first session.
     discover_models: bool = false,
@@ -244,6 +257,14 @@ pub const Config = struct {
     /// order written. Never one in `reserved_provider_headers`.
     headers: []const [2][]const u8 = &.{},
     impersonate: Impersonate = .none,
+    /// The TTL of the cache markers on a Claude request; null (`"off"`) sends none.
+    prompt_cache: ?CacheTtl = .@"1h",
+    /// Attempts at a request the provider refused with HTTP 429, the first
+    /// included. At least 1.
+    rate_limit_attempts: u32 = 16,
+    /// The Fibonacci step between those attempts: the wait before attempt
+    /// n + 1 is fib(n) times this (1, 1, 2, 3, 5, ... steps). At least 1.
+    rate_limit_backoff_ms: u32 = 1000,
     /// The skill directories the file named, or null when it named none and
     /// the default root applies. An empty list is a file that turned skills
     /// off, which is not the same statement as a file that did not mention
@@ -263,6 +284,19 @@ pub const Config = struct {
     deny_commands: []const []const u8 = &.{},
     /// Sandbox configuration restricting writes outside the workspace.
     sandbox: Sandbox = .{},
+    /// The first `[sandbox]` line the reader could not use, which the run stops
+    /// on and which is not also `problem`: that one is reported as a default
+    /// kept, and a run that does not start has kept nothing.
+    ///
+    /// This is the one table a line the reader cannot use does more than leave
+    /// a default in force: the table exists to say how the run is confined, and
+    /// every key in it decides the sandbox's state. `[sandbox] enable = true`
+    /// and `enabled = "true"` are both an operator who asked for confinement
+    /// and a run that would write anywhere, with only a line on stderr between
+    /// them, in a run whose whole point is often that nobody is reading stderr.
+    /// So it is asked about before the first turn, the way a `[tools.<name>]`
+    /// table the run cannot honor is.
+    sandbox_problem: ?Problem = null,
     /// The first line the reader could not use, if any.
     problem: ?Problem = null,
 
@@ -271,6 +305,15 @@ pub const Config = struct {
     /// of the document so every line after it still applies.
     pub fn note(self: *Config, problem: Problem) void {
         if (self.problem == null) self.problem = problem;
+    }
+
+    /// Records a `[sandbox]` problem, which the run stops on. It is kept apart
+    /// from `problem` rather than noted through it: that record is what the run
+    /// turns into "keeping the default", and a table the run does not start on
+    /// is the one thing that has not kept anything. The first problem is the
+    /// one that stops it, as the first `problem` is the one named.
+    pub fn sandboxRefusal(self: *Config, problem: Problem) void {
+        if (self.sandbox_problem == null) self.sandbox_problem = problem;
     }
 };
 
@@ -285,7 +328,7 @@ pub const Sandbox = struct {
 pub const ToolProblem = struct {
     name: []const u8,
     key: []const u8 = "",
-    kind: enum { unknown_tool, bad_value },
+    kind: enum { unknown_tool, bad_value, duplicate_table },
 };
 
 /// Every name `[tools.<name>]` takes, spelled for the message that names them.
@@ -329,7 +372,7 @@ const mcp_header = "[[mcp]]";
 fn namesServer(kind: Problem.Kind) bool {
     return switch (kind) {
         .bad_server, .bad_server_name, .mixed_server, .bad_url, .unusable_server, .duplicate_server, .server_dropped => true,
-        .bad_value, .unknown_key, .list_truncated, .duplicate_key => false,
+        .bad_value, .unknown_key, .duplicate_table, .list_truncated, .duplicate_key => false,
     };
 }
 
@@ -350,6 +393,14 @@ pub const Problem = struct {
         /// A key this file does not define: a misspelling until proven
         /// otherwise.
         unknown_key,
+        /// A table the file writes twice. Which of the two tables is in force
+        /// is a property of the order they were pasted in, and the operator
+        /// cannot tell from the file: `enabled = false` in one
+        /// `[tools.<name>]` table and a later table saying `true` is a tool
+        /// they meant to switch off and a run where it is on. A key written
+        /// twice is not this: two lines for one key are read as the last of
+        /// them, as they always have been.
+        duplicate_table,
         /// A `[[mcp]]` table with neither a `command` nor a `url`, which is a
         /// server nothing can start.
         bad_server,
@@ -390,7 +441,17 @@ pub const Problem = struct {
 };
 
 /// The section the lines after a header belong to.
-const Section = enum { top, sandbox, mcp, tool, other };
+const Section = enum { top, sandbox, mcp, tool, model_limits, other };
+
+/// Whether `name` was already declared as a table in this file, recording it
+/// when it was not. `[[mcp]]` is an array of tables and is not asked about
+/// here; a key written twice is not a table written twice, and two lines for
+/// one key stay the last-one-wins the reader has always done.
+fn writtenBefore(list: *std.ArrayList([]const u8), arena: std.mem.Allocator, name: []const u8) bool {
+    for (list.items) |seen| if (std.mem.eql(u8, seen, name)) return true;
+    list.append(arena, name) catch {};
+    return false;
+}
 
 /// Reads the document. Never fails: a document this reader cannot follow
 /// whole is read as far as it can be, and the first line it could not use is
@@ -406,6 +467,16 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     // so a repetition is named (see `duplicate_key`) while the later value
     // still applies as it always has.
     var seen_keys: std.ArrayList([]const u8) = .empty;
+    var limits: std.ArrayList(ModelLimits) = .empty;
+    var open_limits: ?*ModelLimits = null;
+    // The tables the file has already declared. A table written twice is two
+    // values for one setting and only the last of them is in force, which is
+    // the shape of a file somebody edited by pasting a new table below the old
+    // one: `enabled = false` in one `[tools.<name>]` table and a later table
+    // saying `true` is a tool they meant to switch off and a run where it is
+    // on. A key is not this. Two lines for one key in one table are read as the
+    // last of them, which is what this reader has always done.
+    var written_tables: std.ArrayList([]const u8) = .empty;
 
     var lines: Lines = .{ .rest = chat.stripBom(text) };
     while (lines.next()) |raw| {
@@ -423,8 +494,33 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
                 continue;
             };
             open_tool = null;
+            // A table declared twice says two things about one setting, and only
+            // the last of them is in force. `[[mcp]]` is an array of tables, so
+            // repeating it is how a file declares a second server, and two
+            // servers with one name are caught where the servers are read; a
+            // `model_limits` table is held to one per model in the same place.
+            if (!header.array and !std.mem.startsWith(u8, header.name, "model_limits")) {
+                if (writtenBefore(&written_tables, arena, header.name)) {
+                    if (std.mem.eql(u8, header.name, "sandbox")) {
+                        config.sandboxRefusal(.{ .key = line, .kind = .duplicate_table });
+                    } else if (std.mem.startsWith(u8, header.name, "tools.") and toolTarget(header.name["tools.".len..]) != null) {
+                        if (config.tool_problem == null) config.tool_problem = .{ .name = header.name["tools.".len..], .kind = .duplicate_table };
+                    } else {
+                        config.note(.{ .key = line, .kind = .duplicate_table });
+                    }
+                }
+            }
             if (std.mem.eql(u8, header.name, "sandbox")) {
                 section = .sandbox;
+            } else if (std.mem.startsWith(u8, header.name, "model_limits.") or std.mem.eql(u8, header.name, "model_limits")) {
+                open = null;
+                section = .other;
+                open_limits = openModelLimits(arena, &limits, header) catch null;
+                if (open_limits == null) {
+                    if (config.model_limits_problem == null) config.model_limits_problem = header.name;
+                } else {
+                    section = .model_limits;
+                }
             } else if (std.mem.eql(u8, header.name, "mcp") and header.array) {
                 servers.append(arena, .{}) catch {
                     // The header is what is named, for the reason the header
@@ -480,6 +576,11 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             continue;
         }
         if (section == .other) continue;
+        if (section == .model_limits) {
+            if (!modelLimitKey(open_limits.?, line) and config.model_limits_problem == null)
+                config.model_limits_problem = open_limits.?.model;
+            continue;
+        }
         const eq = std.mem.indexOfScalar(u8, line, '=') orelse {
             config.note(.{ .key = line, .kind = .unknown_key });
             continue;
@@ -531,7 +632,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             .tool => if (open_tool) |target| toolKey(arena, &config, target, &presets, key, value),
             // The `.other` lines are already past the guard above, so there is
             // no section left to dispatch on here.
-            .other => unreachable,
+            .model_limits, .other => unreachable,
         }
     }
 
@@ -621,12 +722,64 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     }
     config.mcp = entries.items;
     config.presets = presets;
+    config.model_limits = limits.items;
+    for (limits.items) |entry| {
+        if (config.model_limits_problem != null) break;
+        if (entry.context_window == null and entry.max_tokens == null) config.model_limits_problem = entry.model;
+        if (entry.context_window) |window| {
+            if (window < 2 or (entry.max_tokens orelse 0) >= window) config.model_limits_problem = entry.model;
+        }
+    }
     return config;
+}
+
+fn openModelLimits(arena: std.mem.Allocator, limits: *std.ArrayList(ModelLimits), header: Header) error{OutOfMemory}!?*ModelLimits {
+    if (header.array or !std.mem.startsWith(u8, header.name, "model_limits.")) return null;
+    const name = std.mem.trim(u8, header.name["model_limits.".len..], " \t");
+    if (name.len == 0) return null;
+    const model = if (name[0] == '"' or name[0] == '\'') quoted: {
+        const end = (if (name[0] == '"') closingQuote(name) else std.mem.indexOfScalarPos(u8, name, 1, '\'')) orelse return null;
+        if (end != name.len - 1) return null;
+        break :quoted unquote(arena, name) orelse return null;
+    } else bare: {
+        // A TOML bare key: ASCII letters, digits, `_` and `-`.
+        for (name) |byte| {
+            if (!std.ascii.isAlphanumeric(byte) and byte != '_' and byte != '-') return null;
+        }
+        break :bare name;
+    };
+    if (model.len == 0) return null;
+    for (model) |byte| {
+        if (byte <= ' ' or byte == 0x7f) return null;
+    }
+    for (limits.items) |entry| {
+        if (std.mem.eql(u8, entry.model, model)) return null;
+    }
+    try limits.append(arena, .{ .model = model });
+    return &limits.items[limits.items.len - 1];
+}
+
+fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
+    const eq = std.mem.indexOfScalar(u8, line, '=') orelse return false;
+    const key = std.mem.trim(u8, line[0..eq], " \t");
+    const value = std.mem.trim(u8, stripComment(line[eq + 1 ..]), " \t");
+    const target = if (std.mem.eql(u8, key, "context_window"))
+        &limits.context_window
+    else if (std.mem.eql(u8, key, "max_tokens"))
+        &limits.max_tokens
+    else
+        return false;
+    if (target.* != null) return false;
+    const number = std.fmt.parseInt(u32, value, 10) catch return false;
+    if (number == 0) return false;
+    target.* = number;
+    return true;
 }
 
 /// A key at the top of the file, outside any table: `system_prompt_extra`,
 /// `agents_files`, `model`, `models`, `discover_models`, `base_url`, `api_key`, `reasoning_effort`,
-/// `headers`, `impersonate`, `skills` and `deny_commands`.
+/// `headers`, `impersonate`, `prompt_cache`, `rate_limit_attempts`, `rate_limit_backoff_ms`,
+/// `skills` and `deny_commands`.
 /// `lines` is what
 /// follows this one, for the value that runs over several.
 fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const u8, value_text: []const u8) void {
@@ -684,6 +837,29 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
             return config.note(.{ .key = key, .kind = .bad_value });
         return;
     }
+    if (std.mem.eql(u8, key, "prompt_cache")) {
+        const name = unquote(arena, value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        config.prompt_cache = if (std.mem.eql(u8, name, "off"))
+            null
+        else
+            std.meta.stringToEnum(CacheTtl, name) orelse
+                return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
+    const rate_limit_target: ?*u32 = if (std.mem.eql(u8, key, "rate_limit_attempts"))
+        &config.rate_limit_attempts
+    else if (std.mem.eql(u8, key, "rate_limit_backoff_ms"))
+        &config.rate_limit_backoff_ms
+    else
+        null;
+    if (rate_limit_target) |target| {
+        const number = std.fmt.parseInt(u32, std.mem.trim(u8, stripComment(value_text), " \t"), 10) catch
+            return config.note(.{ .key = key, .kind = .bad_value });
+        if (number == 0) return config.note(.{ .key = key, .kind = .bad_value });
+        target.* = number;
+        return;
+    }
     if (std.mem.eql(u8, key, "skills")) {
         const dirs = stringArray(arena, value_text) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
@@ -724,22 +900,25 @@ fn stringValue(arena: std.mem.Allocator, raw: []const u8) ?[]const u8 {
     return value;
 }
 
-/// A key under `[sandbox]`.
+/// A key under `[sandbox]`. Every problem here reaches `sandbox_problem`, which
+/// is what stops the run, rather than `problem`, which is a default kept: a
+/// table the run cannot honor is a run that would go on unconfined. See the
+/// field's comment for why this table and no other.
 fn sandboxOnly(config: *Config, arena: std.mem.Allocator, key: []const u8, value_text: []const u8) void {
     if (std.mem.eql(u8, key, "enabled")) {
         if (parseBool(value_text)) |b| {
             config.sandbox.enabled = b;
             return;
         }
-        return config.note(.{ .key = key, .kind = .bad_value });
+        return config.sandboxRefusal(.{ .key = key, .kind = .bad_value });
     }
     if (std.mem.eql(u8, key, "writable")) {
         const list = stringArray(arena, value_text) orelse
-            return config.note(.{ .key = key, .kind = .bad_value });
+            return config.sandboxRefusal(.{ .key = key, .kind = .bad_value });
         addSandboxWritable(config, arena, list);
         return;
     }
-    config.note(.{ .key = key, .kind = .unknown_key });
+    config.sandboxRefusal(.{ .key = key, .kind = .unknown_key });
 }
 
 fn addSandboxWritable(config: *Config, arena: std.mem.Allocator, list: []const []const u8) void {
@@ -1411,6 +1590,43 @@ test "impersonate presets validate names and allow explicit header overrides" {
     try std.testing.expectEqualStrings("impersonate", parse(arena, "impersonate = \"typo\"\n").problem.?.key);
 }
 
+test "rate_limit_attempts and rate_limit_backoff_ms are positive integers, 16 and 1000 by default" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const defaults = parse(arena, "");
+    try std.testing.expectEqual(@as(u32, 16), defaults.rate_limit_attempts);
+    try std.testing.expectEqual(@as(u32, 1000), defaults.rate_limit_backoff_ms);
+    const set = parse(arena, "rate_limit_attempts = 30 # twenty minutes of pacing at 500 ms steps\nrate_limit_backoff_ms = 500\n");
+    try std.testing.expect(set.problem == null);
+    try std.testing.expectEqual(@as(u32, 30), set.rate_limit_attempts);
+    try std.testing.expectEqual(@as(u32, 500), set.rate_limit_backoff_ms);
+    try std.testing.expectEqual(@as(u32, 1), parse(arena, "rate_limit_attempts = 1\n").rate_limit_attempts);
+    for ([_][]const u8{ "0", "-1", "2.5", "\"16\"", "", "4294967296" }) |value| {
+        for ([_][]const u8{ "rate_limit_attempts", "rate_limit_backoff_ms" }) |key| {
+            const config = parse(arena, try std.fmt.allocPrint(arena, "{s} = {s}\n", .{ key, value }));
+            try std.testing.expectEqualStrings(key, config.problem.?.key);
+            try std.testing.expectEqual(@as(u32, 16), config.rate_limit_attempts);
+            try std.testing.expectEqual(@as(u32, 1000), config.rate_limit_backoff_ms);
+        }
+    }
+}
+
+test "prompt_cache is a TTL or off, 1h unless the file says otherwise" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    try std.testing.expectEqual(@as(?CacheTtl, .@"1h"), parse(arena, "").prompt_cache);
+    try std.testing.expectEqual(@as(?CacheTtl, .@"5m"), parse(arena, "prompt_cache = \"5m\"\n").prompt_cache);
+    try std.testing.expectEqual(@as(?CacheTtl, null), parse(arena, "prompt_cache = 'off'\n").prompt_cache);
+    try std.testing.expectEqual(@as(?CacheTtl, null), parse(arena, "prompt_cache = off\n").prompt_cache);
+    for ([_][]const u8{ "prompt_cache = \"2h\"\n", "prompt_cache = \"1H\"\n", "prompt_cache = \"\"\n" }) |text| {
+        const config = parse(arena, text);
+        try std.testing.expectEqualStrings("prompt_cache", config.problem.?.key);
+        try std.testing.expectEqual(@as(?CacheTtl, .@"1h"), config.prompt_cache);
+    }
+}
+
 test "headers is an inline table of provider request headers" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -1505,6 +1721,51 @@ test "models is an array of model ids, each named once" {
     }
 }
 
+test "model limits use quoted model ids and positive integer ceilings" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const config = parse(arena,
+        \\models = ["vendor/model.1", "b"]
+        \\[model_limits."vendor/model.1"] # published limits
+        \\context_window = 262_144
+        \\max_tokens = 65_536 # request cap
+        \\[model_limits.'b']
+        \\max_tokens = 8192
+        \\[model_limits.gpt-4o_mini]
+        \\max_tokens = 4096
+        \\[sandbox]
+        \\enabled = true
+    );
+    try std.testing.expect(config.model_limits_problem == null and config.problem == null and config.sandbox.enabled);
+    try std.testing.expectEqual(@as(usize, 3), config.model_limits.len);
+    try std.testing.expectEqualStrings("gpt-4o_mini", config.model_limits[2].model);
+    try std.testing.expectEqualStrings("vendor/model.1", config.model_limits[0].model);
+    try std.testing.expectEqual(@as(?u32, 262144), config.model_limits[0].context_window);
+    try std.testing.expectEqual(@as(?u32, 65536), config.model_limits[0].max_tokens);
+    try std.testing.expect(config.model_limits[1].context_window == null);
+
+    const invalid = [_][]const u8{
+        "",
+        "max_tokens = 0",
+        "max_tokens = \"8192\"",
+        "max_tokens = 4294967296",
+        "max_tokens = 1\nmax_tokens = 2",
+        "max_tokens = 16\ncontext_window = 16",
+        "context_window = 1",
+        "unknown = 25",
+        "max_tokens = 1\n[model_limits.'a']\nmax_tokens = 2",
+    };
+    for (invalid) |body| {
+        const text = try std.mem.concat(arena, u8, &.{ "[model_limits.\"a\"]\n", body });
+        try std.testing.expect(parse(arena, text).model_limits_problem != null);
+    }
+    try std.testing.expect(parse(arena, "[[model_limits.\"a\"]]\nmax_tokens = 8").model_limits_problem != null);
+    for ([_][]const u8{ "[model_limits.vendor/model]", "[model_limits.a.b]", "[model_limits.]", "[model_limits.a]\nmax_tokens = 1\n[model_limits.\"a\"]" }) |text| {
+        try std.testing.expect(parse(arena, try std.mem.concat(arena, u8, &.{ text, "\nmax_tokens = 8" })).model_limits_problem != null);
+    }
+}
+
 test "discover_models is a boolean, off unless the file says true" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -1572,8 +1833,8 @@ test "the config sets system_prompt_extra and leaves absent or bad keys alone" {
     try std.testing.expect(blank.problem == null);
     try std.testing.expectEqualStrings("x", blank.system_prompt_extra);
 
-    // Only the top of the file takes it.
-    const tabled = parse(arena, "[sandbox]\nsystem_prompt_extra = \"x\"\n");
+    // Only the top of the file takes it: a table's keys are that table's.
+    const tabled = parse(arena, "[[mcp]]\nname = \"a\"\ncommand = \"b\"\nsystem_prompt_extra = \"x\"\n");
     try std.testing.expectEqual(Problem.Kind.unknown_key, tabled.problem.?.kind);
     try std.testing.expectEqualStrings("", tabled.system_prompt_extra);
 }
@@ -2056,39 +2317,56 @@ test "the sandbox is the [sandbox] table with enabled and writable, and only tru
 
     const tabled = parse(arena, "[sandbox]\nenabled = true\nwritable = [\".\", \"/tmp\", \"/var/log\"]\n");
     try std.testing.expect(tabled.problem == null);
+    try std.testing.expect(tabled.sandbox_problem == null);
     try std.testing.expect(tabled.sandbox.enabled);
     try std.testing.expectEqual(@as(usize, 3), tabled.sandbox.writable.len);
     try std.testing.expectEqualStrings(".", tabled.sandbox.writable[0]);
     try std.testing.expectEqualStrings("/tmp", tabled.sandbox.writable[1]);
     try std.testing.expectEqualStrings("/var/log", tabled.sandbox.writable[2]);
 
+    // The spelling this file once took, outside the table it belongs in, is a
+    // key the file does not define and nothing else.
+    const legacy = parse(arena, "sandbox = true\n");
+    try std.testing.expectEqual(Problem.Kind.unknown_key, legacy.problem.?.kind);
+    try std.testing.expect(legacy.sandbox_problem == null);
+    try std.testing.expect(!legacy.sandbox.enabled);
+
+    // Inside the table, a key it does not have is a sandbox the run cannot
+    // honor: the file asked to be confined and the run would not be.
     const removed = [_][]const u8{
-        "sandbox = true\n",
         "[sandbox]\nenable = true\n",
         "[sandbox]\nallow_write = [\"/tmp\"]\n",
         "[sandbox]\nwriteable = [\"/tmp\"]\n",
+        "[sandbox]\nsystem_prompt_extra = \"x\"\n",
     };
     for (removed) |text| {
         const config = parse(arena, text);
-        try std.testing.expectEqual(Problem.Kind.unknown_key, config.problem.?.kind);
+        try std.testing.expectEqual(Problem.Kind.unknown_key, config.sandbox_problem.?.kind);
+        // Noted as a default kept would be the wrong line: this run does not
+        // start, so the stop's own message is the one line it gets.
+        try std.testing.expect(config.problem == null);
         try std.testing.expect(!config.sandbox.enabled);
         try std.testing.expectEqual(@as(usize, 0), config.sandbox.writable.len);
     }
 
     const single = parse(arena, "[sandbox]\nwritable = \"/var/tmp\"\n");
-    try std.testing.expectEqual(Problem.Kind.bad_value, single.problem.?.kind);
+    try std.testing.expectEqual(Problem.Kind.bad_value, single.sandbox_problem.?.kind);
+    try std.testing.expectEqualStrings("writable", single.sandbox_problem.?.key);
+    try std.testing.expect(single.problem == null);
 
     // Only the TOML spellings are booleans, quoted or not.
     const not_bool = [_][]const u8{ "1", "yes", "on", "True", "TRUE", "\"true\"", "0", "off", "" };
     for (not_bool) |value| {
         const text = try arena.print("[sandbox]\nenabled = {s}\n", .{value});
         const config = parse(arena, text);
-        try std.testing.expectEqualStrings("enabled", config.problem.?.key);
-        try std.testing.expectEqual(Problem.Kind.bad_value, config.problem.?.kind);
+        try std.testing.expectEqualStrings("enabled", config.sandbox_problem.?.key);
+        try std.testing.expectEqual(Problem.Kind.bad_value, config.sandbox_problem.?.kind);
+        try std.testing.expect(config.problem == null);
         try std.testing.expect(!config.sandbox.enabled);
     }
     const commented = parse(arena, "[sandbox]\nenabled = true # on\n");
     try std.testing.expect(commented.problem == null);
+    try std.testing.expect(commented.sandbox_problem == null);
     try std.testing.expect(commented.sandbox.enabled);
 }
 
@@ -2268,6 +2546,56 @@ test "a preset key under a built-in tool table is named, with the table" {
     const typo = parse(arena, "[tools.deepwiki]\ntimeout_s = 9\n");
     try std.testing.expectEqualStrings("timeout_s", typo.problem.?.key);
     try std.testing.expectEqualStrings("deepwiki", typo.problem.?.where);
+}
+
+// A table written twice is two values for one setting, and only the last of
+// them is in force, which is the shape of a file somebody edited by pasting a
+// new table below the old one: `enabled = false` in one `[tools.<name>]` table
+// and a later table saying `true` is a tool they meant to switch off and a run
+// where it is on. The tables that decide what the run may do are held to one per
+// name and stop the run, like a `[sandbox]` line the reader cannot read and a
+// `[tools.<name>]` key it cannot use. A key written twice is not this: two lines
+// for one key in one table stay read as the last of them, and the same key in
+// two different tables is two settings.
+test "a table written twice is named, and the two that decide the run stop it" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const sandbox = parse(arena, "[sandbox]\nenabled = true\n[sandbox]\nenabled = true\n");
+    try std.testing.expectEqualStrings("[sandbox]", sandbox.sandbox_problem.?.key);
+    try std.testing.expect(sandbox.sandbox_problem.?.kind == .duplicate_table);
+
+    const tool = parse(arena, "[tools.git]\nenabled = false\n[tools.git]\nenabled = true\n");
+    try std.testing.expectEqualStrings("git", tool.tool_problem.?.name);
+    try std.testing.expectEqualStrings("", tool.tool_problem.?.key);
+    try std.testing.expect(tool.tool_problem.?.kind == .duplicate_table);
+
+    // A table the run has no rule for keeps the last of the two and says so.
+    const other = parse(arena, "[skills]\n[skills]\n");
+    try std.testing.expect(other.problem.?.kind == .duplicate_table);
+    try std.testing.expectEqualStrings("[skills]", other.problem.?.key);
+
+    // A key written twice in one table is still the last of the two, and the
+    // same key in two tables is two settings: neither is a table twice.
+    const key = parse(arena, "[tools.git]\nenabled = false\nenabled = false\n");
+    try std.testing.expect(key.problem == null and key.tool_problem == null);
+    try std.testing.expect(key.disabled_tools.contains(.git));
+
+    const keys = parse(arena, "[tools.git]\nenabled = false\n[tools.read]\nenabled = false\n");
+    try std.testing.expect(keys.problem == null and keys.tool_problem == null);
+    try std.testing.expect(keys.disabled_tools.contains(.read));
+
+    // A `[[mcp]]` table repeats by design, one per server.
+    const servers = parse(arena, "[[mcp]]\nname = \"s\"\ncommand = \"/bin/echo\"\n[[mcp]]\nname = \"t\"\ncommand = \"/bin/echo\"\n");
+    try std.testing.expect(servers.problem == null);
+    try std.testing.expectEqual(@as(usize, 2), servers.mcp.len);
+
+    // A duplicate `[model_limits."id"]` table is the reader's own problem, with
+    // the message it already had.
+    const limits = parse(arena, "[model_limits.\"vendor/model\"]\ncontext_window = 8\n[model_limits.\"vendor/model\"]\ncontext_window = 9\n");
+    try std.testing.expect(limits.problem == null);
+    try std.testing.expect(limits.model_limits_problem != null);
 }
 // `config.example.toml` is the only template the project ships, and a key
 // renamed or removed leaves it naming something the reader does not have: the
@@ -2749,4 +3077,129 @@ test "an [[mcp]] table is a command or a url, and a url server takes the remote 
     try std.testing.expectEqual(@as(usize, 1), twice.mcp.len);
     try std.testing.expectEqual(Problem.Kind.duplicate_server, twice.problem.?.kind);
     try std.testing.expectEqualStrings("c", twice.mcp[0].command);
+}
+
+/// The answers `microagent setup` writes back into the file, one line of the
+/// input per side of the pair: the first is the answer the wizard was given and
+/// the rest is the document it lands in. The corpus is the wizard's own
+/// questions -- a value that has to be escaped, one that lands in a table that
+/// is already there, one that lands in a table that is not, a multi-line value
+/// above the key being written, and a file with a byte order mark -- because
+/// `setValue` is the writer whose output the reader has to agree with.
+const set_value_corpus = [_][]const u8{
+    "m\n",
+    "gpt-5.2\nmodel = \"old\"\nbase_url = \"https://example.test/v1\"\n",
+    "sk-live-1\n# keep this comment\napi_key = \"sk-old\"\n",
+    "a \"quoted\" \\ back\nmodel = \"old\"\n",
+    "new-model\nmodel = \"old\"\n",
+    "line\\nbreak\\ttab\napi_key = \"old\"\n",
+    "\xff\x00\x1b\nmodel = \"old\"\n",
+    "\n[[mcp]]\nname = \"a\"\ncommand = \"b\"\n",
+    "terse\nsystem_prompt_extra = '''\nbe brief\n'''\n[tools.read] # keep\nenabled = false\n",
+    "https://api.example.test/v1\n[ sandbox ]\nenabled = true\n",
+    "x\n[tools.read]\nenabled = false\n",
+    "sk-\r\nmodel = \"old\"\n",
+    "x\nmodel = \"old\"",
+    "\xef\xbb\xbf# keep\nmodel = \"old\"\n",
+    "y\n[tools.read]\n",
+};
+
+/// The most bytes of an answer the harness writes. The wizard bounds an answer
+/// by the line it was typed on; a cap here keeps the addendum under the bound
+/// the reader checks, so the assertion below is about the write and not about
+/// reaching `max_system_prompt_extra_bytes`.
+const set_value_answer_bytes: usize = 512;
+
+test "a setting the wizard writes is the value the reader finds" {
+    try std.testing.fuzz({}, fuzzSetValue, .{ .corpus = &set_value_corpus });
+}
+
+/// The text settings the wizard asks for, with the table each one is in.
+const set_value_strings = [_]struct { table: []const u8, key: []const u8 }{
+    .{ .table = "", .key = "model" },
+    .{ .table = "", .key = "base_url" },
+    .{ .table = "", .key = "api_key" },
+    .{ .table = "", .key = "system_prompt_extra" },
+};
+
+/// The switches the wizard asks yes or no, and the table each one is in.
+const set_value_switches = [_]struct { table: []const u8, key: []const u8 }{
+    .{ .table = "sandbox", .key = "enabled" },
+    .{ .table = "tools.read", .key = "enabled" },
+};
+
+fn configString(config: Config, key: []const u8) []const u8 {
+    if (std.mem.eql(u8, key, "model")) return config.model;
+    if (std.mem.eql(u8, key, "base_url")) return config.base_url;
+    if (std.mem.eql(u8, key, "api_key")) return config.api_key;
+    return config.system_prompt_extra;
+}
+
+fn fuzzSetValue(_: void, smith: *std.testing.Smith) !void {
+    var raw: [8 * 1024]u8 = undefined;
+    const input: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // The first line is the answer and everything after it is the file, so one
+    // input carries both sides of the write and a mutation reaches the value
+    // and the document it is written into.
+    const at = std.mem.indexOfScalar(u8, input, '\n') orelse input.len;
+    const answer = input[0..@min(at, set_value_answer_bytes)];
+    const document = if (at < input.len) input[at + 1 ..] else "";
+    const before = parse(arena, document);
+
+    // The wizard quotes a text answer with the escaper the request body uses,
+    // so a byte a config line cannot carry is escaped rather than ending it.
+    var quoted: std.Io.Writer.Allocating = .init(arena);
+    try chat.writeJsonString(&quoted.writer, answer);
+    const spelling = quoted.written();
+    // What that spelling means, decided by the reader's own unescaper: a writer
+    // and a reader that disagree about one escape is the bug this pins.
+    const wanted = unescape(arena, spelling[1 .. spelling.len - 1]);
+    try std.testing.expect(wanted != null);
+
+    // The wizard asks its questions one after another over the same text, so
+    // each setting is written into what the one before it produced, and each
+    // write is read back through the reader the run starts with.
+    var text = document;
+    for (set_value_strings) |setting| {
+        const written = try setValue(arena, text, setting.table, setting.key, spelling);
+        const read = parse(arena, written);
+        const expected = if (std.mem.eql(u8, setting.key, "system_prompt_extra"))
+            wanted.?
+        else
+            std.mem.trim(u8, wanted.?, " \t\r\n");
+        try std.testing.expectEqualStrings(expected, configString(read, setting.key));
+        // `setup` refuses a file it cannot read back, so a write must not be
+        // what put a problem there: a clean document stays one.
+        if (before.problem == null) try std.testing.expect(read.problem == null);
+        // Asking the same question twice must not add a second line: the wizard
+        // writes every answer it was given, and a repeat is one setting.
+        try std.testing.expectEqualStrings(written, try setValue(arena, written, setting.table, setting.key, spelling));
+        // Clearing a setting the document never carried leaves it alone, and
+        // takes a line away when it did: a removal never inserts one.
+        try std.testing.expect((try setValue(arena, text, setting.table, setting.key, null)).len <= text.len);
+        text = written;
+    }
+
+    // A switch is written as the bare word the reader takes, into a table that
+    // may already be there and may have to be opened, and it reads back as the
+    // bit the run acts on.
+    for (set_value_switches) |setting| {
+        for ([_]bool{ true, false }) |on| {
+            const word: []const u8 = if (on) "true" else "false";
+            const written = try setValue(arena, document, setting.table, setting.key, word);
+            const read = parse(arena, written);
+            if (std.mem.eql(u8, setting.table, "sandbox")) {
+                try std.testing.expectEqual(on, read.sandbox.enabled);
+            } else {
+                try std.testing.expectEqual(on, !read.disabled_tools.contains(.read));
+            }
+            if (before.problem == null and before.tool_problem == null) try std.testing.expect(read.problem == null);
+            try std.testing.expectEqualStrings(written, try setValue(arena, written, setting.table, setting.key, word));
+        }
+    }
 }

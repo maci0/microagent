@@ -1,7 +1,7 @@
 .\" Man page for microagent. `make check-man` checks that every flag
 .\" `microagent --help` and `microagent update --help` list appears here, and
 .\" the unit suite checks that every environment variable the binary reads does.
-.TH MICROAGENT 1 "2026-12-02" "microagent 0.26.0" "User Commands"
+.TH MICROAGENT 1 "2026-12-05" "microagent 0.33.0" "User Commands"
 .SH NAME
 microagent \- tiny OpenAI-compatible coding agent
 .SH SYNOPSIS
@@ -134,7 +134,10 @@ default 120.
 sent to the provider, the ceiling on one response's generated tokens, at least
 1. Environment
 .BR MICROAGENT_MAX_TOKENS ,
-default 65536.
+then the selected model's
+.B max_tokens
+setting, then the default of 65536. A configured context window can lower the
+requested cap to leave room for the estimated prompt.
 .TP
 .BI \-\-config " file"
 TOML config: system prompt addendum, skills, MCP servers and tools.
@@ -145,6 +148,15 @@ default
 A path named by flag or environment that cannot be read stops the run before
 any request; an unreadable file at the default path is named on stderr and
 the built-in defaults apply.
+.PP
+A table named
+.B [model_limits.\(dqmodel-id\(dq]
+can set
+.B context_window
+and
+.B max_tokens
+for that model. ACP switches apply the new model's limits. The context budget
+uses a byte-based estimate. The provider enforces its exact token limit.
 .TP
 .BI \-\-ca\-bundle " file"
 PEM file to trust instead of the system store. Environment
@@ -374,7 +386,7 @@ gains nothing.
 .I ~/.microagent/config.toml
 Provider settings, system prompt addendum, repository instructions, skills, MCP
 servers, tool set, sandbox and command filter. A run that finds no config here
-writes the commented template in its place.
+writes the template in its place, and is configured by the file it writes.
 .TP
 .I ~/.microagent/sessions
 Per-response JSONL session log, or

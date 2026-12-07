@@ -100,6 +100,21 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
         try expectStr(err_obj, "kind", "usage");
         if ((try fieldStr(err_obj, "message")).len == 0) return error.EmptyMessage;
     }
+
+    // A configuration error's hint names the option the message says is wrong,
+    // not the API key every config error used to point at.
+    for ([_][]const []const u8{
+        &.{ "-o", "json", "--api-key", "k", "--base-url", "not a url", "hi" },
+        &.{ "-o", "json", "--api-key", "k", "hi" },
+    }) |args| {
+        const bad = try run(gpa, io, bin, args, &env);
+        try expectExit(bad, 2);
+        if (bad.stdout.len != 0) return error.ErrorOnStdout;
+        const envelope = try parseObject(arena, lastLine(bad.stderr));
+        const err_obj = try fieldObj(envelope, "error");
+        try expectStr(err_obj, "kind", "config");
+        if (std.mem.indexOf(u8, try fieldStr(err_obj, "hint"), "base url") == null) return error.WrongHint;
+    }
 }
 
 fn run(

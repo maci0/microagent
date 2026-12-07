@@ -35,8 +35,19 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 fail() { echo "check-refs-self-test: $1" >&2; exit 1; }
-run() { sh "$gate" "$1" 2>&1 || true; }
-line_of() { grep -n "$1" "$repo/$2" | head -1 | cut -d: -f1; }
+# The status and the words are kept apart, and the cases below read both. The
+# message alone cannot tell a gate that reports a finding from a gate that
+# reports one and exits 0: that run is green in `make check-refs` while printing
+# the drift it exists to refuse, and every case here would pass on it. The
+# answer is left in a variable rather than returned, so no case calls the gate
+# in a condition, where `set -e` is suspended.
+status=0
+out=
+run() {
+  status=0
+  out="$(sh "$gate" "$1" 2>&1)" || status=$?
+}
+line_of() { sed -n "\\#$1#{=;q;}" "$repo/$2"; }
 
 alpha_at="$(line_of '^pub fn safeText' src/chat.zig)"
 beta_at="$(line_of '^pub const max_tool_output' src/tool.zig)"
@@ -50,7 +61,9 @@ fi
 cat > "$tmp/qualified.md" <<EOF
 The control lives in \`config.parse\`, \`src/config.zig:1\`, and nowhere else.
 EOF
-out="$(run "$tmp/qualified.md")"
+run "$tmp/qualified.md"
+test "$status" -eq 1 ||
+  fail "a qualified citation on the wrong line exited $status, not 1: $out"
 printf '%s' "$out" | grep -q 'cites parse at src/config.zig:1' ||
   fail "a qualified symbol was not read as a pair, so its line was never checked: $out"
 
@@ -69,7 +82,7 @@ doc_line="$(line_of '^/// What a finished .git. call assembles' src/tool.zig)"
 cat > "$tmp/bare.md" <<EOF
 A control is enforced at \`src/tool.zig:$doc_line\`, which is a comment.
 EOF
-out="$(run "$tmp/bare.md")"
+run "$tmp/bare.md"
 printf '%s' "$out" | grep -q 'no code on it' ||
   fail "a bare citation on a comment was accepted, which is how a drift hides: $out"
 
@@ -78,7 +91,9 @@ printf '%s' "$out" | grep -q 'no code on it' ||
 cat > "$tmp/ok.md" <<EOF
 A control is enforced at \`src/tool.zig:$beta_at\`, which is a real definition.
 EOF
-out="$(run "$tmp/ok.md")"
+run "$tmp/ok.md"
+test "$status" -eq 0 ||
+  fail "a bare citation on real code was refused with status $status: $out"
 printf '%s' "$out" | grep -q 'no code on it' &&
   fail "a bare citation on real code was refused: $out"
 
@@ -86,7 +101,9 @@ printf '%s' "$out" | grep -q 'no code on it' &&
 cat > "$tmp/good.md" <<EOF
 The control lives in \`safeText\`, \`src/chat.zig:$alpha_at\`, and nowhere else.
 EOF
-out="$(run "$tmp/good.md")"
+run "$tmp/good.md"
+test "$status" -eq 0 ||
+  fail "a correct pair was reported with status $status: $out"
 printf '%s' "$out" | grep -q "$tmp/good.md: cites" &&
   fail "a correct pair was reported as a finding: $out"
 
@@ -96,7 +113,7 @@ printf '%s' "$out" | grep -q "$tmp/good.md: cites" &&
 cat > "$tmp/drift.md" <<EOF
 The control lives in \`safeText\`, \`src/chat.zig:1\`, which is not its line.
 EOF
-out="$(run "$tmp/drift.md")"
+run "$tmp/drift.md"
 printf '%s' "$out" | grep -q "cites safeText at src/chat.zig:1" ||
   fail "the report did not name the finding it reported, so the line to fix has to be found again by hand: $out"
 printf '%s' "$out" | grep -q 'toolCallLine' &&
@@ -110,7 +127,7 @@ cat > "$tmp/wrapped.md" <<EOF
 The control lives in \`safeText\`,
 \`src/chat.zig:1\`, and nowhere else.
 EOF
-out="$(run "$tmp/wrapped.md")"
+run "$tmp/wrapped.md"
 printf '%s' "$out" | grep -q 'cites safeText at src/chat.zig:1' ||
   fail "a pair wrapped across a line break was not read, so a drifted one passed: $out"
 sh "$gate" -f "$tmp/wrapped.md" >/dev/null
@@ -147,7 +164,7 @@ grep -q "\`optionalCeiling\`, \`src/main.zig:$ceiling_at\`" "$tmp/shared.md" ||
   fail "the repair did not move the first of two citations sharing a line onto its own definition: $moved"
 grep -q "\`displayUrl\`, \`src/main.zig:$url_at\`" "$tmp/shared.md" ||
   fail "the repair stamped both citations sharing a line with one symbol's line, so the pairs trade places between runs: $moved"
-out="$(run "$tmp/shared.md")"
+run "$tmp/shared.md"
 printf '%s' "$out" | grep -q "$tmp/shared.md: cites" &&
   fail "a converged repair still reads as a finding, so FIX=1 has to be run twice: $out"
 

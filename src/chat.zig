@@ -530,12 +530,28 @@ pub fn partialTailLen(s: []const u8) usize {
 /// U+200D is deliberately not in the set: it is the joiner an emoji sequence is
 /// built from, and escaping it splits `\u{1f469}\u{200d}\u{1f4bb}` into three
 /// glyphs where there was one. It has no display effect on its own, so it
-/// carries nothing that can be hidden behind it.
+/// carries nothing that can be hidden behind it. The same reason keeps out the
+/// characters that only change the picture of the base before them (the
+/// variation selectors U+FE00..U+FE0F and U+E0100..U+E01EF, the Mongolian free
+/// variation selectors) and the tag characters a subdivision flag spells its
+/// letters with (`\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}`),
+/// which is why only U+E0001 is below.
+///
+/// What is left of Unicode's default-ignorable characters is here, because a
+/// set built from the handful that are commonly seen is a set a name can be
+/// spelled around: `deploy/\u{3164}gnp.exe` and `deploy/\u{fffa}gnp.exe` are
+/// names that read as `deploy/gnp.exe` on the terminal, and neither carries a
+/// byte any other test in this file refuses.
 pub fn isInvisibleFormat(cp: u21) bool {
     return switch (cp) {
         // SOFT HYPHEN, ZERO WIDTH SPACE, ZERO WIDTH NON-JOINER, LEFT-TO-RIGHT
         // MARK, RIGHT-TO-LEFT MARK, ARABIC LETTER MARK.
         0x00ad, 0x200b, 0x200c, 0x200e, 0x200f, 0x061c => true,
+        // COMBINING GRAPHEME JOINER, the mark that has no picture at all: it
+        // exists to keep two characters apart that would otherwise join, so
+        // `a\u{034f}b` and `ab` are one string on the screen and two to
+        // whatever compares them.
+        0x034f => true,
         // LRE, RLE, PDF, LRO, RLO: the embeddings and overrides, which are how
         // a file name is spelled backwards.
         0x202a...0x202e => true,
@@ -555,18 +571,59 @@ pub fn isInvisibleFormat(cp: u21) bool {
         // still spells a name with it, a copy of a file name out of a
         // rendering from before, is text that prints as nothing.
         0x180e => true,
+        // HANGUL CHOSEONG FILLER and HANGUL JUNGSEONG FILLER, then KHMER VOWEL
+        // INHERENT AQ and AA: marks for a syllable that is not there, which is
+        // how a name is padded with nothing in front of a reader.
+        0x115f, 0x1160, 0x17b4, 0x17b5 => true,
+        // HANGUL FILLER and HALFWIDTH HANGUL FILLER: a character whose whole
+        // job is to hold a blank cell, and the two a name is spelled with when
+        // whoever wrote it wanted it to look like another name.
+        0x3164, 0xffa0 => true,
+        // MUSICAL SYMBOL BEGIN BEAM through MUSICAL SYMBOL END TIE: the
+        // formatting of a score, which prints as nothing outside one.
+        0x1d173...0x1d17a => true,
+        // INTERLINEAR ANNOTATION ANCHOR, SEPARATOR and TERMINATOR: they bracket
+        // text a reader is not shown wherever annotations are rendered, so a
+        // name holding `\u{fff9}...\u{fffb}` is a name with text behind it that
+        // no copy of the name carries.
+        0xfff9...0xfffb => true,
+        // LANGUAGE TAG, the format character that labels the run of text around
+        // it, which no reader sees.
+        0xe0001 => true,
         else => false,
     };
 }
 
-/// The `\uXXXX` spelling of a code point, six bytes. Longer than the `\xNN`
-/// escape of a control, and only a codepoint above ASCII needs it.
+/// The escape of one code point: `\uXXXX` for the three-byte-and-under
+/// characters, six bytes, and `\UXXXXXXXX` for the astral ones, ten. Longer
+/// than the `\xNN` escape of a control, and only a code point above ASCII needs
+/// it.
+///
+/// The two spellings are not interchangeable: four hex digits cannot name
+/// U+1D173, and writing its low sixteen bits alone hands the reader a
+/// different character in the private use area instead of the one that was
+/// quoted. `\UXXXXXXXX` is the spelling the config reader already takes for the
+/// same reason, so a reader who has met one escape in this program has met both.
 fn appendCodepointEscape(out: *std.ArrayList(u8), arena: std.mem.Allocator, cp: u21) !void {
     try out.append(arena, '\\');
+    if (cp > 0xffff) {
+        const wide: u32 = cp;
+        try out.append(arena, 'U');
+        inline for (.{ 28, 24, 20, 16, 12, 8, 4, 0 }) |shift| {
+            try out.append(arena, hex_digits[@intCast((wide >> shift) & 0xf)]);
+        }
+        return;
+    }
     try out.append(arena, 'u');
     inline for (.{ 12, 8, 4, 0 }) |shift| {
         try out.append(arena, hex_digits[@intCast((cp >> shift) & 0xf)]);
     }
+}
+
+/// How many bytes the escape above is for this code point, which the budget in
+/// `safeText` needs before it spends them.
+fn codepointEscapeBytes(cp: u21) usize {
+    return if (cp > 0xffff) 10 else 6;
 }
 
 /// A JSON string, and nothing else. A number, a `number_string` or a container
@@ -859,10 +916,58 @@ pub fn stripBom(text: []const u8) []const u8 {
     return if (std.mem.startsWith(u8, text, bom)) text[bom.len..] else text;
 }
 
+/// A percent-encoded URI component, as the bytes it stands for: every `%XY`
+/// followed by two hex digits becomes the byte `XY`, and every other byte is
+/// copied as it is.
+///
+/// A URI is the one form in which a path arrives here already encoded: RFC
+/// 3986 reserves `%` for escapes and sends a space as `%20` and an `é` as
+/// `%C3%A9`, because a request line and a header carry no other spelling. The
+/// filesystem knows none of that, so a `file:///tmp/caf%C3%A9.txt` a client
+/// links names a file the tools could not open until the escapes were read
+/// back: the path they were handed was `caf%C3%A9` spelled out, a name no
+/// directory holds.
+///
+/// A `%` that two hex digits do not follow is copied rather than dropped or
+/// refused: a file name may carry a literal `%` the sender never encoded, and
+/// the decoder has no way to tell that `%` from a broken escape, so it keeps
+/// what it was given. `+` is copied as well: a path is not a form-encoded
+/// query, and reading `+` as a space turns the name of `a+b.txt` into
+/// `a b.txt`.
+pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.mem.indexOfScalar(u8, s, '%') == null) return s;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, s.len);
+    var i: usize = 0;
+    while (i < s.len) {
+        if (s[i] == '%' and s.len - i > 2) {
+            // `charToDigit` reads both hex spellings of a value, the way the
+            // escape reader below already reads a `\uXXXX`.
+            const hi = std.fmt.charToDigit(s[i + 1], 16) catch {
+                try out.append(arena, s[i]);
+                i += 1;
+                continue;
+            };
+            const lo = std.fmt.charToDigit(s[i + 2], 16) catch {
+                try out.append(arena, s[i]);
+                i += 1;
+                continue;
+            };
+            try out.append(arena, hi * 16 + lo);
+            i += 3;
+            continue;
+        }
+        try out.append(arena, s[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
 /// Text from outside the process, as an operator reads it on one line: at most
 /// `max` bytes, every C0 control, DEL and C1 control written as `\xNN` so it
 /// cannot end the line or move the cursor, every invisible and bidi control
-/// written as `\uXXXX` so it cannot reorder or hide what is around it, and
+/// written as `\uXXXX` (or `\UXXXXXXXX` above the BMP) so it cannot reorder or
+/// hide what is around it, and
 /// every byte that is not part of a valid UTF-8 sequence written as U+FFFD so
 /// it does not reach the screen as mojibake.
 ///
@@ -949,7 +1054,7 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             continue;
         };
         if (isInvisibleFormat(cp)) {
-            if (out.items.len + codepoint_escape_bytes > max) break;
+            if (out.items.len + codepointEscapeBytes(cp) > max) break;
             appendCodepointEscape(&out, arena, cp) catch break;
             i += len;
             continue;
@@ -961,13 +1066,11 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
     return out.items;
 }
 
-/// How many bytes the `\uXXXX` escape of one code point is.
-const codepoint_escape_bytes: usize = 6;
-
 /// The longest `safeText` can be for a byte of input. A C0 control is one byte
 /// and becomes four. The shortest code point `isInvisibleFormat` names is two
-/// bytes and becomes six, which is three per input byte and so below the four a
-/// control costs. A value a reader has
+/// bytes and becomes six, which is three per input byte, and the widest is four
+/// bytes and becomes the ten of `\UXXXXXXXX`, two and a half, both below the
+/// four a control costs. A value a reader has
 /// to be able to recognize in full (a path they will copy, a url they will
 /// paste) is escaped under a budget no escaping can overrun, and this is the
 /// multiplier that spells it. The quote budget the other callers pass is for a
@@ -1118,9 +1221,10 @@ test "streamed answer text is made terminal-safe without touching plain text" {
 // separately.
 
 // What `safeTextAll` quoted, read back: a `\xNN` escape is the byte it names, a
-// `\uXXXX` escape is the code point it names, and every other byte is the byte
-// it was. The escaper never writes a bare backslash, because `\` is printable
-// ASCII and is copied rather than escaped, so the two forms do not collide.
+// `\uXXXX` escape is the code point it names, a `\UXXXXXXXX` escape is the
+// astral one it names, and every other byte is the byte it was. The escaper
+// never writes a bare backslash, because `\` is printable ASCII and is copied
+// rather than escaped, so the forms do not collide.
 fn unescapeSafeText(gpa: std.mem.Allocator, quoted: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
@@ -1148,6 +1252,18 @@ fn unescapeSafeText(gpa: std.mem.Allocator, quoted: []const u8) ![]u8 {
             const n = std.unicode.utf8Encode(cp, &buf) catch return error.MalformedEscape;
             try out.appendSlice(gpa, buf[0..n]);
             i += 6;
+            continue;
+        }
+        if (quoted[i] == '\\' and i + 9 < quoted.len and quoted[i + 1] == 'U') {
+            var wide: u64 = 0;
+            for (quoted[i + 2 ..][0..8]) |d| {
+                wide = wide * 16 + (std.fmt.charToDigit(d, 16) catch return error.MalformedEscape);
+            }
+            const astral: u21 = std.math.cast(u21, wide) orelse return error.MalformedEscape;
+            var buf: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(astral, &buf) catch return error.MalformedEscape;
+            try out.appendSlice(gpa, buf[0..n]);
+            i += 10;
             continue;
         }
         try out.append(gpa, quoted[i]);
@@ -1465,6 +1581,46 @@ test "a value quoting a bidi override names the override, not the name it revers
         .{ .cp = 0x2070, .invisible = false },
         .{ .cp = 0xfeff, .invisible = true },
         .{ .cp = 0xfffe, .invisible = false },
+        // COMBINING GRAPHEME JOINER, the one combining mark with no ink at all.
+        .{ .cp = 0x034e, .invisible = false },
+        .{ .cp = 0x034f, .invisible = true },
+        .{ .cp = 0x0350, .invisible = false },
+        // The Hangul and Khmer fillers: marks for a syllable that is not
+        // written.
+        .{ .cp = 0x115e, .invisible = false },
+        .{ .cp = 0x115f, .invisible = true },
+        .{ .cp = 0x1161, .invisible = false },
+        .{ .cp = 0x1160, .invisible = true },
+        .{ .cp = 0x17b3, .invisible = false },
+        .{ .cp = 0x17b4, .invisible = true },
+        .{ .cp = 0x17b5, .invisible = true },
+        .{ .cp = 0x17b6, .invisible = false },
+        .{ .cp = 0x3163, .invisible = false },
+        .{ .cp = 0x3164, .invisible = true },
+        .{ .cp = 0x3165, .invisible = false },
+        .{ .cp = 0xff9f, .invisible = false },
+        .{ .cp = 0xffa0, .invisible = true },
+        .{ .cp = 0xffa1, .invisible = false },
+        // The musical format controls: a score's beams and ties, which are not
+        // drawn outside a score.
+        .{ .cp = 0x1d172, .invisible = false },
+        .{ .cp = 0x1d173, .invisible = true },
+        .{ .cp = 0x1d17a, .invisible = true },
+        .{ .cp = 0x1d17b, .invisible = false },
+        // The interlinear annotation anchors and the language tag, then the one
+        // code point past the tag a subdivision flag needs kept as it is.
+        .{ .cp = 0xfff8, .invisible = false },
+        .{ .cp = 0xfff9, .invisible = true },
+        .{ .cp = 0xfffa, .invisible = true },
+        .{ .cp = 0xfffb, .invisible = true },
+        .{ .cp = 0xfffc, .invisible = false },
+        .{ .cp = 0xe0000, .invisible = false },
+        .{ .cp = 0xe0001, .invisible = true },
+        .{ .cp = 0xe0002, .invisible = false },
+        // U+E0041 is the letter A of a subdivision flag's tag, which a real
+        // flag is spelled with, so it is left to the glyph it belongs to for
+        // the reason U+200D is.
+        .{ .cp = 0xe0041, .invisible = false },
     };
     for (edges) |edge| {
         std.testing.expectEqual(edge.invisible, isInvisibleFormat(edge.cp)) catch |err| {
@@ -1482,6 +1638,46 @@ test "a value quoting a bidi override names the override, not the name it revers
     }
 }
 
+// The set above is what stands between a name in a diagnostic and the name the
+// reader sees, and a set is only as good as its edges: a name padded with a
+// character the table does not carry reads as the name without it. `deploy/`
+// and `gnp.exe` with a Hangul filler between them are one file, and the reader
+// who copies what they were shown asks for `deploy/gnp.exe`, which is another.
+test "a name padded with a blank character names the padding" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A blank that holds a cell: three bytes, and the escape of the code point
+    // in six.
+    try std.testing.expectEqualStrings("deploy/\\u3164gnp.exe", safeTextAll(arena, "deploy/\u{3164}gnp.exe"));
+    try std.testing.expectEqualStrings("deploy/\\uffa0gnp.exe", safeTextAll(arena, "deploy/\u{ffa0}gnp.exe"));
+    // An annotation anchor is a format character whose whole purpose is text a
+    // reader is not shown, so the anchor and not the anchored text is what the
+    // diagnostic names.
+    try std.testing.expectEqualStrings("deploy/\\ufff9gnp.exe", safeTextAll(arena, "deploy/\u{fff9}gnp.exe"));
+    // A code point above the BMP does not fit in four hex digits, and the four
+    // that would hold its low half name a private use character instead: the
+    // escape is the eight-digit spelling, which is the one the config reader
+    // already takes.
+    try std.testing.expectEqualStrings("a\\U0001d173b", safeTextAll(arena, "a\u{1d173}b"));
+    try std.testing.expectEqualStrings("a\\U000e0001b", safeTextAll(arena, "a\u{e0001}b"));
+
+    // What was escaped reads back as the code point it was written from, astral
+    // ones included, so the two spellings are one value and not two.
+    for ([_][]const u8{
+        "deploy/\u{3164}gnp.exe",
+        "deploy/\u{fffa}gnp.exe",
+        "a\u{1d173}b",
+        "a\u{e0001}b",
+        "a\u{034f}b",
+    }) |raw| {
+        const back = try unescapeSafeText(std.testing.allocator, safeTextAll(arena, raw));
+        defer std.testing.allocator.free(back);
+        try std.testing.expectEqualStrings(raw, back);
+    }
+}
+
 test "a leading byte order mark is not part of the value it precedes" {
     // An editor that saves UTF-8 with a BOM writes one ahead of the first byte
     // of the value, and it is invisible in that editor, so nothing on the way
@@ -1495,6 +1691,120 @@ test "a leading byte order mark is not part of the value it precedes" {
     // A truncated mark is not a mark, and a lone lead byte is still invalid.
     try std.testing.expectEqualStrings("\xef", stripBom("\xef"));
     try std.testing.expectEqualStrings("\xff\xfe", stripBom("\xff\xfe"));
+}
+
+test "percent escapes read back as the bytes they stand for" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A path a URI carries: the space and the é the sender had to escape,
+    // read back as one é is spelled in UTF-8 and as the space itself.
+    try std.testing.expectEqualStrings("/tmp/caf\u{e9} r\u{e9}sum\u{e9}.txt", try percentDecode(arena, "/tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt"));
+    // Both hex spellings of one value, in one escape and across two.
+    try std.testing.expectEqualStrings("\xff\x00", try percentDecode(arena, "%ff%00"));
+    try std.testing.expectEqualStrings("\x0a", try percentDecode(arena, "%0A"));
+    // A `%` two hex digits do not follow is a byte the sender left alone,
+    // whether the digits are missing, not hex, or cut off by the end.
+    try std.testing.expectEqualStrings("100%.txt", try percentDecode(arena, "100%.txt"));
+    try std.testing.expectEqualStrings("%G1%2", try percentDecode(arena, "%G1%2"));
+    try std.testing.expectEqualStrings("%", try percentDecode(arena, "%"));
+    // `+` is a byte of a path, not the space a form-encoded query spells with
+    // it, and a string with nothing to read back is handed through as it is.
+    try std.testing.expectEqualStrings("a+b.txt", try percentDecode(arena, "a+b.txt"));
+    try std.testing.expectEqualStrings("/tmp/a", try percentDecode(arena, "/tmp/a"));
+}
+
+// A path arrives percent-encoded over ACP as a `file://` link, and the bytes
+// this reads back are a name the run's own tools then open: an escape it drops
+// names a different file, and a byte it invents names a file nobody linked.
+// The inverse worth asserting on is the spelling such a path would be sent in,
+// so the harness writes the decoded bytes back out with every `%` escaped and
+// holds the decoder to returning them unchanged. `std.testing.fuzz` runs this
+// corpus on every `zig build test`, and through the fuzzer's mutations when the
+// test binary is built in fuzz mode. The corpus is every way a `%` can arrive —
+// one escape, both hex spellings of a value, an escape of an escape, a `%` with
+// one digit or none, digits that are not hex, a tail cut short — beside the
+// bytes a path really holds: a space, a literal `+`, both scripts, NUL, and a
+// byte no text carries.
+const percent_corpus = [_][]const u8{
+    "",
+    "/tmp/a.txt",
+    "%",
+    "%%",
+    "%2",
+    "%25",
+    "%2525",
+    "%2f%2F",
+    "%41%42%43",
+    "%ff%00%0a",
+    "%G1%2",
+    "100%.txt",
+    "a+b.txt",
+    "/tmp/caf%C3%A9%20r%C3%A9sum%C3%A9.txt",
+    "\u{65e5}\u{8a00}/%e6%97%a5",
+    "/tmp/%%41%",
+    "\x00%\x00",
+    "\xff\xfe",
+    "%FF%fF",
+    "%" ++ repeat(8, "41").*,
+};
+
+test "a fuzzed percent escape reads back as the bytes it stands for" {
+    try std.testing.fuzz({}, fuzzPercentDecode, .{ .corpus = &percent_corpus });
+
+    // The corpus has to reach both halves, or the properties above are held
+    // against neither: a name with nothing to read back, and one whose escapes
+    // are consumed.
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    try std.testing.expectEqualStrings("/tmp/a", try percentDecode(arena, "/tmp/a"));
+    try std.testing.expectEqualStrings("AB", try percentDecode(arena, "%41%42"));
+}
+
+fn fuzzPercentDecode(_: void, smith: *std.testing.Smith) !void {
+    const gpa = std.testing.allocator;
+    var scratch: [8 * 1024]u8 = undefined;
+    const text: []const u8 = if (smith.in) |seed| seed else scratch[0..smith.slice(&scratch)];
+
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const got = try percentDecode(arena, text);
+
+    // Nothing to read back is the text as it arrived: the caller's own name for
+    // a file, not a copy of it that could be a different name.
+    if (std.mem.indexOfScalar(u8, text, '%') == null) {
+        try std.testing.expectEqualStrings(text, got);
+        return;
+    }
+
+    // A decoder never invents bytes: each escape costs three bytes of the input
+    // and comes out as one, and every other byte comes through as itself. The
+    // count is taken here rather than read off the decoder, so a `%48` read as
+    // one byte and a `%G1` read as three cancel out only if both are right.
+    var escapes: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] != '%' or text.len - i <= 2) continue;
+        _ = std.fmt.charToDigit(text[i + 1], 16) catch continue;
+        _ = std.fmt.charToDigit(text[i + 2], 16) catch continue;
+        escapes += 1;
+        i += 2;
+    }
+    try std.testing.expectEqual(text.len - 2 * escapes, got.len);
+
+    // The spelling a URI carries is the decoder's inverse: escape the `%` this
+    // produced and nothing else, and the same bytes have to come back. A byte
+    // copied from the wrong place, or an escape consumed twice, is a path that
+    // names something the client never linked.
+    var quoted: std.ArrayList(u8) = .empty;
+    for (got) |c| {
+        if (c == '%') try quoted.appendSlice(arena, "%25") else try quoted.append(arena, c);
+    }
+    try std.testing.expectEqualStrings(got, try percentDecode(arena, quoted.items));
 }
 
 test "a quoted value never exceeds its budget" {

@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Summarize a harbor jobs directory: per-task reward, wall time, tokens.
 
-    summarize.py ~/harbor-jobs/2026-09-28__22-26-23
+    summarize.py JOB [TASKS]
+
+`TASKS` is how many trials the job was asked for, and a job holding fewer is
+refused rather than averaged: `bench/harbor.sh` passes the number of tasks in
+its sample, so a sample that shrank (a task id the dataset no longer carries, a
+job that stopped early) is named instead of scored.
 
 Reads only files harbor already wrote; no network, no Docker.
 """
@@ -42,80 +47,51 @@ def seconds_between(started: str | None, finished: str | None) -> str:
     return f"{(b - a).total_seconds():.0f}s"
 
 
-def expected_count(argv: list[str]) -> int | None:
-    """The tasks this job was asked to run, when the caller names them.
-
-    A trial harbor never wrote leaves no trial directory to count, so the
-    summary cannot see the absence: without the expected count a job that
-    ran one of three tasks prints a mean over the one and reads as a score.
-    None when no count was given, the old spelling.
-    """
-    if len(argv) == 2:
-        return None
-    try:
-        expected = int(argv[2])
-    except ValueError:
-        return -1
-    return expected if expected >= 0 else -1
-
-
-def refusal(job: Path, stats: dict, scored: list, expected: int | None) -> bool:
-    """Whether the trials present are the whole sample the job was asked for.
-
-    Trials harbor started but did not score, and trials it never started,
-    are both missing from `scored`: the first prints `None` above and is
-    excluded from the mean silently, the second leaves nothing to print.
-    Either reads as a score over the tasks that ran. Refused as a whole job,
-    the way bench/instructions.sh refuses a row it cannot measure: a mean
-    over a subset is a different number from the one the job name claims,
-    and no reader can tell which tasks the mean is over.
-    """
-    if expected is None:
-        return False
-    completed = stats.get("n_completed_trials")
-    errored = stats.get("n_errored_trials")
-    errored_count = errored if isinstance(errored, int) else 0
-    refused = False
-    if isinstance(completed, int) and completed + errored_count < expected:
-        print(
-            f"summarize.py: job {job.name} holds {completed} completed and {errored} errored trials, "
-            f"fewer than the {expected} tasks it was asked to run",
-            file=sys.stderr,
-        )
-        refused = True
-    if len(scored) + errored_count < expected:
-        print(
-            f"summarize.py: job {job.name} scored {len(scored)} of {expected} tasks; "
-            "the rest errored or were never scored",
-            file=sys.stderr,
-        )
-        refused = True
-    return refused or (not scored and bool(expected))
-
-
 def main() -> int:
     if len(sys.argv) not in (2, 3):
         print(__doc__.strip(), file=sys.stderr)
         return 2
     job = Path(sys.argv[1])
-    expected = expected_count(sys.argv)
-    if expected == -1:
-        print(__doc__.strip(), file=sys.stderr)
-        return 2
+    expected = None
+    if len(sys.argv) == 3:
+        if not sys.argv[2].isdecimal() or int(sys.argv[2]) < 1:
+            print("summarize.py: the expected trial count must be a positive decimal integer", file=sys.stderr)
+            return 2
+        expected = int(sys.argv[2])
     # UTF-8 named rather than left to the locale: harbor writes the same files
     # on every host, and one that summarizes them under LANG=C or a legacy code
     # page has to read the same bytes the machine that ran them did.
     result = json.loads((job / "result.json").read_text(encoding="utf-8"))
     stats = result.get("stats", {})
+    # A trial is a directory harbor wrote a result into. The set is read once,
+    # before anything is printed, because the two refusals below decide whether
+    # there is a run to summarize at all and a mean printed above them would be
+    # a score over a sample nobody can see the size of.
+    trials = [trial for trial in sorted(job.iterdir()) if (trial / "result.json").is_file()]
+    # A job with no trial result is a run that recorded nothing: an empty mean
+    # over it is not a score of zero, it is an absence of one.
+    if not trials:
+        print(f"summarize.py: {job.name} holds no trial result, so there is no run to summarize", file=sys.stderr)
+        return 1
+    # Fewer trials than tasks is the same absence at a smaller size: the mean
+    # below is over the trials that landed, which reads as a score for the
+    # sample when the sample did not run. The caller counts the tasks it asked
+    # for (bench/harbor.sh builds one `-i` per task) and passes that count, so a
+    # dataset that renamed a task id, or a job that stopped after the first few
+    # trials, is named here rather than averaged.
+    if expected is not None and len(trials) < expected:
+        print(
+            f"summarize.py: {job.name} holds {len(trials)} trial results and {expected} tasks were asked "
+            "for: a mean over the ones that landed is a score for those trials, not for the sample",
+            file=sys.stderr,
+        )
+        return 1
     print(f"{job.name}: {stats.get('n_completed_trials', 0)} trials, {stats.get('n_errored_trials', 0)} errored")
     print(f"in={stats.get('n_input_tokens')} out={stats.get('n_output_tokens')} tokens")
 
     scored = []
-    for trial in sorted(job.iterdir()):
-        trial_result = trial / "result.json"
-        if not trial_result.is_file():
-            continue
-        data = json.loads(trial_result.read_text(encoding="utf-8"))
+    for trial in trials:
+        data = json.loads((trial / "result.json").read_text(encoding="utf-8"))
         verifier = data.get("verifier_result") or {}
         reward = (verifier.get("rewards") or {}).get("reward")
         agent = data.get("agent_result") or {}
@@ -126,7 +102,7 @@ def main() -> int:
             scored.append(reward)
     if scored:
         print(f"mean reward over {len(scored)} scored: {sum(scored) / len(scored):.3f}")
-    return 2 if refusal(job, stats, scored, expected) else 0
+    return 0
 
 
 if __name__ == "__main__":

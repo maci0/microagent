@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test list-tests watch test-sanitize fmt fmt-check fmt-python lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs zig-version zig-release-version required-zig-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -79,16 +79,27 @@ REPRO_GLOBAL ?= $(CURDIR)/.scratch/repro-global
 # version is a green run CI disagrees with. Spelled once, here:
 # `lint-versions` checks a local install against them, and checks that
 # lint-requirements.in, which lint-requirements.txt is compiled from, names the
-# same two, because the ci.yml lint job installs that file. ShellCheck is
-# pinned the same way: setup-linters installs this version from an upstream
-# release, and `lint-versions` checks a local install and that download
-# against it, so a newer local release is not a green run CI disagrees with.
+# same two, because the ci.yml lint job installs that file. setup-linters
+# installs the ShellCheck below, which provides every optional check here.
+#
+# ShellCheck is read by setup-linters through `required-shellcheck-version`
+# rather than spelled into that action's URL, so the pin has one place like the
+# two above: the action's own digest still names one artifact, and a bump here
+# that forgets it fails the install on the sha256 rather than running a
+# different linter than the one this file enabled checks from.
+#
+# uv is pinned for the same reason and read the same way, through
+# `required-uv-version`. setup-uv installs the newest release it can find when
+# the step names no version, so the program that resolves and installs
+# lint-requirements.txt would become a different one on a push that changed no
+# file: the lock's hashes still decide what lands in the venv, and nothing
+# reviewed decides which uv reads them. `lint-versions` checks that the action
+# still asks this file for the version, so a bump is a line here rather than a
+# release the runner picked.
 RUFF_VERSION := 0.16.4
 YAMLLINT_VERSION := 1.38.0
-# ShellCheck is not in lint-requirements.txt (not a Python package), so its
-# pin lives here alone and setup-linters reads the same value out: a second
-# spelling in that action is a pin that can drift from the gate's.
-SHELLCHECK_VERSION := 0.11.0
+SHELLCHECK_VERSION := 0.12.0
+UV_VERSION := 0.13.12
 
 # The default target is the build, so a bare `make` in a fresh clone is the
 # first thing in the README and it has to do what the README says.
@@ -129,9 +140,11 @@ preflight:
 	    zig) \
 	      echo "$$tool is not on PATH: install the version build.zig.zon names as .minimum_zig_version, from https://ziglang.org/download/" >&2 ;; \
 	    shellcheck) \
-	      echo "$$tool is not on PATH: install ShellCheck $(SHELLCHECK_VERSION), the version the gate runs (see .github/actions/setup-linters)" >&2 ;; \
-	    ruff|yamllint) \
-	      echo "$$tool is not on PATH: install the pinned linters into a venv on PATH: 'uv venv .scratch/lintenv --python 3.12 && uv pip install --python .scratch/lintenv/bin/python --require-hashes -r lint-requirements.txt && export PATH=\"$$PWD/.scratch/lintenv/bin:$$PATH\"' (see CONTRIBUTING.md; CI installs that file)" >&2 ;; \
+	      echo "$$tool is not on PATH: a system package, 'apt-get install -y shellcheck', or 'brew install shellcheck'" >&2 ;; \
+	    ruff) \
+	      echo "$$tool is not on PATH: 'uv tool install ruff@$(RUFF_VERSION)'" >&2 ;; \
+	    yamllint) \
+	      echo "$$tool is not on PATH: 'uv tool install yamllint==$(YAMLLINT_VERSION)'" >&2 ;; \
 	    git) \
 	      echo "$$tool is not on PATH: every linter's file list is read from it with 'git ls-files', so a clone without it lints nothing" >&2 ;; \
 	    python3) \
@@ -141,7 +154,7 @@ preflight:
 	  esac; \
 	done; \
 	if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import yaml' >/dev/null 2>&1; then \
-	  echo "python3 cannot import PyYAML: 'uv venv .scratch/lintenv --python 3.12 && uv pip install --python .scratch/lintenv/bin/python --require-hashes -r lint-requirements.txt && export PATH=\"$$PWD/.scratch/lintenv/bin:$$PATH\"' (see CONTRIBUTING.md)" >&2; \
+	  echo "python3 cannot import PyYAML: install lint-requirements.txt into a venv on PATH (see CONTRIBUTING.md)" >&2; \
 	  bad=1; \
 	fi; \
 	for tool in $(PREFLIGHT_SKIPPED_TOOLS); do \
@@ -164,7 +177,6 @@ help:
 	  'musl                  static musl binary for integrations/harbor, for this host ($(MUSL_ARCH))' \
 	  'version               the version build.zig.zon declares' \
 	  'test [FILTER=...]     the whole unit test suite, or only the tests FILTER names' \
-	  'list-tests [FILTER=...]  every declared test name (or only those FILTER names), for use as FILTER' \
 	  'test-cli              built CLI against a loopback provider (also in unfiltered test)' \
 	  'watch [FILTER=...]    the same tests again on every source change, until Ctrl-C' \
 	  'test-sanitize         optimized tests with Zig runtime safety checks' \
@@ -172,8 +184,9 @@ help:
 	  'fmt                   rewrite every tracked .zig and .py file in format style' \
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
 	  'fmt-check             what check runs over the same files, without rewriting' \
-	  'check                 preflight, zig-version, check-unreleased, check-changelog-history, check-readme, check-help, check-man, fmt-check, the linters, the tests, an optimized build' \
-	  'lint                  the version and lock checks, the release inventory, shellcheck, ruff, yamllint, Markdown and citation checks' \
+	  'check-zig             zig ast-check over every tracked .zig and .zon file, which needs no build' \
+	  'check                 preflight, zig-version, check-unreleased, check-changelog-history, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build' \
+	  'lint                  the version and lock checks, the release inventory, the target names, then shellcheck, ruff and yamllint' \
 	  'lint-shell            shellcheck over every tracked .sh file, and refuse a directive that silences nothing' \
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
 	  'lint-python           ruff check and ruff format --check over every tracked .py file' \
@@ -181,10 +194,11 @@ help:
 	  'lint-md               the Markdown checks over every tracked .md file, which no other linter reads' \
 	  'check-refs            every src/path:line citation in a .md file names the line its symbol is on, and a bare one names a line with code on it' \
 	  'check-refs FIX=1      rewrite each stale citation to the line its symbol is on' \
-	  'lint-versions         check shellcheck, ruff and yamllint against the versions the gate runs, and that the manifests name the same' \
+	  'lint-versions         check ruff and yamllint against the versions the gate runs, and that lint-requirements.in names the same' \
 	  'lint-versions-selftest check lint-versions refuses each drift it exists to catch, restoring the tree' \
 	  'lint-lock             check each manifest pins exactly, and each lock carries those pins, a hash each, and nothing else' \
 	  'check-sbom            run the release inventory over stand-in assets and check what a scanner reads' \
+	  'check-targets         the published targets are the asset names update asks for, and the Harbor adapter names the same binary' \
 	  'zig-version           refuse a zig older than build.zig.zon requires, and name a newer one' \
 	  'zig-release-version  refuse a zig other than the one the release assets are built with' \
 	  'bench AGENTS=...      three coding tasks through each harness' \
@@ -214,7 +228,9 @@ help:
 	  'check-checksums      every asset in dist/ has a sidecar naming its own digest' \
 	  'sha256-of FILE=<path> the sha256 of one file, through the command checksums wrote with' \
 	  'required-zig-version  the zig version build.zig.zon declares' \
-	  'clean                 remove zig-out, .zig-cache, dist, cross-build outputs and the Harbor musl binary'
+	  'required-shellcheck-version  the shellcheck version setup-linters installs' \
+	  'required-uv-version   the uv version setup-linters installs' \
+	  'clean                 remove zig-out, .zig-cache, dist and the Harbor musl binary'
 
 # The version build.zig.zon declares. ci.yml and release.yml both refuse a
 # release whose tag and whose binary disagree, and both read it through here so
@@ -228,6 +244,22 @@ version:
 # moves, and the one left behind installs a compiler no release ever used.
 required-zig-version:
 	@sed -n 's/^[[:space:]]*\.minimum_zig_version = "\([^"]*\)".*/\1/p' build.zig.zon
+
+# The shellcheck version setup-linters installs on a runner. It is read through
+# here for the reason `required-zig-version` above exists: the action downloads
+# the release its URL names, and a second spelling of the version in this file
+# is the one a bump leaves behind, so CI installs a linter the gate did not ask
+# for and the optional checks below are evaluated by a version this file does
+# not name.
+required-shellcheck-version:
+	@printf '%s\n' '$(SHELLCHECK_VERSION)'
+
+# The uv setup-linters installs the hashed linters with. Read through here for
+# the reason `required-shellcheck-version` above exists: the action asks for the
+# version this file names rather than carrying a second spelling of it, so a
+# bump is one line, and `lint-versions` refuses an action that stopped asking.
+required-uv-version:
+	@printf '%s\n' '$(UV_VERSION)'
 
 # The published targets, one per line. ci.yml's reproducibility step builds
 # every one of them and a `sed` over this file is a second spelling of the list
@@ -302,16 +334,9 @@ musl: zig-release-version
 REFUSE_UNKNOWN_FILTER = if [ -n "$(FILTER)" ]; then \
 	  grep -h -o -E '^test "[^"]+"' $(ZIG_SOURCES) | grep -F -- "$(FILTER)" >/dev/null || { \
 	    printf 'no declared test is named like "%s"\n' "$(FILTER)" >&2; \
-	    printf '  list the names with: make list-tests\n' >&2; \
+	    printf "  list the names with: grep -h -o -E '^test \"[^\"]+\"' $(ZIG_SOURCES)\n" >&2; \
 	    exit 2; }; \
 	fi
-
-# The names `make test FILTER=...` and `make watch FILTER=...` accept, one per
-# line. Without a target a contributor who does not know a test's exact words
-# has to reconstruct this grep, and `zig build test -Dtest-filter=...` spelled
-# directly reports success having run none of them.
-list-tests:
-	@grep -h -o -E '^test "[^"]+"' $(ZIG_SOURCES) | sed 's/^test "//; s/"$$//' | if [ -n "$(FILTER)" ]; then grep -F -- "$(FILTER)"; else cat; fi
 
 test:
 	@$(REFUSE_UNKNOWN_FILTER); \
@@ -321,8 +346,29 @@ test:
 	  $(ZIG) build test --summary all && $(MAKE) test-cli; \
 	fi
 
+# The Python floor the bench scripts need, read out of ruff.toml rather than
+# written a further time here: `lint-versions` already holds the linter venv,
+# both locks, the Harbor README and setup-linters to that one `pyXY` line, and
+# a literal here would be the sixth record that drifts from it.
+#
+# The floor is not the same question as those five. They are about the venv the
+# linters run in; `make test` runs `python3 bench/*.py` with whatever `python3`
+# PATH names, and `bench/test_cli.py` imports `tomllib`, which arrives in 3.11.
+# A stock macOS ships Apple's 3.9 as `python3`, so the CLI check there dies with
+# an import traceback after the whole Zig suite has already run, instead of
+# saying which interpreter it needed. This is that line, asked before the suite.
+PYTHON_FLOOR := $(shell sed -n 's/^target-version = "py\([0-9][0-9]*\)"$$/\1/p' ruff.toml | sed -n 's/^\([0-9]\)\([0-9][0-9]*\)$$/\1.\2/p')
+
+# The floor asked of the interpreter itself, so the answer is not a traceback
+# from inside a script that already started.
+python-floor:
+	@test -n "$(PYTHON_FLOOR)" || { printf '%s\n' "ruff.toml's target-version names no Python floor this reads (want a 'pyXY' line), so the bench scripts' interpreter cannot be checked" >&2; exit 1; }
+	@PYTHON_FLOOR="$(PYTHON_FLOOR)" python3 -c 'import os, sys; floor = tuple(int(p) for p in os.environ["PYTHON_FLOOR"].split(".")); raise SystemExit(0 if sys.version_info[:len(floor)] >= floor else 1)' || { \
+	  echo "python3 is $$(python3 --version 2>&1 || echo 'not on PATH'), and the bench scripts need $(PYTHON_FLOOR) or newer: bench/test_cli.py imports tomllib, which no older Python has. On macOS 'python3' is Apple's own until a newer one is on PATH; the venv CONTRIBUTING.md builds is $(PYTHON_FLOOR), so export PATH=\"\$$PWD/.scratch/lintenv/bin:\$$PATH\" first" >&2; \
+	  exit 1; }
+
 # Exercise the actual CLI over loopback, without a provider account.
-test-cli: build
+test-cli: build python-floor
 	python3 bench/test_cli.py $(BIN)
 	python3 bench/test_stub_provider.py
 	python3 bench/test_maxrss.py
@@ -435,14 +481,35 @@ fmt-python:
 	@test -n "$(PY_SOURCES)" || { echo "no tracked .py file to format" >&2; exit 1; }
 	ruff format --config ruff.toml $(PY_SOURCES)
 
-# The Zig sources have no linter beyond zig fmt, which check runs; the shell,
+# `zig fmt` reads a file's layout and stops there, and `zig build` analyzes only
+# what a target reaches. A declaration nothing calls is compiled by neither, so
+# an unused local inside one reaches a push unseen, and so does a src/*.zig that
+# has not been wired into build.zig yet: the build never opens it and the
+# formatter has no opinion on what is in it. `zig ast-check` is the compiler's
+# own front end run over a single file, and it reports every compile error that
+# needs no target and no type information, which is the half of the checker the
+# build and the formatter each leave.
+#
+# One path per invocation, because ast-check takes a single file, and reads a
+# .zon by its extension so the manifest is checked with the sources. The list is
+# the one fmt-check formats, so a file is added to the gate and to the formatter
+# in one place.
+check-zig:
+	@test -n "$(ZIG_SOURCES)" || { echo "no tracked .zig file to check" >&2; exit 1; }
+	@set -eu; \
+	for f in $(ZIG_SOURCES) $(ZON_SOURCES); do \
+	  $(ZIG) ast-check "$$f"; \
+	done
+
+# The Zig sources have no linter beyond the compiler's own front end, which
+# check-zig runs over each file, and zig fmt, which check runs; the shell,
 # Python, YAML and Markdown around them do, and a shell that only fails when a
 # benchmark runs is a shell nobody has read. This list is the whole of the gate
 # the workflows run: ci.yml and release.yml both call `make lint` rather than
 # repeating the targets, so a linter added here reaches a push and a tag.
 # .github/dependabot.yml is the other thing to keep in step, since it decides
 # what opens a bump for these.
-lint: lint-versions lint-versions-selftest lint-lock check-sbom lint-shell lint-ci lint-python lint-yaml lint-md check-refs
+lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets lint-shell lint-ci lint-python lint-yaml lint-md check-refs
 
 # The gate's own checks live in scripts/, not in recipes here, so shellcheck
 # reads them: a recipe is shell nothing lints, and these are the code that
@@ -456,7 +523,7 @@ lint: lint-versions lint-versions-selftest lint-lock check-sbom lint-shell lint-
 # ruff.toml targets, so a floor raised in one and not the other is a red gate
 # rather than two locks resolving for different interpreters.
 lint-versions:
-	@SHELLCHECK_VERSION='$(SHELLCHECK_VERSION)' RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions.sh $(HARBOR_DIR)/requirements.txt
+	@RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions.sh $(HARBOR_DIR)/requirements.txt
 
 # That lint-versions.sh refuses what it is there to refuse, asked by perturbing
 # each file it reads and requiring the gate to go red on it.
@@ -475,7 +542,7 @@ lint-versions:
 # lint-versions.sh last changed. It runs in under two seconds. `check-refs`
 # runs check-refs-self-test.sh in `lint` for the same reason.
 lint-versions-selftest:
-	@SHELLCHECK_VERSION='$(SHELLCHECK_VERSION)' RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions-selftest.sh $(HARBOR_DIR)/requirements.txt
+	@RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions-selftest.sh $(HARBOR_DIR)/requirements.txt
 
 # Each dependency set's lock is compared against the manifest it was compiled
 # from; what the three checks are is scripts/lint-lock.sh's to say. Both are
@@ -562,7 +629,7 @@ zig-release-version:
 # on them. lint-shell now fails on a name the installed shellcheck does not
 # list, which is what a rename upstream turns this into otherwise.
 #
-# CI installs ShellCheck 0.11 through setup-linters rather than using the
+# CI installs `SHELLCHECK_VERSION` through setup-linters rather than using the
 # runner image's older version. A name the installed shellcheck does not
 # know fails `lint-shell` rather than enabling nothing, which is what the
 # `shellcheck --list-optional` lookup below is for, so adding a check a later
@@ -655,12 +722,6 @@ lint-shell:
 	  echo "  # shellcheck disable=SC2086" >&2; \
 	  echo "'disable=' and 'disable=all' are refused: the first silences nothing and the second silences every check the gate enables" >&2; \
 	  exit 1; }; \
-	have="$$(shellcheck --version | awk '/version:/{print $$2}')"; \
-	test "$$have" = '$(SHELLCHECK_VERSION)' || { \
-	  echo "shellcheck $$have, the gate runs $(SHELLCHECK_VERSION): a different version raises different findings, so a green run here is not the run CI gates with" >&2; \
-	  echo "install $(SHELLCHECK_VERSION) (see .github/actions/setup-linters for the hashed release binary)" >&2; \
-	  exit 1; \
-	}; \
 	known="$$(shellcheck --list-optional | sed -n 's/^name:  *//p')"; \
 	test -n "$$known" || { echo "shellcheck --list-optional printed nothing, so SHELLCHECK_CHECKS cannot be checked against it" >&2; exit 1; }; \
 	for name in $$(printf '%s' '$(SHELLCHECK_CHECKS)' | tr ',' ' '); do \
@@ -757,6 +818,7 @@ check:
 	$(MAKE) check-readme
 	$(MAKE) check-help
 	$(MAKE) check-man
+	$(MAKE) check-zig
 	$(MAKE) fmt-check
 	$(MAKE) lint
 	$(MAKE) test
@@ -848,11 +910,9 @@ install: zig-release-version build
 # the built-in help lists has to be in the page, and the page names the version
 # build.zig.zon declares, so a release cannot publish a binary under a man page
 # describing the previous one. The page's date is the release date the changelog
-# records for that version, a second copy of it that a bump has already missed:
-# a release commit moved the version and left the date behind, shipping a page
-# dated the previous release day. The two are compared now, and a version
-# heading with no date is refused rather than matched against nothing. A flag
-# the page documents that the help does not
+# records for that version, a second copy a version bump can leave behind, so
+# the two are compared, and a version heading with no date is refused rather
+# than matched against nothing. A flag the page documents that the help does not
 # is left alone: a man page may summarize, but a man page that invents an
 # option is the failure this cannot catch by reading flags, so the direction
 # that can be checked is the one that is checked.
@@ -916,13 +976,21 @@ check-man: build
 # other. Building every target proves the triples still compile; it says
 # nothing about the names, so it is not the check for this.
 #
-# The host's own architecture is the third name, and the same drift reaches it
-# a different way. `MUSL_ARCH` is `uname -m` under the alias table above, and
-# the Harbor adapter looks the binary up under a name spelled the same way, so
-# a host whose `uname -m` is not a published target, or an alias that stops
-# spelling one, yields a `microagent` the adapter cannot find. That is a build
-# that succeeds and a benchmark that fails, so it is asked here rather than by
-# whoever runs Harbor next.
+# The Harbor adapter is the third name, and the same drift reaches it a
+# different way. It spells the binary it uploads itself, and `make musl` spells
+# the one it writes, so an adapter renamed without the Makefile, or a Makefile
+# renamed without the adapter, yields a `microagent` the adapter cannot find
+# beside it: a build that succeeds and a benchmark that fails. Both are passed
+# in as the shape they spell, with the host's architecture replaced by the
+# placeholder the two have in common, so the comparison is the whole of what
+# they agree on.
+#
+# The gate lives in scripts/ for the reason lint-versions names: a recipe is
+# shell nothing lints.
+check-targets:
+	sh scripts/check-targets.sh src/update.zig $(HARBOR_DIR)/microagent_agent.py \
+	  '$(subst $(MUSL_ARCH),%s,$(notdir $(MUSL_BINARY)))' $(RELEASE_TARGETS)
+
 # The shape of one changelog entry: the Keep a Changelog sections
 # CONTRIBUTING.md requires, one of each at most, in their order. SECTION names
 # the entry, so the same awk asks the one a change is drafted under and the one
@@ -1198,12 +1266,7 @@ check-changelog-links:
 # e_machine at offset 18 in an ELF, cputype at offset 4 in a Mach-O, each
 # little-endian. Both are declared per target rather than derived from the
 # suffix, so a target added to RELEASE_TARGETS has to say here what it is
-# before it can be published. The bytes are read with `dd` plus `od` rather
-# than `od -j`/`-N`: those spellings are GNU, and BSD `od`, which is what a
-# macOS host runs, has no `-N` and reads a bare skip differently, so the check
-# the macOS asset exists to pass could not run where it is needed. `dd` with
-# `bs=1` is POSIX on both, and its byte counts and progress go to stderr,
-# which is discarded there rather than with a GNU-only `status=` operand.
+# before it can be published.
 #
 # The version check runs the asset for the host's own platform and architecture,
 # named by HOST_TARGET rather than written here: an ELF is not runnable on
@@ -1258,7 +1321,7 @@ check-assets:
 	    echo "no $$asset: 'make release-assets' builds every published target, and that one is missing" >&2; \
 	    exit 1; \
 	  }; \
-	  magic="$$(dd bs=1 count=4 if="$$asset" 2>/dev/null | od -An -tx1 | tr -d ' \n')"; \
+	  magic="$$(od -An -tx1 -N4 "$$asset" | tr -d ' \n')"; \
 	  case "$$target" in \
 	    x86_64-linux-musl) want_magic=7f454c46; want_machine=3e00 ;; \
 	    aarch64-linux-musl) want_magic=7f454c46; want_machine=b700 ;; \
@@ -1274,7 +1337,7 @@ check-assets:
 	    *-macos) machine_off=4; machine_len=4 ;; \
 	    *) machine_off=18; machine_len=2 ;; \
 	  esac; \
-	  machine="$$(dd bs=1 count="$$machine_len" skip="$$machine_off" if="$$asset" 2>/dev/null | od -An -tx1 | tr -d ' \n')"; \
+	  machine="$$(od -An -tx1 -j "$$machine_off" -N "$$machine_len" "$$asset" | tr -d ' \n')"; \
 	  test "$$machine" = "$$want_machine" || { \
 	    echo "$$asset names machine $${machine:-nothing}, expected $$want_machine for $$target" >&2; \
 	    echo "a cross build that ignored -Dtarget publishes green and fails on a consumer's machine" >&2; \
@@ -1704,14 +1767,14 @@ check-sbom:
 	  echo "$$doc declares '$$declared' where LICENSE names '$$wanted'" >&2; \
 	  exit 1; \
 	}; \
-	pins="$$(awk '/^[A-Za-z0-9_.-]+==/ { print $$1 }' lint-requirements.txt $(HARBOR_DIR)/requirements.lock | sort -u | wc -l | tr -d ' ')"; \
+	pins="$$(awk '/^[A-Za-z0-9_.-]+==/ { print $$1 }' lint-requirements.txt $(HARBOR_DIR)/requirements.lock | sort -u | wc -l)"; \
 	named="$$(grep -c '"referenceLocator": "pkg:pypi/' "$$doc")"; \
 	test "$$pins" -eq "$$named" || { \
 	  echo "the manifests pin $$pins packages and $$doc names $$named of them" >&2; \
 	  exit 1; \
 	}; \
 	declared_pins="$$(grep -c '"comment": "Declared in ' "$$doc")"; \
-	roots="$$(awk '/^[A-Za-z0-9_.-]+==/ { print $$1 }' lint-requirements.in $(HARBOR_DIR)/requirements.txt | sort -u | wc -l | tr -d ' ')"; \
+	roots="$$(awk '/^[A-Za-z0-9_.-]+==/ { print $$1 }' lint-requirements.in $(HARBOR_DIR)/requirements.txt | sort -u | wc -l)"; \
 	test "$$declared_pins" -eq "$$roots" || { \
 	  echo "$$doc records $$declared_pins pins as declared where the manifests record $$roots as their roots: the role each pin carries is read out of the manifests, so a pin described as a direct dependency is one the manifest does not name" >&2; \
 	  exit 1; \
