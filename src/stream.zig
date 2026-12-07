@@ -137,6 +137,17 @@ fn argumentsAreAnObject(gpa: std.mem.Allocator, args: []const u8) bool {
     return std.json.validate(gpa, trimmed) catch false;
 }
 
+/// Whether the bytes a slot already holds end a whole object, read off the
+/// last byte alone. A fragment only resets a slot when what the slot holds is
+/// already whole, so this is the only question the per-fragment path asks, and
+/// it costs one byte rather than a JSON validation of the whole fragment on
+/// every frame that re-announces an id. `keepRunnableCalls` still validates
+/// each call's arguments whole before anything is dispatched.
+fn heldIsWholeObject(held: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, held, " \t\r\n");
+    return trimmed.len != 0 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
+}
+
 /// The frame shapes `applyFrame` reads, declared so the common frame parses
 /// without building a `std.json.Value` tree.
 ///
@@ -573,7 +584,7 @@ fn applyCallDelta(
         // delivery rather than a fragment, and it is the whole of what the
         // slot holds.
         if (id != null and id.?.len != 0 and
-            call.args.items.len > 0 and argumentsAreAnObject(gpa, piece))
+            call.args.items.len > 0 and heldIsWholeObject(call.args.items) and piece.len != 0 and piece[0] == '{')
         {
             call.args.clearRetainingCapacity();
         }

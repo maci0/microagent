@@ -311,14 +311,22 @@ pub fn compactMessages(
 
 pub fn appendMessage(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), role: []const u8, content: []const u8) !void {
     if (msgs.items.len > 1) try msgs.append(gpa, ',');
-    var buf = chat_mod.JsonBuf.init(gpa);
+    // Write straight into `msgs` through an Allocating writer over its spare
+    // capacity, adopted back afterwards: encoding into a scratch buffer here
+    // copied every message twice (encode, then appendSlice) on the per-turn
+    // path this conversation is built on. Growing is the Allocating writer's,
+    // so the buffer may move under it and come back as the new items.
+    var buf = Io.Writer.Allocating.fromArrayList(gpa, msgs);
+    // Adoption emptied `msgs`, so a failed write hands the buffer back rather
+    // than leaving the conversation holding nothing.
+    errdefer msgs.* = buf.toArrayList();
     defer buf.deinit();
-    try buf.writer().writeAll("{\"role\":");
-    try chat_mod.writeJsonString(buf.writer(), role);
-    try buf.writer().writeAll(",\"content\":");
-    try chat_mod.writeJsonString(buf.writer(), content);
-    try buf.writer().writeAll("}");
-    try msgs.appendSlice(gpa, buf.items());
+    try buf.writer.writeAll("{\"role\":");
+    try chat_mod.writeJsonString(&buf.writer, role);
+    try buf.writer.writeAll(",\"content\":");
+    try chat_mod.writeJsonString(&buf.writer, content);
+    try buf.writer.writeAll("}");
+    msgs.* = buf.toArrayList();
 }
 
 // Every turn re-sends the whole conversation, so what the provider can reuse is
@@ -428,24 +436,19 @@ pub fn appendToolResults(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), count
     var i: usize = 0;
     while (i < count) : (i += 1) {
         if (msgs.items.len > 1) try msgs.append(gpa, ',');
-        // The block is what scopes the `defer` to the iteration. Left in the
-        // loop body it runs when the function returns, so every result a turn
-        // builds is still held when the last one is appended, and a run
-        // answering 120 results of 8 KB holds a megabyte it has no use for. The
-        // `defer` rather than a free after the append is still what
-        // `appendMessage` below uses: every `try` between the two is a path
-        // that returned without freeing, and a run that fails mid-turn is a
-        // run that has just allocated a buffer per result it had built.
-        {
-            var msg = chat_mod.JsonBuf.init(gpa);
-            defer msg.deinit();
-            try msg.writer().writeAll("{\"role\":\"tool\",\"tool_call_id\":\"call_");
-            try msg.writer().print("{d}", .{i});
-            try msg.writer().writeAll("\",\"content\":");
-            try chat_mod.writeJsonString(msg.writer(), blob);
-            try msg.writer().writeAll("}");
-            try msgs.appendSlice(gpa, msg.items());
-        }
+        // Written straight into `msgs`, on `appendMessage`'s rule: a scratch
+        // buffer here copied every result twice before its bytes landed, and
+        // this helper is what sizes the compaction tests with 120 results at
+        // a time. Adoption emptied `msgs`, so a failed write hands it back.
+        var msg = Io.Writer.Allocating.fromArrayList(gpa, msgs);
+        errdefer msgs.* = msg.toArrayList();
+        defer msg.deinit();
+        try msg.writer.writeAll("{\"role\":\"tool\",\"tool_call_id\":\"call_");
+        try msg.writer.print("{d}", .{i});
+        try msg.writer.writeAll("\",\"content\":");
+        try chat_mod.writeJsonString(&msg.writer, blob);
+        try msg.writer.writeAll("}");
+        msgs.* = msg.toArrayList();
     }
 }
 
