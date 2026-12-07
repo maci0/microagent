@@ -1141,9 +1141,10 @@ changing the variable.
   temperature fields, which they did. When a resend succeeds, the rest of the run (under ACP, the
   prompt) leaves out what that success proves refused: the markers it shed, or, when it needed the
   fields dropped, only the fields, so the next turn tries the markers again without them.
-- **A sent turn is never re-sent.** When the whole turn was sent and no response arrives, the
-  provider may already have generated and billed the completion, so the run ends with the connection
-  error on stderr rather than paying twice. A failure the provider reports is named in its own words;
+- **A connection close before any response headers retries the current turn.**
+  `HttpConnectionClosing` uses the connection retry limit, backoff and time budget. The
+  provider may have processed the original POST, so a retry can incur another charge. A stalled
+  or truncated response head ends the turn. A failure the provider reports is named in its own words;
   one that arrives before any content, with no tool call half assembled, is asked again on the same
   1 s and 2 s schedule, since nothing was generated to pay for. One that arrives part way through a
   stream ends the run: whatever reached stdout is a prefix of an answer it abandoned.

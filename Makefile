@@ -1314,6 +1314,7 @@ check-assets:
 	    echo "dist/$${prefix}$$ran reports '$got', not 'microagent $$want', so the published asset is not the version this tag names" >&2; \
 	    exit 1; \
 	  }; \
+	  python3 bench/test_cli.py "dist/$${prefix}$$ran" --retry-check; \
 	fi; \
 	for target in $(RELEASE_TARGETS); do \
 	  asset="dist/$${prefix}$$target"; \
@@ -1374,7 +1375,7 @@ check-binary: build
 # rather than trusted: a matrix row that drifts from uname would then run one
 # asset on a runner meant to check another, and the run would pass on the wrong
 # binary.
-check-asset-run: zig-release-version
+check-asset-run: zig-release-version python-floor
 	@test -n "$(HOST_TARGET)" || { \
 	  echo "this host ($(HOST_OS) $(MUSL_ARCH)) is not one the release publishes an asset for:" >&2; \
 	  echo "there is no published target to build and run here, so nothing was checked" >&2; \
@@ -1387,7 +1388,8 @@ check-asset-run: zig-release-version
 	$(ZIG) build -Dtarget=$(HOST_TARGET) -Doptimize=ReleaseSmall --prefix $(CROSS_PREFIX)/$(HOST_TARGET)
 	$(CROSS_PREFIX)/$(HOST_TARGET)/bin/microagent --version
 	$(CROSS_PREFIX)/$(HOST_TARGET)/bin/microagent update --help >/dev/null
-	@echo "the $(HOST_TARGET) asset builds and starts on this host"
+	python3 bench/test_cli.py $(CROSS_PREFIX)/$(HOST_TARGET)/bin/microagent --retry-check
+	@echo "the $(HOST_TARGET) asset builds, starts and retries on this host"
 
 # Every published target, cross-built, under the name release.yml publishes and
 # update.zig asks for. Running it without TAG is the rehearsal ci.yml does on

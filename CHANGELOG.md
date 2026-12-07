@@ -14,6 +14,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- Keep the provider URL intact when retrying a 429 or 5xx. The release
+  binary could discard live stack data and fail with `UnsupportedUriScheme`.
+- Retry a connection that closes before sending any response headers using
+  the existing connection retry cap, backoff, and time budget. The provider
+  may still have billed the original request.
+
 ## [0.33.0] - 2026-12-05
 
 ### Fixed
