@@ -2504,7 +2504,10 @@ fn dirtyStack() void {
 }
 
 test "releaseDeadStack gives back stack pages the caller no longer uses" {
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux) {
+        std.debug.print("\nskipped: not Linux, so /proc/self/maps and its stack line are not here\n", .{});
+        return error.SkipZigTest;
+    }
     // A stack the test runner already grew is not this test's to release, so the helper's pages are
     // measured as the difference, and only a drop of most of them counts. An earlier test can leave
     // the pages below this frame resident, which would make the helper's writes cost nothing, so

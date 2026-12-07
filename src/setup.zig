@@ -23,6 +23,38 @@ pub fn configArg(argv: []const []const u8) ![]const u8 {
     return error.InvalidArguments;
 }
 
+// The empty answer is the caller asking for the default path, so it may come
+// from no arguments and from nothing else: `--config=` or `--config ""` naming
+// no file has to refuse, since answering `""` there would let `configSource`
+// fall back to MICROAGENT_CONFIG or HOME and setup would edit that file while
+// the operator believes they named one. Both spellings of a named file, the
+// one-byte name beside the prefix, and every shape that names none or names
+// one twice are pinned here because this module otherwise has no test at all
+// and the CLI checks only reach the two happy spellings.
+test "setup takes its config from no flag, or only from a named file" {
+    try std.testing.expectEqualStrings("", try configArg(&.{}));
+    try std.testing.expectEqualStrings("c.toml", try configArg(&.{ "--config", "c.toml" }));
+    try std.testing.expectEqualStrings("c.toml", try configArg(&.{"--config=c.toml"}));
+    try std.testing.expectEqualStrings("x", try configArg(&.{"--config=x"}));
+    // A value that itself starts with the prefix is the file's name, whole.
+    try std.testing.expectEqualStrings("--config=y", try configArg(&.{"--config=--config=y"}));
+    // A value with a space in it is one argument, and is taken as spelled.
+    try std.testing.expectEqualStrings("my config.toml", try configArg(&.{ "--config", "my config.toml" }));
+
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{""}));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{"c.toml"}));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{"--config"}));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{ "--config", "" }));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{"--config="}));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{ "--config", "a.toml", "b.toml" }));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{ "--config=a.toml", "b.toml" }));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{ "--config", "a.toml", "--config=b.toml" }));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{ "--conf", "a.toml" }));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{"--configx=a.toml"}));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{ "--unknown", "a.toml" }));
+    try std.testing.expectError(error.InvalidArguments, configArg(&.{ "--confi", "a.toml" }));
+}
+
 var key_terminal: ?std.posix.termios = null;
 
 fn cancelKeyInput(_: std.posix.SIG) callconv(.c) void {

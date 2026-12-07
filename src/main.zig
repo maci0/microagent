@@ -5336,11 +5336,14 @@ fn waitMs(io: Io, ms: u64) !void {
 // Import every module here so filtered runs collect its tests even when no
 // selected main test references it.
 test {
+    _ = acp_mod;
     _ = chat_mod;
+    _ = clispec;
     _ = config_mod;
     _ = mcp_mod;
     _ = net;
     _ = sandbox_mod;
+    _ = setup_mod;
     _ = skill_mod;
     _ = tool_mod;
     _ = conversation_mod;
@@ -9700,7 +9703,10 @@ fn harborNumberAfter(text: []const u8, anchor: []const u8) ?u64 {
 }
 
 test "environMap holds what createMap holds" {
-    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        std.debug.print("\nskipped: no environ block of the shape this test holds on this target\n", .{});
+        return error.SkipZigTest;
+    }
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -9970,7 +9976,10 @@ test "the working directory is quoted data in the system prompt" {
 }
 
 test "repository instructions and skills reject named pipes before opening" {
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux) {
+        std.debug.print("\nskipped: not Linux, so no mknod-built named pipe for this test\n", .{});
+        return error.SkipZigTest;
+    }
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
@@ -9981,7 +9990,10 @@ test "repository instructions and skills reject named pipes before opening" {
     try tmp.dir.createDirPath(io, "pipe");
     const path = try std.fs.path.join(arena, &.{ root, "pipe", "SKILL.md" });
     const rc = std.os.linux.mknod((try arena.dupeSentinel(u8, path, 0)).ptr, 0o010000 | 0o600, 0);
-    if (std.os.linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    if (std.os.linux.errno(rc) != .SUCCESS) {
+        std.debug.print("\nskipped: mknod would not make a named pipe here, so this test ran nothing\n", .{});
+        return error.SkipZigTest;
+    }
     try std.testing.expect(readAgentsFile(io, arena, tmp.dir, "pipe/SKILL.md", true) == null);
     const found = skill_mod.discover(io, arena, &.{.{ .path = root, .named = true }});
     try std.testing.expectEqual(@as(usize, 0), found.items.len);

@@ -650,7 +650,10 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
 // leaked a handle per level of depth still under it. The walk is drained before
 // it is deinited, so the count is the same whatever the loop gave up on.
 test "a walk that gives up mid-tree leaves no descriptor behind" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").os.tag != .linux) {
+        std.debug.print("\nskipped: not Linux, so the descriptor walk this test drains is not measured here\n", .{});
+        return error.SkipZigTest;
+    }
     const gpa = std.testing.allocator;
     var f = try StoreFixture.init(gpa);
     defer f.deinit();

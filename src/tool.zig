@@ -183,7 +183,10 @@ test "a delegated program that is not installed costs no descriptor and no proce
     var sh = try ToolChild.spawn(io, &.{ "/bin/sh", "-c", "exit 0" }, &installed);
     sh.reap(io);
 
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux) {
+        std.debug.print("\nskipped: not Linux, so the descriptor count this test holds is not measured here\n", .{});
+        return error.SkipZigTest;
+    }
     const before = try net.openDescriptors(io, arena);
     for (0..missing_program_calls) |_| {
         try std.testing.expectError(error.FileNotFound, ToolChild.spawn(io, &argv, &env));
@@ -8427,10 +8430,16 @@ test "a path a read would block on is refused by name, by all three tools" {
     // `S_IFIFO` with the permissions beside it, and this is the only test that
     // needs a named pipe, so it makes one itself rather than the tools
     // carrying a `mknod` for it.
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux) {
+        std.debug.print("\nskipped: not Linux, so no mknod-built named pipe for this test\n", .{});
+        return error.SkipZigTest;
+    }
     const linux = std.os.linux;
     const made = linux.mknod((try arena.dupeSentinel(u8, fifo, 0)).ptr, 0o010000 | 0o600, 0);
-    if (linux.errno(made) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(made) != .SUCCESS) {
+        std.debug.print("\nskipped: mknod would not make a named pipe here, so this test ran nothing\n", .{});
+        return error.SkipZigTest;
+    }
     const shown = shownPath(arena, fifo);
 
     const cases = [_][]const u8{
@@ -8454,7 +8463,10 @@ test "a path a read would block on is refused by name, by all three tools" {
 }
 
 test "credential checks reject links to process credentials" {
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux) {
+        std.debug.print("\nskipped: not Linux, so no /proc/self credentials for this test\n", .{});
+        return error.SkipZigTest;
+    }
     const io = std.testing.io;
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -8472,7 +8484,10 @@ test "credential checks reject links to process credentials" {
 }
 
 test "credential checks follow chains within the kernel symlink limit" {
-    if (builtin.target.os.tag != .linux) return error.SkipZigTest;
+    if (builtin.target.os.tag != .linux) {
+        std.debug.print("\nskipped: not Linux, so the kernel symlink limit this test walks is not here\n", .{});
+        return error.SkipZigTest;
+    }
     const io = std.testing.io;
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
