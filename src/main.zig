@@ -4733,9 +4733,9 @@ fn streamChatOnce(
         if (debugOn()) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + msgs.len + body_close.len});
 
         var response = withStallTimeout(io, opts.stall_timeout_s, std.http.Client.Request.receiveHead, .{ open, &redirect_buffer }) catch |err| {
-            // `worthAnotherAttempt` returns false for a head whatever the
-            // error, so this is the operator's half of that: a run that lost a
-            // billable turn says so rather than reporting a connection fault.
+            // A clean close before any response headers can be a stale connection.
+            if (err == error.HttpConnectionClosing and
+                waitBeforeRetry(io, arena, shown_url, attempt, "waiting for response headers from", err, budget)) continue;
             noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
@@ -4762,7 +4762,7 @@ fn streamChatOnce(
             // already on the wire by the time a status is in hand, and a 408,
             // 425 or 429 is the provider answering a request it has accepted.
             // Sending it again is a second billable completion of the same
-            // turn, so those end the turn the way a lost response head does.
+            // turn, so those end the turn.
             // A 5xx is the server failing before it produced anything, which is
             // the same shape as an error frame with nothing behind it.
             if (net.retryablePostStatus(response.head.status) and attempt < max_attempts) {
@@ -5505,19 +5505,9 @@ const request_stage = enum {
     head,
 };
 
-/// Whether a failure at this stage is worth sending the turn again.
-///
-/// Only the head is not. The provider read the whole request, so a connection
-/// that died before the response arrived may have generated and billed the
-/// completion anyway, and a second POST of the same conversation is a second
-/// billable completion for one turn. Losing that turn is the cheaper failure,
-/// so the run ends on the error and the operator is told it was not resent.
-/// An idempotency key would settle it, and the OpenAI-shaped completions API
-/// this speaks takes none, so the request cannot be made safe to send twice.
-///
-/// Past that the error decides, and the set of them is the shared one: the
-/// failures a second connection can answer, where nothing this run or the URL
-/// got wrong is among them.
+/// Retry transient connection and write failures before the body is sent.
+/// The receive path handles a clean close separately because it can happen
+/// on a stale connection even when all request bytes were written.
 fn worthAnotherAttempt(stage: request_stage, err: anyerror) bool {
     if (stage == .head) return false;
     return net.transientTransportError(err);
@@ -5527,7 +5517,7 @@ fn worthAnotherAttempt(stage: request_stage, err: anyerror) bool {
 /// provider may already have generated says so, rather than reporting a bare
 /// connection fault that reads as a fault nobody was billed for.
 fn noteTurnSentInFull(io: Io, arena: std.mem.Allocator, url: []const u8, err: []const u8) void {
-    net.note(io, arena, "microagent: the request to {s} was sent in full and its response never arrived ({s}); it is not sent again, because a second POST of one turn is a second billable completion\n", .{
+    net.note(io, arena, "microagent: the request to {s} was sent in full and its response never arrived ({s}); it may have been billed and will not be sent again\n", .{
         url, err,
     });
 }
@@ -5536,10 +5526,7 @@ fn noteTurnSentInFull(io: Io, arena: std.mem.Allocator, url: []const u8, err: []
 /// attempt. False means attempts are spent and the caller should surface the
 /// error. A retried request says so: without this line a provider that refuses
 /// two requests in a row and answers the third is a run that merely took
-/// longer, and nothing on the operator's screen explains the gap. Only the
-/// steps that fail before the request is on the wire come through here; one
-/// that fails after is not retried at all, for the reason the head branch in
-/// `streamChat` gives.
+/// longer, and nothing on the operator's screen explains the gap.
 fn waitBeforeRetry(io: Io, arena: std.mem.Allocator, url: []const u8, attempt: u32, what: []const u8, err: anyerror, budget: Budget) bool {
     if (attempt >= max_attempts) return false;
     const backoff = net.retryBackoffMs(attempt, max_backoff_ms);
@@ -7853,15 +7840,7 @@ test "only weather-shaped statuses are retried, and a 409 is not one" {
     }
 }
 
-// The provider reading a whole request is the point at which the turn behind
-// it may already have been generated and billed. Resending it buys a second
-// billable completion for one turn, so a lost head ends the run instead, while
-// the two failures that happen before the request is readable on the far end
-// are the provider's weather and are still retried. The error narrows that
-// further: a transport fault a second connection can answer, and nothing that
-// this run got wrong, since three attempts at a refused CA bundle only delay
-// the same refusal.
-test "a turn is resent only while the provider cannot have read it" {
+test "opening and sending retry only transient failures before the body is complete" {
     try std.testing.expect(worthAnotherAttempt(.opened, error.ConnectionRefused));
     try std.testing.expect(worthAnotherAttempt(.sending, error.ConnectionRefused));
     try std.testing.expect(!worthAnotherAttempt(.head, error.ConnectionRefused));
@@ -7872,10 +7851,8 @@ test "a turn is resent only while the provider cannot have read it" {
 // A body whose last byte reached the socket is a body the provider can parse,
 // and a `flush` that stalls past the stall timeout reports `error.Timeout`
 // with the turn already in flight. Treating that as a pre-wire failure re-POSTs
-// a turn the provider has generated: the one duplicate this run cannot price in
-// advance. The stage the caller computes has to be the head one there, which
-// is the same rule a lost head answers to.
-test "a body already on the wire is not resent, whatever the error was" {
+// a turn the provider may have generated. Use the stage for a complete body.
+test "a failed final flush is not retried once the body is on the wire" {
     const body_sent = true;
     const stage: request_stage = if (body_sent) .head else .sending;
     try std.testing.expectEqual(request_stage.head, stage);
@@ -7888,10 +7865,7 @@ test "a body already on the wire is not resent, whatever the error was" {
     try std.testing.expect(worthAnotherAttempt(if (still_sending) .head else .sending, error.Timeout));
 }
 
-// The one failure after the request is on the wire that is asked again is the
-// provider reporting a failure it produced nothing behind: there is no answer
-// on stdout to duplicate and no half-assembled tool call to lose. The schedule
-// is the pre-wire one, and the same three-attempt cap.
+// A provider error frame with no answer or tool call behind it can be retried.
 test "a provider failure with nothing behind it is asked again, up to the cap" {
     const io = std.testing.io;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

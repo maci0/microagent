@@ -33,6 +33,9 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- Retry the current provider turn when the connection closes before sending any
+  response headers. The existing attempt limit, backoff and time budget apply.
+  The provider may still have billed the original request.
 - A duplicate ACP `session/prompt` frame (same JSON-RPC id, as a client retry
   after a lost reply sends it) now replays the first run's response instead of
   running the prompt again: the provider is billed and tools are dispatched
