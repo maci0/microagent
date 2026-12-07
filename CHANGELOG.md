@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-08
+
 ### Changed
 
 - Provider connection retries use the same jittered backoff as HTTP 5xx
@@ -3893,7 +3895,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.34.1...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.35.0...HEAD
+[0.35.0]: https://github.com/maci0/microagent/compare/v0.34.1...v0.35.0
 [0.34.1]: https://github.com/maci0/microagent/compare/v0.34.0...v0.34.1
 [0.34.0]: https://github.com/maci0/microagent/compare/v0.33.0...v0.34.0
 [0.33.0]: https://github.com/maci0/microagent/compare/v0.32.0...v0.33.0
