@@ -738,6 +738,8 @@ fn runMain(init: std.process.Init) !u8 {
         return configError(io, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url_source});
     if (!net.urlCarriesKey(opts.base_url))
         return configError(io, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
+    if (net.hasIpLiteralHost(opts.base_url))
+        return configError(io, "{s} from {s} names its host as an IP literal in brackets, which this http client cannot dial; use a host name instead (localhost reaches the same loopback gateway)", .{ clip(displayUrl(arena, opts.base_url)), base_url_source });
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
@@ -1726,6 +1728,12 @@ fn reasoningEffort(buf: []u8, from: []const u8, value: []const u8, out: *?[]cons
 /// accepts at all, is refused here rather than sent to find out with a turn.
 fn temperature(buf: []u8, from: []const u8, value: []const u8, out: *?f64) ?[]const u8 {
     const v = std.mem.trim(u8, value, net.env_surrounding);
+    // `parseFloat` takes a hexadecimal float too, so `0x1` read as the
+    // temperature 1: a spelling no JSON number carries, accepted here and
+    // rejected by the provider it was sent to. Only a decimal spelling is a
+    // number this flag names.
+    const digits = if (v.len > 0 and (v[0] == '-' or v[0] == '+')) v[1..] else v;
+    if (digits.len >= 2 and digits[0] == '0' and (digits[1] == 'x' or digits[1] == 'X')) return temperatureMessage(buf, from, value);
     // The comparison rather than a range check, so `nan` fails it too: every
     // comparison with `nan` is false, so a value parseFloat accepts and no
     // provider does is refused on the same line as one out of range.
@@ -2036,13 +2044,19 @@ fn setValued(
     value: []const u8,
 ) ?[]const u8 {
     opts.from_flag.insert(option);
+    // A string flag is trimmed the way the environment value it overrides is:
+    // `MICROAGENT_MODEL='  m  '` resolves to `m`, so `--model '  m  '` did too,
+    // and a value of only surrounding whitespace is no value at all rather
+    // than a model id, a key or a path with spaces in it. The prompt is not
+    // trimmed: it is the task as written, leading whitespace included.
+    const trimmed = std.mem.trim(u8, value, net.env_surrounding);
     switch (option) {
         .prompt => return setPrompt(buf, opts, value),
-        .model => opts.model = value,
-        .base_url => opts.base_url = value,
-        .api_key => opts.api_key = value,
-        .ca_bundle => opts.ca_bundle = value,
-        .config => opts.config = value,
+        .model => opts.model = trimmed,
+        .base_url => opts.base_url = trimmed,
+        .api_key => opts.api_key = trimmed,
+        .ca_bundle => opts.ca_bundle = trimmed,
+        .config => opts.config = trimmed,
         .reasoning_effort => return reasoningEffort(buf, "--reasoning-effort", value, &opts.reasoning_effort),
         .temperature => return temperature(buf, "--temperature", value, &opts.temperature),
         .budget => return optionalCeiling(buf, "--budget", value, &opts.budget_s),
@@ -2111,7 +2125,10 @@ fn parseArgs(buf: []u8, argv: []const []const u8, opts: *Options) ?[]const u8 {
             continue;
         }
         if (flags_ended) {
-            if (arg.len == 0) return empty_prompt_message;
+            // A word of only surrounding whitespace is the empty prompt the
+            // REPL already skips: `microagent -p "$(cat task.txt)"` on a
+            // blank file spent a billed turn on nothing.
+            if (std.mem.trim(u8, arg, net.env_surrounding).len == 0) return empty_prompt_message;
             if (setPrompt(buf, opts, arg)) |m| return m;
         } else if (isFlag(name, "-V", "--version")) {
             opts.action = .version;
@@ -2126,6 +2143,11 @@ fn parseArgs(buf: []u8, argv: []const []const u8, opts: *Options) ?[]const u8 {
             // are the same mistake, so both say the same thing.
             const v = joined orelse if (i + 1 < argv.len) argv[i + 1] else return flagNeeds(buf, flag);
             if (v.len == 0) return flagNeeds(buf, flag);
+            // A value of only surrounding whitespace is the empty value:
+            // `--model ' '` trimmed to no model id at all, which the run
+            // then sent as an empty model rather than refusing here. The
+            // prompt is exempt: its blank is the empty-prompt message.
+            if (flag.option != .prompt and std.mem.trim(u8, v, net.env_surrounding).len == 0) return flagNeeds(buf, flag);
             if (setValued(buf, opts, flag.option, v)) |m| return m;
             if (joined == null) i += 1;
         } else if (arg.len > 0 and arg[0] != '-') {
@@ -2142,6 +2164,7 @@ fn parseArgs(buf: []u8, argv: []const []const u8, opts: *Options) ?[]const u8 {
                 opts.action = .help;
                 return null;
             }
+            if (std.mem.trim(u8, arg, net.env_surrounding).len == 0) return empty_prompt_message;
             if (setPrompt(buf, opts, arg)) |m| return m;
         } else if (arg.len == 0) {
             return empty_prompt_message;
@@ -2314,6 +2337,9 @@ fn isFlag(name: []const u8, short: []const u8, long: []const u8) bool {
 /// spellings can collide. Take the first and say so on the second rather than
 /// silently running whichever came last.
 fn setPrompt(buf: []u8, opts: *Options, value: []const u8) ?[]const u8 {
+    // `-p` reaches here with its value unchecked (the bare-word spellings are
+    // refused in `parseArgs`): a whitespace-only task is the empty prompt.
+    if (std.mem.trim(u8, value, net.env_surrounding).len == 0) return empty_prompt_message;
     if (opts.prompt.len != 0)
         return std.mem.print(buf, "prompt given twice: '{s}' and '{s}'", .{ clip(opts.prompt), clip(value) }) catch
             "prompt given twice";
@@ -3130,6 +3156,7 @@ fn reportConfigProblem(io: Io, arena: std.mem.Allocator, source: ConfigSource, p
         .duplicate_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' is declared twice; the second entry is skipped\n", .{ configPathText(arena, source), key }),
         .list_truncated => net.note(io, arena, "microagent: config {s}: '{s}' is declared more than once and its values could not be joined; only the ones declared before the lost one are in force\n", .{ configPathText(arena, source), key }),
         .server_dropped => net.note(io, arena, "microagent: config {s}: '{s}' could not be recorded, and neither is any server declared after it; only the ones before it are in force\n", .{ configPathText(arena, source), key }),
+        .duplicate_key => net.note(io, arena, "microagent: config {s}: '{s}' is written more than once; the last value is the one in force\n", .{ configPathText(arena, source), key }),
     }
 }
 
@@ -10976,6 +11003,8 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             return configError(io, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url.source});
         if (!net.urlCarriesKey(opts.base_url))
             return configError(io, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
+        if (net.hasIpLiteralHost(opts.base_url))
+            return configError(io, "{s} from {s} names its host as an IP literal in brackets, which this http client cannot dial; use a host name instead (localhost reaches the same loopback gateway)", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
     }
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };

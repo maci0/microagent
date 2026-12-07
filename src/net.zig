@@ -849,6 +849,21 @@ pub fn urlCarriesKey(url: []const u8) bool {
     return isLoopbackHost(host);
 }
 
+/// Whether the url's host is written as a bracketed IP literal (`[::1]`,
+/// `[2606:4700:4700::1111]`). `std.http.Client` takes its host through
+/// `HostName.fromUri`, whose validation admits no `:` or `[`, so such a url
+/// parses, passes the loopback check above, and then fails every request
+/// with `InvalidHostName` — an exit-1 mid-run failure for a value a name
+/// would have carried. Refusing it where the url is judged turns that into
+/// a config error naming the spelling to use instead.
+pub fn hasIpLiteralHost(url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    const host_comp = uri.host orelse return false;
+    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const host = host_comp.toRaw(&host_buf) catch return false;
+    return host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']';
+}
+
 /// Whether a host names this machine and no other.
 ///
 /// The subdomain check is a label boundary, not a byte suffix: a byte above

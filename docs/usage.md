@@ -306,7 +306,9 @@ The key goes to the base url in an `Authorization` header on every request. Two 
   any provider. The model defaults to `deepseek/deepseek-v4-flash`, which most gateways accept.
 - A plain `http://` base url is refused unless the host is loopback (`localhost`, `127.0.0.0/8`,
   `::1`): a local gateway is the one plaintext case with no network path to intercept. A base url
-  that does not parse is refused as a typo before that check runs.
+  that does not parse is refused as a typo before that check runs. A host written as a bracketed
+  IP literal (`[::1]`, any IPv6 address) is refused too, because the http client cannot dial
+  one; `localhost` reaches the same loopback gateway.
 
 `--ca-bundle` (or `MICROAGENT_CA_BUNDLE`, else `SSL_CERT_FILE`) names a PEM file to trust instead of
 the system store, for container images that ship no `ca-certificates`.
@@ -720,7 +722,7 @@ tool names keep their first listing.
 
 | key | meaning |
 | --- | --- |
-| `url` | `https`, or `http` to this machine (`localhost`, `127.0.0.0/8`, `::1`). No `user:password@`. No redirect is followed. |
+| `url` | `https`, or `http` to this machine (`localhost`, `127.0.0.0/8`). No `user:password@`, and no bracketed IP literal (`[::1]` included: the http client cannot dial one, so `localhost` is the spelling). No redirect is followed. |
 | `api_key_env` | name of the environment variable holding the key. Unset or empty means no header, not an error. The key is never in the file, and the run removes the variable from the environment tool subprocesses and local MCP servers get ([tool environment](#tool-environment)). |
 | `api_key_header` | header the key travels in, default `Authorization`. In `Authorization` the value is `Bearer <key>`; in any other header it is the key as it is. |
 | `timeout` | seconds one request may take, from connecting to the last byte, 1 to 600, default 30. Also bounded by the run's own budget. |

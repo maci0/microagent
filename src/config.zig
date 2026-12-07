@@ -329,7 +329,7 @@ const mcp_header = "[[mcp]]";
 fn namesServer(kind: Problem.Kind) bool {
     return switch (kind) {
         .bad_server, .bad_server_name, .mixed_server, .bad_url, .unusable_server, .duplicate_server, .server_dropped => true,
-        .bad_value, .unknown_key, .list_truncated => false,
+        .bad_value, .unknown_key, .list_truncated, .duplicate_key => false,
     };
 }
 
@@ -380,6 +380,12 @@ pub const Problem = struct {
         /// after it are not in this run at all. The key is the server's name,
         /// or the `[[mcp]]` header as written where the name was never read.
         server_dropped,
+        /// A key written twice in the one table. The later value is the one
+        /// in force — what the reader has always done — and the repetition
+        /// is named, because a first line the file plainly meant is dropped
+        /// without a word otherwise: `model = "a"` then `model = "b"` ran
+        /// on `b` and said nothing about `a`.
+        duplicate_key,
     };
 };
 
@@ -396,6 +402,10 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     var open: ?*Server = null;
     var presets: std.EnumArray(mcp_mod.Preset, PresetSetting) = .initFill(.{});
     var open_tool: ?ToolTarget = null;
+    // `section:key` for every key already read in the table it belongs to,
+    // so a repetition is named (see `duplicate_key`) while the later value
+    // still applies as it always has.
+    var seen_keys: std.ArrayList([]const u8) = .empty;
 
     var lines: Lines = .{ .rest = chat.stripBom(text) };
     while (lines.next()) |raw| {
@@ -481,6 +491,38 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             config.note(.{ .key = key, .kind = .bad_value });
             continue;
         };
+        {
+            // The table instance the key belongs to: the file top (always
+            // one), the sandbox, the open tool table by target, or the open
+            // MCP server by identity — a second `[[mcp]]` is a new table, so
+            // its keys are not repetitions of the first one's.
+            const qualified = if (section == .mcp and open != null)
+                arena.print("mcp{d}:{s}", .{ @intFromPtr(open.?), key }) catch key
+            else if (section == .sandbox)
+                arena.print("sandbox:{s}", .{key}) catch key
+            else if (section == .tool and open_tool != null)
+                arena.print("tool{s}:{s}", .{ switch (open_tool.?) {
+                    .builtin => |tool| @tagName(tool),
+                    .preset => |preset| @tagName(preset),
+                }, key }) catch key
+            else
+                arena.print(":{s}", .{key}) catch key;
+            // Only the file top is named: a repeated list key joins
+            // (`writable`, `deny_commands`), and a
+            // repeated `enabled` in a tool table is the documented
+            // last-line-wins, both pinned by tests with no problem counted.
+            // A repeated scalar at the top (`model`, `base_url`, `api_key`)
+            // drops the first line whole, which is the case worth a line.
+            if (section == .top) {
+                for (seen_keys.items) |seen| {
+                    if (std.mem.eql(u8, seen, qualified)) {
+                        config.note(.{ .key = key, .kind = .duplicate_key });
+                        break;
+                    }
+                }
+            }
+            seen_keys.append(arena, qualified) catch {};
+        }
 
         switch (section) {
             .top => topKey(&config, arena, &lines, key, value),
@@ -607,9 +649,15 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     }
     if (std.mem.eql(u8, key, "model")) return topString(arena, config, key, value_text, &config.model);
     if (std.mem.eql(u8, key, "models")) {
-        const ids = stringArray(arena, value_text) orelse
+        const raw_ids = stringArray(arena, value_text) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
         if (quotesEmptyString(arena, value_text)) return config.note(.{ .key = key, .kind = .bad_value });
+        // Each entry trimmed the way `model` is: `models = ["  a  "]` named
+        // a padded id no provider answers to, and `[" "]` a run whose first
+        // entry was one space.
+        const ids = arena.dupe([]const u8, raw_ids) catch return config.note(.{ .key = key, .kind = .bad_value });
+        for (ids) |*id| id.* = std.mem.trim(u8, id.*, " \t\r\n");
+        for (ids) |id| if (id.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
         for (ids, 0..) |id, i| {
             for (ids[0..i]) |earlier| if (std.mem.eql(u8, earlier, id)) return config.note(.{ .key = key, .kind = .bad_value });
         }
@@ -658,7 +706,11 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
 fn topString(arena: std.mem.Allocator, config: *Config, key: []const u8, value_text: []const u8, out: *[]const u8) void {
     const value = stringValue(arena, value_text) orelse
         return config.note(.{ .key = key, .kind = .bad_value });
-    out.* = value;
+    // Trimmed the way an environment value is (`MICROAGENT_MODEL='  m  '`
+    // resolves to `m`): a padded model, key or url in the file reached the
+    // wire with its padding, and a value of only whitespace read as unset
+    // here and as a one-space model id on the wire.
+    out.* = std.mem.trim(u8, value, " \t\r\n");
 }
 
 /// One quoted string, or null when the text is not one: empty, bare, a number,

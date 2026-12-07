@@ -1623,6 +1623,10 @@ pub fn validUrl(url: []const u8) bool {
     if (net.hasHeaderControlBytes(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (uri.host == null or uri.user != null or uri.password != null) return false;
+    // A bracketed IP literal parses and is loopback, but the http client
+    // cannot dial one (see `net.hasIpLiteralHost`): the server would be
+    // skipped a turn later, mid-tool-call, instead of here.
+    if (net.hasIpLiteralHost(url)) return false;
     return net.urlCarriesKey(url);
 }
 
