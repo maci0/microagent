@@ -1527,7 +1527,7 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 - Every `src/path:line` citation in `docs/threat-model.md` names the line its
   symbol is defined on. 126 pointed somewhere else, `clip` at
-  `src/main.zig:1078` against a definition on line 1270 among them, and nine
+  line 1078 of `src/main.zig` against a definition on line 1270 among them, and nine
   named updater functions the 0.6.0 rewrite of `microagent update` deleted:
   `fetchAsset`, `fetchBody`, `fetchInto`, `fetchesAsset`, `decide`,
   `replaceVerified`, `replaceExecutable`, `validRepo`, `repoPartOk` and
