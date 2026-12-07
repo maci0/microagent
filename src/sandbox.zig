@@ -46,8 +46,7 @@ fn canonical(io: Io, arena: std.mem.Allocator, path: []const u8) []const u8 {
 /// is a different path to the same directory. A tool call names the spelling, not the resolved
 /// path, and `isPathWritable` asks about both, so a root recorded only as `/private/tmp` refuses a
 /// write to `/tmp/out.txt` on a host that keeps one behind the other. The resolved form stays
-/// first: `isPathWritable` resolves a relative path against `writable_roots[0]`, which is the
-/// working directory, and a Seatbelt `subpath` reads a resolved path.
+/// first, because a Seatbelt `subpath` reads a resolved path.
 fn appendRoot(io: Io, arena: std.mem.Allocator, roots: *std.ArrayList([]const u8), resolved: []const u8) !void {
     const real = canonical(io, arena, resolved);
     try roots.append(arena, real);
@@ -152,11 +151,17 @@ fn trimTrailingSep(path: []const u8) []const u8 {
 
 /// Checks whether `path` is within any allowed root in `writable_roots`.
 /// An empty `writable_roots` slice means no sandbox restriction is active. A relative `path` is
-/// taken relative to `writable_roots[0]`, which must be the working directory.
+/// taken relative to the current working directory, which is where a relative
+/// write lands: an ACP session changes directory after the roots are fixed at
+/// launch, so anchoring the check at the launch directory (`writable_roots[0]`)
+/// would judge a relative path at a directory it never reaches.
 pub fn isPathWritable(io: Io, arena: std.mem.Allocator, path: []const u8, writable_roots: []const []const u8) bool {
     if (writable_roots.len == 0) return true;
     if (std.mem.trim(u8, path, " \t\r\n").len == 0) return false;
-    const absolute = if (std.fs.path.isAbsolute(path)) path else std.fs.path.join(arena, &.{ writable_roots[0], path }) catch return false;
+    const absolute = if (std.fs.path.isAbsolute(path)) path else blk: {
+        const here = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch return false;
+        break :blk std.fs.path.join(arena, &.{ here, path }) catch return false;
+    };
     const abs_path = std.fs.path.resolve(arena, &.{absolute}) catch return false;
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
@@ -471,6 +476,43 @@ test "isPathWritable allows paths within writable roots and denies paths outside
     try std.testing.expect(!isPathWritable(io, arena, "  \t\r\n", &writable_roots));
     try std.testing.expect(!isPathWritable(io, arena, "", &writable_roots));
     try std.testing.expect(isPathWritable(io, arena, "/etc/passwd", &.{}));
+}
+
+test "isPathWritable judges a relative path from the directory it lands in" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+
+    var root_tmp = std.testing.tmpDir(.{});
+    defer root_tmp.cleanup();
+    var elsewhere_tmp = std.testing.tmpDir(.{});
+    defer elsewhere_tmp.cleanup();
+
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try root_tmp.dir.realPath(io, &buf)];
+    var buf2: [std.fs.max_path_bytes]u8 = undefined;
+    const elsewhere = buf2[0..try elsewhere_tmp.dir.realPath(io, &buf2)];
+
+    const orig = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch unreachable;
+    var orig_dir = std.Io.Dir.openDirAbsolute(io, orig, .{}) catch unreachable;
+    defer orig_dir.close(io);
+    defer std.process.setCurrentDir(io, orig_dir) catch {};
+    var ed = std.Io.Dir.openDirAbsolute(io, elsewhere, .{}) catch unreachable;
+    defer ed.close(io);
+    std.process.setCurrentDir(io, ed) catch unreachable;
+
+    // The roots were fixed at launch, when the working directory was the root
+    // itself; the run has since changed directory, as an ACP session does.
+    // A relative write lands here, outside every root, so the check must
+    // refuse it where it lands rather than beside the launch directory.
+    const roots = [_][]const u8{root};
+    try std.testing.expect(!isPathWritable(io, arena, "file.txt", &roots));
+
+    // A relative path that stays inside the landing directory's own root is
+    // still granted there.
+    const local_roots = [_][]const u8{ elsewhere, root };
+    try std.testing.expect(isPathWritable(io, arena, "file.txt", &local_roots));
 }
 
 test "a root keeps a backslash, which is a name byte and not a separator here" {

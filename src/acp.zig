@@ -118,8 +118,12 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
                     // only the `=` a `NAME=value` line could be split on: a
                     // name a child cannot read as one variable (`A B`, `$A`,
                     // a name past the bound) is refused here as invalid
-                    // params rather than handed to the child and lost.
+                    // params rather than handed to the child and lost. A NUL
+                    // in the value ends the string at execve, so the child
+                    // would run with a different environment than the params
+                    // named; refuse it here, where the caller answers.
                     if (!mcp.validEnvName(key)) return error.InvalidParams;
+                    if (std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidParams;
                     try env_list.append(allocator, .{ key, value });
                 }
             }
@@ -144,8 +148,10 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
                     // The same rules the config path holds a header to: the
                     // name is a token (no colon, space or control byte a
                     // header line could be split on), and the value holds no
-                    // control byte other than tab, which would end the line
-                    // the value rides on.
+                    // control byte other than tab, because the HTTP client
+                    // writes both verbatim onto the request line, where a
+                    // control byte would end the line the value rides on.
+                    // Hold the params to the same rule.
                     if (!mcp.validHeaderName(key)) return error.InvalidParams;
                     for (value) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return error.InvalidParams;
                     try headers.append(allocator, .{ key, value });
@@ -665,6 +671,7 @@ const params_corpus = [_][]const u8{
     "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"bogus\",\"name\":\"x\",\"url\":\"https://example.test\"}]}",
     "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"sse\",\"name\":\"x\",\"url\":\"https://example.test/mcp\"}]}",
     "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"X-Key:\",\"value\":\"v\"}]}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"X Key\",\"value\":\"v\"}]}]}",
     "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"X-Key\",\"value\":\"a\\r\\nb\"}]}]}",
     "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Basic abc\"},{\"name\":\"X-Api-Key\",\"value\":\"k\"}]}]}",
     "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"Accept\",\"value\":\"text/event-stream\"},{\"name\":\"X-Api-Key\",\"value\":\"k\"}]}]}",
@@ -742,6 +749,7 @@ fn fuzzParams(_: void, smith: *std.testing.Smith) !void {
                         try std.testing.expectEqualStrings(try stringField(pair, "name"), got[0]);
                         try std.testing.expectEqualStrings(try stringField(pair, "value"), got[1]);
                         try std.testing.expect(mcp.validEnvName(got[0]));
+                        try std.testing.expect(std.mem.indexOfScalar(u8, got[1], 0) == null);
                     }
                 },
                 .http, .sse => {
