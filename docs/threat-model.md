@@ -5,10 +5,13 @@ carries a file reference, so the next pass can re-verify it against the code rat
 against this document. Flags, environment variables and the config file are documented in
 [usage.md](usage.md).
 
-Documentation checked: 2026-11-13 against `0.24.0`
-([build.zig.zon](../build.zig.zon)). This pass checked the workflow, setup,
-sandbox, credential and ACP claims; it is not a penetration test or a complete
-security audit.
+Documentation checked: 2026-12-07 against `0.26.0`
+([build.zig.zon](../build.zig.zon)). This pass re-verified the deltas since
+`0.24.0`: ACP sessions now also connect the config's and enabled presets'
+servers (`sessionServers`, `src/main.zig:10937`), provider identities are
+configurable (`Impersonate.headers`, `src/config.zig:68`), and `setup`/`--repl`
+prompts show only on a terminal (`answer`, `src/setup.zig:40`; `replPrompt`,
+`src/main.zig:809`). It is not a penetration test or a complete security audit.
 
 Cite controls as pairs, `` `symbol`, `src/file.zig:line` ``, so `make check-refs`
 can verify their definitions. Bare citations can drift onto unrelated code and
@@ -67,7 +70,7 @@ the API key from the environment, command line or config file;
 | `microagent acp`, stdin JSON-RPC | client-selected directories, prompts, models and MCP servers; access carries operator authority (boundary 14) | `runAcp`, `src/main.zig:10289`; `acpReadFrame`, `src/main.zig:10835`; `parseNewSession`, `src/acp.zig:183`; `parsePrompt`, `src/acp.zig:227` |
 | `--repl`, and standard input with it | a second untrusted prompt channel, read a line at a time and kept in one conversation across the whole process, where an `argv` prompt is one prompt in one process | `replPrompt`, `src/main.zig:809`, called from the run loop in `runMain`, `src/main.zig:474`; line cap `max_repl_prompt_bytes`, `src/main.zig:795` |
 | `--ca-bundle <file>` | the PEM file whose certificates vouch for the provider and for GitHub | `net.caBundlePath`, `src/net.zig:161`; `loadCaBundle`, `src/net.zig:87`; applied via `caBundlePath`, `src/net.zig:161`, and `run`, `src/update.zig:662` |
-| `--config <file>`, `MICROAGENT_CONFIG`, `~/.microagent/config.toml` | the provider settings (`model`, `base_url`, `api_key`, the last a credential in the clear), the `headers` table added to every provider request, the ACP model list (`models`, `discover_models`), the `reasoning_effort` level and `system_prompt_extra` text, skill roots, `[[mcp]]` and `[tools.<name>]` tables, denied shell commands, and sandbox settings: what the prompt says, what the run starts or contacts, which tools it offers, what shell execution refuses, and filesystem confinement | `configSource`, `src/main.zig:3095`; `loadConfig`, `src/main.zig:2709`; `config.parse`, `src/config.zig:392`; cap `max_config_bytes`, `src/main.zig:194` (64 KB) |
+| `--config <file>`, `MICROAGENT_CONFIG`, `~/.microagent/config.toml` | the provider settings (`model`, `base_url`, `api_key`, the last a credential in the clear), the `headers` table added to every provider request and the `impersonate` preset that merges ahead of it, the ACP model list (`models`, `discover_models`), the `reasoning_effort` level and `system_prompt_extra` text, skill roots, `[[mcp]]` and `[tools.<name>]` tables, denied shell commands, and sandbox settings: what the prompt says, what the run starts or contacts, which tools it offers, what shell execution refuses, and filesystem confinement | `configSource`, `src/main.zig:3095`; `loadConfig`, `src/main.zig:2709`; `config.parse`, `src/config.zig:392`; cap `max_config_bytes`, `src/main.zig:194` (64 KB) |
 | `[[mcp]]` tables in that config | programs the run starts over stdio (`command`, `args`, and an `env` map copied onto the scrubbed environment the child would otherwise inherit, whose values are the second place in this file a secret is written in the clear after `api_key`), remote servers it sends POSTs to (`url`), and the tools they offer | `connect`, `src/mcp.zig:1726`; `spawnOne`, `src/mcp.zig:2039`; `handshake`, `src/mcp.zig:2124`; parsed in `serverKey`, `src/config.zig:742`; a config whose mode another account can read is named on stderr for either secret it holds, `holdsConfigSecret`, `src/main.zig:2807` |
 | An MCP server's own stderr | its diagnostics, written straight to the operator's terminal, with no escaping and no cap, unlike every other untrusted byte this program prints | `spawnOne`, `src/mcp.zig:2039`, at `src/mcp.zig:2079` |
 | The default config path, on a first run that finds nothing there | the commented template is written to `$HOME/.microagent/config.toml`, so the program creates a file the operator did not name; it is created exclusively at `0600` under a `0700` directory, so a second run racing the first keeps the first file, and it is synced before the run says it was written | `writeDefaultConfig`, `src/main.zig:3012`; called from `loadConfig`, `src/main.zig:2709`. A path somebody named with `--config` is never created for them |
@@ -102,7 +105,10 @@ the API key from the environment, command line or config file;
 
 There is no network listener, webhook or scheduled job. ACP uses JSON-RPC over stdin/stdout. microagent
 itself talks to the provider's base URL, GitHub and remote MCP endpoints. In ordinary
-CLI runs the config names the MCP endpoints; ACP clients supply their session's MCP servers. All four presets (web_search, context7, grep_app, deepwiki) are
+CLI runs the config names the MCP endpoints; an ACP session connects the config's
+`[[mcp]]` and enabled preset servers plus the client's, with a client server
+replacing a config server of the same name (`sessionServers`, `src/main.zig:10937`).
+All four presets (web_search, context7, grep_app, deepwiki) are
 off by default. `enabled = true` under `[tools.<name>]` offers that preset's tools and a call
 sends its arguments to the configured endpoint. Disabled presets receive no requests.
 An MCP server it starts is a separate program and
@@ -113,6 +119,10 @@ server is this binary's, and the sandbox does not confine it.
 Standard input serves three roles: setup answers, REPL prompts and ACP JSON-RPC.
 `setup` validates answers and hides the key at a terminal (boundary 12); this does
 not protect input from a wrapper or a process already controlling that terminal.
+Questions and prompts are shown only when stdin is a terminal
+(`interactive`, `src/setup.zig:168`; `interactive`, `src/main.zig:810`): a piped
+`setup` stdin still supplies answers and a piped REPL still reads prompts,
+but neither prints its prompts, help, or current values (`answer`, `src/setup.zig:40`).
 REPL lines append to the existing conversation and are limited to 64 KB; an
 oversized line ends the run rather than sending a partial prompt
 (`max_repl_prompt_bytes`, `src/main.zig:795`). ACP JSON-RPC carries more than
@@ -148,11 +158,26 @@ prompt text (boundary 14).
 4. **Agent → provider.** The key goes out in an `authorization` header (`authHeaders`, `src/main.zig:4080`) to whatever host `base_url` names, after the scheme check in
    `runMain`, `src/main.zig:474`, at `src/main.zig:685`. Beside it goes one `User-Agent`
    defaulting to the program and its version (`net.user_agent`, `src/net.zig:39`).
-   The config's `impersonate` preset and `headers` table can replace the provider identity
-   and add companion headers. Remote MCP servers and the release API use the default identity.
-   OpenCode also receives a random
-   `x-opencode-session` ID, reused for the conversation in this process and containing
-   no local identifiers (`endpoint`, `src/main.zig:4124`).
+   The config's `impersonate` preset (`none`, `opencode`, `claude-code`, `codex`,
+   `gemini-cli`; `Impersonate`, `src/config.zig:61`) and `headers` table can replace the
+   provider identity and add companion headers, merged by `Impersonate.headers`,
+   `src/config.zig:68` (an explicit header overrides the preset's of the same name).
+   The `headers` table itself cannot name a reserved header (`Authorization`,
+   `Content-Type`, `Accept`, `Content-Length`, `Transfer-Encoding`, `Host`,
+   `Connection`, `Accept-Encoding`, `x-opencode-session`; `reserved_provider_headers`,
+   `src/config.zig:1136`, enforced in `providerHeaders`, `src/config.zig:1145`),
+   duplicate a name in another case, or carry control bytes. The merge happens once
+   at run start and in `runAcp` (`src/main.zig:698`, `src/main.zig:10362`), so the
+   merged set also rides on the `GET <base_url>/models` discovery request
+   (`discoverModels`, `src/main.zig:2678`). A configured `User-Agent` (preset or
+   explicit) omits the default (`authHeaders`, `src/main.zig:4080`). Remote MCP
+   servers and the release API keep the default identity. A session ID is minted
+   when `impersonate` is `opencode`/`codex` or an OpenCode host is detected
+   (`isOpenCode`, `src/main.zig:4119`): `ses_` + 32 hex chars for opencode, 32 hex
+   otherwise, reused for the conversation in this process, containing no local
+   identifiers (`endpoint`, `src/main.zig:4124`). `opencode` also sends it as
+   `x-opencode-session-id`, `x-session-affinity` and `x-session-id`, `codex`
+   (off an OpenCode host) sends it only as `session_id`.
 5. **Model → filesystem and process.** `bash` runs `/bin/sh -c` with the model's string
    (`toolBash`, `src/tool.zig:1626`); `read`, `write`, `edit` and `multi_edit` take any path (`toolRead`, `src/tool.zig:2195`; `toolWrite`, `src/tool.zig:2391`; `toolEdit`, `src/tool.zig:2510`).
 6. **GitHub → host.** `update` downloads bytes and writes them over the running executable
@@ -168,8 +193,9 @@ prompt text (boundary 14).
    Validation point for ordinary CLI runs: the tables come from the config file named by `--config`, the variable
    or `$HOME/.microagent/config.toml`, and from nowhere in the tree (`configSource`, `src/main.zig:3095`). The children inherit the scrubbed environment, which lacks the
    provider key (`scrubSecrets`, `src/main.zig:2398`). Under `microagent acp` each session
-   starts the config's servers and the client's, with the same scrubbed environment
-   (`acpStartSession`, `src/main.zig:10961`). A server whose name or tool name
+   starts the config's servers and the client's (merged and de-duplicated by name,
+   client wins; `sessionServers`, `src/main.zig:10937`) with the same scrubbed
+   environment (`acpStartSession`, `src/main.zig:10961`). A server whose name or tool name
    cannot be spelled in a tool name is refused (`validName`, `src/mcp.zig:1669`). What a
    configured server does with its own authority is the operator's decision, as with a
    `bash` command they write.
@@ -227,8 +253,12 @@ prompt text (boundary 14).
     (`parseNewSession`, `src/acp.zig:183`; `acpStartSession`, `src/main.zig:10961`).
     Directory fields must be absolute; server arguments, environment entries and headers
     receive structural checks (`parseMcpServer`, `src/acp.zig:84`). Session startup rejects
-    SSE transport and connects the supplied stdio/HTTP servers through the MCP client.
-    Tools and those servers inherit the scrubbed environment, as in a terminal run.
+    SSE transport and connects the supplied stdio/HTTP servers through the MCP client,
+    merged with the config's `[[mcp]]` and enabled preset servers — a client server
+    replaces a config server of the same name (`sessionServers`, `src/main.zig:10937`).
+    Tools and those servers inherit the scrubbed environment, as in a terminal run:
+    `MICROAGENT_API_KEY`, `GITHUB_TOKEN` and each `api_key_env` variable are removed
+    before any session spawns a tool or a server (`src/main.zig:10374`).
     Treat access to ACP stdin as operator authority. The `auto` and `code` modes offer the same tool behavior and are not
     permission modes (`modesJson`, `src/acp.zig:317`).
 
@@ -244,7 +274,7 @@ Harbor one: the key crosses into a third-party container at startup, before the 
 | Provider API key | bills, model access, provider account | `argv`, the environment or the config file, then process memory; through the Harbor adapter, also the environment of every third-party task container (`api_key`, [microagent_agent.py:143](../integrations/harbor/microagent_agent.py), placed into the container environment at `:556`) |
 | `GITHUB_TOKEN` | releases API access, and repository scope beyond it | environment, then an `Authorization` header on `api.github.com` only (`bearerFor`, `src/update.zig:159`); absent from every tool subprocess (`secret_env_vars`, `src/main.zig:2371`) |
 | `api_key` in the config file | the same key, on disk and in the clear | read in `resolveKey`, `src/main.zig:2263`; the file is not a credentials path, so the `read` tool can open it: keep it out of a workspace the model is given; a config holding one whose group or other bits are set is named on stderr (`secretInReadableFile`, `src/main.zig:2771`). `setup` types it there: the wizard turns terminal echo off, prints the current value as `set; hidden`, and restores terminal settings on SIGINT/SIGTERM, so the key is not echoed, painted or captured the way an ordinary typed line is (`answer`, `src/setup.zig:40`); it then writes the file `0600` through the same atomic write as an editing tool (`run`, `src/setup.zig:164`) |
-| The config file itself | it decides the endpoint, the key, the system prompt, which programs the run starts and which tools it is offered | `--config`, `MICROAGENT_CONFIG` or `$HOME/.microagent/config.toml` (`configSource`, `src/main.zig:3095`), parsed at `config.parse`, `src/config.zig:392`; the trust root for config-supplied servers and boundary 12; ACP clients supply their own servers; neither a run nor `setup` automatically discovers a config in the working tree; an explicit path can still point there |
+| The config file itself | it decides the endpoint, the key, the system prompt, which programs the run starts and which tools it is offered | `--config`, `MICROAGENT_CONFIG` or `$HOME/.microagent/config.toml` (`configSource`, `src/main.zig:3095`), parsed at `config.parse`, `src/config.zig:392`; the trust root for config-supplied servers and boundary 12; an ACP session also connects these servers next to the client's (`sessionServers`, `src/main.zig:10937`); neither a run nor `setup` automatically discovers a config in the working tree; an explicit path can still point there |
 | A secret in an `[[mcp]]` `env` table | the server's own token, written in the clear beside a `command` the same file names | the config file, parsed in `serverKey`, `src/config.zig:742`, at `src/config.zig:724`; the value is copied onto the scrubbed environment the child inherits (`spawnOne`, `src/mcp.zig:2039`), so it is a secret on disk and never in the model's context. `chmod 600` is the same rule `api_key` is held to, and the file-mode note covers this one too: `holdsConfigSecret`, `src/main.zig:2807`, asks whether the config writes a secret anywhere rather than only at the top level, and the line names the server rather than the value (`configSecretName`, `src/main.zig:2834`). It is a note, not a refusal, and it stays silent on a mode it cannot read |
 | Source tree and everything in it | `.env`, keys, unreleased work | read by (`toolRead`, `src/tool.zig:2195`), credentials refused by `isCredentialPath`, `src/tool.zig:2058`, sent to the provider in the request body |
 | A remote MCP server's key | access to the operator's account at that service | the environment, named by `api_key_env`; copied once by (`withKeys`, `src/mcp.zig:1637`), sent in one request header, removed from every child's environment (`scrubSecrets`, `src/main.zig:2398`); never in the config file or a log line. An ACP-supplied server's key arrives inline from the client (boundary 9) |
@@ -564,7 +594,7 @@ needed separate verification against actual behavior.
 | A config file that really holds a secret and whose group or other bits are set is named on stderr with the file and the remedy; it is a note, not a refusal, and a mode that cannot be read stays silent. Three places the file writes a secret in the clear are asked: the provider `api_key`, an `[[mcp]]` `env` value, and a `headers` entry whose name contains `key`, `token`, `secret`, `auth`, `cookie` or `password` (`credentialHeader`, `src/main.zig:2821`). The line names the variable to leave the key to, the server whose environment holds the one, or the header, never the value itself | the provider key, or a server token, handed to every other account on a shared machine at the umask's default mode, with the run saying nothing, while the shipped config and docs tell the operator to `chmod 600` and nothing checked | `secretInReadableFile`, `src/main.zig:2771`; `holdsConfigSecret`, `src/main.zig:2807`; `configSecretName`, `src/main.zig:2834`; called from `loadConfig`, `src/main.zig:2709` |
 | The config template a first run writes is created exclusively at `0600` under a `0700` directory, and the file and then its directory are synced before the run says it was written; a file that cannot be written or flushed is named on stderr rather than left to be read back as the operator's own settings | the first run creating a group-readable config the operator goes on to put a key in, a truncated template read back as settings, and a template whose directory entry never reached disk | `writeDefaultConfig`, `src/main.zig:3012`; modes `default_config_mode`, `src/main.zig:3080` and `default_config_dir_mode`, `src/main.zig:3081`; called from `loadConfig`, `src/main.zig:2709` |
 | A session record is synced to disk before the run moves on, and the directory entry that names the log is synced after it; the run keeps appending when either flush fails. An installed binary, a first-run config template, and a `write`, `edit` or `multi_edit` are flushed before the rename that publishes them and the parent directory is synced after it, so the name is durable along with the bytes; a flush that fails before the rename leaves the destination exactly as it was | a monitor counting records that an unclean stop then took away, a `update` that reported success over a name with nothing behind it, a source file the tool reported written read back empty or missing, and a new file whose directory entry never reached disk | `write`, `src/session.zig:759`; `replaceBinary`, `src/update.zig:545`; `writeFileAtomic`, `src/tool.zig:2474`; `syncDir`, `src/net.zig:452` |
-| Requests default to `User-Agent: microagent/<version>`. Provider requests may use the configured `impersonate` preset or explicit `User-Agent` header | an access log unable to tell which client identity was configured | `net.user_agent`, `src/net.zig:39` |
+| Requests default to `User-Agent: microagent/<version>`. Provider requests may use the configured `impersonate` preset (`none`, `opencode`, `claude-code`, `codex`, `gemini-cli`) or an explicit `User-Agent` header; explicit wins over preset, preset wins over the default. The `headers` table cannot name `Authorization` or another reserved header (`providerHeaders`, `src/config.zig:1145`; `reserved_provider_headers`, `src/config.zig:1136`), and omitting the default `User-Agent` is what `authHeaders` does then (`src/main.zig:4080`) | an access log unable to tell which client identity was configured, or a configured `headers` entry silently replacing the credential | `net.user_agent`, `src/net.zig:39`; `headers`, `src/config.zig:68` |
 | A `[sandbox]` list naming writable roots while the sandbox is off is said on stderr | a caller reading the operator's stderr as a refusal when the confinement it configured is inert | `inertWritableMessage`, `src/main.zig:2863` |
 | Tool-call index cap and a saturating cast; rejected call arguments still spend the shared response byte allowance | a provider asking for billions of slots, a wrapped index on a 32-bit build, or excessive indices bypassing the response allowance | `max_tool_calls`, `src/stream.zig:10`; `applyCallDelta`, `src/stream.zig:511`; `clampToResponseCap`, `src/stream.zig:452` |
 | Per-turn cap on what a turn's tool results add to the conversation; every call still answers, with a marker past the cap | one response asking for 64 full-size results: a 1.5 MB request billed before the next turn compacts | `max_turn_tool_output`, `src/main.zig:117`; `carriedToolResult`, `src/main.zig:5104`; `finishTurn`, `src/main.zig:4991` |
@@ -832,7 +862,8 @@ Current evidence and reporting limits:
 
 ## Review history
 
-Earlier reviews covered `0.12.0`, `0.15.0` and `0.19.0` (last dated 2026-11-04).
+Earlier reviews covered `0.12.0`, `0.15.0` and `0.19.0` (last dated 2026-11-04);
+the 2026-12-07 pass against `0.26.0` is in the header.
 Their substantive findings remain in the controls, gaps and fixed classes above:
 
 - Repaired moved citations, qualified-symbol handling, wrapped references and bare
@@ -854,3 +885,10 @@ Their substantive findings remain in the controls, gaps and fixed classes above:
   stopping, credential pathspec failures and the uncapped write payload.
 - Recorded Harbor's provider-key exposure inside third-party task containers and
   manually checked adapter references, which the Zig citation gate cannot verify.
+- Re-verified against `0.26.0`: ACP sessions connect config and enabled-preset
+  servers beside the client's (`sessionServers`, `src/main.zig:10937`), config
+  credentials are scrubbed before ACP sessions spawn children
+  (`src/main.zig:10374`), `impersonate` presets merge with the `headers` table
+  without naming a reserved header (`Impersonate.headers`, `src/config.zig:68`;
+  `providerHeaders`, `src/config.zig:1145`), and `setup`/`--repl` prompts print
+  only on a terminal (`interactive`, `src/setup.zig:168`; `src/main.zig:810`).
