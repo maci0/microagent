@@ -2183,8 +2183,8 @@ const weekday_epoch_offset: u47 = 4;
 // name; the high end is the grammar's, worked out with the same civil-date
 // arithmetic `httpDateEpochSeconds` uses, so both halves of a round trip are
 // bounded by one rule rather than each naming its own.
-const first_http_date_seconds: i64 = 0;
-const last_http_date_seconds: i64 = daysFromCivil(10000, 1, 1) * std.time.s_per_day - 1;
+pub const first_http_date_seconds: i64 = 0;
+pub const last_http_date_seconds: i64 = daysFromCivil(10000, 1, 1) * std.time.s_per_day - 1;
 
 // The body a streamed response arrives as, and the shapes that break a reader
 // splitting it a line at a time. `std.testing.fuzz` runs this corpus through

@@ -553,7 +553,7 @@ pub fn str(v: ?std.json.Value) ?[]const u8 {
 pub fn countArg(v: ?std.json.Value) ?u64 {
     const value = v orelse return null;
     return switch (value) {
-        .integer => |n| if (n > 0) @intCast(n) else 0,
+        .integer => |n| if (n >= 0) @intCast(n) else 0,
         // NaN is no count, not a zero one: `lossyCast` answers 0 for it, and a
         // caller that defaults on null (a git limit) would take that 0 for a
         // count the model sent and clamp it to one line, where the count it
@@ -897,7 +897,13 @@ fn unescapeSafeText(gpa: std.mem.Allocator, quoted: []const u8) ![]u8 {
                 cp = cp * 16 + (std.fmt.charToDigit(d, 16) catch return error.MalformedEscape);
             }
             var buf: [4]u8 = undefined;
-            const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+            // A surrogate half (`\ud800`..`\udfff`) is four hex digits, so it
+            // parses above and is no character: `utf8Encode` refuses it, and
+            // so does this reader — the same refusal the `\x` arm gives a
+            // non-hex digit, rather than an unreachable that fires on input
+            // this function is only ever handed by a test round-trip that
+            // could spell one.
+            const n = std.unicode.utf8Encode(cp, &buf) catch return error.MalformedEscape;
             try out.appendSlice(gpa, buf[0..n]);
             i += 6;
             continue;

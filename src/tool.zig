@@ -1861,6 +1861,13 @@ const credential_globs: []const []const u8 = credential_glob_table[0..credential
 /// than this is cut at the count, and the cut is not marked in the result.
 const search_max_matches_per_file: usize = 200;
 
+/// The buffer `toolSearch` spells that count into, sized from the count rather
+/// than chosen beside it: the same sizing `session.max_session_suffix_bytes`
+/// uses, so raising the count past sixteen bytes of digits is a compile error
+/// (the buffer would be too small) rather than the `catch unreachable` on the
+/// `mem.print` firing at run time.
+const search_max_count_bytes = std.fmt.count("{d}", .{search_max_matches_per_file});
+
 /// The same names as git pathspec exclusions, built at compile time. `git` is
 /// handed a pathspec rather than a glob, so the leading `!` comes off and the
 /// rest is rewritten, and the result is the same on every call: formatting
@@ -2933,8 +2940,11 @@ fn toolSearch(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceilin
     // it, and that pair is what the globs and this test between them make true.
     if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .search, refused, false);
     const glob = chat.str(args.get("glob"));
-    var max_count: [16]u8 = undefined;
+    var max_count: [search_max_count_bytes]u8 = undefined;
     var argv: std.ArrayList([]const u8) = .empty;
+    // Sized by `search_max_count_bytes` from the count itself, so this print
+    // cannot fail for want of room: the buffer is exactly as wide as the
+    // decimal spelling, and a wider count is a compile error there.
     try argv.appendSlice(arena, &.{ "rg", "--line-number", "--no-heading", "--color", "never", "--max-count", std.mem.print(&max_count, "{d}", .{search_max_matches_per_file}) catch unreachable, "--glob-case-insensitive" });
     if (glob) |g| {
         try argv.appendSlice(arena, &.{ "--glob", g });

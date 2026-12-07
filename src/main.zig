@@ -8097,7 +8097,15 @@ test "a Retry-After that names no wait falls back to the backoff, not to zero" {
 /// agree with rather than one spelled the same way twice.
 fn retryAfterDateHead(buf: []u8, now: i64, seconds: i64) []const u8 {
     var date: [64]u8 = undefined;
-    const written = net.writeHttpDate(now + seconds, &date) catch unreachable;
+    // Saturating add, clamped to the range `writeHttpDate` names: a `now`
+    // a test hands in near the `i64` ceiling, or a `seconds` past the last
+    // four-digit year, would otherwise overflow the addition or land
+    // outside that range and fire the `catch unreachable` below on a value
+    // this helper is asked for. The callers pass `-5`, `0`, `30` and `3600`
+    // against a real clock reading, so the clamp never moves those; it only
+    // keeps the helper total on the inputs its signature admits.
+    const target = std.math.clamp(now +| seconds, net.first_http_date_seconds, net.last_http_date_seconds);
+    const written = net.writeHttpDate(target, &date) catch unreachable;
     return std.mem.print(buf, "HTTP/1.1 429 Too Many Requests\r\nretry-after: {s}\r\n\r\n", .{written}) catch unreachable;
 }
 
