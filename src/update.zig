@@ -193,7 +193,11 @@ fn checksumMatches(asset: []const u8, sidecar: []const u8, basename: []const u8)
 
 /// Errors: `MalformedRelease` for a body that is not a release object,
 /// `OutOfMemory` for the machine. Strings live in `arena`.
-fn parseRelease(arena: std.mem.Allocator, body: []const u8) !Release {
+fn parseRelease(arena: std.mem.Allocator, body_in: []const u8) !Release {
+    // The same BOM a provider can put ahead of its JSON: the release API's
+    // proxy can re-emit a body that way, and the parser refuses the mark, so a
+    // healthy release read as malformed. The mark is not content.
+    const body = chat.stripBom(body_in);
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedRelease,
@@ -1600,6 +1604,13 @@ test "update: a malformed body and a failed allocation are not the same error" {
     try std.testing.expectError(error.MalformedRelease, parseRelease(arena, "not json at all"));
     try std.testing.expectError(error.MalformedRelease, parseRelease(arena, "[]"));
     try std.testing.expectError(error.MalformedRelease, parseRelease(arena, "{\"tag_name\":\"v1\",\"html_url\":\"x\",\"assets\":3}"));
+    // A BOM ahead of the body is not content: the parser refuses the mark, so
+    // a healthy release re-emitted through one read as malformed. A lone
+    // surrogate is refused the same way, by the parser itself, rather than
+    // reaching a value this program or a provider has to re-encode.
+    const bommed = try std.mem.concat(arena, u8, &.{ chat.bom, "{\"tag_name\":\"v1\",\"html_url\":\"x\",\"assets\":[]}" });
+    try std.testing.expectEqualStrings("v1", (try parseRelease(arena, bommed)).tag);
+    try std.testing.expectError(error.MalformedRelease, parseRelease(arena, "{\"tag_name\":\"v\\ud8001\",\"html_url\":\"x\",\"assets\":[]}"));
 
     var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, parseRelease(failing.allocator(), "{\"tag_name\":\"v1\"}"));

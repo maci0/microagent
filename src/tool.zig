@@ -2396,8 +2396,23 @@ const shown_path_bytes = 255;
 /// is read on a terminal, and the path is the one field in it the other side
 /// chose, so the escaping is not optional here: the same path spelled back by
 /// the reader has to be the one the tool was asked for.
+///
+/// The cap is spent from the leaf: a path over it keeps its last component
+/// whole and drops the directories above it, under a `…/` marker, rather than
+/// keeping the head and naming a different file. The marker is a character
+/// `safeText` copies, never one it escapes, so the result stays valid UTF-8
+/// inside the same budget.
 fn shownPath(arena: std.mem.Allocator, path: []const u8) []const u8 {
-    return chat.safeText(arena, path, shown_path_bytes);
+    if (path.len <= shown_path_bytes) return chat.safeText(arena, path, shown_path_bytes);
+    const leaf = std.fs.path.basename(path);
+    if (leaf.len >= shown_path_bytes) return chat.safeText(arena, leaf, shown_path_bytes);
+    // The roomier bound first: the escaped leaf decides whether the marker
+    // fits, and a leaf of escapes longer than the budget names nothing anyway.
+    const shown_leaf = chat.safeText(arena, leaf, shown_path_bytes);
+    if (shown_leaf.len + 2 > shown_path_bytes) return shown_leaf;
+    const tail = path[path.len - leaf.len ..];
+    if (std.mem.eql(u8, tail, path)) return shown_leaf;
+    return arena.print("\u{2026}/{s}", .{shown_leaf}) catch shown_leaf;
 }
 
 fn toolWrite(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
@@ -8443,6 +8458,33 @@ test "todo refuses what is not a list of items with a text and a status" {
     }
     try many.appendSlice(arena, "]}");
     try std.testing.expectEqualStrings("error: 33 items; the most is 32", try dispatch(arena, "todo", many.items));
+}
+
+test "a shown path over the budget keeps its leaf whole" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // A leaf that fits the budget is named whole under a marker, with the
+    // directories above it dropped: a head cut named a different file, and
+    // the leaf is the part that identifies it.
+    const deep = try arena.alloc(u8, 400);
+    @memset(deep, 'd');
+    const path = try std.mem.concat(arena, u8, &.{ deep, "/leaf-\u{65e5}.zig" });
+    const shown = shownPath(arena, path);
+    try std.testing.expect(shown.len <= shown_path_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(shown));
+    try std.testing.expectEqualStrings("\u{2026}/leaf-\u{65e5}.zig", shown);
+
+    // A leaf longer than the budget alone is cut on a character boundary,
+    // with no marker to spend bytes on.
+    const long_leaf = try arena.print("/{s}", .{chat.repeat(300, "x")});
+    const shown_long = shownPath(arena, long_leaf);
+    try std.testing.expect(shown_long.len <= shown_path_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(shown_long));
+
+    // A path inside the budget is spelled as it was.
+    try std.testing.expectEqualStrings("/tmp/a.zig", shownPath(arena, "/tmp/a.zig"));
 }
 
 test "todo keeps a bounded, printable text for each item" {

@@ -422,7 +422,11 @@ pub const Server = struct {
     /// -- a hostile or broken server, and no ordinary answer -- is still walked,
     /// so the refusal is unchanged and still lands before the parse that would
     /// have recursed.
-    fn parseFrame(self: *Server, scratch: std.mem.Allocator, frame: []const u8) !std.json.Value {
+    fn parseFrame(self: *Server, scratch: std.mem.Allocator, frame_in: []const u8) !std.json.Value {
+        // A server that writes its frames through a BOM-emitting writer puts
+        // the mark ahead of the first reply only, and the JSON parser refuses
+        // it there, so the connection died on a healthy server's first answer.
+        const frame = chat.stripBom(frame_in);
         if (mayExceedFrameDepth(frame)) return self.refuseDeepFrame(frame, scratch);
         return std.json.parseFromSliceLeaky(std.json.Value, scratch, frame, .{});
     }
@@ -2342,11 +2346,17 @@ const tools_corpus = [_][]const u8{
     \\[],
     \\null,
     \\"",
-    \\{"tools":[{"name":"schema_far_too_large","inputSchema":{"type":"object","description":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]},
+    \\{"tools":[{"name":"schema_far_too_large","inputSchema":{"type":"object","description":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}]}
+    ,
 };
+const tools_corpus_bom = [_][]const u8{
+    chat.bom ++ "{\"tools\":[{\"name\":\"kept\"}]}",
+    "{\"tools\":[{\"name\":\"lone\\ud800name\"}]}",
+};
+const tools_corpus_all = tools_corpus ++ tools_corpus_bom;
 
 test "a fuzzed tools/list answer offers only tools the request can name and carry" {
-    try std.testing.fuzz({}, fuzzTools, .{ .corpus = &tools_corpus });
+    try std.testing.fuzz({}, fuzzTools, .{ .corpus = &tools_corpus_all });
 }
 
 /// A server's own list, read into the table every later turn sends. The

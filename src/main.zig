@@ -2702,7 +2702,11 @@ fn listsModel(ids: []const []const u8, id: []const u8) bool {
 /// `{"data":[{"id":"..."}, ...]}`, sorted. The answer is the provider's, so an
 /// entry without a valid id is dropped, a repeat is named once, and the count
 /// stops at `max_discovered_models`.
-fn parseModelIds(arena: std.mem.Allocator, body: []const u8) ![]const []const u8 {
+fn parseModelIds(arena: std.mem.Allocator, body_in: []const u8) ![]const []const u8 {
+    // A provider that writes its JSON through a BOM-emitting writer puts the
+    // mark ahead of the body, and the parser refuses it there, so discovery
+    // named every such provider's list invalid. The mark is not content.
+    const body = chat_mod.stripBom(body_in);
     var scanner = std.json.Scanner.initCompleteInput(arena, body);
     defer scanner.deinit();
     while (try scanner.next() != .end_of_document) {
@@ -2742,6 +2746,11 @@ test "a provider's model list is read for valid ids, once each, sorted" {
     try std.testing.expectEqualStrings("grok/grok-4.7", ids[1]);
     try std.testing.expectEqualStrings("nvidia/nemotron:free", ids[2]);
     try std.testing.expectEqual(@as(usize, 0), (try parseModelIds(arena, "{\"data\":[]}")).len);
+    // A BOM ahead of the body is not content, and a lone surrogate never
+    // reaches a list: the first is stripped, the second refused by the parser.
+    const bommed = try std.mem.concat(arena, u8, &.{ chat_mod.bom, "{\"data\":[{\"id\":\"a/b\"}]}" });
+    try std.testing.expectEqualStrings("a/b", (try parseModelIds(arena, bommed))[0]);
+    try std.testing.expectError(error.SyntaxError, parseModelIds(arena, "{\"data\":[{\"id\":\"a\\ud800b\"}]}"));
     for ([_][]const u8{ "[]", "{}", "{\"data\":{}}", "{\"data\":", "not json", "" }) |bad| {
         if (parseModelIds(arena, bad)) |_| {
             std.debug.print("accepted: {s}\n", .{bad});

@@ -1197,7 +1197,17 @@ const reserved_provider_headers = [_][]const u8{
 fn providerHeaders(arena: std.mem.Allocator, raw: []const u8) ?[]const [2][]const u8 {
     const pairs = inlineTableOf(arena, raw, mcp_mod.validHeaderName) orelse return null;
     for (pairs, 0..) |pair, i| {
-        for (pair[1]) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return null;
+        // A C0 control other than tab, DEL, and the C1 range: UTF-8 spells
+        // U+0080..U+009F as `C2 80..9F`, above every byte test here, and a
+        // terminal acts on U+009B (CSI) exactly as on ESC. A value carrying
+        // one reaches no wire safely, so the table is refused whole.
+        var at: usize = 0;
+        while (at < pair[1].len) {
+            const c = pair[1][at];
+            if ((c < 0x20 and c != '\t') or c == 0x7f) return null;
+            if (c == 0xc2 and at + 1 < pair[1].len and pair[1][at + 1] >= 0x80 and pair[1][at + 1] <= 0x9f) return null;
+            at += 1;
+        }
         for (reserved_provider_headers) |name| if (std.ascii.eqlIgnoreCase(pair[0], name)) return null;
         for (pairs[0..i]) |earlier| if (std.ascii.eqlIgnoreCase(pair[0], earlier[0])) return null;
     }
@@ -1442,6 +1452,7 @@ test "headers is an inline table of provider request headers" {
         // other than the two line endings. Both end a header line the same way,
         // and neither is the tab the rule exempts, so each refuses the table.
         "headers = { X = \"a\\u007fb\" }\n",
+        "headers = { X = \"a\\u009bb\" }\n",
         "headers = { X = \"a\\bb\" }\n",
         "headers = { Authorization = \"Bearer x\" }\n",
         "headers = { content-type = \"text/plain\" }\n",

@@ -572,6 +572,8 @@ const request_corpus = [_][]const u8{
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\",\"params\":{\"a\":[1,{\"b\":[]}]}}",
     "{\"jsonrpc\":\"2.0\",\"id\":-7,\"method\":\"session/set_mode\",\"params\":{\"modeId\":\"code\"}}",
     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"x\"}{\"jsonrpc\":\"2.0\"}",
+    "\u{feff}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}",
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"bad\\ud800method\"}",
 };
 
 test "a fuzzed client frame is a request only when its envelope says so" {
@@ -599,7 +601,7 @@ fn fuzzRequest(_: void, smith: *std.testing.Smith) !void {
     // bytes has to name the same request. The two readings share no scanner:
     // `parseRequest` walks the document once for depth and once to build the
     // value, and this walks the object the second build returned.
-    const again = try std.json.parseFromSliceLeaky(std.json.Value, arena, frame, .{});
+    const again = try std.json.parseFromSliceLeaky(std.json.Value, arena, chat.stripBom(frame), .{});
     const object = switch (again) {
         .object => |o| o,
         else => return error.TestUnexpectedResult,
@@ -967,7 +969,12 @@ test "ACP model option lists every configured model with the current one selecte
     }
 }
 
-pub fn parseRequest(allocator: std.mem.Allocator, frame: []const u8) !Request {
+pub fn parseRequest(allocator: std.mem.Allocator, frame_in: []const u8) !Request {
+    // A client that writes its frames through a BOM-emitting writer puts the
+    // mark ahead of the first frame only: the JSON parser refuses it there, so
+    // the session died on its first message. It is not JSON whitespace, but it
+    // is not content either, and a mark mid-stream stays an error.
+    const frame = chat.stripBom(frame_in);
     var scanner = std.json.Scanner.initCompleteInput(allocator, frame);
     defer scanner.deinit();
     while (try scanner.next() != .end_of_document) {

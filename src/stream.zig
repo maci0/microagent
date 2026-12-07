@@ -618,7 +618,12 @@ pub fn applyFrame(
     // this is a speedup and not a narrowing of what is accepted.
     if (try applyDeclared(scratch, gpa, payload, result, calls, out_buf, unparsable)) return;
 
-    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, payload, .{}) catch |err| switch (err) {
+    // A provider that writes its stream through a BOM-emitting writer puts the
+    // mark ahead of the first frame, and the parser refuses it there, so the
+    // first chunk read as unparsable and its text was lost. The mark is not
+    // content; one mid-stream stays unparsable, as it should.
+    const clean_payload = chat_mod.stripBom(payload);
+    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, clean_payload, .{}) catch |err| switch (err) {
         // Counted as unreadable only when it really was: a frame that would not
         // parse is the provider's, and an allocation that failed is this
         // machine's, and telling the operator to look at the provider for the
@@ -752,6 +757,19 @@ test "tool call fragments merge by index across frames" {
     try std.testing.expectEqualStrings("call_1", sink.calls.items[0].id);
     try std.testing.expectEqualStrings("read", sink.calls.items[0].name);
     try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", sink.calls.items[0].args.items);
+
+    // A BOM ahead of the first frame is not content, and the frame still
+    // reads: a provider writing through a BOM-emitting writer otherwise lost
+    // its first chunk to the unparsable count.
+    var bom_sink = FrameSink.init(std.testing.allocator);
+    defer bom_sink.deinit();
+    try bom_sink.feed("\u{feff}" ++ frames[0]);
+    try std.testing.expectEqual(@as(usize, 1), bom_sink.calls.items.len);
+    // And a lone surrogate reads as unparsable rather than reaching text the
+    // run re-encodes: the parser refuses it and the count carries it.
+    const unparsable_before = bom_sink.unparsable;
+    try bom_sink.feed("{\"choices\":[{\"delta\":{\"content\":\"bad\\ud800text\"}}]}");
+    try std.testing.expect(bom_sink.unparsable > unparsable_before);
 }
 
 // A frame can empty a field an earlier frame filled: a provider that sends a
