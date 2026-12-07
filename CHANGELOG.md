@@ -14,6 +14,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- A config path named by `--config` or `MICROAGENT_CONFIG` that cannot be
+  read (missing, a directory, over the 64 KB cap) now stops the run before
+  any request with exit 2 instead of silently running on the built-in
+  defaults; an unreadable file at the default path is still only named on
+  stderr.
+- `microagent update` names a `GITHUB_TOKEN` holding a control character on
+  stderr and fetches anonymously, instead of dropping the token in silence.
+
 ## [0.26.0] - 2026-12-02
 
 ### Added

@@ -436,8 +436,11 @@ value that came out of `MICROAGENT_CONFIG` never went through one, so microagent
 A missing file means the defaults, and a run that finds nothing at the default path writes the
 commented template there (mode 600, under `~/.microagent` at mode 700) and names the path on
 stderr, so the next edit has a file to make. A path named by `--config` or `MICROAGENT_CONFIG` is
-never created, and a file that is already there is never touched. A file that cannot be read, is a
-directory, or is over the 64 KB cap is named on stderr and the run continues on the defaults. A
+never created, and a file that is already there is never touched. A file at the default path that
+cannot be read, is a directory, or is over the 64 KB cap is named on stderr and the run continues on
+the defaults; a path named by `--config` or `MICROAGENT_CONFIG` that cannot be read stops the run
+before any request (exit 2), because the settings it names -- provider, sandbox, tools -- would
+otherwise be dropped in silence for the built-in defaults. A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
@@ -1204,7 +1207,9 @@ architecture that links no C library (`musl` in the name is only the target trip
 glibc and musl hosts alike and a `-gnu` build updates to it. The download is checked
 against its sidecar, and the running binary is replaced atomically (following a symlink to the real
 file) only when the digest matches. A mismatch, a missing asset, or a release page that is not a
-GitHub https URL leaves the binary untouched. `GITHUB_TOKEN` lifts the anonymous API rate limit.
+GitHub https URL leaves the binary untouched. `GITHUB_TOKEN` lifts the anonymous API rate limit; one
+holding a control character cannot go in a header, so it is named on stderr and the release is
+fetched anonymously rather than with the token dropped in silence.
 A download that fails the way a later one could answer differently is attempted up to three times:
 a `408`, `425`, `429`, any `5xx`, or a connection that dies before the answer. A `409` is not
 retried. `Retry-After` is honored up to 30 s; without it, the request uses the agent run's backoff

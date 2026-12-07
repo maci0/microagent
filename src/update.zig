@@ -137,22 +137,35 @@ fn trustedGithubUrl(url: []const u8) bool {
     return hostTrusted(host);
 }
 
-/// The `GITHUB_TOKEN` as a bearer value, or null when unset or blank. Lives in
-/// the run arena.
+/// Where the `GITHUB_TOKEN` stands for this run: usable as a bearer, absent
+/// (unset or blank, which is an anonymous request by design), or set but
+/// unusable. Lives in the run arena when it carries the bearer.
+const GithubBearer = union(enum) {
+    bearer: []const u8,
+    absent,
+    /// Set, not blank, and holding a control character that cannot go in an
+    /// `Authorization` line. Named on stderr by the caller, never silently
+    /// folded into `absent`: a token the operator exported believing it
+    /// lifts the anonymous rate limit, dropped without a line, arrives only
+    /// as that rate-limit refusal.
+    malformed,
+};
+
+/// The `GITHUB_TOKEN` read the way `GithubBearer` describes it.
 ///
 /// The outer error is the allocation the header is built with. It is not
-/// folded into the null: a token that is simply absent is an anonymous
+/// folded into `absent`: a token that is simply absent is an anonymous
 /// request, and one that was set and could not be copied is the same
 /// anonymous request with nothing on stderr, which arrives as the rate-limit
 /// refusal the token was there to avoid.
-fn githubBearer(arena: std.mem.Allocator, env: *std.process.Environ.Map) (std.mem.Allocator.Error!?[]const u8) {
-    const tok = std.mem.trim(u8, env.get("GITHUB_TOKEN") orelse return null, net.env_surrounding);
-    if (tok.len == 0) return null;
+fn githubBearer(arena: std.mem.Allocator, env: *std.process.Environ.Map) (std.mem.Allocator.Error!GithubBearer) {
+    const tok = std.mem.trim(u8, env.get("GITHUB_TOKEN") orelse return .absent, net.env_surrounding);
+    if (tok.len == 0) return .absent;
     // The token rides in an `Authorization` line, so a byte below 0x20 ends
     // that line and the rest of the value is a header of the environment's own
     // making. The API key and the MCP key are both held to this rule.
-    if (net.hasHeaderControlBytes(tok)) return null;
-    return try arena.print("Bearer {s}", .{tok});
+    if (net.hasHeaderControlBytes(tok)) return .malformed;
+    return .{ .bearer = try arena.print("Bearer {s}", .{tok}) };
 }
 
 /// The bearer only for api.github.com; the public asset hosts never see it.
@@ -696,8 +709,15 @@ pub fn run(
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
     net.loadCaBundle(&client, io, gpa, net.caBundlePath(env), arena);
-    const bearer = githubBearer(arena, env) catch
-        return fail(io, "the GITHUB_TOKEN could not be held for the request; the release is fetched anonymously", .{});
+    const bearer = switch (githubBearer(arena, env) catch
+        return fail(io, "the GITHUB_TOKEN could not be held for the request; the release is fetched anonymously", .{})) {
+        .bearer => |b| b,
+        .absent => null,
+        .malformed => blk: {
+            say(io, "microagent update: GITHUB_TOKEN holds a control character that cannot go in a header; the release is fetched anonymously", .{});
+            break :blk null;
+        },
+    };
 
     const body = fetch(io, &client, arena, "the latest release of " ++ default_repo, release_api_url, bearer, max_api_bytes) orelse return 1;
     const rel = parseRelease(arena, body) catch |err|
@@ -1372,11 +1392,16 @@ test "update: the GitHub token is trimmed, and an empty one is no token" {
     defer state.deinit();
     const arena = state.allocator();
 
-    try std.testing.expect(try githubBearer(arena, &env) == null);
+    try std.testing.expect((try githubBearer(arena, &env)) == .absent);
     try env.put("GITHUB_TOKEN", "ghp_abc123\n");
-    try std.testing.expectEqualStrings("Bearer ghp_abc123", (try githubBearer(arena, &env)).?);
+    try std.testing.expectEqualStrings("Bearer ghp_abc123", (try githubBearer(arena, &env)).bearer);
     try env.put("GITHUB_TOKEN", "  ");
-    try std.testing.expect(try githubBearer(arena, &env) == null);
+    try std.testing.expect((try githubBearer(arena, &env)) == .absent);
+    // Set and not blank, but a control character inside it cannot go in an
+    // Authorization line: malformed, not absent, so the caller names it on
+    // stderr instead of fetching anonymously in silence.
+    try env.put("GITHUB_TOKEN", "ghp_a\r\nInjected: x");
+    try std.testing.expect((try githubBearer(arena, &env)) == .malformed);
 }
 
 test "update: only the releases API carries the GitHub token" {

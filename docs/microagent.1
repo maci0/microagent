@@ -142,6 +142,9 @@ Environment
 .BR MICROAGENT_CONFIG ,
 default
 .IR ~/.microagent/config.toml .
+A path named by flag or environment that cannot be read stops the run before
+any request; an unreadable file at the default path is named on stderr and
+the built-in defaults apply.
 .TP
 .BI \-\-ca\-bundle " file"
 PEM file to trust instead of the system store. Environment
@@ -266,7 +269,8 @@ changed, path);
 is false when nothing was installed.
 .B GITHUB_TOKEN
 is a bearer for api.github.com only, past the anonymous rate limit; the public
-asset hosts never see it.
+asset hosts never see it. One holding a control character is named on stderr
+and the release is fetched anonymously.
 .B MICROAGENT_CA_BUNDLE
 and
 .B SSL_CERT_FILE

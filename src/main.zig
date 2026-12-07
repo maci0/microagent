@@ -284,7 +284,8 @@ const Options = struct {
     /// $HOME/.microagent/sessions; an empty value writes nothing.
     session_dir: []const u8 = "",
     /// Config file to read. Set by --config or MICROAGENT_CONFIG, else
-    /// $HOME/.microagent/config.toml. A missing file is not an error.
+    /// $HOME/.microagent/config.toml. A missing file at the default path is
+    /// not an error; a path somebody named that cannot be read stops the run.
     config: []const u8 = "",
     /// The skills this run found, discovered once before the first request:
     /// the listing in the system prompt and the `skill` tool's schema entry
@@ -640,6 +641,7 @@ fn runMain(init: std.process.Init) !u8 {
     // one of the sources they are resolved from.
     const arena = init.arena.allocator();
     const loaded = loadConfig(io, init, arena, opts.config);
+    if (namedConfigError(loaded)) |msg| return configError(io, "{s}", .{msg});
     if (toolConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
     // The file is the weakest of the three sources, so it answers only where
     // neither the flag nor a variable did.
@@ -2435,6 +2437,10 @@ const LoadedConfig = struct {
     /// Sandbox settings to confine filesystem writes.
     sandbox: config_mod.Sandbox,
     source: ?[]const u8,
+    /// The message saying why the config file could not be read, set only
+    /// for a path somebody named. A run that named its file stops on this
+    /// rather than silently running on the built-in defaults.
+    read_error: ?[]const u8 = null,
 };
 
 /// The subset of a parsed config this struct carries, tagged with the file it
@@ -2459,6 +2465,7 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .tool_problem = parsed.tool_problem,
         .sandbox = parsed.sandbox,
         .source = source,
+        .read_error = null,
     };
 }
 
@@ -2702,10 +2709,15 @@ fn discoverModels(io: Io, client: *std.http.Client, arena: std.mem.Allocator, op
 }
 
 /// Everything the config file said, from the TOML named by --config,
-/// MICROAGENT_CONFIG or `$HOME/.microagent/config.toml`. A missing file, an unreadable one, or a line the
-/// reader could not use costs the run nothing: everything that was understood
-/// still applies. The source is the file that was looked for, readable or not,
-/// because the question the trace answers is which one was consulted.
+/// MICROAGENT_CONFIG or `$HOME/.microagent/config.toml`. A line the reader
+/// could not use costs the run nothing: everything that was understood still
+/// applies. A file that cannot be read is the same at the default path, where
+/// absence is a first run, and reported through `read_error` at a path
+/// somebody named, where running on the built-in defaults would silently drop
+/// the provider, sandbox and tool settings the operator asked for: the callers
+/// stop the run before any request instead. The source is the file that was
+/// looked for, readable or not, because the question the trace answers is
+/// which one was consulted.
 fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: []const u8) LoadedConfig {
     const source = configSource(init.environ_map, arena, config);
     // Both a path and a key out of this file are quoted through `safeText`
@@ -2716,6 +2728,7 @@ fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: 
     // diagnostic is the third.
     // No file is the same as an empty one: built-ins on, remote presets off.
     var parsed = config_mod.parse(arena, "");
+    var read_error: ?[]const u8 = null;
     if (source.path) |p| {
         // `readFileAlloc` refuses the moment the limit is reached, so a file of
         // exactly `max_config_bytes` was reported over the cap it fits, and the
@@ -2728,7 +2741,9 @@ fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: 
             // is never created for them, and a file that is there is never
             // touched.
             if (err == error.FileNotFound and !source.named) _ = writeDefaultConfig(io, arena, source);
-            if (configReadWorthReporting(source.named, err))
+            if (source.named) {
+                read_error = arena.print("config {s}: {s}; the file named for this run could not be read, so it is not started on the built-in defaults (fix the path or its permissions, or name no file to use the defaults)", .{ configPathText(arena, source), @errorName(err) }) catch "config could not be read; the run was not started on the built-in defaults";
+            } else if (configReadWorthReporting(source.named, err))
                 net.note(io, arena, "microagent: config {s}: {s}; using the built-in defaults\n", .{ configPathText(arena, source), @errorName(err) });
             break :blk null;
         };
@@ -2737,7 +2752,18 @@ fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: 
     if (parsed.problem) |problem| reportConfigProblem(io, arena, source, problem);
     if (inertWritableMessage(arena, source, parsed.sandbox)) |msg| net.note(io, arena, "{s}", .{msg});
     if (secretInReadableFile(io, arena, source, &parsed)) |msg| net.note(io, arena, "{s}", .{msg});
-    return fromConfig(parsed, source.path);
+    var loaded = fromConfig(parsed, source.path);
+    loaded.read_error = read_error;
+    return loaded;
+}
+
+/// Stops the run when the config file it named cannot be read. Null when the
+/// file was read, or when nobody named a path: a missing file at the default
+/// path is a first run, and an unreadable one there is already named on
+/// stderr by `loadConfig` with the defaults it runs on. Shared by the
+/// terminal and ACP entry points so both refuse the same silent fallback.
+fn namedConfigError(loaded: LoadedConfig) ?[]const u8 {
+    return loaded.read_error;
 }
 
 /// The line for a config file holding a secret that any other account on the
@@ -8300,6 +8326,36 @@ test "a config that cannot be read is reported, a missing one is not" {
     try std.testing.expect(configReadWorthReporting(false, error.StreamTooLong));
 }
 
+test "a named config that cannot be read stops the run, a read one does not" {
+    // The named case is loadConfig's read_error: the message, escaped the
+    // way configPathText escapes every path this program prints. A config
+    // that was read, or the default path's first run, carries none.
+    const refused: LoadedConfig = .{
+        .system_prompt_extra = "",
+        .agents_files = null,
+        .model = "",
+        .models = &.{},
+        .discover_models = false,
+        .base_url = "",
+        .api_key = "",
+        .reasoning_effort = "",
+        .headers = &.{},
+        .impersonate = .none,
+        .skills = null,
+        .mcp = &.{},
+        .deny_commands = &.{},
+        .disabled_tools = .empty,
+        .tool_problem = null,
+        .sandbox = .{},
+        .source = "/nope.toml",
+        .read_error = "config /nope.toml: FileNotFound; the file named for this run could not be read",
+    };
+    try std.testing.expectEqualStrings(refused.read_error.?, namedConfigError(refused).?);
+    var read: LoadedConfig = refused;
+    read.read_error = null;
+    try std.testing.expect(namedConfigError(read) == null);
+}
+
 test "a writable list the sandbox is not enforcing is said out loud" {
     // The keys are separate, so a file that names roots and leaves `enabled`
     // at its default confines nothing. The run is otherwise indistinguishable
@@ -10328,6 +10384,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     if (env_problem) |problem| reportEnvProblem(io, arena, problem, opts.from_flag, &err_buf);
 
     const loaded = loadConfig(io, init, arena, opts.config);
+    if (namedConfigError(loaded)) |msg| return configError(io, "{s}", .{msg});
     if (toolConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
     try applyModels(io, arena, &opts, opts.from_flag.contains(.model) or env_model != null, loaded);
     if (opts.reasoning_effort == null and loaded.reasoning_effort.len != 0) {
