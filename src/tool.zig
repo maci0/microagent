@@ -2201,16 +2201,23 @@ fn toolRead(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const
     const path = chat.str(args.get("path")) orelse return "error: missing path";
     if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .read, refused, false);
     if (blockingPathAt(io, arena, path)) |refused| return refused;
+    // A leading BOM is not text the model can quote back: shown, it is an
+    // invisible character ahead of the first line, and an `old_string`
+    // copied from what was shown either carries a character no editor
+    // display ever showed or starts one line late. Stripped from the shown
+    // copy only, on both the whole-file and ranged paths: the file keeps
+    // its bytes, and an edit whose text starts at the first character
+    // still matches them, BOM and all, as a substring.
     if (!args.contains("offset") and !args.contains("limit"))
-        return std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_read_bytes)) catch |err|
-            return readFailed(arena, path, err);
+        return chat.stripBom(std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_read_bytes)) catch |err|
+            return readFailed(arena, path, err));
 
     // Both counts are ceilings, so zero is one line rather than no lines, for
     // the reason `lineCount` gives. An offset past the end of the file is a
     // count too, and the cap the cast can reach is a line no file here has.
     const offset: usize = lineCount(args.get("offset"), 1);
     const limit: usize = lineCount(args.get("limit"), std.math.maxInt(usize));
-    return readLines(io, arena, path, offset, limit);
+    return chat.stripBom(try readLines(io, arena, path, offset, limit));
 }
 
 /// What a `read` says when the file is not there, is a directory, or cannot be
@@ -3667,6 +3674,28 @@ test "a ranged read returns the same lines the whole-file read used to return" {
         try args.put(arena, "path", .{ .string = path });
         try std.testing.expectEqualStrings(f.text, try toolRead(std.testing.io, arena, args));
     }
+}
+
+test "a read shows the file without its byte order mark" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "bom.txt", .data = "\u{feff}first\nsecond\n" });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    const path = try std.fs.path.join(arena, &.{ dir_path, "bom.txt" });
+
+    var args: std.json.ObjectMap = .empty;
+    try args.put(arena, "path", .{ .string = path });
+    try std.testing.expectEqualStrings("first\nsecond\n", try toolRead(std.testing.io, arena, args));
+    try args.put(arena, "offset", .{ .integer = 1 });
+    try args.put(arena, "limit", .{ .integer = 1 });
+    try std.testing.expectEqualStrings("first\n", try toolRead(std.testing.io, arena, args));
+    // A window past the first line never held the mark, and loses nothing.
+    try args.put(arena, "offset", .{ .integer = 2 });
+    try std.testing.expectEqualStrings("second\n", try toolRead(std.testing.io, arena, args));
 }
 
 test "a read of a file that is not there says the same whether or not it is a range" {
