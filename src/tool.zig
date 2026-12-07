@@ -1431,7 +1431,7 @@ fn globsIntersect(pattern: []const u8, glob: []const u8) bool {
             else if (pc == '*')
                 next[j] or cur[j + 1]
             else if (pc == '?' or glob[j] == '?')
-                true
+                next[j + 1]
             else
                 std.ascii.toLower(pc) == std.ascii.toLower(glob[j]) and next[j + 1];
             if (j == 0) break;
@@ -4398,6 +4398,28 @@ test "a bash timeout that is no number is the default, not no time at all" {
     try std.testing.expectEqual(@as(u64, 60_000), bashTimeoutMs(requestedTimeoutMs(.{ .float = 60_000.5 }), null));
     try std.testing.expectEqual(@as(u64, 60_000), bashTimeoutMs(requestedTimeoutMs(.{ .number_string = "60000" }), null));
     try std.testing.expectEqual(@as(u64, 60_000), bashTimeoutMs(requestedTimeoutMs(.{ .string = "60000" }), null));
+}
+
+test "a glob that cannot reach a credential is not refused for its length alone" {
+    // `?` matches exactly one character, so `???` (three characters) can
+    // never spell `.env` (four), and `a?` can never spell a credential name
+    // it is shorter than. The intersection used to answer true for every
+    // `?`, so any `?`-glob word of the right shape was refused whatever it
+    // could expand to: `cat ???` and `ls ?.zig` were turned down as
+    // credentials they cannot name.
+    try std.testing.expect(!globsIntersect("???", ".env*"));
+    try std.testing.expect(!globsIntersect("a?", "*.env"));
+    try std.testing.expect(!globsIntersect("?", "id_rsa"));
+    // The `?` still does its work where the lengths line up: it stands for
+    // the one character it matches, so these intersect.
+    try std.testing.expect(globsIntersect("????", ".env*"));
+    try std.testing.expect(globsIntersect("id_rs?", "id_rsa"));
+    try std.testing.expect(globsIntersect("?d_rsa", "id_rsa"));
+    // Through the walk the model hits: a three-character glob cannot name
+    // a four-character `.env`, and a plain `?` word is not a credential.
+    try std.testing.expect(credentialInCommand("cat ???") == null);
+    try std.testing.expect(credentialInCommand("ls ?.zig") == null);
+    try std.testing.expectEqualStrings("????.env", credentialInCommand("cat ????.env").?);
 }
 
 test "a read count that is no number reads the file rather than nothing" {
