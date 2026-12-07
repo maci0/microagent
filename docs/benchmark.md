@@ -6,7 +6,7 @@ dominates wall time in any loop, so the harness numbers are the ones worth compa
 
 Machine: x86_64 Linux (the streaming profile names its CPU, an AMD Ryzen 9 9950X). The memory,
 binary-size, startup and streaming figures were built with Zig 0.16.0, before the tree required Zig
-0.17.0 (`minimum_zig_version` in `build.zig.zon`, from v0.17.0); each is dated in its section and
+0.17.1 (`minimum_zig_version` in `build.zig.zon`); each is dated in its section and
 none is re-measured here. Each section names the script, test or tool its numbers came from. The
 startup table is `perf stat` and the memory figures are `bench/maxrss.py`; the one-request and task
 numbers come from `bench/overhead.sh` and `bench/run.sh` as committed. Those scripts also run on

@@ -174,7 +174,7 @@ help:
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
 	  'fmt-check             what check runs over the same files, without rewriting' \
 	  'check                 preflight, zig-version, check-unreleased, check-changelog-history, check-readme, check-help, check-man, fmt-check, the linters, the tests, an optimized build' \
-	  'lint                  the version and lock checks, the release inventory, then shellcheck, ruff and yamllint' \
+	  'lint                  the version and lock checks, the release inventory, shellcheck, ruff, yamllint, Markdown and citation checks' \
 	  'lint-shell            shellcheck over every tracked .sh file, and refuse a directive that silences nothing' \
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
 	  'lint-python           ruff check and ruff format --check over every tracked .py file' \
@@ -182,7 +182,7 @@ help:
 	  'lint-md               the Markdown checks over every tracked .md file, which no other linter reads' \
 	  'check-refs            every src/path:line citation in a .md file names the line its symbol is on, and a bare one names a line with code on it' \
 	  'check-refs FIX=1      rewrite each stale citation to the line its symbol is on' \
-	  'lint-versions         check ruff and yamllint against the versions the gate runs, and that lint-requirements.in names the same' \
+	  'lint-versions         check shellcheck, ruff and yamllint against the versions the gate runs, and that the manifests name the same' \
 	  'lint-versions-selftest check lint-versions refuses each drift it exists to catch, restoring the tree' \
 	  'lint-lock             check each manifest pins exactly, and each lock carries those pins, a hash each, and nothing else' \
 	  'check-sbom            run the release inventory over stand-in assets and check what a scanner reads' \
@@ -215,7 +215,7 @@ help:
 	  'check-checksums      every asset in dist/ has a sidecar naming its own digest' \
 	  'sha256-of FILE=<path> the sha256 of one file, through the command checksums wrote with' \
 	  'required-zig-version  the zig version build.zig.zon declares' \
-	  'clean                 remove zig-out, .zig-cache, dist and the Harbor musl binary'
+	  'clean                 remove zig-out, .zig-cache, dist, cross-build outputs and the Harbor musl binary'
 
 # The version build.zig.zon declares. ci.yml and release.yml both refuse a
 # release whose tag and whose binary disagree, and both read it through here so
