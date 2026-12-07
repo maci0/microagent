@@ -518,7 +518,8 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
         "import os,pathlib,sys\n"
         "count = 20000 if 'All 2' in pathlib.Path(sys.argv[-1]).read_text() else 10000\n"
         "if count == 20000 and os.environ.get('LOW_COUNT'): count = 9999\n"
-        "print(f'{count} instructions', file=sys.stderr)\n"
+        "extra = ' (50.00%)' if os.environ.get('SCALED') else ''\n"
+        "print(f'{count} instructions{extra}', file=sys.stderr)\n"
         "sys.exit(int(os.environ.get('PERF_EXIT', '0')))\n",
     )
     env.update(ZIG=str(commands / "zig"), RUNS="2", TOLERANCE="10")
@@ -538,14 +539,94 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
     expect(result.returncode == 0, result)
     result = run(instructions, "--check", env=env, LOW_COUNT="1")
     expect(result.returncode == 2, result)
+    # A multiplexed counter prints its count scaled and a percentage beside
+    # it. Reading the scaled number as the count understates every row by
+    # the share the machine did not give the counter, so a regression fits
+    # inside the band and the gate passes it. Refused, like a missing count.
+    result = run(instructions, env=env, SCALED="1")
+    expect(result.returncode == 2 and "scaled" in result.stderr, result)
     baseline = fixture / "bench/instructions.baseline"
     original_baseline = baseline.read_bytes()
     try:
         baseline.unlink()
         result = run(instructions, "--check", env=env)
         expect(result.returncode == 2, result)
+        # A baseline naming fewer rows than the script measures is refused at
+        # the lookup for the missing row; one naming a row nothing measures
+        # passes every lookup and would check the band over a smaller set
+        # than the baseline records. The two sets must be the same set.
+        baseline.write_text(original_baseline.decode() + "a row nothing measures\t123\n")
+        result = run(instructions, "--check", env=env, TOLERANCE=str(sys.maxsize))
+        expect(result.returncode == 2 and "different rows" in result.stderr, result)
+        baseline.write_text(original_baseline.decode().replace("stream content frame\t4065\n", ""))
+        result = run(instructions, "--check", env=env, TOLERANCE=str(sys.maxsize))
+        expect(result.returncode == 2, result)
     finally:
         baseline.write_bytes(original_baseline)
+    check_summarize(directory)
+
+
+def check_summarize(directory: Path) -> None:
+    """A harbor job holding fewer trials than it was asked to run is refused.
+
+    A trial harbor never wrote leaves no trial directory, so a summary over
+    the directories present cannot see the absence: it prints a mean over
+    the one trial that ran and the job reads as a score over the sample.
+    The expected count is the caller's (`bench/harbor.sh` counts its task
+    list), and a job short of it is not a measurement of the sample.
+    """
+    job = directory / "harbor-job"
+    trial = job / "trial-a"
+    trial.mkdir(parents=True)
+    stats = {"n_completed_trials": 1, "n_errored_trials": 0, "n_input_tokens": 1, "n_output_tokens": 1}
+    (job / "result.json").write_text(json.dumps({"stats": stats}), encoding="utf-8")
+    (trial / "result.json").write_text(
+        json.dumps(
+            {
+                "verifier_result": {"rewards": {"reward": 1}},
+                "agent_result": {},
+                "started_at": "2026-01-01T00:00:00Z",
+                "finished_at": "2026-01-01T00:00:01Z",
+                "task_name": "a",
+            }
+        ),
+        encoding="utf-8",
+    )
+    summarize = ROOT / "integrations/harbor/summarize.py"
+    python = shutil.which("python3")
+    expect(python is not None, "python3 is required for the summarize fixture")
+    # because: the real summarizer, over a synthetic job directory in a temporary tree
+    result = subprocess.run(  # noqa: S603
+        [python, str(summarize), str(job), "3"], capture_output=True, text=True, timeout=15, check=False
+    )
+    expect(result.returncode == 2 and "fewer than the 3 tasks" in result.stderr, result)
+    # because: the real summarizer, over a synthetic job directory in a temporary tree
+    result = subprocess.run(  # noqa: S603
+        [python, str(summarize), str(job), "1"], capture_output=True, text=True, timeout=15, check=False
+    )
+    expect(result.returncode == 0 and "mean reward over 1 scored" in result.stdout, result)
+    # Because: no expected count was given, the old spelling still summarizes.
+    # because: the real summarizer, over a synthetic job directory in a temporary tree
+    result = subprocess.run([python, str(summarize), str(job)], capture_output=True, text=True, timeout=15, check=False)  # noqa: S603
+    expect(result.returncode == 0, result)
+    # An unscored trial counts against the asked-for sample too: it was
+    # completed, so the count above passes, but it is not in the mean.
+    (trial / "result.json").write_text(
+        json.dumps(
+            {
+                "agent_result": {},
+                "started_at": "2026-01-01T00:00:00Z",
+                "finished_at": "2026-01-01T00:00:01Z",
+                "task_name": "a",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # because: the real summarizer, over a synthetic job directory in a temporary tree
+    result = subprocess.run(  # noqa: S603
+        [python, str(summarize), str(job), "1"], capture_output=True, text=True, timeout=15, check=False
+    )
+    expect(result.returncode == 2 and "scored 0 of 1" in result.stderr, result)
 
 
 def check_sbom(directory: Path, env: dict[str, str]) -> None:

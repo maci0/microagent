@@ -174,6 +174,17 @@ measure() {
 			sed -n '1,20p' "$work/perf.log" >&2
 			return 3
 		fi
+		# A multiplexed counter reports a scaled count and says so with a
+		# percentage in parentheses: running below enabled time, the printed
+		# number is the count times that share. Reading it as the count
+		# understates the row by whatever the machine took away, which is
+		# how a regression hides inside the band. Refused, not rescaled:
+		# the rescaling is perf's guess at a count nobody measured.
+		if grep -E '[0-9,]+[[:space:]]+instructions.*\([0-9][0-9.]*%\)' "$work/perf.log" >/dev/null 2>&1; then
+			printf 'bench/instructions.sh: perf scaled the instruction count for filter %s, so the sample is not a count\n' "$filter" >&2
+			grep -E 'instructions' "$work/perf.log" >&2
+			return 3
+		fi
 		sample=$(grep -oE '[0-9,]+[[:space:]]+instructions' "$work/perf.log" | grep -oE '^[0-9,]+' | tr -d ',')
 		case "$sample" in
 		'' | *[!0-9]*)
@@ -249,6 +260,22 @@ while IFS='|' read -r name filter units; do
 		fi
 	fi
 done <"$rows"
+
+# The checked rows and the recorded rows are one set or the measurement is
+# refused. A row deleted from bench/instructions.baseline (or from $rows
+# above) otherwise leaves the gate green over one fewer case, and a baseline
+# row nothing measures is a stale record the next reader re-records by belief.
+# Compared both ways, as sorted tabs, so a duplicate name fails too.
+if [ "${1:-}" = --check ]; then
+	want_names=$(awk -F'\t' '$1 !~ /^#/ && NF { print $1 }' "$root/bench/instructions.baseline" | sort) || exit 2
+	row_names=$(awk -F'|' 'NF { print $1 }' "$rows" | sort) || exit 2
+	if [ "$want_names" != "$row_names" ]; then
+		printf '%s\n' 'bench/instructions.sh: bench/instructions.baseline and this script name different rows, so the band was not checked over every row:' >&2
+		printf '%s\n' "$want_names" | sed 's/^/  baseline: /' >&2
+		printf '%s\n' "$row_names" | sed 's/^/  measured: /' >&2
+		exit 2
+	fi
+fi
 
 if [ "${regressed:-0}" -ne 0 ]; then
 	printf '%s\n' "bench/instructions.sh: a hot path retired more instructions than the baseline records: fix it, or re-record bench/instructions.baseline"
