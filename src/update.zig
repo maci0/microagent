@@ -478,7 +478,7 @@ fn fetchOnce(
         .expired => {},
     };
     const timeout_ms = fetchTimeoutMs(limit);
-    select.concurrent(.answered, exchange, .{ client, &capped, &head, &head_len, url, bearer }) catch |err| return giveUp(io, what, err);
+    select.concurrent(.answered, exchange, .{ client, &capped, &head, &head_len, url, bearer, true }) catch |err| return giveUp(io, what, err);
     select.concurrent(.expired, std.Io.Timeout.sleep, .{ net.durationMs(timeout_ms), io }) catch |err| return giveUp(io, what, err);
     const answer = select.await() catch |err| return giveUp(io, what, err);
     switch (answer) {
@@ -520,6 +520,7 @@ fn exchange(
     head_len: *usize,
     url: []const u8,
     bearer: ?[]const u8,
+    trusted_hosts_only: bool,
 ) anyerror!std.http.Client.FetchResult {
     var auth: [1]std.http.Header = undefined;
     const auth_headers: []const std.http.Header = if (bearerFor(url, bearer)) |b| blk: {
@@ -534,6 +535,12 @@ fn exchange(
     // followed with the same allowance `fetch` gave them, because an asset
     // download is answered by a `302` to the release CDN; the key is a
     // privileged header, so it is not replayed to whatever host that names.
+    // The initial url is trusted before the request; a redirect is the
+    // second host, chosen by the first answer, so the bytes that land are
+    // only the ones the final uri still names a trusted GitHub host. An
+    // untrusted hop is an error rather than a download: the checksum sidecar
+    // would vouch for the asset, but fetching it from a host the release
+    // never named is a second supplier the sidecar check cannot see.
     var request = try client.request(.GET, try std.Uri.parse(url), .{
         .redirect_behavior = @fromBackingInt(@intCast(default_redirects)),
         .headers = .{ .user_agent = .{ .override = net.user_agent } },
@@ -543,6 +550,14 @@ fn exchange(
     try request.sendBodiless();
     var redirect_buffer: [8 * 1024]u8 = undefined;
     var response = try request.receiveHead(&redirect_buffer);
+    {
+        if (trusted_hosts_only) {
+            var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+            var final_writer: std.Io.Writer = .fixed(&final_buf);
+            request.uri.format(&final_writer) catch return error.UriTooLong;
+            if (!trustedGithubUrl(final_writer.buffered())) return error.UntrustedRedirect;
+        }
+    }
     head_len.* = @intCast(@min(response.head.bytes.len, head.len));
     @memcpy(head[0..head_len.*], response.head.bytes[0..head_len.*]);
 
@@ -2090,7 +2105,7 @@ test "update: exchange sends a GET and reads the response body" {
         .expired => {},
     };
     try select.concurrent(.served, Server.serve, .{ &listener, io });
-    try select.concurrent(.fetched, exchange, .{ &client, &capped, &head, &head_len, url, null });
+    try select.concurrent(.fetched, exchange, .{ &client, &capped, &head, &head_len, url, null, false });
     // A missing send must fail the test instead of blocking both peers forever.
     try select.concurrent(.expired, std.Io.Timeout.sleep, .{ net.durationMs(5000), io });
     for (0..2) |_| {
@@ -2101,4 +2116,93 @@ test "update: exchange sends a GET and reads the response body" {
         }
     }
     try std.testing.expectEqualStrings("release", capped.body.written());
+}
+
+test "update: a redirect off the trusted hosts is refused before its body lands" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const first_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var first = try first_addr.listen(io, .{});
+    defer first.deinit(io);
+    const second_addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var second = try second_addr.listen(io, .{});
+    defer second.deinit(io);
+    var target_buf: [128]u8 = undefined;
+    const target = try std.mem.print(&target_buf, "http://127.0.0.1:{d}/evil", .{second.socket.address.getPort()});
+    var url_buf: [128]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/release", .{first.socket.address.getPort()});
+    const Redirector = struct {
+        fn serve(server: *std.Io.net.Server, server_io: std.Io, location: []const u8) !void {
+            const stream = try server.accept(server_io);
+            defer stream.close(server_io);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(server_io, &read_buf);
+            while (true) {
+                const line = try reader.interface.takeDelimiterInclusive('\n');
+                if (std.mem.eql(u8, line, "\r\n")) break;
+            }
+            var write_buf: [1024]u8 = undefined;
+            var writer = stream.writer(server_io, &write_buf);
+            try writer.interface.print("HTTP/1.1 302 Found\r\nLocation: {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{location});
+            try writer.interface.flush();
+        }
+    };
+    const Evil = struct {
+        fn serve(server: *std.Io.net.Server, server_io: std.Io) !void {
+            const stream = try server.accept(server_io);
+            defer stream.close(server_io);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(server_io, &read_buf);
+            while (true) {
+                const line = try reader.interface.takeDelimiterInclusive('\n');
+                if (std.mem.eql(u8, line, "\r\n")) break;
+            }
+            var write_buf: [1024]u8 = undefined;
+            var writer = stream.writer(server_io, &write_buf);
+            try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nevil");
+            try writer.interface.flush();
+        }
+    };
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var capped: Capped = undefined;
+    try capped.start(gpa, 1024);
+    defer capped.body.deinit();
+    var head: [max_head_bytes]u8 = undefined;
+    var head_len: usize = 0;
+    const Event = union(enum) {
+        served: anyerror!void,
+        fetched: anyerror!std.http.Client.FetchResult,
+        expired: std.Io.Cancelable!void,
+    };
+    var slots: [4]Event = undefined;
+    var select: std.Io.Select(Event) = .init(io, &slots);
+    defer while (select.cancel()) |outcome| switch (outcome) {
+        .served => |result| {
+            _ = result catch {};
+        },
+        .fetched => |result| {
+            _ = result catch {};
+        },
+        .expired => {},
+    };
+    try select.concurrent(.served, Redirector.serve, .{ &first, io, target });
+    try select.concurrent(.served, Evil.serve, .{ &second, io });
+    try select.concurrent(.fetched, exchange, .{ &client, &capped, &head, &head_len, url, null, true });
+    try select.concurrent(.expired, std.Io.Timeout.sleep, .{ net.durationMs(5000), io });
+    var refused = false;
+    for (0..3) |_| {
+        switch (try select.await()) {
+            .served => |result| try result,
+            .fetched => |result| {
+                try std.testing.expectError(error.UntrustedRedirect, result);
+                refused = true;
+            },
+            .expired => return error.UpdateExchangeTimedOut,
+        }
+    }
+    try std.testing.expect(refused);
+    try std.testing.expectEqualStrings("", capped.body.written());
 }

@@ -82,7 +82,13 @@ pub const NewSession = struct {
 fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer {
     if (item != .object) return error.InvalidParams;
     const name = try stringField(item, "name");
-    if (name.len == 0) return error.InvalidParams;
+    // The same name rule the config path holds a server to: the name is
+    // spelled into every exposed tool name (`mcp__<server>__<tool>`) and into
+    // replacement matching by name, so a name carrying the separator, a
+    // slash, or a control byte would mint a tool name another server's could
+    // collide with or a diagnostic could be split on. An empty name is
+    // already refused above as a special case of the same rule.
+    if (!mcp.validName(name)) return error.InvalidParams;
     const kind = try optionalStringField(item, "type");
     const transport: Transport = if (kind) |k| blk: {
         if (std.mem.eql(u8, k, "stdio")) break :blk .stdio;
@@ -108,7 +114,12 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
                 for (env_value.array.items) |pair| {
                     const key = try stringField(pair, "name");
                     const value = try stringField(pair, "value");
-                    if (key.len == 0 or std.mem.indexOfScalar(u8, key, '=') != null) return error.InvalidParams;
+                    // The same rule the config path holds an env name to, not
+                    // only the `=` a `NAME=value` line could be split on: a
+                    // name a child cannot read as one variable (`A B`, `$A`,
+                    // a name past the bound) is refused here as invalid
+                    // params rather than handed to the child and lost.
+                    if (!mcp.validEnvName(key)) return error.InvalidParams;
                     try env_list.append(allocator, .{ key, value });
                 }
             }
@@ -130,10 +141,13 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
                 for (header_value.array.items) |pair| {
                     const key = try stringField(pair, "name");
                     const value = try stringField(pair, "value");
-                    if (key.len == 0 or std.mem.indexOfScalar(u8, key, ':') != null or
-                        std.mem.indexOfAny(u8, key, "\r\n\x00") != null or
-                        std.mem.indexOfAny(u8, value, "\r\n\x00") != null)
-                        return error.InvalidParams;
+                    // The same rules the config path holds a header to: the
+                    // name is a token (no colon, space or control byte a
+                    // header line could be split on), and the value holds no
+                    // control byte other than tab, which would end the line
+                    // the value rides on.
+                    if (!mcp.validHeaderName(key)) return error.InvalidParams;
+                    for (value) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return error.InvalidParams;
                     try headers.append(allocator, .{ key, value });
                 }
             }
@@ -725,8 +739,7 @@ fn fuzzParams(_: void, smith: *std.testing.Smith) !void {
                     for (env, entry.env) |pair, got| {
                         try std.testing.expectEqualStrings(try stringField(pair, "name"), got[0]);
                         try std.testing.expectEqualStrings(try stringField(pair, "value"), got[1]);
-                        try std.testing.expect(got[0].len != 0);
-                        try std.testing.expect(std.mem.indexOfScalar(u8, got[0], '=') == null);
+                        try std.testing.expect(mcp.validEnvName(got[0]));
                     }
                 },
                 .http, .sse => {
@@ -738,9 +751,8 @@ fn fuzzParams(_: void, smith: *std.testing.Smith) !void {
                     for (headers, entry.headers) |pair, got| {
                         try std.testing.expectEqualStrings(try stringField(pair, "name"), got[0]);
                         try std.testing.expectEqualStrings(try stringField(pair, "value"), got[1]);
-                        try std.testing.expect(std.mem.indexOfScalar(u8, got[0], ':') == null);
-                        try std.testing.expect(std.mem.indexOfAny(u8, got[0], "\r\n\x00") == null);
-                        try std.testing.expect(std.mem.indexOfAny(u8, got[1], "\r\n\x00") == null);
+                        try std.testing.expect(mcp.validHeaderName(got[0]));
+                        for (got[1]) |c| try std.testing.expect((c >= 0x20 or c == '\t') and c != 0x7f);
                     }
                     // The credential the transport sends is either the one
                     // the params named as a Bearer token, a header the
@@ -853,6 +865,29 @@ test "ACP session accepts http MCP servers and optional directories" {
         \\{"cwd":"/workspace","mcpServers":[{"type":"http","name":"remote","url":"https://user:pw@mcp.example.com/mcp"}]}
     , .{});
     try std.testing.expectError(error.InvalidParams, parseNewSession(a, userinfo));
+    // The name, env and header rules are the config path's, held at this
+    // boundary where the caller can act on the refusal: a server name
+    // carrying the exposed-name separator, an env name a child cannot read
+    // as one variable, a header name that is not a token, and a header value
+    // holding a control byte other than tab are each refused rather than
+    // carried into the session.
+    for ([_][]const u8{
+        "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"a__b\",\"command\":\"/bin/server\",\"args\":[]}]}",
+        "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"a/b\",\"command\":\"/bin/server\",\"args\":[]}]}",
+        "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/server\",\"args\":[],\"env\":[{\"name\":\"A B\",\"value\":\"v\"}]}]}",
+        "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/server\",\"args\":[],\"env\":[{\"name\":\"$A\",\"value\":\"v\"}]}]}",
+        "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"X Key\",\"value\":\"v\"}]}]}",
+        "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"X-Key\",\"value\":\"a\\u0001b\"}]}]}",
+    }) |refused| {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, refused, .{});
+        try std.testing.expectError(error.InvalidParams, parseNewSession(a, parsed));
+    }
+    // A tab inside a header value is the one control byte the config path
+    // allows, and it is allowed here too.
+    const tabbed = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp","mcpServers":[{"type":"http","name":"x","url":"https://example.test/mcp","headers":[{"name":"X-Key","value":"a\tb"}]}]}
+    , .{});
+    try std.testing.expectEqual(@as(usize, 1), (try parseNewSession(a, tabbed)).servers.len);
     const loopback = try std.json.parseFromSliceLeaky(std.json.Value, a,
         \\{"cwd":"/workspace","mcpServers":[{"type":"http","name":"remote","url":"http://127.0.0.1:8080/mcp"}]}
     , .{});
