@@ -14,6 +14,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Changed
+
+- Provider connection retries use the same jittered backoff as HTTP 5xx
+  retries and show the planned delay in milliseconds.
+
 ## [0.34.1] - 2026-12-07
 
 ### Added

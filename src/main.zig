@@ -5293,7 +5293,7 @@ fn streamChatOnce(
             if (net.retryablePostStatus(response.head.status) and tries < attempts) {
                 var random: [8]u8 = undefined;
                 io.random(&random);
-                const step: u64 = if (limited) opts.rate_limit_backoff_ms else server_error_backoff_ms;
+                const step: u64 = if (limited) opts.rate_limit_backoff_ms else provider_backoff_ms;
                 const wait = retryWaitMs(response.head.bytes, net.nowSeconds(io), tries, step, std.mem.readInt(u64, &random, .little));
                 // Three outcomes, each with its own reason. They are spelled
                 // out rather than as a block with a `break` out of it, because
@@ -6019,12 +6019,12 @@ fn logUsage(io: Io, arena: std.mem.Allocator, usage: *chat_mod.Usage, result: *c
 }
 
 const max_attempts: u32 = 3;
-/// The Fibonacci step between attempts at a request a server failed (5xx).
+/// The Fibonacci step for transport failures and HTTP 5xx responses.
 /// A 429 uses the configured `rate_limit_backoff_ms` instead.
-const server_error_backoff_ms: u64 = 1000;
-/// The ceiling on the wait between attempts, for the doubling schedule in
-/// `net` (connection failures, where `update` names a shorter one for a fetch
-/// with nobody waiting on it) and for `fibonacciBackoffMs` (refused statuses).
+const provider_backoff_ms: u64 = 1000;
+/// The ceiling on the backoff before jitter or a longer Retry-After.
+/// The provider-error frame path still uses the doubling schedule in `net`.
+/// Downloads use their own ceiling.
 const max_backoff_ms: u64 = 60_000;
 
 /// How far one attempt got with the request before it failed.
@@ -6062,20 +6062,20 @@ fn noteTurnSentInFull(io: Io, arena: std.mem.Allocator, url: []const u8, err: []
 /// longer, and nothing on the operator's screen explains the gap.
 fn waitBeforeRetry(io: Io, arena: std.mem.Allocator, url: []const u8, attempt: u32, what: []const u8, err: anyerror, budget: Budget) bool {
     if (attempt >= max_attempts) return false;
-    const backoff = net.retryBackoffMs(attempt, max_backoff_ms);
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    const backoff = retryWaitMs("", 0, attempt, provider_backoff_ms, std.mem.readInt(u64, &random, .little));
     if (!budget.canAffordWait(io, backoff)) {
         net.note(io, arena, "microagent: {s} {s} failed ({s}), and the {d}ms before another attempt would pass the run's budget; this one is the last\n", .{
             what, url, @errorName(err), backoff,
         });
         return false;
     }
-    net.note(io, arena, "microagent: {s} {s} failed ({s}), retrying (attempt {d}/{d})\n", .{
-        what, url, @errorName(err), attempt + 1, max_attempts,
+    net.note(io, arena, "microagent: {s} {s} failed ({s}), retrying in {d}ms (attempt {d}/{d})\n", .{
+        what, url, @errorName(err), backoff, attempt + 1, max_attempts,
     });
-    // A wait that could not be taken is not a wait. Returning true anyway sent
-    // the next attempt the instant the sleep failed, which is the one thing the
-    // backoff exists to prevent, and it did it silently: the line above already
-    // promised a delay the run then did not take.
+    // A failed sleep must not send the next request immediately.
+    // Report why the announced retry could not be taken.
     waitMs(io, backoff) catch |wait_err| {
         net.note(io, arena, "microagent: the {d}ms wait before that attempt to {s} could not be taken ({s}); the attempt is abandoned rather than sent at once\n", .{
             backoff, url, @errorName(wait_err),
@@ -6100,7 +6100,7 @@ fn fibonacciBackoffMs(attempt: u32, step_ms: u64) u64 {
     return @min(current *| step_ms, max_backoff_ms);
 }
 
-/// The wait before attempt `attempt + 1` at a request the provider refused: the
+/// The wait before attempt `attempt + 1` after a transport or HTTP error: the
 /// longer of the Fibonacci backoff for the attempt (`fibonacciBackoffMs`) and
 /// the provider's `Retry-After`, plus up to half of that again from `random`.
 ///

@@ -1150,10 +1150,10 @@ anything older cannot be recovered, only re-measured from the provider's billing
 - **Transient failures retry.** A 5xx or a connection that dies before the request reached the
   provider is retried twice between them, and a 429 rate limit fifteen times, counted apart from
   those, so a run paced through many 429s still has its retries for a 5xx or a dropped connection.
-  A dropped connection waits 1 s, then 2 s. The waits after a 5xx or 429 follow the Fibonacci
+  The waits after a connection failure, 5xx or 429 follow the Fibonacci
   sequence (1, 1, 2, 3, 5, 8, 13, 21, 34, 55 steps of 1 s, each capped at 60 s). A `Retry-After`
-  (capped at 120 s) longer than that wait replaces it. Either way up to half of the wait is added
-  again at random, so parallel runs a limiter refuses together do not retry together. For a 429,
+  (capped at 120 s) longer than that wait replaces it. Up to half of the wait is added
+  at random, and the retry diagnostic shows the resulting delay. For a 429,
   `rate_limit_attempts` (default 16, the first request included) and `rate_limit_backoff_ms` (the
   step, default 1000) in the config file set both. With the defaults and no `Retry-After` the
   waits add up to about 7.4 minutes before jitter; a provider sending `Retry-After: 120` every time
@@ -1172,8 +1172,8 @@ anything older cannot be recovered, only re-measured from the provider's billing
   `HttpConnectionClosing` error uses the same attempt limit, backoff and time budget. The
   provider may have processed the original POST, so a retry can incur another charge. A stalled
   or truncated response head still ends the turn. A failure the provider reports is named in its own words;
-  one that arrives before any content, with no tool call half assembled, is asked again on the same
-  1 s and 2 s schedule, since nothing was generated to pay for. One that arrives part way through a
+  one that arrives before any content, with no tool call half assembled, is asked again with waits
+  of 1 s and 2 s, since nothing was generated to pay for. One that arrives part way through a
   stream ends the run: whatever reached stdout is a prefix of an answer it abandoned.
 - **Every request carries `max_tokens`**, so a model that fails to stop is not billed until something
   else stops it. `--max-turns` counts turns, not tokens, and a turn re-sends the whole conversation,

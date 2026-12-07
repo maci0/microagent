@@ -640,6 +640,9 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             DropHead.drops = 3
             result = invoke(binary, root, url, ["stop at the retry cap"], "")
             expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 3, result)
+            waits = re.findall(r"HttpConnectionClosing\), retrying in (\d+)ms \(attempt ([23])/3\)", result.stderr)
+            expect([attempt for _, attempt in waits] == ["2", "3"], result.stderr)
+            expect(all(1000 <= int(wait) <= 1500 for wait, _ in waits), result.stderr)
             expect("will not be sent again" in result.stderr, result)
 
             result = invoke(binary, root, url, ["--budget", "1", "skip unaffordable retry"], "")
