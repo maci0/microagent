@@ -590,6 +590,184 @@ fn fuzzRequest(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(parsed.params == null, twice.params == null);
 }
 
+// `parseRequest` above reads the envelope; a session's params are the next
+// thing a client controls, and they decide things with operator authority:
+// `cwd` and the additional directories bound where tools may write, the MCP
+// servers name a command and its environment (or a remote URL and its
+// credential header), and a prompt's blocks are flattened into the text the
+// model receives. A fuzzer that only reached the envelope never saw those
+// arms -- a header name carrying a colon, an env key carrying `=`, a
+// `file:///` resource_link whose shown path differs from its URI. The corpus
+// is the shapes a client sends and the truncations of them: stdio and http
+// servers, an unknown transport, NULs in the strings the parser refuses,
+// relative and empty directories, and text, resource_link, embedded-text,
+// blob and image prompt blocks. `std.testing.fuzz` runs this corpus on every
+// `zig build test`, and through the fuzzer's mutations when the test binary
+// is built in fuzz mode.
+const params_corpus = [_][]const u8{
+    "",
+    "{",
+    "[]",
+    "null",
+    "{}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"tools\",\"command\":\"/bin/server\",\"args\":[\"--stdio\"],\"env\":[{\"name\":\"KEY\",\"value\":\"secret\"}]}]}",
+    "{\"cwd\":\"/workspace\",\"additionalDirectories\":[\"/tmp/shared\"],\"mcpServers\":[{\"type\":\"http\",\"name\":\"remote\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Bearer token\"}]}]}",
+    "{\"cwd\":\"relative\",\"mcpServers\":[]}",
+    "{\"cwd\":\"\",\"mcpServers\":[]}",
+    "{\"cwd\":\"/tmp\\u0000x\",\"mcpServers\":[]}",
+    "{\"cwd\":\"/tmp\"}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":{}}",
+    "{\"cwd\":\"/tmp\",\"additionalDirectories\":[\"relative\"],\"mcpServers\":[]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"\",\"command\":\"/bin/server\",\"args\":[]}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\",\"command\":\"\",\"args\":[]}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/server\",\"args\":[7]}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/server\",\"args\":[],\"env\":[{\"name\":\"A=B\",\"value\":\"v\"}]}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/server\",\"args\":[],\"env\":[{\"name\":\"K\"}]}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"bogus\",\"name\":\"x\",\"url\":\"https://example.test\"}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"sse\",\"name\":\"x\",\"url\":\"https://example.test/mcp\"}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"X-Key:\",\"value\":\"v\"}]}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"X-Key\",\"value\":\"a\\r\\nb\"}]}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"Authorization\",\"value\":\"Basic abc\"},{\"name\":\"X-Api-Key\",\"value\":\"k\"}]}]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"type\":\"http\",\"name\":\"x\",\"url\":\"https://example.test/mcp\",\"headers\":[{\"name\":\"Accept\",\"value\":\"text/event-stream\"},{\"name\":\"X-Api-Key\",\"value\":\"k\"}]}]}",
+    "{\"sessionId\":\"s\",\"prompt\":[]}",
+    "{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"text\",\"text\":\"hello\"}]}",
+    "{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"resource_link\",\"uri\":\"file:///tmp/a\",\"name\":\"a\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///tmp/b\",\"text\":\"body\"}}]}",
+    "{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"resource_link\",\"uri\":\"https://example.test/x\"}]}",
+    "{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///tmp/b\",\"blob\":\"AA==\"}}]}",
+    "{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}",
+    "{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"text\"}]}",
+    "{\"sessionId\":\"s\",\"prompt\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///tmp/b\"}}]}",
+    "{\"prompt\":[{\"type\":\"text\",\"text\":\"no session\"}]}",
+    "{\"sessionId\":\"s\\u0000\",\"prompt\":[]}",
+    "{\"cwd\":\"/tmp\",\"mcpServers\":[{\"name\":\"x\",\"command\":\"/bin/server\",\"args\":[],\"env\":[{\"name\":\"K\",\"value\":\"v\\u0000\"}]}]}",
+};
+
+test "a fuzzed session params value is a session or a prompt, or is refused" {
+    try std.testing.fuzz({}, fuzzParams, .{ .corpus = &params_corpus });
+}
+
+/// One seed is read both ways a client addresses it -- as the params of
+/// `session/new` and of `session/prompt` -- so mutations of either corpus
+/// shape reach both parsers. The assertions are the refusals the callers
+/// rely on: an accepted session's directories are absolute and carry no
+/// NUL, its servers are the ones the params named with env keys and header
+/// names that cannot split a line, and an accepted prompt's flattened text
+/// is the text and resource bodies the blocks carried -- never the base64
+/// of a blob, and never a block kind this agent refuses carried through.
+fn fuzzParams(_: void, smith: *std.testing.Smith) !void {
+    var scratch: [4 * 1024]u8 = undefined;
+    const frame: []const u8 = if (smith.in) |seed| seed else scratch[0..smith.slice(&scratch)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, frame, .{}) catch |err| switch (err) {
+        error.SyntaxError, error.UnexpectedEndOfInput => return,
+        else => return err,
+    };
+    if (value != .object) {
+        try std.testing.expectError(error.InvalidParams, parseNewSession(arena, value));
+        try std.testing.expectError(error.InvalidParams, parsePrompt(arena, value));
+        return;
+    }
+
+    if (parseNewSession(arena, value)) |session| {
+        try std.testing.expect(absolutePath(session.cwd));
+        try std.testing.expectEqual(session.mcp_servers.len, session.servers.len);
+        // The servers are the params' own entries, in order: the same list
+        // under both views, or a caller that rejects a transport sees a
+        // different server than the one it would connect.
+        const offered = value.object.get("mcpServers").?.array.items;
+        try std.testing.expectEqual(offered.len, session.servers.len);
+        for (session.servers, session.mcp_servers, offered) |entry, full, item| {
+            try std.testing.expectEqualStrings(entry.name, full.entry.name);
+            try std.testing.expect(entry.name.len != 0);
+            try std.testing.expect(std.mem.indexOfScalar(u8, entry.name, 0) == null);
+            switch (full.transport) {
+                .stdio => {
+                    try std.testing.expect(entry.command.len != 0);
+                    try std.testing.expectEqualStrings(entry.command, try stringField(item, "command"));
+                    const args = item.object.get("args").?.array.items;
+                    try std.testing.expectEqual(args.len, entry.args.len);
+                    for (args, entry.args) |arg, got| try std.testing.expectEqualStrings(arg.string, got);
+                    const env = if (item.object.get("env")) |e| e.array.items else &[_]std.json.Value{};
+                    try std.testing.expectEqual(env.len, entry.env.len);
+                    for (env, entry.env) |pair, got| {
+                        try std.testing.expectEqualStrings(try stringField(pair, "name"), got[0]);
+                        try std.testing.expectEqualStrings(try stringField(pair, "value"), got[1]);
+                        try std.testing.expect(got[0].len != 0);
+                        try std.testing.expect(std.mem.indexOfScalar(u8, got[0], '=') == null);
+                    }
+                },
+                .http, .sse => {
+                    try std.testing.expect(entry.url.len != 0);
+                    try std.testing.expectEqualStrings(entry.url, try stringField(item, "url"));
+                    try std.testing.expect(entry.api_key_header.len != 0);
+                    const headers = if (item.object.get("headers")) |h| h.array.items else &[_]std.json.Value{};
+                    try std.testing.expectEqual(headers.len, entry.headers.len);
+                    for (headers, entry.headers) |pair, got| {
+                        try std.testing.expectEqualStrings(try stringField(pair, "name"), got[0]);
+                        try std.testing.expectEqualStrings(try stringField(pair, "value"), got[1]);
+                        try std.testing.expect(std.mem.indexOfScalar(u8, got[0], ':') == null);
+                        try std.testing.expect(std.mem.indexOfAny(u8, got[0], "\r\n\x00") == null);
+                        try std.testing.expect(std.mem.indexOfAny(u8, got[1], "\r\n\x00") == null);
+                    }
+                    // The credential the transport sends is either the one
+                    // the params named as a Bearer token, a header the
+                    // params carried verbatim, or no key at all: never a
+                    // value no header spelled, and never the token of a
+                    // non-Bearer Authorization scheme re-sent as a Bearer.
+                    if (entry.api_key.len != 0) {
+                        var named_key = false;
+                        for (entry.headers) |header| {
+                            if (std.mem.eql(u8, header[0], entry.api_key_header) and
+                                std.mem.eql(u8, header[1], entry.api_key)) named_key = true;
+                            if (std.mem.eql(u8, header[0], entry.api_key_header) and
+                                std.ascii.startsWithIgnoreCase(header[1], "Bearer ") and
+                                std.mem.eql(u8, header[1]["Bearer ".len..], entry.api_key)) named_key = true;
+                        }
+                        try std.testing.expect(named_key);
+                    }
+                },
+            }
+        }
+        for (session.additional_directories) |dir| try std.testing.expect(absolutePath(dir));
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidParams, err);
+    }
+
+    if (parsePrompt(arena, value)) |prompt| {
+        try std.testing.expectEqualStrings(value.object.get("sessionId").?.string, try stringField(value, "sessionId"));
+        const blocks = value.object.get("prompt").?.array.items;
+        for (blocks) |block| {
+            const kind = try stringField(block, "type");
+            if (std.mem.eql(u8, kind, "text")) {
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, try stringField(block, "text")) != null);
+            } else if (std.mem.eql(u8, kind, "resource_link")) {
+                const uri = try stringField(block, "uri");
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, uri) != null);
+                const name = (try optionalStringField(block, "name")) orelse uri;
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, name) != null);
+            } else if (std.mem.eql(u8, kind, "resource")) {
+                const resource = block.object.get("resource").?;
+                const uri = try stringField(resource, "uri");
+                try std.testing.expect(std.mem.indexOf(u8, prompt.text, uri) != null);
+                if (resource.object.get("text")) |text_value| {
+                    try std.testing.expect(std.mem.indexOf(u8, prompt.text, text_value.string) != null);
+                } else {
+                    try std.testing.expect(std.mem.indexOf(u8, prompt.text, resource.object.get("blob").?.string) == null);
+                }
+            } else {
+                return error.TestUnexpectedResult;
+            }
+        }
+    } else |err| {
+        try std.testing.expectEqual(error.InvalidParams, err);
+    }
+}
+
 test "ACP session accepts stdio MCP servers and rejects invalid input" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();

@@ -2733,6 +2733,112 @@ test "discovered models follow the configured list and the default stays first a
     try std.testing.expectEqualStrings("a", listed[2]);
 }
 
+// The provider's `GET /models` answer is the other body no harness read: it
+// arrives from the configured base URL, and every id in it is added to the
+// list an ACP client may switch a session to, so a hostile or broken router
+// decides what the selector shows. The corpus is the shapes that answer
+// takes: an OpenAI-shaped list, repeats, ids the selector refuses (empty,
+// spaced, tabbed, non-ASCII, past the length ceiling), entries that are not
+// objects or carry no string id, a list nested past the depth ceiling, and
+// the truncations of all of them. `std.testing.fuzz` runs this corpus on
+// every `zig build test`, and through the fuzzer's mutations when the test
+// binary is built in fuzz mode.
+const model_ids_corpus = [_][]const u8{
+    "",
+    "{",
+    "[]",
+    "null",
+    "{}",
+    "{\"data\":[]}",
+    "{\"object\":\"list\",\"data\":[{\"id\":\"gpt-4o\",\"object\":\"model\",\"created\":1710000000,\"owned_by\":\"openai\"},{\"id\":\"gpt-4o-mini\",\"object\":\"model\"}]}",
+    "{\"data\":[{\"id\":\"grok/grok-4.7\",\"owned_by\":\"x\"},{\"id\":\"a/b\"},{\"id\":\"a/b\"},{\"id\":\"\"},{\"id\":\"has space\"},{\"id\":7},{\"name\":\"no id\"},\"bare\",{\"id\":\"tab\\there\"},{\"id\":\"nvidia/nemotron:free\"}]}",
+    "{\"data\":[{\"id\":\"caf\\u00e9\"},{\"id\":\"ctl\\u0001x\"},{\"id\":\"del\\u007fx\"},{\"id\":\"ok-1\"}]}",
+    "{\"data\":[{\"id\":\"" ++ chat_mod.repeat(256, "x").* ++ "\"}]}",
+    "{\"data\":[{\"id\":\"" ++ chat_mod.repeat(257, "x").* ++ "\"},{\"id\":\"kept\"}]}",
+    "{\"data\":[" ++ chat_mod.repeat(70, "[").* ++ chat_mod.repeat(70, "]").* ++ "]}",
+    "{\"data\":{\"id\":\"not an array\"}}",
+    "{\"data\":[{\"id\":\"gpt-4o\"},{\"id\":\"cl",
+    "{\"data\":[null,true,1,[],{}]}",
+    "{\"data\":[{\"id\":\"z\"},{\"id\":\"a\"},{\"id\":\"m\"},{\"id\":\"a\"}]}",
+};
+
+test "a fuzzed model list is the valid ids it spells, once each, sorted" {
+    try std.testing.fuzz({}, fuzzModelIds, .{ .corpus = &model_ids_corpus });
+}
+
+/// The ids are re-derived here from the body rather than trusted from the
+/// parser: walk the `data` array the way the endpoint spelled it, keep the
+/// first spelling of each id a selector may show (printable ASCII with no
+/// space, at most 256 bytes), stop at the ceiling, sort, and that list --
+/// in that order -- is the only list the parser may return. A refusal is
+/// held to the same accounting: it stands only when an independent scan
+/// finds the syntax, depth or shape defect the parser refused for.
+fn fuzzModelIds(_: void, smith: *std.testing.Smith) !void {
+    var scratch: [16 * 1024]u8 = undefined;
+    const body: []const u8 = if (smith.in) |seed| seed else scratch[0..smith.slice(&scratch)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const ids = parseModelIds(arena, body) catch |err| {
+        if (err == error.OutOfMemory) return err;
+        // A refusal needs a defect an independent reading can also find: a
+        // scanner that stops, nesting past the ceiling, bytes that are not
+        // JSON, or a body that is not an object holding a `data` array.
+        var scanner = std.json.Scanner.initCompleteInput(arena, body);
+        defer scanner.deinit();
+        while ((scanner.next() catch return) != .end_of_document) {
+            if (scanner.stackHeight() > max_models_json_depth) return;
+        }
+        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return;
+        if (value != .object) return;
+        const data = value.object.get("data") orelse return;
+        if (data != .array) return;
+        return error.TestUnexpectedResult;
+    };
+
+    try std.testing.expect(ids.len <= max_discovered_models);
+    for (ids, 0..) |id, i| {
+        try std.testing.expect(id.len != 0 and id.len <= max_model_id_bytes);
+        for (id) |c| try std.testing.expect(c >= '!' and c <= '~');
+        // Sorted, and a repeat named once, so every step rises.
+        if (i != 0) try std.testing.expect(std.mem.lessThan(u8, ids[i - 1], id));
+    }
+
+    // The list the body spells, derived a second way.
+    const data = (try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{})).object.get("data").?.array.items;
+    var want: std.ArrayList([]const u8) = .empty;
+    for (data) |item| {
+        if (want.items.len == max_discovered_models) break;
+        if (item != .object) continue;
+        const raw = item.object.get("id") orelse continue;
+        if (raw != .string) continue;
+        const id = raw.string;
+        if (id.len == 0 or id.len > max_model_id_bytes) continue;
+        var showable = true;
+        for (id) |c| if (c <= ' ' or c > '~') {
+            showable = false;
+            break;
+        };
+        if (!showable) continue;
+        var repeat = false;
+        for (want.items) |have| if (std.mem.eql(u8, have, id)) {
+            repeat = true;
+            break;
+        };
+        if (repeat) continue;
+        try want.append(arena, id);
+    }
+    std.mem.sort([]const u8, want.items, {}, struct {
+        fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.lessThan(u8, a, b);
+        }
+    }.lessThan);
+    try std.testing.expectEqual(want.items.len, ids.len);
+    for (want.items, ids) |w, got| try std.testing.expectEqualStrings(w, got);
+}
+
 /// One `GET <base_url>/models` with the run's key and the config's `headers`,
 /// body capped at `max_models_body_bytes`. A redirect is an error, as it is for
 /// a turn, so the key never follows one.

@@ -14,6 +14,20 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- Fuzz harnesses, through `std.testing.fuzz`, for the two parser surfaces that
+  had none: the ACP `session/new` and `session/prompt` params a client sends,
+  and the provider's `GET /models` answer `discover_models` reads. The params
+  harness holds an accepted session to absolute directories, the servers the
+  params named, env keys and header names that cannot split a line, and the
+  credential a header actually spelled, and an accepted prompt to its text,
+  resource bodies and blob rule (base64 omitted, never carried through). The
+  model-list harness holds the ids to the valid, once-each, sorted list the
+  body spells under the length and count ceilings, and a refusal to a defect
+  an independent scan can find. Both run their corpus on every
+  `zig build test`.
+
 ### Fixed
 
 - A config path named by `--config` or `MICROAGENT_CONFIG` that cannot be
