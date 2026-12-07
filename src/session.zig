@@ -648,12 +648,19 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     }.lessThan);
 
     var deleting: usize = 0;
+    var aged_out: usize = 0;
     var i: usize = 0;
     while (i < found.items.len) : (i += 1) {
         // `i + keep` rather than `found.items.len - keep`, so a `keep` past the
         // size of the store underflows into a window that deletes all of it.
         const over_count = i + keep < found.items.len;
-        if (!over_count and !stampExpired(found.items[i].key.stamp, now_ns)) break;
+        const expired = stampExpired(found.items[i].key.stamp, now_ns);
+        if (!over_count and !expired) break;
+        // Counted apart from the count window so the note below can say the
+        // age window, not the count, took these: a clock set forward ages
+        // the whole store out at once, and the operator who did not set it
+        // has no other line to connect the empty store to.
+        if (expired and !over_count) aged_out += 1;
         deleting += 1;
     }
     if (deleting == 0) return 0;
@@ -668,6 +675,14 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     }
     if (failed != 0) net.note(io, arena, "microagent: {d} of {d} session logs under {s} could not be deleted ({s}); the store stays over its {d}-log limit and holds logs past the {d}-day age window until they can be\n", .{
         failed, deleting, shown, @errorName(first_err.?), keep, max_session_log_age_days,
+    });
+    // A prune the operator did not ask for in this run is named, or a store
+    // emptied by the age window (a clock set forward) leaves an empty
+    // directory and no line connecting the two. The routine one-log trim on
+    // a busy machine says nothing: naming every trim would teach the
+    // operator to ignore the line that matters.
+    if (aged_out != 0 or deleting - failed > 1) net.note(io, arena, "microagent: pruned {d} session log(s) under {s} ({d} past the {d}-day age window, {d}-log limit); the run's own log is kept\n", .{
+        deleting - failed, shown, aged_out, max_session_log_age_days, keep,
     });
     return deleting - failed;
 }

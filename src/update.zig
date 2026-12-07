@@ -576,9 +576,64 @@ fn exchange(
     return .{ .status = response.head.status };
 }
 
+/// The name beside the install the previous binary is kept under, so a bad
+/// deploy keeps a way back that needs no network and no re-download (the
+/// release that produced it may be gone, or the host offline). One copy,
+/// replaced on each install: a second bad deploy in a row spends it, but the
+/// copy it spends is the one the bad deploy already proved broken.
+const prev_binary_suffix = ".prev";
+
+/// Links the file at `target` to `<target>.prev` beside it, replacing any copy
+/// an earlier install kept, and syncs the directory so the name is durable.
+/// A hard link where the filesystem allows it (no bytes copied, same inode);
+/// where it does not, the bytes are copied through the atomic writer instead,
+/// still before the install renames anything over `target`. Best-effort only:
+/// a failure here costs the way back, never the install, so it is named on
+/// stderr and `replaceBinary` goes on. `target` is relative to `dir` here,
+/// the way `resolveSymlinkTarget` spells it.
+fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
+    // No file there yet (a first install to a fresh path) leaves nothing to
+    // set aside, and is not a failure to name.
+    _ = dir.access(io, target, .{}) catch return;
+    var prev_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const prev = std.mem.print(&prev_buf, "{s}{s}", .{ target, prev_binary_suffix }) catch return;
+    // A stale copy from an earlier install must not survive as a link target
+    // that `hardLink` would refuse, nor be mistaken for the binary this
+    // install is about to set aside.
+    dir.deleteFile(io, prev) catch {};
+    dir.hardLink(target, dir, prev, io, .{}) catch {
+        const bytes = dir.readFileAlloc(io, target, std.heap.page_allocator, .limited(max_asset_bytes)) catch |err| {
+            say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+            return;
+        };
+        defer std.heap.page_allocator.free(bytes);
+        var af = dir.createFileAtomic(io, prev, .{ .replace = true, .make_path = false, .permissions = exec_mode }) catch |err| {
+            say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+            return;
+        };
+        defer af.deinit(io);
+        af.file.writeStreamingAll(io, bytes) catch |err| {
+            say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+            return;
+        };
+        af.file.sync(io) catch |err| {
+            say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+            return;
+        };
+        af.replace(io) catch |err| {
+            say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+            return;
+        };
+    };
+    net.syncDir(dir, prev) catch {};
+}
+
 /// Replaces the file at `exe` with `bytes`, mode 0755, through an atomic
 /// rename. A symlink (or chain) is followed so the real binary changes and the
-/// links stay. On error the file is unchanged.
+/// links stay. On error the file is unchanged. Before the rename the file
+/// being replaced is linked beside it as `<name>.prev` (see
+/// `keepPreviousBinary`), so restoring the previous release is copying that
+/// file back over `exe`; the install line names it.
 fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(exe) orelse ".", .{});
     defer dir.close(io);
@@ -586,6 +641,8 @@ fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     const target = try net.resolveSymlinkTarget(io, dir, std.fs.path.basename(exe), &link_buf, &cur_buf, &next_buf);
+
+    keepPreviousBinary(io, dir, target);
 
     var af = try dir.createFileAtomic(io, target, .{ .replace = true, .make_path = true, .permissions = exec_mode });
     defer af.deinit(io);
@@ -632,7 +689,8 @@ const usage_text =
     \\                        else SSL_CERT_FILE
     \\
     \\stdout is the release page URL with --check, else one "Installed <tag> to
-    \\<path>" line (nothing when already current). -o json replaces that stdout
+    \\<path>" line naming the kept previous binary beside it (nothing when
+    \\already current). -o json replaces that stdout
     \\with one document (tag, page, running, relation, current, changed, path)
     \\and an already-current install sets changed to false. auto and text keep
     \\the text. Notes go to stderr. Exit 0:
@@ -862,7 +920,7 @@ pub fn run(
             .path = exe,
         }) catch |err| return fail(io, "{s} was installed, but the status could not be written to stdout ({s})", .{ shown_exe, @errorName(err) });
     } else {
-        const line = arena.print("Installed {s} to {s}", .{ tag, shown_exe }) catch
+        const line = arena.print("Installed {s} to {s} (previous kept at {s}{s})", .{ tag, shown_exe, shown_exe, prev_binary_suffix }) catch
             return fail(io, "{s} was installed", .{shown_exe});
         writeLine(io, arena, line) catch |err|
             return fail(io, "{s} was installed, but the install line could not be written to stdout ({s})", .{ shown_exe, @errorName(err) });
@@ -1904,6 +1962,30 @@ test "update: replacing follows a chain of symlinked destinations" {
     const inner = try tmp.dir.readLink(io, "versioned_bin", &link_buf);
     try std.testing.expectEqualStrings("real_bin", link_buf[0..inner]);
     try expectFile(tmp.dir, "real_bin", "new-content");
+    try expectFile(tmp.dir, "real_bin.prev", "old-content");
+}
+
+// The copy an install sets aside is the one release back, so a rollback needs
+// no network: copy `<name>.prev` back over `<name>`. A second install
+// replaces it with the binary that install superseded, never an older one.
+test "update: replacing keeps the previous binary beside the install" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try tmpFile(tmp, "microagent");
+    defer std.testing.allocator.free(exe);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "microagent", .data = "old-binary" });
+    try tmp.dir.setFilePermissions(io, "microagent", exec_mode, .{});
+    try replaceBinary(io, exe, "new-binary");
+    try expectFile(tmp.dir, "microagent", "new-binary");
+    try expectFile(tmp.dir, "microagent.prev", "old-binary");
+    const prev_mode = (try tmp.dir.statFile(io, "microagent.prev", .{})).permissions.toMode();
+    try std.testing.expectEqual(exec_mode.toMode(), prev_mode & 0o7777);
+
+    try replaceBinary(io, exe, "newer-binary");
+    try expectFile(tmp.dir, "microagent", "newer-binary");
+    try expectFile(tmp.dir, "microagent.prev", "new-binary");
 }
 
 test "update: replacing the binary twice leaves the one install" {

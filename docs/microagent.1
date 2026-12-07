@@ -249,9 +249,14 @@ downloads
 and its
 .I .sha256
 sidecar from the latest GitHub release and replaces the running binary only
-when the digest matches. A refusal touches nothing. stdout is one
+when the digest matches. A refusal touches nothing. Before the replace, the
+binary being superseded is kept beside it as
+.I <path>.prev
+(one copy, refreshed on each install); copying it back over
+.I <path>
+restores the previous release with no network. stdout is one
 .I "Installed <tag> to <path>"
-line, or nothing when the build is already current.
+line naming that copy, or nothing when the build is already current.
 .TP
 .BR \-c ", " \-\-check
 Report the latest release page URL on stdout and install nothing.

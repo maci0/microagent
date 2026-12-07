@@ -21,6 +21,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   elapsed milliseconds) for the calls each turn dispatched, written after
   the tools run so the outcomes are in the durable record. A budget-cut
   turn also gets a failure record instead of vanishing from the log.
+- `microagent update` keeps the binary it supersedes beside the install as
+  `<path>.prev` and names it on the install line, so a bad deploy rolls back
+  by copying that file back, with no network or re-download. And a session
+  store prune past the age window, or of more than one log at once, is named
+  on stderr with both counts, so a store emptied by a jumped clock has a line
+  to connect it to.
 - Fuzz harnesses, through `std.testing.fuzz`, for the two parser surfaces that
   had none: the ACP `session/new` and `session/prompt` params a client sends,
   and the provider's `GET /models` answer `discover_models` reads. The params

@@ -1021,8 +1021,21 @@ run, and the binary never reads a log back.
 ### What survives, and how to get it back
 
 The session log is the only durable artifact this program keeps of itself. There is no database,
-no queue and no object storage: the working tree a run edits and the config file under
-`~/.microagent` are the operator's to back up, not this program's.
+no queue and no object storage. Everything a run can lose falls into four piles, and each has a
+different way back:
+
+| what | survives | way back |
+| --- | --- | --- |
+| session log (`~/.microagent/sessions`, or `MICROAGENT_SESSION_DIR`) | power loss, unclean stop; pruned at 200 logs / 30 days | operator's own copy only; see below |
+| config (`~/.microagent/config.toml`, or `--config` / `MICROAGENT_CONFIG`) | power loss; written atomically, mode 600 | operator's own copy, or `microagent setup` to rebuild one |
+| working tree the tools edit | power loss mid-write (old or new whole, never half) | operator's version control; there is no undo log |
+| binary (`microagent update`) | power loss mid-install | `<path>.prev` kept beside it; copy it back |
+
+Nothing is replicated, queued or held anywhere else, so a lost machine loses all four piles at
+once unless the operator copies them out. In particular the config file and the session store sit
+beside each other under `~/.microagent` in the same failure domain as the working tree the run
+edits: backing up the one without the others, or backing up to a disk in the same machine, does not
+cover machine loss.
 
 **Each record is flushed to disk before the run carries on.** A record is written, the file is
 synced, and then the directory that holds the log is synced, so a new log's name is durable along
@@ -1036,17 +1049,33 @@ log is an append-only record of counters, a working directory, a model name, the
 the provider HTTP status and attempt count, and the tool calls each turn dispatched (name,
 outcome, elapsed milliseconds), never prompt or output text or tool arguments. No reader replays it, so a lost or deleted log loses an accounting trail, not work.
 The RPO for that trail is whatever the operator backs up themselves: to keep the store across a
-machine loss, copy `~/.microagent/sessions`, and the config file beside it because it may hold an
-`api_key`, to your own backup. The RTO for restoring such a copy is a file copy: the store is
+machine loss, copy `~/.microagent/`, config and sessions (and any `skills/` directory kept there)
+together — the config may hold an `api_key`, so copy it with the same care as a credential — to
+your own backup, off this machine. The RTO for restoring such a copy is a file copy: the store is
 JSONL a monitor reads directly, so putting the files back under `MICROAGENT_SESSION_DIR` is the
-whole restore, with no binary, no version match and no migration involved.
+whole restore, with no binary, no version match and no migration involved. That copy has never
+been restore-tested by this program: it is a folder copy, and whether it is current depends
+entirely on how often the operator takes it. A backup that was never restored is a hypothesis,
+so restore one copy somewhere harmless before trusting the habit.
+
+**The config and the working tree have no program-side backup either.** `setup` and the first-run
+template write atomically, so a power loss leaves the old config or the new one, never half of
+either — but a bad edit, a `rm`, or a run whose tools write bad content for hours is logical
+corruption no atomic rename protects against, and there is no point-in-time copy to fall back to.
+Recover a config by restoring the operator's copy or by running `microagent setup` again; recover
+the tree from version control. The tool's `write`/`edit` replace files whole, so the loss window
+inside a single file is one completed write, not a torn file.
 
 **The store prunes itself, under two windows.** It keeps the 200 most recent logs and drops
-anything older than 30 days, on every run and without confirmation, oldest first. Both windows
+anything older than 30 days, on every run and without confirmation, oldest first. A prune past
+the age window, or of more than one log at once, is named on stderr with both counts, so a store
+emptied at once has a line to connect it to. Both windows
 are measured against the machine's own clock, so a clock set forward ages the whole store out at
 once and a single run deletes all of it; back the store up before correcting a clock that jumped,
 and know that `MICROAGENT_SESSION_DIR` decides which directory is pruned, so copy one before
-changing the variable.
+changing the variable. There is no soft-delete window: a pruned or deleted log is gone, and the
+retention windows above (200 logs, 30 days) are also the RPO ceiling for a store nobody backs up —
+anything older cannot be recovered, only re-measured from the provider's billing.
 
 ## Failure handling
 
@@ -1211,7 +1240,13 @@ Each release publishes `microagent-<tag>-<triple>` for `x86_64-linux-musl`, `aar
 architecture that links no C library (`musl` in the name is only the target triple), so it runs on
 glibc and musl hosts alike and a `-gnu` build updates to it. The download is checked
 against its sidecar, and the running binary is replaced atomically (following a symlink to the real
-file) only when the digest matches. A mismatch, a missing asset, or a release page that is not a
+file) only when the digest matches. Before the replace, the binary being superseded is kept beside
+it as `<path>.prev` (one copy, refreshed on each install), and the install line names it: if the
+new release misbehaves, copying `<path>.prev` back over `<path>` restores the previous release
+with no network and no re-download. That copy lives in the same directory and under the same
+credentials as the binary it protects, so it covers a bad deploy, not a deleted directory or a
+lost disk; for those, re-installing from the release assets above is the way back. A mismatch, a
+missing asset, or a release page that is not a
 GitHub https URL leaves the binary untouched. `GITHUB_TOKEN` lifts the anonymous API rate limit; one
 holding a control character cannot go in a header, so it is named on stderr and the release is
 fetched anonymously rather than with the token dropped in silence.
