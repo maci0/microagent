@@ -128,4 +128,11 @@ uv_ids="$(sed -n 's/^[[:space:]]*id: \([A-Za-z0-9_-]*\)$/\1/p' "$venv_action")"
 { [ "$uv_asked" = required-uv-version ] && [ -n "$uv_step" ] && printf '%s\n' "$uv_ids" | grep -qx -- "$uv_step"; } || {
   echo "$venv_action installs no uv version the Makefile names: UV_VERSION is what 'make --no-print-directory required-uv-version' prints, and the step that installs uv reads no such output, its version: naming step '${uv_step:-none}', so setup-uv installs whichever release is newest and the program that resolves the hashed locks changes without a diff" >&2;
   echo "the step that installs uv has to read 'make --no-print-directory required-uv-version' into an output and pass that output as its version:" >&2; bad=1; }
+sc_asked="$(sed -n 's/.*make --no-print-directory required-shellcheck-version.*/required-shellcheck-version/p' "$venv_action")"
+sc_url="$(sed -n 's|.*shellcheck/releases/download/v\([^/]*\)/.*|\1|p' "$venv_action")"
+# because: '${version}' is literal text in the action's URL, not a variable to expand here
+# shellcheck disable=SC2016
+{ [ "$sc_asked" = required-shellcheck-version ] && [ "$sc_url" = '${version}' ]; } || {
+  echo "$venv_action does not install shellcheck from the Makefile pin" >&2;
+  bad=1; }
 test "$bad" -eq 0

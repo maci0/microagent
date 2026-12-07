@@ -448,12 +448,21 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
         (">-\n          printf '%s\\n'\n          ok", "printf '%s\\n' ok"),
         ("|\n          cat <<EOF\n          run: hello\n          EOF", "cat <<EOF\nrun: hello\nEOF\n"),
         ("|\n\n          echo ok", "\necho ok\n"),
-        ("echo \"${{ format('{0}', 'ok') }}\"", 'echo "github_expr"'),
-        ("echo \"${{ 'it''s }} quoted' }}\"", 'echo "github_expr"'),
+        ("echo \"${{ format('{0}', 'ok') }}\"", 'echo "$github_expr"'),
+        ("echo \"${{ 'it''s }} quoted' }}\"", 'echo "$github_expr"'),
         (
             "|-\n          echo \"${{\n            format('{0}', 'ok')\n          }}\"\n          echo ok",
-            'echo "github_expr\\\n\\\n"\necho ok',
+            'echo "$github_expr\\\n\\\n"\necho ok',
         ),
+        (
+            (
+                '|-\n          case "${{ runner.os }}-${{ runner.arch }}" in\n'
+                "            Linux-X64) echo ok ;;\n          esac"
+            ),
+            'case "$github_expr-$github_expr" in\n  Linux-X64) echo ok ;;\nesac',
+        ),
+        ("echo ${{ runner.os }}", 'echo "$github_expr"'),
+        ("echo '${{ runner.os }}'", "echo 'github_expr'"),
     )
     workflow.write_text(
         header + "jobs:\n" + job + "".join(f"      - run: {scalar}\n" for scalar, _ in values), encoding="utf-8"

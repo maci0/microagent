@@ -523,7 +523,7 @@ lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets li
 # ruff.toml targets, so a floor raised in one and not the other is a red gate
 # rather than two locks resolving for different interpreters.
 lint-versions:
-	@RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions.sh $(HARBOR_DIR)/requirements.txt
+	@RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' SHELLCHECK_VERSION='$(SHELLCHECK_VERSION)' sh scripts/lint-versions.sh $(HARBOR_DIR)/requirements.txt
 
 # That lint-versions.sh refuses what it is there to refuse, asked by perturbing
 # each file it reads and requiring the gate to go red on it.
@@ -542,7 +542,7 @@ lint-versions:
 # lint-versions.sh last changed. It runs in under two seconds. `check-refs`
 # runs check-refs-self-test.sh in `lint` for the same reason.
 lint-versions-selftest:
-	@RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' sh scripts/lint-versions-selftest.sh $(HARBOR_DIR)/requirements.txt
+	@RUFF_VERSION='$(RUFF_VERSION)' YAMLLINT_VERSION='$(YAMLLINT_VERSION)' SHELLCHECK_VERSION='$(SHELLCHECK_VERSION)' sh scripts/lint-versions-selftest.sh $(HARBOR_DIR)/requirements.txt
 
 # Each dependency set's lock is compared against the manifest it was compiled
 # from; what the three checks are is scripts/lint-lock.sh's to say. Both are

@@ -174,11 +174,11 @@ expect "the benchmark venv's interpreter" "$harbor_readme" drop_harbor_venv_floo
 # refused instead is the read going away, or the URL taking a literal of its
 # own, either of which leaves CI gating with a different shellcheck than
 # the Makefile names and nothing else in the tree saying so.
-drop_shellcheck_source() { edit_in_place "$linter_action" "s|SHELLCHECK_VERSION := //p|SHELLCHECK := //p|"; }
+drop_shellcheck_source() { edit_in_place "$linter_action" "s|required-shellcheck-version|required-shellcheck-broken|"; }
 expect "the shellcheck Makefile read in setup-linters" "$linter_action" drop_shellcheck_source
-# because: the sed program matches the action's literal $v, escaped for sed, in single quotes on purpose
+# because: the sed program matches the action's literal ${version}, escaped for sed, in single quotes on purpose
 # shellcheck disable=SC2016
-drop_shellcheck_url() { edit_in_place "$linter_action" 's|shellcheck/releases/download/v\$v/|shellcheck/releases/download/v0.0.1/|'; }
+drop_shellcheck_url() { edit_in_place "$linter_action" 's|shellcheck/releases/download/v\${version}/|shellcheck/releases/download/v0.0.1/|'; }
 expect "the shellcheck download URL in setup-linters" "$linter_action" drop_shellcheck_url
 
 # The version pins, the other thing the script refuses. RUFF_VERSION names the
