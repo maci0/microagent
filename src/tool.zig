@@ -1944,6 +1944,14 @@ const search_max_matches_per_file: usize = 200;
 /// `mem.print` firing at run time.
 const search_max_count_bytes = std.fmt.count("{d}", .{search_max_matches_per_file});
 
+/// Largest file `search` will scan, as `--max-filesize`. Without a bound rg
+/// reads every walked file in full however few matches it returns; a
+/// multi-gigabyte artifact or log costs that I/O per call. Sized to
+/// `max_read_bytes` so search never scans a file `read` would refuse whole.
+/// Note rg still scans a file named directly as the path regardless of size;
+/// the named-file case is the caller's explicit choice.
+const search_max_filesize_bytes = std.fmt.count("{d}", .{max_read_bytes});
+
 /// The same names as git pathspec exclusions, built at compile time. `git` is
 /// handed a pathspec rather than a glob, so the leading `!` comes off and the
 /// rest is rewritten, and the result is the same on every call: formatting
@@ -3112,11 +3120,12 @@ fn toolSearch(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceilin
     if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .search, refused, false, environ_map);
     const glob = chat.str(args.get("glob"));
     var max_count: [search_max_count_bytes]u8 = undefined;
+    var max_size: [search_max_filesize_bytes]u8 = undefined;
     var argv: std.ArrayList([]const u8) = .empty;
     // Sized by `search_max_count_bytes` from the count itself, so this print
     // cannot fail for want of room: the buffer is exactly as wide as the
     // decimal spelling, and a wider count is a compile error there.
-    try argv.appendSlice(arena, &.{ "rg", "--line-number", "--no-heading", "--color", "never", "--max-count", std.mem.print(&max_count, "{d}", .{search_max_matches_per_file}) catch unreachable, "--glob-case-insensitive" });
+    try argv.appendSlice(arena, &.{ "rg", "--line-number", "--no-heading", "--color", "never", "--max-count", std.mem.print(&max_count, "{d}", .{search_max_matches_per_file}) catch unreachable, "--max-filesize", std.mem.print(&max_size, "{d}", .{max_read_bytes}) catch unreachable, "--glob-case-insensitive" });
     if (glob) |g| {
         try argv.appendSlice(arena, &.{ "--glob", g });
     }

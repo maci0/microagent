@@ -75,26 +75,39 @@ const unicode_spaces = [_][]const u8{
 /// in U+00A0 is the rarer of the two by far.
 pub fn trimEnvValue(value: []const u8) []const u8 {
     var s = value;
-    while (true) {
-        s = std.mem.trim(u8, s, env_surrounding);
-        var taken = false;
+    // Ends only: advance from the front and retreat from the back, checking
+    // both sets at each end. The previous form rescanned the whole value with
+    // `std.mem.trim` after every single Unicode space removed, so a value
+    // padded with k spaces cost O(k * n) in mem.trim scans (n = whole value)
+    // plus 18 startsWith/endsWith probes per space.
+    while (s.len > 0) {
+        if (std.mem.indexOfScalar(u8, env_surrounding, s[0]) != null) {
+            s = s[1..];
+            continue;
+        }
+        if (s.len > 1 and std.mem.indexOfScalar(u8, env_surrounding, s[s.len - 1]) != null) {
+            s = s[0 .. s.len - 1];
+            continue;
+        }
+        var advanced = false;
         for (unicode_spaces) |space| {
             if (std.mem.startsWith(u8, s, space)) {
                 s = s[space.len..];
-                taken = true;
+                advanced = true;
                 break;
             }
         }
-        if (taken) continue;
+        if (advanced) continue;
         for (unicode_spaces) |space| {
-            if (std.mem.endsWith(u8, s, space)) {
+            if (s.len >= space.len and std.mem.endsWith(u8, s, space)) {
                 s = s[0 .. s.len - space.len];
-                taken = true;
+                advanced = true;
                 break;
             }
         }
-        if (!taken) return s;
+        if (!advanced) return s;
     }
+    return s;
 }
 
 test "every variable is trimmed of the whitespace a copy carries, and only at its ends" {

@@ -657,27 +657,20 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
         for (found.items) |f| arena.free(f.path);
         found.deinit(arena);
     }
-    // The walk is scoped: the walker holds the directory handle, and deleting
-    // through `dir` while it is still open closes that handle under it.
+    // Top level only: `createSessionLog` writes directly in the store, so a
+    // nested file is never this program's log. Iterating one level avoids
+    // opening every subdirectory a tool left in the store (open + read per
+    // entry) and avoids counting nested namesakes toward the window.
     {
-        var walker = dir.walk(arena) catch |err| {
-            net.note(io, arena, "microagent: the session store under {s} could not be walked for pruning ({s}); it is not pruned and is left as it stands\n", .{ shown, @errorName(err) });
-            return 0;
-        };
-        defer net.drainWalk(io, &walker);
+        var it = dir.iterate();
         while (true) {
-            const entry = walker.next(io) catch |err| {
+            const entry = it.next(io) catch |err| {
                 partialList(io, arena, shown, found.items.len, err);
                 return 0;
             } orelse break;
             if (entry.kind != .file) continue;
-            const key = logName(entry.basename) orelse continue;
-            // What is kept is the path from the store's root, not the basename.
-            // The walker enters every subdirectory it meets, and a basename
-            // deleted through the root either removes nothing or removes a
-            // different file with the same name, while still counting toward
-            // the limit: the store then looks pruned and is not.
-            const path_copy = arena.dupe(u8, entry.path) catch |err| {
+            const key = logName(entry.name) orelse continue;
+            const path_copy = arena.dupe(u8, entry.name) catch |err| {
                 partialList(io, arena, shown, found.items.len, err);
                 return 0;
             };
@@ -2001,19 +1994,20 @@ fn countSessionLogs(io: Io, arena: std.mem.Allocator, session_dir: []const u8) !
 const test_now_ns: i128 = @as(i128, max_session_logs + 1) * std.time.ns_per_s;
 
 fn countLogsIn(dir: Io.Dir, io: Io, arena: std.mem.Allocator) !usize {
-    var walker = try dir.walk(arena);
-    defer net.drainWalk(io, &walker);
+    _ = arena;
+    var it = dir.iterate();
     var n: usize = 0;
-    while (try walker.next(io)) |entry| {
+    while (try it.next(io)) |entry| {
         if (entry.kind != .file) continue;
-        if (logName(entry.basename) != null) n += 1;
+        if (logName(entry.name) != null) n += 1;
     }
     return n;
 }
 
-// Pruning walks the store, so a file that only shares a basename with a log is
-// the case that decides whether it deletes a directory's contents by accident.
-test "a log in a subdirectory is pruned where it is, not by its bare name" {
+// The pruner reads the store's top level only, so a namesake in a subdirectory
+// is never counted or deleted: `createSessionLog` writes in the store itself,
+// and recursing would open every subdirectory a tool left behind.
+test "a log in a subdirectory is left alone by the top-level pruner" {
     var store = try StoreFixture.init(std.testing.allocator);
     defer store.deinit();
     const io = store.io();
@@ -2029,18 +2023,11 @@ test "a log in a subdirectory is pruned where it is, not by its bare name" {
         try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "log" });
     }
 
-    // One log is past the limit, so exactly one delete is reported as well as
-    // made: a pruner that took the nested log and also counted the root's own
-    // name toward its report would leave the directory looking right.
-    try std.testing.expectEqual(@as(usize, 1), pruneSessions(io, arena, dir_path, test_now_ns));
+    // Top level holds 200 logs (1.jsonl..200.jsonl), already at the window,
+    // so nothing is deleted and the nested namesake survives untouched.
+    try std.testing.expectEqual(@as(usize, 0), pruneSessions(io, arena, dir_path, test_now_ns));
 
-    // The oldest is the nested one, and it goes where it is: counted, deleted,
-    // and the root's own `1.jsonl` is still a name the store holds. That root
-    // name is the case the pruner can get wrong, a delete addressed by basename
-    // alone taking it out along with the nested log, so the root names run from
-    // `1` and the nested log is the only one past the limit. Seeded any other
-    // way the assertion about it holds whether or not the two were told apart.
-    try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "0archive/1.jsonl", .{}));
+    try store.tmp.dir.access(io, "0archive/1.jsonl", .{});
     try store.tmp.dir.access(io, "1.jsonl", .{});
     try store.tmp.dir.access(io, try arena.print("{d}.jsonl", .{total - 1}), .{});
     try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, arena, dir_path));
