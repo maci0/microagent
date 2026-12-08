@@ -28,7 +28,13 @@ runs:
           exit 1
         fi
         archive="$RUNNER_TEMP/shellcheck.tar.xz"
-        curl -fL --retry 3 "https://github.com/koalaman/shellcheck/releases/download/v${version}/shellcheck-v${version}.linux.x86_64.tar.xz" \
+        # Bounded per attempt so a stalled connection fails the job in
+        # minutes rather than holding the runner to the job timeout. The
+        # digest check below is the pin; without sha256sum it would pipe
+        # through a missing tool, so refuse by name first.
+        command -v sha256sum >/dev/null || { echo "sha256sum is required to verify the ShellCheck download" >&2; exit 1; }
+        curl -fL --retry 3 --connect-timeout 10 --max-time 120 \
+          "https://github.com/koalaman/shellcheck/releases/download/v${version}/shellcheck-v${version}.linux.x86_64.tar.xz" \
           -o "$archive"
         printf '%s  %s\n' 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 "$archive" | sha256sum -c -
         tar -xJf "$archive" -C "$RUNNER_TEMP"

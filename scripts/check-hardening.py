@@ -8,7 +8,8 @@ pins their machine words), so the program-header fields are read at their
 ELF64 offsets and a header that is not that shape is refused rather than
 read the wrong way round. GNU_RELRO (0x6474E552) must be present and
 GNU_STACK (0x6474E551) must not carry the execute flag: a future link change
-that drops either fails `make check-release` instead of shipping quietly.
+that drops either fails `make check-assets`, which runs this check after
+`make release-assets`, instead of shipping quietly.
 """
 
 from __future__ import annotations

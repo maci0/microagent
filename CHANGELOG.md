@@ -42,6 +42,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- `make check-release` no longer runs `check-hardening`, which reads the
+  built assets in `dist/` and so refused every tag on a clean checkout
+  (including the release workflow's own runner) before anything was built.
+  `check-assets` runs it after `release-assets`, where the assets exist.
+- The ShellCheck download in `setup-linters` now bounds each attempt with
+  connect and overall timeouts and refuses a runner without `sha256sum`
+  instead of piping the digest check through a missing tool.
 - A re-issued `edit` or `multi_edit` on a CRLF file is now recognised as
   already applied instead of refused as not found: the resume check read the
   LF spelling the call carries against CRLF bytes, so a retry stranded on the

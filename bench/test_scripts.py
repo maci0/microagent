@@ -389,7 +389,7 @@ def check_hardening(directory: Path) -> None:
     """The ELF hardening reader refuses the link shapes `make check-hardening` exists to catch.
 
     The reader reads the assets with `python3` rather than `readelf`: a stock
-    macOS carries no `readelf`, and `check-release` is run on either published
+    macOS carries no `readelf`, and `check-assets` is run on either published
     platform. Without a check here the reader could pass every asset it was
     handed -- or be bypassed by a make edit -- and a dropped GNU_RELRO would
     ship quietly. A stand-in ELF names each refusal: no RELRO, no stack

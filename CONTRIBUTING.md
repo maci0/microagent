@@ -257,8 +257,8 @@ uses the same Makefile rules and publishes the checked section as its notes.
 `release-assets` empties `dist/` first: the workflow publishes `dist/microagent-*`,
 so old rehearsal assets must not remain there. `check-assets` runs the host binary
 and checks its version against `TAG` (the build version when unset), then checks
-each asset's object format and machine. `check-checksums` requires each asset's
-sidecar to name its actual digest.
+each asset's object format and machine and runs `check-hardening` over the Linux
+assets. `check-checksums` requires each asset's sidecar to name its actual digest.
 
 `check-reproducible` builds every target twice with cold caches and different
 clocks, timezones, locales and output directories. It builds the first target

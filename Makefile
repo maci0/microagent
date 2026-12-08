@@ -1214,7 +1214,10 @@ check-readme:
 # and land them in the next release under a version the consumer never ran. Both
 # are properties of the tree a contributor is about to tag, so both are asked
 # here rather than in the workflow that would refuse the tag. `check-changelog`
-# carries the rest, and this target is the whole of the tag gate.
+# carries the rest, and this target is the whole of the tag gate. Binary
+# hardening is not asked here: it reads the built assets in dist/, so it runs
+# from `check-assets` after `release-assets`, where a clean checkout has them.
+# Asking here refused every tag on a clean runner before anything was built.
 check-release:
 	@test -n "$(TAG)" || { printf 'usage: make check-release TAG=vX.Y.Z\n' >&2; exit 2; }; \
 	want="v$$($(MAKE) --no-print-directory version)"; \
@@ -1235,7 +1238,6 @@ check-release:
 	$(MAKE) --no-print-directory check-changelog VERSION=$(patsubst v%,%,$(TAG))
 	$(MAKE) --no-print-directory check-changelog-links
 	$(MAKE) --no-print-directory check-readme
-	$(MAKE) --no-print-directory check-hardening
 
 # The link under every heading in CHANGELOG.md is written by hand, and a
 # release moves two of them: cutting vX.Y.Z renames the `[Unreleased]` heading
@@ -1397,6 +1399,7 @@ check-assets:
 	    exit 1; \
 	  }; \
 	done; \
+	$(MAKE) --no-print-directory check-hardening; \
 	if [ -n "$$ran" ]; then \
 	  echo "$${prefix}* is a $$want build of every published target, and $${prefix}$$ran runs here"; \
 	else \
@@ -1410,10 +1413,11 @@ check-assets:
 # trade, and the macOS assets are PIE regardless (Mach-O MH_PIE). A stack canary
 # is not asked either: enabling it is a build error without a libc. The check
 # reads the ELF program headers rather than trusting a toolchain default, so a
-# future link change that drops one fails `check-release` instead of shipping
+# future link change that drops one fails `check-assets`, which runs this
+# target after `release-assets` has written dist/, instead of shipping
 # quietly. The reader is scripts/check-hardening.py rather than readelf: a
-# stock macOS has no readelf, and `check-release` is the target a contributor
-# on either published platform runs before a tag. Only ELF targets are read:
+# stock macOS has no readelf, and `check-assets` is the target a contributor
+# on either published platform runs after building the assets. Only ELF targets are read:
 # a missing Linux asset is refused (an empty dist/ would otherwise pass a
 # loop over nothing), while macOS Mach-O assets are skipped by this reader
 # rather than passed.
