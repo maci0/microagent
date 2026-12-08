@@ -707,15 +707,14 @@ fn runMain(init: std.process.Init) !u8 {
             if (net.nearestFlag(rest[0], &.{ "setup", "update", "upgrade", "schema", "acp", "--help", "-h" })) |near|
                 return usageError(io, "help takes no argument '{s}'; did you mean {s}?; subcommands are setup, update (or upgrade), schema, and acp", .{ clip(rest[0]), near });
             return usageError(io, "help takes no argument '{s}'; subcommands are setup, update (or upgrade), schema, and acp", .{clip(rest[0])});
-        }
-        else
-            // The word that names no subcommand is named, the way the
-            // single-argument case above names it: a count sends the reader
-            // back to the command line to work out which of the words is
-            // wrong, and a flag is the usual one. The count is kept because
-            // "help a b c" is a reader who passed a whole phrase and the
-            // number is what tells them so.
-            return usageError(io, "help takes at most one argument, the subcommand it documents; '{s}' names none, and {d} were given", .{ clip(helpOffender(rest)), rest.len });
+        } else
+        // The word that names no subcommand is named, the way the
+        // single-argument case above names it: a count sends the reader
+        // back to the command line to work out which of the words is
+        // wrong, and a flag is the usual one. The count is kept because
+        // "help a b c" is a reader who passed a whole phrase and the
+        // number is what tells them so.
+        return usageError(io, "help takes at most one argument, the subcommand it documents; '{s}' names none, and {d} were given", .{ clip(helpOffender(rest)), rest.len });
     }
 
     // `--help` and `--version` before the environment is read, so a variable

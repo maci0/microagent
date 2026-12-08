@@ -1443,15 +1443,51 @@ fn decodeAnsiC(command: []const u8, start: usize, out: []u8, kept: *usize) ?usiz
         }
         const e = command[i + 1];
         switch (e) {
-            'a' => { out[kept.*] = 7; kept.* += 1; i += 2; },
-            'b' => { out[kept.*] = 8; kept.* += 1; i += 2; },
-            'e', 'E' => { out[kept.*] = 27; kept.* += 1; i += 2; },
-            'f' => { out[kept.*] = 12; kept.* += 1; i += 2; },
-            'n' => { out[kept.*] = '\n'; kept.* += 1; i += 2; },
-            'r' => { out[kept.*] = '\r'; kept.* += 1; i += 2; },
-            't' => { out[kept.*] = '\t'; kept.* += 1; i += 2; },
-            'v' => { out[kept.*] = 11; kept.* += 1; i += 2; },
-            '\\', '\'', '"', '?' => { out[kept.*] = e; kept.* += 1; i += 2; },
+            'a' => {
+                out[kept.*] = 7;
+                kept.* += 1;
+                i += 2;
+            },
+            'b' => {
+                out[kept.*] = 8;
+                kept.* += 1;
+                i += 2;
+            },
+            'e', 'E' => {
+                out[kept.*] = 27;
+                kept.* += 1;
+                i += 2;
+            },
+            'f' => {
+                out[kept.*] = 12;
+                kept.* += 1;
+                i += 2;
+            },
+            'n' => {
+                out[kept.*] = '\n';
+                kept.* += 1;
+                i += 2;
+            },
+            'r' => {
+                out[kept.*] = '\r';
+                kept.* += 1;
+                i += 2;
+            },
+            't' => {
+                out[kept.*] = '\t';
+                kept.* += 1;
+                i += 2;
+            },
+            'v' => {
+                out[kept.*] = 11;
+                kept.* += 1;
+                i += 2;
+            },
+            '\\', '\'', '"', '?' => {
+                out[kept.*] = e;
+                kept.* += 1;
+                i += 2;
+            },
             'x' => {
                 var value: u32 = 0;
                 var digits: usize = 0;

@@ -1018,7 +1018,7 @@ pub const Servers = struct {
         var aw = std.Io.Writer.Allocating.fromArrayList(arena, &buf);
         for (self.items) |server| {
             for (server.tools) |tool| {
-                if (buf.items.len != 0) try aw.writer.writeByte(',');
+                if (aw.written().len != 0) try aw.writer.writeByte(',');
                 try aw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
                 try chat.writeJsonString(&aw.writer, tool.exposed);
                 try aw.writer.writeAll(",\"description\":");
