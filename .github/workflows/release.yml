@@ -31,6 +31,13 @@ jobs:
     timeout-minutes: 45
     permissions:
       contents: write
+      # The provenance attestation below mints a Sigstore certificate from
+      # this job's OIDC identity and writes the attestation to the
+      # repository; without either scope the step fails and no release
+      # publishes, which is the point: an unattested asset set is refused
+      # rather than shipped on its sidecars alone.
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -142,6 +149,19 @@ jobs:
           set -euo pipefail
           make --no-print-directory check-changelog VERSION="${GITHUB_REF_NAME#v}" > release-notes.md
           cat release-notes.md
+
+      # SLSA provenance for every asset in dist/, signed through the job's
+      # OIDC identity. The sidecars prove a download was not corrupted in
+      # transit; they are written by the same job that builds the assets, so
+      # they prove nothing about which workflow, commit and compiler
+      # produced them. This attestation binds each digest to this run, so a
+      # consumer can verify it with `gh attestation verify` without trusting
+      # the release account alone. It runs before publish so an asset set
+      # that cannot be attested is refused rather than published unattested.
+      - name: attest the release assets
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/microagent-*
 
       - name: publish
         env:

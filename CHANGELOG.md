@@ -45,6 +45,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `make check-changelog-tags` now asks every released heading but the
   newest for its tag, and every version tag for its heading.
 
+### Security
+
+- Release assets now carry a SLSA provenance attestation
+  (`actions/attest-build-provenance`, pinned by commit SHA like every other
+  action in the workflows) signed through the release job's OIDC identity and
+  verifiable with `gh attestation verify`. The `.sha256` sidecars prove a
+  download was not corrupted in transit; the attestation binds each asset
+  digest to the workflow, commit and compiler that produced it, so a
+  consumer no longer has to trust the release account alone.
+
 ## [0.35.0] - 2026-12-08
 
 ### Changed

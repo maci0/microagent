@@ -75,7 +75,8 @@ are on the [releases page](https://github.com/maci0/microagent/releases), each w
 sidecar, the `LICENSE`, and an SPDX inventory (`microagent-$v.spdx.json`). The inventory lists the
 assets with their digests, records that the binaries carry no third-party code and link no libc,
 and names the Python packages pinned for the linters and the benchmark adapter, none of which ships
-in a release. Pick your machine's target:
+in a release. Each asset also carries a SLSA provenance attestation from the
+release workflow, verifiable with `gh attestation verify`. Pick your machine's target:
 
 ```sh
 v=v0.35.0 t=x86_64-linux-musl

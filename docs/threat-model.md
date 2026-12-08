@@ -551,9 +551,11 @@ Harbor one: the key crosses into a third-party container at startup, before the 
   redirect that changes scheme or leaves the host's parent domain (`exchange`, `src/update.zig:520`).
   The chat request's unhandled redirect does not apply here.
 - The sidecar comes from the same release as the asset, so the checksum proves the
-  download was not corrupted in transit, not that the release was authorized. The trust
-  anchor is the GitHub account and the TLS session. There is no signature, attestation or
-  pinned digest.
+  download was not corrupted in transit, not that the release was authorized. Release
+  assets now also carry a SLSA provenance attestation signed through the release
+  job's OIDC identity (`actions/attest-build-provenance` in release.yml), verifiable
+  with `gh attestation verify`; `microagent update` does not check it, so the
+  self-attesting sidecar remains what the update path itself relies on.
 - A CA bundle named by the environment or `--ca-bundle` replaces the trust store the download
   is verified against (`loadCaBundle`, `src/net.zig:190`, called at `run`, `src/update.zig:768`).
   A bundle carrying one attacker-issued root substitutes the asset and the sidecar
