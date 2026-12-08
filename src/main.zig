@@ -279,6 +279,11 @@ fn writeAction(io: Io, action: Action) bool {
     };
 }
 
+const Jitter = struct {
+    pool: []const [8]u8,
+    cursor: usize = 0,
+};
+
 const Options = struct {
     prompt: []const u8 = "",
     repl: bool = false,
@@ -392,6 +397,13 @@ const Options = struct {
     /// moved between them. See `session.openAt`, which is where the pin is
     /// held.
     session_pinned_ns: ?i128 = null,
+    /// Retry jitter values drawn instead of `io.random`'s, one per wait.
+    /// Null draws from the OS as before. A test or simulated run hands values
+    /// in and gets waits it can spell in advance; exhaustion falls back to
+    /// `io.random`, which keeps production jitter cryptographically spread.
+    /// The pool is behind a pointer because `Options` is copied per turn:
+    /// the cursor must survive those copies or every turn replays jitter[0].
+    jitter: ?*Jitter = null,
     /// What the command line asked for. `--help` and `--version` stop the
     /// parse where they appear, before any option value is needed.
     action: Action = .run,
@@ -4389,11 +4401,11 @@ fn runTurn(
     var result = streamChat(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items) catch |err| switch (err) {
         error.Cancelled, error.Canceled => return .cut_off,
         error.BudgetExhausted => {
-            session_mod.writeFailure(io, arena, session, session_mod.elapsedMs(io, model_clock, asked), @errorName(err));
+            session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
             return .cut_off;
         },
         error.ResponseTooLarge => {
-            session_mod.writeFailure(io, arena, session, session_mod.elapsedMs(io, model_clock, asked), @errorName(err));
+            session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
             return .cut_off;
         },
         // A call the provider never answered is still a turn the log has to
@@ -4402,7 +4414,7 @@ fn runTurn(
         // that ended where it was last heard from rather than one that failed
         // there, and the reason survives only on a stderr nobody is reading.
         else => {
-            session_mod.writeFailure(io, arena, session, session_mod.elapsedMs(io, model_clock, asked), @errorName(err));
+            session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
             return err;
         },
     };
@@ -4412,7 +4424,7 @@ fn runTurn(
     // tools would report a rate for a generation that was never continuous. It
     // is on `model_clock` and not the budget's, because a suspended machine
     // spent no time generating: see that constant.
-    const model_ms = session_mod.elapsedMs(io, model_clock, asked);
+    const model_ms = recordElapsedMs(io, model_clock, asked, session);
     // The record is written after `finishTurn` so it carries the tool calls
     // this response dispatched (name/outcome/elapsed). The model time is
     // already taken above, so `elapsed_ms` is unchanged; only the landing
@@ -4422,7 +4434,7 @@ fn runTurn(
     // a ceiling fed zeros never fires (`msgs` here is still the request as
     // sent, before `finishTurn` appends this turn to it).
     spent.* +|= chat_mod.Usage.billedTokens(&result, msgs.items.len);
-    try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink);
+    try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink, opts.session_pinned_ns != null);
     session_mod.writeRecord(io, arena, session, model_ms, &result);
     if (result.unusable_calls != 0 or result.over_cap_fragments != 0) {
         try conversation_mod.appendMessage(gpa, msgs, "user", "Some requested tool calls were not dispatched because their id/name or JSON arguments were invalid, or the parallel-call limit was exceeded. Reissue only the missing work as valid tool calls.");
@@ -4908,6 +4920,31 @@ fn nextIdBytes(io: Io, opts: *Options) [16]u8 {
     return random;
 }
 
+/// The next retry-jitter value on `opts`, or fresh OS randomness when the
+/// run handed none in. Mirrors `nextIdBytes`: injected values are consumed
+/// in order, exhaustion falls back to the OS so production keeps spread.
+/// Behind `*Jitter` because `Options` is copied per turn.
+fn nextJitter(io: Io, opts: *const Options) u64 {
+    if (opts.jitter) |j| {
+        if (j.cursor < j.pool.len) {
+            defer j.cursor += 1;
+            return std.mem.readInt(u64, &j.pool[j.cursor], .little);
+        }
+    }
+    var random: [8]u8 = undefined;
+    io.random(&random);
+    return std.mem.readInt(u64, &random, .little);
+}
+
+/// Elapsed model/tool time for a session record: zero when the store was
+/// opened from a chosen instant, the real reading otherwise. A pinned log
+/// whose `ts` every record carries would otherwise still differ run to run
+/// in `elapsed_ms`, which is the same leak `openAt` already closed for `ts`.
+fn recordElapsedMs(io: Io, clock: Io.Clock, since: i96, session: *const ?session_mod.Session) u64 {
+    if (session_mod.isPinned(session)) return 0;
+    return session_mod.elapsedMs(io, clock, since);
+}
+
 fn endpoint(io: Io, arena: std.mem.Allocator, opts: *Options) !Endpoint {
     var uri = std.Uri.parse(opts.base_url) catch return error.InvalidUrl;
     var session_id: ?[]const u8 = null;
@@ -5241,7 +5278,7 @@ fn streamChatOnce(
             .headers = auth_headers,
             .extra_headers = ep.extra,
         }, opts.stall_timeout_s) catch |err| {
-            if (worthAnotherAttempt(.opened, err) and waitBeforeRetry(io, arena, shown_url, attempt, "opening the request to", err, budget)) continue;
+            if (worthAnotherAttempt(.opened, err) and waitBeforeRetry(io, arena, shown_url, attempt, "opening the request to", err, budget, &opts)) continue;
             return err;
         };
         req_slot = req;
@@ -5253,7 +5290,7 @@ fn streamChatOnce(
         var body_sent = false;
         withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, &body_chunk, prefix_now, wire, &body_sent }) catch |err| {
             const stage: request_stage = if (body_sent) .head else .sending;
-            if (worthAnotherAttempt(stage, err) and waitBeforeRetry(io, arena, shown_url, attempt, "sending the request body to", err, budget)) continue;
+            if (worthAnotherAttempt(stage, err) and waitBeforeRetry(io, arena, shown_url, attempt, "sending the request body to", err, budget, &opts)) continue;
             if (body_sent) noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
@@ -5262,7 +5299,7 @@ fn streamChatOnce(
         var response = withStallTimeout(io, opts.stall_timeout_s, std.http.Client.Request.receiveHead, .{ open, &redirect_buffer }) catch |err| {
             // A clean close before any response headers can be a stale connection.
             if (err == error.HttpConnectionClosing and
-                waitBeforeRetry(io, arena, shown_url, attempt, "waiting for response headers from", err, budget)) continue;
+                waitBeforeRetry(io, arena, shown_url, attempt, "waiting for response headers from", err, budget, &opts)) continue;
             noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
@@ -5298,10 +5335,8 @@ fn streamChatOnce(
             const tries = if (limited) rate_limited else attempt;
             const attempts = if (limited) opts.rate_limit_attempts else max_attempts;
             if (net.retryablePostStatus(response.head.status) and tries < attempts) {
-                var random: [8]u8 = undefined;
-                io.random(&random);
                 const step: u64 = if (limited) opts.rate_limit_backoff_ms else provider_backoff_ms;
-                const wait = retryWaitMs(response.head.bytes, net.nowSeconds(io), tries, step, std.mem.readInt(u64, &random, .little));
+                const wait = retryWaitMs(response.head.bytes, net.nowSeconds(io), tries, step, nextJitter(io, &opts));
                 // Three outcomes, each with its own reason. They are spelled
                 // out rather than as a block with a `break` out of it, because
                 // the break landed on the budget note below and reported a
@@ -5841,6 +5876,7 @@ fn finishTurn(
     deny_commands: []const []const u8,
     writable_roots: []const []const u8,
     acp_sink: ?*acp_mod.Sink,
+    pinned: bool,
 ) !void {
     try msgs.appendSlice(gpa, ",");
     try msgs.appendSlice(gpa, try assistantMessage(arena, result));
@@ -5895,12 +5931,12 @@ fn finishTurn(
                 // failure as text) is named here, so a result reading
                 // `error: OutOfMemory` says which of the calls ran out.
                 const spelled = try arena.print("error: {s}: {s}", .{ chat_mod.safeText(arena, call.name, 40), @errorName(err) });
-                const failed_ms = session_mod.elapsedMs(io, tool_clock, started_ns);
+                const failed_ms: u64 = if (pinned) 0 else session_mod.elapsedMs(io, tool_clock, started_ns);
                 result.tool_records.append(arena, .{ .name = call.name, .outcome = .failed, .elapsed_ms = failed_ms }) catch {};
                 noteToolOutcome(io, arena, call.name, .failed, failed_ms);
                 break :blk2 spelled;
             };
-            const outcome_ms = session_mod.elapsedMs(io, tool_clock, started_ns);
+            const outcome_ms: u64 = if (pinned) 0 else session_mod.elapsedMs(io, tool_clock, started_ns);
             const outcome: ToolOutcome = if (tool_mod.resultFailed(answer)) .failed else .ok;
             result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = outcome_ms }) catch {};
             noteToolOutcome(io, arena, call.name, outcome, outcome_ms);
@@ -6067,11 +6103,9 @@ fn noteTurnSentInFull(io: Io, arena: std.mem.Allocator, url: []const u8, err: []
 /// error. A retried request says so: without this line a provider that refuses
 /// two requests in a row and answers the third is a run that merely took
 /// longer, and nothing on the operator's screen explains the gap.
-fn waitBeforeRetry(io: Io, arena: std.mem.Allocator, url: []const u8, attempt: u32, what: []const u8, err: anyerror, budget: Budget) bool {
+fn waitBeforeRetry(io: Io, arena: std.mem.Allocator, url: []const u8, attempt: u32, what: []const u8, err: anyerror, budget: Budget, opts: *const Options) bool {
     if (attempt >= max_attempts) return false;
-    var random: [8]u8 = undefined;
-    io.random(&random);
-    const backoff = retryWaitMs("", 0, attempt, provider_backoff_ms, std.mem.readInt(u64, &random, .little));
+    const backoff = retryWaitMs("", 0, attempt, provider_backoff_ms, nextJitter(io, opts));
     if (!budget.canAffordWait(io, backoff)) {
         net.note(io, arena, "microagent: {s} {s} failed ({s}), and the {d}ms before another attempt would pass the run's budget; this one is the last\n", .{
             what, url, @errorName(err), backoff,
@@ -8902,6 +8936,21 @@ test "a refused request waits a growing, jittered backoff, never less than Retry
     }
     try std.testing.expectEqual(@as(u64, 1000), retryWaitMs(zero, now, 1, 1000, 0));
     try std.testing.expectEqual(@as(u64, 2000), retryWaitMs(none, now, 3, 1000, 0));
+}
+
+// Injected jitter is consumed in order through a copied `Options` (the
+// pointer survives the copy), so a simulated run spells its waits in
+// advance; exhaustion falls back to the OS rather than repeating a value.
+test "injected jitter draws in order through a copied options" {
+    const pool = [_][8]u8{ std.mem.toBytes(@as(u64, 1500)), std.mem.toBytes(@as(u64, 500)) };
+    var jitter: Jitter = .{ .pool = &pool };
+    const none = "HTTP/1.1 429 Too Many Requests\r\ncontent-length: 0\r\n\r\n";
+    const now = net.nowSeconds(std.testing.io);
+    var a: Options = .{ .jitter = &jitter };
+    const b = a;
+    try std.testing.expectEqual(@as(u64, 4500), retryWaitMs(none, now, 4, 1000, nextJitter(std.testing.io, &a)));
+    try std.testing.expectEqual(@as(u64, 3500), retryWaitMs(none, now, 4, 1000, nextJitter(std.testing.io, &b)));
+    try std.testing.expectEqual(@as(usize, 2), jitter.cursor);
 }
 
 /// A 429 head whose `Retry-After` is an IMF-fixdate naming an instant

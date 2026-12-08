@@ -781,6 +781,16 @@ pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
     return @intCast(@divTrunc(delta, std.time.ns_per_ms));
 }
 
+/// Whether `session` was opened from a chosen instant (`openAt`), so its
+/// records are a function of that instant rather than of the machine clock.
+/// A caller with a pinned store reads no elapsed time from the machine:
+/// the duration beside a pinned `ts` would be the one leak left in a log
+/// whose name and stamps are otherwise spelled in advance.
+pub fn isPinned(session: *const ?Session) bool {
+    const s = session.* orelse return false;
+    return s.pinned_ns != null;
+}
+
 /// One record per response, into the log this run opened.
 ///
 /// A failure to *open* the log is a null and costs the run nothing, so `open`
@@ -1232,6 +1242,7 @@ test "a store opened from a chosen instant is named from it and stamps its recor
     defer no_env.deinit();
 
     var session: ?Session = openAt(io, arena, &no_env, store, "test/model", pinned) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(isPinned(&session));
 
     const expected_name = try arena.print("{d}.jsonl", .{@as(u128, @intCast(pinned))});
 
