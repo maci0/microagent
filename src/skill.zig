@@ -217,10 +217,24 @@ fn resolvedRoot(env: *const std.process.Environ.Map, arena: std.mem.Allocator, p
 pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skills {
     var found: std.ArrayList(Skill) = .empty;
     for (root_list) |root| {
-        const dir = std.Io.Dir.openDirAbsolute(io, root.path, .{ .iterate = true }) catch |err| {
-            if (root.named or err != error.FileNotFound)
-                net.note(io, arena, "microagent: skills directory {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, root.path), @errorName(err) });
-            continue;
+        // `openDirAbsolute` asserts an absolute path, but `std.fs.path.resolve`
+        // only normalizes lexically: it never absolutizes a relative root
+        // against the working directory, so a root the operator writes
+        // relative (`MICROAGENT_SKILLS=skills`, `skills = ["skills"]`) reaches
+        // here still relative. Opening it through the working directory
+        // judges it where it was named; the opened handle is the one the
+        // walk below reads through.
+        const dir = blk: {
+            if (std.fs.path.isAbsolute(root.path)) break :blk std.Io.Dir.openDirAbsolute(io, root.path, .{ .iterate = true }) catch |err| {
+                if (root.named or err != error.FileNotFound)
+                    net.note(io, arena, "microagent: skills directory {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, root.path), @errorName(err) });
+                continue;
+            };
+            break :blk std.Io.Dir.cwd().openDir(io, root.path, .{ .iterate = true }) catch |err| {
+                if (root.named or err != error.FileNotFound)
+                    net.note(io, arena, "microagent: skills directory {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, root.path), @errorName(err) });
+                continue;
+            };
         };
         appendRootSkills(io, arena, dir, root.path, &found) catch |err| switch (err) {
             // The roots already walked are still handed back in the order the
@@ -1012,6 +1026,34 @@ test "a root written with a leading tilde is the home directory, not a directory
     const no_home = roots(std.testing.io, &bare, arena, &.{"~/skills"});
     try std.testing.expectEqual(@as(usize, 1), no_home.len);
     try std.testing.expect(std.mem.indexOf(u8, no_home[0].path, "~") != null);
+}
+
+test "a relative root is opened against the working directory, not asserted away" {
+    // `MICROAGENT_SKILLS=skills` names a root relative to the working
+    // directory. `std.fs.path.resolve` never absolutizes it, and `discover`
+    // fed the path as written to `openDirAbsolute`, whose assertion ended
+    // the run before the prompt was read: a missing skills directory became
+    // a crash instead of a skipped root. The relative spelling must open
+    // (and load its skills) or be skipped, never panic.
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "roots/one");
+    try tmp.dir.writeFile(io, .{ .sub_path = "roots/one/SKILL.md", .data = "---\nname: one\ndescription: d\n---\nthe body\n" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_path = cwd_buf[0..try std.Io.Dir.cwd().realPathFile(io, ".", &cwd_buf)];
+    const rel_root = try std.fs.path.relativeAlloc(arena, cwd_path, null, cwd_path, try std.fs.path.join(arena, &.{ base, "roots" }));
+    const set = discover(io, arena, &.{.{ .path = rel_root, .named = true }});
+    try std.testing.expectEqual(@as(usize, 1), set.items.len);
+    try std.testing.expectEqualStrings("one", set.items[0].name);
+    const missing = discover(io, arena, &.{.{ .path = "no-such-skills-dir", .named = true }});
+    try std.testing.expectEqual(@as(usize, 0), missing.items.len);
 }
 
 test "a skill call loads a body, and an unknown name lists what is there" {
