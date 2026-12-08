@@ -20,8 +20,9 @@ pub fn memcpyWords(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize) 
 
 /// Copies `len` bytes from `src` to `dest`, where the ranges may overlap either way. Neither pointer needs alignment.
 pub fn memmoveWords(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
-    const d = dest orelse return dest;
-    const s = src orelse return dest;
+    if (len == 0) return dest;
+    const d = dest.?;
+    const s = src.?;
     return copyWords(dest, src, len, if (@intFromPtr(d) <= @intFromPtr(s)) .forward else .backward);
 }
 
@@ -110,4 +111,9 @@ test "memmoveWords copies overlapping ranges in both directions" {
 
 test "memmoveWords with a zero length accepts null pointers, as the C contract does" {
     try std.testing.expectEqual(@as(?[*]u8, null), memmoveWords(null, null, 0));
+}
+
+test "memmoveWords with a zero length accepts a null source, as the C contract does" {
+    var dest: [4]u8 = undefined;
+    try std.testing.expectEqual(@as(?[*]u8, dest[0..].ptr), memmoveWords(dest[0..].ptr, null, 0));
 }

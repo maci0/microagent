@@ -255,10 +255,11 @@ const Capped = struct {
     fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
         const self: *Capped = @fieldParentPtr("writer", w);
         const n = std.Io.Writer.countSplat(data, splat);
-        if (n > self.limit - self.body.written().len) {
+        if (n > self.limit -| self.body.written().len) {
             self.over = true;
             return error.WriteFailed;
         }
+        if (data.len == 0) return n;
         for (data[0 .. data.len - 1]) |part| try self.body.writer.writeAll(part);
         try self.body.writer.splatBytesAll(data[data.len - 1], splat);
         return n;

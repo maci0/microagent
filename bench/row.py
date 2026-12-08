@@ -21,17 +21,19 @@ import sys
 def counted(value: str) -> int | None:
     """The count a shell field holds, or None when it holds no count.
 
-    The caller normalizes a harness's own `-` to `null` before this is reached,
-    so the only spelling of an absent count here is `null`. Writing 0 for it
-    would be a harness charged for no tokens rather than a harness that
+    `null` is what the shell passes for a field it never measured, and `-`
+    is the spelling `bench/run.sh` uses for a harness that reported no
+    tokens, normalized to `null` on the common path but able to reach here
+    when a substitution failed. Both read as absent rather than 0: writing
+    0 would be a harness charged for no tokens rather than a harness that
     reported none.
     """
-    return None if value == "null" else int(value)
+    return None if value in ("null", "-") else int(value)
 
 
 def seconds(value: str) -> float | None:
     """A duration the run measured, as a float, or None when it measured none."""
-    return None if value == "null" else float(value)
+    return None if value in ("null", "-") else float(value)
 
 
 def main() -> None:

@@ -105,7 +105,7 @@ pub const Skills = struct {
                 chat.safeText(arena, skill.description, max_skill_description_bytes),
             });
             if (buf.items.len + line.len > max_prompt_bytes) {
-                try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));
+                if (i > 0) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));
                 break;
             }
             try buf.appendSlice(arena, line);
@@ -320,7 +320,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
         // failed stops discovery (the caller returns what is held), so no
         // later skill is judged against a name that was never entered.
         taken.put(name, {}) catch |err| {
-            net.note(io, arena, "microagent: skill {s}: its name could not be recorded ({s}); it is skipped\n", .{chat.safeTextAll(arena, name), @errorName(err)});
+            net.note(io, arena, "microagent: skill {s}: its name could not be recorded ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
         };
         // A listing that stops holding skills is a listing the provider is
@@ -405,7 +405,7 @@ fn sortByName(items: []Skill) void {
 fn skillName(arena: std.mem.Allocator, dir_name: []const u8, text: []const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
     const named = field(text, "name") orelse dir_name;
     const raw = if (named.len == 0) dir_name else named;
-    if (raw.len > max_name_bytes) return error.InvalidName;
+    if (raw.len == 0 or raw.len > max_name_bytes) return error.InvalidName;
     for (raw) |c| {
         const ok = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
         if (!ok) return error.InvalidName;
@@ -664,6 +664,7 @@ test "a skill name comes from the frontmatter, else the directory, and must be a
     try std.testing.expectEqualStrings("dir", try skillName(arena, "dir", "no frontmatter\n"));
     try std.testing.expectError(error.InvalidName, skillName(arena, "dir", "---\nname: two words\n---\n"));
     try std.testing.expectError(error.InvalidName, skillName(arena, "dir", "---\nname: " ++ chat.repeat(100, "x").* ++ "\n---\n"));
+    try std.testing.expectError(error.InvalidName, skillName(arena, "", "no frontmatter\n"));
 }
 
 test "the description falls back to the body's first line" {
