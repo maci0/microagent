@@ -844,7 +844,7 @@ fn runMain(init: std.process.Init) !u8 {
             // same line an operator already greps for the failure.
             const msg = try arena.print("microagent: the run against {s} failed after {d}ms: {s}\n", .{
                 displayUrl(arena, opts.base_url),
-                session_mod.elapsedMs(io, budget_clock, run_started_ns),
+                optsElapsedMs(io, budget_clock, run_started_ns, &opts),
                 @errorName(err),
             });
             net.writeErr(io, msg);
@@ -4064,7 +4064,7 @@ fn run(
     var repeat_rounds: usize = 0;
     var failed_tools: u64 = 0;
     var final_end: ?TurnEnd = null;
-    defer if (final_end) |ended| noteRunSummary(io, arena, ended, session_mod.elapsedMs(io, budget_clock, started), @min(turn + 1, opts.max_turns), failed_tools, usage.*, opts.acp_sink);
+    defer if (final_end) |ended| noteRunSummary(io, arena, ended, optsElapsedMs(io, budget_clock, started, &opts), @min(turn + 1, opts.max_turns), failed_tools, usage.*, opts.acp_sink);
     while (turn < opts.max_turns) : (turn += 1) {
         _ = turn_state.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
         if (opts.acp_sink) |s| if (s.isCancelled()) {
@@ -5074,6 +5074,19 @@ fn nextJitter(io: Io, opts: *const Options) u64 {
 /// in `elapsed_ms`, which is the same leak `openAt` already closed for `ts`.
 fn recordElapsedMs(io: Io, clock: Io.Clock, since: i96, session: *const ?session_mod.Session) u64 {
     if (session_mod.isPinned(session)) return 0;
+    return session_mod.elapsedMs(io, clock, since);
+}
+
+/// Elapsed time for a stderr line naming a whole run or prompt. Same pin
+/// rule as `recordElapsedMs` but keyed on `opts`, because these lines are
+/// written before/outside a session log exists to ask (`acpRunPrompt`'s tap
+/// fires whether the turn opened a log, and the CLI failure line fires
+/// when `run` may have refused before one). A simulated run spelling its
+/// scenario counts on every byte to be a function of its inputs; an
+/// `in {d}ms` nobody pinned is the one field that moves between replays
+/// of the same seed, so two captures of one run never diff clean.
+fn optsElapsedMs(io: Io, clock: Io.Clock, since: i96, opts: *const Options) u64 {
+    if (opts.session_pinned_ns != null) return 0;
     return session_mod.elapsedMs(io, clock, since);
 }
 
@@ -9199,6 +9212,28 @@ test "injected jitter draws in order through a copied options" {
     try std.testing.expectEqual(@as(u64, 4500), retryWaitMs(none, now, 4, 1000, nextJitter(std.testing.io, &a)));
     try std.testing.expectEqual(@as(u64, 3500), retryWaitMs(none, now, 4, 1000, nextJitter(std.testing.io, &b)));
     try std.testing.expectEqual(@as(usize, 2), jitter.cursor);
+}
+
+// The pin that holds a session log's ts and elapsed_ms steady has to hold
+// the stderr companions too, or a replay of one scenario differs exactly
+// where a reader greps: the run summary, the prompt line, the failure line.
+// Pinned reads zero without consulting the clock at all (paired with the
+// unpinned half, which must read the clock, or the equality would also pass
+// if the helper simply never read it).
+test "a pinned run spells zero elapsed on its stderr lines" {
+    const io = std.testing.io;
+    const since = Io.Timestamp.now(io, budget_clock).nanoseconds;
+    var pinned: Options = .{ .session_pinned_ns = 1_700_000_000_000_000_000 };
+    try std.testing.expectEqual(@as(u64, 0), optsElapsedMs(io, budget_clock, since, &pinned));
+    var unpinned: Options = .{};
+    try std.testing.expect(optsElapsedMs(io, budget_clock, since, &unpinned) < 60_000);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "microagent: run answered in 0ms (2 turn(s), 0 failed tool(s), 0 prompt / 0 completion / 0 total tokens)\n",
+        try runSummaryLine(arena, .answered, optsElapsedMs(io, budget_clock, since, &pinned), 2, 0, .{}),
+    );
 }
 
 /// A 429 head whose `Retry-After` is an IMF-fixdate naming an instant
@@ -13438,10 +13473,10 @@ fn acpRunPrompt(
     // of how long the prompt took.
     const started_ns = Io.Timestamp.now(io, tool_clock).nanoseconds;
     const stop = acpPromptTurn(io, conn, client, environ, session, text) catch |err| {
-        noteAcpPrompt(io, conn.arena, session.id, session_mod.elapsedMs(io, tool_clock, started_ns), "", @errorName(err), .{});
+        noteAcpPrompt(io, conn.arena, session.id, optsElapsedMs(io, tool_clock, started_ns, &session.opts), "", @errorName(err), .{});
         return err;
     };
-    noteAcpPrompt(io, conn.arena, session.id, session_mod.elapsedMs(io, tool_clock, started_ns), stop.reason, "", stop.usage);
+    noteAcpPrompt(io, conn.arena, session.id, optsElapsedMs(io, tool_clock, started_ns, &session.opts), stop.reason, "", stop.usage);
     return stop;
 }
 

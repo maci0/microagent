@@ -281,12 +281,49 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
     var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
-    var it = dir.iterate();
+    // Directory names are gathered and sorted before any skill is read.
+    // `Dir.iterate` order is the filesystem's, which is creation order on
+    // one machine and hash order on another, so reading in that order made
+    // three things a function of it: which duplicate wins within a root
+    // (the `taken` check below), which `max_skills` of an over-full root
+    // are retained, and the order a later root's skills are judged
+    // against. Sorting by directory name makes all three a function of
+    // the directory contents alone, which is what a replay of the same
+    // tree is: the listing is sorted at the end either way, but the sort
+    // cannot un-read a skill the cap or a duplicate already dropped.
+    // Entry names are copied out of the iterator (which reuses its path
+    // buffer) before the sort, into their own arena: the head scratch
+    // below resets per entry and would free them, and the run arena above
+    // never frees at all, so a root with more directories than skills
+    // kept would hold every name for the run. The listing arena lives
+    // exactly for this root's pass and is handed back at its end.
+    const listed_entry = struct { name: []const u8, kind: Io.File.Kind };
+    var listing_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer listing_state.deinit();
+    const listing = listing_state.allocator();
+    var entries: std.ArrayList(listed_entry) = .empty;
+    defer entries.deinit(listing);
+    var listed = dir.iterate();
     while (true) {
-        const entry = it.next(io) catch |err| {
+        const entry = listed.next(io) catch |err| {
             net.note(io, arena, "microagent: skills directory {s} could not be listed ({s}); the skills after this point are not found\n", .{ chat.safeTextAll(arena, root_path), @errorName(err) });
             break;
         } orelse break;
+        entries.append(listing, .{ .name = listing.dupe(u8, entry.name) catch |err| {
+            net.note(io, arena, "microagent: skills directory {s} could not be listed ({s}); the skills after this point are not found\n", .{ chat.safeTextAll(arena, root_path), @errorName(err) });
+            break;
+        }, .kind = entry.kind }) catch |err| {
+            net.note(io, arena, "microagent: skills directory {s} could not be listed ({s}); the skills after this point are not found\n", .{ chat.safeTextAll(arena, root_path), @errorName(err) });
+            break;
+        };
+    }
+    std.mem.sort(listed_entry, entries.items, {}, struct {
+        fn lessThan(_: void, a: listed_entry, b: listed_entry) bool {
+            return std.mem.lessThan(u8, a.name, b.name);
+        }
+    }.lessThan);
+    for (entries.items) |listed_entry_item| {
+        const entry = listed_entry_item;
         if (found.items.len >= max_skills) {
             net.note(io, arena, "microagent: skills directory {s} holds more than the {d} skills this run retains; the rest are not read\n", .{ chat.safeTextAll(arena, root_path), max_skills });
             break;
@@ -746,9 +783,11 @@ test "skills are discovered from a root, sorted, and a directory without one is 
 
 // Past `max_skills` the rest of the root is not read, so the run retains at
 // most that many skills however large the directory is. Which of the root's
-// skills those are depends on the order the directory lists in, so only the
-// count is pinned.
-test "discovery retains no more than max_skills from a root" {
+// skills those are is the first ones in directory-name order (`appendRootSkills`
+// sorts the listing before reading), so the retained set is a function of the
+// directory contents alone and the boundary skill is the one just past the
+// cap in that order, whichever order the filesystem listed them in.
+test "discovery retains no more than max_skills from a root, the first in name order" {
     const gpa = std.testing.allocator;
     var state = std.heap.ArenaAllocator.init(gpa);
     defer state.deinit();
@@ -771,6 +810,40 @@ test "discovery retains no more than max_skills from a root" {
     const root_list = [_]Root{.{ .path = root, .named = true }};
     const set = discover(io, arena, &root_list);
     try std.testing.expectEqual(max_skills, set.items.len);
+    // The retained set is the first in directory-name order: `s0` always in,
+    // and the last by that order (`s999`, `s1026`, `s1027` sort past the
+    // ten-full of names) always out, whichever order the loop above created
+    // them in. Without the sorted read this pair is creation order.
+    try std.testing.expect(set.get("s0") != null);
+    try std.testing.expect(set.get("s1027") == null);
+}
+
+// Two directories in one root naming the same skill: the first in
+// directory-name order wins, so the winner is spelled by the tree rather
+// than by which directory the filesystem happened to list first. Created
+// loser-first, on purpose: a listing in creation order would keep it.
+test "a duplicate name in one root is won by the first directory in name order" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    try tmp.dir.createDirPath(io, "ztwin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "ztwin/SKILL.md", .data = "---\nname: twin\ndescription: second by name\n---\nsecond body\n" });
+    try tmp.dir.createDirPath(io, "atwin");
+    try tmp.dir.writeFile(io, .{ .sub_path = "atwin/SKILL.md", .data = "---\nname: twin\ndescription: first by name\n---\nfirst body\n" });
+
+    const root_list = [_]Root{.{ .path = root, .named = true }};
+    const set = discover(io, arena, &root_list);
+    try std.testing.expectEqual(@as(usize, 1), set.items.len);
+    try std.testing.expectEqualStrings("first by name", set.items[0].description);
+    try std.testing.expectEqualStrings("first body\n", try load(io, arena, set.get("twin").?));
 }
 
 // A skill past the cap is not a skill this run offers, and the one below it
