@@ -4123,7 +4123,7 @@ fn isTestRun(call_name: []const u8, args: []const u8) bool {
             window[filled] = word;
             filled += 1;
         } else {
-            std.mem.copyForwards([]const u8, window[0 .. window.len - 1], window[1..]);
+            @memmove(window[0 .. window.len - 1], window[1..]);
             window[window.len - 1] = word;
         }
         for (test_runner_words) |entry| {
