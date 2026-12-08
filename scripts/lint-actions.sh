@@ -39,7 +39,19 @@
 #      - every `actions/checkout` step must set `persist-credentials: false`.
 #        The default writes the job's token into `.git/config`, where a later
 #        step that runs a build script, a test, or a fetched dependency has it
-#        in its environment and in its git remote helpers.
+#        in its environment and in its git remote helpers. Asked of composite
+#        actions too: a checkout there runs in the calling job with the same
+#        token, and a rule that only read job steps never saw one.
+#      - no `run:` body interpolates an attacker-writable context. Actions
+#        substitutes `${{ }}` before the shell parses a word, so quoting the
+#        expansion does not quote the value: a branch or issue title carrying
+#        `$(...)` runs whatever it carries, in a job whose token the checkout
+#        step above is at pains not to persist. The spellings that carry such
+#        text are the event payload, the head/base/ref names, and a workflow
+#        input; a value the workflow file itself declares (`matrix.*`,
+#        `runner.*`, `steps.*` outputs) is not writable by anyone who can open
+#        the pull request. The safe spelling is an `env:` block the script
+#        reads quoted, which is the one release.yml already uses for its tag.
 #
 # The rules are asked of the workflows and composite actions alike, and a
 # document with no `jobs:` (a Dependabot schedule, a composite action) is
@@ -112,27 +124,70 @@ for filename in sys.argv[1:]:
             print(f"{filename}:{node.start_mark.line + 1}: {message}", file=sys.stderr)
             bad = True
 
+    # Steps shared by the rules below: a job's steps and a composite action's.
+    # Both run in the calling job with its token, so a checkout or an
+    # interpolation in either reaches the same `.git/config` and the same
+    # shell. The `shell:` rule is composite-only, because a job step has the
+    # runner's bash default and a composite step has none.
+    def steps_of(owner):
+        steps = fields(owner).get("steps")
+        return steps.value if isinstance(steps, yaml.SequenceNode) else []
+
+    def refuse(message):
+        global bad
+        print(f"{filename}:{message}", file=sys.stderr)
+        bad = True
+
+    # An attacker-writable `${{ }}` inside a `run:` body, in a job or a
+    # composite action alike. Substitution happens before the shell parses,
+    # so the quoting around the expression is not a defence the checker can
+    # credit; the defence is the `env:` block, read quoted by the script.
+    untrusted = re.compile(r"\$\{\{[^}]*\b(?:github\.event\b|github\.head_ref\b|github\.base_ref\b|github\.ref\b|github\.ref_name\b|inputs\.)")
+    for owner in owners:
+        for step in steps_of(owner):
+            body = fields(step).get("run")
+            if isinstance(body, yaml.ScalarNode) and untrusted.search(body.value):
+                refuse(
+                    f"{body.start_mark.line + 1}: a run: body interpolates an attacker-writable context, "
+                    "and Actions substitutes before the shell parses, so quoting it does not quote the value; "
+                    "put it in an env: block and read it quoted there"
+                )
+
     # The runner semantics below: workflow documents only. A composite action
-    # has no jobs to time out and no token of its own; a Dependabot schedule
-    # runs nothing. Both carry `jobs:` absent and are skipped for the workflow
-    # rules, while the composite `shell:` rule is asked of them alone.
+    # has no jobs to time out and no permissions of its own; a Dependabot
+    # schedule runs nothing. Both carry `jobs:` absent and are skipped for the
+    # workflow rules, while the composite `shell:` rule and the two step rules
+    # above are asked of them alone.
     composite_runs = root.get("runs")
     if isinstance(composite_runs, yaml.MappingNode):
-        steps = fields(composite_runs).get("steps")
-        if isinstance(steps, yaml.SequenceNode):
-            for step in steps.value:
-                step_fields = fields(step)
-                if "run" in step_fields and "shell" not in step_fields:
-                    print(
-                        f"{filename}:{line_of(step_fields['run'])}: "
-                        "a composite action's run: step names no shell:, and Actions runs no default "
-                        "for one: the job fails with a message about the missing key",
-                        file=sys.stderr,
-                    )
-                    bad = True
+        for step in steps_of(composite_runs):
+            step_fields = fields(step)
+            if "run" in step_fields and "shell" not in step_fields:
+                print(
+                    f"{filename}:{line_of(step_fields['run'])}: "
+                    "a composite action's run: step names no shell:, and Actions runs no default "
+                    "for one: the job fails with a message about the missing key",
+                    file=sys.stderr,
+                )
+                bad = True
 
     jobs_node = root.get("jobs")
     if not isinstance(jobs_node, yaml.MappingNode):
+        # A composite action's steps run in the calling job, so its checkout
+        # is asked the persist-credentials question here rather than skipped
+        # with the workflow rules it has no jobs for.
+        for step in steps_of(composite_runs):
+            step_fields = fields(step)
+            uses = step_fields.get("uses")
+            if not isinstance(uses, yaml.ScalarNode) or not uses.value.startswith("actions/checkout@"):
+                continue
+            options = step_fields.get("with")
+            option_fields = fields(options) if isinstance(options, yaml.MappingNode) else {}
+            if text_of(option_fields.get("persist-credentials")).lower() not in ("false", "no", "off"):
+                refuse(
+                    f"{line_of(uses)}: a composite action checks out without persist-credentials: false, "
+                    "so the calling job's token is left in .git/config where a later build or test step can use it"
+                )
         continue
 
     def workflow_message(node, message):

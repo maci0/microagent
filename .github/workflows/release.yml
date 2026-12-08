@@ -149,9 +149,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          # The release is created as a draft and published one step later, so a
-          # run that died in between leaves a release the next run finds. A
-          # draft was never public: finishing it is what the run was for, and
+          # The release is created as a draft and published by the step after
+          # next, once that step has read it back and compared it with dist/,
+          # so a run that died in between leaves a release the next run finds.
+          # A draft was never public: finishing it is what the run was for, and
           # the assets are rebuilt byte-identical, so the rerun converges on the
           # same published release. A published one is refused, because a
           # consumer has it and replacing it is not this workflow's call. An
@@ -175,7 +176,11 @@ jobs:
             # The notes too. The draft carries the notes file the run that
             # created it wrote, and a rerun after a changelog correction would
             # otherwise publish those. The assets above are already this run's.
-            gh release edit "${GITHUB_REF_NAME}" --notes-file release-notes.md --draft=false
+            # The draft flag is not touched here: the next step reads the
+            # release back and publishes it only once the comparison passes,
+            # because a release this step made public and that step then
+            # refused is one the rerun path above will not touch either.
+            gh release edit "${GITHUB_REF_NAME}" --notes-file release-notes.md
             exit 0
           fi
           # The changelog section is the release note, so a consumer reads what
@@ -183,7 +188,6 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" --verify-tag --draft \
             --title "microagent ${GITHUB_REF_NAME}" --notes-file release-notes.md \
             dist/microagent-*
-          gh release edit "${GITHUB_REF_NAME}" --draft=false
 
       # Publishing hands a glob to the API and reports success, which says the
       # call was accepted rather than that the release carries what a consumer
@@ -200,9 +204,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # The release is still the draft the publish step left: it becomes
+          # public only below, after every comparison has passed, so a refusal
+          # here leaves a draft the rerun path can finish rather than a public
+          # release carrying assets no run will replace.
           is_draft="$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft)"
-          if [ "$is_draft" != "false" ]; then
-            echo "release ${GITHUB_REF_NAME} is still a draft after publish" >&2
+          if [ "$is_draft" != "true" ]; then
+            echo "release ${GITHUB_REF_NAME} is not the draft publish left behind" >&2
             exit 1
           fi
 
@@ -263,4 +271,13 @@ jobs:
             fi
           done
           asset_count="$(printf '%s\n' "$built" | wc -l)"
+          # Every comparison passed: only now does the draft become the
+          # release. A failure above leaves it a draft, which the publish
+          # step's rerun path finishes on the next run.
+          gh release edit "${GITHUB_REF_NAME}" --draft=false
+          is_draft="$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft)"
+          if [ "$is_draft" != "false" ]; then
+            echo "release ${GITHUB_REF_NAME} is still a draft after publish" >&2
+            exit 1
+          fi
           echo "published release ${GITHUB_REF_NAME} carries $asset_count assets, each byte-identical to dist/ and matching its sidecar"

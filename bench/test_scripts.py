@@ -613,11 +613,41 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
             "runs:\n  using: composite\n  steps:\n    - run: echo ok\n",
             "no shell:",
         ),
+        (
+            "a composite checkout that keeps its credentials",
+            "runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@" + "a" * 40 + " # v7.0.1\n",
+            "persist-credentials",
+        ),
+        (
+            "an event interpolated into a run body",
+            header + "jobs:\n" + job + '      - run: echo "${{ github.event.issue.title }}"\n',
+            "attacker-writable",
+        ),
+        (
+            "a head ref interpolated into a composite run body",
+            "runs:\n  using: composite\n  steps:\n    - run: echo ${{ github.head_ref }}\n      shell: bash\n",
+            "attacker-writable",
+        ),
     ):
         workflow.write_text(body, encoding="utf-8")
         result = run(ROOT / "scripts/lint-actions.sh", str(workflow), env=env)
         expect(result.returncode != 0 and said in result.stderr, f"{name}: {result}")
         expect("Traceback" not in result.stderr, f"{name}: {result}")
+
+    # The spellings the two rules above leave alone: a value the workflow
+    # file itself declares, and the same untrusted text arriving through an
+    # env: block the script reads quoted.
+    for body in (
+        header + "jobs:\n" + job + "      - run: make check-asset-run TARGET=${{ matrix.release_target }}\n",
+        header + "jobs:\n" + job + "      - run: echo ${{ runner.os }}\n",
+        header + "jobs:\n" + job + '      - env:\n          X: ${{ github.head_ref }}\n        run: echo "$X"\n',
+        "runs:\n  using: composite\n  steps:\n"
+        "    - uses: actions/checkout@" + "a" * 40 + " # v7.0.1\n"
+        "      with:\n        persist-credentials: false\n",
+    ):
+        workflow.write_text(body, encoding="utf-8")
+        result = run(ROOT / "scripts/lint-actions.sh", str(workflow), env=env)
+        expect(result.returncode == 0, result)
 
     # The workflow the gate accepts is the one the tree ships: every file
     # `make lint-ci` hands the checker passes, and a rule that fired on one of

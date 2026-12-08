@@ -30,6 +30,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `<path>.bak` (0600, one copy), so a bad save rolls back by copying it back.
 - `microagent update` syncs the directory entry of the `<path>.prev` hard link
   it keeps, so the rollback copy it names is durable, not only its bytes.
+- The release workflow now publishes its draft only after the read-back step
+  has compared every asset against `dist/` and its sidecar, so a mismatch
+  leaves a draft the next run can finish instead of a public release no run
+  will replace. `scripts/lint-actions.sh` now asks a composite action's
+  checkout for `persist-credentials: false` and refuses an attacker-writable
+  `${{ }}` context (`github.event.*`, the head/base/ref names, `inputs.*`)
+  interpolated into a `run:` body, where Actions substitutes before the
+  shell parses and quoting the expansion quotes nothing.
 - The changelog no longer lists a `0.21.0` release. No such version was
   tagged or published: `build.zig.zon` went from `0.20.0` to `0.22.0`, so
   the allocation and lint changes the phantom heading claimed ship in
