@@ -664,16 +664,13 @@ pub fn countArg(v: ?std.json.Value) ?u64 {
     };
 }
 
-/// A count as a `u64`: an integer, a float (truncated, and clamped at both
-/// ends), or a number spelled as a string or `number_string`. A bool, a
-/// container, a null and an absent field are all 0, which is the right answer
-/// for a counter that starts at zero and the wrong one for folding a frame into
-/// a total.
-pub fn num(v: ?std.json.Value) u64 {
+/// `countArg` with the absent answer spelled zero, for the caller that
+/// answers a total a frame left out as no count at all.
+fn numOrZero(v: ?std.json.Value) u64 {
     return countArg(v) orelse 0;
 }
 
-/// A count a frame carried, or null when the frame left it out. `num` answers 0
+/// A count a frame carried, or null when the frame left it out. `numOrZero` answers 0
 /// for both, which is the right answer for a counter that starts at zero and
 /// the wrong one for folding one frame into a total another frame already set:
 /// a frame that carries `cached_tokens` alone must not read as a run that spent
@@ -724,11 +721,11 @@ pub fn maybeNum(v: ?std.json.Value, unparsable: ?*usize) ?u64 {
     }
 }
 
-/// A count the model sent, as a `usize`. `num` saturates at the `u64` ceiling,
+/// A count the model sent, as a `usize`. `numOrZero` saturates at the `u64` ceiling,
 /// which a 32-bit build cannot hold, so the cast clamps instead of trapping:
 /// a number too large to be a line count is a number that means "all of them".
 pub fn numCount(v: ?std.json.Value) usize {
-    return std.math.cast(usize, num(v)) orelse std.math.maxInt(usize);
+    return std.math.cast(usize, numOrZero(v)) orelse std.math.maxInt(usize);
 }
 
 /// A provider string this run will own, or the shared empty slice when the
@@ -2295,19 +2292,19 @@ test "a count is read from every shape a frame can spell it in" {
         .{ std.json.Value{ .string = "twelve" }, 0 },
         .{ std.json.Value{ .bool = true }, 0 },
     };
-    inline for (cases) |c| try std.testing.expectEqual(c[1], num(c[0]));
-    // NaN is no count for the reader that can say so, and the zero `num`
+    inline for (cases) |c| try std.testing.expectEqual(c[1], numOrZero(c[0]));
+    // NaN is no count for the reader that can say so, and the zero `numOrZero`
     // answers for it is the absent answer, not a count of zero: a caller that
     // defaults on null takes its default rather than clamping to one line.
     try std.testing.expectEqual(@as(?u64, null), countArg(.{ .float = std.math.nan(f64) }));
-    try std.testing.expectEqual(@as(u64, 0), num(.{ .float = std.math.nan(f64) }));
+    try std.testing.expectEqual(@as(u64, 0), numOrZero(.{ .float = std.math.nan(f64) }));
     // A container is not a count, and neither is it a zero to fold in.
     var items: std.json.Array = .init(std.testing.allocator);
     defer items.deinit();
-    try std.testing.expectEqual(@as(u64, 0), num(.{ .array = items }));
+    try std.testing.expectEqual(@as(u64, 0), numOrZero(.{ .array = items }));
     // An absent field is the same answer as an explicit null: the frame
     // carried no count either way.
-    try std.testing.expectEqual(@as(u64, 0), num(null));
+    try std.testing.expectEqual(@as(u64, 0), numOrZero(null));
 }
 
 // `maybeNum` exists because folding an absent count in as zero would erase the
@@ -2364,7 +2361,7 @@ test "a usage count that is not a count is absent, not zero" {
 
     // A count of zero is a count, and is folded in like any other.
     try std.testing.expectEqual(@as(?u64, 0), maybeNum(.{ .integer = 0 }, &unparsable));
-    // The saturated float `num` is documented to answer stays a real number
+    // The saturated float `numOrZero` is documented to answer stays a real number
     // here, so a provider quoting a huge count does not erase the total.
     try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), maybeNum(.{ .float = 1e30 }, &unparsable));
 
@@ -2384,13 +2381,13 @@ test "a usage count that is not a count is absent, not zero" {
 // disagreed about whether `" 5 "` was five.
 test "every reader of a count reads a quoted number the same way" {
     const quoted: std.json.Value = .{ .string = " 5 \r\n" };
-    try std.testing.expectEqual(@as(u64, 5), num(quoted));
+    try std.testing.expectEqual(@as(u64, 5), numOrZero(quoted));
     try std.testing.expectEqual(@as(?u64, 5), countArg(quoted));
     try std.testing.expectEqual(@as(?u64, 5), maybeNum(quoted, null));
     // A quoted number that is not one is null for the two that can say so, and
     // zero for the one that answers a total.
     const unquoted: std.json.Value = .{ .string = "many" };
-    try std.testing.expectEqual(@as(u64, 0), num(unquoted));
+    try std.testing.expectEqual(@as(u64, 0), numOrZero(unquoted));
     try std.testing.expectEqual(@as(?u64, null), countArg(unquoted));
     try std.testing.expectEqual(@as(?u64, null), maybeNum(unquoted, null));
 }

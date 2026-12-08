@@ -21,7 +21,7 @@ pub const protocol_version: i64 = 1;
 const max_frame_depth: usize = 256;
 
 /// The implementation name and version reported by `initialize`.
-pub const agent_name = "microagent";
+const agent_name = "microagent";
 
 pub const ErrorCode = struct {
     pub const parse_error: i32 = -32700;
@@ -323,7 +323,7 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
 /// replays a session this connection still holds and cannot restore one from
 /// a previous connection. `close` is true and idempotent, as the
 /// specification asks.
-pub const session_capabilities_json =
+const session_capabilities_json =
     \\{"close":{},"delete":{},"list":{},"resume":{}}
 ;
 
@@ -395,7 +395,7 @@ pub fn sessionStateJson(allocator: std.mem.Allocator, model: []const u8, models:
 }
 
 /// The prompt capabilities: text, resource_link and embedded text resources.
-pub const prompt_capabilities_json =
+const prompt_capabilities_json =
     \\{"image":false,"audio":false,"embeddedContext":true}
 ;
 
@@ -459,7 +459,7 @@ fn writeNotificationPrefix(w: *std.Io.Writer, method: []const u8) !void {
 
 /// Writes an ACP notification line. `session_id` and `update_json` are the
 /// `params` fields; `update_json` is a complete JSON object.
-pub fn writeNotification(w: *std.Io.Writer, method: []const u8, params_json: []const u8) !void {
+fn writeNotification(w: *std.Io.Writer, method: []const u8, params_json: []const u8) !void {
     try writeNotificationPrefix(w, method);
     try w.writeAll(params_json);
     try w.writeAll("}\n");
@@ -514,7 +514,9 @@ fn writeId(w: *std.Io.Writer, id: std.json.Value) !void {
 
 /// Builds the `session/update` params for a message chunk. `kind` is
 /// `agent_message_chunk`, `agent_thought_chunk` or `user_message_chunk`.
-pub fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, kind: []const u8, text: []const u8) ![]u8 {
+/// Only the frame-equality test builds params this way; production writes
+/// the whole frame through `writeMessageUpdateNotification`.
+fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, kind: []const u8, text: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     try writeMessageUpdate(&aw.writer, session_id, kind, text);

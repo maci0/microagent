@@ -8622,10 +8622,10 @@ test "the finish reason in an incomplete-answer notice is escaped" {
 }
 
 test "token counters read the OpenAI and OpenRouter spellings" {
-    try std.testing.expectEqual(@as(u64, 42), chat_mod.num(.{ .integer = 42 }));
-    try std.testing.expectEqual(@as(u64, 7), chat_mod.num(.{ .number_string = "7" }));
-    try std.testing.expectEqual(@as(u64, 0), chat_mod.num(.{ .integer = -1 }));
-    try std.testing.expectEqual(@as(u64, 0), chat_mod.num(null));
+    try std.testing.expectEqual(@as(u64, 42), (chat_mod.countArg(.{ .integer = 42 }) orelse 0));
+    try std.testing.expectEqual(@as(u64, 7), (chat_mod.countArg(.{ .number_string = "7" }) orelse 0));
+    try std.testing.expectEqual(@as(u64, 0), (chat_mod.countArg(.{ .integer = -1 }) orelse 0));
+    try std.testing.expectEqual(@as(u64, 0), (chat_mod.countArg(null) orelse 0));
 }
 
 // A tool argument is a model-controlled string, and a model that sends
@@ -8657,9 +8657,9 @@ fn setDebug(on: bool) void {
 }
 
 test "out-of-range numbers from the model saturate instead of trapping" {
-    try std.testing.expectEqual(std.math.maxInt(u64), chat_mod.num(.{ .float = 1e30 }));
-    try std.testing.expectEqual(@as(u64, 0), chat_mod.num(.{ .float = -5 }));
-    try std.testing.expectEqual(@as(u64, 0), chat_mod.num(.{ .float = std.math.nan(f64) }));
+    try std.testing.expectEqual(std.math.maxInt(u64), (chat_mod.countArg(.{ .float = 1e30 }) orelse 0));
+    try std.testing.expectEqual(@as(u64, 0), (chat_mod.countArg(.{ .float = -5 }) orelse 0));
+    try std.testing.expectEqual(@as(u64, 0), (chat_mod.countArg(.{ .float = std.math.nan(f64) }) orelse 0));
     // A millisecond count that would overflow the nanosecond multiply is
     // pinned to the top of the range, not to whatever the wrapping multiply
     // left behind: a timeout of a few hours is a slow server, and one of a few
@@ -11361,15 +11361,6 @@ fn acpWrite(conn: *AcpConn, bytes: []const u8) !void {
         }
         return err;
     };
-}
-
-/// A JSON-RPC notification. The frame is built on the connection's arena; a
-/// caller inside a prompt builds it in its own callback and passes it here.
-fn acpNotify(conn: *AcpConn, method: []const u8, params_json: []const u8) !void {
-    var aw: std.Io.Writer.Allocating = .init(conn.gpa);
-    defer aw.deinit();
-    try acp_mod.writeNotification(&aw.writer, method, params_json);
-    try acpWrite(conn, aw.written());
 }
 
 /// One completed prompt's terminal response line, remembered so a redelivery

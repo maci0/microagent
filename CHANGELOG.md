@@ -14,6 +14,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- Session log records now carry the `turn`, `http_status` and `attempts`
+  fields and the turn's `tool_calls` (name, outcome, elapsed milliseconds)
+  that the 0.34.0 entry announced, plus a `turn` on failure records, so a
+  log reader can correlate a record with its tool outcomes and retries.
+
 ### Fixed
 
 - The changelog no longer lists a `0.21.0` release. No such version was

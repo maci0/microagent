@@ -69,7 +69,7 @@ fn wanted(filter: []const u8, name: []const u8) bool {
     return name.len > filter.len and std.mem.startsWith(u8, name, filter) and name[filter.len] == ' ';
 }
 
-pub fn matchesAny(filter: []const u8) bool {
+fn matchesAny(filter: []const u8) bool {
     if (filter.len == 0) return true;
     for (commands) |command| if (wanted(filter, command.name)) return true;
     return false;
@@ -257,7 +257,7 @@ pub const UpdateStatus = struct {
     path: ?[]const u8,
 };
 
-pub fn updateStatusJson(arena: std.mem.Allocator, status: UpdateStatus, pretty: bool) ![]u8 {
+fn updateStatusJson(arena: std.mem.Allocator, status: UpdateStatus, pretty: bool) ![]u8 {
     // The status travels with the call, for the same reason `setupJson` keeps
     // its arguments off a function-scoped struct: a field of one is a single
     // slot shared by every caller, and two status lines writing at once would
