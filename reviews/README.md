@@ -11,6 +11,8 @@ Use these prompts for focused repository reviews:
 | [Benchmarks](benchmark-accuracy-review.md) | Measurement methods, scripts and published figures |
 | [CI](ci-review.md) | Workflow safety, gates and release publication |
 
+Six checklists. Dispatch is `gauntlet --prompt-dir reviews` (or tree discovery of `reviews/*-review.md`); `reviews/README.md` is not a prompt and must not be named `*-review.md`. If a checklist file exists here that no loader walks, or a file the loader walks is missing from this table, fix the mismatch in the same change.
+
 ## Review protocol
 
 1. Confirm the reviewed surface exists. If it does not, report the skip and reason.
@@ -23,7 +25,9 @@ Use these prompts for focused repository reviews:
    are not stable anchors. Separate uncertainty from demonstrated defects.
 4. Make the smallest complete correction within the checklist's scope. Preserve
    validation, error handling and public behavior. Report related issues outside
-   that scope for the owning review; do not refactor unrelated code.
+   that scope for the owning review; do not refactor unrelated code. One-sided
+   deferrals are defects: if this checklist says an issue belongs elsewhere but
+   no sibling covers it, fix or explicitly fence it here rather than dropping it.
 5. Use installed tools. Do not install dependencies, run networked benchmarks,
    push, tag or publish. Read command examples before running them. Local checks
    must not contact external services; checklist-specific restrictions also apply.
@@ -33,7 +37,11 @@ Use these prompts for focused repository reviews:
    rewrites them to the symbol's definition line; bare citations it cannot
    pair need the manual repair in the threat-model checklist, not `FIX=1`.
    For runtime changes, add focused tests and `make check`. Report missing tools,
-   skipped checks and failures without claiming a clean gate.
+   skipped checks and failures without claiming a clean gate. If available, use
+   `make lint-ci` for workflow shell/pins (`scripts/lint-ci-shell.sh`,
+   `scripts/lint-actions.sh`, `bench/test_scripts.py --workflows`) before
+   eyeballing `.github/`; never install a tool the run lacks — report it missing
+   and mark the claim unverified.
 7. Stop when no further supported findings remain. A fresh pass should verify
    fixes and look for remaining defects, rather than repeat preference-only edits.
 

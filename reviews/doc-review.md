@@ -21,6 +21,13 @@ specialist checklists linked in the [review guide](README.md).
 Prioritize unusable commands, broken paths and links, incorrect gate or release
 claims, then stale pins and wording.
 
+Changelog and historical-record prose is fenced out here: `CHANGELOG.md`
+entries and dated benchmark rows are evidence, not current claims (shared
+protocol, closing note). Check only that a current claim quoting them still
+matches the row it quotes; never rewrite a released entry to fit today's
+tree — that belongs to the release/changelog gate in `Makefile`, not to
+this checklist.
+
 ## Checklist
 
 1. **Make commands.** Check every documented target against Makefile rules and

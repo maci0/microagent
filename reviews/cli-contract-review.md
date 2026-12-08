@@ -77,7 +77,11 @@ then JSON drift and wording.
    in `src/update.zig`. Find the value the code actually falls back to and flag
    any literal that has drifted. A default that appears only in the help and
    only in the code is a defect even when the two agree today: it is the next
-   edit that breaks them apart.
+   edit that breaks them apart. Time-shaped values are this item too: a
+   duration the help or docs quote (stall timeout, rate-limit backoff, a
+   `Retry-After` cap) traced to its constant in `src/net.zig`/`src/main.zig`
+   — a bare number in prose with no constant behind it is the same defect,
+   whoever wrote it first.
 
 6. **Exit codes that the error paths do not return.** The help's "exit status" paragraph
    promises five: 0 for a finished run, 1 for a failed run, 2 for a wrong command line,
@@ -111,17 +115,21 @@ then JSON drift and wording.
    which paths download or install an asset. For JSON-capable subcommands,
    verify `-o json` replaces the text output as documented; `schema` prints its
    document whatever `-o` says. For REPL and ACP,
-   check per-prompt limits, session state and model-switching claims.
+   check per-prompt limits, session state and model-switching claims. ACP
+   lifecycle is this item's surface too: `initialize`, `session/new`,
+   `session/prompt`, cancellation and session resume against `src/acp.zig`
+   and `acpStartSession`/`acpRunPrompt` in `src/main.zig` — a method the
+   docs promise with no dispatch branch, or a branch no doc names, is a
+   finding here, not only a security gap.
 
 8. **Emitted JSON that no document matches.** `usage_fields` in `src/chat.zig` fixes
    the order of the five token counters, and it is one string in the two writers that
    print them: `logUsage` in `src/main.zig`, which writes the per-response usage line,
    and `sessionRecord` in `src/session.zig`, which writes it inside a record whose own
-   keys are `ts`, `cwd`, `model`, `finish_reason`, `served_model`, `fingerprint`,
-   `stream_error`, `elapsed_ms`, `http_status`, `attempts`, `usage` and the
-   conditional `tool_calls` (present only when the turn made calls), plus the
-   conditional `error` a record for a failed turn
-   carries and a record for a returned one omits. Compare both writers
+   keys are `ts`, `turn`, `cwd`, `model`, `finish_reason`, `served_model`, `fingerprint`,
+   `stream_error`, the conditional `error` (present only when the turn failed),
+   `elapsed_ms`, `http_status`, `attempts`, `usage` and the
+   conditional `tool_calls` (present only when the turn made calls). Compare both writers
    against docs/usage.md and the CHANGELOG claims about the log. A key renamed in a writer but
    not in the prose, or a counter emitted in a different order than promised, is a
    defect: a consumer parses this.

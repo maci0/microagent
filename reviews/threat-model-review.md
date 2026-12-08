@@ -20,6 +20,12 @@ review metadata only for the scope actually verified.
 Prioritize nonexistent controls and wrong references, missing entry points,
 closed gaps still listed as open, inconsistent rankings, then review metadata.
 
+The sandbox is part of this surface: `src/sandbox.zig` (Landlock/Seatbelt
+grant, `writable_roots`, unenforced-fallback note in `src/main.zig`) gets a
+row for every writable root it claims, and a fallback that silently runs
+unsandboxed is a control claimed where the code has none (item 2) — not a
+gap to leave unranked.
+
 ## Checklist
 
 1. **References that no longer resolve.** Every `` `src/file.zig:NNN` `` in the document

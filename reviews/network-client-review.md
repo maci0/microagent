@@ -126,8 +126,11 @@ failures, update integrity, then terminal and log output.
    `spawnOne` in `src/mcp.zig`) and every caller that supplies that
    environment, including `acpStartSession`, which receives the already-scrubbed
    `environ` map and passes it to `mcp_mod.connect`, and confirm it has been
-   through the same function. A new
-   spawn path that builds its own environment map is a finding.
+   through the same function. Trace `runMain` and `runAcp` by those names, not
+   by line number. A new
+   spawn path that builds its own environment map is a finding. The other
+   `std.process.spawn` hits in those files are test fixtures with hand-built
+   maps and no provider key to inherit — not findings.
 
 9. **The update path's integrity chain, read end to end.** `parseRelease` in
    `src/update.zig` reads the API document, `assetUrl` turns a `browser_download_url`

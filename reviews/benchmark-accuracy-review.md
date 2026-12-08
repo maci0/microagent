@@ -57,9 +57,10 @@ result schemas, task checks, harness mappings, then methodology and wording.
    `"wall_s":null` beside a `result` of `no-clock` rather than a coarser figure. Such a row has no duration even when the agent
    ran (the second clock read can fail after it), so quoting it, or averaging it
    into a timed row, is this item's finding. The tokens column is
-   `-` for every harness
+   `-`/`n/a` for every harness
    that does not print `"total_tokens"`, which `run.sh` and `overhead.sh` both
-   read with a `grep` on that literal: a row quoting tokens for a harness
+   extract with an `awk` regex on that literal (`gauntlet.sh` reads a `Tokens:`
+   line from the gauntlet log instead): a row quoting tokens for a harness
    measured by another path, or a size quoted for a build the table does not
    name, compares two setups and is a finding. A range is not a defect; a
    single figure standing in for a spread is.
@@ -126,9 +127,9 @@ result schemas, task checks, harness mappings, then methodology and wording.
     body and ranged-read rows are the rows `bench/instructions.baseline` gates. Read
     the table against that file: the baseline carries a `path` and a tab-separated
     figure for each row (its header labels that column `instructions_per_unit`;
-    the figure itself is the net instruction count per unit the script measures,
+    the figure itself is the per-unit figure the script measures,
     and `bench/instructions.sh` compares a fresh measurement against column 2
-    inside a `TOLERANCE` band, default 10). A figure the baseline does not
+    inside a `TOLERANCE` band, default 10 — a percent, `+/-10%`, not 10 units). A figure the baseline does not
     carry, or one that sits outside the band around the figure it does, is a finding
     even when the document is the newer of the two. Read which is which before
     editing: the baseline's header names the machine and toolchain it was recorded

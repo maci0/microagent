@@ -32,7 +32,9 @@ gates, shell failures and injection, then duplication, caches and comment drift.
    40-character hex sha with the release it stands for in a trailing comment, because a
    mutable tag lets a new upstream release decide what this repository executes. Read
    the whole set with `rg -n 'uses:'`, the composite actions included: a tag, a branch,
-   or a bare `actions/checkout` is a finding. Local `./.github/actions/...`
+   or a bare `actions/checkout` is a finding. If available, use `make lint-ci`
+   (`scripts/lint-actions.sh` pins, `scripts/lint-ci-shell.sh` on `run:` bodies)
+   before eyeballing; never install a tool the run lacks. Local `./.github/actions/...`
    references use the checked-out tree and do not need a SHA. The `github-actions` ecosystem in
    `.github/dependabot.yml` is what moves these pins, so read the `directory:` it
    declares against the directories the `uses:` lines actually sit in: a pin outside
@@ -41,7 +43,9 @@ gates, shell failures and injection, then duplication, caches and comment drift.
    actions need their own `directory:` entries (`/.github/actions/setup-zig`,
    `/.github/actions/setup-linters`) or their pins sit until a runner stops
    answering to them; the three entries share a schedule and a limit so the
-   repository receives one grouped pull request per week.
+   repository receives one grouped pull request per week. Read the three
+   entries' `schedule`/`open-pull-requests-limit`/`groups` as declared; do not
+   assert a grouping it does not declare.
 
 2. **A credential or a token scope wider than the job's work.** Read the top-level
    `permissions:` of each workflow and the job-level block of each job. The least
@@ -111,8 +115,9 @@ gates, shell failures and injection, then duplication, caches and comment drift.
 8. **A job with no ceiling, or a ceiling no longer covering its work.** Every job needs
    a `timeout-minutes`, and the jobs that cross-build and run the reproducibility
    step (`release-assets` in `ci.yml`, `release` in `release.yml`) need one that
-   covers four published targets, the two independent builds each of them makes, and
-   the toolchain's cold compile. A missing `timeout-minutes` is a finding; a value
+   covers every target in `RELEASE_TARGETS` (read the count there, never a
+   number copied into this prompt), the independent builds each of them
+   makes, and the toolchain's cold compile. A missing `timeout-minutes` is a finding; a value
    shorter than the job's own comment describes is a finding, and the fix is the
    number, not the comment. The `test` job's ceiling is the same kind of claim
    in the other direction: its sanitizer build on the Intel macOS runner is
@@ -130,9 +135,12 @@ gates, shell failures and injection, then duplication, caches and comment drift.
     action caches through `setup-uv`'s own cache, which this file cannot key, so
     what it can be judged on is the `cache-dependency-glob` it declares.
     `runner.arch` answers `X64` and `ARM64` while `runner.os` answers `macOS` for
-    both macOS images, so the two rows the `test` matrix runs must differ on arch
-    or the key has two jobs racing to save one entry; read the labels off the
-    `include:` list rather than off a name a retired image used to carry. A
+    both macOS images, so rows sharing an OS must differ on arch or the key
+    has two jobs racing to save one entry; read the labels off the
+    `include:` list rather than off a name a retired image used to carry, and
+    treat the key as verified only for the dimensions it literally carries
+    (`runner.os`/`runner.arch`/toolchain version/hash) — any other separation
+    the comment implies is unverified. A
     cache path that is this tree's own build products must hash the sources and
     the toolchain; a `restore-keys` prefix that
     falls back across an architecture, an operating system or a toolchain version lets a
@@ -146,7 +154,9 @@ gates, shell failures and injection, then duplication, caches and comment drift.
     to `$GITHUB_OUTPUT` from a command that can succeed with empty output, a cache
     directory placed under `RUNNER_TEMP` whose path one job assumes and another does
     not, or a `GITHUB_PATH` entry that shadows the runner's own `python3` or `ruff`, is
-    a finding. The install itself must stay `--require-hashes`; an unpinned or
+    a finding. Trace each export to its consumer before flagging it; an
+    unused export is dead surface, a used one shadowing a system tool is the
+    defect. The install itself must stay `--require-hashes`; an unpinned or
     hash-free install step is a finding dependabot cannot catch for you: only the
     `github-actions` ecosystem is declared, so nothing moves a pip pin.
 
