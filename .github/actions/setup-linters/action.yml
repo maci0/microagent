@@ -18,6 +18,21 @@ runs:
     # is what pins the bytes: a bump that does not bring the new artifact's
     # sha256 with it fails the install instead of quietly running another
     # release than the gate enabled its checks from.
+    #
+    # The tarball names the runner's own OS and arch, read from
+    # `runner.os`/`runner.arch` rather than written as the Linux x86_64 pair
+    # this step used to name outright: that pair fetched a Linux binary on
+    # every job, so the step worked only while every caller ran on Ubuntu
+    # x86_64 and would have installed an unrunnable linter on a macOS or
+    # ARM64 job. ShellCheck's release names `darwin` for macOS and
+    # `aarch64`/`x86_64` for the arch, so the mapping is spelled here once
+    # per platform an action caller may run on; a platform with no row
+    # fails the step rather than fetching the wrong binary quietly. Each
+    # arch carries the digest of the tarball that version publishes for
+    # it, so a fetched artifact that is not the one pinned is refused on
+    # every platform alike. macOS has no `sha256sum`, so the check goes
+    # through `shasum -a 256` there rather than piping through a missing
+    # tool.
     - name: install ShellCheck
       shell: bash
       run: |
@@ -27,16 +42,28 @@ runs:
           echo "the Makefile declares no SHELLCHECK_VERSION to install" >&2
           exit 1
         fi
+        case "${{ runner.os }}-${{ runner.arch }}" in
+          Linux-X64) plat=linux.x86_64; digest=28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 ;;
+          Linux-ARM64) plat=linux.aarch64; digest=ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491 ;;
+          macOS-X64) plat=darwin.x86_64; digest=31b90f7479ff233e612e5a30b8120bd16194bc7453e9dfdbec40328ad791850a ;;
+          macOS-ARM64) plat=darwin.aarch64; digest=4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a ;;
+          *) echo "no ShellCheck tarball is pinned for ${{ runner.os }}/${{ runner.arch }}" >&2; exit 1 ;;
+        esac
+        if command -v sha256sum >/dev/null 2>&1; then
+          sum=sha256sum
+        elif command -v shasum >/dev/null 2>&1; then
+          sum="shasum -a 256"
+        else
+          echo "neither sha256sum nor shasum is on PATH, so the ShellCheck download cannot be verified" >&2
+          exit 1
+        fi
         archive="$RUNNER_TEMP/shellcheck.tar.xz"
         # Bounded per attempt so a stalled connection fails the job in
-        # minutes rather than holding the runner to the job timeout. The
-        # digest check below is the pin; without sha256sum it would pipe
-        # through a missing tool, so refuse by name first.
-        command -v sha256sum >/dev/null || { echo "sha256sum is required to verify the ShellCheck download" >&2; exit 1; }
+        # minutes rather than holding the runner to the job timeout.
         curl -fL --retry 3 --connect-timeout 10 --max-time 120 \
-          "https://github.com/koalaman/shellcheck/releases/download/v${version}/shellcheck-v${version}.linux.x86_64.tar.xz" \
+          "https://github.com/koalaman/shellcheck/releases/download/v${version}/shellcheck-v${version}.$plat.tar.xz" \
           -o "$archive"
-        printf '%s  %s\n' 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754 "$archive" | sha256sum -c -
+        printf '%s  %s\n' "$digest" "$archive" | $sum -c -
         tar -xJf "$archive" -C "$RUNNER_TEMP"
         echo "$RUNNER_TEMP/shellcheck-v${version}" >> "$GITHUB_PATH"
 

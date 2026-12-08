@@ -1320,7 +1320,12 @@ check-changelog-links:
 # e_machine at offset 18 in an ELF, cputype at offset 4 in a Mach-O, each
 # little-endian. Both are declared per target rather than derived from the
 # suffix, so a target added to RELEASE_TARGETS has to say here what it is
-# before it can be published.
+# before it can be published. The bytes are read with `dd` plus `od` rather
+# than `od -j`/`-N`: those spellings are GNU, and BSD `od`, which is what a
+# macOS host runs, has no `-N` and reads a bare skip differently, so the check
+# the macOS asset exists to pass could not run where it is needed. `dd` with
+# `bs=1` is POSIX on both, and its byte counts and progress go to stderr,
+# which is discarded there rather than with a GNU-only `status=` operand.
 #
 # The version check runs the asset for the host's own platform and architecture,
 # named by HOST_TARGET rather than written here: an ELF is not runnable on
@@ -1376,7 +1381,7 @@ check-assets:
 	    echo "no $$asset: 'make release-assets' builds every published target, and that one is missing" >&2; \
 	    exit 1; \
 	  }; \
-	  magic="$$(od -An -tx1 -N4 "$$asset" | tr -d ' \n')"; \
+	  magic="$$(dd bs=1 count=4 if="$$asset" 2>/dev/null | od -An -tx1 | tr -d ' \n')"; \
 	  case "$$target" in \
 	    x86_64-linux-musl) want_magic=7f454c46; want_machine=3e00 ;; \
 	    aarch64-linux-musl) want_magic=7f454c46; want_machine=b700 ;; \
@@ -1392,7 +1397,7 @@ check-assets:
 	    *-macos) machine_off=4; machine_len=4 ;; \
 	    *) machine_off=18; machine_len=2 ;; \
 	  esac; \
-	  machine="$$(od -An -tx1 -j "$$machine_off" -N "$$machine_len" "$$asset" | tr -d ' \n')"; \
+	  machine="$$(dd bs=1 count="$$machine_len" skip="$$machine_off" if="$$asset" 2>/dev/null | od -An -tx1 | tr -d ' \n')"; \
 	  test "$$machine" = "$$want_machine" || { \
 	    echo "$$asset names machine $${machine:-nothing}, expected $$want_machine for $$target" >&2; \
 	    echo "a cross build that ignored -Dtarget publishes green and fails on a consumer's machine" >&2; \
