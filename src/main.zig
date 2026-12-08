@@ -636,7 +636,7 @@ fn runMain(init: std.process.Init) !u8 {
             const arena = init.arena.allocator();
             const source = configSource(init.environ_map, arena, flag);
             const path = source.path orelse return configError(io, "setup needs a config path: pass --config <file> or set HOME (MICROAGENT_CONFIG must not be empty)", .{});
-            const created = writeDefaultConfig(io, arena, source);
+            const created = writeDefaultConfig(io, arena, init.environ_map, source);
             const changed = setup_mod.run(io, arena, path, default_model, max_config_bytes) catch |err| {
                 net.note(io, arena, "microagent: setup: {s}; configuration edits were not saved\n", .{@errorName(err)});
                 if (clispec.jsonMode()) {
@@ -3241,6 +3241,7 @@ fn discoverModels(io: Io, client: *std.http.Client, arena: std.mem.Allocator, op
 /// which one was consulted.
 fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: []const u8) LoadedConfig {
     const source = configSource(init.environ_map, arena, config);
+    const env = init.environ_map;
     // Both a path and a key out of this file are quoted through `safeText`
     // rather than `clip`: a config is a file a reviewed repository can
     // commit, so its lines carry whatever bytes the commit did, and the same
@@ -3260,20 +3261,20 @@ fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: 
             // run gets the template: the file the repository ships, written
             // where the next edit will find it. A path somebody named is never
             // created for them, and a file that is there is never touched.
-            if (err == error.FileNotFound and !source.named and writeDefaultConfig(io, arena, source)) {
+            if (err == error.FileNotFound and !source.named and writeDefaultConfig(io, arena, env, source)) {
                 break :blk config_template;
             }
             if (source.named) {
-                read_error = arena.print("config {s}: {s}; the file named for this run could not be read, so it is not started on the built-in defaults (fix the path or its permissions, or name no file to use the defaults)", .{ configPathText(arena, source), @errorName(err) }) catch "config could not be read; the run was not started on the built-in defaults";
+                read_error = arena.print("config {s}: {s}; the file named for this run could not be read, so it is not started on the built-in defaults (fix the path or its permissions, or name no file to use the defaults)", .{ configPathText(arena, env, source), @errorName(err) }) catch "config could not be read; the run was not started on the built-in defaults";
             } else if (configReadWorthReporting(source.named, err))
-                net.note(io, arena, "microagent: config {s}: {s}; using the built-in defaults\n", .{ configPathText(arena, source), @errorName(err) });
+                net.note(io, arena, "microagent: config {s}: {s}; using the built-in defaults\n", .{ configPathText(arena, env, source), @errorName(err) });
             break :blk null;
         };
         if (text) |t| parsed = config_mod.parse(arena, t);
     }
-    if (parsed.problem) |problem| reportConfigProblem(io, arena, source, problem);
-    if (inertWritableMessage(arena, source, parsed.sandbox)) |msg| net.note(io, arena, "{s}", .{msg});
-    if (secretInReadableFile(io, arena, source, &parsed)) |msg| net.note(io, arena, "{s}", .{msg});
+    if (parsed.problem) |problem| reportConfigProblem(io, arena, env, source, problem);
+    if (inertWritableMessage(arena, env, source, parsed.sandbox)) |msg| net.note(io, arena, "{s}", .{msg});
+    if (secretInReadableFile(io, arena, env, source, &parsed)) |msg| net.note(io, arena, "{s}", .{msg});
     var loaded = fromConfig(parsed, source.path);
     loaded.read_error = read_error;
     return loaded;
@@ -3316,7 +3317,7 @@ fn namedConfigError(loaded: LoadedConfig) ?[]const u8 {
 /// unchecked in exactly the way the file was the likelier one. The check reads
 /// the variable NAME, never the value: the value is the secret, and a line
 /// naming it is the disclosure this function exists to prevent.
-fn secretInReadableFile(io: Io, arena: std.mem.Allocator, source: ConfigSource, parsed: *const config_mod.Config) ?[]const u8 {
+fn secretInReadableFile(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource, parsed: *const config_mod.Config) ?[]const u8 {
     const path = source.path orelse return null;
     if (!holdsConfigSecret(parsed)) return null;
     // The group and other bits are the question, and 0o077 is exactly them: a
@@ -3335,13 +3336,13 @@ fn secretInReadableFile(io: Io, arena: std.mem.Allocator, source: ConfigSource, 
         key_var
     else if (credentialHeader(parsed) != null)
         return arena.print("microagent: config {s}: holds {s} and is readable beyond its owner; run chmod 600 on it\n", .{
-            configPathText(arena, source),
+            configPathText(arena, env, source),
             configSecretName(arena, parsed),
         }) catch null
     else
         "that server's own environment";
     return arena.print("microagent: config {s}: holds {s} and is readable beyond its owner; run chmod 600 on it, or leave the secret to {s}\n", .{
-        configPathText(arena, source),
+        configPathText(arena, env, source),
         configSecretName(arena, parsed),
         remedy,
     }) catch null;
@@ -3408,38 +3409,38 @@ fn configSecretName(arena: std.mem.Allocator, parsed: *const config_mod.Config) 
 ///
 /// A sandbox that is on has said everything the list has to say, and an empty
 /// list is a key nobody wrote.
-fn inertWritableMessage(arena: std.mem.Allocator, source: ConfigSource, sandbox: config_mod.Sandbox) ?[]const u8 {
+fn inertWritableMessage(arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource, sandbox: config_mod.Sandbox) ?[]const u8 {
     if (sandbox.enabled or sandbox.writable.len == 0) return null;
-    return arena.print("microagent: config {s}: [sandbox] writable names {d} path(s) the sandbox is not in force for, because enabled is not true\n", .{ configPathText(arena, source), sandbox.writable.len }) catch null;
+    return arena.print("microagent: config {s}: [sandbox] writable names {d} path(s) the sandbox is not in force for, because enabled is not true\n", .{ configPathText(arena, env, source), sandbox.writable.len }) catch null;
 }
 
 /// One line on stderr for the first thing the config could not use. The kind
 /// decides the sentence: a value the key does not take, a key the file does
 /// not define, and a `[[mcp]]` table with no server in it are different
 /// mistakes with different fixes.
-fn reportConfigProblem(io: Io, arena: std.mem.Allocator, source: ConfigSource, problem: config_mod.Problem) void {
+fn reportConfigProblem(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource, problem: config_mod.Problem) void {
     const key = chat_mod.safeText(arena, problem.key, net.quoted_value_bytes);
     switch (problem.kind) {
-        .bad_value => net.note(io, arena, "microagent: config {s}: '{s}' is not a value this key takes; keeping the default\n", .{ configPathText(arena, source), key }),
+        .bad_value => net.note(io, arena, "microagent: config {s}: '{s}' is not a value this key takes; keeping the default\n", .{ configPathText(arena, env, source), key }),
         .unknown_key => if (problem.where.len == 0)
-            net.note(io, arena, "microagent: config {s}: '{s}' is not a key this file uses; keeping the default\n", .{ configPathText(arena, source), key })
+            net.note(io, arena, "microagent: config {s}: '{s}' is not a key this file uses; keeping the default\n", .{ configPathText(arena, env, source), key })
         else
             // The keys that belong to a preset table: url, api_key_env,
             // api_key_header and timeout configure the remote endpoint a
             // preset reaches, and a built-in has no endpoint, so the table is
             // named rather than the bare key. The name is escaped like every
             // other value out of this file.
-            net.note(io, arena, "microagent: config {s}: '{s}' belongs to a remote preset table, and the tool table [tools.{s}] takes no other key; keeping the default\n", .{ configPathText(arena, source), key, chat_mod.safeText(arena, problem.where, net.quoted_value_bytes) }),
-        .bad_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' has no command and no url, so it is skipped\n", .{ configPathText(arena, source), key }),
-        .bad_server_name => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' is skipped; the name takes letters, digits, dash and underscore and no '__', because it is half of every mcp__<server>__<tool> the model is offered\n", .{ configPathText(arena, source), key }),
-        .duplicate_table => net.note(io, arena, "microagent: config {s}: the table {s} is declared twice, and the last one is the one in force; remove one\n", .{ configPathText(arena, source), key }),
-        .mixed_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' names both a command and a url, or an option only the other form takes, so it is skipped; a table is a command server or a url server, and api_key_env, api_key_header and timeout belong to a url server alone\n", .{ configPathText(arena, source), key }),
-        .bad_url => net.note(io, arena, "microagent: config {s}: the url of the MCP server '{s}' is not one this run will POST to, so it is skipped; use https, or http on this machine, with no userinfo in the url\n", .{ configPathText(arena, source), key }),
-        .unusable_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' carries a value this run cannot use, so it is skipped rather than started without it\n", .{ configPathText(arena, source), key }),
-        .duplicate_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' is declared twice; the second entry is skipped\n", .{ configPathText(arena, source), key }),
-        .list_truncated => net.note(io, arena, "microagent: config {s}: '{s}' is declared more than once and its values could not be joined; only the ones declared before the lost one are in force\n", .{ configPathText(arena, source), key }),
-        .server_dropped => net.note(io, arena, "microagent: config {s}: '{s}' could not be recorded, and neither is any server declared after it; only the ones before it are in force\n", .{ configPathText(arena, source), key }),
-        .duplicate_key => net.note(io, arena, "microagent: config {s}: '{s}' is written more than once; the last value is the one in force\n", .{ configPathText(arena, source), key }),
+            net.note(io, arena, "microagent: config {s}: '{s}' belongs to a remote preset table, and the tool table [tools.{s}] takes no other key; keeping the default\n", .{ configPathText(arena, env, source), key, chat_mod.safeText(arena, problem.where, net.quoted_value_bytes) }),
+        .bad_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' has no command and no url, so it is skipped\n", .{ configPathText(arena, env, source), key }),
+        .bad_server_name => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' is skipped; the name takes letters, digits, dash and underscore and no '__', because it is half of every mcp__<server>__<tool> the model is offered\n", .{ configPathText(arena, env, source), key }),
+        .duplicate_table => net.note(io, arena, "microagent: config {s}: the table {s} is declared twice, and the last one is the one in force; remove one\n", .{ configPathText(arena, env, source), key }),
+        .mixed_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' names both a command and a url, or an option only the other form takes, so it is skipped; a table is a command server or a url server, and api_key_env, api_key_header and timeout belong to a url server alone\n", .{ configPathText(arena, env, source), key }),
+        .bad_url => net.note(io, arena, "microagent: config {s}: the url of the MCP server '{s}' is not one this run will POST to, so it is skipped; use https, or http on this machine, with no userinfo in the url\n", .{ configPathText(arena, env, source), key }),
+        .unusable_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' carries a value this run cannot use, so it is skipped rather than started without it\n", .{ configPathText(arena, env, source), key }),
+        .duplicate_server => net.note(io, arena, "microagent: config {s}: the MCP server '{s}' is declared twice; the second entry is skipped\n", .{ configPathText(arena, env, source), key }),
+        .list_truncated => net.note(io, arena, "microagent: config {s}: '{s}' is declared more than once and its values could not be joined; only the ones declared before the lost one are in force\n", .{ configPathText(arena, env, source), key }),
+        .server_dropped => net.note(io, arena, "microagent: config {s}: '{s}' could not be recorded, and neither is any server declared after it; only the ones before it are in force\n", .{ configPathText(arena, env, source), key }),
+        .duplicate_key => net.note(io, arena, "microagent: config {s}: '{s}' is written more than once; the last value is the one in force\n", .{ configPathText(arena, env, source), key }),
     }
 }
 
@@ -3448,14 +3449,20 @@ fn reportConfigProblem(io: Io, arena: std.mem.Allocator, source: ConfigSource, p
 /// error path, and most runs take none of them, so computing it up front meant
 /// walking the path byte by byte into a fresh allocation that was then dropped.
 ///
+/// The home prefix is spelled `~` first, the way the trace below spells this
+/// same path: these lines reach captured logs as often as a terminal, and
+/// `/home/alice/.microagent/config.toml` named the account on every one.
+/// `~` is the spelling a reader expands the way the shell does, so the file
+/// to fix is still named.
+///
 /// Escaped whole rather than cut to `net.quoted_value_bytes`, and the trace
 /// below already spells the same path that way: this line is on the path a
 /// reader has to go and fix, and a path cut at 80 bytes ends mid-directory
 /// naming one that is not there. The key of a config problem is still cut,
 /// because a key is short by construction and a line quoting a whole file is
 /// not a diagnostic.
-fn configPathText(arena: std.mem.Allocator, source: ConfigSource) []const u8 {
-    return chat_mod.safeTextAll(arena, source.path orelse "");
+fn configPathText(arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource) []const u8 {
+    return chat_mod.safeTextAll(arena, net.shownPath(env, arena, source.path orelse ""));
 }
 
 /// The configuration this run resolved, on stderr when MDEBUG is on. Precedence
@@ -3564,9 +3571,9 @@ const config_template = build_options.config_template;
 /// first run's file and keeps it. Mode 0600, because the file may later hold an
 /// api key and a reader who has not decided that yet is better served by a
 /// tighter file than a looser one.
-fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, source: ConfigSource) bool {
+fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource) bool {
     const path = source.path orelse return false;
-    const shown = configPathText(arena, source);
+    const shown = configPathText(arena, env, source);
     if (std.fs.path.dirname(path)) |dir| {
         _ = std.Io.Dir.cwd().createDirPathStatus(io, dir, default_config_dir_mode) catch |err| {
             // `dir` is the parent of the operator's own `--config` value, and it
@@ -9253,22 +9260,29 @@ test "a config path in a diagnostic is spelled whole rather than cut" {
     defer state.deinit();
     const arena = state.allocator();
 
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/home/me");
+
     const long = try arena.print("{s}config.toml", .{chat_mod.repeat(10, "/opt/microagent/config/")});
     try std.testing.expect(long.len > net.quoted_value_bytes);
-    try std.testing.expectEqualStrings(long, configPathText(arena, .{ .path = long, .named = true }));
+    try std.testing.expectEqualStrings(long, configPathText(arena, &env, .{ .path = long, .named = true }));
 
     // It is the escaping that is kept, not the length: a path is bytes a
     // directory name or a reviewed repository's config file can carry, and one
-    // holding a control character still reaches the terminal as text.
+    // holding a control character still reaches the terminal as text. Under
+    // the home the account name is dropped for `~`, the way the trace spells
+    // this path: the line reaches captured logs, and the account was in
+    // every one otherwise.
     try std.testing.expectEqualStrings(
-        "/home/me/.microagent/config.toml",
-        configPathText(arena, .{ .path = "/home/me/.microagent/config.toml", .named = true }),
+        "~/.microagent/config.toml",
+        configPathText(arena, &env, .{ .path = "/home/me/.microagent/config.toml", .named = true }),
     );
     try std.testing.expectEqualStrings(
-        "/home/me\\x1b[2J",
-        configPathText(arena, .{ .path = "/home/me\x1b[2J", .named = true }),
+        "~/\\x1b[2J",
+        configPathText(arena, &env, .{ .path = "/home/me/\x1b[2J", .named = true }),
     );
-    try std.testing.expectEqualStrings("", configPathText(arena, .{ .path = null, .named = false }));
+    try std.testing.expectEqualStrings("", configPathText(arena, &env, .{ .path = null, .named = false }));
 }
 
 test "a config that cannot be read is reported, a missing one is not" {
@@ -9327,17 +9341,19 @@ test "a writable list the sandbox is not enforcing is said out loud" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
+    var empty_env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer empty_env.deinit();
     const source: ConfigSource = .{ .path = "/home/me/.microagent/config.toml", .named = false };
 
-    const inert = inertWritableMessage(arena, source, .{ .writable = &.{ "/srv", "/opt" } }).?;
+    const inert = inertWritableMessage(arena, &empty_env, source, .{ .writable = &.{ "/srv", "/opt" } }).?;
     try std.testing.expect(std.mem.indexOf(u8, inert, "/home/me/.microagent/config.toml") != null);
     try std.testing.expect(std.mem.indexOf(u8, inert, "2 path(s)") != null);
     try std.testing.expect(std.mem.indexOf(u8, inert, "enabled") != null);
 
     // A sandbox that is on has said everything the list has to say, and an
     // empty list is a key nobody wrote.
-    try std.testing.expect(inertWritableMessage(arena, source, .{ .enabled = true, .writable = &.{"/srv"} }) == null);
-    try std.testing.expect(inertWritableMessage(arena, source, .{}) == null);
+    try std.testing.expect(inertWritableMessage(arena, &empty_env, source, .{ .enabled = true, .writable = &.{"/srv"} }) == null);
+    try std.testing.expect(inertWritableMessage(arena, &empty_env, source, .{}) == null);
 }
 
 test "a config holding a key that other accounts can read is said out loud" {
@@ -9352,6 +9368,8 @@ test "a config holding a key that other accounts can read is said out loud" {
     try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "api_key = \"sk-test\"\n" });
     const path = try tmp.dir.realPathFileAlloc(io, name, arena);
     const source: ConfigSource = .{ .path = path, .named = true };
+    var empty_env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer empty_env.deinit();
     const with_key: config_mod.Config = .{ .api_key = "sk-test" };
 
     // The default mode a file is written at, and the case the three documents
@@ -9359,7 +9377,7 @@ test "a config holding a key that other accounts can read is said out loud" {
     const handle = try tmp.dir.openFile(io, name, .{});
     defer handle.close(io);
     try handle.setPermissions(io, .fromMode(0o644));
-    const loose = secretInReadableFile(io, arena, source, &with_key).?;
+    const loose = secretInReadableFile(io, arena, &empty_env, source, &with_key).?;
     try std.testing.expect(std.mem.indexOf(u8, loose, path) != null);
     try std.testing.expect(std.mem.indexOf(u8, loose, "api key") != null);
     // The remedy the operator can act on without reading the rest: the
@@ -9370,21 +9388,21 @@ test "a config holding a key that other accounts can read is said out loud" {
     // question: it is another account's on a shared machine, whether or not the
     // file is also group-writable.
     try handle.setPermissions(io, .fromMode(0o640));
-    try std.testing.expect(secretInReadableFile(io, arena, source, &with_key) != null);
+    try std.testing.expect(secretInReadableFile(io, arena, &empty_env, source, &with_key) != null);
 
     // Mode 600 is the rule the documents state, so a file meeting it says
     // nothing.
     try handle.setPermissions(io, .fromMode(0o600));
-    try std.testing.expect(secretInReadableFile(io, arena, source, &with_key) == null);
+    try std.testing.expect(secretInReadableFile(io, arena, &empty_env, source, &with_key) == null);
 
     // A config of `model` and `base_url` alone is never held to a rule about
     // keys, or every operator naming a model would be told about a secret they
     // never wrote.
     try handle.setPermissions(io, .fromMode(0o644));
-    try std.testing.expect(secretInReadableFile(io, arena, source, &.{}) == null);
+    try std.testing.expect(secretInReadableFile(io, arena, &empty_env, source, &.{}) == null);
 
     // A run with no file at all, which is most of them, has nothing to check.
-    try std.testing.expect(secretInReadableFile(io, arena, .{ .path = null, .named = false }, &with_key) == null);
+    try std.testing.expect(secretInReadableFile(io, arena, &empty_env, .{ .path = null, .named = false }, &with_key) == null);
 
     // The second place this file writes a secret in the clear: an `[[mcp]] env`
     // value, which `config.example.toml` says is held to the same rule as
@@ -9392,7 +9410,7 @@ test "a config holding a key that other accounts can read is said out loud" {
     // server so an operator knows which entry to move, and never the value,
     // which is the secret itself.
     const with_env: config_mod.Config = .{ .mcp = &.{.{ .name = "git", .command = "mcp-server-git", .env = &.{.{ "GITHUB_TOKEN", "ghp_secret" }} }} };
-    const env_line = secretInReadableFile(io, arena, source, &with_env).?;
+    const env_line = secretInReadableFile(io, arena, &empty_env, source, &with_env).?;
     try std.testing.expect(std.mem.indexOf(u8, env_line, path) != null);
     try std.testing.expect(std.mem.indexOf(u8, env_line, "git") != null);
     try std.testing.expect(std.mem.indexOf(u8, env_line, "ghp_secret") == null);
@@ -9400,23 +9418,23 @@ test "a config holding a key that other accounts can read is said out loud" {
     // An `env` whose value is empty is a variable the child sets for itself,
     // which is a name and not a secret, so a config that only names one is
     // silent the way a config of `model` and `base_url` is.
-    const empty_env: config_mod.Config = .{ .mcp = &.{.{ .name = "fs", .command = "npx", .env = &.{.{ "LOG", "" }} }} };
-    try std.testing.expect(secretInReadableFile(io, arena, source, &empty_env) == null);
+    const no_secret_env: config_mod.Config = .{ .mcp = &.{.{ .name = "fs", .command = "npx", .env = &.{.{ "LOG", "" }} }} };
+    try std.testing.expect(secretInReadableFile(io, arena, &empty_env, source, &no_secret_env) == null);
 
     // The third place: a provider header whose name says it carries a
     // credential. A router's version header is not one.
     const with_header: config_mod.Config = .{ .headers = &.{.{ "X-Api-Key", "sk-secret" }} };
-    const header_line = secretInReadableFile(io, arena, source, &with_header).?;
+    const header_line = secretInReadableFile(io, arena, &empty_env, source, &with_header).?;
     try std.testing.expect(std.mem.indexOf(u8, header_line, "X-Api-Key") != null);
     try std.testing.expect(std.mem.indexOf(u8, header_line, "sk-secret") == null);
     const plain_header: config_mod.Config = .{ .headers = &.{.{ "x-grok-client-version", "1.0.77" }} };
-    try std.testing.expect(secretInReadableFile(io, arena, source, &plain_header) == null);
+    try std.testing.expect(secretInReadableFile(io, arena, &empty_env, source, &plain_header) == null);
 
     // Mode 600 is the same answer for the second place: nothing is said when
     // the file is not readable beyond its owner.
     try handle.setPermissions(io, .fromMode(0o600));
-    try std.testing.expect(secretInReadableFile(io, arena, source, &with_env) == null);
-    try std.testing.expect(secretInReadableFile(io, arena, source, &with_header) == null);
+    try std.testing.expect(secretInReadableFile(io, arena, &empty_env, source, &with_env) == null);
+    try std.testing.expect(secretInReadableFile(io, arena, &empty_env, source, &with_header) == null);
 }
 
 test "the trace switch is on only for a value that says so" {
@@ -9580,13 +9598,16 @@ test "the first run writes the tracked template where the config is looked for" 
     defer state.deinit();
     const arena = state.allocator();
 
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const path = try std.fs.path.join(arena, &.{ dir, "home", ".microagent", "config.toml" });
     const source: ConfigSource = .{ .path = path, .named = false };
 
-    try std.testing.expect(writeDefaultConfig(io, arena, source));
+    try std.testing.expect(writeDefaultConfig(io, arena, &env, source));
 
     // The directory did not exist and was made for it, 0700 like the rest of
     // the home state, and the file is the template at 0600.
@@ -9599,7 +9620,7 @@ test "the first run writes the tracked template where the config is looked for" 
     const file = try std.Io.Dir.createFileAbsolute(io, path, .{ .truncate = true });
     try file.writeStreamingAll(io, "model = \"mine\"\n");
     file.close(io);
-    try std.testing.expect(!writeDefaultConfig(io, arena, source));
+    try std.testing.expect(!writeDefaultConfig(io, arena, &env, source));
     try std.testing.expectEqualStrings("model = \"mine\"\n", try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_config_bytes)));
 
     // A path this process cannot write to costs the run nothing: the template
@@ -9607,7 +9628,7 @@ test "the first run writes the tracked template where the config is looked for" 
     // where the directory would go is one way the create fails, and the file
     // that was in its way is left as the operator left it, empty.
     try tmp.dir.writeFile(io, .{ .sub_path = "blocked", .data = "" });
-    try std.testing.expect(!writeDefaultConfig(io, arena, .{ .path = try std.fs.path.join(arena, &.{ dir, "blocked", "config.toml" }), .named = false }));
+    try std.testing.expect(!writeDefaultConfig(io, arena, &env, .{ .path = try std.fs.path.join(arena, &.{ dir, "blocked", "config.toml" }), .named = false }));
     if (std.Io.Dir.cwd().statFile(io, try std.fs.path.join(arena, &.{ dir, "blocked", "config.toml" }), .{})) |_| {
         return error.TestUnexpectedResult;
     } else |err| {

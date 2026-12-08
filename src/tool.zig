@@ -756,7 +756,7 @@ fn toolGit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
     // what the `path` argument is for, and that one is checked.
     if (rev) |r| if (std.mem.indexOfScalar(u8, r, ':')) |colon| {
         const named = r[colon + 1 ..];
-        if (isCredentialPath(named)) return credentialRefusal(arena, .git, named, false);
+        if (isCredentialPath(named)) return credentialRefusal(arena, .git, named, false, environ_map);
         return arena.print("error: rev must name a revision, not a file; use the path argument for a file (got '{s}')", .{
             chat.safeText(arena, r, max_detail_bytes),
         });
@@ -773,10 +773,10 @@ fn toolGit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
     // and every other tool that opens a model-supplied path follows it: a name
     // read out of the tree is one half of the check, and this tool has `io` and
     // `arena` for the other half the way `read` does.
-    if (rev) |r| if (credentialPath(io, arena, r)) |refused| return credentialRefusal(arena, .git, refused, false);
+    if (rev) |r| if (credentialPath(io, arena, r)) |refused| return credentialRefusal(arena, .git, refused, false, environ_map);
     // `git show <rev> -- .env` prints a committed credentials file as a patch,
     // so the path gets the refusal `read` gives it rather than a git one.
-    if (path) |p| if (credentialPath(io, arena, p)) |refused| return credentialRefusal(arena, .git, refused, false);
+    if (path) |p| if (credentialPath(io, arena, p)) |refused| return credentialRefusal(arena, .git, refused, false, environ_map);
 
     // A `rev` on a `status` is a revision the working tree has no notion of:
     // `git status` reports what is uncommitted against HEAD and takes no
@@ -1102,10 +1102,10 @@ pub fn runTool(
     noteToolCall(io, arena, tool, args, environ_map);
     return switch (tool) {
         .bash => toolBash(io, arena, args, ceiling_ms, environ_map, deny_commands),
-        .read => toolRead(io, arena, args),
-        .write => toolWrite(io, arena, args, writable_roots),
-        .edit => toolEdit(io, arena, args, writable_roots),
-        .multi_edit => toolMultiEdit(io, arena, args, writable_roots),
+        .read => toolRead(io, arena, args, environ_map),
+        .write => toolWrite(io, arena, args, writable_roots, environ_map),
+        .edit => toolEdit(io, arena, args, writable_roots, environ_map),
+        .multi_edit => toolMultiEdit(io, arena, args, writable_roots, environ_map),
         .search => toolSearch(io, arena, args, ceiling_ms, environ_map),
         .ast => toolAst(io, arena, args, ceiling_ms, environ_map, writable_roots),
         .git => toolGit(io, arena, args, ceiling_ms, environ_map),
@@ -1666,7 +1666,7 @@ fn toolBash(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_
     // `git show HEAD -- .env` both come back whole, and a tool result is
     // re-sent to the provider on every later turn. So the same name check runs
     // over the command's own words.
-    if (credentialInCommand(arena, command)) |path| return credentialRefusal(arena, .bash, path, false);
+    if (credentialInCommand(arena, command)) |path| return credentialRefusal(arena, .bash, path, false, environ_map);
     if (deniedInCommand(command, deny_commands)) |denied| {
         return arena.print("refused: command contains '{s}', which is denied by configuration", .{denied});
     }
@@ -2297,7 +2297,7 @@ fn credentialPath(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u
 /// instead, because a bare error reads as a broken tool and gets retried.
 /// `writes` is the caller's answer to "would this call have changed the file",
 /// which the tool's name alone does not always carry.
-fn credentialRefusal(arena: std.mem.Allocator, tool: chat.Tool, path: []const u8, writes: bool) error{OutOfMemory}![]const u8 {
+fn credentialRefusal(arena: std.mem.Allocator, tool: chat.Tool, path: []const u8, writes: bool, env: ?*const std.process.Environ.Map) error{OutOfMemory}![]const u8 {
     // The tools that change a file rather than report one are named too,
     // because the advice a reading tool gets is wrong for them: there is no
     // reading of a key file that should be going on, so the answer is the
@@ -2321,14 +2321,14 @@ fn credentialRefusal(arena: std.mem.Allocator, tool: chat.Tool, path: []const u8
     return arena.print(
         "refused: {s} is a credentials file. `{s}` does not return one, because the result " ++
             "is re-sent to the provider on every later turn. {s}",
-        .{ shownPath(arena, path), tool.name(), advice },
+        .{ shownPath(arena, env, path), tool.name(), advice },
     );
 }
 
-fn toolRead(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+fn toolRead(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, env: ?*const std.process.Environ.Map) ![]const u8 {
     const path = chat.str(args.get("path")) orelse return "error: missing path";
-    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .read, refused, false);
-    if (blockingPathAt(io, arena, path)) |refused| return refused;
+    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .read, refused, false, env);
+    if (blockingPathAt(io, arena, path, env)) |refused| return refused;
     // A leading BOM is not text the model can quote back: shown, it is an
     // invisible character ahead of the first line, and an `old_string`
     // copied from what was shown either carries a character no editor
@@ -2338,20 +2338,20 @@ fn toolRead(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const
     // still matches them, BOM and all, as a substring.
     if (!args.contains("offset") and !args.contains("limit"))
         return chat.stripBom(std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_read_bytes)) catch |err|
-            return readFailed(arena, path, err));
+            return readFailed(arena, env, path, err));
 
     // Both counts are ceilings, so zero is one line rather than no lines, for
     // the reason `lineCount` gives. An offset past the end of the file is a
     // count too, and the cap the cast can reach is a line no file here has.
     const offset: usize = lineCount(args.get("offset"), 1);
     const limit: usize = lineCount(args.get("limit"), std.math.maxInt(usize));
-    return chat.stripBom(try readLines(io, arena, path, offset, limit));
+    return chat.stripBom(try readLines(io, arena, path, offset, limit, env));
 }
 
 /// What a `read` says when the file is not there, is a directory, or cannot be
 /// opened: the same words whichever way the bytes were going to be fetched.
-fn readFailed(arena: std.mem.Allocator, path: []const u8, err: anyerror) []const u8 {
-    return arena.print("error: cannot read {s}: {s}", .{ shownPath(arena, path), @errorName(err) }) catch
+fn readFailed(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, err: anyerror) []const u8 {
+    return arena.print("error: cannot read {s}: {s}", .{ shownPath(arena, env, path), @errorName(err) }) catch
         "error: cannot read the file";
 }
 
@@ -2369,12 +2369,12 @@ fn readFailed(arena: std.mem.Allocator, path: []const u8, err: anyerror) []const
 /// The other file types are read as they are, and a `stat` that fails is left
 /// to the open that follows, so a broken link and a missing file keep saying
 /// the words `readFailed` has always given them.
-fn blockingPathAt(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
+fn blockingPathAt(io: Io, arena: std.mem.Allocator, path: []const u8, env: ?*const std.process.Environ.Map) ?[]const u8 {
     const kind = (std.Io.Dir.cwd().statFile(io, path, .{}) catch return null).kind;
     return switch (kind) {
         .named_pipe, .unix_domain_socket => arena.print(
             "error: cannot read {s}: it is a {s}, not a file, and a read of one waits for another process that may never come",
-            .{ shownPath(arena, path), @tagName(kind) },
+            .{ shownPath(arena, env, path), @tagName(kind) },
         ) catch "error: cannot read a path that is not a file",
         else => null,
     };
@@ -2382,8 +2382,8 @@ fn blockingPathAt(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u
 
 /// What a `write` or an `edit` says when the bytes did not land: the same
 /// words whichever way they were being put there.
-fn writeFailed(arena: std.mem.Allocator, path: []const u8, err: anyerror) []const u8 {
-    return arena.print("error: cannot write {s}: {s}", .{ shownPath(arena, path), @errorName(err) }) catch
+fn writeFailed(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, err: anyerror) []const u8 {
+    return arena.print("error: cannot write {s}: {s}", .{ shownPath(arena, env, path), @errorName(err) }) catch
         "error: cannot write the file";
 }
 
@@ -2399,9 +2399,9 @@ const read_chunk = 8 * 1024;
 /// of the file to find out there was nothing more. This reads up to the last
 /// line asked for and stops. A file whose last line has no newline is still a
 /// line, and gets the newline the split-based reader gave it.
-fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, limit: usize) ![]const u8 {
+fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, limit: usize, env: ?*const std.process.Environ.Map) ![]const u8 {
     var file = std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = true }) catch |err|
-        return readFailed(arena, path, err);
+        return readFailed(arena, env, path, err);
     defer file.close(io);
 
     var read_buffer: [read_chunk]u8 = undefined;
@@ -2439,7 +2439,7 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
         const n = r.readSliceShort(rest.unusedCapacitySlice()[0..want]) catch |err| switch (err) {
             // The generic `ReadFailed` names no cause; the reader kept the one
             // that does, and a directory the model named is worth saying.
-            error.ReadFailed => return readFailed(arena, path, file_reader.err orelse error.ReadFailed),
+            error.ReadFailed => return readFailed(arena, env, path, file_reader.err orelse error.ReadFailed),
             else => |e| return e,
         };
         if (n == 0) break;
@@ -2488,7 +2488,7 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
     // way the model asked for it. `readFileAlloc` refuses at the cap as well
     // as past it, so a file of exactly `max_read_bytes` is refused on both
     // paths and the boundary is the same one.
-    if (consumed == max_read_bytes) return readFailed(arena, path, error.StreamTooLong);
+    if (consumed == max_read_bytes) return readFailed(arena, env, path, error.StreamTooLong);
     if (rest.items.len > 0 and line + 1 >= offset and taken < limit) {
         // The last line, dropped the same way every line before it is: the
         // carriage return of a CRLF line is an invisible byte at the end of the
@@ -2504,8 +2504,8 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
 /// that can write share one sentence: `multi_edit` only prefixes it with which
 /// entry of the batch it came from, and a reader who has seen one refusal has
 /// seen the rule behind all three.
-fn outsideSandbox(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
-    return arena.print("refused: path '{s}' is outside the sandbox writable roots", .{shownPath(arena, path)});
+fn outsideSandbox(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8) ![]const u8 {
+    return arena.print("refused: path '{s}' is outside the sandbox writable roots", .{shownPath(arena, env, path)});
 }
 
 /// How many bytes of a path a diagnostic spells. Long enough for a path as a
@@ -2516,6 +2516,13 @@ fn outsideSandbox(arena: std.mem.Allocator, path: []const u8) ![]const u8 {
 const shown_path_bytes = 255;
 
 /// A path as a tool's own messages spell it: escaped, and bounded.
+///
+/// Under the run's home the path is spelled `~` first, the same spelling the
+/// gutter line and the system prompt use (`net.shownPath`): a tool result is
+/// re-sent to the provider on every later turn, so `/home/alice/x` sent the
+/// account name with every result that named a file there, and a credentials
+/// refusal names a path this program resolved rather than one the model
+/// spelled. A path outside the home keeps its whole spelling.
 ///
 /// A path arrives from the model, and a file name is whatever the filesystem
 /// accepted, so it may carry a bidirectional override that reverses what the
@@ -2530,29 +2537,30 @@ const shown_path_bytes = 255;
 /// keeping the head and naming a different file. The marker is a character
 /// `safeText` copies, never one it escapes, so the result stays valid UTF-8
 /// inside the same budget.
-fn shownPath(arena: std.mem.Allocator, path: []const u8) []const u8 {
-    if (path.len <= shown_path_bytes) return chat.safeText(arena, path, shown_path_bytes);
-    const leaf = std.fs.path.basename(path);
+fn shownPath(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8) []const u8 {
+    const shown = if (env) |e| net.shownPath(e, arena, path) else path;
+    if (shown.len <= shown_path_bytes) return chat.safeText(arena, shown, shown_path_bytes);
+    const leaf = std.fs.path.basename(shown);
     if (leaf.len >= shown_path_bytes) return chat.safeText(arena, leaf, shown_path_bytes);
     // The roomier bound first: the escaped leaf decides whether the marker
     // fits, and a leaf of escapes longer than the budget names nothing anyway.
     const shown_leaf = chat.safeText(arena, leaf, shown_path_bytes);
     if (shown_leaf.len + 2 > shown_path_bytes) return shown_leaf;
-    const tail = path[path.len - leaf.len ..];
-    if (std.mem.eql(u8, tail, path)) return shown_leaf;
+    const tail = shown[shown.len - leaf.len ..];
+    if (std.mem.eql(u8, tail, shown)) return shown_leaf;
     return arena.print("\u{2026}/{s}", .{shown_leaf}) catch shown_leaf;
 }
 
-fn toolWrite(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
+fn toolWrite(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8, env: ?*const std.process.Environ.Map) ![]const u8 {
     const path = chat.str(args.get("path")) orelse return "error: missing path";
     // The same refusal `read` makes. A run that cannot read a key file has no
     // business rewriting one either: `write` replaces the file whole, so a
     // model that gets the path from a file in the tree and the content from a
     // guess replaces the operator's working key with a placeholder, and the
     // next run of the agent cannot authenticate at all.
-    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .write, refused, true);
+    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .write, refused, true, env);
     if (!sandbox.isPathWritable(io, arena, path, writable_roots)) {
-        return outsideSandbox(arena, path);
+        return outsideSandbox(arena, env, path);
     }
     // A call that names a path and no content is a call the model got cut
     // short on, not one asking for an empty file: a `write` is the one tool
@@ -2573,8 +2581,8 @@ fn toolWrite(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writabl
     if (content.len > max_edited_bytes)
         return arena.print("error: content is {d} bytes, over the {d}-byte limit; write it in pieces, or use `bash` if the file is a generated artifact", .{ content.len, max_edited_bytes });
     writeFileAtomic(io, std.Io.Dir.cwd(), path, content) catch |err|
-        return writeFailed(arena, path, err);
-    return arena.print("wrote {d} bytes to {s}", .{ content.len, shownPath(arena, path) });
+        return writeFailed(arena, env, path, err);
+    return arena.print("wrote {d} bytes to {s}", .{ content.len, shownPath(arena, env, path) });
 }
 
 /// The permission bits of a mode: the nine `rwx` ones, and nothing else. A
@@ -2662,34 +2670,34 @@ pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const
     try net.syncDir(dir, target);
 }
 
-fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
+fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8, env: ?*const std.process.Environ.Map) ![]const u8 {
     const path = chat.str(args.get("path")) orelse return "error: missing path";
     // The same refusal `read` makes. An edit reads the whole file to find its
     // match, and the operator's key is the one file in a tree where a match the
     // model guessed at and a rewrite of the value beside it is damage nobody
     // asked for.
-    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .edit, refused, true);
+    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .edit, refused, true, env);
     if (!sandbox.isPathWritable(io, arena, path, writable_roots)) {
-        return outsideSandbox(arena, path);
+        return outsideSandbox(arena, env, path);
     }
-    if (blockingPathAt(io, arena, path)) |refused| return refused;
+    if (blockingPathAt(io, arena, path, env)) |refused| return refused;
     const old = chat.str(args.get("old_string")) orelse return "error: missing old_string";
     const new = chat.str(args.get("new_string")) orelse return "error: missing new_string";
     const all = if (args.get("replace_all")) |v| v == .bool and v.bool else false;
 
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch |err|
-        return readFailed(arena, path, err);
+        return readFailed(arena, env, path, err);
     if (alreadyApplied(raw, old, new, all)) |done| {
-        return arena.print("already applied {d} occurrence(s) in {s}", .{ done, shownPath(arena, path) });
+        return arena.print("already applied {d} occurrence(s) in {s}", .{ done, shownPath(arena, env, path) });
     }
-    const edited = try applyEdit(arena, path, raw, old, new, all);
+    const edited = try applyEdit(arena, env, path, raw, old, new, all);
     const done = switch (edited) {
         .refused => |message| return message,
         .text => |text| text,
     };
     writeFileAtomic(io, std.Io.Dir.cwd(), path, done.bytes) catch |err|
-        return writeFailed(arena, path, err);
-    return arena.print("replaced {d} occurrence(s) in {s}", .{ done.count, shownPath(arena, path) });
+        return writeFailed(arena, env, path, err);
+    return arena.print("replaced {d} occurrence(s) in {s}", .{ done.count, shownPath(arena, env, path) });
 }
 
 /// What one replacement made of a file's text, or the refusal the model reads. `edit` and
@@ -2718,7 +2726,7 @@ fn toCrlf(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const
 /// the caller's own buffer for the file and is rewritten in place whenever the replacements are
 /// short enough to fit behind the read cursor, so a caller holding it keeps holding it. The
 /// refusals are the ones an edit that could be issued twice has to make: see the comments below.
-fn applyEdit(arena: std.mem.Allocator, path: []const u8, raw: []u8, old_in: []const u8, new_in: []const u8, all: bool) error{OutOfMemory}!Edited {
+fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, raw: []u8, old_in: []const u8, new_in: []const u8, all: bool) error{OutOfMemory}!Edited {
     var old = old_in;
     var new = new_in;
     if (old.len == 0) return .{ .refused = "error: old_string is empty" };
@@ -2749,7 +2757,7 @@ fn applyEdit(arena: std.mem.Allocator, path: []const u8, raw: []u8, old_in: []co
     // A replacement that is the text it replaces changes nothing, so it reports
     // that rather than rewriting the file with its own contents.
     if (std.mem.eql(u8, old, new)) {
-        return .{ .refused = try arena.print("no change: new_string is the same text as old_string in {s}", .{shownPath(arena, path)}) };
+        return .{ .refused = try arena.print("no change: new_string is the same text as old_string in {s}", .{shownPath(arena, env, path)}) };
     }
     // A replacement that still contains what it replaces cannot be run twice:
     // the second execution matches the same text inside the first execution's
@@ -2765,8 +2773,8 @@ fn applyEdit(arena: std.mem.Allocator, path: []const u8, raw: []u8, old_in: []co
     }
 
     const count = std.mem.count(u8, raw, old);
-    if (count == 0) return .{ .refused = try arena.print("error: old_string not found in {s}", .{shownPath(arena, path)}) };
-    if (count > 1 and !all) return .{ .refused = try arena.print("error: old_string occurs {d} times in {s}; add context or set replace_all", .{ count, shownPath(arena, path) }) };
+    if (count == 0) return .{ .refused = try arena.print("error: old_string not found in {s}", .{shownPath(arena, env, path)}) };
+    if (count > 1 and !all) return .{ .refused = try arena.print("error: old_string occurs {d} times in {s}; add context or set replace_all", .{ count, shownPath(arena, env, path) }) };
 
     // The checks above leave either every occurrence replaced or, without
     // `all`, exactly one to replace, and one match is the loop below run once.
@@ -2809,11 +2817,11 @@ fn applyEdit(arena: std.mem.Allocator, path: []const u8, raw: []u8, old_in: []co
         // size is computed in checked arithmetic and the edit is refused past
         // `max_edited_bytes` rather than attempted and failed on an allocation.
         const growth = std.math.mul(usize, replacements, new.len - old.len) catch
-            return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would need a file larger than this build can address", .{ replacements, shownPath(arena, path) }) };
+            return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would need a file larger than this build can address", .{ replacements, shownPath(arena, env, path) }) };
         const grown = std.math.add(usize, raw.len, growth) catch
-            return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would need a file larger than this build can address", .{ replacements, shownPath(arena, path) }) };
+            return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would need a file larger than this build can address", .{ replacements, shownPath(arena, env, path) }) };
         if (grown > max_edited_bytes)
-            return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would grow the file to {d} bytes, over the {d}-byte limit; make the replacement shorter, or replace fewer occurrences", .{ replacements, shownPath(arena, path), grown, max_edited_bytes }) };
+            return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would grow the file to {d} bytes, over the {d}-byte limit; make the replacement shorter, or replace fewer occurrences", .{ replacements, shownPath(arena, env, path), grown, max_edited_bytes }) };
         try buf.ensureTotalCapacity(arena, grown);
         var rest = raw;
         while (std.mem.indexOf(u8, rest, old)) |at| {
@@ -2838,7 +2846,7 @@ fn applyEdit(arena: std.mem.Allocator, path: []const u8, raw: []u8, old_in: []co
     // is one this rewrite created, and the next run of this call would find it
     // and apply again.
     if (std.mem.indexOf(u8, buf.items, old) != null) {
-        return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, path)}) };
+        return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, env, path)}) };
     }
     return .{ .text = .{ .bytes = buf.items, .count = count } };
 }
@@ -2941,7 +2949,7 @@ fn refusedAt(arena: std.mem.Allocator, n: usize, total: usize, message: []const 
 /// counted as already applied and skipped, which is what `alreadyApplied` decides and what its
 /// comment says that pair can and cannot prove, and the batch finishes. A file every one of whose
 /// edits was resumed is not rewritten at all.
-fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
+fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8, env: ?*const std.process.Environ.Map) ![]const u8 {
     const list = switch (args.get("edits") orelse return "error: missing edits") {
         .array => |a| a.items,
         else => return "error: edits must be an array",
@@ -2969,13 +2977,13 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
         } else null;
         if (seen == null) {
             if (credentialPath(io, arena, path)) |refused| {
-                return refusedAt(arena, n, list.len, try credentialRefusal(arena, .multi_edit, refused, true));
+                return refusedAt(arena, n, list.len, try credentialRefusal(arena, .multi_edit, refused, true, env));
             }
             if (!sandbox.isPathWritable(io, arena, path, writable_roots)) {
-                const message = try outsideSandbox(arena, path);
+                const message = try outsideSandbox(arena, env, path);
                 return refusedAt(arena, n, list.len, message);
             }
-            if (blockingPathAt(io, arena, path)) |refused| return refusedAt(arena, n, list.len, refused);
+            if (blockingPathAt(io, arena, path, env)) |refused| return refusedAt(arena, n, list.len, refused);
         }
         const old = chat.str(entry.get("old_string")) orelse return refusedAt(arena, n, list.len, "error: missing old_string");
         const new = chat.str(entry.get("new_string")) orelse return refusedAt(arena, n, list.len, "error: missing new_string");
@@ -2983,7 +2991,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
 
         var file: *PendingFile = seen orelse blk: {
             const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch |err|
-                return refusedAt(arena, n, list.len, readFailed(arena, path, err));
+                return refusedAt(arena, n, list.len, readFailed(arena, env, path, err));
             try files.append(arena, .{ .key = key, .path = path, .text = raw });
             break :blk &files.items[files.items.len - 1];
         };
@@ -2999,7 +3007,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
             file.resumed += done;
             continue;
         }
-        switch (try applyEdit(arena, path, file.text, old, new, all)) {
+        switch (try applyEdit(arena, env, path, file.text, old, new, all)) {
             .refused => |message| return refusedAt(arena, n, list.len, message),
             .text => |done| {
                 file.text = done.bytes;
@@ -3019,7 +3027,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
         if (file.resumed == file.edits) continue;
         writeFileAtomic(io, std.Io.Dir.cwd(), file.path, file.text) catch |err| {
             return arena.print("{s}; {d} of {d} file(s) had already been written", .{
-                writeFailed(arena, file.path, err), wrote, files.items.len,
+                writeFailed(arena, env, file.path, err), wrote, files.items.len,
             });
         };
         wrote += 1;
@@ -3044,7 +3052,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
             applied, files.items.len, resumed,
         });
     }
-    for (files.items) |file| try summary.print(arena, " {s} ({d})", .{ shownPath(arena, file.path), file.replacements + file.resumed });
+    for (files.items) |file| try summary.print(arena, " {s} ({d})", .{ shownPath(arena, env, file.path), file.replacements + file.resumed });
     return summary.items;
 }
 
@@ -3099,7 +3107,7 @@ fn toolSearch(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceilin
     // `{"path": ".env"}` came back with the key's line in it. The name is
     // checked here instead, the name the path resolves to through a link with
     // it, and that pair is what the globs and this test between them make true.
-    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .search, refused, false);
+    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .search, refused, false, environ_map);
     const glob = chat.str(args.get("glob"));
     var max_count: [search_max_count_bytes]u8 = undefined;
     var argv: std.ArrayList([]const u8) = .empty;
@@ -3139,7 +3147,7 @@ fn toolAst(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
     // it found it, and a rewrite passes it to `--update-all`, so the refusal
     // for the second is the one that says no tool rewrites a key.
     const rewrite = chat.str(args.get("rewrite"));
-    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .ast, refused, rewrite != null);
+    if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .ast, refused, rewrite != null, environ_map);
     if (rewrite) |r| {
         if (try astRewriteRefusal(arena, pattern, r)) |why| return why;
         // A rewrite is a write, and the three tools that write are the ones
@@ -3150,7 +3158,7 @@ fn toolAst(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
         // process could open. The check is on `path` rather than on each match,
         // which is the same granularity `write` and `edit` judge it at.
         if (!sandbox.isPathWritable(io, arena, path, writable_roots)) {
-            return outsideSandbox(arena, path);
+            return outsideSandbox(arena, environ_map, path);
         }
     }
 
@@ -3761,17 +3769,17 @@ test "a CRLF file is shown without carriage returns and edited from what was sho
     const path = try std.fs.path.join(arena, &.{ dir_path, "crlf.txt" });
     try tmp.dir.writeFile(io, .{ .sub_path = "crlf.txt", .data = "one\r\ntwo\r\nthree\r\n" });
 
-    const shown = try readLines(io, arena, path, 1, 2);
+    const shown = try readLines(io, arena, path, 1, 2, null);
     try std.testing.expectEqualStrings("one\ntwo\n", shown);
 
     // Exactly the text the read above returned, which is what a model quotes
     // back. Against a byte-exact match this finds nothing.
-    const edited = try applyEdit(arena, path, try arena.dupe(u8, "one\r\ntwo\r\nthree\r\n"), "one\ntwo", "ONE\nTWO", false);
+    const edited = try applyEdit(arena, null, path, try arena.dupe(u8, "one\r\ntwo\r\nthree\r\n"), "one\ntwo", "ONE\nTWO", false);
     try std.testing.expectEqualStrings("ONE\r\nTWO\r\nthree\r\n", try expectEdited(edited));
 
     // An LF file is untouched by the same call, which is the other half of the
     // rule: the file's own ending decides, not the host it is read on.
-    const lf = try applyEdit(arena, path, try arena.dupe(u8, "one\ntwo\n"), "one\ntwo", "ONE\nTWO", false);
+    const lf = try applyEdit(arena, null, path, try arena.dupe(u8, "one\ntwo\n"), "one\ntwo", "ONE\nTWO", false);
     try std.testing.expectEqualStrings("ONE\nTWO\n", try expectEdited(lf));
 }
 
@@ -3819,7 +3827,7 @@ test "a ranged read returns the same lines the whole-file read used to return" {
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = f.name, .data = f.text });
         const path = try std.fs.path.join(arena, &.{ dir_path, f.name });
         for (ranges) |r| {
-            const got = try readLines(std.testing.io, arena, path, r.offset, r.limit);
+            const got = try readLines(std.testing.io, arena, path, r.offset, r.limit, null);
             try std.testing.expectEqualStrings(
                 try expectedLines(arena, f.text, r.offset, r.limit),
                 got,
@@ -3829,7 +3837,7 @@ test "a ranged read returns the same lines the whole-file read used to return" {
         // trailing newline and all.
         var args: std.json.ObjectMap = .empty;
         try args.put(arena, "path", .{ .string = path });
-        try std.testing.expectEqualStrings(f.text, try toolRead(std.testing.io, arena, args));
+        try std.testing.expectEqualStrings(f.text, try toolRead(std.testing.io, arena, args, null));
     }
 }
 
@@ -3846,13 +3854,13 @@ test "a read shows the file without its byte order mark" {
 
     var args: std.json.ObjectMap = .empty;
     try args.put(arena, "path", .{ .string = path });
-    try std.testing.expectEqualStrings("first\nsecond\n", try toolRead(std.testing.io, arena, args));
+    try std.testing.expectEqualStrings("first\nsecond\n", try toolRead(std.testing.io, arena, args, null));
     try args.put(arena, "offset", .{ .integer = 1 });
     try args.put(arena, "limit", .{ .integer = 1 });
-    try std.testing.expectEqualStrings("first\n", try toolRead(std.testing.io, arena, args));
+    try std.testing.expectEqualStrings("first\n", try toolRead(std.testing.io, arena, args, null));
     // A window past the first line never held the mark, and loses nothing.
     try args.put(arena, "offset", .{ .integer = 2 });
-    try std.testing.expectEqualStrings("second\n", try toolRead(std.testing.io, arena, args));
+    try std.testing.expectEqualStrings("second\n", try toolRead(std.testing.io, arena, args, null));
 }
 
 test "a read of a file that is not there says the same whether or not it is a range" {
@@ -3862,11 +3870,11 @@ test "a read of a file that is not there says the same whether or not it is a ra
 
     var args: std.json.ObjectMap = .empty;
     try args.put(arena, "path", .{ .string = "nope.txt" });
-    try std.testing.expectEqualStrings("error: cannot read nope.txt: FileNotFound", try toolRead(std.testing.io, arena, args));
+    try std.testing.expectEqualStrings("error: cannot read nope.txt: FileNotFound", try toolRead(std.testing.io, arena, args, null));
     try args.put(arena, "offset", .{ .integer = 5 });
-    try std.testing.expectEqualStrings("error: cannot read nope.txt: FileNotFound", try toolRead(std.testing.io, arena, args));
+    try std.testing.expectEqualStrings("error: cannot read nope.txt: FileNotFound", try toolRead(std.testing.io, arena, args, null));
     try args.put(arena, "limit", .{ .integer = 5 });
-    try std.testing.expectEqualStrings("error: cannot read nope.txt: FileNotFound", try toolRead(std.testing.io, arena, args));
+    try std.testing.expectEqualStrings("error: cannot read nope.txt: FileNotFound", try toolRead(std.testing.io, arena, args, null));
 }
 
 // The cap is what keeps a file over it out of the turn's memory, and it is a
@@ -3897,7 +3905,7 @@ test "a line longer than the read comes back whole, and is searched once" {
 
     var arena2 = std.heap.ArenaAllocator.init(arena);
     defer arena2.deinit();
-    const got = try readLines(std.testing.io, arena2.allocator(), path, 2, 1);
+    const got = try readLines(std.testing.io, arena2.allocator(), path, 2, 1, null);
 
     var want: std.ArrayList(u8) = .empty;
     try want.appendNTimes(arena, 'z', width);
@@ -3923,7 +3931,7 @@ test "a ranged read of a file over the cap is refused like a whole-file read" {
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.txt", .data = over.items });
     try std.testing.expectEqualStrings(
         try arena.print("error: cannot read {s}: StreamTooLong", .{path}),
-        try readLines(std.testing.io, arena, path, 1, 1),
+        try readLines(std.testing.io, arena, path, 1, 1, null),
     );
 
     var under: std.ArrayList(u8) = .empty;
@@ -3931,7 +3939,7 @@ test "a ranged read of a file over the cap is refused like a whole-file read" {
     try under.append(arena, '\n');
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "under.txt", .data = under.items });
     const under_path = try std.fs.path.join(arena, &.{ dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)], "under.txt" });
-    try std.testing.expectEqual(max_read_bytes - 1, (try readLines(std.testing.io, arena, under_path, 1, 5)).len);
+    try std.testing.expectEqual(max_read_bytes - 1, (try readLines(std.testing.io, arena, under_path, 1, 5, null)).len);
 
     // The boundary itself, where the two paths have to agree: the cap is
     // "reached or over", so a file of exactly `max_read_bytes` bytes is
@@ -3945,14 +3953,14 @@ test "a ranged read of a file over the cap is refused like a whole-file read" {
     const exact_path = try std.fs.path.join(arena, &.{ dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)], "exact.txt" });
     try std.testing.expectEqualStrings(
         try arena.print("error: cannot read {s}: StreamTooLong", .{exact_path}),
-        try readLines(std.testing.io, arena, exact_path, 1, 5),
+        try readLines(std.testing.io, arena, exact_path, 1, 5, null),
     );
 
     var exact_args: std.json.ObjectMap = .empty;
     try exact_args.put(arena, "path", .{ .string = exact_path });
     try std.testing.expectEqualStrings(
         try arena.print("error: cannot read {s}: StreamTooLong", .{exact_path}),
-        try toolRead(std.testing.io, arena, exact_args),
+        try toolRead(std.testing.io, arena, exact_args, null),
     );
 }
 
@@ -4044,7 +4052,7 @@ fn fuzzReadLines(_: void, smith: *std.testing.Smith) !void {
         const limit = range[1];
         var range_arena = std.heap.ArenaAllocator.init(arena);
         defer range_arena.deinit();
-        const got = try readLines(std.testing.io, range_arena.allocator(), path, offset, limit);
+        const got = try readLines(std.testing.io, range_arena.allocator(), path, offset, limit, null);
         const want = try expectedLines(arena, text, offset, limit);
         try std.testing.expectEqualStrings(want, got);
 
@@ -4088,7 +4096,7 @@ test "lines longer than a read come back whole, whatever they straddle" {
     // consumed, and the whole file below, so it is exercised past the
     // straddling line and at the unterminated tail.
     const offset: usize = 2;
-    const got = try readLines(std.testing.io, arena, path, offset, 2);
+    const got = try readLines(std.testing.io, arena, path, offset, 2, null);
     const want_offset = try expectedLines(arena, raw.items, offset, 2);
     try std.testing.expectEqualStrings(want_offset, got);
     // Lines two and three are the ones the range covers: the whole of the
@@ -4098,7 +4106,7 @@ test "lines longer than a read come back whole, whatever they straddle" {
         try arena.print("{s}\n{s}\n", .{ straddling, unterminated }),
         got,
     );
-    try std.testing.expectEqual(want.len, (try readLines(std.testing.io, arena, path, 1, std.math.maxInt(usize))).len);
+    try std.testing.expectEqual(want.len, (try readLines(std.testing.io, arena, path, 1, std.math.maxInt(usize), null)).len);
 }
 
 // The name is drawn bold only when the line is going to a terminal, so a
@@ -4362,7 +4370,7 @@ fn fuzzEdit(_: void, smith: *std.testing.Smith) !void {
     // described is copied into one first rather than handed over as the const
     // slice the corpus holds.
     const file = try arena.dupe(u8, raw);
-    const done = switch (try applyEdit(arena, "f.zig", file, old, new, all)) {
+    const done = switch (try applyEdit(arena, null, "f.zig", file, old, new, all)) {
         .refused => |message| {
             // A refusal is a line the model reads and acts on, so it says
             // something rather than handing back an empty answer.
@@ -4384,7 +4392,7 @@ fn fuzzEdit(_: void, smith: *std.testing.Smith) !void {
 
     // And the call itself, run on what it produced, is refused: a turn that was
     // cut before its result reached the model must not change the file twice.
-    try std.testing.expect(try applyEdit(arena, "f.zig", @constCast(done.bytes), old, new, all) == .refused);
+    try std.testing.expect(try applyEdit(arena, null, "f.zig", @constCast(done.bytes), old, new, all) == .refused);
 }
 
 test "a short enough rewrite lands in the caller's own buffer" {
@@ -4402,7 +4410,7 @@ test "a short enough rewrite lands in the caller's own buffer" {
     @memcpy(file[0..raw.len], &raw);
     const whole = file[0..raw.len];
 
-    const done = try applyEdit(arena, "f.zig", whole, "alpha", "b", true);
+    const done = try applyEdit(arena, null, "f.zig", whole, "alpha", "b", true);
     const text = switch (done) {
         .refused => |message| {
             std.debug.print("refused: {s}\n", .{message});
@@ -4420,7 +4428,7 @@ test "a short enough rewrite lands in the caller's own buffer" {
     var grown: [64]u8 = undefined;
     const raw2 = "q\nq\n".*;
     @memcpy(grown[0..raw2.len], &raw2);
-    const up = try applyEdit(arena, "f.zig", grown[0..raw2.len], "q", "zoo", true);
+    const up = try applyEdit(arena, null, "f.zig", grown[0..raw2.len], "q", "zoo", true);
     switch (up) {
         .refused => return error.UnexpectedRefusal,
         .text => |t| try std.testing.expectEqualStrings("zoo\nzoo\n", t.bytes),
@@ -4662,10 +4670,10 @@ test "read refuses a secret file and says so, and reads the rest" {
 
     var args: std.json.ObjectMap = .empty;
     try args.put(arena, "path", .{ .string = try std.fs.path.join(arena, &.{ root, "id_ed25519.pub" }) });
-    try std.testing.expect(std.mem.indexOf(u8, try toolRead(io, arena, args), "ssh-ed25519 AAAA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try toolRead(io, arena, args, null), "ssh-ed25519 AAAA") != null);
 
     try args.put(arena, "path", .{ .string = try std.fs.path.join(arena, &.{ root, "main.zig" }) });
-    try std.testing.expect(std.mem.indexOf(u8, try toolRead(io, arena, args), "pub fn main()") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try toolRead(io, arena, args, null), "pub fn main()") != null);
 }
 
 test "a read of a secret file returns the refusal, not the key" {
@@ -4686,7 +4694,7 @@ test "a read of a secret file returns the refusal, not the key" {
 
     var args: std.json.ObjectMap = .empty;
     try args.put(arena, "path", .{ .string = path });
-    const out = try toolRead(io, arena, args);
+    const out = try toolRead(io, arena, args, null);
     try std.testing.expect(std.mem.indexOf(u8, out, "sk-do-not-send") == null);
     try std.testing.expect(std.mem.indexOf(u8, out, "credentials file") != null);
 }
@@ -4761,12 +4769,12 @@ test "a write with no content is refused rather than emptying the file" {
 
     var args: std.json.ObjectMap = .empty;
     try args.put(arena, "path", .{ .string = path });
-    try std.testing.expectEqualStrings("error: missing content", try toolWrite(io, arena, args, &.{}));
+    try std.testing.expectEqualStrings("error: missing content", try toolWrite(io, arena, args, &.{}, null));
     try std.testing.expectEqualStrings("keep me", try tmp.dir.readFileAlloc(io, "a.txt", arena, .limited(64)));
 
     // A model that means an empty file says so, and gets one.
     try args.put(arena, "content", .{ .string = "" });
-    try std.testing.expect(std.mem.startsWith(u8, try toolWrite(io, arena, args, &.{}), "wrote 0 bytes to "));
+    try std.testing.expect(std.mem.startsWith(u8, try toolWrite(io, arena, args, &.{}, null), "wrote 0 bytes to "));
     try std.testing.expectEqualStrings("", try tmp.dir.readFileAlloc(io, "a.txt", arena, .limited(64)));
 }
 
@@ -4796,7 +4804,7 @@ test "a write over the ceiling is refused and leaves the file it named alone" {
     var args: std.json.ObjectMap = .empty;
     try args.put(arena, "path", .{ .string = path });
     try args.put(arena, "content", .{ .string = big });
-    const out = try toolWrite(io, arena, args, &.{});
+    const out = try toolWrite(io, arena, args, &.{}, null);
     try std.testing.expect(std.mem.startsWith(u8, out, "error: content is "));
     try std.testing.expect(std.mem.indexOf(u8, out, "byte limit") != null);
     // A refusal happens before anything is written, so the file a run cannot
@@ -4809,7 +4817,7 @@ test "a write over the ceiling is refused and leaves the file it named alone" {
     const at_cap = try at_state.allocator().alloc(u8, max_edited_bytes);
     @memset(at_cap, 'y');
     try args.put(arena, "content", .{ .string = at_cap });
-    try std.testing.expect(std.mem.startsWith(u8, try toolWrite(io, arena, args, &.{}), "wrote "));
+    try std.testing.expect(std.mem.startsWith(u8, try toolWrite(io, arena, args, &.{}, null), "wrote "));
 }
 
 test "a tool argument cannot repaint the operator's terminal" {
@@ -5239,8 +5247,15 @@ test "the credentials refusal names the file and the way out" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const refused = try credentialRefusal(arena, .read, "/home/someone/.secrets/openrouter", false);
-    try std.testing.expect(std.mem.indexOf(u8, refused, "/home/someone/.secrets/openrouter") != null);
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", "/home/someone");
+
+    const refused = try credentialRefusal(arena, .read, "/home/someone/.secrets/openrouter", false, &env);
+    // The refusal is re-sent to the provider on every later turn, so the path
+    // is spelled under `~` rather than under the account it names.
+    try std.testing.expect(std.mem.indexOf(u8, refused, "~/.secrets/openrouter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, refused, "/home/someone") == null);
     try std.testing.expect(std.mem.indexOf(u8, refused, "bash") != null);
     // Not a single byte of a key is in the message, only the path that names it.
     try std.testing.expect(std.mem.indexOf(u8, refused, "sk-") == null);
@@ -5248,8 +5263,8 @@ test "the credentials refusal names the file and the way out" {
     // The same tool name, one argument apart: a search leaves the file alone
     // and a rewrite passes it to `--update-all`, so the advice cannot be the
     // one that sends the model to another tool.
-    const search = try credentialRefusal(arena, .ast, "/home/someone/.env", false);
-    const rewritten = try credentialRefusal(arena, .ast, "/home/someone/.env", true);
+    const search = try credentialRefusal(arena, .ast, "/home/someone/.env", false, &env);
+    const rewritten = try credentialRefusal(arena, .ast, "/home/someone/.env", true, &env);
     try std.testing.expect(std.mem.indexOf(u8, search, "bash") != null);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "rewrites a credentials file") != null);
     try std.testing.expect(std.mem.indexOf(u8, rewritten, "bash") == null);
@@ -5277,21 +5292,21 @@ test "a path in a tool's own message is escaped and not shown whole" {
     // The two failures, which is where a path most often reaches a message.
     try std.testing.expectEqualStrings(
         "error: cannot read deploy/\\u202egnp.exe\\u200b/x: FileNotFound",
-        readFailed(arena, hostile, error.FileNotFound),
+        readFailed(arena, null, hostile, error.FileNotFound),
     );
     try std.testing.expectEqualStrings(
         "error: cannot write deploy/\\u202egnp.exe\\u200b/x: FileNotFound",
-        writeFailed(arena, hostile, error.FileNotFound),
+        writeFailed(arena, null, hostile, error.FileNotFound),
     );
     try std.testing.expectEqualStrings(
         "refused: deploy/\\u202egnp.exe\\u200b/x is a credentials file. `read` does not return one, " ++
             "because the result is re-sent to the provider on every later turn. " ++
             "Run the command that needs the key through `bash`, and do not print it.",
-        try credentialRefusal(arena, .read, hostile, false),
+        try credentialRefusal(arena, .read, hostile, false, null),
     );
     try std.testing.expectEqualStrings(
         "refused: path 'deploy/\\u202egnp.exe\\u200b/x' is outside the sandbox writable roots",
-        try outsideSandbox(arena, hostile),
+        try outsideSandbox(arena, null, hostile),
     );
 
     // And through dispatch, so the rule is on the call path and not only on
@@ -5310,7 +5325,7 @@ test "a path in a tool's own message is escaped and not shown whole" {
     // An ordinary path is unchanged, so the escaping is not a rewrite.
     try std.testing.expectEqualStrings(
         "error: cannot read src/main.zig: FileNotFound",
-        readFailed(arena, "src/main.zig", error.FileNotFound),
+        readFailed(arena, null, "src/main.zig", error.FileNotFound),
     );
 }
 
@@ -7078,17 +7093,17 @@ test "edit replaces one match, or every match when asked" {
     try args.put(arena, "new_string", .{ .string = "y" });
 
     try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "a x b" });
-    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}));
+    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
     try std.testing.expectEqualStrings("a y b", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 
     // An ambiguous match is refused rather than guessed at, so the file the
     // model was shown is still the file on disk.
     try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "x and x" });
-    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}), "error: old_string occurs 2 times"));
+    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}, null), "error: old_string occurs 2 times"));
     try std.testing.expectEqualStrings("x and x", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 
     try args.put(arena, "replace_all", .{ .bool = true });
-    try std.testing.expectEqualStrings("replaced 2 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}));
+    try std.testing.expectEqualStrings("replaced 2 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
     try std.testing.expectEqualStrings("y and y", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 }
 
@@ -7115,8 +7130,8 @@ test "an edit issued twice leaves the file the first run left" {
     try args.put(arena, "old_string", .{ .string = "x" });
     try args.put(arena, "new_string", .{ .string = "y" });
     try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "a x b" });
-    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}));
-    try std.testing.expectEqualStrings("already applied 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}));
+    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
+    try std.testing.expectEqualStrings("already applied 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
     try std.testing.expectEqualStrings("a y b", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 
     // The nesting shape, refused on the first run rather than applied and
@@ -7124,14 +7139,14 @@ test "an edit issued twice leaves the file the first run left" {
     try args.put(arena, "old_string", .{ .string = "x" });
     try args.put(arena, "new_string", .{ .string = "xy" });
     try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "a x b" });
-    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}), "error: new_string contains old_string"));
+    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}, null), "error: new_string contains old_string"));
     try std.testing.expectEqualStrings("a x b", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 
     // Replacing text with itself writes nothing, so a duplicate of it is not a
     // second write either.
     try args.put(arena, "old_string", .{ .string = "x" });
     try args.put(arena, "new_string", .{ .string = "x" });
-    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}), "no change:"));
+    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}, null), "no change:"));
     try std.testing.expectEqualStrings("a x b", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 
     // The boundary shape: the replacement holds no copy of the text it
@@ -7142,7 +7157,7 @@ test "an edit issued twice leaves the file the first run left" {
     try args.put(arena, "old_string", .{ .string = "ab" });
     try args.put(arena, "new_string", .{ .string = "b" });
     try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "aab" });
-    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}), "error: replacing old_string"));
+    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}, null), "error: replacing old_string"));
     try std.testing.expectEqualStrings("aab", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 
     // The same shape on a line, which is the one a dedent arrives in: the
@@ -7153,7 +7168,7 @@ test "an edit issued twice leaves the file the first run left" {
     try args.put(arena, "new_string", .{ .string = " f();" });
     try args.put(arena, "replace_all", .{ .bool = true });
     try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "if x:\n   f();\n" });
-    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}), "error: replacing old_string"));
+    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}, null), "error: replacing old_string"));
     try std.testing.expectEqualStrings("if x:\n   f();\n", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 }
 
@@ -7992,13 +8007,13 @@ test "an edit that would grow a file past the ceiling is refused, not attempted"
     const big = try arena.alloc(u8, 1024 * 1024);
     @memset(big, 'x');
 
-    const refused = try applyEdit(arena, "a.txt", raw, "\n", big, true);
+    const refused = try applyEdit(arena, null, "a.txt", raw, "\n", big, true);
     try std.testing.expect(refused == .refused);
     try std.testing.expect(std.mem.startsWith(u8, refused.refused, "error: replacing 4096 occurrence(s)"));
 
     // A replacement that does not grow the file is unaffected by the ceiling:
     // the same call with a one-byte replacement still runs.
-    const edited = try applyEdit(arena, "a.txt", try arena.dupe(u8, raw), "\n", "y", true);
+    const edited = try applyEdit(arena, null, "a.txt", try arena.dupe(u8, raw), "\n", "y", true);
     try std.testing.expect(edited == .text);
     try std.testing.expectEqual(@as(usize, 4096), edited.text.count);
 }
@@ -8383,7 +8398,7 @@ test "write and edit refuse paths outside sandbox writable roots" {
     var write_args: std.json.ObjectMap = .empty;
     try write_args.put(arena, "path", .{ .string = "/etc/notallowed.txt" });
     try write_args.put(arena, "content", .{ .string = "test" });
-    const write_res = try toolWrite(io, arena, write_args, &writable_roots);
+    const write_res = try toolWrite(io, arena, write_args, &writable_roots, null);
     try std.testing.expect(std.mem.startsWith(u8, write_res, "refused:"));
     try std.testing.expect(std.mem.indexOf(u8, write_res, "outside the sandbox writable roots") != null);
 
@@ -8391,7 +8406,7 @@ test "write and edit refuse paths outside sandbox writable roots" {
     try edit_args.put(arena, "path", .{ .string = "/etc/notallowed.txt" });
     try edit_args.put(arena, "old_string", .{ .string = "a" });
     try edit_args.put(arena, "new_string", .{ .string = "b" });
-    const edit_res = try toolEdit(io, arena, edit_args, &writable_roots);
+    const edit_res = try toolEdit(io, arena, edit_args, &writable_roots, null);
     try std.testing.expect(std.mem.startsWith(u8, edit_res, "refused:"));
     try std.testing.expect(std.mem.indexOf(u8, edit_res, "outside the sandbox writable roots") != null);
 
@@ -8405,14 +8420,14 @@ test "write and edit refuse paths outside sandbox writable roots" {
     var ok_write: std.json.ObjectMap = .empty;
     try ok_write.put(arena, "path", .{ .string = inside });
     try ok_write.put(arena, "content", .{ .string = "written\n" });
-    try std.testing.expect(!std.mem.startsWith(u8, try toolWrite(io, arena, ok_write, &writable_roots), "refused:"));
+    try std.testing.expect(!std.mem.startsWith(u8, try toolWrite(io, arena, ok_write, &writable_roots, null), "refused:"));
     try std.testing.expectEqualStrings("written\n", try tmp.dir.readFileAlloc(io, "inside.txt", arena, .limited(64)));
 
     var ok_edit: std.json.ObjectMap = .empty;
     try ok_edit.put(arena, "path", .{ .string = inside });
     try ok_edit.put(arena, "old_string", .{ .string = "written" });
     try ok_edit.put(arena, "new_string", .{ .string = "edited" });
-    try std.testing.expect(!std.mem.startsWith(u8, try toolEdit(io, arena, ok_edit, &writable_roots), "refused:"));
+    try std.testing.expect(!std.mem.startsWith(u8, try toolEdit(io, arena, ok_edit, &writable_roots, null), "refused:"));
     try std.testing.expectEqualStrings("edited\n", try tmp.dir.readFileAlloc(io, "inside.txt", arena, .limited(64)));
 
     try std.testing.expectError(
@@ -8697,7 +8712,7 @@ test "a shown path over the budget keeps its leaf whole" {
     const deep = try arena.alloc(u8, 400);
     @memset(deep, 'd');
     const path = try std.mem.concat(arena, u8, &.{ deep, "/leaf-\u{65e5}.zig" });
-    const shown = shownPath(arena, path);
+    const shown = shownPath(arena, null, path);
     try std.testing.expect(shown.len <= shown_path_bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(shown));
     try std.testing.expectEqualStrings("\u{2026}/leaf-\u{65e5}.zig", shown);
@@ -8705,12 +8720,12 @@ test "a shown path over the budget keeps its leaf whole" {
     // A leaf longer than the budget alone is cut on a character boundary,
     // with no marker to spend bytes on.
     const long_leaf = try arena.print("/{s}", .{chat.repeat(300, "x")});
-    const shown_long = shownPath(arena, long_leaf);
+    const shown_long = shownPath(arena, null, long_leaf);
     try std.testing.expect(shown_long.len <= shown_path_bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(shown_long));
 
     // A path inside the budget is spelled as it was.
-    try std.testing.expectEqualStrings("/tmp/a.zig", shownPath(arena, "/tmp/a.zig"));
+    try std.testing.expectEqualStrings("/tmp/a.zig", shownPath(arena, null, "/tmp/a.zig"));
 }
 
 test "todo keeps a bounded, printable text for each item" {
@@ -8769,7 +8784,7 @@ test "a path a read would block on is refused by name, by all three tools" {
         std.debug.print("\nskipped: mknod would not make a named pipe here, so this test ran nothing\n", .{});
         return error.SkipZigTest;
     }
-    const shown = shownPath(arena, fifo);
+    const shown = shownPath(arena, null, fifo);
 
     const cases = [_][]const u8{
         try std.json.Stringify.valueAlloc(arena, .{ .path = fifo }, .{}),
