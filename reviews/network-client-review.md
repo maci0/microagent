@@ -53,7 +53,10 @@ failures, update integrity, then terminal and log output.
    `api.github.com` → `api.github.com`. A caller that passes the key as an
    ordinary `headers` entry rather than a privileged one, a scheme downgrade,
    or an unhandled redirect that turns into a followed one, is a finding.
-   `trustedGithubUrl` and `hostTrusted` in `src/update.zig` are the code's own
+   After following, `exchange` re-checks the final URI with
+   `trustedGithubUrl` when `trusted_hosts_only` is set and refuses an
+   untrusted hop rather than downloading from it; `trustedGithubUrl` and
+   `hostTrusted` in `src/update.zig` are the code's own
    statement of which hosts may carry the token; a path that reaches a host
    they exclude is a finding whichever direction it fails in.
 
@@ -83,8 +86,10 @@ failures, update integrity, then terminal and log output.
    `fetchTimeoutMs` in `src/update.zig` against the size it scales with, the
    chat retry loop in `src/main.zig` against `net.retryablePostStatus`, and the
    download's retry in `fetch` and `fetchOnce` in `src/update.zig` against
-   `net.retryableStatus` and `waitMs`, both against `net.retryAfterMs` and
-   `net.max_retry_after_ms`: an attempt count with no
+   `net.retryableStatus` and `waitMs`, and the chat loop's `Retry-After`
+   handling against `net.retryAfterMs` and `net.max_retry_after_ms` (the
+   download path caps its named wait at its own `max_backoff_ms` in `waitMs`
+   rather than through `retryAfterMs`): an attempt count with no
    ceiling, a `Retry-After` a server chose taken without its cap, and a retry
    that re-sends an accepted or partially streamed completion are findings. A
    replayable body alone does not make a billable POST safe to retry.
@@ -113,11 +118,15 @@ failures, update integrity, then terminal and log output.
 8. **An environment a spawned process inherits.** An MCP server over stdio is a
    program this binary starts, and it must not inherit the provider key.
    `scrubSecrets` in `src/main.zig` is the code's own scrubber, called in
-   `runMain` and `runAcp`. Find every path that hands an environment to a child
+   `runMain` and `runAcp` before any session spawns a tool or MCP server:
+   in `runMain` the remote servers' keys are read first and the map scrubbed
+   in place, and `runAcp` does the same with its config servers before
+   `acpStartSession`/`acpRunPrompt` are ever called. Find every path that hands an environment to a child
    (every `std.process.spawn` in the tree: `ToolChild` in `src/tool.zig` and
    `spawnOne` in `src/mcp.zig`) and every caller that supplies that
-   environment, including `runAcp`, which passes its own to `acpStartSession`
-   and `acpRunPrompt`, and confirm it has been through the same function. A new
+   environment, including `acpStartSession`, which receives the already-scrubbed
+   `environ` map and passes it to `mcp_mod.connect`, and confirm it has been
+   through the same function. A new
    spawn path that builds its own environment map is a finding.
 
 9. **The update path's integrity chain, read end to end.** `parseRelease` in

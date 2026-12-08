@@ -28,11 +28,13 @@ closed gaps still listed as open, inconsistent rankings, then review metadata.
    search for that name (`parseArgs`, `caBundlePath`, `envValue`, `runTool`,
    `parseRelease`) and correct the line, because a line number moves on every edit and a
    function name does not. `make check-refs` verifies each pair against the symbol's
-   definition; a bare line is outside it. Repair a row that names only a line by
+   definition and, when a citation is stale, names both the line it found and the
+   line the symbol is on; a bare line is outside it. Repair a row that names only a line by
    finding the enclosing `fn` and writing the pair the document already uses —
    `` `fn`, `src/file.zig:<definition line>`, followed by where it is used `` — so
    the next pass has an anchor that a line move cannot invalidate. `make check-refs
-   FIX=1` rewrites paired citations only; pair the bare ones first.
+   FIX=1` rewrites paired citations only; pair the bare ones first, then run the
+   fix — it cannot pair a bare citation on its own.
 
 2. **Controls claimed where the code has none.** The "Mitigations in the code" table is
    the load-bearing part of the document. For each row, read the named function and
@@ -63,6 +65,15 @@ closed gaps still listed as open, inconsistent rankings, then review metadata.
    and "Assets" entry must name the code that creates it: a value crossing from the
    model into a subprocess, a key crossing into a header, a byte crossing into a
    terminal. A boundary asserted in prose with no code behind it is a finding.
+   Two boundaries to trace explicitly: the signal boundary in `onInterrupt` in
+   `src/tool.zig` (installed by `forwardInterruptsToToolGroup`), which handles
+   both SIGINT and SIGTERM, signals every live child group, and exits 130
+   without running the deferred MCP shutdown — a boundary the document must
+   state as both signals, not interrupt alone; and the update redirect
+   boundary in `exchange` in `src/update.zig`, where `privileged_headers`
+   keeps the token off a cross-host redirect and the final URI is re-checked
+   with `trustedGithubUrl` when `trusted_hosts_only` is set, so a new host the
+   document does not name is a finding even when the token itself was stripped.
 
 7. **Response readiness claiming something that does not exist.** The closing section
    records what the project does not provide. A `SECURITY.md`, a disclosure contact or a

@@ -36,7 +36,12 @@ gates, shell failures and injection, then duplication, caches and comment drift.
    references use the checked-out tree and do not need a SHA. The `github-actions` ecosystem in
    `.github/dependabot.yml` is what moves these pins, so read the `directory:` it
    declares against the directories the `uses:` lines actually sit in: a pin outside
-   every declared directory is one nothing bumps.
+   every declared directory is one nothing bumps. Dependabot reads
+   `.github/workflows` for the `/` entry and nothing else, so the composite
+   actions need their own `directory:` entries (`/.github/actions/setup-zig`,
+   `/.github/actions/setup-linters`) or their pins sit until a runner stops
+   answering to them; the three entries share a schedule and a limit so the
+   repository receives one grouped pull request per week.
 
 2. **A credential or a token scope wider than the job's work.** Read the top-level
    `permissions:` of each workflow and the job-level block of each job. The least
@@ -45,6 +50,11 @@ gates, shell failures and injection, then duplication, caches and comment drift.
    grants, unnecessary secrets, extra tokens and untrusted code running with
    write access. Check `pull_request_target`, `workflow_run`, checkout refs and
    `persist-credentials` together; a trigger name alone does not prove exposure.
+   The release job's extra scopes are part of its work, not broad grants to
+   flag on sight: `id-token: write` and `attestations: write` exist so the
+   `actions/attest-build-provenance` step can mint its Sigstore certificate;
+   a job that attests without them fails closed rather than publishing
+   unattested, which is the behaviour to preserve.
 
 3. **An untrusted string interpolated into a `run:` block.** `${{ github.event.* }}`,
    a head ref, a tag name, a branch name, a commit message and a workflow input are
@@ -69,7 +79,10 @@ gates, shell failures and injection, then duplication, caches and comment drift.
    version command instead of calling the target that owns it is a second source: two
    spellings drift, and the one that drifts is the one the prose still promises. A
    `zig build test` line, a literal list of published targets, or a literal tool version
-   in a `run:` body is a finding; name the target it should call.
+   in a `run:` body is a finding; name the target it should call. The read-back
+   step's `make sha256-of` is not such a finding: it is the command `checksums`
+   wrote the sidecars with, called so the comparison uses the same hashing
+   spelling on a runner without GNU coreutils.
 
 6. **A job or trigger that can publish without the gate.** The release workflow runs on
    `push` tags matching a glob. Read the glob against the conditions
@@ -101,7 +114,10 @@ gates, shell failures and injection, then duplication, caches and comment drift.
    covers four published targets, the two independent builds each of them makes, and
    the toolchain's cold compile. A missing `timeout-minutes` is a finding; a value
    shorter than the job's own comment describes is a finding, and the fix is the
-   number, not the comment.
+   number, not the comment. The `test` job's ceiling is the same kind of claim
+   in the other direction: its sanitizer build on the Intel macOS runner is
+   the longest single step, so a ceiling cut below that runner's observed
+   time kills the job mid-step rather than failing a test.
 
 9. **Concurrency that cancels the wrong run.** Confirm CI supersedes obsolete runs
    for the same ref or pull request, and the release workflow does not cancel an

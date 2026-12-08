@@ -83,12 +83,22 @@ then JSON drift and wording.
    promises five: 0 for a finished run, 1 for a failed run, 2 for a wrong command line,
    3 for a run stopped at a ceiling, and 130 for an interrupted one. Check all
    five. Trace each to the branch that returns it: 2 is `usageError` and
-   `configError` in `src/main.zig`, 1 is the exit the top-level handler there returns
+   `configError` in `src/main.zig` (including `configErrorHint`, which shares
+   both, via the `die` helper): outside JSON mode `die` writes the plain
+   message, and in `-o json` mode it writes the `usage`/`config` error
+   envelope instead — either way it exits 2, so the branch to trace in JSON
+   mode is `die` itself, not `usageError` alone. 1 is the exit the top-level handler there returns
    on an error, 3 is `exit_incomplete` — the `runMain` return for any
    `TurnEnd` other than `.answered`, including the `incompleteAnswer` shapes
    (`content_filter`, empty, `length`) — and 130 is `onInterrupt` in
-   `src/tool.zig`, installed by `forwardInterruptsToToolGroup`. A code the help names with no path that returns it is a finding the
-   other direction. The update subcommand returns codes rather than printing
+   `src/tool.zig`, installed by `forwardInterruptsToToolGroup`, which handles
+   both SIGINT and SIGTERM. A code the help names with no path that returns it is a finding the
+   other direction: the `main` wrapper in `src/main.zig` exits with the
+   status `runMain` returns, so 0/1/2/3 from `runMain` reach the shell through
+   that one `std.process.exit(status)`, while 130 never passes through it —
+   `onInterrupt` calls `std.process.exit(130)` directly from the signal
+   handler, after signalling every live child group but before the `defer`
+   that would run MCP shutdown. The update subcommand returns codes rather than printing
    them, so its `run` function in `src/update.zig` is where a wrong one shows:
    `.unknown` carries 2 today, and the parse arms and the install path are where a
    code the update help names with no return is a finding. Do not cite the main
@@ -108,7 +118,9 @@ then JSON drift and wording.
    print them: `logUsage` in `src/main.zig`, which writes the per-response usage line,
    and `sessionRecord` in `src/session.zig`, which writes it inside a record whose own
    keys are `ts`, `cwd`, `model`, `finish_reason`, `served_model`, `fingerprint`,
-   `stream_error`, `elapsed_ms` and `usage`, plus the conditional `error` a record for a failed turn
+   `stream_error`, `elapsed_ms`, `http_status`, `attempts`, `usage` and the
+   conditional `tool_calls` (present only when the turn made calls), plus the
+   conditional `error` a record for a failed turn
    carries and a record for a returned one omits. Compare both writers
    against docs/usage.md and the CHANGELOG claims about the log. A key renamed in a writer but
    not in the prose, or a counter emitted in a different order than promised, is a

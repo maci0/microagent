@@ -106,13 +106,20 @@ result schemas, task checks, harness mappings, then methodology and wording.
    subcommand refuses. A name the mapping sends to a command line that CLI does
    not accept measures a run that never happened, and so does an agent the
    document spells differently from the name the scripts match on, since the
-   match is the bare name.
+   match is the bare name. The same file's `run_limited` spells its helper as
+   `bench/limit.py`, not `bench-limit`: a document or comment naming
+   `bench-limit` is naming a tool that does not exist.
 
 9. **Methodology and provenance.** For instructions claiming to reproduce current
    scripts, check invocations, run counts, toolchain and clock methods against
    those scripts. Preserve dated methodology for historical measurements; a
    later script change does not invalidate the earlier run. Make the distinction
-   explicit when both appear in the same section.
+   explicit when both appear in the same section. The Harbor harness pins
+   `harbor==0.23.0` in both `integrations/harbor/requirements.txt` and
+   `integrations/harbor/requirements.lock`; a figure measured against a
+   different Harbor version is a different setup, and the version the figures
+   were measured against is the one those two files name, not a newer release
+   a reader might install.
 
 10. **An instruction count `docs/performance.md` publishes that the committed
     baseline does not back.** `docs/performance.md` claims its per-frame, compaction,
