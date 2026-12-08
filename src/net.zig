@@ -477,7 +477,7 @@ pub fn expandHome(env: *const std.process.Environ.Map, arena: std.mem.Allocator,
 /// keeps its whole spelling.
 pub fn shownPath(env: *const std.process.Environ.Map, arena: std.mem.Allocator, path: []const u8) []const u8 {
     const home = homeDir(env) orelse return path;
-    const root = std.mem.trim(u8, home, env_surrounding);
+    const root = trimEnvValue(home);
     if (root.len == 0 or !std.fs.path.isAbsolute(root)) return path;
     if (std.mem.eql(u8, path, root)) return "~";
     if (!std.mem.startsWith(u8, path, root)) return path;

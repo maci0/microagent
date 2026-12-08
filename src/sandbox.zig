@@ -92,7 +92,7 @@ pub fn resolveWritableRoots(
     }
 
     for (custom_writable) |w| {
-        const trimmed = std.mem.trim(u8, w, " \t\r\n");
+        const trimmed = net.trimEnvValue(w);
         if (trimmed.len == 0) continue;
         const expanded = if (environ_map) |env| net.expandHome(env, arena, trimmed) else trimmed;
         const resolved = if (std.fs.path.isAbsolute(expanded))

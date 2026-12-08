@@ -99,7 +99,7 @@ const Wizard = struct {
         }
         if (self.interactive) net.note(self.io, self.arena, "{s} [{s}]: ", .{ label, if (secret) (if (current.len == 0) "unset" else "set; hidden") else chat.safeTextAll(self.arena, current) });
         const line = (try self.reader.takeDelimiter('\n')) orelse return error.SetupCancelled;
-        const value = std.mem.trim(u8, line, " \t\r");
+        const value = net.trimEnvValue(line);
         if (!std.unicode.utf8ValidateSlice(value) or net.hasHeaderControlBytes(value)) return error.InvalidInput;
         return try self.arena.dupe(u8, value);
     }

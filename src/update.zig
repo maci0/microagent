@@ -159,7 +159,7 @@ const GithubBearer = union(enum) {
 /// anonymous request with nothing on stderr, which arrives as the rate-limit
 /// refusal the token was there to avoid.
 fn githubBearer(arena: std.mem.Allocator, env: *std.process.Environ.Map) (std.mem.Allocator.Error!GithubBearer) {
-    const tok = std.mem.trim(u8, env.get("GITHUB_TOKEN") orelse return .absent, net.env_surrounding);
+    const tok = net.trimEnvValue(env.get("GITHUB_TOKEN") orelse return .absent);
     if (tok.len == 0) return .absent;
     // The token rides in an `Authorization` line, so a byte below 0x20 ends
     // that line and the rest of the value is a header of the environment's own
@@ -1504,6 +1504,13 @@ test "update: the GitHub token is trimmed, and an empty one is no token" {
     try env.put("GITHUB_TOKEN", "ghp_abc123\n");
     try std.testing.expectEqualStrings("Bearer ghp_abc123", (try githubBearer(arena, &env)).bearer);
     try env.put("GITHUB_TOKEN", "  ");
+    try std.testing.expect((try githubBearer(arena, &env)) == .absent);
+    // A token copied out of a page ends in a Unicode space the ASCII set
+    // leaves on: it is not a control, so it rode into the Authorization
+    // line and every request was refused with the token looking right.
+    try env.put("GITHUB_TOKEN", "\u{00a0}ghp_abc123\u{3000}");
+    try std.testing.expectEqualStrings("Bearer ghp_abc123", (try githubBearer(arena, &env)).bearer);
+    try env.put("GITHUB_TOKEN", "\u{00a0}");
     try std.testing.expect((try githubBearer(arena, &env)) == .absent);
     // Set and not blank, but a control character inside it cannot go in an
     // Authorization line: malformed, not absent, so the caller names it on

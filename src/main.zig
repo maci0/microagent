@@ -918,7 +918,7 @@ fn replPrompt(io: Io, reader: *std.Io.Reader) !?[]const u8 {
     while (true) {
         if (interactive) net.writeErr(io, "> ");
         const line = (try reader.takeDelimiter('\n')) orelse return null;
-        const prompt = std.mem.trim(u8, line, " \t\r");
+        const prompt = net.trimEnvValue(line);
         if (std.mem.eql(u8, prompt, "/quit") or std.mem.eql(u8, prompt, "/exit")) return null;
         if (std.mem.eql(u8, prompt, "/help")) {
             net.writeErr(io, repl_help);
@@ -1843,7 +1843,7 @@ fn reasoningEffort(buf: []u8, from: []const u8, value: []const u8, out: *?[]cons
 /// OpenAI-compatible API documents. A number outside it, or one no provider
 /// accepts at all, is refused here rather than sent to find out with a turn.
 fn temperature(buf: []u8, from: []const u8, value: []const u8, out: *?f64) ?[]const u8 {
-    const v = std.mem.trim(u8, value, net.env_surrounding);
+    const v = net.trimEnvValue(value);
     // `parseFloat` takes a hexadecimal float too, so `0x1` read as the
     // temperature 1: a spelling no JSON number carries, accepted here and
     // rejected by the provider it was sent to. Only a decimal spelling is a
@@ -2174,7 +2174,7 @@ fn setValued(
     // and a value of only surrounding whitespace is no value at all rather
     // than a model id, a key or a path with spaces in it. The prompt is not
     // trimmed: it is the task as written, leading whitespace included.
-    const trimmed = std.mem.trim(u8, value, net.env_surrounding);
+    const trimmed = net.trimEnvValue(value);
     switch (option) {
         .prompt => return setPrompt(buf, opts, value),
         .model => opts.model = trimmed,
@@ -2253,7 +2253,7 @@ fn parseArgs(buf: []u8, argv: []const []const u8, opts: *Options) ?[]const u8 {
             // A word of only surrounding whitespace is the empty prompt the
             // REPL already skips: `microagent -p "$(cat task.txt)"` on a
             // blank file spent a billed turn on nothing.
-            if (std.mem.trim(u8, arg, net.env_surrounding).len == 0) return empty_prompt_message;
+            if (net.trimEnvValue(arg).len == 0) return empty_prompt_message;
             if (setPrompt(buf, opts, arg)) |m| return m;
         } else if (isFlag(name, "-V", "--version")) {
             opts.action = .version;
@@ -2272,7 +2272,7 @@ fn parseArgs(buf: []u8, argv: []const []const u8, opts: *Options) ?[]const u8 {
             // `--model ' '` trimmed to no model id at all, which the run
             // then sent as an empty model rather than refusing here. The
             // prompt is exempt: its blank is the empty-prompt message.
-            if (flag.option != .prompt and std.mem.trim(u8, v, net.env_surrounding).len == 0) return flagNeeds(buf, flag);
+            if (flag.option != .prompt and net.trimEnvValue(v).len == 0) return flagNeeds(buf, flag);
             if (setValued(buf, opts, flag.option, v)) |m| return m;
             if (joined == null) i += 1;
         } else if (arg.len > 0 and arg[0] != '-') {
@@ -2289,7 +2289,7 @@ fn parseArgs(buf: []u8, argv: []const []const u8, opts: *Options) ?[]const u8 {
                 opts.action = .help;
                 return null;
             }
-            if (std.mem.trim(u8, arg, net.env_surrounding).len == 0) return empty_prompt_message;
+            if (net.trimEnvValue(arg).len == 0) return empty_prompt_message;
             if (setPrompt(buf, opts, arg)) |m| return m;
         } else if (arg.len == 0) {
             return empty_prompt_message;
@@ -2469,7 +2469,7 @@ fn isFlag(name: []const u8, short: []const u8, long: []const u8) bool {
 fn setPrompt(buf: []u8, opts: *Options, value: []const u8) ?[]const u8 {
     // `-p` reaches here with its value unchecked (the bare-word spellings are
     // refused in `parseArgs`): a whitespace-only task is the empty prompt.
-    if (std.mem.trim(u8, value, net.env_surrounding).len == 0) return empty_prompt_message;
+    if (net.trimEnvValue(value).len == 0) return empty_prompt_message;
     if (opts.prompt.len != 0)
         return std.mem.print(buf, "prompt given twice: '{s}' and '{s}'", .{ clip(opts.prompt), clip(value) }) catch
             "prompt given twice";
@@ -6569,6 +6569,16 @@ test "a wrong command line names the flag and the value it was given" {
     try std.testing.expectEqualStrings("prompt given twice: 'one' and 'two'", parseArgs(&buf, &.{ "-p", "one", "--print=two" }, &joined).?);
     // An empty word is an empty prompt, not an argument nobody knows.
     try std.testing.expectEqualStrings("the prompt is empty: pass the task as an argument or with --print", parseArgs(&buf, &.{""}, &opts).?);
+    // A word of only Unicode spaces is the same empty prompt, and a string
+    // flag's value wrapped in them resolves trimmed: the ASCII set alone
+    // left a NO-BREAK SPACE on a key or a model id, where every request
+    // then failed with the value looking right on screen.
+    try std.testing.expectEqualStrings("the prompt is empty: pass the task as an argument or with --print", parseArgs(&buf, &.{"\u{00a0}\u{3000}"}, &opts).?);
+    var padded: Options = .{};
+    try std.testing.expectEqual(@as(?[]const u8, null), parseArgs(&buf, &.{ "--model", "\u{00a0}gpt-x\u{3000}", "--api-key", "\u{00a0}sk-x\u{00a0}", "task" }, &padded));
+    try std.testing.expectEqualStrings("gpt-x", padded.model);
+    try std.testing.expectEqualStrings("sk-x", padded.api_key);
+    try std.testing.expectEqualStrings("--model needs a model id", parseArgs(&buf, &.{ "--model", "\u{3000}" }, &opts).?);
 }
 
 test "a value joined to a flag that takes none names no flag here" {
@@ -8449,6 +8459,12 @@ test "a temperature is a number in range, or a message naming both" {
     try std.testing.expect(temperature(&buf, "--temperature", "0", &out) == null);
     try std.testing.expectEqual(@as(?f64, 0), out);
     try std.testing.expect(temperature(&buf, "--temperature", " 1.5\r\n", &out) == null);
+    try std.testing.expectEqual(@as(?f64, 1.5), out.?);
+    // A value copied out of a page ends in NO-BREAK SPACE or IDEOGRAPHIC
+    // SPACE, which the ASCII set leaves on and `parseFloat` then refuses:
+    // the same surrounding whitespace `ceiling` and `reasoningEffort` take
+    // off through `trimEnvValue`, so the flag and the variable agree.
+    try std.testing.expect(temperature(&buf, "--temperature", "\u{00a0}1.5\u{3000}", &out) == null);
     try std.testing.expectEqual(@as(?f64, 1.5), out.?);
     try std.testing.expect(temperature(&buf, "--temperature", "2", &out) == null);
     try std.testing.expectEqual(@as(?f64, 2), out.?);
