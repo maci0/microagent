@@ -416,7 +416,7 @@ const mcp_header = "[[mcp]]";
 fn namesServer(kind: Problem.Kind) bool {
     return switch (kind) {
         .bad_server, .bad_server_name, .mixed_server, .bad_url, .unusable_server, .duplicate_server, .server_dropped => true,
-        .bad_value, .unknown_key, .duplicate_table, .list_truncated, .duplicate_key => false,
+        .bad_value, .unknown_key, .duplicate_table, .list_truncated, .duplicate_key, .duplicate_untracked => false,
     };
 }
 
@@ -481,6 +481,11 @@ pub const Problem = struct {
         /// without a word otherwise: `model = "a"` then `model = "b"` ran
         /// on `b` and said nothing about `a`.
         duplicate_key,
+        /// A repetition this reader could not record, so a repeat declared
+        /// later in the file reads as a first declaration and is not named.
+        /// The last value still applies, as it always has; only the naming
+        /// of the repetition is lost.
+        duplicate_untracked,
     };
 };
 
@@ -491,9 +496,13 @@ const Section = enum { top, sandbox, mcp, tool, model_limits, other };
 /// when it was not. `[[mcp]]` is an array of tables and is not asked about
 /// here; a key written twice is not a table written twice, and two lines for
 /// one key stay the last-one-wins the reader has always done.
-fn writtenBefore(list: *std.ArrayList([]const u8), arena: std.mem.Allocator, name: []const u8) bool {
+fn writtenBefore(config: *Config, list: *std.ArrayList([]const u8), arena: std.mem.Allocator, name: []const u8) bool {
     for (list.items) |seen| if (std.mem.eql(u8, seen, name)) return true;
-    list.append(arena, name) catch {};
+    list.append(arena, name) catch {
+        // Unrecorded, a later declaration of this table reads as a first
+        // one and the repetition is never named, so the loss is named here.
+        config.note(.{ .key = name, .kind = .duplicate_untracked });
+    };
     return false;
 }
 
@@ -544,7 +553,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             // servers with one name are caught where the servers are read; a
             // `model_limits` table is held to one per model in the same place.
             if (!header.array and !std.mem.startsWith(u8, header.name, "model_limits")) {
-                if (writtenBefore(&written_tables, arena, header.name)) {
+                if (writtenBefore(&config, &written_tables, arena, header.name)) {
                     if (std.mem.eql(u8, header.name, "sandbox")) {
                         config.sandboxRefusal(.{ .key = line, .kind = .duplicate_table });
                     } else if (std.mem.startsWith(u8, header.name, "tools.") and toolTarget(header.name["tools.".len..]) != null) {
@@ -666,7 +675,12 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
                     }
                 }
             }
-            seen_keys.append(arena, qualified) catch {};
+            seen_keys.append(arena, qualified) catch {
+                // Unrecorded, a later line for this key reads as a first
+                // one and the repetition is never named, so the loss is
+                // named here (a top-level key only, beyond a first problem).
+                if (section == .top) config.note(.{ .key = key, .kind = .duplicate_untracked });
+            };
         }
 
         switch (section) {
@@ -2352,6 +2366,33 @@ test "an MCP server this run cannot record is named, not dropped in silence" {
     try std.testing.expectEqual(Problem.Kind.server_dropped, dropped.problem.?.kind);
     try std.testing.expectEqualStrings("[[mcp]]", dropped.problem.?.key);
     try std.testing.expectEqual(@as(usize, 0), dropped.mcp.len);
+}
+
+// A duplicate this reader cannot record is named as untracked rather than
+// read as a first declaration: the append that loses the first table header
+// (or the first top-level key) is the one that has to say so, because the
+// second declaration is what the operator is never told about otherwise.
+test "a repetition the reader cannot record is named as untracked, not read as a first" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // Depth-limited arena whose first allocation fails: a table header's
+    // `writtenBefore` append is the allocation that loses the table.
+    var failing_tables: std.testing.FailingAllocator = .init(arena, .{ .fail_index = 0 });
+    const tabled = parse(failing_tables.allocator(), "[skills]\n[skills]\n");
+    try std.testing.expectEqual(Problem.Kind.duplicate_untracked, tabled.problem.?.kind);
+    try std.testing.expectEqualStrings("skills", tabled.problem.?.key);
+
+    // A top-level key is recorded the same way: fail the `seen_keys` append
+    // and the repetition it would have named goes unnamed unless the loss
+    // itself is named. The qualified name is printed first by this reader,
+    // so the allocation that loses the key is the one counted here.
+    var failing_keys: std.testing.FailingAllocator = .init(arena, .{ .fail_index = 0 });
+    const keyed = parse(failing_keys.allocator(), "model = \"a\"\nmodel = \"b\"\n");
+    try std.testing.expect(keyed.problem != null);
+    try std.testing.expect(keyed.problem.?.kind == .duplicate_untracked);
+    try std.testing.expectEqualStrings("model", keyed.problem.?.key);
 }
 
 test "the sandbox is the [sandbox] table with enabled and writable, and only true or false" {

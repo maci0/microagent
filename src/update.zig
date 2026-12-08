@@ -611,7 +611,9 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
         // running binary's own, whose bytes are durable because that binary
         // runs, but the link's directory entry is this call's to make durable,
         // and the `syncDir` after the copy path below is shared with it.
-        net.syncDir(dir, prev) catch {};
+        net.syncDir(dir, prev) catch |err| {
+            say(io, "microagent update: the previous binary beside {s} was linked but its directory could not be flushed ({s}); a power loss may lose the way back", .{ target, @errorName(err) });
+        };
         return;
     }
     {
@@ -638,7 +640,9 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
             return;
         };
     }
-    net.syncDir(dir, prev) catch {};
+    net.syncDir(dir, prev) catch |err| {
+        say(io, "microagent update: the previous binary beside {s} was kept but its directory could not be flushed ({s}); a power loss may lose the way back", .{ target, @errorName(err) });
+    };
 }
 
 /// Replaces the file at `exe` with `bytes`, mode 0755, through an atomic

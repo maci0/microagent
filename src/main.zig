@@ -3500,6 +3500,7 @@ fn reportConfigProblem(io: Io, arena: std.mem.Allocator, env: *const std.process
         .list_truncated => net.note(io, arena, "microagent: config {s}: '{s}' is declared more than once and its values could not be joined; only the ones declared before the lost one are in force\n", .{ configPathText(arena, env, source), key }),
         .server_dropped => net.note(io, arena, "microagent: config {s}: '{s}' could not be recorded, and neither is any server declared after it; only the ones before it are in force\n", .{ configPathText(arena, env, source), key }),
         .duplicate_key => net.note(io, arena, "microagent: config {s}: '{s}' is written more than once; the last value is the one in force\n", .{ configPathText(arena, env, source), key }),
+        .duplicate_untracked => net.note(io, arena, "microagent: config {s}: '{s}' could not be recorded for duplicate checking; a repetition of it later in the file may go unnamed, and the last value is still the one in force\n", .{ configPathText(arena, env, source), key }),
     }
 }
 
@@ -5860,6 +5861,16 @@ fn noteToolOutcome(io: Io, arena: std.mem.Allocator, name: []const u8, outcome: 
     net.writeErr(io, line);
 }
 
+/// A tool outcome the turn arena could not hold, named once per turn by the
+/// caller: without it the dropped record leaves the session log and the
+/// failed-tool count short with nothing on stderr to say why, so a failure
+/// reads as a clean run.
+fn noteRecordDropped(io: Io, arena: std.mem.Allocator, err: anyerror, said: *bool) void {
+    if (said.*) return;
+    said.* = true;
+    net.note(io, arena, "microagent: a tool outcome could not be recorded ({s}); this turn's session record and failed-tool count are short by the calls it could not hold\n", .{@errorName(err)});
+}
+
 /// The one line a terminal run leaves on stderr when it ends, beside `run`:
 /// whether it answered, how long it took, how many turns it spent, and the
 /// failed-tool count a monitor alerts on. The ACP prompt already gets this
@@ -5989,6 +6000,11 @@ fn finishTurn(
     var carried: usize = 0;
     var capped = false;
     var capped_said = false;
+    // A record the arena cannot hold is a call the session log and the
+    // failed-tool count never see, which turns that call's failure into a
+    // clean run on paper. Named once per turn, like the capped-result note
+    // below, rather than once per call in a turn a memory failure emptied.
+    var record_dropped_said = false;
     for (result.calls.items) |call| {
         // A call the budget will not pay for still gets a tool message. An
         // assistant turn that names calls the conversation never answers is one
@@ -6001,7 +6017,7 @@ fn finishTurn(
             // no half is reached on this path, and this outcome is the only
             // record a reader has of a call the budget refused to pay for.
             noteCallNotRun(io, arena, call);
-            result.tool_records.append(arena, .{ .name = call.name, .outcome = .not_run, .elapsed_ms = 0 }) catch {};
+            result.tool_records.append(arena, .{ .name = call.name, .outcome = .not_run, .elapsed_ms = 0 }) catch |err| noteRecordDropped(io, arena, err, &record_dropped_said);
             noteToolOutcome(io, arena, call.name, .not_run, 0);
             if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, .failed, "error: not run, the run's time budget is exhausted");
             break :blk "error: not run, the run's time budget is exhausted";
@@ -6037,13 +6053,13 @@ fn finishTurn(
                 // `error: OutOfMemory` says which of the calls ran out.
                 const spelled = try arena.print("error: {s}: {s}", .{ chat_mod.safeText(arena, call.name, 40), @errorName(err) });
                 const failed_ms: u64 = if (pinned) 0 else session_mod.elapsedMs(io, tool_clock, started_ns);
-                result.tool_records.append(arena, .{ .name = call.name, .outcome = .failed, .elapsed_ms = failed_ms }) catch {};
+                result.tool_records.append(arena, .{ .name = call.name, .outcome = .failed, .elapsed_ms = failed_ms }) catch |record_err| noteRecordDropped(io, arena, record_err, &record_dropped_said);
                 noteToolOutcome(io, arena, call.name, .failed, failed_ms);
                 break :blk2 spelled;
             };
             const outcome_ms: u64 = if (pinned) 0 else session_mod.elapsedMs(io, tool_clock, started_ns);
             const outcome: ToolOutcome = if (tool_mod.resultFailed(answer)) .failed else .ok;
-            result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = outcome_ms }) catch {};
+            result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = outcome_ms }) catch |err| noteRecordDropped(io, arena, err, &record_dropped_said);
             noteToolOutcome(io, arena, call.name, outcome, outcome_ms);
             if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (tool_mod.resultFailed(answer)) .failed else .completed, answer);
             break :blk answer;

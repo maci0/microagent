@@ -1390,7 +1390,12 @@ fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u
     // joined one, in the arena the caller hands in. Nothing else is
     // unescaped, and a command with none of the three walks exactly as it did.
     if (std.mem.indexOfAny(u8, command, "'\"\\") == null) return null;
-    const joined = arena.alloc(u8, command.len) catch return null;
+    // An allocation that fails here does not read as a clean command: the
+    // joined pass is the only one that sees a quoted spelling, so returning
+    // null would let `cat .e''nv` through on exactly the runs memory is
+    // shortest. The joined slice is refused as a credential word itself, so
+    // the caller refuses the command and names the joined text.
+    const joined = arena.alloc(u8, command.len) catch return command;
     var kept: usize = 0;
     for (command) |c| {
         if (c == '\'' or c == '"' or c == '\\') continue;
@@ -8035,6 +8040,12 @@ test "bash refuses a command naming a credentials file" {
     try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .e\"\"nv").?);
     try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .e\"n\"v").?);
     try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .e\\nv").?);
+
+    // A joined pass the arena cannot pay for refuses the command whole
+    // rather than reading clean: the quoted spelling is the one only that
+    // pass sees, so a null here would run `cat .e''nv` on the shortest runs.
+    var failing: std.testing.FailingAllocator = .init(arena, .{ .fail_index = 0 });
+    try std.testing.expectEqualStrings("cat .e''nv", credentialInCommand(failing.allocator(), "cat .e''nv").?);
 
     // The narrowness is the point: a bare word that happens to be in the
     // credential names table is an ordinary argument to a search, and refusing
