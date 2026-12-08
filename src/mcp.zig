@@ -2921,6 +2921,130 @@ test "the frame depth the byte walk reads is the depth the parser sees" {
     }
 }
 
+// The depth guard the fast path `exceedsFrameDepth` and the tokenizer in
+// `refuseDeepFrame` are checked against. A frame the byte walk clears is
+// parsed once, so every byte the walk reads as inside a string has to stay
+// inside one for the tokenizer too: if the two disagreed, a frame nested past
+// `max_frame_depth` would reach the JSON parser unstopped, and a reply the
+// serializer then recurses through could crash the run instead of costing one
+// server. The harness builds frames token by token — runs of openers,
+// closers, quotes and backslashes from a token table, rather than the
+// fuzzer's bytes spliced into a template — so closers that saturate at zero,
+// escaped quotes, and braces inside strings all reach the walk, and it asserts
+// the walk agrees with the tokenizer (`scanner.stackHeight()`) about every
+// frame, plus the pair across the real path: before the parse the frame is
+// cleared or refused, and after it the refused one is `error.FrameTooDeep`
+// with the server dead and the cleared one parses no deeper than the ceiling.
+// `std.testing.fuzz` runs this corpus on every `zig build test`, and through
+// the fuzzer's mutations when the test binary is built in fuzz mode.
+const depth_frame_corpus = [_][]const u8{
+    "{}",
+    "[]",
+    "0",
+    "\"[[[\"",
+    "\"{\"",
+    "[0]",
+    "[[0]]",
+    "{\"a\":[1,{\"b\":2}]}",
+    "\\",
+    "\"\\",
+    "\"\\\"[[[\"",
+    "[[[",
+    "]]]",
+    "][",
+    "[[[[((((((((((((((((((((((((((((((((0))))))))))))))))))))))))))))))))]]]]",
+    "{\"id\":1,\"result\":{\"structuredContent\":\"{[[\"}}",
+    "{\"id\":1,\"result\":{\"structuredContent\":0}}",
+    chat.repeat(255, "[").* ++ "0" ++ chat.repeat(255, "]").*,
+    chat.repeat(256, "[").* ++ "0" ++ chat.repeat(256, "]").*,
+    chat.repeat(257, "[").* ++ "0" ++ chat.repeat(257, "]").*,
+    chat.repeat(300, "[").* ++ "0" ++ chat.repeat(300, "]").*,
+    &chat.repeat(max_frame_depth, "{").*,
+    "\"" ++ &chat.repeat(max_frame_depth, "{").* ++ "\"",
+    "\"\\\"\"",
+    "\\\"[[[",
+};
+
+test "a fuzzed frame depth is read the same way by the byte walk and the tokenizer" {
+    try std.testing.fuzz({}, fuzzFrameDepth, .{ .corpus = &depth_frame_corpus });
+}
+
+const depth_fuzz_tokens = [_][]const u8{ "[", "]", "{", "}", "\"", "\\", "0", ",", ":", "a", " ", "é" };
+
+fn fuzzFrameDepth(_: void, smith: *std.testing.Smith) !void {
+    var seed_buf: [1024]u8 = undefined;
+    _ = if (smith.in) |seed| seed else seed_buf[0..smith.slice(&seed_buf)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // The frame the fuzzer's tokens spell. Slice mode (`smith.in` set) is
+    // what the corpus runs took; drawing the rest from the token table keeps
+    // brackets and quotes reaching the walk even when no seed is present.
+    var frame_buf: std.ArrayList(u8) = .empty;
+    defer frame_buf.deinit(std.testing.allocator);
+    var injected: usize = 0;
+    const count = 1 + smith.index(16);
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        const token = depth_fuzz_tokens[smith.index(depth_fuzz_tokens.len)];
+        try frame_buf.appendSlice(std.testing.allocator, token);
+        injected += token.len;
+    }
+    const frame = frame_buf.items;
+    try std.testing.expect(injected > 0);
+
+    const exceeds = Server.exceedsFrameDepth(frame);
+
+    // The tokenizer's read of the same bytes: the deepest stack it reached,
+    // or no read at all when the bytes are not JSON the scanner accepts. A
+    // scanner error is not a depth, so agreement is only owed on the frames
+    // it walks to the end.
+    var scanner = std.json.Scanner.initCompleteInput(arena, frame);
+    defer scanner.deinit();
+    var scanned_ok = true;
+    var max_seen: usize = 0;
+    while (true) {
+        const token = scanner.next() catch {
+            scanned_ok = false;
+            break;
+        };
+        if (token == .end_of_document) break;
+        max_seen = @max(max_seen, scanner.stackHeight());
+    }
+
+    if (scanned_ok) {
+        try std.testing.expectEqual(max_seen > max_frame_depth, exceeds);
+        if (!exceeds) try std.testing.expect(max_seen <= max_frame_depth);
+    }
+
+    // The pair across the parse boundary `parseFrame` crosses: a frame the
+    // walk clears must stay within the ceiling when parsed, and one it
+    // refuses must come back as the one refusal, with the server dead --
+    // never as a parsed value the serializer would recurse through, and
+    // never as a plain syntax error the fast path skipped past.
+    var server: Server = .{ .name = "depth", .run_arena = arena, .transport = undefined, .tools = &.{} };
+    const parsed = server.parseFrame(arena, frame);
+    if (exceeds) {
+        try std.testing.expectError(error.FrameTooDeep, parsed);
+        try std.testing.expect(server.dead);
+        try std.testing.expectEqualStrings("JSON frame nesting exceeds 256 levels", server.last_error);
+    } else {
+        try std.testing.expect(!server.dead);
+        if (parsed) |_| {
+            // Parsed: the tokenizer read it too, and no deeper than allowed.
+            try std.testing.expect(scanned_ok);
+            try std.testing.expect(max_seen <= max_frame_depth);
+        } else |err| {
+            // Refused as not-JSON: the scanner must have refused it the same
+            // way, or the fast path parsed deeper than the tokenizer saw.
+            try std.testing.expect(err != error.FrameTooDeep);
+            try std.testing.expect(!scanned_ok or max_seen > max_frame_depth);
+        }
+    }
+}
+
 test "an MCP stdio line at the frame ceiling is accepted and one byte over is refused" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();

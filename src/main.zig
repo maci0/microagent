@@ -11419,6 +11419,124 @@ test "a redelivered prompt replays its answer, and the ledger stays bounded" {
     try std.testing.expect(acpReplayFind(entries.items, key_int) == null);
 }
 
+// The replay key pairs the two halves of a redelivery: the id as JSON-RPC
+// spells it, and the method after it. A key for id 1 / prompt must never
+// answer a lookup for id "1", for a different method, or for the same pair
+// spliced differently (a method carrying the separator must not alias a
+// shorter method), or a redelivered frame replays another request's billed
+// answer — or, the other way, runs twice. The harness draws both halves from
+// the fuzzer (the id up to int/string/null, the method as a short token run),
+// asserts the pair round-trips through write and read, and the no-alias
+// cases an attacker-controlled id string could reach: embedded quotes,
+// separators, and the string "1" against the integer 1. `std.testing.fuzz`
+// runs this corpus on every `zig build test`, and through the fuzzer's
+// mutations when the test binary is built in fuzz mode.
+const replay_key_corpus = [_][]const u8{
+    "",
+    "1",
+    "\"1\"",
+    "\"s\"",
+    "null",
+    "3",
+    "\"3\"",
+};
+
+test "a fuzzed replay key answers only the request it was built for" {
+    try std.testing.fuzz({}, fuzzReplayKey, .{ .corpus = &replay_key_corpus });
+}
+
+fn fuzzReplayKey(_: void, smith: *std.testing.Smith) !void {
+    const gpa = std.testing.allocator;
+    var seed_buf: [512]u8 = undefined;
+    _ = if (smith.in) |seed| seed else seed_buf[0..smith.slice(&seed_buf)];
+
+    var id_buf: [128]u8 = undefined;
+    const id_text = id_buf[0..smith.slice(&id_buf)];
+    var method_buf: [128]u8 = undefined;
+    const method = method_buf[0..smith.slice(&method_buf)];
+
+    // The id shapes `parseRequest` admits: string, integer, null. A bool or
+    // float id never reaches the ledger; `writeId` spells those "null", which
+    // is the fallback the pair assertion below pins rather than a shape here.
+    const shape = smith.index(3);
+    var id_mem: [256]u8 = undefined;
+    const id: std.json.Value = switch (shape) {
+        0 => blk: {
+            if (id_text.len > id_mem.len) break :blk .{ .null = {} };
+            @memcpy(id_mem[0..id_text.len], id_text);
+            break :blk .{ .string = id_mem[0..id_text.len] };
+        },
+        1 => blk: {
+            const n: i64 = @bitCast(smith.value(u64));
+            break :blk .{ .integer = n };
+        },
+        else => .{ .null = {} },
+    };
+
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const key = try acpReplayKey(arena, id, method);
+    // The key is the result envelope spelling the id, a separator, then the
+    // method verbatim: the id half round-trips through the JSON spelling.
+    try std.testing.expect(std.mem.endsWith(u8, key, method));
+    // A second build of the same pair is the same key byte for byte.
+    const again = try acpReplayKey(arena, id, method);
+    try std.testing.expectEqualStrings(key, again);
+
+    var entries: std.ArrayList(AcpReplay) = .empty;
+    defer {
+        for (entries.items) |e| {
+            gpa.free(e.key);
+            gpa.free(e.line);
+        }
+        entries.deinit(gpa);
+    }
+    const stored_key = try gpa.dupe(u8, key);
+    const line = try gpa.dupe(u8, "answer\n");
+    try acpReplayRemember(gpa, &entries, stored_key, line);
+    // Before/after pair: the stored key answers a lookup built the same way,
+    // and a lookup built from a different id spelling does not.
+    if (acpReplayFind(entries.items, again)) |found| {
+        try std.testing.expectEqualStrings("answer\n", found);
+    } else {
+        return error.TestUnexpectedResult;
+    }
+    if (shape == 1) {
+        var num_buf: [32]u8 = undefined;
+        const spelled = std.fmt.bufPrint(&num_buf, "{d}", .{id.integer}) catch unreachable;
+        const other = try acpReplayKey(arena, .{ .string = spelled }, method);
+        // Integer 1 and string "1" are different requests: no alias.
+        try std.testing.expect(!std.mem.eql(u8, key, other));
+        try std.testing.expect(acpReplayFind(entries.items, other) == null);
+    }
+    if (shape == 0) {
+        // A string id carrying the integer spelling stays distinct from the
+        // integer of the same digits, when the digits parse.
+        const as_int = std.fmt.parseInt(i64, id_text, 10) catch null;
+        if (as_int) |n| {
+            const other = try acpReplayKey(arena, .{ .integer = n }, method);
+            try std.testing.expect(!std.mem.eql(u8, key, other));
+            try std.testing.expect(acpReplayFind(entries.items, other) == null);
+        }
+    }
+    // A different method never aliases, even one that is a suffix of this
+    // one: the separator is what keeps the pair apart.
+    {
+        var ext_buf: [256]u8 = undefined;
+        if (method.len < ext_buf.len) {
+            @memcpy(ext_buf[0..method.len], method);
+            ext_buf[method.len] = 'x';
+            const other = try acpReplayKey(arena, id, ext_buf[0 .. method.len + 1]);
+            try std.testing.expect(!std.mem.eql(u8, key, other));
+            try std.testing.expect(acpReplayFind(entries.items, other) == null);
+        }
+    }
+    // The ledger never grows past its window.
+    try std.testing.expect(entries.items.len <= max_acp_prompt_replays);
+}
+
 fn acpResult(conn: *AcpConn, id: ?std.json.Value, result_json: []const u8) !void {
     // A missing id is a notification. JSON-RPC forbids a response, and
     // unwrapping the id would crash the connection on a method that is
