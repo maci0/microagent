@@ -399,6 +399,17 @@ const prompt_capabilities_json =
     \\{"image":false,"audio":false,"embeddedContext":true}
 ;
 
+/// The `sessionUpdate` kind a message chunk carries. Typed, so a caller
+/// cannot spell a kind the protocol does not have, and the wire spelling is
+/// the tag name of the one variant it passes.
+pub const MessageKind = enum { agent_message_chunk, agent_thought_chunk, user_message_chunk };
+
+/// One tool call's lifecycle, as ACP spells it on the wire. Typed for the
+/// reason `MessageKind` is, and because `pending` is load-bearing: it alone
+/// selects the `tool_call` frame that carries title and arguments, so a
+/// misspelling there would silently take that frame's payload off the wire.
+pub const ToolStatus = enum { pending, in_progress, completed, failed };
+
 /// A sink the agent loop writes through when it is serving ACP instead of a
 /// terminal. The methods append complete JSON-RPC notifications or return
 /// silently; a client that has gone away cannot make the agent loop fail a
@@ -407,9 +418,9 @@ pub const Sink = struct {
     ctx: *anyopaque,
     /// Visible model text, streamed as it arrives.
     content: *const fn (ctx: *anyopaque, bytes: []const u8) void,
-    /// One tool call's lifecycle. `status` is ACP's pending/in_progress/
-    /// completed/failed; `output` is the tool result for a terminal status.
-    tool_call: *const fn (ctx: *anyopaque, id: []const u8, name: []const u8, args: []const u8, status: []const u8, output: []const u8) void,
+    /// One tool call's lifecycle; `output` is the tool result for a terminal
+    /// status.
+    tool_call: *const fn (ctx: *anyopaque, id: []const u8, name: []const u8, args: []const u8, status: ToolStatus, output: []const u8) void,
     /// Whether the client has cancelled the active prompt.
     cancelled: *const fn (ctx: *anyopaque) bool,
 
@@ -418,7 +429,7 @@ pub const Sink = struct {
         self.content(self.ctx, bytes);
     }
 
-    pub fn emitTool(self: Sink, id: []const u8, name: []const u8, args: []const u8, status: []const u8, output: []const u8) void {
+    pub fn emitTool(self: Sink, id: []const u8, name: []const u8, args: []const u8, status: ToolStatus, output: []const u8) void {
         self.tool_call(self.ctx, id, name, args, status, output);
     }
 
@@ -477,7 +488,7 @@ const session_update = "session/update";
 /// caller keeps one buffer for the prompt and every chunk lands in it, so a
 /// prompt that streams thousands of chunks allocates the frame once instead of
 /// once per chunk.
-pub fn writeMessageUpdateNotification(w: *std.Io.Writer, session_id: []const u8, kind: []const u8, text: []const u8) !void {
+pub fn writeMessageUpdateNotification(w: *std.Io.Writer, session_id: []const u8, kind: MessageKind, text: []const u8) !void {
     try writeNotificationPrefix(w, session_update);
     try writeMessageUpdate(w, session_id, kind, text);
     try w.writeAll("}\n");
@@ -493,7 +504,7 @@ pub fn writeToolUpdateNotification(
     id: []const u8,
     name: []const u8,
     args_json: []const u8,
-    status: []const u8,
+    status: ToolStatus,
     output: []const u8,
 ) !void {
     try writeNotificationPrefix(w, session_update);
@@ -512,11 +523,10 @@ fn writeId(w: *std.Io.Writer, id: std.json.Value) !void {
     }
 }
 
-/// Builds the `session/update` params for a message chunk. `kind` is
-/// `agent_message_chunk`, `agent_thought_chunk` or `user_message_chunk`.
-/// Only the frame-equality test builds params this way; production writes
-/// the whole frame through `writeMessageUpdateNotification`.
-fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, kind: []const u8, text: []const u8) ![]u8 {
+/// Builds the `session/update` params for a message chunk. Only the
+/// frame-equality test builds params this way; production writes the whole
+/// frame through `writeMessageUpdateNotification`.
+fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, kind: MessageKind, text: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     try writeMessageUpdate(&aw.writer, session_id, kind, text);
@@ -524,11 +534,11 @@ fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, kind:
 }
 
 /// The `session/update` params for a message chunk, into the caller's writer.
-fn writeMessageUpdate(w: *std.Io.Writer, session_id: []const u8, kind: []const u8, text: []const u8) !void {
+fn writeMessageUpdate(w: *std.Io.Writer, session_id: []const u8, kind: MessageKind, text: []const u8) !void {
     try w.writeAll("{\"sessionId\":");
     try chat.writeJsonString(w, session_id);
     try w.writeAll(",\"update\":{\"sessionUpdate\":");
-    try chat.writeJsonString(w, kind);
+    try chat.writeJsonString(w, @tagName(kind));
     try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
     try chat.writeJsonString(w, text);
     try w.writeAll("}}}");
@@ -552,7 +562,7 @@ pub fn toolUpdateJson(
     id: []const u8,
     name: []const u8,
     args_json: []const u8,
-    status: []const u8,
+    status: ToolStatus,
     output: []const u8,
 ) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
@@ -570,12 +580,12 @@ fn writeToolUpdate(
     id: []const u8,
     name: []const u8,
     args_json: []const u8,
-    status: []const u8,
+    status: ToolStatus,
     output: []const u8,
 ) !void {
     try w.writeAll("{\"sessionId\":");
     try chat.writeJsonString(w, session_id);
-    const initial = std.mem.eql(u8, status, "pending");
+    const initial = status == .pending;
     try w.writeAll(",\"update\":{\"sessionUpdate\":");
     try w.writeAll(if (initial) "\"tool_call\"" else "\"tool_call_update\"");
     try w.writeAll(",\"toolCallId\":");
@@ -597,7 +607,7 @@ fn writeToolUpdate(
         }
     }
     try w.writeAll(",\"status\":");
-    try chat.writeJsonString(w, status);
+    try chat.writeJsonString(w, @tagName(status));
     if (output.len != 0) {
         try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
         try chat.writeJsonString(w, output);
@@ -606,12 +616,20 @@ fn writeToolUpdate(
     try w.writeAll("}}");
 }
 
+/// The ACP `kind` a tool call is announced under. Resolved through
+/// `chat.Tool`, so a variant added to the enum without an arm here stops the
+/// build rather than falling through to `other` silently; a name no tool
+/// has -- an MCP tool, a skill -- is `other`, which is the unknown-kind
+/// spelling the protocol gives a caller that cannot classify a call.
 fn toolKind(name: []const u8) []const u8 {
-    if (std.mem.eql(u8, name, "bash")) return "execute";
-    if (std.mem.eql(u8, name, "read")) return "read";
-    if (std.mem.eql(u8, name, "write") or std.mem.eql(u8, name, "edit") or std.mem.eql(u8, name, "multi_edit")) return "edit";
-    if (std.mem.eql(u8, name, "search") or std.mem.eql(u8, name, "ast") or std.mem.eql(u8, name, "git")) return "search";
-    return "other";
+    const tool = chat.Tool.fromName(name) orelse return "other";
+    return switch (tool) {
+        .bash => "execute",
+        .read => "read",
+        .write, .edit, .multi_edit => "edit",
+        .search, .ast, .git => "search",
+        .todo => "other",
+    };
 }
 
 /// Builds the `initialize` result. Protocol version negotiation is the
@@ -1501,14 +1519,14 @@ test "the tool arguments ride on the tool_call frame, once" {
     const args = "{\"path\":\"a.txt\",\"content\":\"hello\"}";
     // The frame that opens the call carries the arguments, under the name ACP
     // gives them, so a client has them from the first update it reads.
-    const initial = try toolUpdateJson(a, "s", "call-1", "write", args, "pending", "");
+    const initial = try toolUpdateJson(a, "s", "call-1", "write", args, .pending, "");
     try std.testing.expect(std.mem.indexOf(u8, initial, "\"sessionUpdate\":\"tool_call\"") != null);
     const raw = try std.fmt.allocPrint(a, "\"rawInput\":{s}", .{args});
     try std.testing.expect(std.mem.indexOf(u8, initial, raw) != null);
     // The status frames are updates to a call the client already holds, so the
     // arguments are not re-sent and not re-parsed: a call is emitted three
     // times, and a `write` streams the file it writes as its arguments.
-    for ([_][]const u8{ "in_progress", "completed", "failed" }) |status| {
+    for ([_]ToolStatus{ .in_progress, .completed, .failed }) |status| {
         const update = try toolUpdateJson(a, "s", "call-1", "write", args, status, "output");
         try std.testing.expect(std.mem.indexOf(u8, update, "\"sessionUpdate\":\"tool_call_update\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, update, "\"rawInput\"") == null);
@@ -1517,7 +1535,7 @@ test "the tool arguments ride on the tool_call frame, once" {
     }
     // Arguments that are not a JSON value are left out of the one frame that
     // carries them, rather than written into the notification whole.
-    const broken = try toolUpdateJson(a, "s", "call-2", "bash", "{\"command\": \"ls -", "pending", "");
+    const broken = try toolUpdateJson(a, "s", "call-2", "bash", "{\"command\": \"ls -", .pending, "");
     try std.testing.expect(std.mem.indexOf(u8, broken, "\"rawInput\"") == null);
 }
 
@@ -1632,19 +1650,19 @@ test "a notification frame writer and the params builder write the same bytes" {
     defer arena.deinit();
     const a = arena.allocator();
 
-    const params = try messageUpdateJson(a, "session/1", "agent_message_chunk", "he said \"hi\"\n");
+    const params = try messageUpdateJson(a, "session/1", .agent_message_chunk, "he said \"hi\"\n");
     var whole: std.Io.Writer.Allocating = .init(a);
     try writeNotification(&whole.writer, "session/update", params);
     var frame: std.Io.Writer.Allocating = .init(a);
-    try writeMessageUpdateNotification(&frame.writer, "session/1", "agent_message_chunk", "he said \"hi\"\n");
+    try writeMessageUpdateNotification(&frame.writer, "session/1", .agent_message_chunk, "he said \"hi\"\n");
     const frame_bytes = frame.written();
     try std.testing.expectEqualStrings(whole.written(), frame_bytes);
     try std.testing.expectEqual('\n', frame_bytes[frame_bytes.len - 1]);
 
     var tool_whole: std.Io.Writer.Allocating = .init(a);
-    try writeNotification(&tool_whole.writer, "session/update", try toolUpdateJson(a, "session/1", "call/1", "read", "{\"path\":\"a.zig\"}", "completed", "file text"));
+    try writeNotification(&tool_whole.writer, "session/update", try toolUpdateJson(a, "session/1", "call/1", "read", "{\"path\":\"a.zig\"}", .completed, "file text"));
     var tool_frame: std.Io.Writer.Allocating = .init(a);
-    try writeToolUpdateNotification(&tool_frame.writer, a, "session/1", "call/1", "read", "{\"path\":\"a.zig\"}", "completed", "file text");
+    try writeToolUpdateNotification(&tool_frame.writer, a, "session/1", "call/1", "read", "{\"path\":\"a.zig\"}", .completed, "file text");
     try std.testing.expectEqualStrings(tool_whole.written(), tool_frame.written());
 
     // One line of JSON, ending where the frame ends rather than where a

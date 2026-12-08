@@ -5889,7 +5889,7 @@ fn finishTurn(
         // assistant turn that names calls the conversation never answers is one
         // the next request rejects, so the loop below would spend a turn on a
         // 400 instead of on the answer.
-        if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, "pending", "");
+        if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, .pending, "");
         const cancelled = if (acp_sink) |sink| sink.isCancelled() else false;
         const output = if (budget.expired(io) or cancelled) blk: {
             // Announced here rather than by the half that would have run it:
@@ -5898,7 +5898,7 @@ fn finishTurn(
             noteCallNotRun(io, arena, call);
             result.tool_records.append(arena, .{ .name = call.name, .outcome = .not_run, .elapsed_ms = 0 }) catch {};
             noteToolOutcome(io, arena, call.name, .not_run, 0);
-            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, "failed", "error: not run, the run's time budget is exhausted");
+            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, .failed, "error: not run, the run's time budget is exhausted");
             break :blk "error: not run, the run's time budget is exhausted";
         } else blk: {
             // Both flags are read from what the run actually did, so they are
@@ -5925,7 +5925,7 @@ fn finishTurn(
             // never advertised the name, so a call to it here is the model
             // asking for a tool the schema did not offer.
             const started_ns = Io.Timestamp.now(io, tool_clock).nanoseconds;
-            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, "in_progress", "");
+            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, .in_progress, "");
             const answer = dispatchCall(io, arena, skills, mcp, disabled, call, budget.toolCeilingMs(io), tool_env, deny_commands, writable_roots) catch |err| blk2: {
                 // A tool that fails outright (rather than reporting its own
                 // failure as text) is named here, so a result reading
@@ -5940,7 +5940,7 @@ fn finishTurn(
             const outcome: ToolOutcome = if (tool_mod.resultFailed(answer)) .failed else .ok;
             result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = outcome_ms }) catch {};
             noteToolOutcome(io, arena, call.name, outcome, outcome_ms);
-            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (tool_mod.resultFailed(answer)) "failed" else "completed", answer);
+            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (tool_mod.resultFailed(answer)) .failed else .completed, answer);
             break :blk answer;
         };
         // A tool result is capped at `max_tool_output`, so the message holding
@@ -11365,10 +11365,10 @@ const AcpPrompt = struct {
 
     fn content(ctx: *anyopaque, bytes: []const u8) void {
         const self: *AcpPrompt = @ptrCast(@alignCast(ctx));
-        acpSendMessageChunk(self.conn, &self.frame, self.session.id, "agent_message_chunk", bytes) catch {};
+        acpSendMessageChunk(self.conn, &self.frame, self.session.id, .agent_message_chunk, bytes) catch {};
     }
 
-    fn toolCall(ctx: *anyopaque, id: []const u8, name: []const u8, args: []const u8, status: []const u8, output: []const u8) void {
+    fn toolCall(ctx: *anyopaque, id: []const u8, name: []const u8, args: []const u8, status: acp_mod.ToolStatus, output: []const u8) void {
         const self: *AcpPrompt = @ptrCast(@alignCast(ctx));
         self.frame.clearRetainingCapacity();
         var aw = std.Io.Writer.Allocating.fromArrayList(self.conn.gpa, &self.frame);
@@ -11395,7 +11395,7 @@ const AcpPrompt = struct {
 /// allocated when the chunk that first needed it arrived. The bytes on the
 /// wire do not change: `writeMessageUpdateNotification` writes the same frame
 /// the params builder did.
-fn acpSendMessageChunk(conn: *AcpConn, frame: *std.ArrayList(u8), session_id: []const u8, kind: []const u8, text: []const u8) !void {
+fn acpSendMessageChunk(conn: *AcpConn, frame: *std.ArrayList(u8), session_id: []const u8, kind: acp_mod.MessageKind, text: []const u8) !void {
     // The buffer keeps its capacity between chunks and starts empty each time:
     // `fromArrayList` takes the list's length as the frame's, so a frame that
     // was not cleared would be the previous frame with this one after it.
@@ -12697,7 +12697,7 @@ fn acpReplayHistory(conn: *AcpConn, session: *AcpSession) !void {
         const role = chat_mod.str(message.object.get("role")) orelse continue;
         const content = chat_mod.str(message.object.get("content")) orelse continue;
         if (content.len == 0) continue;
-        const kind = if (std.mem.eql(u8, role, "user")) "user_message_chunk" else if (std.mem.eql(u8, role, "assistant")) "agent_message_chunk" else continue;
+        const kind: acp_mod.MessageKind = if (std.mem.eql(u8, role, "user")) .user_message_chunk else if (std.mem.eql(u8, role, "assistant")) .agent_message_chunk else continue;
         try acpSendMessageChunk(conn, &frame, session.id, kind, content);
     }
 }
