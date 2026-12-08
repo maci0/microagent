@@ -105,6 +105,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 - Tests that skip themselves now print the reason they ran nothing, instead
   of counting as a pass with no line naming the skip, so a green run that
   measured less says so where it ran.
+- `make check-asset-run` on a host whose architecture the release does not
+  publish (for example riscv64 Linux) no longer composes that architecture
+  into a target name and reports running the published asset: `HOST_TARGET`
+  is now set only for the two published architectures, so an unpublished
+  host reads as one the release publishes nothing for, as `check-assets`
+  already reported it.
 - The changelog no longer lists a `0.21.0` release. No such version was
   tagged or published: `build.zig.zon` went from `0.20.0` to `0.22.0`, so
   the allocation and lint changes the phantom heading claimed ship in

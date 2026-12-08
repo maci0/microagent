@@ -325,12 +325,18 @@ CROSS_PREFIX ?= .scratch/cross
 # assets as broken when they are the ones a tag publishes. It is empty on a host
 # the release publishes no asset for, which `check-assets` reports as a version
 # read that was not taken and `check-asset-run` refuses rather than
-# cross-building a binary this machine cannot start.
+# cross-building a binary this machine cannot start. The architecture is
+# gated the same way: MUSL_ARCH passes an unknown `uname -m` through for
+# `make musl`, and composing it here named a riscv64 asset the release never
+# publishes, so `check-asset-run` would build one and report it as the
+# published asset for this host.
 HOST_OS := $(shell uname -s)
+ifneq ($(filter $(MUSL_ARCH),x86_64 aarch64),)
 ifeq ($(HOST_OS),Darwin)
 HOST_TARGET := $(MUSL_ARCH)-macos
 else ifeq ($(HOST_OS),Linux)
 HOST_TARGET := $(MUSL_ARCH)-linux-musl
+endif
 endif
 
 # Static musl binary for running inside containers (Harbor benchmarks), named
