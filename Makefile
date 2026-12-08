@@ -233,6 +233,7 @@ help:
 	  'required-zig-version  the zig version build.zig.zon declares' \
 	  'required-shellcheck-version  the shellcheck version setup-linters installs' \
 	  'required-uv-version   the uv version setup-linters installs' \
+	  'python-floor          refuse a python3 older than the floor ruff.toml names' \
 	  'clean                 remove zig-out, .zig-cache, dist and the Harbor musl binary'
 
 # The version build.zig.zon declares. ci.yml and release.yml both refuse a

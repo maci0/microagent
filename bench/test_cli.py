@@ -262,6 +262,9 @@ def expect(condition: object, detail: object) -> None:
 # a placeholder and compares the rest of the line, which is what pins the tool's
 # name, its outcome and the order the calls ran in.
 MEASURED_OUTCOME = re.compile(r"^(  (?:ok|FAILED|not run) \S+ in )\d+(ms)$", re.MULTILINE)
+# The terminal run summary elapsed ms, for the same reason: a wall-clock
+# reading on stderr, not a decision the run made.
+MEASURED_SUMMARY = re.compile(r"(microagent: run \S+ in )\d+(ms)")
 # The two fields of a session record that come off a clock: the stamp the record
 # carries and the model time beside it. Every other byte of the line is what the
 # run did, and a replay has to reproduce it.
@@ -271,12 +274,12 @@ MEASURED_RECORD = re.compile(r'"(ts|elapsed_ms)":\d+')
 def without_measurements(text: str) -> str:
     """`text` with the readings a run takes off a clock held to a placeholder.
 
-    Two kinds, and only two: the duration on a tool's outcome line, and the
-    stamp and model time of a session record. Both are how long something took,
+    Three kinds: the duration on a tool's outcome line, the elapsed time on
+    the terminal run summary, and the stamp and model time of a session record. All are how long something took,
     which no run reproduces twice; everything around them is a decision the run
     made and has to come back as the same bytes.
     """
-    return MEASURED_RECORD.sub(r'"\1":N', MEASURED_OUTCOME.sub(r"\1N\2", text))
+    return MEASURED_RECORD.sub(r'"\1":N', MEASURED_OUTCOME.sub(r"\1N\2", MEASURED_SUMMARY.sub(r"\1N\2", text)))
 
 
 def invoke(
@@ -337,7 +340,7 @@ def check_replay(binary: Path, root: Path, url: str) -> None:
     second_bodies = list(Provider.bodies)
     expect(first.returncode == 0 and second.returncode == 0, (first.stderr, second.stderr))
     expect(first.stdout == second.stdout, (first.stdout, second.stdout))
-    expect(first.stderr == second.stderr, (first.stderr, second.stderr))
+    expect(without_measurements(first.stderr) == without_measurements(second.stderr), (first.stderr, second.stderr))
     expect(len(first_bodies) == 1 and len(second_bodies) == 1, (first_bodies, second_bodies))
     expect(first_bodies == second_bodies, (first_bodies, second_bodies))
 
@@ -1306,6 +1309,46 @@ def load_harbor() -> ModuleType:
     return adapter
 
 
+def check_stall_over_cap(binary: Path, root: Path, url: str, adapter: object, name: str) -> None:
+    # One past the cap is refused on both readers, before any turn.
+    Provider.reset()
+    with patch.dict(os.environ, {"MICROAGENT_API_KEY": "test", "MICROAGENT_BASE_URL": url, name: "601"}, clear=True):
+        try:
+            adapter.validate_env()  # type: ignore[attr-defined]
+        except RuntimeError as error:
+            expect(name in str(error), error)
+        else:
+            raise AssertionError("Harbor accepted stall timeout above 600")
+    result = invoke(binary, root, url, ["stall over cap"], "", **{name: "601"})
+    expect(result.returncode == 2 and name in result.stderr.splitlines()[0] and not Provider.seen, result.stderr)
+    result = invoke(binary, root, url, ["--stall-timeout", "601", "stall over cap flag"], "")
+    expect(
+        result.returncode == 2 and "--stall-timeout" in result.stderr.splitlines()[0] and not Provider.seen,
+        result.stderr,
+    )
+
+
+def check_canonical_numbers(binary: Path, root: Path, url: str, adapter: object) -> None:
+    for name in ("MICROAGENT_MAX_TOKENS", "MICROAGENT_STALL_TIMEOUT", "MICROAGENT_MAX_SPEND_TOKENS"):
+        for value in ("١٢", "+12", "1_2"):
+            with patch.dict(os.environ, {name: value}, clear=True):
+                try:
+                    adapter.optional_ceiling(name)  # type: ignore[attr-defined]
+                except RuntimeError as error:
+                    expect(name in str(error), error)
+                else:
+                    raise AssertionError(f"Harbor canonicalized {name}={value} instead of refusing it")
+            # The binary's `parseInt` takes `+12` and `1_2`, so those run; the
+            # non-ASCII digits it refuses. Harbor is the stricter reader, and
+            # the refusal here is the host's, before any container starts.
+            if value == "١٢":
+                result = invoke(binary, root, url, ["canonical number refused"], "", **{name: value})
+                expect(
+                    result.returncode == 2 and name in result.stderr.splitlines()[0] and not Provider.seen,
+                    result.stderr,
+                )
+
+
 def check_harbor_numbers(binary: Path, root: Path, url: str) -> None:
     Provider.reset()
     adapter = load_harbor()
@@ -1340,36 +1383,8 @@ def check_harbor_numbers(binary: Path, root: Path, url: str) -> None:
             result = invoke(binary, root, url, ["--budget", maximum, "budget boundary"], "")
             expect(result.returncode == 0 and len(Provider.seen) == 1, result.stderr)
         if name == "MICROAGENT_STALL_TIMEOUT":
-            # One past the cap is refused on both readers, before any turn.
-            Provider.reset()
-            with patch.dict(
-                os.environ, {"MICROAGENT_API_KEY": "test", "MICROAGENT_BASE_URL": url, name: "601"}, clear=True
-            ):
-                try:
-                    adapter.validate_env()
-                except RuntimeError as error:
-                    expect(name in str(error), error)
-                else:
-                    raise AssertionError("Harbor accepted stall timeout above 600")
-            result = invoke(binary, root, url, ["stall over cap"], "", **{name: "601"})
-            expect(result.returncode == 2 and name in result.stderr.splitlines()[0] and not Provider.seen, result.stderr)
-            result = invoke(binary, root, url, ["--stall-timeout", "601", "stall over cap flag"], "")
-            expect(result.returncode == 2 and "--stall-timeout" in result.stderr.splitlines()[0] and not Provider.seen, result.stderr)
-    for name in ("MICROAGENT_MAX_TOKENS", "MICROAGENT_STALL_TIMEOUT", "MICROAGENT_MAX_SPEND_TOKENS"):
-        for value in ("١٢", "+12", "1_2"):
-            with patch.dict(os.environ, {name: value}, clear=True):
-                try:
-                    adapter.optional_ceiling(name)
-                except RuntimeError as error:
-                    expect(name in str(error), error)
-                else:
-                    raise AssertionError(f"Harbor canonicalized {name}={value} instead of refusing it")
-            # The binary's `parseInt` takes `+12` and `1_2`, so those run; the
-            # non-ASCII digits it refuses. Harbor is the stricter reader, and
-            # the refusal here is the host's, before any container starts.
-            if value == "١٢":
-                result = invoke(binary, root, url, ["canonical number refused"], "", **{name: value})
-                expect(result.returncode == 2 and name in result.stderr.splitlines()[0] and not Provider.seen, result.stderr)
+            check_stall_over_cap(binary, root, url, adapter, name)
+    check_canonical_numbers(binary, root, url, adapter)
     expect(
         adapter.checked_int("MICROAGENT_AGENT_TIMEOUT_SEC", str(1 << 64)) == 1 << 64, "Harbor's own timeout was capped"
     )
