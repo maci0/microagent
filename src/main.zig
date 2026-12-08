@@ -4158,11 +4158,12 @@ fn run(
 /// Test runners worth recognising, so a run that never touched one can be
 /// asked to verify itself once before it is allowed to finish.
 const test_runners = [_][]const u8{
-    "pytest",      "unittest",       "runtests",   "manage.py test", "cargo test",
-    "go test",     "npm test",       "yarn test",  "pnpm test",      "make test",
-    "ctest",       "zig build test", "tox",        "nox",            "jest",
-    "vitest",      "mocha",          "rspec",      "phpunit",        "dotnet test",
-    "gradle test", "mvn test",       "bazel test", "swift test",     "mix test",
+    "pytest",      "unittest",    "runtests",       "manage.py test", "cargo test",
+    "go test",     "npm test",    "yarn test",      "pnpm test",      "make test",
+    "make check",  "ctest",       "zig build test", "tox",            "nox",
+    "jest",        "vitest",      "mocha",          "rspec",          "phpunit",
+    "dotnet test", "gradle test", "mvn test",       "bazel test",     "swift test",
+    "mix test",    "dart test",   "flutter test",   "bun test",       "deno test",
 };
 
 /// What separates one word of a tool call's arguments from the next. The JSON
@@ -8223,6 +8224,16 @@ test "only a bash call that names a runner counts as verification" {
     // The same words on their own still are, whatever surrounds them.
     try std.testing.expect(isTestRun("bash", "{\"command\":\"cd src && cargo test --all\"}"));
     try std.testing.expect(isTestRun("bash", "{\"command\":\"uv run pytest -q\"}"));
+    try std.testing.expect(isTestRun("bash", "{\"command\":\"make check\"}"));
+    try std.testing.expect(isTestRun("bash", "{\"command\":\"dart test\"}"));
+    try std.testing.expect(isTestRun("bash", "{\"command\":\"flutter test\"}"));
+    try std.testing.expect(isTestRun("bash", "{\"command\":\"bun test\"}"));
+    try std.testing.expect(isTestRun("bash", "{\"command\":\"deno test --allow-read\"}"));
+    // One word past a two-word name is not it: `make checklist` is not
+    // `make check`, and `dart tests` is not `dart test`.
+    try std.testing.expect(!isTestRun("bash", "{\"command\":\"make checklist\"}"));
+    try std.testing.expect(!isTestRun("bash", "{\"command\":\"dart tests\"}"));
+    try std.testing.expect(!isTestRun("bash", "{\"command\":\"bun tester\"}"));
 
     // The window is the optimization, and the edge it puts between a name that
     // matches and one that does not is a name spanning a word boundary the
@@ -8314,6 +8325,15 @@ const test_run_corpus = [_][]const u8{
     "{\"command\":\"x y z swift test p q r\"}",
     "{\"command\":\"x y z mix test p q r\"}",
     "{\"command\":\"x y z dotnet test p q r\"}",
+    "{\"command\":\"make check\"}",
+    "{\"command\":\"x y z make check p q r\"}",
+    "{\"command\":\"dart test\"}",
+    "{\"command\":\"x y z dart test p q r\"}",
+    "{\"command\":\"flutter test\"}",
+    "{\"command\":\"bun test\"}",
+    "{\"command\":\"deno test\"}",
+    "{\"command\":\"make checklist\"}",
+    "{\"command\":\"dart tests\"}",
     // The name split across the JSON punctuation rather than a space, which is
     // how a streamed argument actually arrives.
     "{\"command\":\"cargo\",\"other\":\"test\"}",
