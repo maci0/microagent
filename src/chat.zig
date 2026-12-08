@@ -1,7 +1,7 @@
 //! The value types one turn of a conversation is made of, the JSON writer every
 //! request body and usage line goes through, and the escaping a value quoted
-//! into a diagnostic goes through (`safeText` here, and the tool module's
-//! `terminalSafe` for a provider error body).
+//! into a diagnostic goes through (`safeText` here, `terminalSafe` for a
+//! provider error body, and `terminalSafeAnswer` for streamed model text).
 //!
 //! A leaf module, under `net` and the rest: it imports nothing from the agent
 //! loop, the tools or `update`, so all three can speak the same turn without
@@ -207,6 +207,106 @@ pub const ToolRecord = struct {
     outcome: ToolOutcome,
     elapsed_ms: u64,
 };
+
+/// How much of one tool's output reaches the model. The whole conversation is
+/// re-sent every turn, so what a tool prints is paid for again on each of them;
+/// a build log or a broad ripgrep is kilobytes. `clamp` cuts the result at a
+/// codepoint boundary and the note below names how much was dropped, so a
+/// model reading a truncated log knows the tail is missing rather than reading
+/// the cut as the end of the output.
+pub const max_tool_output = 24 * 1024;
+
+/// One tool result as the model reads it: capped, cut on a code point
+/// boundary, and marked when bytes were dropped. Without the marker a
+/// truncated file or a truncated test log is indistinguishable from a complete
+/// one, and the agent reasons about output it never saw.
+///
+/// The first number in the marker is the cap, not the length that survived the
+/// cut: `clamp` backs up to the last whole character, so a result whose
+/// `max_tool_output`-th byte lands inside one keeps up to three bytes fewer, and
+/// naming the shorter length told the model the cut was at a place it was not.
+pub fn toolResult(arena: std.mem.Allocator, output: []const u8) ![]const u8 {
+    const kept = clamp(output, max_tool_output);
+    if (kept.len == output.len) return kept;
+    return truncationNote(arena, kept, max_tool_output, output.len);
+}
+
+/// The prefix the tool module's capture gives a result that is nothing but a
+/// status, one it writes when a child captured no output of its own. The
+/// status follows in the spelling its exit-status writer gives it, which is
+/// what `resultFailed` reads to tell a child that succeeded from one that did
+/// not. Exported because the writer is in the tool module and the reader is
+/// here: one spelling, so the two cannot drift.
+pub const no_output_note = "(no output, ";
+
+/// Whether a tool result is a failure rather than the tool's answer.
+///
+/// Every failure this module produces is spelled one of four ways, so one
+/// reader can tell a refused call and a failed subprocess from a tool that ran
+/// and said nothing: an `error: ` prefix (the model-facing failure every tool,
+/// the MCP path and the skill loader return), a `refused: ` prefix (the
+/// sandbox, the credential filter and the command filter), an exit status that
+/// is not a clean exit (which the tool module's capture writes beside a failing child's
+/// output as `(exit: N)`, and on its own as `(no output, <status>)` when the
+/// child printed nothing), and an MCP server's own `isError` marker. A clean
+/// child returns its captured bytes whole, so a result opening with `(exit: `
+/// is one whose child did not exit cleanly, and the `(no output, ...)` form is
+/// a failure only when the status inside it is not `exited 0`.
+///
+/// A tool whose own answer happens to begin with one of these prefixes is
+/// called a failure here, which errs toward reporting a call that may have
+/// worked. Nothing downstream acts on the answer: it names the outcome on
+/// stderr and leaves the call itself untouched, so the cost of the mistake is
+/// one misleading word beside a call the model can still read.
+///
+/// `pub` because the agent loop reports the outcome of every dispatched call from it,
+/// and because the MCP module builds the same result shape this classifies.
+pub fn resultFailed(output: []const u8) bool {
+    if (std.mem.startsWith(u8, output, "error: ")) return true;
+    if (std.mem.startsWith(u8, output, "refused: ")) return true;
+    // The exit note the tool module's capture writes beside the output a failing child
+    // produced is written only when the child did not exit cleanly, so its
+    // presence is the failure.
+    if (std.mem.startsWith(u8, output, "(exit: ")) return true;
+    // The whole-of-the-result form is written for a child that captured
+    // nothing, whether it succeeded or not, so the status inside it decides:
+    // `(no output, exited 0)` is a tool that ran and said nothing, and one
+    // that exited nonzero or was signalled is the failure the other spelling
+    // names.
+    if (std.mem.startsWith(u8, output, no_output_note)) {
+        const status = output[no_output_note.len..];
+        if (std.mem.endsWith(u8, status, ")")) {
+            const word = status[0 .. status.len - 1];
+            if (std.mem.eql(u8, word, "exited 0")) return false;
+            return word.len > 0;
+        }
+    }
+    // A server that answered and marked its own result an error is a failure
+    // whose text says so, in the spelling the MCP module writes it.
+    if (std.mem.startsWith(u8, output, "(the MCP server marked this result an error)")) return true;
+    return false;
+}
+
+/// The room the note below is held back from the cap before the cut rather
+/// than measured after it, so the note survives the caller's own `clamp` with
+/// the cap and the true size it names. It is a cap on the text `kept` is cut
+/// to, not a bound on the note, which is at most a few dozen bytes of digits
+/// at any size a run can reach.
+pub const truncation_note_room: usize = 128;
+
+/// The note a tool result past the cap carries: the cap and the size the whole
+/// text would have had, after what the cut kept.
+///
+/// `pub` because an MCP result is a tool result the model reads the same way,
+/// and the MCP module builds one under the cap above rather than after it, so it needs
+/// the note spelled here and not a second time beside the other one. A parser
+/// that reads the two figures out of a result — the MCP module's own tests do — reads
+/// whichever spelling this one is, so the two paths cannot drift apart.
+pub fn truncationNote(arena: std.mem.Allocator, kept: []const u8, cap: usize, total: usize) ![]const u8 {
+    const fmt = "{s}\n... [tool output truncated at {d} of {d} bytes]";
+    const args = .{ kept, cap, total };
+    return std.mem.print(try arena.alloc(u8, std.fmt.count(fmt, args)), fmt, args);
+}
 
 pub const ChatResult = struct {
     content: std.ArrayList(u8) = .empty,
@@ -970,15 +1070,15 @@ pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}
 ///
 /// The C1 range is escaped as well as C0 because UTF-8 spells it `C2 80..9F`,
 /// which is above the `c < 0x20` test below, and a terminal acts on U+009B
-/// (CSI) exactly as it does on ESC `[`. The tool module's `terminalSafe` has
-/// always escaped it for that reason; a value quoted through here reached the
+/// (CSI) exactly as it does on ESC `[`. `terminalSafe` has always escaped
+/// it for that reason; a value quoted through here reached the
 /// same screen with the escape sequence intact.
 ///
 /// What the value quotes is not this program's to choose: a config key is a
 /// line a reviewed repository committed and a flag is whatever the caller
 /// typed, so neither is guaranteed to be text. The other untrusted-byte paths
 /// normalize in their own way, the request body by `writeJsonString` and an
-/// error body by the tool module's `terminalSafe`; this is the one every value
+/// error body by `terminalSafe`; this is the one every value
 /// on its way to a diagnostic passes through: a tool name and detail, a config
 /// key and path, a release tag and an asset name.
 ///
@@ -1187,6 +1287,79 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     return out.items;
 }
 
+/// Bytes a terminal acts on rather than prints: the C0 controls, DEL, the C1
+/// range, which UTF-8 spells as C2 80..9F, the invisible and bidi characters,
+/// and every byte that is not part of a valid UTF-8 sequence. A tool argument
+/// is whatever the model decided to send, and the model decides that from files
+/// in the tree, so a repository can put an escape sequence on the operator's
+/// screen through the gutter line, and a provider can put a broken byte in an
+/// error body. A diagnostic note replaces each control with a `.`, one byte for
+/// one byte, so a two-byte C1 sequence becomes two dots; the model's own output
+/// on stdout is left alone, because that is the answer the run was asked for.
+/// An allocation that fails yields no text rather than the text unescaped,
+/// which is the input this exists to remove.
+///
+/// A byte that is not text is shown as a dot rather than written through. The
+/// body is the provider's own bytes, so a lone `0xff`, a continuation byte with
+/// no lead, or the `\xe6\x97` half of a character the cap cut in two reach this
+/// verbatim under a byte-at-a-time pass, and the terminal shows the run's
+/// diagnostic as mojibake. `safeText` writes U+FFFD for the same bytes and
+/// `writeJsonString` does the same in a request body; this keeps the
+/// length the rest of the caller's assertions are written against, and a dot
+/// is what this function already shows for a byte it cannot render. A whole
+/// sequence is copied byte for byte, so the pass is a fixed point: what comes
+/// out has no control and no invalid byte left in it for a second pass to find.
+///
+/// The invisible and bidi characters are the third kind of byte a terminal
+/// acts on, and the only one no byte test can rule out: they are well-formed
+/// UTF-8 with no control in them, and a body carrying one reads as a different
+/// string than it is. `isInvisibleFormat` is the set, and the bytes go the
+/// way a C1 control's do rather than being named, because this pass keeps the
+/// length the caller's assertions are written against.
+pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
+    const out = arena.alloc(u8, s.len) catch return s[0..0];
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            out[i] = if (c < 0x20 or c == 0x7f) '.' else c;
+            i += 1;
+            continue;
+        }
+        const len = utf8SequenceLen(s, i);
+        if (len == 0) {
+            out[i] = '.';
+            i += 1;
+            continue;
+        }
+        @memcpy(out[i .. i + len], s[i .. i + len]);
+        // A C1 control is a valid two-byte sequence, so the test above cannot
+        // see it, and the lead byte alone does not say C1: C2 80..9F is the
+        // range, and C2 A0..BF is U+00A0..U+00BF, which is text.
+        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+            out[i] = '.';
+            out[i + 1] = '.';
+            i += len;
+            continue;
+        }
+        // The invisible and bidi characters are valid sequences that a byte
+        // test cannot rule out, and they reach a terminal as a different
+        // string than the one that was quoted: an error body naming
+        // `deploy/\u{202e}gnp.exe` reads as `deploy/exe.png`. A dot per byte is
+        // what this function already writes for a byte it cannot render, and
+        // one dot per byte is what keeps the fields lined up.
+        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
+            i += len;
+            continue;
+        };
+        if (isInvisibleFormat(cp)) {
+            @memset(out[i .. i + len], '.');
+        }
+        i += len;
+    }
+    return out;
+}
+
 test "streamed answer text is made terminal-safe without touching plain text" {
     const gpa = std.testing.allocator;
     var state = std.heap.ArenaAllocator.init(gpa);
@@ -1208,6 +1381,253 @@ test "streamed answer text is made terminal-safe without touching plain text" {
     try std.testing.expect(std.mem.indexOf(u8, shown, "\\x85") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "\\u202e") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "\u{fffd}d") != null);
+}
+
+test "a tool argument cannot repaint the operator's terminal" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // ESC, the C1 CSI (C2 9B), and BEL are all shown as dots; the rest of the
+    // line, including a multibyte character, is untouched.
+    const got = terminalSafe(arena, "ls\x1b[2Jrm -rf /\u{009b}31m\x07 caf\u{00e9}");
+    try std.testing.expectEqualStrings("ls.[2Jrm -rf /..31m. caf\u{00e9}", got);
+    try std.testing.expectEqualStrings("plain text", terminalSafe(arena, "plain text"));
+
+    // Bytes that are not text are dots rather than written through, so an
+    // error body the provider spelled with a broken sequence reaches the
+    // screen as a mark and not as mojibake. Every one of these is a byte a
+    // provider or a cap can really produce: a body that is not UTF-8 at all,
+    // a continuation byte with no lead, the two-byte half of a character the
+    // response cap cut, and the lone lead byte a body ends on.
+    const cases = [_]struct { raw: []const u8, want: []const u8 }{
+        .{ .raw = "\xff\xfe", .want = ".." },
+        .{ .raw = "a\x80b", .want = "a.b" },
+        .{ .raw = "\xe6\x97", .want = ".." },
+        .{ .raw = "\xf0\x9f", .want = ".." },
+        .{ .raw = "rate \xff limit", .want = "rate . limit" },
+        // A whole character is copied, however wide, and the text around an
+        // invalid byte is not moved: the pass is byte for byte.
+        .{ .raw = "caf\u{00e9} \u{65e5}\u{8a00} \u{1f600}", .want = "caf\u{00e9} \u{65e5}\u{8a00} \u{1f600}" },
+        // C2 A0 is U+00A0, which is text, where C2 9B is a control.
+        .{ .raw = "\u{00a0}\u{009b}", .want = "\u{00a0}.." },
+        // A bidi override is well-formed text with no control in it, and the
+        // only way it changes what is on the screen: this name reads as
+        // `deploy/exe.png` on a terminal that takes the override. Dots, one
+        // per byte, because the pass is byte for byte.
+        .{ .raw = "deploy/\u{202e}gnp.exe", .want = "deploy/...gnp.exe" },
+        .{ .raw = "\u{200b}\u{200e}\u{2066}\u{feff}", .want = "............" },
+        // U+200D is how an emoji sequence is spelled, and escaping or dotting
+        // it would split one glyph into three.
+        .{ .raw = "\u{1f469}\u{200d}\u{1f4bb}", .want = "\u{1f469}\u{200d}\u{1f4bb}" },
+    };
+    inline for (cases) |c| try std.testing.expectEqualStrings(c.want, terminalSafe(arena, c.raw));
+}
+
+// An error body the provider sent is quoted onto the operator's screen, and it
+// reached this program over the network, so its bytes are the provider's to
+// choose. `terminalSafe` is the whole of what stands between them and a
+// terminal, and the provider picks a value the harness cannot guess: an
+// escape sequence split across a read boundary, a CSI spelled as C2 9B, a
+// lone 0xC2 followed by nothing. `std.testing.fuzz` runs this corpus on every
+// `zig build test`, and through the fuzzer's mutations when the test binary is
+// built in fuzz mode.
+const terminal_corpus = [_][]const u8{
+    "",
+    "a",
+    "plain text",
+    " \x1b[2Jrm -rf /",
+    "\x07\x08\x0a\x0d\x1b",
+    "\x00",
+    "\x1f\x7f",
+    "\u{009b}31m",
+    "\u{0080}\u{009f}\u{00a0}",
+    "\xc2",
+    "\xc2\x9b",
+    "\xc2\x9f",
+    "\xc2\xa0",
+    "caf\u{00e9} \u{65e5}\u{8a00} \u{1f600}",
+    "deploy/\u{202e}gnp.exe",
+    "\u{200b}\u{200c}\u{200e}\u{200f}\u{202a}\u{2066}\u{feff}\u{00ad}",
+    "\u{1f469}\u{200d}\u{1f4bb}",
+    "\xe6\x97",
+    "\xf0\x9f",
+    "\xed\xa0\x80",
+    "\xff\xfe",
+    "{\"error\":{\"message\":\"rate limit\"}}",
+    "<html>\n<head><title>502</title></head>\n</html>",
+    repeat(20, "\x1b[31m"),
+    repeat(20, "\u{009b}"),
+    repeat(8, "mixed \xff caf\u{00e9} \u{009b} \n text"),
+};
+
+test "a fuzzed error body leaves nothing a terminal acts on" {
+    try std.testing.fuzz({}, fuzzTerminalSafe, .{ .corpus = &terminal_corpus });
+}
+
+fn fuzzTerminalSafe(_: void, smith: *std.testing.Smith) !void {
+    const gpa = std.testing.allocator;
+    var raw: [4 * 1024]u8 = undefined;
+    const text: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const safe = terminalSafe(state.allocator(), text);
+
+    // The escaper replaces bytes rather than dropping them, so a diagnostic
+    // still lines its fields up no matter what the body held.
+    try std.testing.expectEqual(text.len, safe.len);
+
+    var i: usize = 0;
+    while (i < safe.len) {
+        const c = safe[i];
+        try std.testing.expect(c >= 0x20 and c != 0x7f);
+        if (c < 0x80) {
+            i += 1;
+            continue;
+        }
+        // Every byte above ASCII left in the result is the whole of a valid
+        // sequence, and none of it is a C1 control or an invisible one, so a
+        // body the provider spelled with a broken sequence has no mojibake on
+        // the screen and none of it can reorder what is around it.
+        const len = utf8SequenceLen(safe, i);
+        try std.testing.expect(len > 0);
+        try std.testing.expect(!(len == 2 and c == 0xc2 and safe[i + 1] <= 0x9f));
+        try std.testing.expect(!isInvisibleFormat(std.unicode.utf8Decode(safe[i..][0..len]) catch unreachable));
+        i += len;
+    }
+
+    // A byte that was already text is left exactly as it was, so the provider
+    // cannot have text rewritten around a sequence it wanted hidden. A byte
+    // that was not text is the one thing this pass does replace, and it is
+    // replaced by a dot rather than dropped, so the fields still line up.
+    i = 0;
+    while (i < text.len) {
+        const c = text[i];
+        if (c < 0x80) {
+            if (c >= 0x20 and c != 0x7f) try std.testing.expectEqual(c, safe[i]);
+            i += 1;
+            continue;
+        }
+        const len = utf8SequenceLen(text, i);
+        if (len == 0) {
+            try std.testing.expectEqual('.', safe[i]);
+            i += 1;
+            continue;
+        }
+        const cp = std.unicode.utf8Decode(text[i..][0..len]) catch unreachable;
+        if ((len == 2 and c == 0xc2 and text[i + 1] <= 0x9f) or isInvisibleFormat(cp)) {
+            var want: [utf8_max_sequence_bytes]u8 = undefined;
+            @memset(want[0..len], '.');
+            try std.testing.expectEqualStrings(want[0..len], safe[i..][0..len]);
+            i += len;
+            continue;
+        }
+        try std.testing.expectEqualStrings(text[i..][0..len], safe[i..][0..len]);
+        i += len;
+    }
+
+    // The result is its own fixed point: a second pass has nothing left to
+    // replace, so a value printed twice reads the same both times.
+    const again = terminalSafe(state.allocator(), safe);
+    try std.testing.expectEqualStrings(safe, again);
+}
+
+test "a capped tool result says how much was dropped" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const whole = try toolResult(arena, "one line");
+    try std.testing.expectEqualStrings("one line", whole);
+
+    const big = repeat((max_tool_output + 500), "x");
+    const cut = try toolResult(arena, big);
+    try std.testing.expect(std.mem.startsWith(u8, cut, repeat(max_tool_output, "x")));
+    try std.testing.expect(std.mem.endsWith(u8, cut, "truncated at 24576 of 25076 bytes]"));
+}
+
+test "the note an MCP result carries is this one, and it survives its own cut" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // the MCP module builds a result under the same cap with the same note rather than
+    // a second format string beside this one, so a change to either moves both
+    // paths. The room the note is held back from is what keeps the note intact
+    // when the text beside it was cut first, which is the order `mcp` uses and
+    // the order `toolResult` does not, so the note is checked both ways here.
+    const big = repeat((max_tool_output + 500), "y");
+    const note = "... [tool output truncated at 24576 of 25076 bytes]";
+    const capped = try truncationNote(arena, clamp(big, max_tool_output - truncation_note_room), max_tool_output, big.len);
+    try std.testing.expect(std.mem.startsWith(u8, capped, repeat((max_tool_output - truncation_note_room), "y")));
+    try std.testing.expect(std.mem.endsWith(u8, capped, note));
+    // The path `toolResult` takes: the text clamped to the cap, then the note
+    // appended past it, so the two spellings are read off the same two results.
+    const whole = try toolResult(arena, big);
+    try std.testing.expect(std.mem.endsWith(u8, whole, note));
+}
+
+test "a cut inside a character still names the cap it was cut at" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Filler to put a three-byte character across the cap, so the cut has to
+    // back up past it and the kept length is below the cap it applied.
+    var raw: [max_tool_output + 8]u8 = undefined;
+    @memset(raw[0 .. max_tool_output - 1], 'x');
+    @memcpy(raw[max_tool_output - 1 ..][0..3], "\u{20ac}");
+    raw[max_tool_output + 2] = 'z';
+
+    const cut = try toolResult(arena, &raw);
+    try std.testing.expectEqual(max_tool_output - 1, clamp(&raw, max_tool_output).len);
+    const marker = try arena.print(
+        "\n... [tool output truncated at {d} of {d} bytes]",
+        .{ max_tool_output, raw.len },
+    );
+    try std.testing.expect(std.mem.endsWith(u8, cut, marker));
+    // What the result itself kept, read off the result rather than off a
+    // second call to `clamp`: the marker is formatted from the cap and the
+    // input length, never from the slice, so a cut that kept too much or too
+    // little leaves both assertions above saying the same thing.
+    const kept = cut[0 .. cut.len - marker.len];
+    try std.testing.expectEqual(max_tool_output - 1, kept.len);
+    try std.testing.expect(std.mem.startsWith(u8, kept, repeat((max_tool_output - 1), "x")));
+    // The euro sign straddles the cap, so the kept bytes stop before its lead
+    // byte and the `z` behind it is dropped with the rest.
+    try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+    try std.testing.expect(std.mem.indexOfScalar(u8, cut, 'z') == null);
+}
+
+test "a result that failed is named whatever shape its failure took" {
+    // A call an operator cannot tell from one that worked is a blind spot:
+    // everything these spellings say lives in the conversation, which goes to
+    // the provider and nowhere an operator reads. Each spelling below is one
+    // this module produces, and a result the tools wrote is not one of them.
+    try std.testing.expect(resultFailed("error: missing path"));
+    try std.testing.expect(resultFailed("refused: path 'x' is outside the sandbox writable roots"));
+    // The two shapes the tool module's capture writes a child's status in: beside the
+    // output a failing child produced, and on its own when it printed nothing.
+    // Which one is written depends on whether the child printed anything, and
+    // the second is written for a clean exit too, which is what the case below
+    // that is not a failure exists for.
+    try std.testing.expect(resultFailed("(exit: 7)"));
+    try std.testing.expect(resultFailed("(no output, exited 7)"));
+    try std.testing.expect(resultFailed("(no output, signalled 9)"));
+    try std.testing.expect(resultFailed("(the MCP server marked this result an error)\ntext"));
+
+    // The ordinary results: a tool that found something, one that found
+    // nothing, one whose own answer carries an exit note as data rather than at
+    // the front of the result, and the empty one a tool that ran no bytes.
+    try std.testing.expect(!resultFailed(""));
+    try std.testing.expect(!resultFailed("no matches found"));
+    // A child that ran and printed nothing and exited cleanly is the case the
+    // exit status inside the note has to be read for: the note is written for
+    // it exactly as it is written for a failure.
+    try std.testing.expect(!resultFailed("(no output, exited 0)"));
+    try std.testing.expect(!resultFailed("the exit note is data here:\n(exit: 0)"));
+    try std.testing.expect(!resultFailed("src/main.zig\n"));
 }
 
 // The whole-value form is what every diagnostic quoting a path, a model id or a

@@ -118,7 +118,7 @@ const base_url_flag = "--base-url";
 /// result at the cap also carries the truncation note `toolResult` appends, so
 /// this is a reservation rather than a bound; the buffer still grows when a
 /// result needs more, which is what a control byte in the output does.
-const tool_result_message_bytes = tool_mod.max_tool_output + tool_result_message_scaffolding_bytes;
+const tool_result_message_bytes = chat_mod.max_tool_output + tool_result_message_scaffolding_bytes;
 /// Everything in a tool message that is not the result: the role, the
 /// tool_call_id, the content key and the braces. An id is a provider-assigned
 /// string of no stated width, so this is headroom rather than a bound.
@@ -5510,7 +5510,7 @@ fn streamChatOnce(
                 try arena.print("(the error body could not be read: {s})", .{@errorName(err)});
             const msg = try arena.print("http {d}: {s}\n", .{
                 @backingInt(response.head.status),
-                tool_mod.terminalSafe(arena, err_body),
+                chat_mod.terminalSafe(arena, err_body),
             });
             net.writeErr(io, msg);
             return error.ApiError;
@@ -5645,12 +5645,12 @@ fn streamChatOnce(
         // can report billable generation even when no visible text arrived.
         if (result.streamed == 0 and calls.items.len == 0 and result.total_tokens == 0 and result.reasoning_tokens == 0 and unparsable == 0) {
             net.note(io, arena, "microagent: the provider reported a failure before any content from {s}: {s}\n", .{
-                shown_url, tool_mod.terminalSafe(arena, result.stream_error),
+                shown_url, chat_mod.terminalSafe(arena, result.stream_error),
             });
             return error.StreamRetryable;
         }
         net.note(io, arena, "microagent: the provider reported a failure part way through the completion stream from {s} after {d} byte(s) of content and {d} tool call(s): {s}; what is on stdout is a prefix of what it meant to send, and the turn is not retried\n", .{
-            shown_url, result.content.items.len, calls.items.len, tool_mod.terminalSafe(arena, result.stream_error),
+            shown_url, result.content.items.len, calls.items.len, chat_mod.terminalSafe(arena, result.stream_error),
         });
         return error.StreamError;
     }
@@ -6112,10 +6112,10 @@ fn finishTurn(
                 break :blk2 spelled;
             };
             const outcome_ms: u64 = if (pinned) 0 else session_mod.elapsedMs(io, tool_clock, started_ns);
-            const outcome: ToolOutcome = if (tool_mod.resultFailed(answer)) .failed else .ok;
+            const outcome: ToolOutcome = if (chat_mod.resultFailed(answer)) .failed else .ok;
             result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = outcome_ms }) catch |err| noteRecordDropped(io, arena, err, &record_dropped_said);
             noteToolOutcome(io, arena, call.name, outcome, outcome_ms);
-            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (tool_mod.resultFailed(answer)) .failed else .completed, answer);
+            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (chat_mod.resultFailed(answer)) .failed else .completed, answer);
             break :blk answer;
         };
         // A tool result is capped at `max_tool_output`, so the message holding
@@ -6130,7 +6130,7 @@ fn finishTurn(
         // 64-call response hits: the calls all run, and what a result costs is
         // carried forward to every later turn, so past the ceiling the call
         // keeps its place in the conversation and loses its output.
-        const result_bytes = carriedToolResult(try tool_mod.toolResult(arena, output), &carried, &capped);
+        const result_bytes = carriedToolResult(try chat_mod.toolResult(arena, output), &carried, &capped);
         if (capped and !capped_said) {
             capped_said = true;
             net.note(io, arena, "microagent: this turn's tool results reached the {d} byte ceiling ({d} carried so far); results that do not fit the remaining room are markers, the calls themselves still ran, and the model is told which\n", .{ max_turn_tool_output, carried });
@@ -8034,7 +8034,7 @@ test "a turn's tool results stop at the turn's ceiling and every call still answ
     var carried: usize = 0;
     var capped = false;
     // A full-size result, which is what a `read` of a large file returns.
-    const full = try std.testing.allocator.alloc(u8, tool_mod.max_tool_output);
+    const full = try std.testing.allocator.alloc(u8, chat_mod.max_tool_output);
     defer std.testing.allocator.free(full);
     @memset(full, 'x');
 
@@ -8063,7 +8063,7 @@ test "a turn's tool results stop at the turn's ceiling and every call still answ
     // The calls the ceiling did fit are exactly the ones that fit: every result
     // is a full `max_tool_output`, so the turn carries that many and marks the
     // rest, and a ceiling moved by one result would move this count.
-    try std.testing.expectEqual(max_turn_tool_output / tool_mod.max_tool_output, carried_results);
+    try std.testing.expectEqual(max_turn_tool_output / chat_mod.max_tool_output, carried_results);
     try std.testing.expect(carried <= max_turn_tool_output);
     // A result that still fits the turn's remaining room is carried, so a turn
     // of many small results never meets the ceiling, and the total stays under

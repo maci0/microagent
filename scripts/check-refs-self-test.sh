@@ -50,7 +50,7 @@ run() {
 line_of() { sed -n "\\#$1#{=;q;}" "$repo/$2"; }
 
 alpha_at="$(line_of '^pub fn safeText' src/chat.zig)"
-beta_at="$(line_of '^pub const max_tool_output' src/tool.zig)"
+beta_at="$(line_of '^pub const max_tool_output' src/chat.zig)"
 if [ -z "$alpha_at" ] || [ -z "$beta_at" ]; then
   fail "could not find the symbols this test pins; a rename means these lines need updating"
 fi
@@ -89,7 +89,7 @@ printf '%s' "$out" | grep -q 'no code on it' ||
 # 4. a bare citation on real code is not a finding, so the check above is not
 #    just refusing every bare citation
 cat > "$tmp/ok.md" <<EOF
-A control is enforced at \`src/tool.zig:$beta_at\`, which is a real definition.
+A control is enforced at \`src/chat.zig:$beta_at\`, which is a real definition.
 EOF
 run "$tmp/ok.md"
 test "$status" -eq 0 ||

@@ -14,6 +14,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Changed
+
+- The tool-result cap, its truncation note and failure classification, and
+  the terminal escaping for provider error bodies now live in `chat`, beside
+  the turn types and the other diagnostic escaping they classify and escape,
+  so `mcp` and the agent loop read one result shape from the leaf module
+  instead of reaching into the tool module for it. No behavior change.
+
 ### Added
 
 - Fuzz harnesses, through `std.testing.fuzz`, for two untrusted-input paths

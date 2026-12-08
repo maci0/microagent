@@ -1112,7 +1112,7 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
         else => return arena.print("error: MCP server {s} answered with {s}, not a result object", .{ server_name, @tagName(result) }),
     };
     var buf: std.ArrayList(u8) = .empty;
-    const cap = tool_mod.max_tool_output;
+    const cap = chat.max_tool_output;
     if (object.get("isError")) |flag| {
         if (flag == .bool and flag.bool)
             try buf.appendSlice(arena, "(the MCP server marked this result an error)\n");
@@ -1175,8 +1175,8 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
     }
     if (total == 0) return "(the MCP server returned no text)";
     if (total > cap) {
-        const kept = chat.clamp(buf.items, cap - tool_mod.truncation_note_room);
-        return tool_mod.truncationNote(arena, kept, cap, total);
+        const kept = chat.clamp(buf.items, cap - chat.truncation_note_room);
+        return chat.truncationNote(arena, kept, cap, total);
     }
     return buf.items;
 }
@@ -1203,8 +1203,8 @@ fn cappedJson(arena: std.mem.Allocator, value: std.json.Value, cap: usize) ![]co
     };
     const text = writer.buffered();
     if (total <= cap) return text;
-    const kept = chat.clamp(text, cap - tool_mod.truncation_note_room);
-    return tool_mod.truncationNote(arena, kept, cap, total);
+    const kept = chat.clamp(text, cap - chat.truncation_note_room);
+    return chat.truncationNote(arena, kept, cap, total);
 }
 
 /// A JSON-RPC error value as a line: its message, with the code when there is
@@ -2750,7 +2750,7 @@ test "a tools/call answer is built up to the result cap, not whole" {
     const remote = servers.resolve("mcp__big__echo") orelse return error.TestUnexpectedResult;
 
     const text = try Servers.call(io, run, remote, "{}", net.durationMs(10_000));
-    try std.testing.expect(text.len <= tool_mod.max_tool_output);
+    try std.testing.expect(text.len <= chat.max_tool_output);
     try std.testing.expect(std.mem.indexOf(u8, text, "... [tool output truncated at") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, try scratch.print("of {d} bytes]", .{pad.len})) != null);
     // The run keeps the capped text, not the answer it was cut from.
@@ -3298,7 +3298,7 @@ fn fuzzFrame(_: void, smith: *std.testing.Smith) !void {
     // result with no content at all is one neither path reads.
     if (result.object.get("content") == null and result.object.get("structuredContent") == null) return;
     const text = try resultText(arena, "srv", result);
-    try std.testing.expect(text.len <= tool_mod.max_tool_output);
+    try std.testing.expect(text.len <= chat.max_tool_output);
     // Where the text was cut, the note names the cap the caller clamps with and
     // the size the whole text would have had, and the second is past the first
     // or the cut happened for nothing.
@@ -3359,7 +3359,7 @@ fn fuzzStructuredResult(_: void, smith: *std.testing.Smith) !void {
     };
 
     const text = try resultText(arena, "srv", parsed);
-    try std.testing.expect(text.len <= tool_mod.max_tool_output);
+    try std.testing.expect(text.len <= chat.max_tool_output);
     // A cut on a codepoint boundary, like every other tool result: what the
     // model is handed is text, not half a character of the server's.
     try std.testing.expect(std.unicode.utf8ValidateSlice(text));
@@ -3381,7 +3381,7 @@ fn fuzzStructuredResult(_: void, smith: *std.testing.Smith) !void {
 }
 
 /// Whether `text` carries a truncation note, checked: the note names
-/// `tool_mod.max_tool_output` and a larger whole size, and the text ends
+/// `chat.max_tool_output` and a larger whole size, and the text ends
 /// with `bytes]`.
 fn checkTruncationNote(text: []const u8) error{ TestUnexpectedResult, TestExpectedEqual }!bool {
     const marker = "... [tool output truncated at ";
@@ -3392,7 +3392,7 @@ fn checkTruncationNote(text: []const u8) error{ TestUnexpectedResult, TestExpect
     const after = rest[of_at + " of ".len ..];
     const bytes_at = std.mem.indexOfScalar(u8, after, ' ') orelse return error.TestUnexpectedResult;
     const total = std.fmt.parseInt(u64, after[0..bytes_at], 10) catch return error.TestUnexpectedResult;
-    try std.testing.expectEqual(tool_mod.max_tool_output, cap_at);
+    try std.testing.expectEqual(chat.max_tool_output, cap_at);
     try std.testing.expect(total > cap_at);
     try std.testing.expect(std.mem.endsWith(u8, text, "bytes]"));
     return true;
@@ -3682,13 +3682,13 @@ test "a text result cut at the cap keeps whole characters" {
     // One character wider than the room the cap leaves after the note the
     // result over the cap is given, so the cut lands inside it whichever way
     // the two ends of the cap fall.
-    const filler = chat.repeat((tool_mod.max_tool_output - 1), "a");
+    const filler = chat.repeat((chat.max_tool_output - 1), "a");
     const body = try arena.print(
         \\{{"content":[{{"type":"text","text":"{s}"}}]}}
     , .{filler ++ "\u{65e5}\u{65e5}\u{65e5}"});
 
     const cut = try resultText(arena, "srv", try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}));
-    try std.testing.expect(cut.len <= tool_mod.max_tool_output);
+    try std.testing.expect(cut.len <= chat.max_tool_output);
     try std.testing.expect(std.mem.indexOf(u8, cut, "tool output truncated") != null);
     // The property, spelled directly: what the model is handed is text.
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
@@ -3700,9 +3700,9 @@ test "a text result cut at the cap keeps whole characters" {
     const emoji_arena = emoji_state.allocator();
     const emoji = try emoji_arena.print(
         \\{{"content":[{{"type":"text","text":"{s}"}}]}}
-    , .{chat.repeat((tool_mod.max_tool_output - 2), "b").* ++ "\u{1f600}\u{1f600}"});
+    , .{chat.repeat((chat.max_tool_output - 2), "b").* ++ "\u{1f600}\u{1f600}"});
     const cut_emoji = try resultText(arena, "srv", try std.json.parseFromSliceLeaky(std.json.Value, emoji_arena, emoji, .{}));
-    try std.testing.expect(cut_emoji.len <= tool_mod.max_tool_output);
+    try std.testing.expect(cut_emoji.len <= chat.max_tool_output);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut_emoji));
 }
 
@@ -3723,7 +3723,7 @@ test "a structured result over the cap is cut, marked, and named for its size" {
         \\{{"structuredContent":{{"n":1,"s":"{s}"}}}}
     , .{chat.repeat(1024, "x")});
     const kept = try resultText(arena, "srv", try std.json.parseFromSliceLeaky(std.json.Value, arena, small, .{}));
-    try std.testing.expect(kept.len <= tool_mod.max_tool_output);
+    try std.testing.expect(kept.len <= chat.max_tool_output);
     try std.testing.expect(std.mem.indexOf(u8, kept, "tool output truncated") == null);
     try std.testing.expect(std.mem.indexOf(u8, kept, chat.repeat(1024, "x")) != null);
 
@@ -3734,12 +3734,12 @@ test "a structured result over the cap is cut, marked, and named for its size" {
     const big_arena = big_state.allocator();
     const big = try big_arena.print(
         \\{{"structuredContent":{{"s":"{s}"}}}}
-    , .{chat.repeat((tool_mod.max_tool_output * 40), "y")});
+    , .{chat.repeat((chat.max_tool_output * 40), "y")});
     var output_state = std.heap.ArenaAllocator.init(gpa);
     defer output_state.deinit();
     const cut = try resultText(output_state.allocator(), "srv", try std.json.parseFromSliceLeaky(std.json.Value, big_arena, big, .{}));
-    try std.testing.expect(output_state.queryCapacity() < tool_mod.max_tool_output * 6);
-    try std.testing.expect(cut.len <= tool_mod.max_tool_output);
+    try std.testing.expect(output_state.queryCapacity() < chat.max_tool_output * 6);
+    try std.testing.expect(cut.len <= chat.max_tool_output);
     try std.testing.expect(try checkTruncationNote(cut));
 }
 
