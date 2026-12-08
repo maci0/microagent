@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -185,7 +185,7 @@ help:
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
 	  'fmt-check             what check runs over the same files, without rewriting' \
 	  'check-zig             zig ast-check over every tracked .zig and .zon file, which needs no build' \
-	  'check                 preflight, zig-version, check-unreleased, check-changelog-history, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build' \
+	  'check                 preflight, zig-version, check-unreleased, check-changelog-history, check-changelog-tags, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build' \
 	  'lint                  the version and lock checks, the release inventory, the target names, then shellcheck, ruff and yamllint' \
 	  'lint-shell            shellcheck over every tracked .sh file, and refuse a directive that silences nothing' \
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
@@ -215,6 +215,7 @@ help:
 	  'check-changelog [VERSION=...]  the changelog entry a tag would publish, its shape, and the 0.y policy on it' \
 	  'check-changelog-sections  the five Keep a Changelog headings, once each, in order' \
 	  'check-changelog-history  the 0.y bump policy over every released section, oldest first' \
+	  'check-changelog-tags  every released heading but the newest has its tag, and every tag a heading' \
 	  'check-unreleased      the [Unreleased] entry has the five sections, once each, in order, and a source change has one' \
 	  'check-changelog-sections SECTION=...  the same five-section shape under one named heading' \
 	  'check-changelog-links  every heading has the compare link its version implies' \
@@ -815,6 +816,7 @@ check:
 	$(MAKE) zig-version
 	$(MAKE) check-unreleased
 	$(MAKE) check-changelog-history
+	$(MAKE) check-changelog-tags
 	$(MAKE) check-readme
 	$(MAKE) check-help
 	$(MAKE) check-man
@@ -1137,6 +1139,38 @@ check-changelog-history:
 	for v in $$versions; do \
 	  $(MAKE) --no-print-directory check-changelog VERSION=$$v >/dev/null; \
 	done
+
+# Every released heading but the newest names a tag that exists, and every
+# version tag names a heading. `check-changelog-links` derives its compare
+# targets from the headings alone, so a heading minted with no tag (0.21.0,
+# where build.zig.zon jumped 0.20.0 to 0.22.0) published dead compare links
+# and a release a consumer could never install. The newest heading may be
+# untagged, which is the tree a release is cut from. A shallow checkout
+# carries no tag set to ask, so it is named and skipped rather than failed
+# on an empty list; ci.yml fetches full history for the job that runs this.
+check-changelog-tags:
+	@set -eu; \
+	if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+	   || [ "$$(git rev-parse --is-shallow-repository 2>/dev/null || echo false)" = true ] \
+	   || [ -z "$$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null)" ]; then \
+	  echo "check-changelog-tags: no full tag set in this checkout, skipped"; \
+	  exit 0; \
+	fi; \
+	tmp="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	awk '/^## \[/ { \
+	  name = $$0; sub(/^## \[/, "", name); sub(/\].*/, "", name); \
+	  if (name ~ /^[0-9]+\.[0-9]+\.[0-9]+$$/) print name \
+	}' CHANGELOG.md > "$$tmp/headings"; \
+	git tag --list 'v[0-9]*.[0-9]*.[0-9]*' | sed 's/^v//' > "$$tmp/tags"; \
+	bad=0; \
+	for v in $$(tail -n +2 "$$tmp/headings"); do \
+	  grep -qx "$$v" "$$tmp/tags" || { echo "CHANGELOG.md releases $$v but no tag v$$v exists, so no consumer could install it; fold its entries into the next release or tag it" >&2; bad=1; }; \
+	done; \
+	while IFS= read -r t; do \
+	  grep -qx "$$t" "$$tmp/headings" || { echo "tag v$$t exists but CHANGELOG.md has no [$$t] heading" >&2; bad=1; }; \
+	done < "$$tmp/tags"; \
+	test "$$bad" = 0
 
 # The version the README names in the two places a reader copies or trusts: the
 # install snippet's `v=`, and the Status line's version. build.zig.zon is where

@@ -90,7 +90,7 @@ its targets uses, and `zig fmt` reads only a file's layout.
 `make check` runs these targets in order:
 
 1. `preflight` and `zig-version`.
-2. `check-unreleased`, `check-changelog-history`, `check-readme`, `check-help`, `check-man`.
+2. `check-unreleased`, `check-changelog-history`, `check-changelog-tags`, `check-readme`, `check-help`, `check-man`.
 3. `check-zig`, `fmt-check` and `lint`.
 4. `test`, `test-sanitize`, `check-binary OPT=ReleaseSmall`.
 
@@ -222,6 +222,9 @@ Markdown are exempt, but Markdown under a checked directory, such as
 `integrations/harbor/README.md`, still needs a bullet. For another change with
 no consumer-visible effect, explain the exception in the pull request.
 `make check-changelog-history` applies the bump policy to every released section.
+`make check-changelog-tags` asks every released heading but the newest for
+its tag, and every version tag for its heading, so a heading minted with no
+tag cannot publish a release no consumer could install.
 
 ### Releases
 
@@ -238,6 +241,7 @@ Contributors do not tag or publish. For a release rehearsal:
 ```sh
 make check-changelog              # current version's section and bump policy
 make check-changelog-history      # all released sections
+make check-changelog-tags         # every released heading has its tag
 make check-release TAG=vX.Y.Z     # matching version, notes, links, README; no pending notes
 make release-assets TAG=vX.Y.Z    # four cross-built assets in dist/
 make sbom

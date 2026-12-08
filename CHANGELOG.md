@@ -14,6 +14,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- The changelog no longer lists a `0.21.0` release. No such version was
+  tagged or published: `build.zig.zon` went from `0.20.0` to `0.22.0`, so
+  the allocation and lint changes the phantom heading claimed ship in
+  `0.22.0`, and the compare links now run from `0.20.0` to `0.22.0`.
+  `make check-changelog-tags` now asks every released heading but the
+  newest for its tag, and every version tag for its heading.
+
 ## [0.35.0] - 2026-12-08
 
 ### Changed
@@ -574,8 +583,6 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   It implements initialization, session creation, prompts, streaming message
   and tool-call updates, cancellation, session list/resume/load/delete/close,
   and stdio and HTTP MCP servers supplied by the client.
-
-## [0.21.0] - 2026-11-04
 
 ### Changed
 
@@ -3912,8 +3919,7 @@ First release.
 [0.23.0]: https://github.com/maci0/microagent/compare/v0.22.2...v0.23.0
 [0.22.2]: https://github.com/maci0/microagent/compare/v0.22.1...v0.22.2
 [0.22.1]: https://github.com/maci0/microagent/compare/v0.22.0...v0.22.1
-[0.22.0]: https://github.com/maci0/microagent/compare/v0.21.0...v0.22.0
-[0.21.0]: https://github.com/maci0/microagent/compare/v0.20.0...v0.21.0
+[0.22.0]: https://github.com/maci0/microagent/compare/v0.20.0...v0.22.0
 [0.20.0]: https://github.com/maci0/microagent/compare/v0.19.1...v0.20.0
 [0.19.1]: https://github.com/maci0/microagent/compare/v0.19.0...v0.19.1
 [0.19.0]: https://github.com/maci0/microagent/compare/v0.18.0...v0.19.0

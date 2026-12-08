@@ -62,9 +62,13 @@ jobs:
     # The Intel runner takes about 15 minutes with the sanitizer build.
     timeout-minutes: 25
     steps:
+      # fetch-depth 0: check-changelog-tags asks every released heading for
+      # its tag, which a depth-1 checkout cannot answer. It names the skip
+      # there rather than failing on an empty tag list.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       # The toolchain version is declared once, in build.zig.zon.
       - uses: ./.github/actions/setup-zig
@@ -100,6 +104,12 @@ jobs:
       # only, like the step above.
       - name: every released changelog entry matches its bump
         run: make check-changelog-history
+
+      # check-changelog-links derives compare targets from the headings
+      # alone, so a heading minted with no tag passed it (0.21.0) while
+      # naming a release no consumer could install.
+      - name: every released heading has its tag
+        run: make check-changelog-tags
 
       # A bump that moves build.zig.zon and CHANGELOG.md but leaves the README
       # behind publishes a release whose install snippet still fetches the
