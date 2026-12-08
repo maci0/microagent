@@ -1068,7 +1068,15 @@ def check_claude_cache(binary: Path, root: Path, url: str) -> None:
     args = ["--model", claude, "--reasoning-effort", "high", "--max-turns", "2", "run it"]
     for mode, notes in (
         ("top", ["top-level cache marker"]),
-        ("any", ["top-level cache marker", "system message's cache marker"]),
+        (
+            "any",
+            [
+                "top-level cache marker",
+                "conversation cache marker",
+                "cache marker TTL",
+                "system message's cache marker",
+            ],
+        ),
     ):
         Provider.reset()
         Provider.refuse_cache = mode

@@ -261,7 +261,10 @@ pub fn compactMessagesAt(
         },
     };
 
-    const target = soft_limit / 2;
+    // Compact down to a quarter of the soft limit (100 KB) rather than half,
+    // so the conversation has 3x as much headroom before the next compaction
+    // mutates the prefix and invalidates the provider's KV cache.
+    const target = soft_limit / 4;
     var size = msgs.items.len;
     const wanted = msgs.items.len - target;
     size -= try elideToolResults(arena, array, min_elided_bytes, wanted);

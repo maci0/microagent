@@ -322,12 +322,23 @@ const Options = struct {
     /// it can say what it asked for, and 0 is the one setting under which two
     /// runs of the same conversation and the same model answer alike.
     temperature: ?f64 = null,
-    /// The TTL a Claude request's cache markers ask for (`cacheTtl`); null
+    /// The TTL a Claude/Gemini request's cache markers ask for (`cacheTtl`); null
     /// sends none.
     prompt_cache: ?config_mod.CacheTtl = .@"1h",
     /// Which of the cache markers this request still carries, lowered one step
     /// per HTTP 400 (`shedOptional`).
     cache_markers: Markers = .both,
+    /// Omit the `"ttl"` field from `cache_control` after a 400.
+    cache_ttl_omit: bool = false,
+    /// Deterministic routing key for OpenAI prompt caching, derived from
+    /// model and system prompt.
+    prompt_cache_key: []const u8 = "",
+    openai_cache_off: bool = false,
+    openai_retention_off: bool = false,
+    /// OpenRouter sticky provider routing preferences, shed on 400 if rejected.
+    provider_order: []const []const u8 = &.{},
+    provider_fallbacks: ?bool = null,
+    provider_routing_off: bool = false,
     /// Attempts at a request refused with HTTP 429, and the Fibonacci step of
     /// the waits between them (`retryWaitMs`); config `rate_limit_attempts`
     /// and `rate_limit_backoff_ms`.
@@ -758,6 +769,8 @@ fn runMain(init: std.process.Init) !u8 {
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
     opts.prompt_cache = loaded.prompt_cache;
+    opts.provider_order = loaded.provider_order;
+    opts.provider_fallbacks = loaded.provider_fallbacks;
     opts.rate_limit_attempts = loaded.rate_limit_attempts;
     opts.rate_limit_backoff_ms = loaded.rate_limit_backoff_ms;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
@@ -802,6 +815,7 @@ fn runMain(init: std.process.Init) !u8 {
     // against.
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
     const system_text = try systemText(arena, init.environ_map, cwd, loaded.system_prompt_extra, agents_block, skill_block, opts.disabled_tools);
+    opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, system_text);
     var input_buf: [max_repl_prompt_bytes]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &input_buf);
     const prefix = try bodyPrefix(arena, opts);
@@ -1192,20 +1206,13 @@ test "the repository instructions are followed to the cap, not dropped past it" 
 fn systemText(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, cwd: []const u8, extra: []const u8, agents_block: []const u8, skill_block: []const u8, disabled: std.EnumSet(chat_mod.Tool)) ![]const u8 {
     var text: std.ArrayList(u8) = .empty;
     try text.appendSlice(arena, conversation_mod.system_prompt);
-    try text.appendSlice(arena, "\n\nThe working directory is ");
-    // The prompt is sent to the provider, so a home directory's account name
-    // does not ride along in it: `~` against a home, the whole path outside
-    // one. The model still names the directory; it no longer spells who owns it.
-    const shown_cwd = if (env) |e| net.shownPath(e, arena, cwd) else cwd;
-    var quoted = chat_mod.JsonBuf.init(arena);
-    try chat_mod.writeJsonString(quoted.writer(), shown_cwd);
-    try text.appendSlice(arena, quoted.items());
-    try text.appendSlice(arena, ", and every `bash` call starts there.");
+    // Keep operator-global sections ahead of directory-specific ones (`cwd`
+    // and `AGENTS.md`) so the shared prefix across repositories and worktrees
+    // stays as long as possible for provider KV caching.
     if (extra.len != 0) {
         try text.appendSlice(arena, "\n\n");
         try text.appendSlice(arena, extra);
     }
-    try text.appendSlice(arena, agents_block);
     try text.appendSlice(arena, skill_block);
     if (disabled.count() != 0) {
         try text.appendSlice(arena, "\n\nDisabled tools: ");
@@ -1218,6 +1225,16 @@ fn systemText(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, cw
         }
         try text.appendSlice(arena, ".");
     }
+    try text.appendSlice(arena, "\n\nThe working directory is ");
+    // The prompt is sent to the provider, so a home directory's account name
+    // does not ride along in it: `~` against a home, the whole path outside
+    // one. The model still names the directory; it no longer spells who owns it.
+    const shown_cwd = if (env) |e| net.shownPath(e, arena, cwd) else cwd;
+    var quoted = chat_mod.JsonBuf.init(arena);
+    try chat_mod.writeJsonString(quoted.writer(), shown_cwd);
+    try text.appendSlice(arena, quoted.items());
+    try text.appendSlice(arena, ", and every `bash` call starts there.");
+    try text.appendSlice(arena, agents_block);
     return text.items;
 }
 
@@ -2763,6 +2780,8 @@ const LoadedConfig = struct {
     headers: []const [2][]const u8,
     impersonate: config_mod.Impersonate,
     prompt_cache: ?config_mod.CacheTtl,
+    provider_order: []const []const u8,
+    provider_fallbacks: ?bool,
     rate_limit_attempts: u32,
     rate_limit_backoff_ms: u32,
     /// The skill directories the config file named, or null when it named
@@ -2808,6 +2827,8 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .headers = parsed.headers,
         .impersonate = parsed.impersonate,
         .prompt_cache = parsed.prompt_cache,
+        .provider_order = parsed.provider_order,
+        .provider_fallbacks = parsed.provider_fallbacks,
         .rate_limit_attempts = parsed.rate_limit_attempts,
         .rate_limit_backoff_ms = parsed.rate_limit_backoff_ms,
         .skills = parsed.skills,
@@ -4730,14 +4751,8 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
     // identical to what it was before either feature existed.
     const builtin_tools = if (opts.disabled_tools.count() == 0) tools_json else try builtinToolsJson(arena, opts.disabled_tools);
     const extra = try extraToolsJson(arena, opts);
-    if (extra.len == 0) {
-        try w.writeAll(builtin_tools);
-    } else {
-        try w.writeAll(builtin_tools[0 .. builtin_tools.len - 1]);
-        try w.writeAll(",");
-        try w.writeAll(extra);
-        try w.writeAll("]");
-    }
+    const tool_cache_json = if (cacheTtl(opts)) |ttl| cacheControlJson(ttl, opts.cache_ttl_omit) else null;
+    try writeToolsJson(w, builtin_tools, extra, tool_cache_json);
     try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
     const token_field = if (opts.impersonate == .opencode) "max_completion_tokens" else "max_tokens";
     try w.print(",\"{s}\":{d}", .{ token_field, opts.max_tokens });
@@ -4764,73 +4779,172 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
     // checks one way and the provider reads another. `{d}` spells `0` as `0`,
     // which is a JSON number on every spelling the parser accepts.
     if (opts.temperature) |t| try w.print(",\"temperature\":{d}", .{t});
+    // OpenAI prompt cache routing key and 24h retention for models that honor them.
+    if (sendsOpenAiCache(opts)) {
+        const key = if (opts.prompt_cache_key.len != 0) opts.prompt_cache_key else try derivePromptCacheKey(arena, opts.model, "");
+        try w.writeAll(",\"prompt_cache_key\":");
+        try chat_mod.writeJsonString(w, key);
+        if (sendsOpenAiRetention(opts)) {
+            try w.writeAll(",\"prompt_cache_retention\":\"24h\"");
+        }
+    }
+    // OpenRouter sticky upstream provider routing preferences.
+    if (sendsProviderRouting(opts)) {
+        try w.writeAll(",\"provider\":{");
+        var first_field = true;
+        if (opts.provider_order.len != 0) {
+            try w.writeAll("\"order\":[");
+            for (opts.provider_order, 0..) |name, idx| {
+                if (idx != 0) try w.writeByte(',');
+                try chat_mod.writeJsonString(w, name);
+            }
+            try w.writeByte(']');
+            first_field = false;
+        }
+        if (opts.provider_fallbacks) |allow| {
+            if (!first_field) try w.writeByte(',');
+            try w.print("\"allow_fallbacks\":{}", .{allow});
+        }
+        try w.writeByte('}');
+    }
     // Automatic caching of the growing conversation, for a provider that reads
     // a top-level marker (OpenRouter, or a gateway forwarding it to Anthropic's
     // Messages API).
     if (cacheTtl(opts)) |ttl| if (opts.cache_markers == .both) {
         try w.writeAll(",\"cache_control\":");
-        try w.writeAll(cacheControlJson(ttl));
+        try w.writeAll(cacheControlJson(ttl, opts.cache_ttl_omit));
     };
     try w.writeAll(",\"messages\":");
     return jb.items();
 }
 
+/// Write the `tools` JSON array, optionally attaching a `cache_control`
+/// breakpoint to the last tool object so Anthropic/OpenRouter can cache the
+/// tool definitions independently of `AGENTS.md` / `cwd`.
+fn writeToolsJson(w: *std.Io.Writer, builtin_tools: []const u8, extra: []const u8, cache_control_json: ?[]const u8) !void {
+    if (extra.len == 0) {
+        if (cache_control_json) |cc| {
+            if (std.mem.lastIndexOfScalar(u8, builtin_tools, '}')) |close_brace| {
+                try w.writeAll(builtin_tools[0..close_brace]);
+                try w.writeAll(",\"cache_control\":");
+                try w.writeAll(cc);
+                try w.writeAll(builtin_tools[close_brace..]);
+                return;
+            }
+        }
+        try w.writeAll(builtin_tools);
+        return;
+    }
+    try w.writeAll(builtin_tools[0 .. builtin_tools.len - 1]);
+    try w.writeAll(",");
+    if (cache_control_json) |cc| {
+        if (std.mem.lastIndexOfScalar(u8, extra, '}')) |close_brace| {
+            try w.writeAll(extra[0..close_brace]);
+            try w.writeAll(",\"cache_control\":");
+            try w.writeAll(cc);
+            try w.writeAll(extra[close_brace..]);
+            try w.writeAll("]");
+            return;
+        }
+    }
+    try w.writeAll(extra);
+    try w.writeAll("]");
+}
+
+fn derivePromptCacheKey(arena: std.mem.Allocator, model: []const u8, system_text: []const u8) ![]const u8 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(model);
+    hasher.update("\x00");
+    hasher.update(system_text);
+    return arena.print("microagent-{x:0>16}", .{hasher.final()});
+}
+
 /// The two bytes that close the conversation array and the request object.
 const body_close = "]}";
 
-/// Claude caches nothing without a marker. The TTL is a body field; no header
-/// is needed.
-fn cacheControlJson(ttl: config_mod.CacheTtl) []const u8 {
+/// Claude/Gemini explicit cache marker.
+fn cacheControlJson(ttl: config_mod.CacheTtl, omit_ttl: bool) []const u8 {
+    if (omit_ttl) return "{\"type\":\"ephemeral\"}";
     return switch (ttl) {
         inline else => |t| "{\"type\":\"ephemeral\",\"ttl\":\"" ++ @tagName(t) ++ "\"}",
     };
 }
 
 /// The cache markers a request carries, in the order a 400 sheds them: the
-/// top-level one, then the system message's.
-const Markers = enum { none, system, both };
+/// top-level one, then the sliding last-message one, then the system message's
+/// (and tools').
+const Markers = enum { none, system, sliding, both };
 
 /// The TTL this request's cache markers carry, or null for none: `prompt_cache`
-/// is off, a 400 shed both markers, or the model is not Claude.
+/// is off, a 400 shed both markers, or the model is not Claude/Gemini.
 fn cacheTtl(opts: Options) ?config_mod.CacheTtl {
-    if (!namesClaude(opts.model) or opts.cache_markers == .none) return null;
+    if (!namesCacheControlModel(opts.model) or opts.cache_markers == .none) return null;
     return opts.prompt_cache;
 }
 
 /// Whether a segment of `model`, split at `/`, `.` and `:`, starts with
-/// `claude`: `claude-sonnet-5.5`, `anthropic/claude-…`, `bedrock/anthropic.claude-…`
-/// and `vertex_ai/claude-…` do, and a fine-tune named `Qwen3-8B-Claude-Distill`,
-/// served by a template that wants string content, does not.
-fn namesClaude(model: []const u8) bool {
+/// `claude` or `gemini`.
+fn namesCacheControlModel(model: []const u8) bool {
     var segments = std.mem.tokenizeAny(u8, model, "/.:");
     while (segments.next()) |segment| {
-        if (std.ascii.startsWithIgnoreCase(segment, "claude")) return true;
+        if (std.ascii.startsWithIgnoreCase(segment, "claude") or
+            std.ascii.startsWithIgnoreCase(segment, "gemini")) return true;
     }
     return false;
 }
 
-/// The system message's content as a one-element text array with a cache
-/// marker, the only placement every gateway reads (LiteLLM documents no
-/// other). The marker covers the tools and the system prompt, which no turn
-/// changes. Written at send time, so the stored conversation and every other
-/// model's requests stay string-content.
-const cached_system_open = "[{\"type\":\"text\",\"text\":\"";
-fn cachedSystemClose(ttl: config_mod.CacheTtl) []const u8 {
-    return switch (ttl) {
-        inline else => |t| "\",\"cache_control\":" ++ comptime cacheControlJson(t) ++ "}]",
-    };
+fn namesOpenAiCache(model: []const u8) bool {
+    var segments = std.mem.tokenizeAny(u8, model, "/.:");
+    while (segments.next()) |segment| {
+        if (std.ascii.startsWithIgnoreCase(segment, "gpt-4o") or
+            std.ascii.startsWithIgnoreCase(segment, "gpt-4.1") or
+            std.ascii.startsWithIgnoreCase(segment, "gpt-5") or
+            std.ascii.startsWithIgnoreCase(segment, "o1") or
+            std.ascii.startsWithIgnoreCase(segment, "o3") or
+            std.ascii.startsWithIgnoreCase(segment, "o4")) return true;
+    }
+    return false;
 }
-/// The bytes the rewrite adds: each piece replaces one quote. Every TTL is
-/// spelled in two characters, so the count is one constant.
-const cached_system_extra = blk: {
-    const close_len = cachedSystemClose(.@"1h").len;
-    for (std.enums.values(config_mod.CacheTtl)) |ttl| std.debug.assert(cachedSystemClose(ttl).len == close_len);
-    break :blk cached_system_open.len - 1 + close_len - 1;
-};
+
+fn supports24hRetention(model: []const u8) bool {
+    var segments = std.mem.tokenizeAny(u8, model, "/.:");
+    while (segments.next()) |segment| {
+        if (std.ascii.startsWithIgnoreCase(segment, "gpt-4.1") or
+            std.ascii.startsWithIgnoreCase(segment, "gpt-5") or
+            std.ascii.startsWithIgnoreCase(segment, "o3") or
+            std.ascii.startsWithIgnoreCase(segment, "o4")) return true;
+    }
+    return false;
+}
+
+fn sendsOpenAiCache(opts: Options) bool {
+    return opts.prompt_cache != null and !opts.openai_cache_off and namesOpenAiCache(opts.model);
+}
+
+fn sendsOpenAiRetention(opts: Options) bool {
+    return sendsOpenAiCache(opts) and opts.prompt_cache == .@"1h" and !opts.openai_retention_off and supports24hRetention(opts.model);
+}
+
+fn sendsProviderRouting(opts: Options) bool {
+    return !opts.provider_routing_off and (opts.provider_order.len != 0 or opts.provider_fallbacks != null);
+}
+
+/// The system message's content as a text array with a cache marker, split at
+/// `\n\nThe working directory is ` when present so operator-global sections
+/// cache across repositories and worktrees.
+const cached_system_open = "[{\"type\":\"text\",\"text\":\"";
+const cached_system_mid_head = "\",\"cache_control\":";
+const cached_system_mid_tail = "},{\"type\":\"text\",\"text\":\"";
+const cached_system_local_close = "\"}]";
+const system_cwd_marker = "\\n\\nThe working directory is ";
+const cached_system_extra = cached_system_open.len - 1 + cached_system_mid_head.len +
+    "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}".len + cached_system_mid_tail.len +
+    cached_system_local_close.len - 1;
 
 /// The escaped text of the opening system message, `msgs[start..end]`, or null
 /// when the conversation does not open with one.
-const SystemSpan = struct { start: usize, end: usize };
+const SystemSpan = struct { start: usize, end: usize, split: ?usize };
+const MsgSpan = struct { start: usize, end: usize };
 
 fn systemContentSpan(msgs: []const u8) ?SystemSpan {
     const head = "[{\"role\":\"system\",\"content\":\"";
@@ -4838,63 +4952,152 @@ fn systemContentSpan(msgs: []const u8) ?SystemSpan {
     var i = head.len;
     while (i < msgs.len) : (i += 1) switch (msgs[i]) {
         '\\' => i += 1,
-        '"' => return .{ .start = head.len, .end = i },
+        '"' => {
+            const split = if (std.mem.indexOf(u8, msgs[head.len..i], system_cwd_marker)) |rel|
+                if (rel > 0) head.len + rel else null
+            else
+                null;
+            return .{ .start = head.len, .end = i, .split = split };
+        },
         else => {},
     };
     return null;
 }
 
-/// The conversation as sent: `msgs` itself, or with the system message's
-/// content rewritten by `cached_system_open`/`cachedSystemClose`.
+/// The escaped text of the trailing `user` or `tool` message's `"content"`,
+/// for a sliding `cache_control` breakpoint when top-level caching is not
+/// active (e.g. Bedrock/Vertex/LiteLLM).
+fn lastContentSpan(msgs: []const u8, min_start: usize) ?MsgSpan {
+    if (msgs.len < 2 or msgs[msgs.len - 1] != '}' or msgs[msgs.len - 2] != '"') return null;
+    const end = msgs.len - 2;
+    var i = end;
+    while (i > min_start) {
+        i -= 1;
+        if (msgs[i] != '"') continue;
+        // Count preceding backslashes to distinguish an unescaped quote.
+        var bs: usize = 0;
+        var j = i;
+        while (j > min_start and msgs[j - 1] == '\\') : (j -= 1) bs += 1;
+        if (bs % 2 == 1) continue;
+        const key_prefix = ",\"content\":";
+        if (i < min_start + key_prefix.len) return null;
+        if (!std.mem.eql(u8, msgs[i - key_prefix.len .. i], key_prefix)) return null;
+        // Ensure this message is `user` or `tool` (not `assistant`).
+        const obj_start = std.mem.lastIndexOfScalar(u8, msgs[0 .. i - key_prefix.len], '{') orelse return null;
+        const obj_head = msgs[obj_start .. i - key_prefix.len];
+        if (std.mem.indexOf(u8, obj_head, "\"role\":\"user\"") == null and
+            std.mem.indexOf(u8, obj_head, "\"role\":\"tool\"") == null) return null;
+        return .{ .start = i + 1, .end = end };
+    }
+    return null;
+}
+
+/// The conversation as sent: `msgs` itself, or with the system message (and
+/// optionally the trailing user/tool message) rewritten into content-part
+/// arrays carrying `cache_control`.
 const WireMessages = struct {
     msgs: []const u8,
     span: ?SystemSpan,
-    close: []const u8,
+    last: ?MsgSpan,
+    cc: []const u8,
 
-    fn init(msgs: []const u8, ttl: ?config_mod.CacheTtl) WireMessages {
-        const t = ttl orelse return .{ .msgs = msgs, .span = null, .close = "" };
-        return .{ .msgs = msgs, .span = systemContentSpan(msgs), .close = cachedSystemClose(t) };
+    fn init(msgs: []const u8, ttl: ?config_mod.CacheTtl, omit_ttl: bool, sliding: bool) WireMessages {
+        const t = ttl orelse return .{ .msgs = msgs, .span = null, .last = null, .cc = "" };
+        const span = systemContentSpan(msgs);
+        const min_start = if (span) |s| s.end + 1 else 0;
+        const last = if (sliding) lastContentSpan(msgs, min_start) else null;
+        return .{ .msgs = msgs, .span = span, .last = last, .cc = cacheControlJson(t, omit_ttl) };
     }
 
     fn len(self: WireMessages) usize {
-        return self.msgs.len + if (self.span != null) cached_system_extra else 0;
+        var total = self.msgs.len;
+        if (self.span) |s| {
+            total += if (s.split != null)
+                cached_system_open.len + cached_system_mid_head.len + self.cc.len + cached_system_mid_tail.len + cached_system_local_close.len - 2
+            else
+                cached_system_open.len + cached_system_mid_head.len + self.cc.len + "}]".len - 2;
+        }
+        if (self.last != null) {
+            total += cached_system_open.len + cached_system_mid_head.len + self.cc.len + "}]".len - 2;
+        }
+        return total;
     }
 
     fn write(self: WireMessages, w: *std.Io.Writer) !void {
-        const s = self.span orelse return w.writeAll(self.msgs);
-        try w.writeAll(self.msgs[0 .. s.start - 1]);
-        try w.writeAll(cached_system_open);
-        try w.writeAll(self.msgs[s.start..s.end]);
-        try w.writeAll(self.close);
-        try w.writeAll(self.msgs[s.end + 1 ..]);
+        var cursor: usize = 0;
+        if (self.span) |s| {
+            try w.writeAll(self.msgs[cursor .. s.start - 1]);
+            try w.writeAll(cached_system_open);
+            if (s.split) |split| {
+                try w.writeAll(self.msgs[s.start..split]);
+                try w.writeAll(cached_system_mid_head);
+                try w.writeAll(self.cc);
+                try w.writeAll(cached_system_mid_tail);
+                try w.writeAll(self.msgs[split..s.end]);
+                try w.writeAll(cached_system_local_close);
+            } else {
+                try w.writeAll(self.msgs[s.start..s.end]);
+                try w.writeAll(cached_system_mid_head);
+                try w.writeAll(self.cc);
+                try w.writeAll("}]");
+            }
+            cursor = s.end + 1;
+        }
+        if (self.last) |l| {
+            try w.writeAll(self.msgs[cursor .. l.start - 1]);
+            try w.writeAll(cached_system_open);
+            try w.writeAll(self.msgs[l.start..l.end]);
+            try w.writeAll(cached_system_mid_head);
+            try w.writeAll(self.cc);
+            try w.writeAll("}]");
+            cursor = l.end + 1;
+        }
+        try w.writeAll(self.msgs[cursor..]);
     }
 };
 
 /// The request to send after an HTTP 400, one step per 400, or null when the
 /// request carries nothing a provider may refuse without the request being
-/// wrong. The cache markers go first, the top-level one before the system
-/// message's: the operator did not ask for them, and a gateway may refuse a
-/// marker, its placement or its TTL. `reasoning` and `temperature`, the
-/// operator's own settings, go only when the request without markers is
-/// refused too. Any of these beats failing a run whose task the model never saw.
+/// wrong.
 const Shed = struct { opts: Options, fields: []const u8 };
 
 fn shedOptional(opts: Options) ?Shed {
     var next = opts;
     if (cacheTtl(opts) != null) {
-        next.cache_markers = if (opts.cache_markers == .both) .system else .none;
-        return .{ .opts = next, .fields = if (opts.cache_markers == .both) "the top-level cache marker" else "the system message's cache marker" };
+        if (opts.cache_markers == .both) {
+            next.cache_markers = .sliding;
+            return .{ .opts = next, .fields = "the top-level cache marker" };
+        }
+        if (opts.cache_markers == .sliding) {
+            next.cache_markers = .system;
+            return .{ .opts = next, .fields = "the conversation cache marker" };
+        }
+        if (!opts.cache_ttl_omit) {
+            next.cache_ttl_omit = true;
+            return .{ .opts = next, .fields = "the cache marker TTL" };
+        }
+        next.cache_markers = .none;
+        return .{ .opts = next, .fields = "the system message's cache marker" };
+    }
+    if (sendsOpenAiRetention(opts)) {
+        next.openai_retention_off = true;
+        return .{ .opts = next, .fields = "the prompt cache retention" };
+    }
+    if (sendsOpenAiCache(opts)) {
+        next.openai_cache_off = true;
+        return .{ .opts = next, .fields = "the prompt cache key" };
     }
     if (sendsOptionalFields(opts)) {
         next.reasoning_effort = null;
         next.temperature = null;
+        next.provider_routing_off = true;
         return .{ .opts = next, .fields = "the optional request fields" };
     }
     return null;
 }
 
 fn sendsOptionalFields(opts: Options) bool {
-    return opts.reasoning_effort != null or opts.temperature != null;
+    return opts.reasoning_effort != null or opts.temperature != null or sendsProviderRouting(opts);
 }
 
 /// What a provider has refused so far: the markers it accepts and whether it
@@ -4902,15 +5105,22 @@ fn sendsOptionalFields(opts: Options) bool {
 /// a 400 (`note`), so later requests skip what is known to fail.
 const Refused = struct {
     markers: Markers = .both,
+    omit_ttl: bool = false,
+    openai_cache_off: bool = false,
+    openai_retention_off: bool = false,
     fields: bool = false,
 
     /// `opts` without what this provider is known to refuse.
     fn apply(self: Refused, opts: Options) Options {
         var next = opts;
         next.cache_markers = @fromBackingInt(@intCast(@min(@backingInt(opts.cache_markers), @backingInt(self.markers))));
+        if (self.omit_ttl) next.cache_ttl_omit = true;
+        if (self.openai_cache_off) next.openai_cache_off = true;
+        if (self.openai_retention_off) next.openai_retention_off = true;
         if (self.fields) {
             next.reasoning_effort = null;
             next.temperature = null;
+            next.provider_routing_off = true;
         }
         return next;
     }
@@ -4924,6 +5134,10 @@ const Refused = struct {
             self.fields = true;
         } else if (cacheTtl(first) != null) {
             self.markers = sent.cache_markers;
+            if (sent.cache_ttl_omit) self.omit_ttl = true;
+        } else if (sendsOpenAiCache(first)) {
+            if (sent.openai_cache_off) self.openai_cache_off = true;
+            if (sent.openai_retention_off) self.openai_retention_off = true;
         }
     }
 };
@@ -4934,7 +5148,7 @@ const Refused = struct {
 /// same three parts the stream sends, in the same order.
 fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u8 {
     const prefix = try bodyPrefix(arena, opts);
-    const wire = WireMessages.init(messages, cacheTtl(opts));
+    const wire = WireMessages.init(messages, cacheTtl(opts), opts.cache_ttl_omit, opts.cache_markers == .sliding);
     const body = try arena.alloc(u8, prefix.len + wire.len() + body_close.len);
     var w: std.Io.Writer = .fixed(body);
     try w.writeAll(prefix);
@@ -5395,7 +5609,7 @@ fn streamChatOnce(
     // Set when a 400 lowered this request; a 200 after that records what it
     // proves for the rest of the run.
     var shed_any = false;
-    var wire = WireMessages.init(msgs, cacheTtl(req_opts));
+    var wire = WireMessages.init(msgs, cacheTtl(req_opts), req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
     // One buffer for the request writer to run through: the body itself is
     // written straight from the prefix and the conversation, so this only ever
     // holds a flush's worth.
@@ -5466,7 +5680,7 @@ fn streamChatOnce(
                 req_opts = shed.opts;
                 shed_any = true;
                 prefix_now = try bodyPrefix(arena, req_opts);
-                wire = WireMessages.init(msgs, cacheTtl(req_opts));
+                wire = WireMessages.init(msgs, cacheTtl(req_opts), req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
                 net.note(io, arena, "microagent: {s} answered HTTP 400; retrying without {s}\n", .{ shown_url, shed.fields });
                 continue;
             };
@@ -7679,19 +7893,41 @@ test "a Claude request caches the system message and the conversation for an hou
     const plain = try buildBody(arena, .{ .model = "gpt-5" }, msgs.items);
     try std.testing.expect(std.mem.indexOf(u8, plain, "cache_control") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, msgs.items) != null);
-    // `prompt_cache` sets the TTL of both markers, and off sends neither.
+    // `prompt_cache` sets the TTL of all markers (tools, system, top-level), and off sends none.
     const five = try buildBody(arena, .{ .model = "claude-haiku-5-5", .prompt_cache = .@"5m" }, msgs.items);
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, five, "\"ttl\":\"5m\""));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, five, "\"ttl\":\"5m\""));
     try std.testing.expectEqual((try buildBody(arena, .{ .model = "claude-haiku-5-5" }, msgs.items)).len, five.len);
     const off = try buildBody(arena, .{ .model = "claude-haiku-5-5", .prompt_cache = null }, msgs.items);
     try std.testing.expect(std.mem.indexOf(u8, off, "cache_control") == null);
-    for ([_][]const u8{ "claude-sonnet-5-5", "anthropic/claude-opus-5.5", "bedrock/us.anthropic.claude-haiku-4-5-v1:0", "vertex_ai/Claude-3" }) |model|
-        try std.testing.expect(namesClaude(model));
+    for ([_][]const u8{
+        "claude-sonnet-5-5",
+        "anthropic/claude-opus-5.5",
+        "bedrock/us.anthropic.claude-haiku-4-5-v1:0",
+        "vertex_ai/Claude-3",
+        "google/gemini-2.5-pro",
+        "gemini-3-flash",
+    }) |model|
+        try std.testing.expect(namesCacheControlModel(model));
     for ([_][]const u8{ "Qwen3-8B-Claude-4.5-Opus-Distill", "gpt-5", "" }) |model|
-        try std.testing.expect(!namesClaude(model));
-    // A conversation without an opening system message gets only the top-level marker.
+        try std.testing.expect(!namesCacheControlModel(model));
+    // A conversation without an opening system message gets the tools and top-level markers.
     const no_system = try buildBody(arena, .{ .model = "claude-haiku-5-5" }, "[{\"role\":\"user\",\"content\":\"hi\"}");
     try std.testing.expect(std.mem.endsWith(u8, no_system, ",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"));
+
+    // A system message carrying the cwd marker splits into two text parts with cache_control on the global prefix.
+    const split_msgs = "[{\"role\":\"system\",\"content\":\"global\\n\\nThe working directory is \\\"/work\\\", and every `bash` call starts there.\"},{\"role\":\"user\",\"content\":\"hi\"}";
+    const split_body = try buildBody(arena, .{ .model = "claude-haiku-5-5" }, split_msgs);
+    try std.testing.expect(std.mem.indexOf(u8, split_body, "\"text\":\"global\",\"cache_control\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, split_body, "},{\"type\":\"text\",\"text\":\"\\n\\nThe working directory is") != null);
+
+    // OpenAI models emit prompt_cache_key and 24h retention when enabled.
+    const oai = try buildBody(arena, .{ .model = "gpt-5", .prompt_cache_key = "microagent-test" }, msgs.items);
+    try std.testing.expect(std.mem.indexOf(u8, oai, "\"prompt_cache_key\":\"microagent-test\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, oai, "\"prompt_cache_retention\":\"24h\"") != null);
+
+    // OpenRouter provider routing preferences are emitted when configured.
+    const routed = try buildBody(arena, .{ .model = "anthropic/claude-sonnet-4", .provider_order = &.{"Anthropic"}, .provider_fallbacks = false }, msgs.items);
+    try std.testing.expect(std.mem.indexOf(u8, routed, "\"provider\":{\"order\":[\"Anthropic\"],\"allow_fallbacks\":false}") != null);
 }
 
 // The routing half: a `skill` call reaches the run's set rather than the tool
@@ -7991,13 +8227,18 @@ test "a later invocation sends the same cacheable prefix" {
     // and the lead-in of the directory line, so a run that starts somewhere
     // else still matches the prompt and, because the schema is written ahead of
     // `messages`, the whole tool schema with it.
-    const here = try systemText(gpa, null, "/one/tree", "", "", "", .empty);
-    const there = try systemText(gpa, null, "/two/tree", "", "", "", .empty);
+    const here = try systemText(gpa, null, "/one/tree", "be brief", "", "\n\nSkills: x", .empty);
+    const there = try systemText(gpa, null, "/two/tree", "be brief", "", "\n\nSkills: x", .empty);
     try std.testing.expect(std.mem.startsWith(u8, here, conversation_mod.system_prompt));
     var shared: usize = 0;
     while (shared < here.len and shared < there.len and here[shared] == there[shared]) : (shared += 1) {}
-    // The opening quote and slash are shared; the directory names differ.
-    try std.testing.expectEqual(conversation_mod.system_prompt.len + "\n\nThe working directory is ".len + 2, shared);
+    // Static operator sections (`system_prompt_extra` and `Skills`) precede
+    // the directory line, so only the directory name and trailing `AGENTS.md`
+    // differ across directories.
+    try std.testing.expectEqual(
+        conversation_mod.system_prompt.len + "\n\nbe brief".len + "\n\nSkills: x".len + "\n\nThe working directory is ".len + 2,
+        shared,
+    );
 }
 
 // A line of the stream that never ends is the one shape the response ceiling
@@ -8640,17 +8881,29 @@ test "a 400 sheds the cache markers before the operator's own fields" {
     const msgs = "[{\"role\":\"system\",\"content\":\"s\"},{\"role\":\"user\",\"content\":\"hi\"}";
 
     const asked: Options = .{ .model = "claude-haiku-5-5", .reasoning_effort = "high", .temperature = 0 };
-    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, try buildBody(gpa, asked, msgs), "cache_control"));
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, try buildBody(gpa, asked, msgs), "cache_control"));
 
-    // First the top-level marker: the system message keeps its own.
+    // First the top-level marker: tools, system, and sliding last-message keep theirs.
     const top = shedOptional(asked).?;
     try std.testing.expectEqualStrings("the top-level cache marker", top.fields);
     const top_body = try buildBody(gpa, top.opts, msgs);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, top_body, "cache_control"));
-    try std.testing.expect(std.mem.indexOf(u8, top_body, "cache_control").? > std.mem.indexOf(u8, top_body, "\"messages\":").?);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, top_body, "cache_control"));
 
-    // Then the system message's, still with the operator's fields.
-    const system = shedOptional(top.opts).?;
+    // Next the sliding conversation marker is shed.
+    const slide = shedOptional(top.opts).?;
+    try std.testing.expectEqualStrings("the conversation cache marker", slide.fields);
+    const slide_body = try buildBody(gpa, slide.opts, msgs);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, slide_body, "cache_control"));
+
+    // Next the TTL field is omitted while keeping tools and system markers.
+    const no_ttl = shedOptional(slide.opts).?;
+    try std.testing.expectEqualStrings("the cache marker TTL", no_ttl.fields);
+    const no_ttl_body = try buildBody(gpa, no_ttl.opts, msgs);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, no_ttl_body, "cache_control"));
+    try std.testing.expect(std.mem.indexOf(u8, no_ttl_body, "\"ttl\"") == null);
+
+    // Then the remaining markers, still with the operator's fields.
+    const system = shedOptional(no_ttl.opts).?;
     try std.testing.expectEqualStrings("high", system.opts.reasoning_effort.?);
     try std.testing.expectEqual(@as(?f64, 0), system.opts.temperature);
     const body = try buildBody(gpa, system.opts, msgs);
@@ -8665,14 +8918,18 @@ test "a 400 sheds the cache markers before the operator's own fields" {
 test "a success after a 400 records only what it proves the provider refused" {
     const asked: Options = .{ .model = "claude-haiku-5-5", .reasoning_effort = "high" };
     const top = shedOptional(asked).?.opts;
-    const none = shedOptional(top).?.opts;
+    const slide = shedOptional(top).?.opts;
+    const no_ttl = shedOptional(slide).?.opts;
+    const none = shedOptional(no_ttl).?.opts;
     const bare = shedOptional(none).?.opts;
 
     // Markers shed alone: the markers the provider took are recorded.
     var refused: Refused = .{};
     refused.note(asked, top);
+    try std.testing.expectEqual(Markers.sliding, refused.markers);
+    refused.note(top, slide);
     try std.testing.expectEqual(Markers.system, refused.markers);
-    refused.note(top, none);
+    refused.note(slide, none);
     try std.testing.expectEqual(Markers.none, refused.markers);
     try std.testing.expect(!refused.fields);
     try std.testing.expect(cacheTtl(refused.apply(asked)) == null);
@@ -8687,10 +8944,13 @@ test "a success after a 400 records only what it proves the provider refused" {
     const next = refused.apply(asked);
     try std.testing.expect(next.reasoning_effort == null and cacheTtl(next) != null and next.cache_markers == .both);
 
-    // Another model sheds only fields.
+    // OpenAI model sheds retention, then key, then optional fields.
     refused = .{};
     const plain: Options = .{ .model = "gpt-5", .temperature = 0 };
-    refused.note(plain, shedOptional(plain).?.opts);
+    const no_ret = shedOptional(plain).?.opts;
+    const no_key = shedOptional(no_ret).?.opts;
+    const no_fields = shedOptional(no_key).?.opts;
+    refused.note(plain, no_fields);
     try std.testing.expect(refused.fields and refused.markers == .both);
 }
 
@@ -9649,6 +9909,8 @@ test "a named config that cannot be read stops the run, a read one does not" {
         .headers = &.{},
         .impersonate = .none,
         .prompt_cache = null,
+        .provider_order = &.{},
+        .provider_fallbacks = null,
         .rate_limit_attempts = 0,
         .rate_limit_backoff_ms = 0,
         .skills = null,
@@ -10048,13 +10310,13 @@ test "the repository instructions ride between the addendum and the skills" {
     const paths = [_][]const u8{"AGENTS.md"};
     const block = try agentsBlock(io, arena, tmp.dir, &paths);
     const text = try systemText(arena, null, "/work/tree", "be brief", block, "\n\nSkills: x", .empty);
-    // The directory the run starts in is the first thing after the built-in
-    // prompt, ahead of the addendum: a model that reads a path it invented
-    // keeps it for the rest of the run.
-    try std.testing.expect(std.mem.startsWith(u8, text, conversation_mod.system_prompt ++ "\n\nThe working directory is \"/work/tree\""));
-    try std.testing.expect(std.mem.indexOf(u8, text, "/work/tree").? < std.mem.indexOf(u8, text, "be brief").?);
-    try std.testing.expect(std.mem.indexOf(u8, text, "be brief").? < std.mem.indexOf(u8, text, "run the tests").?);
-    try std.testing.expect(std.mem.indexOf(u8, text, "run the tests").? < std.mem.indexOf(u8, text, "Skills: x").?);
+    // Operator-global sections (`system_prompt_extra` and `Skills`) precede
+    // directory-specific ones (`cwd` and `AGENTS.md`) so the shared prefix
+    // across repositories stays as long as possible.
+    try std.testing.expect(std.mem.startsWith(u8, text, conversation_mod.system_prompt ++ "\n\nbe brief"));
+    try std.testing.expect(std.mem.indexOf(u8, text, "be brief").? < std.mem.indexOf(u8, text, "Skills: x").?);
+    try std.testing.expect(std.mem.indexOf(u8, text, "Skills: x").? < std.mem.indexOf(u8, text, "/work/tree").?);
+    try std.testing.expect(std.mem.indexOf(u8, text, "/work/tree").? < std.mem.indexOf(u8, text, "run the tests").?);
 }
 
 // The block is repository text carried in the system role with authority to
@@ -11250,15 +11512,15 @@ test "the system prompt names the tools that are off, and only then" {
     off.insert(.ast);
     const text = try systemText(arena, null, "/work/tree", "", "", "", off);
     try std.testing.expect(std.mem.startsWith(u8, text, conversation_mod.system_prompt));
-    try std.testing.expectEqualStrings("\n\nDisabled tools: ast, git.", text[text.len - "\n\nDisabled tools: ast, git.".len ..]);
+    try std.testing.expect(std.mem.indexOf(u8, text, "\n\nDisabled tools: ast, git.") != null);
 
-    // The addendum follows the directory line after a blank line, and it and
-    // the skills keep their place ahead of the disabled-tools line.
+    // Operator-global sections (`system_prompt_extra`, skills, disabled tools)
+    // precede the directory line.
     const extended = try systemText(arena, null, "/work/tree", "be brief", "", "\n\nSkills: x", off);
-    try std.testing.expect(std.mem.startsWith(u8, extended, conversation_mod.system_prompt ++ "\n\nThe working directory is \"/work/tree\""));
-    try std.testing.expect(std.mem.indexOf(u8, extended, "/work/tree").? < std.mem.indexOf(u8, extended, "be brief").?);
+    try std.testing.expect(std.mem.startsWith(u8, extended, conversation_mod.system_prompt ++ "\n\nbe brief"));
     try std.testing.expect(std.mem.indexOf(u8, extended, "be brief").? < std.mem.indexOf(u8, extended, "Skills: x").?);
-    try std.testing.expect(std.mem.endsWith(u8, extended, "\n\nDisabled tools: ast, git."));
+    try std.testing.expect(std.mem.indexOf(u8, extended, "Skills: x").? < std.mem.indexOf(u8, extended, "Disabled tools: ast, git.").?);
+    try std.testing.expect(std.mem.indexOf(u8, extended, "Disabled tools: ast, git.").? < std.mem.indexOf(u8, extended, "/work/tree").?);
 }
 
 // The reason a run does not start is decided from the parsed file, before any
@@ -12476,6 +12738,8 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
     opts.prompt_cache = loaded.prompt_cache;
+    opts.provider_order = loaded.provider_order;
+    opts.provider_fallbacks = loaded.provider_fallbacks;
     opts.rate_limit_attempts = loaded.rate_limit_attempts;
     opts.rate_limit_backoff_ms = loaded.rate_limit_backoff_ms;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
@@ -13267,7 +13531,13 @@ fn sessionServers(arena: std.mem.Allocator, config: []const mcp_mod.Entry, clien
         for (client) |named| if (std.mem.eql(u8, entry.name, named.name)) continue :outer;
         try out.append(arena, entry);
     }
+    const config_kept = out.items.len;
     try out.appendSlice(arena, client);
+    std.mem.sort(mcp_mod.Entry, out.items[config_kept..], {}, struct {
+        fn lessThan(_: void, a: mcp_mod.Entry, b: mcp_mod.Entry) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
     return out.items;
 }
 
@@ -13400,6 +13670,7 @@ fn acpStartSession(
     // of sessions that exist.
     errdefer opts.mcp.shutdown(io);
 
+    opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, system_text);
     session.id = id;
     session.cwd = cwd;
     session.roots = roots;

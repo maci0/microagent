@@ -14,6 +14,31 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.37.0] - 2026-12-08
+
+### Changed
+
+- `systemText` now places operator-global sections (`system_prompt_extra`,
+  `SKILLS`, disabled tools) ahead of directory-specific ones (`cwd` and
+  `AGENTS.md`), and MCP `readTools` sorts each server's tools by `exposed`
+  name, extending the shared KV-cache prefix across directories and runs.
+- Explicit `cache_control` markers now also attach to the last `tools` entry,
+  split the `system` message at the `cwd` boundary so the global prefix
+  caches independently of `cwd`/`AGENTS.md`, apply to Gemini models as well
+  as Claude, place a sliding `cache_control` breakpoint on the trailing
+  `user`/`tool` message when top-level `cache_control` is shed, and fall
+  back to omitting `"ttl"` on HTTP 400 before dropping markers.
+- ACP `sessionServers` sorts client-supplied MCP servers by name for
+  deterministic `tools` prefix ordering.
+- OpenAI models (`gpt-4o`, `gpt-4.1`, `gpt-5`, `o1`, `o3`, `o4`) now send a
+  deterministic `prompt_cache_key` (and `prompt_cache_retention: "24h"` on
+  `gpt-4.1`/`gpt-5`/`o3`/`o4` when `prompt_cache = "1h"`), shedding on 400.
+- `provider_order` and `provider_fallbacks` config keys emit OpenRouter
+  `provider` routing preferences for sticky upstream KV-cache routing.
+- `compactMessagesAt` compacts to a quarter of `conversation_soft_limit`
+  (100 KB) instead of half (200 KB), reducing how often compaction
+  invalidates the cached suffix.
+
 ## [0.36.0] - 2026-12-08
 
 ### Added
@@ -4053,7 +4078,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.36.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.37.0...HEAD
+[0.37.0]: https://github.com/maci0/microagent/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/maci0/microagent/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/maci0/microagent/compare/v0.34.1...v0.35.0
 [0.34.1]: https://github.com/maci0/microagent/compare/v0.34.0...v0.34.1

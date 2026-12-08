@@ -301,8 +301,12 @@ pub const Config = struct {
     /// order written. Never one in `reserved_provider_headers`.
     headers: []const [2][]const u8 = &.{},
     impersonate: Impersonate = .none,
-    /// The TTL of the cache markers on a Claude request; null (`"off"`) sends none.
+    /// The TTL of the cache markers on a Claude/Gemini request; null (`"off"`) sends none.
     prompt_cache: ?CacheTtl = .@"1h",
+    /// Optional OpenRouter provider routing order and fallback toggle, for sticky
+    /// upstream KV-cache routing across turns.
+    provider_order: []const []const u8 = &.{},
+    provider_fallbacks: ?bool = null,
     /// Attempts at a request the provider refused with HTTP 429, the first
     /// included. At least 1.
     rate_limit_attempts: u32 = 16,
@@ -903,6 +907,21 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
         else
             std.meta.stringToEnum(CacheTtl, name) orelse
                 return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
+    if (std.mem.eql(u8, key, "provider_order")) {
+        const raw_names = stringArray(arena, value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        if (quotesEmptyString(arena, value_text)) return config.note(.{ .key = key, .kind = .bad_value });
+        const names = arena.dupe([]const u8, raw_names) catch return config.note(.{ .key = key, .kind = .bad_value });
+        for (names) |*name| name.* = std.mem.trim(u8, name.*, " \t\r\n");
+        for (names) |name| if (name.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
+        config.provider_order = names;
+        return;
+    }
+    if (std.mem.eql(u8, key, "provider_fallbacks")) {
+        config.provider_fallbacks = parseBool(value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
         return;
     }
     const rate_limit_target: ?*u32 = if (std.mem.eql(u8, key, "rate_limit_attempts"))

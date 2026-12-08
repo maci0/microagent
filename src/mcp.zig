@@ -2358,7 +2358,14 @@ fn readTools(io: Io, scratch: std.mem.Allocator, server: *Server, timeout: Io.Ti
             if ((try names.getOrPut(tool.name)).found_existing) continue;
             try found.append(server.run_arena, tool);
         }
-        const next = listed.object.get("nextCursor") orelse return found.items;
+        const next = listed.object.get("nextCursor") orelse {
+            std.mem.sort(Tool, found.items, {}, struct {
+                fn lessThan(_: void, a: Tool, b: Tool) bool {
+                    return std.mem.order(u8, a.exposed, b.exposed) == .lt;
+                }
+            }.lessThan);
+            return found.items;
+        };
         const cursor = chat.str(next) orelse return error.InvalidToolCursor;
         const seen = try cursors.getOrPut(cursor);
         if (seen.found_existing) return error.RepeatedToolCursor;
