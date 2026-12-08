@@ -626,7 +626,13 @@ fn runMain(init: std.process.Init) !u8 {
             }
             const filter = try joinCommandPath(init.arena.allocator(), rest);
             clispec.writeSchema(io, init.arena.allocator(), filter) catch |err| switch (err) {
-                error.NoMatch => return usageError(io, "schema has no command '{s}'", .{clip(filter)}),
+                error.NoMatch => {
+                    const shown = clip(filter);
+                    const near_word = if (rest.len == 1) rest[0] else "";
+                    if (net.nearestFlag(near_word, &.{ "--help", "-h", "--version", "-V", "schema", "help", "setup", "update", "upgrade", "acp" })) |near|
+                        return usageError(io, "schema has no command '{s}'; did you mean {s}?", .{ shown, near });
+                    return usageError(io, "schema has no command '{s}'", .{shown});
+                },
                 else => {
                     // The cause is the one thing an operator can act on: a
                     // closed stdout and an out-of-memory are the same sentence
@@ -648,7 +654,17 @@ fn runMain(init: std.process.Init) !u8 {
             if (rest.len == 1 and isFlag(rest[0], "-V", "--version")) {
                 return if (writeAction(io, .version)) 0 else 1;
             }
-            const flag = setup_mod.configArg(rest) catch return usageError(io, "setup takes --config <file>, --help, or --version", .{});
+            const flag = setup_mod.configArg(rest) catch {
+                for (rest) |arg| {
+                    if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or
+                        std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V") or
+                        std.mem.eql(u8, arg, "--config") or std.mem.startsWith(u8, arg, "--config=")) continue;
+                    if (net.nearestFlag(arg, &.{ "--config", "--help", "-h", "--version", "-V" })) |near|
+                        return usageError(io, "unknown argument '{s}'; did you mean {s}?", .{ clip(arg), near });
+                    break;
+                }
+                return usageError(io, "setup takes --config <file>, --help, or --version", .{});
+            };
             const arena = init.arena.allocator();
             const source = configSource(init.environ_map, arena, flag);
             const path = source.path orelse return configError(io, "setup needs a config path: pass --config <file> or set HOME (MICROAGENT_CONFIG must not be empty)", .{});
@@ -688,8 +704,11 @@ fn runMain(init: std.process.Init) !u8 {
             .setup => return if (writeText(io, setup_mod.usage)) 0 else 1,
             .schema => return if (writeText(io, clispec.schema_usage)) 0 else 1,
             .acp => return if (writeText(io, acp_usage)) 0 else 1,
-        } else if (rest.len == 1)
-            return usageError(io, "help takes no argument '{s}'; subcommands are setup, update (or upgrade), schema, and acp", .{clip(rest[0])})
+        } else if (rest.len == 1) {
+            if (net.nearestFlag(rest[0], &.{ "setup", "update", "upgrade", "schema", "acp", "--help", "-h" })) |near|
+                return usageError(io, "help takes no argument '{s}'; did you mean {s}?; subcommands are setup, update (or upgrade), schema, and acp", .{ clip(rest[0]), near });
+            return usageError(io, "help takes no argument '{s}'; subcommands are setup, update (or upgrade), schema, and acp", .{clip(rest[0])});
+        }
         else
             // The word that names no subcommand is named, the way the
             // single-argument case above names it: a count sends the reader
@@ -1715,6 +1734,11 @@ test "a help invocation with too many arguments names the one that is wrong" {
     // wrong one to point at, so the first stands in.
     try std.testing.expectEqualStrings("update", helpOffender(&.{ "update", "update" }));
     try std.testing.expectEqualStrings(help_word, helpOffender(&.{}));
+    // `acp` is answered by `helpTarget` though it sits outside `subcommandArg`
+    // (it dispatches in main before that table), so `help acp extra` names the
+    // extra word, not the subcommand it documents.
+    try std.testing.expectEqualStrings("extra", helpOffender(&.{ "acp", "extra" }));
+    try std.testing.expectEqualStrings("extra", helpOffender(&.{ "-h", "extra" }));
 }
 
 test "the help text names the spend alarm the run prints" {
@@ -2495,15 +2519,26 @@ fn joinCommandPath(arena: std.mem.Allocator, rest: []const []const u8) ![]const 
 
 /// The word a `help` invocation named that no subcommand answers to, so the
 /// message points at the word that is wrong rather than only counting what
-/// arrived. The first word that names neither a subcommand nor the help flag
-/// is the one: `help update --check` names `--check`, and `help foo bar` names
-/// `foo`. When every word is a subcommand or the help flag, which only a
-/// repeated one reaches, the first word is as good a name as any.
+/// arrived. The first word that is not one `helpTarget` answers to -- a
+/// subcommand name (`acp` included, though it is dispatched outside
+/// `subcommandArg`) or the help flag -- is the one: `help update --check`
+/// names `--check`, `help acp extra` names `extra`, and `help foo bar` names
+/// `foo`. When every word is answered, which only a repeated one reaches, the
+/// first word is as good a name as any.
 fn helpOffender(rest: []const []const u8) []const u8 {
     for (rest) |arg| {
-        if (!subcommandArg(arg) and !isFlag(arg, "-h", "--help")) return arg;
+        if (!isHelpWord(arg)) return arg;
     }
     return if (rest.len == 0) help_word else rest[0];
+}
+
+/// Whether one word after `help` is a word `helpTarget` answers to on its own.
+/// `help` itself is not one: `help help` is refused like any other word that
+/// names no subcommand.
+fn isHelpWord(arg: []const u8) bool {
+    return std.mem.eql(u8, arg, "setup") or isUpdateCommand(arg) or
+        std.mem.eql(u8, arg, "schema") or std.mem.eql(u8, arg, "acp") or
+        isFlag(arg, "-h", "--help");
 }
 
 fn isFlag(name: []const u8, short: []const u8, long: []const u8) bool {

@@ -807,10 +807,10 @@ pub fn run(
         },
         .unknown => |arg| {
             const msg = unknownArgument(arena, arg);
-            say(io, "microagent update: {s}", .{msg});
             if (clispec.jsonMode()) {
                 clispec.writeError(io, "usage", msg, "microagent update --help");
             } else {
+                say(io, "microagent update: {s}", .{msg});
                 net.writeErr(io, usage_text);
             }
             return 2;
