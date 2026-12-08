@@ -30,6 +30,7 @@ set -eu
 : "${RUFF_VERSION:?RUFF_VERSION is required}"
 : "${YAMLLINT_VERSION:?YAMLLINT_VERSION is required}"
 : "${SHELLCHECK_VERSION:?SHELLCHECK_VERSION is required}"
+: "${ZIG_VERSION:?ZIG_VERSION is required}"
 
 manifest="$1"
 # Every file a case below edits, named here once and iterated by the backup, the
@@ -52,19 +53,41 @@ linter_action=".github/actions/setup-linters/action.yml"
 # manifest. CI never sees it, so nothing but the self-test would notice a case
 # that stopped being refused.
 harbor_readme="$(dirname "$manifest")/README.md"
-files="$linter_manifest $linter_lock $ruff_config $manifest $linter_action $harbor_readme"
+# The Zig version the README and CONTRIBUTING tell a contributor to install,
+# two more files lint-versions.sh reads. The root README.md shares its basename
+# with the Harbor one above, so the backup copies below cannot key on basename
+# alone: they carry the file's position in $files, which is unique whatever
+# two paths are later added.
+project_readme="README.md"
+project_contributing="CONTRIBUTING.md"
+files="$linter_manifest $linter_lock $ruff_config $manifest $linter_action $harbor_readme $project_readme $project_contributing"
 for file in $files; do
   test -f "$file" || { echo "no $file, so there is nothing to perturb" >&2; exit 1; }
 done
 
 work="$(mktemp -d)"
+# The backup copy of one file in $files, named by its position there rather
+# than its basename: two files in the list share a basename now, and a copy
+# keyed on that alone would restore one file's bytes over the other.
+backup_of() {
+  index=0
+  for candidate in $files; do
+    index=$((index + 1))
+    if [ "$candidate" = "$1" ]; then
+      printf '%s/%s-%s\n' "$work" "$index" "$(basename "$1")"
+      return 0
+    fi
+  done
+  return 1
+}
 # Put every file back where the copy in $work holds it. Split from the cleanup
 # below because the cases between them still need $work: a case restores the
 # tree so the next one starts from what was found, and only the exit path
 # discards the copies.
 restore() {
   for file in $files; do
-    cp "$work/$(basename "$file")" "$file"
+    backup="$(backup_of "$file")"
+    cp "$backup" "$file"
   done
 }
 # The exit path, on an interrupt as well as a normal finish, so an interrupted
@@ -75,7 +98,8 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 for file in $files; do
-  cp "$file" "$work/$(basename "$file")"
+  backup="$(backup_of "$file")"
+  cp "$file" "$backup"
 done
 
 # lint-versions.sh as the Makefile runs it, spelled once here because every case
@@ -87,7 +111,7 @@ done
 # is what each case prints when it does not.
 refused=
 lint_versions() {
-  if SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" \
+  if ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" \
     sh scripts/lint-versions.sh "$manifest" >/dev/null 2>&1; then
     refused=no
   else
@@ -141,8 +165,9 @@ expect() {
 edit_in_place() {
   target="$1"
   shift
-  sed "$@" "$target" > "$work/$(basename "$target").edited" || return 1
-  mv -f "$work/$(basename "$target").edited" "$target"
+  edited="$(backup_of "$target").edited"
+  sed "$@" "$target" > "$edited" || return 1
+  mv -f "$edited" "$target"
 }
 
 # The interpreter floors. Each manifest is moved on its own, because a floor
@@ -190,7 +215,7 @@ expect "the shellcheck download URL in setup-linters" "$linter_action" drop_shel
 drop_shellcheck_version() {
   printf '%s\n' '#!/bin/sh' 'printf "ShellCheck - shell script analysis tool\nversion: 0.0.1\n"' > "$work/shellcheck"
   chmod +x "$work/shellcheck"
-  if PATH="$work:$PATH" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
+  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
     echo "installed shellcheck version: accepted, as it should not be" >&2
     bad=1
   else
@@ -216,6 +241,25 @@ expect "the ruff pin in lint-requirements.txt" "$linter_lock" drop_ruff_pin
 # being refused here is a runner picking its own uv again.
 drop_uv_pin() { edit_in_place "$linter_action" 's/^        version: .*steps\.uv\.outputs\.version }}$/        version: latest/'; }
 expect "the uv version setup-linters installs" "$linter_action" drop_uv_pin
+
+# The Zig version the README and CONTRIBUTING name, read out of build.zig.zon
+# through ZIG_VERSION rather than a literal here, so a bump to
+# .minimum_zig_version that missed either file is refused and the case moves
+# with the pin it perturbs. The version is read back out of the file before
+# anything is perturbed, for the reason the ruff case above gives: an empty
+# read edits nothing and the case would report a refusal it did not cause.
+readme_zig_lines="$(grep -i 'zig' "$project_readme" || true)"
+readme_zig_versions="$(printf '%s\n' "$readme_zig_lines" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+readme_zig_seen="$(printf '%s\n' "$readme_zig_versions" | grep -x "$ZIG_VERSION" | head -n 1 || true)"
+test -n "$readme_zig_seen" || { echo "no Zig $ZIG_VERSION named in $project_readme, so there is nothing to perturb" >&2; exit 1; }
+drop_readme_zig() { edit_in_place "$project_readme" "s/Zig $readme_zig_seen/Zig 0.0.1/"; }
+expect "the Zig version in README.md" "$project_readme" drop_readme_zig
+contributing_zig_lines="$(grep -i 'zig' "$project_contributing" || true)"
+contributing_zig_versions="$(printf '%s\n' "$contributing_zig_lines" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+contributing_zig_seen="$(printf '%s\n' "$contributing_zig_versions" | grep -x "$ZIG_VERSION" | head -n 1 || true)"
+test -n "$contributing_zig_seen" || { echo "no Zig $ZIG_VERSION named in $project_contributing, so there is nothing to perturb" >&2; exit 1; }
+drop_contributing_zig() { edit_in_place "$project_contributing" "s/Zig $contributing_zig_seen/Zig 0.0.1/"; }
+expect "the Zig version in CONTRIBUTING.md" "$project_contributing" drop_contributing_zig
 
 test "$bad" -eq 0
 echo "lint-versions refuses every tree it is asked to refuse, and accepts the one it should"

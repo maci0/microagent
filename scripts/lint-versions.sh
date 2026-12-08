@@ -2,8 +2,9 @@
 # The linter versions the gate runs are pinned in the Makefile, and this checks
 # that every other record of a pin agrees with them: the installed tools, the
 # manifest CI compiles its hashed install from, the version ruff itself reads,
-# the interpreter each lock is compiled to resolve for, and the interpreter CI
-# builds the venv the gate runs in. A disagreement here is a green run CI
+# the interpreter each lock is compiled to resolve for, the interpreter CI
+# builds the venv the gate runs in, and the Zig version the README and
+# CONTRIBUTING name. A disagreement here is a green run CI
 # disagrees with, or a pin that names one version in one file and another in the
 # next.
 #
@@ -23,6 +24,7 @@ set -eu
 : "${RUFF_VERSION:?RUFF_VERSION is required}"
 : "${YAMLLINT_VERSION:?YAMLLINT_VERSION is required}"
 : "${SHELLCHECK_VERSION:?SHELLCHECK_VERSION is required}"
+: "${ZIG_VERSION:?ZIG_VERSION is required}"
 
 manifest="$1"
 test -f "$manifest" || { echo "no $manifest, so the interpreter the Harbor lock resolves for cannot be checked" >&2; exit 1; }
@@ -140,4 +142,23 @@ sc_url="$(sed -n 's|.*shellcheck/releases/download/v\([^/]*\)/.*|\1|p' "$venv_ac
 { [ "$sc_asked" = required-shellcheck-version ] && [ "$sc_url" = '${version}' ]; } || {
   echo "$venv_action does not install shellcheck from the Makefile pin" >&2;
   bad=1; }
+# The Zig version the README and CONTRIBUTING tell a contributor to install.
+# build.zig.zon names it once, and setup-zig installs that same value, so a
+# prose copy that drifts is a contributor building with a compiler no release
+# ever used while the gate stays green: the optimized-build refusal in
+# build.zig catches it at build time, but only after the download. Both files
+# are read by bare name like the manifests above. Older versions are named in
+# history (CHANGELOG.md's 0.17.0 entry, the benchmark and performance notes
+# dated to their runs), so only the two install instructions are asked, and on
+# them only a line that names Zig: a version-shaped string elsewhere in either
+# file is some other tool's pin.
+for prose in README.md CONTRIBUTING.md; do
+  test -f "$prose" || { echo "no $prose, so the Zig version it names cannot be checked" >&2; exit 1; }
+  zig_lines="$(grep -i 'zig' "$prose" || true)"
+  zig_versions="$(printf '%s\n' "$zig_lines" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+  stale="$(printf '%s\n' "$zig_versions" | grep -vx "$ZIG_VERSION" | sort -u || true)"
+  test -z "$stale" || {
+    echo "$prose names Zig $stale, not $ZIG_VERSION, the version build.zig.zon declares and setup-zig installs: a contributor following it builds with a compiler no release was built with, and nothing else in the gate reads the line" >&2;
+    echo "a bump to .minimum_zig_version has to bump the Zig version named here with it" >&2; bad=1; }
+done
 test "$bad" -eq 0

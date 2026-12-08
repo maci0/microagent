@@ -9,7 +9,11 @@ ELF64 offsets and a header that is not that shape is refused rather than
 read the wrong way round. GNU_RELRO (0x6474E552) must be present and
 GNU_STACK (0x6474E551) must not carry the execute flag: a future link change
 that drops either fails `make check-assets`, which runs this check after
-`make release-assets`, instead of shipping quietly.
+`make release-assets`, instead of shipping quietly. The absence of a
+PT_DYNAMIC is what makes GNU_RELRO alone sufficient here: both targets are
+fully static, so there is no lazy binding left for a DT_BIND_NOW to close,
+and the fixed-address link (`build.zig` sets `pie = false` on Linux for
+resident memory, a documented trade) is not asked to change.
 """
 
 from __future__ import annotations

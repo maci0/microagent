@@ -145,33 +145,32 @@ test -n "$license" || {
 	echo "LICENSE names '$license_named', which is no SPDX identifier this script writes" >&2
 	exit 1
 }
-# The creation time is SOURCE_DATE_EPOCH when the environment names one, and the
-# clock otherwise. `check-reproducible` varies SOURCE_DATE_EPOCH between its two
+# The creation time is SOURCE_DATE_EPOCH, required rather than defaulted to
+# the wall clock. `check-reproducible` varies SOURCE_DATE_EPOCH between its two
 # builds of every target, and the reproducible-builds convention is that a
 # toolchain stamps that value into the artifacts it writes; a document carrying
 # the wall clock instead means regenerating the inventory over an unchanged
 # dist/ yields different bytes, so a checksum published beside it describes a
-# file nobody can produce again. The conversion is spelled for both date
-# implementations: GNU coreutils takes `-d @<epoch>` and BSD takes `-r <epoch>`,
-# and a host with neither of those fails the release rather than falling back to
-# a clock, because a silent fallback is the nondeterminism this removes.
-if [ -n "${SOURCE_DATE_EPOCH:-}" ]; then
-	case "$SOURCE_DATE_EPOCH" in
-		*[!0-9]* | '')
-			echo "SOURCE_DATE_EPOCH is '$SOURCE_DATE_EPOCH', which is not a Unix timestamp" >&2
-			exit 1
-			;;
-	esac
-	if created="$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
-		:
-	elif created="$(date -u -r "$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
-		:
-	else
-		echo "no date on this host converts a Unix timestamp, so the inventory cannot honor SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >&2
+# file nobody can produce again. The `sbom` target defaults the value to the
+# commit's own author date, which is a function of the source; a caller that
+# runs this script by hand names it the same way. The conversion is spelled for
+# both date implementations: GNU coreutils takes `-d @<epoch>` and BSD takes
+# `-r <epoch>`, and a host with neither of those fails the release rather than
+# falling back to a clock, because a silent fallback is the nondeterminism this
+# removes.
+case "${SOURCE_DATE_EPOCH:-}" in
+	*[!0-9]* | '')
+		echo "SOURCE_DATE_EPOCH is '${SOURCE_DATE_EPOCH:-unset}', which is not a Unix timestamp: set it (the sbom target defaults it to the commit's author date), or the inventory would carry the wall clock and no rebuild could reproduce the sidecar beside it" >&2
 		exit 1
-	fi
+		;;
+esac
+if created="$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
+	:
+elif created="$(date -u -r "$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
+	:
 else
-	created="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	echo "no date on this host converts a Unix timestamp, so the inventory cannot honor SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >&2
+	exit 1
 fi
 
 # One line per pin, the manifest that declares it last, deduplicated on the pin
