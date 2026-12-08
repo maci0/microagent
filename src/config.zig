@@ -147,6 +147,11 @@ pub fn setValue(arena: std.mem.Allocator, text: []const u8, table: []const u8, k
         const before = lines.rest;
         const line = std.mem.trim(u8, lines.next().?, " \t\r");
         var matches = false;
+        // The comment trailing the matched value on its own line, carried over
+        // the replacement below: the one comment a rewrite of this line is for
+        // keeping. Empty unless the value closed on that line, so a `#` inside
+        // a multi-line value is never read as this line's comment.
+        var trailing_comment: []const u8 = "";
         if (line.len != 0 and line[0] != '#') {
             if (line[0] == '[') {
                 const header = tableName(line);
@@ -156,13 +161,23 @@ pub fn setValue(arena: std.mem.Allocator, text: []const u8, table: []const u8, k
                 const named = std.mem.trim(u8, line[0..eq], " \t");
                 const raw = std.mem.trim(u8, line[eq + 1 ..], " \t");
                 const complete = completedValue(arena, &lines, raw) orelse return error.InvalidConfig;
+                if (complete.len == raw.len)
+                    trailing_comment = std.mem.trimStart(u8, raw[stripComment(raw).len..], " \t");
                 if (std.mem.eql(u8, named, "system_prompt_extra"))
                     _ = promptString(arena, &lines, complete) orelse return error.InvalidConfig;
                 matches = in_table and std.mem.eql(u8, named, key);
             }
         }
         if (matches) {
-            if (!replaced) if (value) |v| try out.appendSlice(arena, try arena.print("{s} = {s}\n", .{ key, v }));
+            if (!replaced) if (value) |v| {
+                // The line's own ending, so a CRLF file stays CRLF throughout
+                // rather than gaining one LF line per rewrite.
+                const ending = if (std.mem.endsWith(u8, before[0 .. before.len - lines.rest.len], "\r\n")) "\r\n" else "\n";
+                if (trailing_comment.len != 0)
+                    try out.appendSlice(arena, try arena.print("{s} = {s} {s}{s}", .{ key, v, trailing_comment, ending }))
+                else
+                    try out.appendSlice(arena, try arena.print("{s} = {s}{s}", .{ key, v, ending }));
+            };
             replaced = true;
         } else {
             try out.appendSlice(arena, before[0 .. before.len - lines.rest.len]);
@@ -203,6 +218,35 @@ test "setup changes settings while preserving multiline content and other tables
     text = try setValue(arena, text, "", "skills", null);
     try std.testing.expect(parse(arena, text).skills == null);
     try std.testing.expectEqualStrings("[sandbox]\nenabled = true\n", try setValue(arena, "[sandbox]", "sandbox", "enabled", "true"));
+}
+
+// Replacing a value used to drop the comment trailing it on its own line, the
+// one comment `setValue` is for keeping: the header above says the rewrite
+// does not serialize comments away, and a `# keep me` after the value being
+// changed is the comment an operator writes about that value. A `#` inside
+// the value's own quotes is text, not that comment, and stays text.
+test "replacing a value keeps the comment trailing it" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    const commented = "model = \"old\" # keep me\nbase_url = \"https://x\"\n";
+    const replaced = try setValue(arena, commented, "", "model", "\"new\"");
+    try std.testing.expectEqualStrings("model = \"new\" # keep me\nbase_url = \"https://x\"\n", replaced);
+    try std.testing.expectEqualStrings("new", parse(arena, replaced).model);
+
+    // The `#` inside the quotes is the value; the one after it is the comment.
+    const hashed = "model = \"a#b\" # real\n";
+    const rehashed = try setValue(arena, hashed, "", "model", "\"c\"");
+    try std.testing.expectEqualStrings("model = \"c\" # real\n", rehashed);
+
+    // Removing the setting removes its comment with it, and staying on the
+    // line's own ending (CRLF here) keeps the rest of the file one ending.
+    const removed = try setValue(arena, commented, "", "model", null);
+    try std.testing.expectEqualStrings("base_url = \"https://x\"\n", removed);
+    const crlf = "model = \"old\" # keep me\r\nbase_url = \"https://x\"\r\n";
+    const recrlf = try setValue(arena, crlf, "", "model", "\"new\"");
+    try std.testing.expectEqualStrings("model = \"new\" # keep me\r\nbase_url = \"https://x\"\r\n", recrlf);
 }
 
 /// One MCP server as the file declares it: the entry this run will start, built
