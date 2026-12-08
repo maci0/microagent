@@ -257,14 +257,15 @@ def expect(condition: object, detail: object) -> None:
         raise AssertionError(detail)
 
 
-# The one part of a tool's outcome line that comes off a clock: how long the
-# call took. A measurement rather than behavior, so the replay check holds it to
-# a placeholder and compares the rest of the line, which is what pins the tool's
-# name, its outcome and the order the calls ran in.
+# The parts of a tool's outcome line and a run's summary line that come off a
+# clock: how long the call took and how long the run took. Measurements rather
+# than behavior, so the replay check holds them to a placeholder and compares
+# the rest of the lines, which is what pins the tool's name, its outcome and
+# the order the calls ran in.
 MEASURED_OUTCOME = re.compile(r"^(  (?:ok|FAILED|not run) \S+ in )\d+(ms)$", re.MULTILINE)
 # The terminal run summary elapsed ms, for the same reason: a wall-clock
 # reading on stderr, not a decision the run made.
-MEASURED_SUMMARY = re.compile(r"(microagent: run \S+ in )\d+(ms)")
+MEASURED_SUMMARY = re.compile(r"^(microagent: run \S+ in )\d+(ms)", re.MULTILINE)
 # The two fields of a session record that come off a clock: the stamp the record
 # carries and the model time beside it. Every other byte of the line is what the
 # run did, and a replay has to reproduce it.
@@ -274,12 +275,15 @@ MEASURED_RECORD = re.compile(r'"(ts|elapsed_ms)":\d+')
 def without_measurements(text: str) -> str:
     """`text` with the readings a run takes off a clock held to a placeholder.
 
-    Three kinds: the duration on a tool's outcome line, the elapsed time on
-    the terminal run summary, and the stamp and model time of a session record. All are how long something took,
-    which no run reproduces twice; everything around them is a decision the run
-    made and has to come back as the same bytes.
+    Three kinds, and only three: the duration on a tool's outcome line, the
+    elapsed time on the terminal run summary, and the stamp and model time of
+    a session record. All are how long something took, which no run reproduces
+    twice; everything around them is a decision the run made and has to come
+    back as the same bytes.
     """
-    return MEASURED_RECORD.sub(r'"\1":N', MEASURED_OUTCOME.sub(r"\1N\2", MEASURED_SUMMARY.sub(r"\1N\2", text)))
+    text = MEASURED_RECORD.sub(r'"\1":N', text)
+    text = MEASURED_OUTCOME.sub(r"\1N\2", text)
+    return MEASURED_SUMMARY.sub(r"\1N\2", text)
 
 
 def invoke(
