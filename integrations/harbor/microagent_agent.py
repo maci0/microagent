@@ -158,11 +158,15 @@ def reject_controls(name: str, value: str) -> None:
 def checked_int(name: str, raw: str) -> int:
     """One whole-number value, refused here for the reason `int_env` gives. The
     value and its name are passed in, so a knob with no default of its own is
-    checked by the same rules as one that has."""
-    try:
-        value = int(raw)
-    except ValueError:
-        raise RuntimeError(f"{name} must be a whole number, got {raw!r}") from None
+    checked by the same rules as one that has.
+
+    Only ASCII decimal digits count: `int()` also takes underscores (`1_0`),
+    a leading `+`, and non-ASCII digits, none of which the binary's parser
+    (`std.fmt.parseInt`) reads, so a value accepted here on those spellings
+    would be refused inside the container after an upload."""
+    if not raw or not raw.isascii() or not raw.isdigit():
+        raise RuntimeError(f"{name} must be a whole number, got {raw!r}")
+    value = int(raw)
     if value < 1:
         raise RuntimeError(f"{name} must be at least 1, got {raw!r}")
     # All published binaries have 64-bit turns/budget/spend counts; generation

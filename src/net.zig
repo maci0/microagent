@@ -337,7 +337,7 @@ pub fn colorEnabled(env: *const std.process.Environ.Map) bool {
         if (trimEnvValue(v).len > 0) return false;
     }
     if (env.get("TERM")) |t| {
-        if (std.mem.eql(u8, t, "dumb")) return false;
+        if (std.mem.eql(u8, trimEnvValue(t), "dumb")) return false;
     }
     return true;
 }
@@ -1801,6 +1801,12 @@ test "color is on until NO_COLOR or a dumb TERM says otherwise" {
     // A dumb terminal renders no escapes, so the two bytes would be text, and
     // it answers whether or not NO_COLOR is set.
     try env.put("TERM", "dumb");
+    try std.testing.expect(!colorEnabled(&env));
+    // Trimmed like every other variable: a wrapper that exports the newline
+    // its file ended with must not leave escapes on a dumb terminal.
+    try env.put("TERM", " dumb\r\n");
+    try std.testing.expect(!colorEnabled(&env));
+    try env.put("TERM", "\u{00a0}dumb\u{3000}");
     try std.testing.expect(!colorEnabled(&env));
     try env.put("TERM", "xterm-256color");
     try std.testing.expect(colorEnabled(&env));
