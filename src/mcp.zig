@@ -1742,7 +1742,10 @@ pub fn validHeaderName(name: []const u8) bool {
 
 /// Whether text can be an HTTP header field value: no byte that would end the
 /// line it is written into, and no DEL. Tab is the one control a value may
-/// carry, and it is allowed for that reason.
+/// carry, and it is allowed for that reason. The C1 range refuses too: UTF-8
+/// spells U+0080..U+009F as `C2 80..9F`, above every byte test here, and a
+/// terminal acts on U+009B (CSI) exactly as on ESC, while U+0085 (NEL) is a
+/// line break a peer may split on. `C2 A0` is NO-BREAK SPACE text and passes.
 ///
 /// This and the name rule above are the pair every header line this program
 /// writes is held to, so the config file's `headers` table and the header list
@@ -1750,7 +1753,12 @@ pub fn validHeaderName(name: []const u8) bool {
 /// value is bytes from outside either way, and a client is as much outside as
 /// a file is.
 pub fn validHeaderValue(value: []const u8) bool {
-    for (value) |c| if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+    var at: usize = 0;
+    while (at < value.len) : (at += 1) {
+        const c = value[at];
+        if ((c < 0x20 and c != '\t') or c == 0x7f) return false;
+        if (c == 0xc2 and at + 1 < value.len and value[at + 1] >= 0x80 and value[at + 1] <= 0x9f) return false;
+    }
     return true;
 }
 
@@ -3847,6 +3855,15 @@ test "a remote entry's url, key variable and key header are held to what they ca
     try std.testing.expect(validHeaderValue(&.{0x20}));
     try std.testing.expect(!validHeaderValue(&.{0x7f}));
     try std.testing.expect(validHeaderValue(&.{0x80}));
+    // The C1 range is spelled `C2 80..9F` in UTF-8, so a lone `0x80` byte is
+    // not one and passes above; the two-byte spellings refuse, CSI and NEL
+    // named, and `C2 A0` (NO-BREAK SPACE) is text and passes.
+    try std.testing.expect(!validHeaderValue("a\u{009b}b"));
+    try std.testing.expect(!validHeaderValue("a\u{0085}b"));
+    try std.testing.expect(!validHeaderValue("a\u{0080}b"));
+    try std.testing.expect(!validHeaderValue("a\u{009f}b"));
+    try std.testing.expect(validHeaderValue("a\u{00a0}b"));
+    try std.testing.expect(validHeaderValue("a\u{0100}b"));
 
     // The bound is the same one `validName` carries, on the two names that
     // reach the wire beside the entry's url. A name past it is refused rather

@@ -1008,6 +1008,26 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
         if (len == 0 or start + len != end) break; // not the whole last code point
         const cp = std.unicode.utf8Decode(s[start..][0..len]) catch break;
         if (!isClusterContinuation(cp)) break;
+        // A regional indicator keeps a pair: two at the end of the kept
+        // prefix are one flag, so only an odd trailing run loses its last
+        // letter. Counting back over the run (GB12/13: no break between a
+        // pair) instead of stepping over both letters is what keeps a
+        // complete flag a `max` cut lands on from being dropped whole.
+        if (cp >= 0x1f1e6 and cp <= 0x1f1ff) {
+            var run: usize = 1;
+            var back = start;
+            while (back > 0) {
+                var prev = back - 1;
+                while (prev > 0 and s[prev] & 0xc0 == 0x80) prev -= 1;
+                const plen = utf8SequenceLen(s, prev);
+                if (plen == 0 or prev + plen != back) break;
+                const pcp = std.unicode.utf8Decode(s[prev..][0..plen]) catch break;
+                if (pcp < 0x1f1e6 or pcp > 0x1f1ff) break;
+                run += 1;
+                back = prev;
+            }
+            if (run % 2 == 0) break;
+        }
         end = start;
     }
     return s[0..end];
@@ -2568,8 +2588,10 @@ test "a cut never leaves an emoji cluster ending on a bare joiner or modifier" {
         // An England flag, whose tag characters spell the letters: a cut on
         // one of them is not a flag.
         .{ .text = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}", .at_each = &.{ 8, 12 }, .boundary = 4 },
-        // A flag made of two regional indicators.
-        .{ .text = "a\u{1f1e6}\u{1f1fa}b", .at_each = &.{ 6, 9 }, .boundary = 1 },
+        // A flag made of two regional indicators: a cut on the first letter
+        // keeps neither, a cut on the second leaves a lone letter only
+        // before a third, and with no third the pair is whole at its own end.
+        .{ .text = "a\u{1f1e6}\u{1f1fa}b", .at_each = &.{6}, .boundary = 1 },
     }) |case| {
         // Whatever the budget, what is kept is whole text and a prefix of the
         // input: the cut never lands inside a character.
@@ -2585,6 +2607,12 @@ test "a cut never leaves an emoji cluster ending on a bare joiner or modifier" {
             try std.testing.expectEqualStrings(case.text[0..case.boundary], clamp(case.text, at));
         }
     }
+    // A complete pair at the cut is the flag, not a dangling letter: with a
+    // third letter behind it the pair still stands, and a lone first letter
+    // (an odd trailing run) still falls back to the base before it.
+    try std.testing.expectEqualStrings("a\u{1f1e6}\u{1f1fa}", clamp("a\u{1f1e6}\u{1f1fa}b", 9));
+    try std.testing.expectEqualStrings("a\u{1f1e6}\u{1f1fa}", clamp("a\u{1f1e6}\u{1f1fa}\u{1f1e8}b", 9));
+    try std.testing.expectEqualStrings("a\u{1f1e6}\u{1f1fa}", clamp("a\u{1f1e6}\u{1f1fa}\u{1f1e8}b", 13));
 }
 
 // A transport splits a body wherever it likes, so the split lands inside a
