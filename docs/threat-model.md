@@ -894,7 +894,11 @@ needed separate verification against actual behavior.
     (`withStallTimeout`, `src/main.zig:4865`). The bound meant to stop a silent provider
     holding a turn open is then worthless, and the run waits on the other bounds (turn
     count, wall clock). The value is operator input, so this is a misconfiguration that
-    fails open rather than an attack path, and `--budget` still applies.
+    fails open rather than an attack path, and `--budget` still applies. Closed in
+    the unreleased fixes: both readers go through `boundedCeiling`
+    (`src/main.zig:1925`), which caps the value at 600 s (`max_stall_timeout_s`),
+    the MCP remote timeout's cap, and the Harbor adapter refuses past 600 on
+    the host before a container starts.
 13. **Network egress to remote MCP servers is not confined, and their content is not vetted.** The
     sandbox confines writes, not connections, so a config-supplied or ACP-supplied remote server reaches its endpoint
     whatever `[sandbox]` says, and the model's queries (search terms, library names, code

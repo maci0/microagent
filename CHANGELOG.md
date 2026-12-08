@@ -57,6 +57,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Security
 
+- `--stall-timeout` and `MICROAGENT_STALL_TIMEOUT` are capped at 600 s: each
+  read re-arms the deadline, so an uncapped value let a silent provider hold
+  one read open for the run's whole life. Values past the cap are refused
+  before any turn, on the flag and the environment path alike.
 - Release assets now carry a SLSA provenance attestation
   (`actions/attest-build-provenance`, pinned by commit SHA like every other
   action in the workflows) signed through the release job's OIDC identity and

@@ -169,11 +169,17 @@ def checked_int(name: str, raw: str) -> int:
     value = int(raw)
     if value < 1:
         raise RuntimeError(f"{name} must be at least 1, got {raw!r}")
-    # All published binaries have 64-bit turns/budget/spend counts; generation
-    # and stall ceilings are u32. Harbor's own timeout is not a binary argument.
-    bits = 32 if name in ("MICROAGENT_MAX_TOKENS", "MICROAGENT_STALL_TIMEOUT") else 64
+    # All published binaries have 64-bit turns/budget/spend counts; the
+    # generation ceiling is u32. Harbor's own timeout is not a binary argument.
+    # The stall timeout is narrower still: the binary caps it at 600 s, since
+    # each read re-arms it and a longer value lets a silent provider hold a
+    # read open for the run's whole life. Refusing past 600 here keeps the
+    # refusal on the host, before a container start, as the u32 bound does.
+    bits = 32 if name == "MICROAGENT_MAX_TOKENS" else 64
     if name != "MICROAGENT_AGENT_TIMEOUT_SEC" and value >= 1 << bits:
         raise RuntimeError(f"{name} must be at most {(1 << bits) - 1}, got {raw!r}")
+    if name == "MICROAGENT_STALL_TIMEOUT" and value > 600:
+        raise RuntimeError(f"{name} must be at most 600, got {raw!r}")
     return value
 
 

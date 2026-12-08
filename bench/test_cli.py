@@ -1310,13 +1310,13 @@ def check_harbor_numbers(binary: Path, root: Path, url: str) -> None:
     Provider.reset()
     adapter = load_harbor()
     widths = (
-        ("MICROAGENT_MAX_TOKENS", 32),
-        ("MICROAGENT_STALL_TIMEOUT", 32),
-        ("MICROAGENT_MAX_TURNS", 64),
-        ("MICROAGENT_BUDGET_SECONDS", 64),
-        ("MICROAGENT_MAX_SPEND_TOKENS", 64),
+        ("MICROAGENT_MAX_TOKENS", 32, (1 << 32) - 1),
+        ("MICROAGENT_STALL_TIMEOUT", 32, 600),
+        ("MICROAGENT_MAX_TURNS", 64, (1 << 64) - 1),
+        ("MICROAGENT_BUDGET_SECONDS", 64, (1 << 64) - 1),
+        ("MICROAGENT_MAX_SPEND_TOKENS", 64, (1 << 64) - 1),
     )
-    for name, bits in widths:
+    for name, bits, ceiling in widths:
         value = str(1 << bits)
         with patch.dict(
             os.environ, {"MICROAGENT_API_KEY": "test", "MICROAGENT_BASE_URL": url, name: value}, clear=True
@@ -1329,7 +1329,7 @@ def check_harbor_numbers(binary: Path, root: Path, url: str) -> None:
                 raise AssertionError(f"Harbor accepted invalid {name}={value}")
         result = invoke(binary, root, url, ["number check"], "", **{name: value})
         expect(result.returncode == 2 and name in result.stderr.splitlines()[0] and not Provider.seen, result.stderr)
-        maximum = str((1 << bits) - 1)
+        maximum = str(ceiling)
         with patch.dict(
             os.environ, {"MICROAGENT_API_KEY": "test", "MICROAGENT_BASE_URL": url, name: maximum}, clear=True
         ):
@@ -1339,15 +1339,37 @@ def check_harbor_numbers(binary: Path, root: Path, url: str) -> None:
         if name == "MICROAGENT_BUDGET_SECONDS":
             result = invoke(binary, root, url, ["--budget", maximum, "budget boundary"], "")
             expect(result.returncode == 0 and len(Provider.seen) == 1, result.stderr)
+        if name == "MICROAGENT_STALL_TIMEOUT":
+            # One past the cap is refused on both readers, before any turn.
+            Provider.reset()
+            with patch.dict(
+                os.environ, {"MICROAGENT_API_KEY": "test", "MICROAGENT_BASE_URL": url, name: "601"}, clear=True
+            ):
+                try:
+                    adapter.validate_env()
+                except RuntimeError as error:
+                    expect(name in str(error), error)
+                else:
+                    raise AssertionError("Harbor accepted stall timeout above 600")
+            result = invoke(binary, root, url, ["stall over cap"], "", **{name: "601"})
+            expect(result.returncode == 2 and name in result.stderr.splitlines()[0] and not Provider.seen, result.stderr)
+            result = invoke(binary, root, url, ["--stall-timeout", "601", "stall over cap flag"], "")
+            expect(result.returncode == 2 and "--stall-timeout" in result.stderr.splitlines()[0] and not Provider.seen, result.stderr)
     for name in ("MICROAGENT_MAX_TOKENS", "MICROAGENT_STALL_TIMEOUT", "MICROAGENT_MAX_SPEND_TOKENS"):
         for value in ("١٢", "+12", "1_2"):
             with patch.dict(os.environ, {name: value}, clear=True):
-                forwarded = adapter.optional_ceiling(name)
-            expect(forwarded == "12", (name, value, forwarded))
-            result = invoke(binary, root, url, ["canonical number"], "", **{name: forwarded})
-            expect(result.returncode == 0 and len(Provider.seen) == 1, result.stderr)
-            if name == "MICROAGENT_MAX_TOKENS":
-                expect(Provider.seen[0]["max_tokens"] == 12, Provider.seen)
+                try:
+                    adapter.optional_ceiling(name)
+                except RuntimeError as error:
+                    expect(name in str(error), error)
+                else:
+                    raise AssertionError(f"Harbor canonicalized {name}={value} instead of refusing it")
+            # The binary's `parseInt` takes `+12` and `1_2`, so those run; the
+            # non-ASCII digits it refuses. Harbor is the stricter reader, and
+            # the refusal here is the host's, before any container starts.
+            if value == "١٢":
+                result = invoke(binary, root, url, ["canonical number refused"], "", **{name: value})
+                expect(result.returncode == 2 and name in result.stderr.splitlines()[0] and not Provider.seen, result.stderr)
     expect(
         adapter.checked_int("MICROAGENT_AGENT_TIMEOUT_SEC", str(1 << 64)) == 1 << 64, "Harbor's own timeout was capped"
     )

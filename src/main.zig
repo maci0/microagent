@@ -163,6 +163,14 @@ const default_max_tokens: u32 = 65_536;
 /// How long connection setup or a request write/read may block before being
 /// cancelled. A provider that goes silent must not hold the run indefinitely.
 const default_stall_timeout_s: u32 = 120;
+/// The most these seconds may be named as. Each read re-arms the deadline, so
+/// a century accepted here is a provider that can hold one read open for the
+/// run's whole life, which is the failure the timeout exists to stop and the
+/// unbounded case `ceiling`'s floor alone cannot refuse. The MCP remote
+/// timeout's cap (`max_timeout_s`, in `mcp.zig`) is the same figure for the
+/// same reason: ten minutes is past any real first token, and a provider
+/// slower than that is not coming back within a turn worth billing.
+const max_stall_timeout_s: u32 = 600;
 /// The ends of the range a `temperature` may sit in: 0 is the greedy decode,
 /// which is the one setting two runs of the same conversation and model answer
 /// alike under, and 2 is the top of the OpenAI-compatible range. A value past
@@ -722,7 +730,7 @@ fn runMain(init: std.process.Init) !u8 {
     temperatureFromEnv(init.environ_map, "MICROAGENT_TEMPERATURE", &opts.temperature, &env_problem);
     ceilingFromEnv(usize, init.environ_map, "MICROAGENT_MAX_TURNS", .max_turns, &opts.max_turns, &env_problem);
     readMaxTokens(init.environ_map, &opts, &env_problem);
-    ceilingFromEnv(u32, init.environ_map, "MICROAGENT_STALL_TIMEOUT", .stall_timeout, &opts.stall_timeout_s, &env_problem);
+    stallTimeoutFromEnv(init.environ_map, "MICROAGENT_STALL_TIMEOUT", &opts.stall_timeout_s, &env_problem);
     opts.ca_bundle = net.caBundlePath(init.environ_map);
     optionalCeilingFromEnv(init.environ_map, "MICROAGENT_BUDGET_SECONDS", .budget, &opts.budget_s, &env_problem);
     optionalCeilingFromEnv(init.environ_map, "MICROAGENT_MAX_SPEND_TOKENS", .max_spend_tokens, &opts.max_spend_tokens, &env_problem);
@@ -1346,7 +1354,8 @@ const help_text =
     \\      --max-turns <n>    tool-loop turn ceiling, at least 1
 ++ (std.fmt.comptimePrint("\n                         (env MICROAGENT_MAX_TURNS, default {d})\n", .{max_turns_default})) ++
     \\      --stall-timeout <s>  seconds connection setup or a request
-    \\                         write/read may block before cancellation
+    \\                         write/read may block before cancellation, at
+    \\                         most 600
 ++ (std.fmt.comptimePrint("\n                         (env MICROAGENT_STALL_TIMEOUT, default {d})\n", .{default_stall_timeout_s})) ++
     \\      --max-tokens <n>   max_tokens sent to the provider: the ceiling on
     \\                         one response's generated tokens, at least 1
@@ -1909,6 +1918,21 @@ fn ceiling(comptime T: type, buf: []u8, from: []const u8, value: []const u8, out
     return null;
 }
 
+/// A `ceiling` with a top as well as a floor: the stall timeout, whose value a
+/// silent provider turns into an unbounded hold only if it is allowed to be
+/// unbounded in the first place. Named once here so the flag and the
+/// environment refuse past the cap the same way and spell the refusal the
+/// same way, which a second spelling of the bound in each reader would not.
+fn boundedCeiling(buf: []u8, from: []const u8, value: []const u8, out: *u32) ?[]const u8 {
+    var checked: u32 = 0;
+    if (ceiling(u32, buf, from, value, &checked)) |m| return m;
+    if (checked > max_stall_timeout_s)
+        return std.mem.print(buf, "{s} must be at most {d}", .{ from, max_stall_timeout_s }) catch
+            "must be at most the stall timeout ceiling";
+    out.* = checked;
+    return null;
+}
+
 /// A value the environment named that this run could not use, and the option it
 /// configures. Recorded where the value is read and reported after the command
 /// line, because the command line is read after the environment and a flag
@@ -1951,6 +1975,24 @@ fn readMaxTokens(env: *const std.process.Environ.Map, opts: *Options, problem: *
         opts.max_tokens = value;
         opts.max_tokens_from_env = true;
     }
+}
+
+/// `ceilingFromEnv` for the one ceiling with a top: the stall timeout, read
+/// through `boundedCeiling` so a value past the cap is recorded as a problem
+/// naming the cap rather than stored and spent.
+fn stallTimeoutFromEnv(
+    env: *const std.process.Environ.Map,
+    name: []const u8,
+    out: *u32,
+    problem: *?EnvProblem,
+) void {
+    const v = envValue(env, name) orelse return;
+    var checked: u32 = 0;
+    if (boundedCeiling(&.{}, name, v, &checked) != null) {
+        if (problem.* == null) problem.* = .{ .option = .stall_timeout, .name = name, .value = v };
+        return;
+    }
+    out.* = checked;
 }
 
 /// The same for a ceiling that zero turns off rather than forbids.
@@ -2000,7 +2042,11 @@ fn envProblemMessage(buf: []u8, problem: EnvProblem) []const u8 {
             return optionalCeiling(buf, problem.name, problem.value, &unused) orelse problem.name;
         },
         .max_turns => return ceilingMessage(usize, buf, problem),
-        .max_tokens, .stall_timeout => return ceilingMessage(u32, buf, problem),
+        .max_tokens => return ceilingMessage(u32, buf, problem),
+        .stall_timeout => {
+            var unused: u32 = 1;
+            return boundedCeiling(buf, problem.name, problem.value, &unused) orelse problem.name;
+        },
         // No variable is read for the rest: a model id and a base url are
         // values the provider refuses, and the base url is checked where the
         // run uses it rather than where it is read. The name is the one line
@@ -2188,7 +2234,7 @@ fn setValued(
         .max_spend_tokens => return optionalCeiling(buf, "--max-spend-tokens", value, &opts.max_spend_tokens),
         .max_turns => return ceiling(usize, buf, "--max-turns", value, &opts.max_turns),
         .max_tokens => return ceiling(u32, buf, "--max-tokens", value, &opts.max_tokens),
-        .stall_timeout => return ceiling(u32, buf, "--stall-timeout", value, &opts.stall_timeout_s),
+        .stall_timeout => return boundedCeiling(buf, "--stall-timeout", value, &opts.stall_timeout_s),
     }
     return null;
 }
@@ -6791,6 +6837,37 @@ test "a budget of zero is refused like every other zero ceiling" {
     // that it was too small.
     try std.testing.expectEqualStrings("--max-tokens must be a number, got '1e30'", parseArgs(&buf, &.{ "--max-tokens", "1e30" }, &counted).?);
     try std.testing.expectEqual(default_max_tokens, counted.max_tokens);
+
+    // The stall timeout is the one ceiling with a top as well as a floor:
+    // each read re-arms it, so a century here is a provider that can hold one
+    // read open for the run's whole life, which is the failure the timeout
+    // exists to stop. Past the cap it is refused on the flag path. The value
+    // printed in the message is the cap the reader enforces, so the operator
+    // is told the bound rather than a bare refusal.
+    try std.testing.expectEqualStrings("--stall-timeout must be at most 600", parseArgs(&buf, &.{ "--stall-timeout", "601" }, &counted).?);
+    try std.testing.expectEqual(default_stall_timeout_s, counted.stall_timeout_s);
+    try std.testing.expectEqualStrings("--stall-timeout must be at most 600", parseArgs(&buf, &.{ "--stall-timeout", "4294967295" }, &counted).?);
+    try std.testing.expectEqual(default_stall_timeout_s, counted.stall_timeout_s);
+    try std.testing.expectEqual(@as(?[]const u8, null), parseArgs(&buf, &.{ "--stall-timeout", "600" }, &counted));
+    try std.testing.expectEqual(@as(u32, 600), counted.stall_timeout_s);
+
+    // The environment path refuses past the cap the same way, recorded as a
+    // problem naming the cap rather than stored, so a harness that templated
+    // a century-long stall stops the run instead of paying for it.
+    var stall_at_cap: Options = .{};
+    var stall_problem: ?EnvProblem = null;
+    try env.put("MICROAGENT_STALL_TIMEOUT", "601");
+    stallTimeoutFromEnv(&env, "MICROAGENT_STALL_TIMEOUT", &stall_at_cap.stall_timeout_s, &stall_problem);
+    try std.testing.expect(stall_problem != null);
+    try std.testing.expectEqual(ValuedOption.stall_timeout, stall_problem.?.option);
+    try std.testing.expectEqualStrings("MICROAGENT_STALL_TIMEOUT must be at most 600", envProblemMessage(&buf, stall_problem.?));
+    try std.testing.expectEqual(default_stall_timeout_s, stall_at_cap.stall_timeout_s);
+    var stall_ok: Options = .{};
+    var stall_ok_problem: ?EnvProblem = null;
+    try env.put("MICROAGENT_STALL_TIMEOUT", "600");
+    stallTimeoutFromEnv(&env, "MICROAGENT_STALL_TIMEOUT", &stall_ok.stall_timeout_s, &stall_ok_problem);
+    try std.testing.expect(stall_ok_problem == null);
+    try std.testing.expectEqual(@as(u32, 600), stall_ok.stall_timeout_s);
 }
 
 // A run's spend is the one ceiling nothing else bounds. `--max-turns` counts
@@ -9302,7 +9379,7 @@ test "a flag for the same option wins over a variable the run could not use" {
         switch (one.option) {
             .max_turns => ceilingFromEnv(usize, &each, one.name, one.option, &option.max_turns, &found),
             .max_tokens => ceilingFromEnv(u32, &each, one.name, one.option, &option.max_tokens, &found),
-            .stall_timeout => ceilingFromEnv(u32, &each, one.name, one.option, &option.stall_timeout_s, &found),
+            .stall_timeout => stallTimeoutFromEnv(&each, one.name, &option.stall_timeout_s, &found),
             .budget => optionalCeilingFromEnv(&each, one.name, one.option, &option.budget_s, &found),
             .max_spend_tokens => optionalCeilingFromEnv(&each, one.name, one.option, &option.max_spend_tokens, &found),
             else => unreachable,
@@ -12036,7 +12113,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     temperatureFromEnv(init.environ_map, "MICROAGENT_TEMPERATURE", &opts.temperature, &env_problem);
     ceilingFromEnv(usize, init.environ_map, "MICROAGENT_MAX_TURNS", .max_turns, &opts.max_turns, &env_problem);
     readMaxTokens(init.environ_map, &opts, &env_problem);
-    ceilingFromEnv(u32, init.environ_map, "MICROAGENT_STALL_TIMEOUT", .stall_timeout, &opts.stall_timeout_s, &env_problem);
+    stallTimeoutFromEnv(init.environ_map, "MICROAGENT_STALL_TIMEOUT", &opts.stall_timeout_s, &env_problem);
     opts.ca_bundle = net.caBundlePath(init.environ_map);
     optionalCeilingFromEnv(init.environ_map, "MICROAGENT_BUDGET_SECONDS", .budget, &opts.budget_s, &env_problem);
     optionalCeilingFromEnv(init.environ_map, "MICROAGENT_MAX_SPEND_TOKENS", .max_spend_tokens, &opts.max_spend_tokens, &env_problem);

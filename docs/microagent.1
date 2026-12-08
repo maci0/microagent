@@ -128,7 +128,8 @@ Ceiling on tool-loop turns, at least 1. Environment
 default 1000.
 .TP
 .BI \-\-stall\-timeout " s"
-Seconds connection setup or a request write/read may block before cancellation. Environment
+Seconds connection setup or a request write/read may block before cancellation, at most
+600. Environment
 .BR MICROAGENT_STALL_TIMEOUT ,
 default 120.
 .TP

@@ -104,7 +104,7 @@ command that regenerates the lock is in the comment at the top of
 | `MICROAGENT_REASONING_EFFORT` | `minimal`, `low`, `medium`, `high`, `xhigh` or `none`; reasoning models otherwise spend the whole budget thinking. A level the binary does not have stops the run here |
 | `MICROAGENT_MAX_TOKENS` | generation ceiling passed to the binary (its own default when unset); a low account balance is answered with `402 ... you can only afford N`, and asking for less is the only lever |
 | `MICROAGENT_MAX_SPEND_TOKENS` | billed-token ceiling passed to the binary (no ceiling when unset), which warns on stderr once 80% of it is spent. Applies independently to each trial; it does not impose an aggregate sweep budget |
-| `MICROAGENT_STALL_TIMEOUT` | seconds the response socket may stay silent before the read fails, passed to the binary (its own 120 s default when unset). Raise it for a provider slow to a first token on a large prompt: NVIDIA NIM took over two minutes on one, and the run died of the default rather than of its own answer |
+| `MICROAGENT_STALL_TIMEOUT` | seconds the response socket may stay silent before the read fails, 1 to 600, passed to the binary (its own 120 s default when unset). Raise it for a provider slow to a first token on a large prompt: NVIDIA NIM took over two minutes on one, and the run died of the default rather than of its own answer |
 | `MICROAGENT_CA_BUNDLE` | PEM file to upload as the container's trust store, else `SSL_CERT_FILE`, else the host's system store |
 | `MICROAGENT_AGENT_TIMEOUT_SEC` | hard cap on the in-container process (default 1500), and the ceiling the budget is derived from |
 | `MICROAGENT_BINARY` | path to the static binary, if not next to this file |
@@ -118,8 +118,8 @@ naming the variable:
 - a non-numeric or zero `MICROAGENT_MAX_TURNS`, `MICROAGENT_BUDGET_SECONDS`,
   `MICROAGENT_AGENT_TIMEOUT_SEC`, `MICROAGENT_MAX_TOKENS`,
   `MICROAGENT_MAX_SPEND_TOKENS` or `MICROAGENT_STALL_TIMEOUT`;
-- generation and stall ceilings above `4294967295`, or turn, budget and spend
-  ceilings above `18446744073709551615`;
+- generation ceiling above `4294967295`, stall timeout above `600`, or turn,
+  budget and spend ceilings above `18446744073709551615`;
 - a `MICROAGENT_REASONING_EFFORT` that is not one of `minimal`, `low`,
   `medium`, `high`, `xhigh`, `none`;
 - a `MICROAGENT_BASE_URL` with no scheme or host, an invalid port, or http to

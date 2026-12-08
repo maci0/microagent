@@ -75,7 +75,8 @@ usage: microagent [options] "<prompt>"
       --max-turns <n>    tool-loop turn ceiling, at least 1
                          (env MICROAGENT_MAX_TURNS, default 1000)
       --stall-timeout <s>  seconds connection setup or a request
-                         write/read may block before cancellation
+                         write/read may block before cancellation, at
+                         most 600
                          (env MICROAGENT_STALL_TIMEOUT, default 120)
       --max-tokens <n>   max_tokens sent to the provider: the ceiling on
                          one response's generated tokens, at least 1
