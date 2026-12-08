@@ -727,6 +727,24 @@ fn lineCount(v: ?std.json.Value, default: usize) usize {
 /// a count past it costs nothing to lose.
 const git_log_line_ceiling: usize = 1 << 20;
 
+/// The kind of object `rev` names when it is not a revision git can diff:
+/// `"blob"` or `"tree"`, or null when `rev` is a commit, a tag, a range, or
+/// anything git itself will answer for. A range (`A..B`) is not an object
+/// name `cat-file` accepts, so it errors here and the call goes through
+/// with the range git requires commits at both ends of anyway; a rev no
+/// object answers to errors the same way, and the refusal the main call
+/// gives it is the one naming what is wrong. A missing git answers null
+/// too, so the main call produces the missing-program line rather than
+/// this check inventing a second way to say it.
+fn revObjectKind(io: Io, arena: std.mem.Allocator, rev: []const u8, ceiling_ms: ?u64, environ_map: ?*const std.process.Environ.Map) !?[]const u8 {
+    var got: Partial = .{ .stdout = &.{}, .stderr = &.{}, .dropped = .{ false, false } };
+    const res = runCapped(io, arena, &.{ "git", "cat-file", "-t", rev }, 64, net.durationMs(boundedMs(tool_timeout_ms, ceiling_ms)), environ_map, &got) catch return null;
+    if (res.term != .exited or res.term.exited != 0) return null;
+    const kind = std.mem.trim(u8, res.stdout, " \t\r\n");
+    if (std.mem.eql(u8, kind, "blob") or std.mem.eql(u8, kind, "tree")) return kind;
+    return null;
+}
+
 /// Read-only git, with the subcommands fixed here rather than assembled by the
 /// model. Deterministic, no shell quoting, and the output is capped.
 fn toolGit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_ms: ?u64, environ_map: ?*const std.process.Environ.Map) ![]const u8 {
@@ -779,6 +797,23 @@ fn toolGit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
     if (rev != null and std.mem.eql(u8, cmd, "status")) {
         return "error: git status takes no rev; it reports the working tree against HEAD. Use cmd diff with a rev to read a past revision.";
     }
+
+    // A hash names an object, and not every object is a revision: `git show
+    // <blob>` prints the blob's bytes whole, and `git show <tree>` lists
+    // every entry in it, credential names included. Neither is a diff a
+    // revision's exclusion pathspecs can filter — they scope a commit's
+    // patch, not an object named on the command line — so both come back
+    // whatever the `:(exclude)` set below says. The bare-filename and colon
+    // refusals above read the spelling, and a hash spells neither: a
+    // repository can carry a blob's hash in a note the model is shown by a
+    // tool that may read it, and the name rule never gets asked about the
+    // object the hash names. The type is asked of git itself, because a
+    // commit, a tag and a blob are spelled alike.
+    if (rev) |r| if (try revObjectKind(io, arena, r, ceiling_ms, environ_map)) |kind| {
+        return arena.print("error: rev names a {s} object, not a revision; use the path argument for a file (got '{s}')", .{
+            kind, chat.safeText(arena, r, max_detail_bytes),
+        });
+    };
 
     const argv = gitArgv(arena, cmd, rev, path, limit) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -6149,6 +6184,52 @@ test "git tool refuses a rev that is a bare credentials filename" {
 // must not hand back a committed `.env` line by line. The repo is real and
 // the assertion is on git's own output, because the shape of the pathspec is
 // only worth anything if git honors it.
+
+// A hash is spelled like a revision and need not be one. `git show <blob>`
+// prints the blob's bytes whole and `git show <tree>` lists its entries,
+// and the `:(exclude)` pathspecs scope a commit's patch rather than an
+// object the command line names, so neither the colon refusal nor the
+// bare-filename one reaches either: both read the spelling, and a hash
+// spells neither. The hash can arrive from the tree itself — a note in the
+// repository spelling a blob's hash for the file beside it — so the type
+// is asked of git and a blob or a tree is refused as a rev.
+test "git tool refuses a rev that names a blob or a tree object" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tree: std.json.ObjectMap = .empty;
+    try tree.put(arena, "cmd", .{ .string = "show" });
+    try tree.put(arena, "rev", .{ .string = "HEAD^{tree}" });
+    const tree_out = try toolGit(std.testing.io, arena, tree, null, null);
+    try skipWithoutDelegatedProgram(tree_out);
+    try std.testing.expect(std.mem.startsWith(u8, tree_out, "error: rev names a tree object"));
+
+    // The blob's own hash, asked of the repository under test rather than
+    // spelled here: a hash written into the test is one checkout's answer.
+    const parsed = runCapped(std.testing.io, arena, &.{ "git", "rev-parse", "HEAD:src/tool.zig" }, 1 << 20, net.durationMs(30_000), null, null) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    if (parsed.term != .exited or parsed.term.exited != 0) return error.SkipZigTest;
+    const blob = std.mem.trim(u8, parsed.stdout, " \t\r\n");
+    try std.testing.expect(blob.len >= 7);
+    var show: std.json.ObjectMap = .empty;
+    try show.put(arena, "cmd", .{ .string = "show" });
+    try show.put(arena, "rev", .{ .string = blob });
+    const blob_out = try toolGit(std.testing.io, arena, show, null, null);
+    try std.testing.expect(std.mem.startsWith(u8, blob_out, "error: rev names a blob object"));
+
+    // A commit hash is the ordinary spelling of the same argument and is
+    // not refused: the type check answers for the rev it was given, and a
+    // commit's answer is the one that lets the call through.
+    var head: std.json.ObjectMap = .empty;
+    try head.put(arena, "cmd", .{ .string = "diff" });
+    try head.put(arena, "rev", .{ .string = "HEAD" });
+    const shown = try toolGit(std.testing.io, arena, head, null, null);
+    try std.testing.expect(!std.mem.startsWith(u8, shown, "error: rev names a"));
+}
+
 test "a scoped git call still leaves the committed credentials out" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
