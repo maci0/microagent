@@ -1559,17 +1559,6 @@ const deny_word_separators = " \t\n$&;<>|()[]{}*?!#:=";
 /// read out of it.
 const quote_characters = "\"'\\";
 
-/// The next byte of `bytes` at or after `i` that is not quoting, advancing `i`
-/// past whatever it skipped.
-fn nextUnquoted(bytes: []const u8, i: *usize) ?u8 {
-    while (i.* < bytes.len) {
-        const c = bytes[i.*];
-        i.* += 1;
-        if (std.mem.indexOfScalar(u8, quote_characters, c) == null) return c;
-    }
-    return null;
-}
-
 /// Whether `word` and `entry` are the same word once the shell's quoting is read
 /// out of both of them. To a shell `s'udo'`, `su"do"` and `su\do` are all the
 /// single word `sudo`, and the walk above reached the words through a tokenizer
@@ -1586,10 +1575,28 @@ fn equalsUnquoted(word: []const u8, entry: []const u8) bool {
     var wi: usize = 0;
     var ei: usize = 0;
     while (true) {
-        const w = nextUnquoted(word, &wi) orelse return nextUnquoted(entry, &ei) == null;
-        const e = nextUnquoted(entry, &ei) orelse return false;
-        if (std.ascii.toLower(w) != std.ascii.toLower(e)) return false;
+        const w = nextFoldedUnquoted(word, &wi) orelse return nextFoldedUnquoted(entry, &ei) == null;
+        const e = nextFoldedUnquoted(entry, &ei) orelse return false;
+        if (w != e) return false;
     }
+}
+
+/// The code point at `i` in `s` with shell quoting read out, folded the way
+/// `nextFolded` folds it, advancing `i` past the bytes it took. The quote
+/// characters are ASCII, so they never hide inside a multi-byte sequence and
+/// skipping them byte-wise cannot split one. Folding here is the same rule
+/// `eqlIgnoreCase` applies to a credential name: a word that reaches a file
+/// through a caseless filesystem spelling is the same word there, and an
+/// ASCII-only fold read the KELVIN SIGN and the long s as ordinary bytes.
+fn nextFoldedUnquoted(s: []const u8, i: *usize) ?u21 {
+    while (i.* < s.len) {
+        if (std.mem.indexOfScalar(u8, quote_characters, s[i.*]) != null) {
+            i.* += 1;
+            continue;
+        }
+        return nextFolded(s, i);
+    }
+    return null;
 }
 
 /// Checks whether a command contains or executes a command in `deny_list`. An
@@ -8215,6 +8222,18 @@ test "a quote inside a denied word does not put it past the check" {
     // entry it was never equal to.
     try std.testing.expect(deniedInCommand("sudoku solve", &list) == null);
     try std.testing.expect(deniedInCommand("ls -la", &list) == null);
+}
+
+test "a denied word spelled with a folded character does not put it past the check" {
+    // The credential rule folds a name the way a caseless filesystem does,
+    // and this walk folded ASCII only: `ma\u{212a}e` is the entry `make`
+    // survived an ASCII fold, beside the `id_r\u{017f}a` spelling the
+    // credential rule already refuses. The shell still runs the word the
+    // entry names, so the two checks have to read one word alike.
+    const list = [_][]const u8{ "make", "sadd" };
+    try std.testing.expectEqualStrings("make", deniedInCommand("ma\u{212a}e all", &list).?);
+    try std.testing.expectEqualStrings("sadd", deniedInCommand("\u{017f}add all", &list).?);
+    try std.testing.expect(deniedInCommand("ma\u{212a}ex all", &list) == null);
 }
 
 test "a fuzzed deny entry refuses the command it spells, in any shape around it" {

@@ -3158,6 +3158,22 @@ test "a setting the wizard writes is the value the reader finds" {
     try std.testing.fuzz({}, fuzzSetValue, .{ .corpus = &set_value_corpus });
 }
 
+test "a wizard answer cut at the cap keeps whole characters" {
+    // 511 ASCII bytes then a three-byte character straddling byte 512: the
+    // raw slice held the lead byte alone, and the value written carried
+    // half a character the reader then quoted as U+FFFD.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var line: std.ArrayList(u8) = .empty;
+    for (0..511) |_| try line.append(arena, 'a');
+    try line.appendSlice(arena, "\u{20ac}rest\nmodel = \"old\"\n");
+    const at = std.mem.indexOfScalar(u8, line.items, '\n') orelse return error.TestUnexpectedResult;
+    const answer = chat.clamp(line.items[0..at], set_value_answer_bytes);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(answer));
+    try std.testing.expectEqual(@as(usize, 511), answer.len);
+}
+
 /// The text settings the wizard asks for, with the table each one is in.
 const set_value_strings = [_]struct { table: []const u8, key: []const u8 }{
     .{ .table = "", .key = "model" },
@@ -3191,7 +3207,11 @@ fn fuzzSetValue(_: void, smith: *std.testing.Smith) !void {
     // input carries both sides of the write and a mutation reaches the value
     // and the document it is written into.
     const at = std.mem.indexOfScalar(u8, input, '\n') orelse input.len;
-    const answer = input[0..@min(at, set_value_answer_bytes)];
+    // Cut on a codepoint boundary like every other budget in this program:
+    // a 512-byte cap landing inside `€` (bytes 512-514 of the line) left a
+    // lead byte with no continuation behind it, and the value the wizard
+    // wrote held half a character the reader then quoted as U+FFFD.
+    const answer = chat.clamp(input[0..at], set_value_answer_bytes);
     const document = if (at < input.len) input[at + 1 ..] else "";
     const before = parse(arena, document);
 

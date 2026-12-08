@@ -28,7 +28,7 @@ const chat = @import("chat.zig");
 /// ASCII only, because this is the byte set `std.mem.trim` takes. The value a
 /// reader trims is not always ASCII: `trimEnvValue` below is what every reader
 /// calls, and it takes the rest of Unicode's whitespace off first.
-pub const env_surrounding = " \t\r\n";
+pub const env_surrounding = " \t\r\n\u{b}\u{c}";
 
 /// The rest of what Unicode calls whitespace, each as the UTF-8 it is spelled
 /// with. A value typed at a prompt carries none of these; a value copied does:
@@ -52,6 +52,12 @@ const unicode_spaces = [_][]const u8{
     "\u{00a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}",
     "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}",
     "\u{200a}", "\u{2028}", "\u{2029}", "\u{202f}", "\u{205f}", "\u{3000}",
+    // NEXT LINE is White_Space too, and the one a word processor's line break
+    // becomes when an editor re-encodes it: `C2 85` at either end of a key
+    // went into the header with every request refused, beside the U+00A0
+    // spelling above. The ASCII vertical tab and form feed are in
+    // `env_surrounding` for the same reason.
+    "\u{0085}",
 };
 
 /// An environment value with the whitespace a value arrives wrapped in taken
@@ -120,8 +126,14 @@ test "every variable is trimmed of the whitespace a copy carries, and only at it
     try std.testing.expectEqualStrings("sk-or-v1-abc", trimEnvValue(pasted));
 
     // A file from a word processor names its break with U+2028, and a value
-    // copied out of a CJK page is padded with U+3000.
+    // copied out of a CJK page is padded with U+3000. NEXT LINE (U+0085) is
+    // the same break after a re-encode, and a vertical tab or form feed is
+    // the same byte a wrapper leaves: each reads as nothing on screen and
+    // went into the header beside the key.
     try std.testing.expectEqualStrings("https://api.example.test/v1", trimEnvValue("\u{2028}https://api.example.test/v1\u{3000}"));
+    try std.testing.expectEqualStrings("sk-x", trimEnvValue("\u{0085}sk-x\u{0085}"));
+    try std.testing.expectEqualStrings("sk-x", trimEnvValue("\u{b}\u{c} sk-x \u{c}\u{b}"));
+    try std.testing.expectEqualStrings("", trimEnvValue("\u{0085}\u{b}"));
     try std.testing.expectEqualStrings("sk-x", trimEnvValue("\u{00a0}\u{3000} sk-x \t\u{202f}"));
 
     // Both kinds at once, which one pass over either set cannot do: the ASCII
