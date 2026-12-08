@@ -38,6 +38,9 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `${{ }}` context (`github.event.*`, the head/base/ref names, `inputs.*`)
   interpolated into a `run:` body, where Actions substitutes before the
   shell parses and quoting the expansion quotes nothing.
+- Tests that skip themselves now print the reason they ran nothing, instead
+  of counting as a pass with no line naming the skip, so a green run that
+  measured less says so where it ran.
 - The changelog no longer lists a `0.21.0` release. No such version was
   tagged or published: `build.zig.zon` went from `0.20.0` to `0.22.0`, so
   the allocation and lint changes the phantom heading claimed ship in

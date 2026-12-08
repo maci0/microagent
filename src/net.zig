@@ -620,7 +620,10 @@ test "syncDir pushes an existing directory and reports a missing one" {
     // A directory that does not exist is reported, on every platform with a
     // directory sync. Windows and WASI return before any open, so they are
     // skipped rather than asserted.
-    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        std.debug.print("\nskipped: Windows and WASI return before any open, so syncDir is not asserted here\n", .{});
+        return error.SkipZigTest;
+    }
     const io = std.testing.io;
     var missing: Io.Dir = try std.Io.Dir.cwd().openDir(io, ".", .{});
     defer missing.close(io);

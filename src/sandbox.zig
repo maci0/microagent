@@ -999,15 +999,27 @@ test "a path spelled in the other normalization is inside the root" {
     // every name carrying a diacritic.
     const nfd = "So\u{308}me";
     const nfc = "S\u{f6}me";
-    if (std.mem.eql(u8, nfd, nfc)) return;
+    if (std.mem.eql(u8, nfd, nfc)) {
+        std.debug.print("\nskipped: the two spellings are byte-identical here, so the normalization mismatch is not shown here\n", .{});
+        return error.SkipZigTest;
+    }
     try tmp.dir.createDirPath(io, nfd);
     const made = try std.fs.path.join(arena, &.{ base, nfd });
-    const stored = std.Io.Dir.cwd().realPathFileAlloc(io, made, arena) catch return;
+    const stored = std.Io.Dir.cwd().realPathFileAlloc(io, made, arena) catch {
+        std.debug.print("\nskipped: the directory just created could not be resolved, so the normalization mismatch is not shown here\n", .{});
+        return error.SkipZigTest;
+    };
     // A filesystem that keeps one spelling cannot show the mismatch.
-    if (!std.mem.endsWith(u8, stored, nfd)) return;
+    if (!std.mem.endsWith(u8, stored, nfd)) {
+        std.debug.print("\nskipped: this filesystem keeps one spelling, so the normalization mismatch is not shown here\n", .{});
+        return error.SkipZigTest;
+    }
     // ext4 and most Linux filesystems compare names byte for byte, so the
     // other spelling names no directory and there is nothing to resolve.
-    tmp.dir.access(io, nfc, .{}) catch return error.SkipZigTest;
+    tmp.dir.access(io, nfc, .{}) catch {
+        std.debug.print("\nskipped: this filesystem does not resolve the other spelling, so the normalization mismatch is not shown here\n", .{});
+        return error.SkipZigTest;
+    };
     const writable_roots = [_][]const u8{stored};
 
     // The path a user or a model typed, in the spelling the directory was

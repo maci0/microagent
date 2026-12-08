@@ -425,15 +425,27 @@ test "a home spelled in the other normalization still cuts the record" {
     // was made with, and `HOME` carries the one an account record typed.
     const nfd = "So\u{308}me";
     const nfc = "S\u{f6}me";
-    if (std.mem.eql(u8, nfd, nfc)) return;
+    if (std.mem.eql(u8, nfd, nfc)) {
+        std.debug.print("\nskipped: the two spellings are byte-identical here, so the normalization mismatch is not shown here\n", .{});
+        return error.SkipZigTest;
+    }
     try f.tmp.dir.createDirPath(io, nfd);
     const made = try std.fs.path.join(arena, &.{ base, nfd });
-    const kernel = std.Io.Dir.cwd().realPathFileAlloc(io, made, arena) catch return;
+    const kernel = std.Io.Dir.cwd().realPathFileAlloc(io, made, arena) catch {
+        std.debug.print("\nskipped: the directory just created could not be resolved, so the normalization mismatch is not shown here\n", .{});
+        return error.SkipZigTest;
+    };
     // A filesystem that stores one spelling cannot show the mismatch.
-    if (!std.mem.endsWith(u8, kernel, nfd)) return;
+    if (!std.mem.endsWith(u8, kernel, nfd)) {
+        std.debug.print("\nskipped: this filesystem stores one spelling, so the normalization mismatch is not shown here\n", .{});
+        return error.SkipZigTest;
+    }
     // ext4 and most Linux filesystems compare names byte for byte, so the
     // other spelling names no directory and there is nothing to resolve.
-    f.tmp.dir.access(io, nfc, .{}) catch return error.SkipZigTest;
+    f.tmp.dir.access(io, nfc, .{}) catch {
+        std.debug.print("\nskipped: this filesystem does not resolve the other spelling, so the normalization mismatch is not shown here\n", .{});
+        return error.SkipZigTest;
+    };
     const typed = try std.fs.path.join(arena, &.{ base, nfc });
 
     var env: std.process.Environ.Map = .init(std.testing.allocator);
@@ -733,7 +745,10 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
 // leaked a handle per level of depth still under it. The walk is drained before
 // it is deinited, so the count is the same whatever the loop gave up on.
 test "a walk that gives up mid-tree leaves no descriptor behind" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    if (@import("builtin").os.tag != .linux) {
+        std.debug.print("\nskipped: not Linux, so the descriptor count this test holds is not measured here\n", .{});
+        return error.SkipZigTest;
+    }
     const gpa = std.testing.allocator;
     var f = try StoreFixture.init(gpa);
     defer f.deinit();
