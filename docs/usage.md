@@ -1132,7 +1132,11 @@ so restore one copy somewhere harmless before trusting the habit.
 template write atomically, so a power loss leaves the old config or the new one, never half of
 either — but a bad edit, a `rm`, or a run whose tools write bad content for hours is logical
 corruption no atomic rename protects against, and there is no point-in-time copy to fall back to.
-Recover a config by restoring the operator's copy or by running `microagent setup` again; recover
+A `setup` save that changes something first keeps the config it replaces beside it as
+`<path>.bak` (one copy, 0600, refreshed on each changing save), so a save that turns out wrong
+rolls back by copying `<path>.bak` back over `<path>`; that copy lives in the same directory and
+under the same credentials, so it covers a bad save, not a deleted directory. Recover a config
+otherwise by restoring the operator's copy or by running `microagent setup` again; recover
 the tree from version control. The tool's `write`/`edit` replace files whole, so the loss window
 inside a single file is one completed write, not a torn file.
 

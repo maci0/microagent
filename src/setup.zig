@@ -212,6 +212,22 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     var changed = false;
     if (!std.mem.eql(u8, wizard.text, original)) {
         try std.Io.Dir.cwd().setFilePermissions(io, path, .fromMode(0o600), .{});
+        // One copy of the config this save replaces, beside it as `<path>.bak`
+        // (0600, through the same atomic writer), so a wizard save that turns
+        // out wrong rolls back by copying it back over `path` with no network
+        // and no re-answering every question. One copy, refreshed on each save
+        // that changes anything, the way `update` keeps one `<path>.prev`: it
+        // covers a bad save, not a deleted directory, and it is named below so
+        // the operator knows where the way back is. Best-effort only: a copy
+        // that cannot be kept costs the way back, never the save, so it is
+        // named on stderr and the save goes on.
+        const bak = try arena.print("{s}.bak", .{path});
+        var kept = true;
+        tool.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
+            net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+            kept = false;
+        };
+        if (kept) net.note(io, arena, "Previous config kept beside it: {s}\n", .{chat.safeTextAll(arena, bak)});
         try tool.writeFileAtomic(io, std.Io.Dir.cwd(), path, wizard.text);
         changed = true;
     }

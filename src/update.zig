@@ -601,7 +601,19 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
     // that `hardLink` would refuse, nor be mistaken for the binary this
     // install is about to set aside.
     dir.deleteFile(io, prev) catch {};
+    var linked = true;
     dir.hardLink(target, dir, prev, io, .{}) catch {
+        linked = false;
+    };
+    if (linked) {
+        // A hard link publishes a name, not bytes: the inode it names is the
+        // running binary's own, whose bytes are durable because that binary
+        // runs, but the link's directory entry is this call's to make durable,
+        // and the `syncDir` after the copy path below is shared with it.
+        net.syncDir(dir, prev) catch {};
+        return;
+    }
+    {
         const bytes = dir.readFileAlloc(io, target, std.heap.page_allocator, .limited(max_asset_bytes)) catch |err| {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;
@@ -624,7 +636,7 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;
         };
-    };
+    }
     net.syncDir(dir, prev) catch {};
 }
 

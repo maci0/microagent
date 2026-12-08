@@ -23,6 +23,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- A session store prune past the age window, or of more than one log at once,
+  is named on stderr with both counts, as the usage reference already promised:
+  a store emptied by a jumped clock now has a line to connect it to.
+- `microagent setup` keeps the config it replaces beside the save as
+  `<path>.bak` (0600, one copy), so a bad save rolls back by copying it back.
+- `microagent update` syncs the directory entry of the `<path>.prev` hard link
+  it keeps, so the rollback copy it names is durable, not only its bytes.
 - The changelog no longer lists a `0.21.0` release. No such version was
   tagged or published: `build.zig.zon` went from `0.20.0` to `0.22.0`, so
   the allocation and lint changes the phantom heading claimed ship in

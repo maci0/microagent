@@ -710,7 +710,19 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     if (failed != 0) net.note(io, arena, "microagent: {d} of {d} session logs under {s} could not be deleted ({s}); the store stays over its {d}-log limit and holds logs past the {d}-day age window until they can be\n", .{
         failed, deleting, shown, @errorName(first_err.?), keep, max_session_log_age_days,
     });
-    return deleting - failed;
+    // A prune past the age window, or of more than one log at once, is named
+    // with both counts: the age window is the half a jumped-forward clock can
+    // empty a store through in one pass, and a single-log over-count prune is
+    // the ordinary case a busy machine hits every run. Only a prune that
+    // deleted something is named, so a pass that deleted nothing has no line
+    // claiming two windows did work they did not.
+    const removed = deleting - failed;
+    if (removed > 1 or (removed > 0 and stampExpired(found.items[0].key.stamp, now_ns))) {
+        net.note(io, arena, "microagent: {d} of {d} session logs under {s} were pruned ({d}-log limit, {d}-day age window)\n", .{
+            removed, found.items.len, shown, keep, max_session_log_age_days,
+        });
+    }
+    return removed;
 }
 
 // A walk that returns before it has finished leaves every directory below the
