@@ -216,6 +216,11 @@ fn resolvedRoot(env: *const std.process.Environ.Map, arena: std.mem.Allocator, p
 /// otherwise.
 pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skills {
     var found: std.ArrayList(Skill) = .empty;
+    // Names already taken, across every root, so the duplicate check below
+    // is one hash lookup per skill rather than a scan of every skill found
+    // so far: that scan made discovery quadratic in the number of skills
+    // (200 skills is 20k name comparisons, each a string compare).
+    var taken: std.StringHashMap(void) = .init(arena);
     for (root_list) |root| {
         // `openDirAbsolute` asserts an absolute path, but `std.fs.path.resolve`
         // only normalizes lexically: it never absolutizes a relative root
@@ -236,7 +241,7 @@ pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skill
                 continue;
             };
         };
-        appendRootSkills(io, arena, dir, root.path, &found) catch |err| switch (err) {
+        appendRootSkills(io, arena, dir, root.path, &found, &taken) catch |err| switch (err) {
             // The roots already walked are still handed back in the order the
             // sort puts them in: an unsorted list is the one thing `sortByName`
             // exists to stop, and it does not matter that the run is ending.
@@ -254,7 +259,7 @@ pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skill
 /// whatever happened. The handle is closed here rather than by a `defer` in the
 /// walk above, because that defer belongs to the whole function and every root
 /// in the list kept its handle open until the last one was read.
-fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []const u8, found: *std.ArrayList(Skill)) error{OutOfMemory}!void {
+fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []const u8, found: *std.ArrayList(Skill), taken: *std.StringHashMap(void)) error{OutOfMemory}!void {
     defer dir.close(io);
     var it = dir.iterate();
     while (true) {
@@ -307,10 +312,17 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
         };
-        if ((Skills{ .items = found.items }).get(name)) |_| {
+        if (taken.contains(name)) {
             net.note(io, arena, "microagent: skill {s} is already loaded from another directory; the first one wins\n", .{chat.safeTextAll(arena, name)});
             continue;
         }
+        // Recorded before the append below can fail: a name whose append
+        // failed stops discovery (the caller returns what is held), so no
+        // later skill is judged against a name that was never entered.
+        taken.put(name, {}) catch |err| {
+            net.note(io, arena, "microagent: skill {s}: its name could not be recorded ({s}); it is skipped\n", .{chat.safeTextAll(arena, name), @errorName(err)});
+            continue;
+        };
         // A listing that stops holding skills is a listing the provider is
         // never shown, so the run is not told about a skill the operator
         // installed. The ones already in are kept, since each was read and

@@ -2790,19 +2790,21 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
         // `max_edit_bytes` held one whole copy of every intermediate file,
         // hundreds of megabytes for the largest files the tool accepts.
         //
-        // `copyForwards` is what makes writing into the read buffer legal: the
+        // `@memmove` is what makes writing into the read buffer legal: the
         // destination always starts at or before the source, and the two ranges
-        // only overlap in the span being replaced.
+        // only overlap in the span being replaced. It also lowers to the
+        // word-at-a-time memmove in release builds, where the element loop
+        // stays byte-at-a-time.
         var written: usize = 0;
         var rest = raw;
         while (std.mem.indexOf(u8, rest, old)) |at| {
-            std.mem.copyForwards(u8, raw[written..][0..at], rest[0..at]);
+            if (at != 0) @memmove(raw[written..][0..at], rest[0..at]);
             written += at;
-            std.mem.copyForwards(u8, raw[written..][0..new.len], new);
+            @memmove(raw[written..][0..new.len], new);
             written += new.len;
             rest = rest[at + old.len ..];
         }
-        std.mem.copyForwards(u8, raw[written..][0..rest.len], rest);
+        if (rest.len != 0 and written != raw.len - rest.len) @memmove(raw[written..][0..rest.len], rest);
         buf = .{ .items = raw[0 .. written + rest.len], .capacity = raw.len, .pointer_stability = .{} };
     } else {
         // A replacement longer than the text it replaces cannot be written

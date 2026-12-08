@@ -1,8 +1,8 @@
-//! A `memcpy` that moves a word at a time, for the `ReleaseSmall` build.
+//! A `memcpy` and `memmove` that move a word at a time, for the `ReleaseSmall` build.
 //!
 //! Zig's compiler runtime copies a byte per iteration in that mode, about four instructions a byte,
 //! and the request path copies its body through several writers: a full run spent 36% of its
-//! instructions there. This one is under a fifth of that. It replaces the runtime's weak `memcpy`
+//! instructions there. This one is under a fifth of that. It replaces the runtime's weak `memcpy` and `memmove`
 //! only where the runtime's is the slow one: `ReleaseSmall` on Linux with no libc.
 //!
 //! The module is compiled with `-fno-builtin` (build.zig). Without it LLVM recognizes the loop below
@@ -15,10 +15,40 @@ const word = @sizeOf(u64);
 
 /// Copies `len` bytes from `src` to `dest`, which must not overlap. Neither pointer needs alignment.
 pub fn memcpyWords(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
+    return copyWords(dest, src, len, .forward);
+}
+
+/// Copies `len` bytes from `src` to `dest`, where the ranges may overlap either way. Neither pointer needs alignment.
+pub fn memmoveWords(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
+    const d = dest orelse return dest;
+    const s = src orelse return dest;
+    return copyWords(dest, src, len, if (@intFromPtr(d) <= @intFromPtr(s)) .forward else .backward);
+}
+
+fn copyWords(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize, direction: enum { forward, backward }) ?[*]u8 {
     @setRuntimeSafety(false);
     if (len == 0) return dest;
     const d = dest.?;
     const s = src.?;
+    if (direction == .backward) {
+        var at: usize = len;
+        while (at >= 4 * word) {
+            at -= 4 * word;
+            inline for (0..4) |lane| {
+                const i = 3 - lane;
+                @as(*align(1) u64, @ptrCast(d + at + i * word)).* = @as(*align(1) const u64, @ptrCast(s + at + i * word)).*;
+            }
+        }
+        while (at >= word) {
+            at -= word;
+            @as(*align(1) u64, @ptrCast(d + at)).* = @as(*align(1) const u64, @ptrCast(s + at)).*;
+        }
+        while (at > 0) {
+            at -= 1;
+            d[at] = s[at];
+        }
+        return dest;
+    }
     var at: usize = 0;
     while (at + 4 * word <= len) : (at += 4 * word) {
         inline for (0..4) |lane| {
@@ -35,6 +65,7 @@ pub fn memcpyWords(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize) 
 comptime {
     if (builtin.mode == .small and builtin.target.os.tag == .linux and !builtin.link_libc and !builtin.is_test) {
         @export(&memcpyWords, .{ .name = "memcpy", .linkage = .strong });
+        @export(&memmoveWords, .{ .name = "memmove", .linkage = .strong });
     }
 }
 
@@ -58,4 +89,25 @@ test "memcpyWords copies every length between every pair of alignments" {
 
 test "memcpyWords with a zero length accepts null pointers, as the C contract does" {
     try std.testing.expectEqual(@as(?[*]u8, null), memcpyWords(null, null, 0));
+}
+
+test "memmoveWords copies overlapping ranges in both directions" {
+    var src: [128]u8 = undefined;
+    for (&src, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
+    for (0..29) |gap| {
+        for (0..90) |len| {
+            var buf: [128]u8 = src;
+            const got = memmoveWords(buf[0..].ptr, buf[gap..].ptr, len);
+            try std.testing.expectEqual(@as(?[*]u8, buf[0..].ptr), got);
+            try std.testing.expectEqualSlices(u8, src[gap..][0..len], buf[0..len]);
+            var buf2: [128]u8 = src;
+            const got2 = memmoveWords(buf2[gap..].ptr, buf2[0..].ptr, len);
+            try std.testing.expectEqual(@as(?[*]u8, buf2[gap..].ptr), got2);
+            try std.testing.expectEqualSlices(u8, src[0..len], buf2[gap..][0..len]);
+        }
+    }
+}
+
+test "memmoveWords with a zero length accepts null pointers, as the C contract does" {
+    try std.testing.expectEqual(@as(?[*]u8, null), memmoveWords(null, null, 0));
 }

@@ -797,11 +797,9 @@ fn linkRest(buf: []u8, dir_end: []const u8, target: []const u8, after: []const u
     if (n > buf.len) return error.NameTooLong;
     if (after.len != 0) {
         const tail = buf[n - after.len .. n];
-        if (@intFromPtr(tail.ptr) <= @intFromPtr(after.ptr)) {
-            std.mem.copyForwards(u8, tail, after);
-        } else {
-            std.mem.copyBackwards(u8, tail, after);
-        }
+        // One memmove either way: it picks its direction from the pointers,
+        // and lowers to the word-at-a-time memmove in release builds.
+        @memmove(tail, after);
     }
     @memcpy(buf[0..dir_end.len], dir_end);
     if (lead_sep != 0) buf[dir_end.len] = path_sep;
@@ -854,8 +852,17 @@ pub fn nextLineEnd(pending: []const u8, scanned: *usize) ?usize {
 /// the copy the cap exists to avoid.
 pub fn dropPending(pending: *std.ArrayList(u8), scanned: ?*usize, consumed: usize) void {
     if (consumed == 0) return;
+    if (consumed >= pending.items.len) {
+        pending.shrinkRetainingCapacity(0);
+        if (scanned) |cursor| cursor.* -|= @min(consumed, cursor.*);
+        return;
+    }
     const kept = pending.items.len - consumed;
-    std.mem.copyForwards(u8, pending.items[0..kept], pending.items[consumed..]);
+    // `@memmove` rather than `copyForwards`: the ranges overlap by
+    // construction, and a memmove lowers to the word-at-a-time `memmove`
+    // this build exports for its release mode, where the element loop
+    // `copyForwards` expands to stays byte-at-a-time.
+    @memmove(pending.items[0..kept], pending.items[consumed..]);
     pending.shrinkRetainingCapacity(kept);
     if (scanned) |cursor| cursor.* -|= consumed;
 }

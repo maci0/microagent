@@ -308,7 +308,9 @@ pub const Server = struct {
                 if (at > max_frame_bytes) return error.FrameTooLong;
                 const line = try line_arena.dupe(u8, stdio.pending.items[0..at]);
                 const rest = stdio.pending.items.len - (at + 1);
-                std.mem.copyForwards(u8, stdio.pending.items[0..rest], stdio.pending.items[at + 1 ..]);
+                // `@memmove` for the reason `net.dropPending` gives: the
+                // ranges overlap, and the fast path is the exported memmove.
+                if (rest != 0) @memmove(stdio.pending.items[0..rest], stdio.pending.items[at + 1 ..]);
                 stdio.pending.shrinkRetainingCapacity(rest);
                 if (stdio.pending.capacity > pending_keep_bytes and rest <= pending_keep_bytes)
                     stdio.pending.shrinkAndFree(pending_allocator, rest);
