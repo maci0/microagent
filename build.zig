@@ -185,6 +185,21 @@ pub fn build(b: *std.Build) void {
 
     // These tests read tracked files directly from the build root.
     for ([_][]const u8{
+        "src/acp.zig",
+        "src/chat.zig",
+        "src/clispec.zig",
+        "src/config.zig",
+        "src/conversation.zig",
+        "src/main.zig",
+        "src/mcp.zig",
+        "src/net.zig",
+        "src/sandbox.zig",
+        "src/session.zig",
+        "src/setup.zig",
+        "src/skill.zig",
+        "src/stream.zig",
+        "src/tool.zig",
+        "src/update.zig",
         "docs/usage.md",
         "docs/microagent.1",
         "config.example.toml",

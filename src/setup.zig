@@ -5,7 +5,6 @@ const chat = @import("chat.zig");
 const config = @import("config.zig");
 const mcp = @import("mcp.zig");
 const net = @import("net.zig");
-const tool = @import("tool.zig");
 
 pub const usage =
     "usage: microagent setup [--config <file>]\n" ++
@@ -223,12 +222,12 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
         // named on stderr and the save goes on.
         const bak = try arena.print("{s}.bak", .{path});
         var kept = true;
-        tool.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
+        net.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
             net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
             kept = false;
         };
         if (kept) net.note(io, arena, "Previous config kept beside it: {s}\n", .{chat.safeTextAll(arena, bak)});
-        try tool.writeFileAtomic(io, std.Io.Dir.cwd(), path, wizard.text);
+        try net.writeFileAtomic(io, std.Io.Dir.cwd(), path, wizard.text);
         changed = true;
     }
     net.note(io, arena, "Saved config: {s}\n", .{chat.safeTextAll(arena, path)});

@@ -1,7 +1,8 @@
 //! What the four modules that touch the machine share: the CA-bundle escape
 //! hatch, the home directory and the variables read out of the environment, a
 //! deadline, the two output sinks (stderr for notes and stdout for the
-//! answers a caller parses), the path a write through a symlink really lands on,
+//! answers a caller parses), the path a write through a symlink lands on,
+//! the atomic whole-file writer every editing tool and the setup wizard share,
 //! which urls a credential may be sent to, the two budgets a value read out of
 //! the environment or off the wire is held to, the line framing a streamed body
 //! is cut on, the retry policy both network paths answer with, and the reading
@@ -678,6 +679,90 @@ pub fn syncDir(dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
         .ACCES => return error.AccessDenied,
         else => return error.Unexpected,
     }
+}
+
+/// The permission bits of a mode: the nine `rwx` ones, and nothing else. A
+/// rename carries the temporary file's mode to the destination, so this is what
+/// decides what a rewritten file comes back as.
+///
+/// The setuid, setgid and sticky bits are not carried. A destination that has
+/// one is a file whose owner the run may not be, and a rewrite hands the
+/// destination's mode to bytes the model wrote: `write` over a 0o4755 helper
+/// installed in a system directory leaves a setuid file holding the model's
+/// text, which is a local privilege escalation out of a writer whose job is
+/// editing a file. The kernel's umask does not clear those bits (it never has),
+/// so the only place they are dropped is here. The sticky bit is dropped for
+/// the same reason and means nothing on a regular file, so nothing is lost by
+/// leaving it out.
+pub const permission_bits: std.posix.mode_t = 0o777;
+
+/// Writes `bytes` over `path` so a write that does not finish cannot leave half
+/// a file where a whole one was.
+///
+/// `Dir.writeFile` opens the destination truncating and then writes into it, so
+/// a full disk, a signal or a limit part way through leaves the model reading
+/// a source file that is now shorter than it was, with the bytes that were
+/// there gone and no copy of them anywhere. The bytes go to a temporary file
+/// beside the destination and a rename puts them in place, so a reader sees
+/// either the old file whole or the new one whole. `microagent update` replaced the binary this way;
+/// this is the general writer the editing tools and the setup wizard share.
+///
+/// A rename replaces the name it is given, so a symlink would become a regular
+/// file and the tree would gain one, so the link is followed first, through the
+/// same resolver `update` uses. The mode the destination already has is carried
+/// over, because the rename brings the temporary file's mode with it and a
+/// 0o600 file that comes back 0o644 is a change the run was never asked to make.
+///
+/// The bytes are flushed before the rename, not after it, and that is the last
+/// thing this function does that a plain write would not. The rename is the
+/// moment the caller's answer ("wrote N bytes to P") becomes a claim about the
+/// destination, and a machine that loses power between the rename and the disk
+/// taking the bytes comes back with the name in place and nothing behind it: a
+/// source file the model is told it wrote, read back as an empty or a partial
+/// one. That is the same window `update.replaceBinary` closes for the binary and
+/// `writeDefaultConfig` closes for the config, for the same reason; this is the
+/// one general writer in the program.
+///
+/// The flush costs one disk round trip per file written and nothing at all in a
+/// run that writes nothing, which is why it sits here and not on the path every
+/// caller takes. It is the temporary file that is flushed, not the
+/// destination: before the rename the destination holds whatever it held before,
+/// so syncing it would promise durability for bytes this write is not
+/// responsible for.
+pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const u8) !void {
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+    var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+    const target = try resolveSymlinkTarget(io, dir, path, &link_buf, &cur_buf, &next_buf);
+    // Only the permission bits: the stat also carries the file type, and a
+    // create mode is a permission set.
+    const permissions: Io.File.Permissions = if (dir.statFile(io, target, .{})) |stat|
+        .fromMode(stat.permissions.toMode() & permission_bits)
+    else |err| switch (err) {
+        error.FileNotFound => .default_file,
+        else => |e| return e,
+    };
+    var af = try dir.createFileAtomic(io, target, .{
+        .replace = true,
+        .make_path = true,
+        .permissions = permissions,
+    });
+    defer af.deinit(io);
+    try af.file.writeStreamingAll(io, bytes);
+    // Before the rename, so the name the rename puts these bytes under cannot
+    // outlive them. A flush that fails leaves the destination exactly as it was,
+    // because the rename never happens: the caller's failure is one it can
+    // report and the model can act on, rather than a file that is half a
+    // source file.
+    try af.file.sync(io);
+    try af.replace(io);
+    // The rename published the name; the name lives in the parent directory,
+    // which the file sync above does not cover. Without this, a power loss
+    // after a write the caller already reported can lose the file entirely: the
+    // old inode is gone with the rename and the new directory entry never
+    // reached disk. The bytes are durable before the rename, so a directory
+    // sync that fails here is reported as the write's own failure.
+    try syncDir(dir, target);
 }
 
 test "syncDir pushes an existing directory and reports a missing one" {

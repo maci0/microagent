@@ -2588,94 +2588,9 @@ fn toolWrite(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writabl
     // `applyEdit` refuses a replacement that would grow the file.
     if (content.len > max_edited_bytes)
         return arena.print("error: content is {d} bytes, over the {d}-byte limit; write it in pieces, or use `bash` if the file is a generated artifact", .{ content.len, max_edited_bytes });
-    writeFileAtomic(io, std.Io.Dir.cwd(), path, content) catch |err|
+    net.writeFileAtomic(io, std.Io.Dir.cwd(), path, content) catch |err|
         return writeFailed(arena, env, path, err);
     return arena.print("wrote {d} bytes to {s}", .{ content.len, shownPath(arena, env, path) });
-}
-
-/// The permission bits of a mode: the nine `rwx` ones, and nothing else. A
-/// rename carries the temporary file's mode to the destination, so this is what
-/// decides what a rewritten file comes back as.
-///
-/// The setuid, setgid and sticky bits are not carried. A destination that has
-/// one is a file whose owner the run may not be, and a rewrite hands the
-/// destination's mode to bytes the model wrote: `write` over a 0o4755 helper
-/// installed in a system directory leaves a setuid file holding the model's
-/// text, which is a local privilege escalation out of a tool whose job is
-/// editing a file. The kernel's umask does not clear those bits (it never has),
-/// so the only place they are dropped is here. The sticky bit is dropped for
-/// the same reason and means nothing on a regular file, so nothing is lost by
-/// leaving it out.
-pub const permission_bits: std.posix.mode_t = 0o777;
-
-/// Writes `bytes` over `path` so a write that does not finish cannot leave half
-/// a file where a whole one was.
-///
-/// `Dir.writeFile` opens the destination truncating and then writes into it, so
-/// a full disk, a signal or a limit part way through leaves the model reading
-/// a source file that is now shorter than it was, with the bytes that were
-/// there gone and no copy of them anywhere. The bytes go to a temporary file
-/// beside the destination and a rename puts them in place, so a reader sees
-/// either the old file whole or the new one whole. `microagent update` already
-/// replaces the binary this way; the two tools that edit a user's files were
-/// the one place that did not.
-///
-/// A rename replaces the name it is given, so a symlink would become a regular
-/// file and the tree would gain one, so the link is followed first, through the
-/// same resolver `update` uses. The mode the destination already has is carried
-/// over, because the rename brings the temporary file's mode with it and a
-/// 0o600 file that comes back 0o644 is a change the run was never asked to make.
-///
-/// The bytes are flushed before the rename, not after it, and that is the last
-/// thing this function does that a plain write would not. The rename is the
-/// moment the tool's answer ("wrote N bytes to P") becomes a claim about the
-/// destination, and a machine that loses power between the rename and the disk
-/// taking the bytes comes back with the name in place and nothing behind it: a
-/// source file the model is told it wrote, read back as an empty or a partial
-/// one. That is the same window `update.replaceBinary` closes for the binary and
-/// `writeDefaultConfig` closes for the config, for the same reason; this is the
-/// one writer in the program that did not.
-///
-/// The flush costs one disk round trip per file written and nothing at all in a
-/// run that writes nothing, which is why it sits here and not on the path every
-/// tool call takes. It is the temporary file that is flushed, not the
-/// destination: before the rename the destination holds whatever it held before,
-/// so syncing it would promise durability for bytes this write is not
-/// responsible for.
-pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const u8) !void {
-    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
-    var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
-    const target = try net.resolveSymlinkTarget(io, dir, path, &link_buf, &cur_buf, &next_buf);
-    // Only the permission bits: the stat also carries the file type, and a
-    // create mode is a permission set.
-    const permissions: Io.File.Permissions = if (dir.statFile(io, target, .{})) |stat|
-        .fromMode(stat.permissions.toMode() & permission_bits)
-    else |err| switch (err) {
-        error.FileNotFound => .default_file,
-        else => |e| return e,
-    };
-    var af = try dir.createFileAtomic(io, target, .{
-        .replace = true,
-        .make_path = true,
-        .permissions = permissions,
-    });
-    defer af.deinit(io);
-    try af.file.writeStreamingAll(io, bytes);
-    // Before the rename, so the name the rename puts these bytes under cannot
-    // outlive them. A flush that fails leaves the destination exactly as it was,
-    // because the rename never happens: the caller's failure is one it can
-    // report and the model can act on, rather than a file that is half a
-    // source file.
-    try af.file.sync(io);
-    try af.replace(io);
-    // The rename published the name; the name lives in the parent directory,
-    // which the file sync above does not cover. Without this, a power loss
-    // after a write the tool already reported can lose the file entirely: the
-    // old inode is gone with the rename and the new directory entry never
-    // reached disk. The bytes are durable before the rename, so a directory
-    // sync that fails here is reported as the write's own failure.
-    try net.syncDir(dir, target);
 }
 
 fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8, env: ?*const std.process.Environ.Map) ![]const u8 {
@@ -2703,7 +2618,7 @@ fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable
         .refused => |message| return message,
         .text => |text| text,
     };
-    writeFileAtomic(io, std.Io.Dir.cwd(), path, done.bytes) catch |err|
+    net.writeFileAtomic(io, std.Io.Dir.cwd(), path, done.bytes) catch |err|
         return writeFailed(arena, env, path, err);
     return arena.print("replaced {d} occurrence(s) in {s}", .{ done.count, shownPath(arena, env, path) });
 }
@@ -3035,7 +2950,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
     var wrote: usize = 0;
     for (files.items) |file| {
         if (file.resumed == file.edits) continue;
-        writeFileAtomic(io, std.Io.Dir.cwd(), file.path, file.text) catch |err| {
+        net.writeFileAtomic(io, std.Io.Dir.cwd(), file.path, file.text) catch |err| {
             return arena.print("{s}; {d} of {d} file(s) had already been written", .{
                 writeFailed(arena, env, file.path, err), wrote, files.items.len,
             });
@@ -4821,8 +4736,8 @@ test "an atomic write replaces the file whole, keeps its mode, and leaves no tem
     try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "before" });
     try tmp.dir.setFilePermissions(io, "a.txt", .fromMode(0o600), .{});
 
-    writeFileAtomic(io, tmp.dir, "a.txt", "after") catch |err| {
-        std.debug.print("writeFileAtomic failed: {s}\n", .{@errorName(err)});
+    net.writeFileAtomic(io, tmp.dir, "a.txt", "after") catch |err| {
+        std.debug.print("net.writeFileAtomic failed: {s}\n", .{@errorName(err)});
         return err;
     };
 
@@ -4831,12 +4746,12 @@ test "an atomic write replaces the file whole, keeps its mode, and leaves no tem
     // destination already had is what has to be asked for and passed on: a
     // 0o600 file that comes back 0o644 is a change no run was asked for.
     const stat = try tmp.dir.statFile(io, "a.txt", .{});
-    try std.testing.expectEqual(@as(u16, 0o600), stat.permissions.toMode() & permission_bits);
+    try std.testing.expectEqual(@as(u16, 0o600), stat.permissions.toMode() & net.permission_bits);
 
     // Running the same write again reaches the same state: this is what the
     // second execution of a duplicated tool call has to find, and it is why the
     // flush above costs one round trip rather than a per-call guard.
-    writeFileAtomic(io, tmp.dir, "a.txt", "after") catch |err| return err;
+    net.writeFileAtomic(io, tmp.dir, "a.txt", "after") catch |err| return err;
     try std.testing.expectEqualStrings("after", try tmp.dir.readFileAlloc(io, "a.txt", arena, .limited(64)));
 
     // The temporary the rename consumes is not left in the directory: a run

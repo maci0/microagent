@@ -8,25 +8,28 @@
 //! This file is the loop and the wiring around it: the command line, the config
 //! it resolves, the provider request and the frames that come back. The parts it
 //! leans on are named modules, imported in one direction, so the import graph is
-//! the layer map and no edge runs upward:
+//! the layer map and no edge runs upward. The map is checked, not just drawn:
+//! ``the import graph is a DAG with no edge from a module to one above it`` in
+//! `tests` below reads every sibling `@import` and refuses a cycle or an edge
+//! the map does not list, so a new arrow has to be drawn here first.
 //!
 //! ```text
 //! chat                      the value types a turn is made of, its JSON writer
-//! net       <- chat         sinks, deadlines, the CA bundle, which urls may carry a credential
-//! sandbox   <- net, chat      which directories a run may write under, and the kernel rules
+//! net       <- chat         sinks, deadlines, the CA bundle, which urls may carry a credential,
+//!                           symlink resolution, the atomic whole-file writer, reaping helpers
+//! sandbox   <- net, chat    which directories a run may write under, and the kernel rules
 //! session   <- net, chat    the per-run JSONL log: naming, pruning, appending
 //! tool      <- net, chat, sandbox   every tool and the process runner they share
 //! skill     <- net, chat    named instruction documents and the tool that loads one
 //! mcp       <- tool, net, chat      the MCP servers, over a child's pipes or over HTTP
 //! config    <- mcp, chat    the one config file: the prompt addendum, skills, MCP servers, the tool set
-//! acp       <- mcp, chat    the ACP v1 frames a client sends and the updates an agent sends back
+//! acp       <- mcp, chat    the ACP v1 frames a client sends and the updates an agent sends back;
+//!                           the loop answering a prompt stays in `main`
 //! stream    <- chat         folding one provider frame into the response
 //! conversation <- skill, net, chat  the system prompt, the message array and its compaction
 //! clispec   <- net, chat    the CLI Spec document, -o, and the JSON error envelope
 //! update    <- clispec, net, chat    verified self-update
-//! setup     <- config, tool, net, chat, mcp    interactive configuration
-//! acp       <- mcp, chat        ACP v1 wire shapes; the loop answering a
-//!                               prompt stays in `main`
+//! setup     <- config, mcp, net, chat   interactive configuration; it writes through `net`
 //! main      <- all of the above
 //! ```
 //!
@@ -37,19 +40,12 @@
 //!
 //! The two arrows that are not obvious from a file name: `mcp` sits over
 //! `tool` because an MCP server's answer is a tool result under the same cap
-//! and the same note; and `conversation` sits over `skill` because the system
+//! and the same note, and the interrupt table in `tool` reaches the servers
+//! the run started; and `conversation` sits over `skill` because the system
 //! prompt names the skills this run found. The session directory is a
 //! writable root on a different schedule than the sandbox resolves roots, so
 //! `main` creates it through `session.ensureDir` first and `sandbox` never
 //! imports the store.
-//!
-//! The three arrows that are not obvious from a file name: `sandbox` sits over
-//! `session` because the session directory is a writable root the store creates
-//! on a different schedule than the sandbox resolves them, and the mode that
-//! directory is created with belongs to the store rather than to the sandbox;
-//! `mcp` sits over `tool` because an MCP server's answer is a tool result under
-//! the same cap and the same note; and `conversation` sits over `skill` because
-//! the system prompt names the skills this run found.
 //!
 //! `acp` is the protocol boundary alone: the wire shapes a client's frames are
 //! read into and an agent's updates are written from, so it is tested with
@@ -9818,7 +9814,7 @@ test "the first run writes the tracked template where the config is looked for" 
     // the home state, and the file is the template at 0600.
     try std.testing.expectEqualStrings(config_template, try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_config_bytes)));
     const stat = try tmp.dir.statFile(io, "home/.microagent/config.toml", .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & tool_mod.permission_bits);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & net.permission_bits);
 
     // A file that is there is the operator's. The second call leaves it as it
     // stands rather than restoring the template over an edit.
@@ -10226,15 +10222,15 @@ test "an atomic write keeps the mode the destination already had" {
 
     try f.tmp.dir.writeFile(io, .{ .sub_path = "secret", .data = "old" });
     try f.tmp.dir.setFilePermissions(io, "secret", Io.File.Permissions.fromMode(0o600), .{});
-    try tool_mod.writeFileAtomic(io, f.tmp.dir, "secret", "new");
+    try net.writeFileAtomic(io, f.tmp.dir, "secret", "new");
 
     try std.testing.expectEqualStrings("new", try f.tmp.dir.readFileAlloc(io, "secret", arena, .limited(64)));
     const stat = try f.tmp.dir.statFile(io, "secret", .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & tool_mod.permission_bits);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & net.permission_bits);
 
     // A file that is not there yet is created with the default mode, so the
     // helper does not need a caller to say what a new file should be.
-    try tool_mod.writeFileAtomic(io, f.tmp.dir, "fresh", "content");
+    try net.writeFileAtomic(io, f.tmp.dir, "fresh", "content");
     try std.testing.expectEqualStrings("content", try f.tmp.dir.readFileAlloc(io, "fresh", arena, .limited(64)));
 }
 
@@ -10259,14 +10255,14 @@ test "an atomic write does not carry the setuid, setgid or sticky bit over" {
         try f.tmp.dir.writeFile(io, .{ .sub_path = entry.name, .data = "old" });
         try f.tmp.dir.setFilePermissions(io, entry.name, Io.File.Permissions.fromMode(entry.mode), .{});
 
-        try tool_mod.writeFileAtomic(io, f.tmp.dir, entry.name, "new");
+        try net.writeFileAtomic(io, f.tmp.dir, entry.name, "new");
 
         const stat = try f.tmp.dir.statFile(io, entry.name, .{});
         const mode = stat.permissions.toMode();
         // The nine `rwx` bits came across unchanged, so the write still leaves a
         // 0o755 file a 0o755 file and this is not a change to what a rewrite
         // preserves.
-        try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), mode & tool_mod.permission_bits);
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o755), mode & net.permission_bits);
         // And the bit this is about is gone: the file the run wrote is not
         // executable as whoever owns it. The type bits are not part of the
         // comparison, because a stat reads them back above the permission bits
@@ -10293,7 +10289,7 @@ test "an atomic write follows a symlink to the file it names" {
 
     try f.tmp.dir.writeFile(io, .{ .sub_path = "real", .data = "old" });
     try f.tmp.dir.symLink(io, "real", "link", .{});
-    try tool_mod.writeFileAtomic(io, f.tmp.dir, "link", "new");
+    try net.writeFileAtomic(io, f.tmp.dir, "link", "new");
 
     try std.testing.expectEqualStrings("new", try f.tmp.dir.readFileAlloc(io, "real", arena, .limited(64)));
     // The link is still a link: a run that resolves paths from the repository
@@ -10322,8 +10318,8 @@ test "a write issued twice leaves the file the first run left" {
     try f.tmp.dir.setFilePermissions(io, "real", Io.File.Permissions.fromMode(0o600), .{});
     try f.tmp.dir.symLink(io, "real", "link", .{});
 
-    try tool_mod.writeFileAtomic(io, f.tmp.dir, "link", "new");
-    try tool_mod.writeFileAtomic(io, f.tmp.dir, "link", "new");
+    try net.writeFileAtomic(io, f.tmp.dir, "link", "new");
+    try net.writeFileAtomic(io, f.tmp.dir, "link", "new");
 
     try std.testing.expectEqualStrings("new", try f.tmp.dir.readFileAlloc(io, "real", arena, .limited(64)));
     // The link survives the duplicate: a second run that replaced the name
@@ -10336,7 +10332,7 @@ test "a write issued twice leaves the file the first run left" {
     // temporary file's mode with it and the duplicate is the run that would
     // hand a 0o600 file back as whatever the second one created.
     const stat = try f.tmp.dir.statFile(io, "real", .{});
-    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & tool_mod.permission_bits);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & net.permission_bits);
 }
 
 // Where the key comes from is decided before the first turn: a `--api-key`
@@ -10778,6 +10774,84 @@ const max_usage_doc_bytes: usize = 256 * 1024;
 const man_page_path = "docs/microagent.1";
 /// The man page is roff source; a bigger file is not the one tracked.
 const max_man_page_bytes: usize = 256 * 1024;
+
+// The import graph the module doc draws, enforced against the files. The doc
+// is the layer map a reader trusts to say which way an arrow runs; nothing
+// held it to the `@import`s below it, so it drew an `acp` twice, claimed
+// `sandbox` sat over `session` where the edge does not exist, and listed
+// `tool` under `setup` after `setup` stopped needing it. A cycle would still
+// compile -- Zig resolves lazily -- so the graph, not the build, is what has
+// to refuse one. Every sibling `@import` in `src/*.zig` (excluding the two
+// modules outside the graph, `copy` and the `clispec_check` executable) must
+// be an edge the map lists, and `main` must import every module in the map.
+test "the import graph is a DAG with no edge from a module to one above it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    // module -> modules it may import, exactly as the doc map spells them.
+    const allowed = [_]struct { name: []const u8, imports: []const []const u8 }{
+        .{ .name = "chat", .imports = &.{} },
+        .{ .name = "net", .imports = &.{"chat"} },
+        .{ .name = "sandbox", .imports = &.{ "net", "chat" } },
+        .{ .name = "session", .imports = &.{ "net", "chat" } },
+        .{ .name = "tool", .imports = &.{ "net", "chat", "sandbox" } },
+        .{ .name = "skill", .imports = &.{ "net", "chat" } },
+        .{ .name = "mcp", .imports = &.{ "tool", "net", "chat" } },
+        .{ .name = "config", .imports = &.{ "mcp", "chat" } },
+        .{ .name = "acp", .imports = &.{ "mcp", "chat" } },
+        .{ .name = "stream", .imports = &.{"chat"} },
+        .{ .name = "conversation", .imports = &.{ "skill", "net", "chat" } },
+        .{ .name = "clispec", .imports = &.{ "net", "chat" } },
+        .{ .name = "update", .imports = &.{ "clispec", "net", "chat" } },
+        .{ .name = "setup", .imports = &.{ "config", "mcp", "net", "chat" } },
+        .{ .name = "main", .imports = &.{ "acp", "chat", "clispec", "config", "conversation", "mcp", "net", "session", "setup", "sandbox", "skill", "stream", "tool", "update" } },
+    };
+    var src_dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
+    defer src_dir.close(io);
+    var it = src_dir.iterate();
+    var seen: usize = 0;
+    while (try it.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        const stem = entry.name[0 .. entry.name.len - ".zig".len];
+        if (std.mem.eql(u8, stem, "copy") or std.mem.eql(u8, stem, "clispec_check")) continue;
+        seen += 1;
+        const row = for (allowed) |r| {
+            if (std.mem.eql(u8, stem, r.name)) break r;
+        } else {
+            std.debug.print("\nsrc/{s}: a module in the tree with no row in the layer map; draw its arrow in the module doc and add its row here\n", .{entry.name});
+            return error.TestUnexpectedResult;
+        };
+        const text = try src_dir.readFileAlloc(io, entry.name, gpa, .limited(1024 * 1024));
+        defer gpa.free(text);
+        var pos: usize = 0;
+        while (std.mem.indexOfPos(u8, text, pos, "@import(\"")) |at| {
+            pos = at + "@import(\"".len;
+            const endq = std.mem.indexOfScalarPos(u8, text, pos, '"') orelse return error.TestUnexpectedResult;
+            const target = text[pos..endq];
+            if (!std.mem.endsWith(u8, target, ".zig")) continue;
+            const want = target[0 .. target.len - ".zig".len];
+            const ok = for (row.imports) |imp| {
+                if (std.mem.eql(u8, want, imp)) break true;
+            } else false;
+            if (!ok) {
+                std.debug.print("\nsrc/{s} imports {s}, which the layer map does not list for it; move the shared code down or draw the arrow first\n", .{ entry.name, target });
+                return error.TestUnexpectedResult;
+            }
+        }
+        if (std.mem.eql(u8, stem, "main")) {
+            for (allowed) |r| {
+                if (std.mem.eql(u8, r.name, "main") or std.mem.eql(u8, r.name, "chat")) continue;
+                // `main` reaches every module in the map: check the import text.
+                const needle = try std.mem.concat(gpa, u8, &.{ r.name, ".zig" });
+                defer gpa.free(needle);
+                if (std.mem.indexOf(u8, text, needle) == null) {
+                    std.debug.print("\nmain.zig does not import {s}.zig, which the layer map lists under it\n", .{r.name});
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
+    try std.testing.expectEqual(allowed.len, seen);
+}
 
 /// Whether the man page spells `name` as a word of its own.
 ///
