@@ -2199,8 +2199,30 @@ fn isProcfsCredential(path: []const u8) bool {
         if (!eqlIgnoreCase(std.fs.path.basename(trimmed), name)) continue;
         // `/proc/<pid>/environ`, `/proc/self/environ` and
         // `/proc/thread-self/environ` are the three spellings; all of them
-        // carry the prefix, and nothing outside `/proc` is refused.
-        if (std.mem.startsWith(u8, trimmed, "/proc/")) return true;
+        // carry the prefix, and nothing outside `/proc` is refused. The
+        // leading separators and `.` components are skipped the way the
+        // kernel skips them (`//proc/self/environ`, `/proc/./self/environ`),
+        // so a spelling the kernel resolves onto `/proc` cannot slip past
+        // on its prefix bytes. `..` is left to `credentialPath`'s walk,
+        // which resolves it against the real tree before asking again.
+        if (trimmed.len == 0 or trimmed[0] != path_sep[0]) continue;
+        var rest = trimmed;
+        while (rest.len != 0 and rest[0] == path_sep[0]) rest = rest[1..];
+        if (!std.mem.startsWith(u8, rest, "proc")) continue;
+        rest = rest["proc".len..];
+        if (rest.len == 0 or rest[0] != path_sep[0]) continue;
+        while (rest.len != 0 and (rest[0] == path_sep[0] or std.mem.startsWith(u8, rest, &.{ '.', path_sep[0] }))) {
+            if (rest[0] == path_sep[0]) {
+                rest = rest[1..];
+            } else {
+                rest = rest[2..];
+            }
+        }
+        // What remains has to name a pid component before the leaf: at
+        // least one component between `proc` and the leaf itself, so
+        // `/proc/environ` (no such file) is not this rule's business.
+        if (std.mem.indexOfScalar(u8, rest, path_sep[0]) == null) continue;
+        return true;
     }
     return false;
 }
@@ -4521,7 +4543,7 @@ fn fuzzDispatch(_: void, smith: *std.testing.Smith) !void {
     // reads: a replacement that is the text it replaces answers `no change:`
     // and writes nothing, which the pair below holds the same way a refusal
     // is held.
-    if (resultFailed(result) or std.mem.startsWith(u8, result, "no change: ")) {
+    if (chat.resultFailed(result) or std.mem.startsWith(u8, result, "no change: ")) {
         // A refusal changed nothing the call named: the canary is what it was,
         // and a path that held no file before holds none now. A `multi_edit`
         // refusal is the batch held back whole, so the same pair covers it.
@@ -5101,6 +5123,12 @@ test "the two procfs files that carry this run's own credentials are refused" {
         "/proc/self/task/1/environ",
         "/proc/self/environ/",
         "/proc/SELF/ENVIRON",
+        // Spellings the kernel resolves onto `/proc` but a bytes check on
+        // the prefix alone would miss: doubled separators and a `.`
+        // component.
+        "//proc/self/environ",
+        "/proc/./self/environ",
+        "/proc//self/cmdline",
     };
     for (refused) |path| {
         try std.testing.expect(isProcfsCredential(path));
@@ -5120,6 +5148,8 @@ test "the two procfs files that carry this run's own credentials are refused" {
         "src/environ.zig",
         "docs/cmdline.md",
         "/proc",
+        "/proc/environ",
+        "proc/self/environ",
     };
     for (allowed) |path| {
         try std.testing.expect(!isProcfsCredential(path));
@@ -5130,6 +5160,7 @@ test "bash refuses a command reading this run's own process environment" {
     try std.testing.expectEqualStrings("/proc/self/environ", credentialInCommand(std.testing.allocator, "cat /proc/self/environ").?);
     try std.testing.expectEqualStrings("/proc/self/cmdline", credentialInCommand(std.testing.allocator, "strings /proc/self/cmdline").?);
     try std.testing.expectEqualStrings("/proc/1/environ", credentialInCommand(std.testing.allocator, "head -c 4096 /proc/1/environ").?);
+    try std.testing.expectEqualStrings("//proc/self/environ", credentialInCommand(std.testing.allocator, "cat //proc/self/environ").?);
     try std.testing.expect(credentialInCommand(std.testing.allocator, "cat /proc/cpuinfo") == null);
 }
 

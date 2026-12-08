@@ -25,10 +25,12 @@
 //! server sends is as untrusted as what a local one does, and passes through the
 //! same readers and caps.
 //!
-//! A local server's own stderr is inherited rather than captured: it is where an
-//! MCP server writes its diagnostics, and a pipe nobody drains is a server
-//! that blocks once it has logged a few kilobytes. Nothing here reads it, so
-//! there is no capture for it to fill.
+//! A local server's own stderr is piped and drained by a thread that
+//! writes it to this process's stderr through `chat.terminalSafe`: it is
+//! where an MCP server writes its diagnostics, and a pipe nobody drains is
+//! a server that blocks once it has logged a few kilobytes. Draining costs
+//! the escaping every other untrusted byte this program prints gets; the
+//! alternative was the one unescaped path to the operator's terminal.
 
 const std = @import("std");
 const Io = std.Io;
@@ -190,6 +192,11 @@ pub const Server = struct {
         /// found it gone or the run's shutdown, and both can name the same
         /// server.
         reaped: bool = false,
+        /// The thread draining this child's stderr pipe to our own stderr,
+        /// escaped. Null until `spawnOne` starts it, and joined in `reap`
+        /// after the child is killed, which is what closes the pipe and
+        /// ends the drain.
+        stderr_thread: ?std.Thread = null,
     };
 
     /// A streamable-HTTP endpoint: one POST per frame, the answer in the
@@ -238,6 +245,18 @@ pub const Server = struct {
         tool_mod.retireChildGroup(stdio.pgid);
         std.posix.kill(-stdio.pgid, .KILL) catch {};
         stdio.child.kill(io);
+        // The kill closes the child's end of its stderr pipe, which is the
+        // drain's end of stream. Joining here keeps no thread reading a
+        // handle the run is about to drop, and the bytes it already read
+        // have reached our stderr by the time it returns.
+        if (stdio.stderr_thread) |thread| {
+            thread.join();
+            stdio.stderr_thread = null;
+        }
+        if (stdio.child.stderr) |err_file| {
+            err_file.close(io);
+            stdio.child.stderr = null;
+        }
         // The buffer is this allocator's, not the arena's, so it is handed
         // back here rather than with the run.
         stdio.pending.deinit(pending_allocator);
@@ -288,6 +307,30 @@ pub const Server = struct {
 
     fn writeStdio(io: Io, file: Io.File, bytes: []const u8, timeout: Io.Timeout) !void {
         try net.withDeadline(io, timeout, Io.File.writeStreamingAll, .{ file, io, bytes });
+    }
+
+    /// Drains one stdio server's stderr pipe to this process's stderr,
+    /// through the same escaping every other untrusted byte gets
+    /// (`chat.terminalSafe`): control bytes, C1 controls and invisible
+    /// format characters become dots, so a hostile or compromised server
+    /// cannot repaint the operator's terminal or answer a terminal query.
+    /// Reads until the pipe closes -- the child exits, or `reap` kills it --
+    /// and a read error ends the drain the same way, because there is
+    /// nothing left to forward. The scratch arena is this thread's own and
+    /// is handed back when it ends; the pipe handle stays the child's and
+    /// is closed by `reap` after the join, so nothing here closes a handle
+    /// another thread still reads.
+    fn drainStderr(io: Io, file: Io.File) void {
+        var state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer state.deinit();
+        const arena = state.allocator();
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = file.readStreaming(io, &.{&buf}) catch return;
+            if (n == 0) return;
+            net.writeErr(io, chat.terminalSafe(arena, buf[0..n]));
+            _ = state.reset(.retain_capacity);
+        }
     }
 
     /// The next line the server wrote, held across reads. `error.Timeout` from
@@ -2150,9 +2193,11 @@ fn spawnOne(
         .pgid = 0,
         .stdin = .pipe,
         .stdout = .pipe,
-        // Inherited on purpose: it is where an MCP server writes its own
-        // diagnostics, and a pipe nobody drains is a server that blocks.
-        .stderr = .inherit,
+        // Piped and drained (`drainStderr`): it is where an MCP server
+        // writes its own diagnostics, and inheriting it put a hostile or
+        // compromised server's escape sequences on the operator's terminal
+        // unescaped, the one untrusted byte path this program did not scrub.
+        .stderr = .pipe,
         .environ_map = &env,
     }) catch |err| {
         net.note(io, arena, "microagent: MCP server {s}: cannot run {s}: {s}; it is skipped\n", .{ shown, chat.safeTextAll(arena, entry.command), @errorName(err) });
@@ -2170,6 +2215,17 @@ fn spawnOne(
             .from_server = child.stdout.?,
         } },
         .tools = &.{},
+    };
+    // Drain before anything can write a pipeful: a server that logs at
+    // startup blocks on a full pipe if nobody reads it, which reads as a
+    // handshake timeout rather than as its own diagnostics. A thread that
+    // cannot start costs the server its diagnostics, not the run, and the
+    // honest fallback is to name it and stop the server rather than leave
+    // it blocking on its own logging with a pipe nobody reads.
+    server.transport.stdio.stderr_thread = std.Thread.spawn(.{}, Server.drainStderr, .{ io, child.stderr.? }) catch |err| {
+        net.note(io, arena, "microagent: MCP server {s}: its diagnostics could not be drained ({s}); it is stopped and skipped\n", .{ shown, @errorName(err) });
+        server.reap(io);
+        return;
     };
     // Published for the interrupt handler, for the same reason a tool call's
     // child is: a server leads its own process group, so the terminal's Ctrl+C
@@ -4918,4 +4974,36 @@ test "a stdio server that stopped answering gives its child back, and shutting d
     // And the server is not asked again.
     const again = try Servers.call(io, arena, resolved, "{\"text\":\"hi\"}", net.durationMs(10_000));
     try std.testing.expect(std.mem.indexOf(u8, again, "no longer running") != null);
+}
+
+test "a stdio server stderr drain escapes terminal bytes" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "noisy.sh", .data = "printf '%b' 'diag\\033]8;;http://evil\\007before\\033[2J after\\302\\23331m\\nplain line\\n' 1>&2\n" });
+    const script = try std.fs.path.join(arena, &.{ base, "noisy.sh" });
+    var envmap: std.process.Environ.Map = .init(arena);
+    try envmap.put("PATH", "/bin:/usr/bin");
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "/bin/sh", script },
+        .pgid = 0,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .pipe,
+    });
+    _ = &envmap;
+    const thread = try std.Thread.spawn(.{}, Server.drainStderr, .{ io, child.stderr.? });
+    _ = child.wait(io) catch {};
+    thread.join();
+    if (child.stderr) |f| f.close(io);
+    const shown = chat.terminalSafe(arena, "diag\x1b]8;;http://evil\x07before\x1b[2J after\u{009b}31m\nplain line\n");
+    try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x1b) == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x07) == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "plain line") != null);
 }

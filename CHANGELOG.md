@@ -14,14 +14,6 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
-### Changed
-
-- The tool-result cap, its truncation note and failure classification, and
-  the terminal escaping for provider error bodies now live in `chat`, beside
-  the turn types and the other diagnostic escaping they classify and escape,
-  so `mcp` and the agent loop read one result shape from the leaf module
-  instead of reaching into the tool module for it. No behavior change.
-
 ### Added
 
 - Fuzz harnesses, through `std.testing.fuzz`, for two untrusted-input paths
@@ -39,6 +31,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   fields and the turn's `tool_calls` (name, outcome, elapsed milliseconds)
   that the 0.34.0 entry announced, plus a `turn` on failure records, so a
   log reader can correlate a record with its tool outcomes and retries.
+
+### Changed
+
+- The tool-result cap, its truncation note and failure classification, and
+  the terminal escaping for provider error bodies now live in `chat`, beside
+  the turn types and the other diagnostic escaping they classify and escape,
+  so `mcp` and the agent loop read one result shape from the leaf module
+  instead of reaching into the tool module for it. No behavior change.
 
 ### Fixed
 
@@ -91,7 +91,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   newest for its tag, and every version tag for its heading.
 
 ### Security
-
+- A stdio MCP server's stderr is now piped and drained through the
+  terminal escaping every other untrusted byte gets (`drainStderr`,
+  `src/mcp.zig`), instead of inherited raw onto the operator's terminal,
+  where a hostile or compromised server could repaint it or answer a
+  terminal query.
+- Doubled-separator and dot-component spellings of a process
+  environment file under `/proc/self/environ` are refused like
+  the plain spelling (`isProcfsCredential`, `src/tool.zig`): the kernel
+  resolves them onto the same file, so a prefix check on the literal
+  bytes let the read through.
 - `--stall-timeout` and `MICROAGENT_STALL_TIMEOUT` are capped at 600 s: each
   read re-arms the deadline, so an uncapped value let a silent provider hold
   one read open for the run's whole life. Values past the cap are refused
