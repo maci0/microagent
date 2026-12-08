@@ -11485,6 +11485,14 @@ test "the base url and the name of where it came from never disagree" {
 /// OpenAI-shaped message array a terminal run builds, so a prompt continues
 /// exactly the way `--repl` does; only the output path differs.
 const AcpSession = struct {
+    /// Owns every slice this session retains beyond the connection's own
+    /// state: the id, the cwd copy, the system text and what `connect`
+    /// kept of each MCP server's handshake. The connection's arena is the
+    /// process's and is never freed, so building a session on it retained
+    /// that much for every session the connection ever opened, closed
+    /// ones included, for as long as the editor kept the connection open.
+    /// Ending the session frees it; see `acpEndSession`.
+    arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     id: []const u8,
     cwd: []const u8,
     /// `auto` or `code`. Both run the same tools; the field is what
@@ -12020,6 +12028,48 @@ fn acpEndSession(io: Io, gpa: std.mem.Allocator, session: *AcpSession) void {
     session.opts.mcp.shutdown(io);
     session_mod.close(io, &session.log);
     session.msgs.deinit(gpa);
+    // Last, after everything that read the arena's slices: the map key
+    // naming this session is one of them, which is why every caller
+    // removes the session from the map before ending it (the connection's
+    // closing sweep ends sessions still in the map and then deinits the
+    // map, whose buckets are freed without the keys being read again).
+    session.arena_state.deinit();
+    gpa.destroy(session);
+}
+
+// A session built on the connection's arena retained its system text and
+// its servers' handshakes there for the life of the process, so a client
+// opening and closing sessions grew the connection without bound. The
+// session's own arena is the one `acpEndSession` frees, and the testing
+// allocator fails the test if any of it survives the end.
+test "ending an ACP session frees the arena it was built on" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var environ_map: std.process.Environ.Map = .init(arena);
+    var client: std.http.Client = .{ .allocator = gpa, .io = io };
+    defer client.deinit();
+    var opts: Options = .{};
+    const request: acp_mod.NewSession = .{
+        .cwd = "/",
+        .servers = &.{},
+        .additional_directories = &.{},
+        .mcp_servers = &.{},
+    };
+    // `acpStartSession` moves the process to the session's directory, as a
+    // session's tools are spawned there; remember where the test process
+    // found itself so it can be put back, or every later test's relative
+    // tmp dir is somewhere else.
+    const here = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
+    const session = try acpStartSession(io, &client, &environ_map, &opts, gpa, request, &.{}, "", "", &.{});
+    try std.testing.expect(session.id.len != 0);
+    try std.testing.expect(session.system_text.len != 0);
+    acpEndSession(io, gpa, session);
+    const root_dir = try std.Io.Dir.openDirAbsolute(io, here, .{});
+    defer root_dir.close(io);
+    try std.process.setCurrentDir(io, root_dir);
 }
 
 /// The params and `sessionId` a session method names, or null after answering
@@ -12538,7 +12588,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 discover_pending = false;
                 opts.models = try discoverModels(io, &client, arena, opts);
             }
-            if (acpStartSession(io, &client, init.environ_map, &opts, arena, new_session, config_servers, skill_block, loaded.system_prompt_extra, loaded.agents_files)) |session| {
+            if (acpStartSession(io, &client, init.environ_map, &opts, gpa, new_session, config_servers, skill_block, loaded.system_prompt_extra, loaded.agents_files)) |session| {
                 const built = acpNewSessionResult(fa, session) catch {
                     acpEndSession(io, gpa, session);
                     acpError(&conn, request.id, acp_mod.ErrorCode.internal_error, "Internal error");
@@ -13188,7 +13238,7 @@ fn acpStartSession(
     client: *std.http.Client,
     environ: *std.process.Environ.Map,
     base_opts: *const Options,
-    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
     request: acp_mod.NewSession,
     config_servers: []const mcp_mod.Entry,
     skill_block: []const u8,
@@ -13203,6 +13253,26 @@ fn acpStartSession(
     // so the endpoint this session builds next draws the following slice
     // rather than re-minting this session's id as its provider id.
     const base_mutable: *Options = @constCast(base_opts);
+    // The session and everything it retains past this call live in the
+    // session's own arena, backed by `gpa`, so `acpEndSession` hands the
+    // whole of it back: the id, the cwd copy, the system text and each MCP
+    // server's retained handshake. The errdefers below run in reverse
+    // registration order on every failure path -- the servers shut down
+    // while the arena still holds what they point into, then the arena,
+    // then the session itself -- and none of them runs on the way out that
+    // returns the session, whose end is `acpEndSession`'s.
+    const session = try gpa.create(AcpSession);
+    errdefer gpa.destroy(session);
+    session.* = .{
+        .arena_state = std.heap.ArenaAllocator.init(gpa),
+        .id = "",
+        .cwd = "",
+        .roots = &.{},
+        .system_text = "",
+        .opts = base_opts.*,
+    };
+    errdefer session.arena_state.deinit();
+    const arena = session.arena_state.allocator();
     const random = nextIdBytes(io, base_mutable);
     const id = try arena.print("sess_{s}", .{std.fmt.bytesToHex(random, .lower)});
     const cwd = try arena.dupe(u8, request.cwd);
@@ -13243,14 +13313,11 @@ fn acpStartSession(
     // of sessions that exist.
     errdefer opts.mcp.shutdown(io);
 
-    const session = try arena.create(AcpSession);
-    session.* = .{
-        .id = id,
-        .cwd = cwd,
-        .roots = roots,
-        .system_text = system_text,
-        .opts = opts,
-    };
+    session.id = id;
+    session.cwd = cwd;
+    session.roots = roots;
+    session.system_text = system_text;
+    session.opts = opts;
     return session;
 }
 
@@ -13371,7 +13438,11 @@ fn acpPromptTurn(
     const msgs_before = session.msgs.items.len;
     if (session.msgs.items.len == 0) {
         try conversation_mod.openConversation(conn.gpa, &session.msgs, session.system_text, text);
-        session.log = sessionFromOpts(io, conn.arena, environ, &session.opts);
+        // The log's own slices are the session's, not the connection's:
+        // `conn.arena` is the process's and is never freed, so a log opened
+        // on it retained its name and directory copies for every session
+        // this connection ever served, closed ones included.
+        session.log = sessionFromOpts(io, session.arena_state.allocator(), environ, &session.opts);
     } else {
         try conversation_mod.appendMessage(conn.gpa, &session.msgs, "user", text);
     }

@@ -58,6 +58,16 @@ const max_prompt_bytes: usize = 8 * 1024;
 const max_name_bytes: usize = 64;
 const max_skill_description_bytes: usize = 200;
 
+/// The most skills discovery retains. The listing names only the first
+/// `max_prompt_bytes` worth and counts the rest, so a skill past this bound
+/// is one the model can never be told about; retaining it anyway kept its
+/// name, its description and its path in the run arena for the life of the
+/// process, and a root holding more directories than this -- a mispointed
+/// root, a generated tree -- grew that arena without limit before the
+/// listing was ever written. Past the bound the rest of the root is not
+/// read, and the run is told once per root.
+const max_skills: usize = 1024;
+
 /// One skill on disk, as discovery found it.
 const Skill = struct {
     /// The name the model calls, from the frontmatter or the directory.
@@ -261,12 +271,27 @@ pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skill
 /// in the list kept its handle open until the last one was read.
 fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []const u8, found: *std.ArrayList(Skill), taken: *std.StringHashMap(void)) error{OutOfMemory}!void {
     defer dir.close(io);
+    // The head of each `SKILL.md` is read into this scratch arena and handed
+    // back per entry, because the run arena above never gives an allocation
+    // back: every head read for a skill that turned out invalid, duplicated
+    // or past `max_skills` would otherwise stay in it for the life of the
+    // process, up to `skill_head_bytes` a directory the root happened to
+    // hold. What a kept skill retains is copied out below (the name already
+    // was; the description now is, cut to what the listing can show).
+    var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
     var it = dir.iterate();
     while (true) {
         const entry = it.next(io) catch |err| {
             net.note(io, arena, "microagent: skills directory {s} could not be listed ({s}); the skills after this point are not found\n", .{ chat.safeTextAll(arena, root_path), @errorName(err) });
             break;
         } orelse break;
+        if (found.items.len >= max_skills) {
+            net.note(io, arena, "microagent: skills directory {s} holds more than the {d} skills this run retains; the rest are not read\n", .{ chat.safeTextAll(arena, root_path), max_skills });
+            break;
+        }
+        _ = scratch_state.reset(.free_all);
         // `Dir.iterate` reports a symlinked directory as a link, so an
         // operator who linked a skill into the root had it dropped in
         // silence: a skill installed and never offered. The link is
@@ -297,7 +322,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             net.note(io, arena, "microagent: skill {s} is skipped: it is larger than the {d} bytes a skill may hold\n", .{ chat.safeTextAll(arena, entry.name), max_skill_bytes });
             continue;
         }
-        const text = readHead(io, arena, dir, rel, entry.name, stat.size) orelse continue;
+        const text = readHead(io, scratch, dir, rel, entry.name, stat.size) orelse continue;
         const name = skillName(arena, entry.name, text) catch |err| switch (err) {
             error.InvalidName => {
                 net.note(io, arena, "microagent: skill {s} is skipped: a name may hold only letters, digits, dot, dash and underscore\n", .{chat.safeTextAll(arena, entry.name)});
@@ -310,6 +335,17 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
         };
         const path = std.fs.path.join(arena, &.{ root_path, entry.name, "SKILL.md" }) catch |err| {
             net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
+            continue;
+        };
+        // Copied out of the scratch head before the next entry resets it,
+        // and cut to what the listing can show (`prompt` cuts again, safely,
+        // for a multi-byte character the cut lands inside). Before the name
+        // is recorded below: a copy that fails skips this skill and
+        // discovery continues, so a recorded name would keep a later root's
+        // working namesake out as a duplicate of a skill never entered.
+        const stated = skillDescription(text);
+        const description = arena.dupe(u8, stated[0..@min(stated.len, max_skill_description_bytes)]) catch |err| {
+            net.note(io, arena, "microagent: skill {s}: its description could not be read ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
         };
         if (taken.contains(name)) {
@@ -329,7 +365,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
         // judged on its own.
         found.append(arena, .{
             .name = name,
-            .description = skillDescription(text),
+            .description = description,
             .path = path,
         }) catch |err| {
             net.note(io, arena, "microagent: skill {s} could not be added to the listing ({s}), and the skills after it are not listed\n", .{
@@ -706,6 +742,35 @@ test "skills are discovered from a root, sorted, and a directory without one is 
 
     // The body comes back without the frontmatter that named it.
     try std.testing.expectEqualStrings("alpha body\n", try load(io, arena, set.get("alpha").?));
+}
+
+// Past `max_skills` the rest of the root is not read, so the run retains at
+// most that many skills however large the directory is. Which of the root's
+// skills those are depends on the order the directory lists in, so only the
+// count is pinned.
+test "discovery retains no more than max_skills from a root" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    var made: usize = 0;
+    while (made < max_skills + 3) : (made += 1) {
+        var name_buf: [16]u8 = undefined;
+        const dir_name = try std.fmt.bufPrint(&name_buf, "s{d}", .{made});
+        try tmp.dir.createDirPath(io, dir_name);
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fs.path.join(arena, &.{ dir_name, "SKILL.md" }), .data = "---\ndescription: one\n---\nbody\n" });
+    }
+
+    const root_list = [_]Root{.{ .path = root, .named = true }};
+    const set = discover(io, arena, &root_list);
+    try std.testing.expectEqual(max_skills, set.items.len);
 }
 
 // A skill past the cap is not a skill this run offers, and the one below it

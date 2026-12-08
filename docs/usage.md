@@ -693,7 +693,8 @@ Use `pdftotext` for extraction and `qpdf` for splitting...
 The run lists every skill it found in the system prompt and offers a `skill` tool; the model loads
 one body at a time when a task matches. A body is kilobytes and the conversation is re-sent every
 turn, so a skill the task never needs costs only its one listing line. The listing is bounded, and
-skills past the bound are counted rather than named.
+skills past the bound are counted rather than named. A run also retains at most 1024 skills: past
+that the rest of a root is not read, and the run is told where it stopped.
 
 The name defaults to the directory name and the description to the body's first non-empty line. A
 name may hold only letters, digits, dot, dash and underscore, since the model spells it back in a
