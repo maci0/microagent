@@ -782,11 +782,6 @@ test "schema is one document and a command path filters it" {
 
 test "-o is stripped before a subcommand and stops at --" {
     const gpa = std.testing.allocator;
-    const takes = struct {
-        fn takes(name: []const u8) bool {
-            return std.mem.eql(u8, name, "--model") or std.mem.eql(u8, name, "-p");
-        }
-    }.takes;
     const cases = [_]struct {
         argv: []const []const u8,
         mode: OutputMode,
@@ -801,7 +796,7 @@ test "-o is stripped before a subcommand and stops at --" {
         .{ .argv = &.{ "bin", "-o", "yaml" }, .mode = .auto, .len = 3, .fail = true },
     };
     for (cases) |case| {
-        const stripped = try stripOutput(gpa, case.argv, takes);
+        const stripped = try stripOutput(gpa, case.argv, takesValue);
         defer if (stripped.failure == null) gpa.free(stripped.argv);
         defer if (stripped.failure) |msg| {
             if (std.mem.indexOf(u8, msg, "unknown output format '") != null) gpa.free(msg);

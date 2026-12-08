@@ -3304,7 +3304,7 @@ fn astRewriteRefusal(arena: std.mem.Allocator, pattern: []const u8, rewrite: []c
     // short-skeleton read is only the skeleton in place, metavariables
     // and all, which `+=` breaks. See `rewriteKeepsPatternShape`.
     if (skeleton.len < ast_skeleton_min and
-        try rewriteKeepsPatternShape(arena, pattern, rewrite))
+        try rewriteKeepsPatternShape(pattern, rewrite))
         return try arena.print("error: rewriting {s} to {s} leaves the pattern {s} standing in its own output, so a second run of this rewrite would match the first one's own result and apply again; rewrite to text the pattern no longer matches, or use `edit`", .{ pattern, rewrite, pattern });
     return null;
 }
@@ -3316,8 +3316,7 @@ fn astRewriteRefusal(arena: std.mem.Allocator, pattern: []const u8, rewrite: []c
 /// survive in `$A += $B`, because the `+` stands where the pattern's `=`
 /// stood. A pattern whose literal text is empty was refused earlier, so
 /// there is always a literal byte to anchor the walk on.
-fn rewriteKeepsPatternShape(arena: std.mem.Allocator, pattern: []const u8, rewrite: []const u8) !bool {
-    _ = arena;
+fn rewriteKeepsPatternShape(pattern: []const u8, rewrite: []const u8) !bool {
     var ri: usize = 0;
     var pi: usize = 0;
     // `anchored` is set just after a metavariable match: the next literal
@@ -7434,7 +7433,7 @@ fn fuzzAstRewrite(_: void, smith: *std.testing.Smith) !void {
             } else if (std.mem.indexOf(u8, rewrite, literal) != null) {
                 // Below the gate, an applied rewrite does not keep the
                 // pattern's shape standing in its output.
-                try std.testing.expect(!(try rewriteKeepsPatternShape(arena, pattern, rewrite)));
+                try std.testing.expect(!(try rewriteKeepsPatternShape(pattern, rewrite)));
             }
         }
     }

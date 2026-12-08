@@ -3400,10 +3400,9 @@ fn fuzzStructuredResult(_: void, smith: *std.testing.Smith) !void {
         if (flag == .bool and flag.bool) return;
     }
     const value = parsed.object.get("structuredContent") orelse return;
-    const round = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.TestUnexpectedResult;
+    _ = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.TestUnexpectedResult;
     const want_text = try std.json.Stringify.valueAlloc(arena, value, .{});
     try std.testing.expectEqualStrings(want_text, text);
-    _ = round;
 }
 
 /// A result frame carrying `bytes` as its text, escaped as JSON. A piece of
