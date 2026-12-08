@@ -34,6 +34,25 @@ RELEASE_TARGETS := x86_64-linux-musl aarch64-linux-musl x86_64-macos aarch64-mac
 # A rehearsal leaves TAG empty; a release passes TAG=v0.2.0.
 ASSET_PREFIX = microagent-$(if $(TAG),$(TAG)-)
 
+# The macOS version the published binaries stamp as their minimum, and so the
+# oldest macOS that can start one. Unpinned, the triple carries the zig
+# toolchain's own default, which today is macOS 15: a Mac on an older release
+# then refuses the file at exec with no version named anywhere, and the floor
+# moves when the pinned compiler updates. 13.0 (Ventura) is the floor the code
+# needs nothing beyond: Seatbelt's sandbox_init is in libSystem since 10.5,
+# and nothing microagent calls was added after Ventura. `check-assets` reads
+# the stamp back off the built asset, so a toolchain default drifting above
+# this is caught there rather than by whoever downloads it.
+MACOS_FLOOR := 13.0
+# The zig triple a published target builds with: the macOS names take the
+# floor above, the Linux ones are already triples. `release_target` is for a
+# target known when make expands it (HOST_TARGET in check-asset-run); the
+# recipe loops over $(RELEASE_TARGETS) in the shell, where a make function
+# cannot see the loop variable, so those spell the same mapping as a shell
+# `case` on the suffix -- and `check-assets` reading the stamp back is what
+# keeps the two spellings honest rather than a comment asking to.
+release_target = $(if $(filter %-macos,$(1)),$(patsubst %-macos,%-macos.$(MACOS_FLOOR),$(1)),$(1))
+
 # GNU coreutils has sha256sum and macOS ships shasum under another name; both
 # print the `<hex>  <name>` line src/update.zig reads. Which host has which is
 # decided once, here, so `checksums` and `check-reproducible` cannot disagree.
@@ -1327,6 +1346,12 @@ check-changelog-links:
 # `bs=1` is POSIX on both, and its byte counts and progress go to stderr,
 # which is discarded there rather than with a GNU-only `status=` operand.
 #
+# The macOS assets also have the minimum version stamped in LC_BUILD_VERSION
+# read back against MACOS_FLOOR: the triple `release_target` builds with
+# carries it, and a build that ignored the version would stamp the toolchain
+# default (today macOS 15) and refuse to start on every older Mac while still
+# passing the machine check.
+#
 # The version check runs the asset for the host's own platform and architecture,
 # named by HOST_TARGET rather than written here: an ELF is not runnable on
 # Darwin and a Mach-O is not runnable on Linux, so naming the Linux one
@@ -1403,6 +1428,14 @@ check-assets:
 	    echo "a cross build that ignored -Dtarget publishes green and fails on a consumer's machine" >&2; \
 	    exit 1; \
 	  }; \
+	  case "$$target" in \
+	    *-macos) \
+	      python3 scripts/check-macos-floor.py "$$asset" "$(MACOS_FLOOR)" || { \
+	        echo "$$asset does not stamp the macOS $(MACOS_FLOOR) floor release-assets builds with" >&2; \
+	        echo "a toolchain default above the floor refuses the file at exec on every older Mac, unnamed" >&2; \
+	        exit 1; \
+	      } ;; \
+	  esac; \
 	done; \
 	$(MAKE) --no-print-directory check-hardening; \
 	if [ -n "$$ran" ]; then \
@@ -1473,7 +1506,7 @@ check-asset-run: zig-release-version python-floor
 	  echo "TARGET=$(TARGET), but this host ($(HOST_OS) $(MUSL_ARCH)) publishes $(HOST_TARGET)" >&2; \
 	  exit 1; \
 	}; \
-	$(ZIG) build -Dtarget=$(HOST_TARGET) -Doptimize=ReleaseSmall --prefix $(CROSS_PREFIX)/$(HOST_TARGET)
+	$(ZIG) build -Dtarget=$(call release_target,$(HOST_TARGET)) -Doptimize=ReleaseSmall --prefix $(CROSS_PREFIX)/$(HOST_TARGET)
 	$(CROSS_PREFIX)/$(HOST_TARGET)/bin/microagent --version
 	$(CROSS_PREFIX)/$(HOST_TARGET)/bin/microagent update --help >/dev/null
 	python3 bench/test_cli.py $(CROSS_PREFIX)/$(HOST_TARGET)/bin/microagent --retry-check
@@ -1505,7 +1538,8 @@ release-assets: zig-release-version
 	rm -rf dist
 	mkdir -p dist
 	@set -eu; for target in $(RELEASE_TARGETS); do \
-		$(ZIG) build -Dtarget="$$target" -Doptimize=ReleaseSmall --prefix "$(CROSS_PREFIX)/$$target"; \
+		case "$$target" in *-macos) triple="$$target.$(MACOS_FLOOR)" ;; *) triple="$$target" ;; esac; \
+		$(ZIG) build -Dtarget="$$triple" -Doptimize=ReleaseSmall --prefix "$(CROSS_PREFIX)/$$target"; \
 		install -m755 "$(CROSS_PREFIX)/$$target/bin/microagent" "dist/$(ASSET_PREFIX)$$target.tmp"; \
 		mv "dist/$(ASSET_PREFIX)$$target.tmp" "dist/$(ASSET_PREFIX)$$target"; \
 	done
@@ -1738,8 +1772,9 @@ check-reproducible: zig-release-version
 	rm -rf "$(REPRO_GLOBAL)"; \
 	build_once() { \
 	  rm -rf "$(REPRO_DIR)"; \
+	  case "$$4" in *-macos) triple="$$4.$(MACOS_FLOOR)" ;; *) triple="$$4" ;; esac; \
 	  SOURCE_DATE_EPOCH="$$1" LC_ALL="$$2" TZ="$$3" ZIG_GLOBAL_CACHE_DIR="$(REPRO_GLOBAL)" $(ZIG) build \
-	    -Dtarget="$$4" -Doptimize=ReleaseSmall \
+	    -Dtarget="$$triple" -Doptimize=ReleaseSmall \
 	    --cache-dir "$(REPRO_DIR)/cache" -p "$(REPRO_DIR)/out"; \
 	  test -f "$(REPRO_DIR)/out/bin/microagent"; \
 	  digest=$$($$sum "$(REPRO_DIR)/out/bin/microagent" | cut -d' ' -f1); \
@@ -1762,8 +1797,9 @@ check-reproducible: zig-release-version
 	    echo "would compare a partial source tree against this one and say nothing about build paths" >&2; \
 	    exit 1; \
 	  }; \
+	  case "$$4" in *-macos) triple="$$4.$(MACOS_FLOOR)" ;; *) triple="$$4" ;; esac; \
 	  (cd "$$srcdir" && SOURCE_DATE_EPOCH="$$1" LC_ALL="$$2" TZ="$$3" ZIG_GLOBAL_CACHE_DIR="$(REPRO_GLOBAL)" $(ZIG) build \
-	    -Dtarget="$$4" -Doptimize=ReleaseSmall \
+	    -Dtarget="$$triple" -Doptimize=ReleaseSmall \
 	    --cache-dir "$(REPRO_DIR)/cache" -p "$(REPRO_DIR)/out2"); \
 	  test -f "$(REPRO_DIR)/out2/bin/microagent"; \
 	  digest=$$($$sum "$(REPRO_DIR)/out2/bin/microagent" | cut -d' ' -f1); \

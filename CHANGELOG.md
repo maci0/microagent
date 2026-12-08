@@ -49,6 +49,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 - The ShellCheck download in `setup-linters` now bounds each attempt with
   connect and overall timeouts and refuses a runner without `sha256sum`
   instead of piping the digest check through a missing tool.
+- The whole-tool-call fuzz harness named `resultFailed` without its
+  module, so the tree did not compile; it now calls `chat.resultFailed`,
+  as every other caller does.
+- The published macOS assets now stamp macOS 13 (Ventura) as their minimum
+  version instead of the pinned toolchain's default (today 15.0.0), which
+  refused the file at exec on every older Mac with no version named: the
+  `Makefile` pins the floor in the triples `release-assets` builds with
+  (`MACOS_FLOOR`), and `make check-assets` reads the `LC_BUILD_VERSION`
+  stamp back off each asset (`scripts/check-macos-floor.py`, covered in
+  `bench/test_scripts.py`) so a compiler update cannot drift it silently.
 - A re-issued `edit` or `multi_edit` on a CRLF file is now recognised as
   already applied instead of refused as not found: the resume check read the
   LF spelling the call carries against CRLF bytes, so a retry stranded on the

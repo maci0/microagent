@@ -148,6 +148,7 @@ def check() -> None:
         check_changelog_order(directory, env)
         check_python_floor(directory, env)
         check_hardening(directory)
+        check_macos_floor(directory)
         check_man(directory, env)
 
 
@@ -383,6 +384,63 @@ def elf_asset(phdrs: list[tuple[int, int]]) -> bytes:
     struct.pack_into("<HH", head, 54, 56, len(phdrs))
     body = b"".join(struct.pack("<IIQQQQQQ", p_type, flags, 0, 0, 0, 0, 0, 0) for p_type, flags in phdrs)
     return bytes(head) + body
+
+
+def macho_asset(minos: tuple[int, int, int], platform: int = 1) -> bytes:
+    """A Mach-O 64 header with one LC_BUILD_VERSION command, in test code's terms."""
+    word = (minos[0] << 16) | (minos[1] << 8) | minos[2]
+    head = bytearray(32)
+    head[:4] = bytes((0xCF, 0xFA, 0xED, 0xFE))
+    struct.pack_into("<I", head, 16, 1)
+    struct.pack_into("<I", head, 20, 24)
+    command = struct.pack("<IIIIII", 0x32, 24, platform, word, 0, 0)
+    return bytes(head) + command
+
+
+def check_macos_floor(directory: Path) -> None:
+    """The macOS floor reader refuses a stamp other than the floor it is handed.
+
+    `make check-assets` reads the LC_BUILD_VERSION stamp off each macOS asset
+    because a build that ignored the version in its triple stamps the
+    toolchain default instead (today macOS 15), and every older Mac then
+    refuses the file at exec while the machine check passes. Without a check
+    here the reader could accept any stamp -- or be bypassed by a make edit --
+    and the floor would drift silently. A stand-in Mach-O names each refusal:
+    a newer stamp, another platform, no such command, and a truncated header.
+    """
+    fixture = directory / "macos-floor"
+    fixture.mkdir()
+    cases = (
+        ("floor", macho_asset((13, 0, 0)), 0),
+        ("newer", macho_asset((15, 0, 0)), 1),
+        ("wrong-platform", macho_asset((13, 0, 0), platform=2), 1),
+        ("truncated", macho_asset((13, 0, 0))[:20], 1),
+    )
+    for name, data, want in cases:
+        asset = fixture / f"{name}.macho"
+        asset.write_bytes(data)
+        # because: the repository's own floor reader, over synthetic headers
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "scripts/check-macos-floor.py"), str(asset), "13.0"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        expect(result.returncode == want, (name, result))
+    bare = fixture / "bare.macho"
+    header = bytearray(macho_asset((13, 0, 0))[:32])
+    struct.pack_into("<I", header, 16, 0)
+    bare.write_bytes(bytes(header))
+    # because: the repository's own floor reader, over a header with no commands
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, str(ROOT / "scripts/check-macos-floor.py"), str(bare), "13.0"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    expect(result.returncode == 1 and "no LC_BUILD_VERSION" in result.stderr, result)
 
 
 def check_hardening(directory: Path) -> None:

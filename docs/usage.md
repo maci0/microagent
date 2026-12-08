@@ -1340,7 +1340,9 @@ The repository it installs from is the one this binary was built for, named by `
 `src/update.zig`; a fork builds its own. There is no flag for it.
 
 Each release publishes `microagent-<tag>-<triple>` for `x86_64-linux-musl`, `aarch64-linux-musl`,
-`x86_64-macos` and `aarch64-macos`, each with a `.sha256` sidecar. Linux has one static asset per
+`x86_64-macos` and `aarch64-macos`, each with a `.sha256` sidecar. The macOS assets stamp macOS 13
+(Ventura) as their minimum version (`MACOS_FLOOR` in the `Makefile`, read back off the asset by
+`make check-assets`), so an older Mac refuses the file at exec rather than starting it. Linux has one static asset per
 architecture that links no C library (`musl` in the name is only the target triple), so it runs on
 glibc and musl hosts alike and a `-gnu` build updates to it. The download is checked
 against its sidecar, and the running binary is replaced atomically (following a symlink to the real
