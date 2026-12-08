@@ -12424,6 +12424,16 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/cancel")) {
+            // `session/cancel` is a notification by definition, so it needs
+            // no handshake of its own: the reader thread already consumes
+            // one racing `initialize`, and a request-shaped cancel before
+            // it is answered like any other request here rather than as a
+            // second `initialize`-gate refusal. A cancel that names no
+            // `sessionId` cancels nothing instead of being refused, which
+            // keeps the notification form -- params optional on the wire --
+            // from being a different contract when a client sends it as a
+            // request. A params value that names one badly is still
+            // `Invalid params`, as it always was.
             if (request.params) |params| {
                 const sid = acp_mod.stringField(params, "sessionId") catch {
                     acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
@@ -12475,6 +12485,21 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "authenticate")) {
+            // `authMethods` is empty, so there is no method to authenticate
+            // with: a frame naming one (or carrying no params at all) is
+            // answered as the same `Invalid params` every sibling that
+            // names a bad field gets, rather than by a success that
+            // pretends an authentication happened. A bare notification
+            // stays silent, as notifications do.
+            if (request.params) |params| {
+                if (params == .object and params.object.contains("methodId")) {
+                    acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
+                    continue;
+                }
+            } else if (!request.isNotification()) {
+                acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
+                continue;
+            }
             acpResult(&conn, request.id, "{}") catch {};
             continue;
         }
@@ -12623,6 +12648,18 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 }
                 if (p.object.get("cwd")) |cwd_value| {
                     if (cwd_value == .string) filter = cwd_value.string else if (cwd_value != .null) {
+                        acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
+                        continue;
+                    }
+                }
+                // A `cursor` this connection never issued names no page:
+                // `session/list` invented no pagination, so a mistyped one
+                // is `Invalid params` like a mistyped `cwd`, while a string
+                // one is read as the empty page it spells here -- one page
+                // is all this agent keeps, and a client that pages past it
+                // gets the same whole list either way.
+                if (p.object.get("cursor")) |cursor_value| {
+                    if (cursor_value != .string and cursor_value != .null) {
                         acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                         continue;
                     }

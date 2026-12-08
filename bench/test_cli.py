@@ -1456,6 +1456,18 @@ def check_acp_envelopes(binary: Path, root: Path, url: str) -> None:
         # already done, and the idempotence is what the answer means.
         cancelled = client.call("session/cancel", {"sessionId": "no-such-session"})
         expect(cancelled.get("result") == {}, cancelled)
+
+        # `authenticate` advertises no method: a frame naming one is the
+        # same `Invalid params` a mistyped field earns elsewhere, and a
+        # mistyped `cursor` on `session/list` is refused the same way
+        # rather than read as the page it does not spell.
+        refused_auth = client.call("authenticate", {"methodId": "bogus"})
+        expect(refused_auth.get("error", {}).get("code") == -32602, refused_auth)
+        refused_cursor = client.call("session/list", {"cursor": 123})
+        expect(refused_cursor.get("error", {}).get("code") == -32602, refused_cursor)
+        # A string cursor names the one page this agent keeps.
+        listed = client.call("session/list", {"cursor": "abc"})
+        expect("result" in listed, listed)
     finally:
         client.close()
 
