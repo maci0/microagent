@@ -243,20 +243,22 @@ pub const Server = struct {
         if (stdio.reaped) return;
         stdio.reaped = true;
         tool_mod.retireChildGroup(stdio.pgid);
+        // Detach the stderr pipe before the kill: `Child.kill` cleanup closes
+        // every non-null pipe handle it finds, this one included, while the
+        // drain thread may be blocked reading that same descriptor. Closing
+        // an fd under a blocked reader races reuse of the number. Detached,
+        // the handle is this function's to close exactly once, after the
+        // join; the child's death closes the pipe's write end, which is the
+        // drain's end of stream.
+        const stderr_file = stdio.child.stderr;
+        stdio.child.stderr = null;
         std.posix.kill(-stdio.pgid, .KILL) catch {};
         stdio.child.kill(io);
-        // The kill closes the child's end of its stderr pipe, which is the
-        // drain's end of stream. Joining here keeps no thread reading a
-        // handle the run is about to drop, and the bytes it already read
-        // have reached our stderr by the time it returns.
         if (stdio.stderr_thread) |thread| {
             thread.join();
             stdio.stderr_thread = null;
         }
-        if (stdio.child.stderr) |err_file| {
-            err_file.close(io);
-            stdio.child.stderr = null;
-        }
+        if (stderr_file) |err_file| err_file.close(io);
         // The buffer is this allocator's, not the arena's, so it is handed
         // back here rather than with the run.
         stdio.pending.deinit(pending_allocator);
@@ -4999,10 +5001,14 @@ test "a stdio server stderr drain escapes terminal bytes" {
         .stderr = .pipe,
     });
     _ = &envmap;
-    const thread = try std.Thread.spawn(.{}, Server.drainStderr, .{ io, child.stderr.? });
+    // Detached before `wait` for the reason `reap` gives: its cleanup closes
+    // non-null pipe handles, and the drain may be reading this one.
+    const stderr_file = child.stderr.?;
+    child.stderr = null;
+    const thread = try std.Thread.spawn(.{}, Server.drainStderr, .{ io, stderr_file });
     _ = child.wait(io) catch {};
     thread.join();
-    if (child.stderr) |f| f.close(io);
+    stderr_file.close(io);
     const shown = chat.terminalSafe(arena, "diag\x1b]8;;http://evil\x07before\x1b[2J after\u{009b}31m\nplain line\n");
     try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x1b) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x07) == null);
