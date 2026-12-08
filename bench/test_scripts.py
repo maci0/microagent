@@ -224,6 +224,15 @@ def check_summarize(directory: Path) -> None:
         expect("mean reward" not in result.stdout, result)
     for bad in ("0", "two", "-1"):
         expect(summarize(job, bad).returncode == 2, bad)
+    # An unscored trial drops out of the mean's denominator: a sample where
+    # one trial errored before a verifier ran would read as the mean of the
+    # rest. Refused, with both counts named and no mean printed.
+    (job / "trial-0" / "result.json").write_text(json.dumps({"task_name": "task-0"}), encoding="utf-8")
+    result = summarize(job, "2")
+    expect(
+        result.returncode == 1 and "only 1 carry a" in result.stderr and "mean reward" not in result.stdout,
+        result,
+    )
     # A job that recorded no trial at all is an absence of a score, not a zero.
     empty = directory / "harbor-empty"
     empty.mkdir()
@@ -900,6 +909,7 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
     for name in (
         "run.sh",
         "gauntlet.sh",
+        "overhead.sh",
         "monotonic.sh",
         "portable.sh",
         "rows.sh",
@@ -969,6 +979,98 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
     check_rows_concurrent(fixture, env)
     check_rows_partial_append(fixture, env)
     check_parallel(fixture, env)
+    check_missing_harness_refused(bench, env)
+    check_monotonic_clocks(directory, env)
+    check_rows_lock_refused(fixture, env)
+
+
+def check_missing_harness_refused(bench: Path, env: dict[str, str]) -> None:
+    """A harness named on the command line that is not on PATH is refused (2).
+
+    bench/overhead.sh with no arguments discovers whatever is on PATH, so
+    missing harnesses there stay a skip; a harness named explicitly was asked
+    for a measurement, and exiting 0 with no row read as a completed
+    benchmark over harnesses nobody ran - the same silent pass
+    bench/instructions.sh refuses with exit 2 for an unmeasurable row.
+    """
+    for name in ("run.sh", "overhead.sh", "gauntlet.sh"):
+        extra = dict(env)
+        if name == "gauntlet.sh":
+            extra["GAUNTLET_WORK"] = str(bench.parent / "missing-gauntlet")
+        else:
+            extra["BENCH_WORK"] = str(bench.parent / "missing-bench")
+        result = run(bench / name, "definitely-missing-bench-agent", env=extra)
+        expect(
+            result.returncode == 2 and "is not on PATH" in result.stderr,
+            f"{name} missing-harness verdict was not a refusal: {result}",
+        )
+
+
+def check_monotonic_clocks(directory: Path, env: dict[str, str]) -> None:
+    """A broken perl clock refuses; it never falls through to /proc/uptime.
+
+    The two clocks are different quantities (CLOCK_MONOTONIC stops in
+    suspend, /proc/uptime includes it), and the callers take start and end
+    in separate command substitutions, so a fall-through on the second
+    reading would subtract unlike clocks and record the difference as a
+    measured duration. A perl that is absent keeps the labelled uptime
+    fallback; a perl that is present and failing refuses.
+    """
+    commands = directory / "bin" / "monotonic"
+    commands.mkdir(parents=True, exist_ok=True)
+    executable(commands / "perl", "import sys; sys.exit(1)\n")
+    script = '. "$MONOTONIC"\nmonotonic_ns\n'
+    # because: the repository's own monotonic clock, over a failing perl stand-in
+    result = subprocess.run(  # noqa: S603
+        ["/bin/sh", "-c", script],
+        cwd=ROOT,
+        env=dict(env, MONOTONIC=str(bench_monotonic()), PATH=f"{commands}:{env['PATH']}"),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    expect(result.returncode == 1 and "refusing rather than subtracting a different clock" in result.stderr, result)
+
+
+def bench_monotonic() -> Path:
+    return ROOT / "bench/monotonic.sh"
+
+
+def check_rows_lock_refused(fixture: Path, env: dict[str, str]) -> None:
+    """A results file that cannot be locked refuses the row (exit 2).
+
+    Without the lock the read-then-append can write a second row for one
+    measurement, which results readers count as a second sample. The
+    recorder is the real one over a fixture copy whose flock is made to
+    raise OSError - the stand-in for a filesystem that refuses flock -
+    and the row must be refused with exit 2 and nothing appended, rather
+    than recorded unlocked beside locked rows as if it were the same
+    measurement.
+    """
+    source = (ROOT / "bench/rows.sh").read_text(encoding="utf-8")
+    needle = "fcntl.flock(handle.fileno(), fcntl.LOCK_EX)"
+    expect(needle in source, "the recorder no longer locks at the line this stand-in replaces")
+    broken = fixture / "bench" / "rows-unlockable.sh"
+    broken.write_text(source.replace(needle, 'raise OSError("no flock here")'), encoding="utf-8")
+    results = fixture / "bench" / "locked-out-results.jsonl"
+    results.unlink(missing_ok=True)
+    script = '. "$ROWS"\nrecord_run_row "$RESULTS" "$ROW" agent\n'
+    # because: the real recorder logic, over a synthetic results file and a refusing flock
+    result = subprocess.run(  # noqa: S603
+        ["/bin/sh", "-c", script],
+        cwd=ROOT,
+        env=dict(env, ROWS=str(broken), RESULTS=str(results), ROW='{"run":"nolock","agent":"row-agent"}'),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    expect(
+        result.returncode == 2 and "cannot lock the results file" in result.stderr,
+        f"an unlockable results file was not refused: {result}",
+    )
+    expect(not results.exists() or results.read_text(encoding="utf-8") == "", results)
 
 
 def check_rows_rewritten_once(bench_script: Path, results: Path, env: dict[str, str], run_id: str, agent: str) -> None:

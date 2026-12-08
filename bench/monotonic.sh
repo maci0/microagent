@@ -14,18 +14,18 @@
 # source that fails has to fall through rather than poison the difference with a
 # wrong unit.
 #
-# Both sources answer the same question, and the order is what makes that so.
-# `/proc/uptime` is not a monotonic clock in the CLOCK_MONOTONIC sense: its man
-# page says it is "the uptime of the system (including time spent in suspend)",
-# which is CLOCK_BOOTTIME. perl's CLOCK_MONOTONIC stops while the machine is
-# suspended. Asking two sources for one function name and letting the order pick
-# meant a Linux laptop that suspended in the middle of a benchmark booked the
-# suspend as harness time, and a macOS laptop on the same workload did not, so
-# the two hosts' numbers answered different questions and `docs/benchmark.md`
-# compared them anyway. perl answers CLOCK_MONOTONIC on Linux as well, so it is
-# asked first and the suspend-free clock wins wherever perl is installed; the
-# /proc/uptime reading is the fallback for a Linux host without it, and is
-# labelled below as the quantity it is rather than passed off as the other one.
+# The sources do NOT answer the same question. `/proc/uptime` includes time
+# spent in suspend (it is CLOCK_BOOTTIME in effect); perl's CLOCK_MONOTONIC
+# stops while suspended. A pair that reads its start from one source and its
+# end from the other subtracts unlike quantities and books the suspend (or
+# the whole uptime) as harness time. The callers read the two ends in
+# separate command substitutions, so no pin set by one reading survives into
+# the next: the only rule that holds across a pair is per reading - perl
+# present means perl or refusal, never the uptime clock, and a host without
+# perl says once on stderr that its durations are suspend-inclusive and not
+# comparable with a perl reading, rather than recording them beside perl
+# durations as if they were the same quantity. A refusal is the no-clock
+# row callers already write; a mixed subtraction is a number nobody measured.
 #
 #   perl Time::HiRes  CLOCK_MONOTONIC, stops during suspend (macOS ships perl)
 #   /proc/uptime      Linux, 10 ms resolution, includes suspend
@@ -38,18 +38,34 @@ monotonic_ns() {
 		# The constant has to be Time::HiRes's own: a bare CLOCK_MONOTONIC in
 		# the main package is not defined and reads CLOCK_REALTIME instead.
 		# clock_gettime answers in seconds, not nanoseconds.
+		#
+		# A perl that is installed but does not answer refuses here: falling
+		# through to /proc/uptime would let the second reading of a pair
+		# (the callers read start and end in separate command substitutions,
+		# so no variable set here survives into the next reading) subtract a
+		# suspend-inclusive uptime from a CLOCK_MONOTONIC start, which is a
+		# duration of neither clock. Refusing is the no-clock row the
+		# callers already write.
 		value=$(perl -MTime::HiRes -e \
-			'printf "%.0f\n", Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) * 1000000000' 2>/dev/null)
+			'printf "%.0f\n", Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) * 1000000000' 2>/dev/null) || value=
 		case "$value" in
-		'' | *[!0-9]*) ;;
+		'' | *[!0-9]*)
+			printf '%s\n' 'bench/monotonic.sh: perl is installed but its CLOCK_MONOTONIC reading failed, so no duration measured here can be trusted; refusing rather than subtracting a different clock' >&2
+			return 1
+			;;
 		*) printf '%s\n' "$value"; return 0 ;;
 		esac
 	fi
 	if [ -r /proc/uptime ]; then
-		# $1 is system uptime in seconds, suspend included. See the header:
-		# this is the same quantity on every run that reaches it, but not the
-		# same quantity as the perl reading above, and the difference is every
-		# second the machine spent asleep inside the measured window.
+		# Perl is absent, not failing: this shell never had a CLOCK_MONOTONIC
+		# reading to mix with, on either end of the pair. $1 is system uptime
+		# in seconds, suspend included: see the header for why that makes
+		# these durations a different quantity, named once on stderr rather
+		# than recorded beside perl durations as if they were the same one.
+		if [ -z "${MONOTONIC_WARNED:-}" ]; then
+			MONOTONIC_WARNED=1
+			printf '%s\n' 'bench/monotonic.sh: no perl clock here, so durations are read from /proc/uptime: they include time spent suspended and are not comparable with a CLOCK_MONOTONIC reading' >&2
+		fi
 		value=$(awk '{ printf "%.0f\n", $1 * 1000000000 }' /proc/uptime 2>/dev/null)
 		case "$value" in
 		'' | *[!0-9]*) ;;

@@ -52,7 +52,10 @@
 # benchmark. A filesystem that refuses `flock` (some network mounts do) falls
 # back to the unlocked read-then-write this had before: a duplicate row on such a
 # host is the outcome there, and losing every row on it would be worse than the
-# duplicate.
+# duplicate. The fallback says so on stderr, naming this row refused (exit 2)
+# rather than a duplicate silently accepted, so a host whose results file
+# cannot lock reads as inconclusive here instead of as a completed
+# measurement whose sample count a reader cannot trust.
 #
 # A process killed between the row's last byte and its newline leaves a tail with
 # nothing ending it, and the append below would land on that same line: the row
@@ -88,12 +91,19 @@ key = tuple(row.get(name) for name in fields)
 def lock(handle):
     # Held until the descriptor closes, which is after the append is flushed:
     # the mode opens for append, so the write below lands at the end of the file
-    # whatever the read cursor is left at. A filesystem that cannot lock is not
-    # an error: see the comment above.
+    # whatever the read cursor is left at. A filesystem that cannot lock
+    # refuses the row (exit 2) rather than appending unlocked: on it, the
+    # read-then-write below can append a second row for one measurement,
+    # and a duplicate a reader counts as a sample is worse than no row.
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
     except OSError:
-        pass
+        print(
+            "bench/rows.sh: cannot lock the results file, so this row was "
+            "recorded without the dedup its readers rely on",
+            file=sys.stderr,
+        )
+        raise SystemExit(2) from None
 
 
 existing = []

@@ -79,6 +79,11 @@ mkdir -p "$work_root" || exit 2
 work_root=$(mktemp -d "$work_root/run-XXXXXX") || exit 2
 printf '%s: work saved in %s\n' "$0" "$work_root" >&2
 
+# A harness named on the command line that is not on PATH was skipped, not
+# passed: the run exits 2 for it below, the same refusal bench/instructions.sh
+# gives a row it could not measure, so a missing harness cannot read as a
+# completed review and leaves no row a reader could mistake for a zero.
+skipped=0
 printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' agent passed failed files wall_s tokens verify rc
 printf '%s\n' "-------------------------------------------------------------------------------------------------------"
 
@@ -91,6 +96,7 @@ for agent in $agents; do
 	if ! command -v "$harness" >/dev/null 2>&1; then
 		printf '%s: %s is not on PATH, skipping it (make install puts microagent in ~/.local/bin)\n' \
 			"$0" "$harness" >&2
+		skipped=2
 		continue
 	fi
 
@@ -172,3 +178,7 @@ for agent in $agents; do
 	printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" "$passed" "$failed" "$changed" "$elapsed" "$tokens" "$verify" "$rc"
 	record_row "$agent" "$passed" "$failed" "$changed" "$elapsed" "$tokens_json" "$verify" "$rc" || exit 2
 done
+
+# Every harness named above ran, or this run says so with the refusal code
+# bench/instructions.sh uses for a measurement it could not take.
+exit "$skipped"

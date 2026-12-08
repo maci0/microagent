@@ -76,6 +76,12 @@ argv_for() {
 	printf '%s "%s"' "$words" "\$PROMPT"
 }
 
+# A harness named on the command line that is not on PATH was skipped, not
+# passed: the run exits 2 for it below, the same refusal bench/instructions.sh
+# gives a row it could not measure, so a missing harness cannot read as a
+# completed benchmark. A harness with no row is also not the same as a row
+# reporting fail: results readers group by run and would never see it was asked for.
+skipped=0
 printf '%-10s %-14s %8s %10s %8s  %s\n' agent task wall_s tokens lines result
 printf '%s\n' "--------------------------------------------------------------------------"
 
@@ -87,6 +93,7 @@ for agent in $agents; do
 	if ! command -v "$agent" >/dev/null 2>&1; then
 		printf '%s: %s is not on PATH, skipping it (make bench builds microagent into zig-out/bin)\n' \
 			"$0" "$agent" >&2
+		skipped=2
 		continue
 	fi
 	for task_dir in "$tasks_dir"/*; do
@@ -193,3 +200,7 @@ for agent in $agents; do
 		record_row "$agent" "$task" "$wall" "$tokens_json" "$lines" "$result" || exit 2
 	done
 done
+
+# Every harness named above ran, or this run says so with the refusal code
+# bench/instructions.sh uses for a measurement it could not take.
+exit "$skipped"

@@ -12,6 +12,9 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 agents=${*:-microagent claude gemini codex crush grok kimi opencode cursor-agent clanker dsh}
 prompt="Reply with exactly: pong"
 failed=0
+named=$#
+skipped=0
+measured=0
 
 # The tree's own gitignored .scratch/, for the reason bench/run.sh and
 # bench/gauntlet.sh build theirs there rather than under ${TMPDIR:-/tmp}: /tmp is
@@ -37,6 +40,7 @@ printf '%s\n' "---------------------------------------------------------"
 for agent in $agents; do
 	if ! command -v "$agent" >/dev/null 2>&1; then
 		printf '%s: %s is not on PATH, skipping it\n' "$0" "$agent" >&2
+		skipped=1
 		continue
 	fi
 	# One work directory per agent, and hyperfine's export inside it: a fixed
@@ -50,13 +54,20 @@ for agent in $agents; do
 	# every harness answered 0.0 ms as though it started in no time at all. A
 	# key no line carries leaves the column `-`, which is what an unreadable
 	# export already is elsewhere in this script.
-	startup=$(hyperfine -w 3 -r 20 -N --export-json "$work/startup.json" "$agent --version" >/dev/null 2>&1 \
+	# A hyperfine that is not on PATH, or whose export holds no mean, leaves
+	# the column `-`: that is an unmeasured startup, not a startup of no
+	# time, and the row says so by failing the run below rather than by
+	# reading as a fast harness beside measured ones.
+	if ! startup=$(hyperfine -w 3 -r 20 -N --export-json "$work/startup.json" "$agent --version" >/dev/null 2>&1 \
 		&& awk 'match($0, /"mean"[[:space:]]*:[[:space:]]*[0-9.eE+-]+/) {
 			seconds = substr($0, RSTART, RLENGTH)
 			sub(/^[^:]*:[[:space:]]*/, "", seconds)
 			printf "%.1f", seconds * 1000
 			exit
-		}' "$work/startup.json")
+		}' "$work/startup.json"); then
+		startup=-
+		failed=1
+	fi
 	[ -z "$startup" ] && startup=-
 
 	# Peak resident memory of the same `--version`, from bench/maxrss.py: the
@@ -84,6 +95,7 @@ for agent in $agents; do
 	# rather than a run of the harness's name alone.
 	if ! words=$(harness_argv "$agent"); then
 		printf '%s: %s has no known invocation, skipping it\n' "$0" "$agent" >&2
+		skipped=1
 		rm -rf "$work"
 		continue
 	fi
@@ -112,6 +124,15 @@ for agent in $agents; do
 	fi
 	rm -rf "$work"
 
+	measured=1
 	printf '%-14s %10s %10s %10s %10s\n' "$agent" "$startup" "$peak" "$wall" "$tokens"
 done
+# Named harnesses that were skipped were not measured: a named run with
+# nothing measured, or any named harness missing, exits 2 (the refusal code
+# bench/instructions.sh uses) rather than the 1 a measured failure gives or
+# a silent 0. The default list above is discovery over whatever is on PATH,
+# so only a named run is held to it.
+if [ "$named" -gt 0 ] && { [ "$skipped" -ne 0 ] || [ "$measured" -eq 0 ]; }; then
+	exit 2
+fi
 exit "$failed"

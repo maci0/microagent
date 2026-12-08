@@ -45,6 +45,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `${{ }}` context (`github.event.*`, the head/base/ref names, `inputs.*`)
   interpolated into a `run:` body, where Actions substitutes before the
   shell parses and quoting the expansion quotes nothing.
+- Benchmark harnesses named on the command line that are not on PATH now
+  refuse the run (exit 2) instead of skipping them and exiting 0 with no
+  rows, and a results file that cannot be locked refuses its row the same
+  way, so a missing harness or an unlocked append cannot read as a
+  completed measurement. A failing perl clock refuses its reading rather
+  than falling through to the suspend-inclusive uptime clock, the
+  `overhead` startup column fails its run when hyperfine measured nothing,
+  and the Harbor summary refuses a mean whose unscored trials would drop
+  out of its denominator.
 - Tests that skip themselves now print the reason they ran nothing, instead
   of counting as a pass with no line naming the skip, so a green run that
   measured less says so where it ran.

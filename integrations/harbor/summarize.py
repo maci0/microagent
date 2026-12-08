@@ -100,6 +100,18 @@ def main() -> int:
         print(f"  {reward!s:>5}  in/out {tokens:>14}  {wall:>7}  {data.get('task_name') or trial.name}")
         if reward is not None:
             scored.append(reward)
+    # A mean over the scored trials only, when some trials carry no reward,
+    # is a score over a subset the reader cannot size from the mean line
+    # alone: an errored trial with no verifier result drops out of the
+    # denominator and the sample reads better than it ran. Refused rather
+    # than averaged, the same refusal as a short sample above.
+    if scored and len(scored) < len(trials):
+        print(
+            f"summarize.py: {job.name} holds {len(trials)} trial results but only {len(scored)} carry a "
+            "reward: a mean over the scored ones is a score for those trials, not for the sample",
+            file=sys.stderr,
+        )
+        return 1
     if scored:
         print(f"mean reward over {len(scored)} scored: {sum(scored) / len(scored):.3f}")
     return 0
