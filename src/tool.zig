@@ -1869,29 +1869,40 @@ fn startsWithIgnoreCase(s: []const u8, prefix: []const u8) bool {
     return xi == prefix.len;
 }
 
-/// Whether the rest of `s` from `from` is the whole of `suffix`, folded.
-fn suffixMatchesAt(s: []const u8, suffix: []const u8, from: usize) bool {
-    var i = from;
-    var xi: usize = 0;
-    while (xi < suffix.len) {
-        if (i >= s.len) return false;
-        if (nextFolded(s, &i) != nextFolded(suffix, &xi)) return false;
-    }
-    return i == s.len;
-}
-
-/// Every boundary in `s` is tried rather than a running match kept, because a
-/// suffix is one of the fixed table entries above and a full retry at each
-/// boundary costs a few comparisons and needs no failure table.
+/// Whether `s` ends with `suffix`, folded. The suffix is a whole tail of
+/// `s`, so its first code point is the one `suffix.len` folded code points
+/// before the end of `s`: counting the folded code points of `s` once and
+/// comparing that tail is one walk, where retrying the match at every
+/// boundary made the credential check quadratic in the length of a path
+/// component the model chose.
 fn endsWithIgnoreCase(s: []const u8, suffix: []const u8) bool {
     if (suffix.len == 0) return true;
-    var i: usize = 0;
-    while (true) {
-        if (suffixMatchesAt(s, suffix, i)) return true;
-        if (i >= s.len) return false;
-        const raw = chat.utf8SequenceLen(s, i);
-        i += @max(raw, 1);
+    var want: usize = 0;
+    var xi: usize = 0;
+    while (xi < suffix.len) {
+        _ = nextFolded(suffix, &xi);
+        want += 1;
     }
+    var i: usize = 0;
+    var have: usize = 0;
+    while (i < s.len) {
+        _ = nextFolded(s, &i);
+        have += 1;
+    }
+    if (have < want) return false;
+    // The byte offset where the tail starts: `want` folded code points from
+    // the end, walked forward from the start.
+    var tail: usize = 0;
+    var seen: usize = 0;
+    while (seen < have - want) : (seen += 1) {
+        _ = nextFolded(s, &tail);
+    }
+    var si = tail;
+    var xi2: usize = 0;
+    while (xi2 < suffix.len) {
+        if (nextFolded(s, &si) != nextFolded(suffix, &xi2)) return false;
+    }
+    return si == s.len;
 }
 
 /// Whether one path component is on the name list, or ends in one of the

@@ -1011,24 +1011,24 @@ pub const Servers = struct {
             }
         }
         try buf.ensureTotalCapacity(arena, size);
+        // Written straight into `buf` rather than through a per-tool buffer
+        // copied in afterwards: the entry's bytes were made twice on the
+        // arena (once in the scratch, once in the whole) for every tool of
+        // every server, and the scratch is dead the moment it is copied.
+        var aw = std.Io.Writer.Allocating.fromArrayList(arena, &buf);
         for (self.items) |server| {
             for (server.tools) |tool| {
-                if (buf.items.len != 0) try buf.append(arena, ',');
-                var jb = chat.JsonBuf.initCapacity(
-                    arena,
-                    tool.exposed.len + tool.description.len + tool.schema.len + mcp_tool_entry_bytes,
-                );
-                const w = jb.writer();
-                try w.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-                try chat.writeJsonString(w, tool.exposed);
-                try w.writeAll(",\"description\":");
-                try chat.writeJsonString(w, tool.description);
-                try w.writeAll(",\"parameters\":");
-                try w.writeAll(tool.schema);
-                try w.writeAll("}}");
-                try buf.appendSlice(arena, jb.items());
+                if (buf.items.len != 0) try aw.writer.writeByte(',');
+                try aw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
+                try chat.writeJsonString(&aw.writer, tool.exposed);
+                try aw.writer.writeAll(",\"description\":");
+                try chat.writeJsonString(&aw.writer, tool.description);
+                try aw.writer.writeAll(",\"parameters\":");
+                try aw.writer.writeAll(tool.schema);
+                try aw.writer.writeAll("}}");
             }
         }
+        buf = aw.toArrayList();
         return buf.items;
     }
 
