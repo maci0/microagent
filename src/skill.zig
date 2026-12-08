@@ -277,7 +277,12 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
     // or past `max_skills` would otherwise stay in it for the life of the
     // process, up to `skill_head_bytes` a directory the root happened to
     // hold. What a kept skill retains is copied out below (the name already
-    // was; the description now is, cut to what the listing can show).
+    // was; the description now is, cut to what the listing can show). The
+    // same rule covers the entry's relative path, its joined full path and
+    // its name: built here and copied out only once the entry is kept, so
+    // a root holding directories that are not skills at all -- most of a
+    // mispointed root -- retains one join and one name a directory in the
+    // run arena, which no pass ever handed back.
     var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
@@ -342,7 +347,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             };
             if (linked.kind != .directory) continue;
         }
-        const rel = std.fs.path.join(arena, &.{ entry.name, "SKILL.md" }) catch |err| {
+        const rel = std.fs.path.join(scratch, &.{ entry.name, "SKILL.md" }) catch |err| {
             net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, entry.name), @errorName(err) });
             continue;
         };
@@ -360,7 +365,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             continue;
         }
         const text = readHead(io, scratch, dir, rel, entry.name, stat.size) orelse continue;
-        const name = skillName(arena, entry.name, text) catch |err| switch (err) {
+        const name = skillName(scratch, entry.name, text) catch |err| switch (err) {
             error.InvalidName => {
                 net.note(io, arena, "microagent: skill {s} is skipped: a name may hold only letters, digits, dot, dash and underscore\n", .{chat.safeTextAll(arena, entry.name)});
                 continue;
@@ -370,29 +375,40 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
                 continue;
             },
         };
-        const path = std.fs.path.join(arena, &.{ root_path, entry.name, "SKILL.md" }) catch |err| {
-            net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
-            continue;
-        };
         // Copied out of the scratch head before the next entry resets it,
         // and cut to what the listing can show (`prompt` cuts again, safely,
         // for a multi-byte character the cut lands inside). Before the name
         // is recorded below: a copy that fails skips this skill and
         // discovery continues, so a recorded name would keep a later root's
         // working namesake out as a duplicate of a skill never entered.
+        // The duplicate check reads the scratch name: only a kept skill's
+        // name, description and path are copied into the run arena, so a
+        // skipped duplicate retains nothing there either.
+        if (taken.contains(name)) {
+            net.note(io, arena, "microagent: skill {s} is already loaded from another directory; the first one wins\n", .{chat.safeTextAll(arena, name)});
+            continue;
+        }
         const stated = skillDescription(text);
         const description = arena.dupe(u8, stated[0..@min(stated.len, max_skill_description_bytes)]) catch |err| {
             net.note(io, arena, "microagent: skill {s}: its description could not be read ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
         };
-        if (taken.contains(name)) {
-            net.note(io, arena, "microagent: skill {s} is already loaded from another directory; the first one wins\n", .{chat.safeTextAll(arena, name)});
+        const kept_name = arena.dupe(u8, name) catch |err| {
+            net.note(io, arena, "microagent: skill {s}: its name could not be read ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
-        }
+        };
+        const path_scratch = std.fs.path.join(scratch, &.{ root_path, entry.name, "SKILL.md" }) catch |err| {
+            net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
+            continue;
+        };
+        const path = arena.dupe(u8, path_scratch) catch |err| {
+            net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
+            continue;
+        };
         // Recorded before the append below can fail: a name whose append
         // failed stops discovery (the caller returns what is held), so no
         // later skill is judged against a name that was never entered.
-        taken.put(name, {}) catch |err| {
+        taken.put(kept_name, {}) catch |err| {
             net.note(io, arena, "microagent: skill {s}: its name could not be recorded ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
         };
@@ -401,7 +417,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
         // installed. The ones already in are kept, since each was read and
         // judged on its own.
         found.append(arena, .{
-            .name = name,
+            .name = kept_name,
             .description = description,
             .path = path,
         }) catch |err| {
@@ -822,6 +838,45 @@ test "discovery retains no more than max_skills from a root, the first in name o
 // directory-name order wins, so the winner is spelled by the tree rather
 // than by which directory the filesystem happened to list first. Created
 // loser-first, on purpose: a listing in creation order would keep it.
+
+// Directories that hold no skill retain nothing in the run arena: the
+// relative path, the joined full path and the name are built in per-entry
+// scratch and copied out only for a kept skill, so a mispointed root full
+// of unrelated directories does not grow the process's arena by a join and
+// a name a directory. The measure is the arena's own capacity after
+// discovery against the kept skill's retained bytes, with slack for the
+// listing's own bookkeeping allocations on that arena.
+test "discovery retains no path or name for a directory holding no skill" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try tmp.dir.createDirPath(io, "keeper");
+    try tmp.dir.writeFile(io, .{ .sub_path = "keeper/SKILL.md", .data = "---\ndescription: one\n---\nbody\n" });
+
+    var made: usize = 0;
+    while (made < 1000) : (made += 1) {
+        var name_buf: [32]u8 = undefined;
+        const dir_name = try std.fmt.bufPrint(&name_buf, "not-a-skill-{d:0>3}", .{made});
+        try tmp.dir.createDirPath(io, dir_name);
+    }
+
+    const root_list = [_]Root{.{ .path = root, .named = true }};
+    const set = discover(io, arena, &root_list);
+    try std.testing.expectEqual(@as(usize, 1), set.items.len);
+    const kept = set.items[0];
+    const retained = kept.name.len + kept.description.len + kept.path.len;
+    // A retained join per empty directory would hold roughly
+    // 1000 * (path length) bytes; the kept skill's own three slices and the
+    // found-list backing are all this discovery may hold.
+    try std.testing.expect(state.queryCapacity() < retained + 4096);
+}
 test "a duplicate name in one root is won by the first directory in name order" {
     const gpa = std.testing.allocator;
     var state = std.heap.ArenaAllocator.init(gpa);
