@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Refuse an ELF asset whose program headers lack the hardening the linker gives.
+
+Usage: check-hardening.py ELF-FILE
+
+Both published Linux targets are ELF64 little-endian (check-assets already
+pins their machine words), so the program-header fields are read at their
+ELF64 offsets and a header that is not that shape is refused rather than
+read the wrong way round. GNU_RELRO (0x6474E552) must be present and
+GNU_STACK (0x6474E551) must not carry the execute flag: a future link change
+that drops either fails `make check-release` instead of shipping quietly.
+"""
+
+from __future__ import annotations
+
+import struct
+import sys
+from pathlib import Path
+
+PT_GNU_STACK = 0x6474E551
+PT_GNU_RELRO = 0x6474E552
+PF_X = 0x1
+
+
+class RefusedError(Exception):
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.message = message
+
+
+def program_headers(path: Path) -> list[tuple[int, int]]:
+    try:
+        data = path.read_bytes()
+    except OSError as err:
+        raise RefusedError(f"cannot be read: {err}") from err
+    if len(data) < 64:
+        raise RefusedError("is truncated inside its ELF header")
+    if data[:4] != bytes((0x7F, 0x45, 0x4C, 0x46)):
+        raise RefusedError("is not an ELF file, so its load hardening cannot be checked here")
+    if data[4] != 2 or data[5] != 1:
+        raise RefusedError("is not ELF64 little-endian, the shape both published Linux targets carry")
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    if phentsize < 8 or phoff == 0:
+        raise RefusedError("has no program-header table to check")
+    if len(data) < phoff + phentsize * phnum:
+        raise RefusedError("is truncated inside its program headers")
+    return [struct.unpack_from("<II", data, phoff + index * phentsize) for index in range(phnum)]
+
+
+def check(path: Path) -> None:
+    headers = program_headers(path)
+    types = {p_type for p_type, _flags in headers}
+    stack_flags = {flags for p_type, flags in headers if p_type == PT_GNU_STACK}
+    if PT_GNU_RELRO not in types:
+        raise RefusedError("has no GNU_RELRO segment, so its GOT is not read-only after relocation")
+    if not stack_flags:
+        raise RefusedError("has no GNU_STACK segment, so its stack executability is the loader default")
+    if any(flags & PF_X for flags in stack_flags):
+        raise RefusedError(f"GNU_STACK is executable (flags {sorted(stack_flags)})")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2:
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    path = Path(argv[1])
+    try:
+        check(path)
+    except RefusedError as err:
+        print(f"{path} {err.message}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

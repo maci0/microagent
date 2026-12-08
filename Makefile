@@ -1408,27 +1408,20 @@ check-assets:
 # is not asked either: enabling it is a build error without a libc. The check
 # reads the ELF program headers rather than trusting a toolchain default, so a
 # future link change that drops one fails `check-release` instead of shipping
-# quietly. readelf is named because od cannot name segment types without a
-# magic-number table duplicated here.
-#
-# Only ELF targets are read: a missing Linux asset is refused (an empty dist/
-# would otherwise pass a loop over nothing), while macOS Mach-O assets are
-# present here but named as not checked by this reader rather than passed.
+# quietly. The reader is scripts/check-hardening.py rather than readelf: a
+# stock macOS has no readelf, and `check-release` is the target a contributor
+# on either published platform runs before a tag. Only ELF targets are read:
+# a missing Linux asset is refused (an empty dist/ would otherwise pass a
+# loop over nothing), while macOS Mach-O assets are skipped by this reader
+# rather than passed.
 check-hardening:
 	@set -eu; \
-	readelf="$$(command -v readelf || true)"; \
-	test -n "$$readelf" || { echo "no readelf on PATH, so the ELF hardening of the assets cannot be checked" >&2; exit 1; }; \
 	checked=; \
 	for target in $(RELEASE_TARGETS); do \
 	  case "$$target" in *-linux-*) ;; *) continue ;; esac; \
 	  asset="dist/$(ASSET_PREFIX)$$target"; \
 	  test -f "$$asset" || { echo "no $$asset: 'make release-assets' builds every published target, and that one is missing" >&2; exit 1; }; \
-	  headers="$$(readelf -lW "$$asset")"; \
-	  printf '%s\n' "$$headers" | grep -q 'GNU_RELRO' || { echo "$$asset has no GNU_RELRO segment, so its GOT is not read-only after relocation" >&2; exit 1; }; \
-	  stack_line="$$(printf '%s\n' "$$headers" | grep 'GNU_STACK' || true)"; \
-	  test -n "$$stack_line" || { echo "$$asset has no GNU_STACK segment, so its stack executability is the loader default" >&2; exit 1; }; \
-	  case "$$stack_line" in *' RWE '*) echo "$$asset GNU_STACK is executable:$$stack_line" >&2; exit 1 ;; esac; \
-	  case "$$stack_line" in *' RW '*) ;; *) echo "$$asset GNU_STACK flags not recognised:$$stack_line" >&2; exit 1 ;; esac; \
+	  python3 scripts/check-hardening.py "$$asset"; \
 	  checked="$$checked $$target"; \
 	done; \
 	test -n "$$checked" || { echo "no Linux asset in RELEASE_TARGETS, so no hardening was checked" >&2; exit 1; }; \

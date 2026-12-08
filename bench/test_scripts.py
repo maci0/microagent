@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -146,6 +147,7 @@ def check() -> None:
         check_locks(directory, env)
         check_changelog_order(directory, env)
         check_python_floor(directory, env)
+        check_hardening(directory)
         check_man(directory, env)
 
 
@@ -360,6 +362,63 @@ def check_python_floor(directory: Path, env: dict[str, str]) -> None:
     (fixture / "ruff.toml").write_text("# no target-version here\n", encoding="utf-8")
     result = floor()
     expect(result.returncode != 0 and "names no Python floor" in result.stderr, result)
+
+
+def elf_asset(phdrs: list[tuple[int, int]]) -> bytes:
+    """An ELF64 little-endian header with `phdrs` at offset 64, in test code's terms."""
+    head = bytearray(64)
+    head[:4] = bytes((0x7F, 0x45, 0x4C, 0x46))
+    head[4] = 2
+    head[5] = 1
+    struct.pack_into("<Q", head, 32, 64)
+    struct.pack_into("<HH", head, 54, 56, len(phdrs))
+    body = b"".join(struct.pack("<IIQQQQQQ", p_type, flags, 0, 0, 0, 0, 0, 0) for p_type, flags in phdrs)
+    return bytes(head) + body
+
+
+def check_hardening(directory: Path) -> None:
+    """The ELF hardening reader refuses the link shapes `make check-hardening` exists to catch.
+
+    The reader reads the assets with `python3` rather than `readelf`: a stock
+    macOS carries no `readelf`, and `check-release` is run on either published
+    platform. Without a check here the reader could pass every asset it was
+    handed -- or be bypassed by a make edit -- and a dropped GNU_RELRO would
+    ship quietly. A stand-in ELF names each refusal: no RELRO, no stack
+    segment, an executable stack, and a truncated table.
+    """
+    fixture = directory / "hardening"
+    fixture.mkdir()
+    relro = 0x6474E552
+    stack = 0x6474E551
+    cases = (
+        ("sound", [(relro, 4), (stack, 6)], 0),
+        ("no-relro", [(stack, 6)], 1),
+        ("no-stack", [(relro, 4)], 1),
+        ("exec-stack", [(relro, 4), (stack, 7)], 1),
+    )
+    for name, phdrs, want in cases:
+        asset = fixture / f"{name}.elf"
+        asset.write_bytes(elf_asset(phdrs))
+        # because: the repository's own hardening reader, over synthetic headers
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "scripts/check-hardening.py"), str(asset)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        expect(result.returncode == want, (name, result))
+    truncated = fixture / "truncated.elf"
+    truncated.write_bytes(elf_asset([(relro, 4), (stack, 6)])[:70])
+    # because: the repository's own hardening reader, over a truncated stand-in
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, str(ROOT / "scripts/check-hardening.py"), str(truncated)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    expect(result.returncode == 1 and "truncated" in result.stderr, result)
 
 
 def check_man(directory: Path, env: dict[str, str]) -> None:
