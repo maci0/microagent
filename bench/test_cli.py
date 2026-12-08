@@ -276,14 +276,12 @@ def without_measurements(text: str) -> str:
     """`text` with the readings a run takes off a clock held to a placeholder.
 
     Three kinds, and only three: the duration on a tool's outcome line, the
-    elapsed time on the terminal run summary, and the stamp and model time of
-    a session record. All are how long something took, which no run reproduces
+    elapsed time on the terminal run summary line, and the stamp and model time
+    of a session record. All are how long something took, which no run reproduces
     twice; everything around them is a decision the run made and has to come
     back as the same bytes.
     """
-    text = MEASURED_RECORD.sub(r'"\1":N', text)
-    text = MEASURED_OUTCOME.sub(r"\1N\2", text)
-    return MEASURED_SUMMARY.sub(r"\1N\2", text)
+    return MEASURED_RECORD.sub(r'"\1":N', MEASURED_OUTCOME.sub(r"\1N\2", MEASURED_SUMMARY.sub(r"\1N\2", text)))
 
 
 def invoke(
@@ -331,7 +329,8 @@ def check_replay(binary: Path, root: Path, url: str) -> None:
     prompt names one working directory too and a diff is a leak rather than a
     different scenario. The bodies are compared as bytes rather than as parsed
     objects, because the two runs must send one request, not two that happen to
-    agree once parsed.
+    agree once parsed. Stderr goes through `without_measurements`: its run
+    summary carries the elapsed reading, which is the stopwatch, not a leak.
     """
     # A directory of its own, because the store under it collects one log per
     # run and the checks that follow count the logs in theirs.

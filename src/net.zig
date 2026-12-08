@@ -327,6 +327,16 @@ pub fn writeOut(io: Io, bytes: []const u8) !void {
     try Io.File.stdout().writeStreamingAll(io, bytes);
 }
 
+/// `writeOut` for text nobody is waiting on line by line (`--help`,
+/// `--version`, a subcommand usage): true when it arrived, and true again
+/// when the reader left early (BrokenPipe). Any other refusal is false and
+/// the caller reports it; that split is what keeps exit 0 from claiming
+/// text that never arrived.
+pub fn writeOutBestEffort(io: Io, bytes: []const u8) bool {
+    writeOut(io, bytes) catch |err| return err == error.BrokenPipe;
+    return true;
+}
+
 /// A line on stderr, which is where gauntlet shows harness notes; stdout stays
 /// the model's own words and the usage line.
 pub fn note(io: Io, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {

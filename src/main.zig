@@ -254,14 +254,15 @@ const Action = enum { run, help, version };
 /// the text it asked for was written. `writeText` is that rule for every
 /// piece of stdout text nobody is waiting on line by line, so `--help`,
 /// `--version` and the subcommand usages all fail the same way.
+fn stdoutFailed(io: Io) bool {
+    net.writeErr(io, "microagent: could not write to stdout\n");
+    if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write to stdout", "");
+    return false;
+}
+
 fn writeText(io: Io, bytes: []const u8) bool {
-    net.writeOut(io, bytes) catch |err| {
-        if (err == error.BrokenPipe) return true;
-        net.writeErr(io, "microagent: could not write to stdout\n");
-        if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write to stdout", "");
-        return false;
-    };
-    return true;
+    if (net.writeOutBestEffort(io, bytes)) return true;
+    return stdoutFailed(io);
 }
 
 /// True when the action was answered -- printed, or dropped on a broken pipe
@@ -273,9 +274,7 @@ fn writeAction(io: Io, action: Action) bool {
         .version => if (clispec.jsonMode()) blk: {
             clispec.writeVersion(io) catch |err| {
                 if (err == error.BrokenPipe) break :blk true;
-                net.writeErr(io, "microagent: could not write to stdout\n");
-                clispec.writeError(io, "failure", "could not write to stdout", "");
-                break :blk false;
+                break :blk stdoutFailed(io);
             };
             break :blk true;
         } else writeText(io, "microagent " ++ version ++ "\n"),
@@ -731,25 +730,10 @@ fn runMain(init: std.process.Init) !u8 {
     }
 
     var opts: Options = .{};
-    // A value the environment named that this run could not use, held until the
-    // command line says whether it is still in force.
     var env_problem: ?EnvProblem = null;
-    // Held rather than assigned, because the config file sits under the
-    // environment: a variable that named one wins over the file, and only a
-    // source that stayed silent lets the file answer.
     const env_model = envValue(init.environ_map, "MICROAGENT_MODEL");
-    if (env_model) |v| opts.model = v;
     const env_base_url = envValue(init.environ_map, base_url_var);
-    if (env_base_url) |v| opts.base_url = v;
-    reasoningEffortFromEnv(init.environ_map, "MICROAGENT_REASONING_EFFORT", &opts.reasoning_effort, &env_problem);
-    temperatureFromEnv(init.environ_map, "MICROAGENT_TEMPERATURE", &opts.temperature, &env_problem);
-    ceilingFromEnv(usize, init.environ_map, "MICROAGENT_MAX_TURNS", .max_turns, &opts.max_turns, &env_problem);
-    readMaxTokens(init.environ_map, &opts, &env_problem);
-    stallTimeoutFromEnv(init.environ_map, "MICROAGENT_STALL_TIMEOUT", &opts.stall_timeout_s, &env_problem);
-    opts.ca_bundle = net.caBundlePath(init.environ_map);
-    optionalCeilingFromEnv(init.environ_map, "MICROAGENT_BUDGET_SECONDS", .budget, &opts.budget_s, &env_problem);
-    optionalCeilingFromEnv(init.environ_map, "MICROAGENT_MAX_SPEND_TOKENS", .max_spend_tokens, &opts.max_spend_tokens, &env_problem);
-    opts.session_dir = session_mod.sessionDir(init.environ_map, init.arena.allocator());
+    optionsFromEnv(init, &opts, &env_problem);
 
     var err_buf: [512]u8 = undefined;
     if (parseArgs(&err_buf, argv[1..], &opts)) |msg| return usageError(io, "{s}", .{msg});
@@ -762,53 +746,7 @@ fn runMain(init: std.process.Init) !u8 {
     // one of the sources they are resolved from.
     const arena = init.arena.allocator();
     const loaded = loadConfig(io, init, arena, opts.config);
-    if (namedConfigError(loaded)) |msg| return configError(io, "{s}", .{msg});
-    if (runConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
-    // The file is the weakest of the three sources, so it answers only where
-    // neither the flag nor a variable did.
-    try applyModels(io, arena, &opts, opts.from_flag.contains(.model) or env_model != null, loaded);
-    if (opts.reasoning_effort == null and loaded.reasoning_effort.len != 0) {
-        if (reasoningEffort(&err_buf, "config key reasoning_effort", loaded.reasoning_effort, &opts.reasoning_effort)) |msg|
-            return configError(io, "{s}", .{msg});
-    }
-    // The base url records which of the three it was, because the refusals below
-    // are about the value and an operator who set it in a variable has to be
-    // sent to the variable rather than to a flag they never wrote.
-    const base_url = resolveBaseUrl(env_base_url, opts.base_url, opts.from_flag.contains(.base_url), loaded.base_url);
-    opts.base_url = base_url.value;
-    const base_url_source = base_url.source;
-    var key = resolveKey(init.environ_map, opts.api_key, loaded.api_key);
-    // The value can be a slice of the environment map, which loses the credentials below.
-    key.value = try init.arena.allocator().dupe(u8, key.value);
-    opts.api_key = key.value;
-    // The message names every source a key may come from, because the one the
-    // user wrote is the one they are looking at.
-    if (opts.api_key.len == 0) return configErrorHint(io, api_key_hint, "no API key: pass --api-key, set {s}, or set api_key in the config file", .{key_var});
-    // The key is written into an `Authorization` header line, so a byte below
-    // 0x20 or DEL ends that line and everything after it is a header of the
-    // caller's own making. A file edited by hand or an `export` fed a stray
-    // newline is the ordinary way one arrives, and the rule is the one a remote
-    // MCP key is already held to.
-    if (net.hasHeaderControlBytes(opts.api_key))
-        return configErrorHint(io, api_key_hint, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
-    if (opts.base_url.len == 0) return configErrorHint(io, base_url_hint, "no base url: pass {s}, set {s}, or set base_url in the config file", .{ base_url_flag, base_url_var });
-    // Refused as a url before it is refused as a leak, because that is what it
-    // is: a caller who left the scheme off is told their key was about to go
-    // out in the clear, which is a security warning about a value that never
-    // reaches the network. Both messages name the source, the way the ceilings
-    // and the temperature name theirs, so an operator is sent to the variable
-    // or the config key they wrote rather than to a flag the command line never
-    // carried.
-    if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url_source });
-    // The url is written into the request line as parsed, so a control byte in
-    // one ends that line and everything after it is a request line of the
-    // caller's own making. The key is held to the same rule above.
-    if (net.hasHeaderControlBytes(opts.base_url))
-        return configErrorHint(io, base_url_hint, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url_source});
-    if (!net.urlCarriesKey(opts.base_url))
-        return configErrorHint(io, base_url_hint, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
-    if (net.hasIpLiteralHost(opts.base_url))
-        return configError(io, "{s} from {s} names its host as an IP literal in brackets, which this http client cannot dial; use a host name instead (localhost reaches the same loopback gateway)", .{ clip(displayUrl(arena, opts.base_url)), base_url_source });
+    const key = try applyLoadedConfig(io, init, arena, &opts, loaded, env_model != null, env_base_url, &err_buf, true);
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
@@ -1578,6 +1516,87 @@ fn configError(io: Io, comptime fmt: []const u8, args: anytype) noreturn {
 /// whole program.
 fn configErrorHint(io: Io, hint: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
     die(io, "bad configuration", hint, fmt, args);
+}
+
+/// Load-time config resolution both entry points share: models, base url and
+/// key, then their refusals. `require_provider` is the only split: a terminal
+/// run cannot start without a key/url, ACP may serve `initialize` first.
+/// Returns the resolved key (its source is traced).
+fn applyLoadedConfig(
+    io: Io,
+    init: std.process.Init,
+    arena: std.mem.Allocator,
+    opts: *Options,
+    loaded: LoadedConfig,
+    env_model_set: bool,
+    env_base_url: ?[]const u8,
+    err_buf: []u8,
+    require_provider: bool,
+) !Key {
+    if (namedConfigError(loaded)) |msg| return configError(io, "{s}", .{msg});
+    if (runConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
+    // The file is the weakest of the three sources, so it answers only where
+    // neither the flag nor a variable did.
+    try applyModels(io, arena, opts, opts.from_flag.contains(.model) or env_model_set, loaded);
+    if (opts.reasoning_effort == null and loaded.reasoning_effort.len != 0) {
+        if (reasoningEffort(err_buf, "config key reasoning_effort", loaded.reasoning_effort, &opts.reasoning_effort)) |msg|
+            return configError(io, "{s}", .{msg});
+    }
+    // The base url records which of the three it was, because the refusals below
+    // are about the value and an operator who set it in a variable has to be
+    // sent to the variable rather than to a flag they never wrote.
+    const base_url = resolveBaseUrl(env_base_url, opts.base_url, opts.from_flag.contains(.base_url), loaded.base_url);
+    opts.base_url = base_url.value;
+    var key = resolveKey(init.environ_map, opts.api_key, loaded.api_key);
+    key.value = try arena.dupe(u8, key.value);
+    opts.api_key = key.value;
+    if (require_provider and opts.api_key.len == 0)
+        return configErrorHint(io, api_key_hint, "no API key: pass --api-key, set {s}, or set api_key in the config file", .{key_var});
+    // The key is written into an `Authorization` header line, so a byte below
+    // 0x20 or DEL ends that line and everything after it is a header of the
+    // caller's own making. A file edited by hand or an `export` fed a stray
+    // newline is the ordinary way one arrives, and the rule is the one a remote
+    // MCP key is already held to.
+    if (net.hasHeaderControlBytes(opts.api_key))
+        return configErrorHint(io, api_key_hint, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
+    if (require_provider and opts.base_url.len == 0)
+        return configErrorHint(io, base_url_hint, "no base url: pass {s}, set {s}, or set base_url in the config file", .{ base_url_flag, base_url_var });
+    if (opts.base_url.len != 0) {
+        // Refused as a url before it is refused as a leak, because that is what it
+        // is: a caller who left the scheme off is told their key was about to go
+        // out in the clear, which is a security warning about a value that never
+        // reaches the network. Both messages name the source, the way the ceilings
+        // and the temperature name theirs, so an operator is sent to the variable
+        // or the config key they wrote rather than to a flag the command line never
+        // carried. The url is written into the request line as parsed, so a control
+        // byte in one ends that line and everything after it is a request line of
+        // the caller's own making. The key is held to the same rule above.
+        if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
+        if (net.hasHeaderControlBytes(opts.base_url))
+            return configErrorHint(io, base_url_hint, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url.source});
+        if (!net.urlCarriesKey(opts.base_url))
+            return configErrorHint(io, base_url_hint, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
+        if (net.hasIpLiteralHost(opts.base_url))
+            return configError(io, "{s} from {s} names its host as an IP literal in brackets, which this http client cannot dial; use a host name instead (localhost reaches the same loopback gateway)", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
+    }
+    return key;
+}
+
+/// Every environment knob both entry points read into `Options`, in one
+/// order so the two cannot drift. Callers also hold model/base-url views
+/// separately for resolution against the config file below the environment.
+fn optionsFromEnv(init: std.process.Init, opts: *Options, problem: *?EnvProblem) void {
+    if (envValue(init.environ_map, "MICROAGENT_MODEL")) |v| opts.model = v;
+    if (envValue(init.environ_map, base_url_var)) |v| opts.base_url = v;
+    reasoningEffortFromEnv(init.environ_map, "MICROAGENT_REASONING_EFFORT", &opts.reasoning_effort, problem);
+    temperatureFromEnv(init.environ_map, "MICROAGENT_TEMPERATURE", &opts.temperature, problem);
+    ceilingFromEnv(usize, init.environ_map, "MICROAGENT_MAX_TURNS", .max_turns, &opts.max_turns, problem);
+    readMaxTokens(init.environ_map, opts, problem);
+    stallTimeoutFromEnv(init.environ_map, "MICROAGENT_STALL_TIMEOUT", &opts.stall_timeout_s, problem);
+    opts.ca_bundle = net.caBundlePath(init.environ_map);
+    optionalCeilingFromEnv(init.environ_map, "MICROAGENT_BUDGET_SECONDS", .budget, &opts.budget_s, problem);
+    optionalCeilingFromEnv(init.environ_map, "MICROAGENT_MAX_SPEND_TOKENS", .max_spend_tokens, &opts.max_spend_tokens, problem);
+    opts.session_dir = session_mod.sessionDir(init.environ_map, init.arena.allocator());
 }
 
 fn die(io: Io, comptime fallback: []const u8, hint: []const u8, comptime fmt: []const u8, args: anytype) noreturn {
@@ -12363,19 +12382,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
 
     var opts: Options = .{};
     const env_model = envValue(init.environ_map, "MICROAGENT_MODEL");
-    if (env_model) |v| opts.model = v;
     const env_base_url = envValue(init.environ_map, base_url_var);
-    if (env_base_url) |v| opts.base_url = v;
     var env_problem: ?EnvProblem = null;
-    reasoningEffortFromEnv(init.environ_map, "MICROAGENT_REASONING_EFFORT", &opts.reasoning_effort, &env_problem);
-    temperatureFromEnv(init.environ_map, "MICROAGENT_TEMPERATURE", &opts.temperature, &env_problem);
-    ceilingFromEnv(usize, init.environ_map, "MICROAGENT_MAX_TURNS", .max_turns, &opts.max_turns, &env_problem);
-    readMaxTokens(init.environ_map, &opts, &env_problem);
-    stallTimeoutFromEnv(init.environ_map, "MICROAGENT_STALL_TIMEOUT", &opts.stall_timeout_s, &env_problem);
-    opts.ca_bundle = net.caBundlePath(init.environ_map);
-    optionalCeilingFromEnv(init.environ_map, "MICROAGENT_BUDGET_SECONDS", .budget, &opts.budget_s, &env_problem);
-    optionalCeilingFromEnv(init.environ_map, "MICROAGENT_MAX_SPEND_TOKENS", .max_spend_tokens, &opts.max_spend_tokens, &env_problem);
-    opts.session_dir = session_mod.sessionDir(init.environ_map, arena);
+    optionsFromEnv(init, &opts, &env_problem);
 
     var err_buf: [512]u8 = undefined;
     if (parseArgs(&err_buf, args, &opts)) |msg| return usageError(io, "{s}", .{msg});
@@ -12389,33 +12398,11 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     tool_mod.forwardInterruptsToToolGroup();
 
     const loaded = loadConfig(io, init, arena, opts.config);
-    if (namedConfigError(loaded)) |msg| return configError(io, "{s}", .{msg});
-    if (runConfigError(arena, loaded)) |msg| return configError(io, "{s}", .{msg});
-    try applyModels(io, arena, &opts, opts.from_flag.contains(.model) or env_model != null, loaded);
-    if (opts.reasoning_effort == null and loaded.reasoning_effort.len != 0) {
-        if (reasoningEffort(&err_buf, "config key reasoning_effort", loaded.reasoning_effort, &opts.reasoning_effort)) |msg|
-            return configError(io, "{s}", .{msg});
-    }
-    const base_url = resolveBaseUrl(env_base_url, opts.base_url, opts.from_flag.contains(.base_url), loaded.base_url);
-    opts.base_url = base_url.value;
-    var key = resolveKey(init.environ_map, opts.api_key, loaded.api_key);
-    key.value = try arena.dupe(u8, key.value);
-    opts.api_key = key.value;
     // ACP initialization and session setup do not need a provider: a client
     // may connect before its operator has finished configuring one, and the
     // protocol has to answer `initialize` regardless. The provider settings
     // are checked again when a prompt actually reaches the model.
-    if (opts.api_key.len != 0 and net.hasHeaderControlBytes(opts.api_key))
-        return configErrorHint(io, api_key_hint, "the API key from {s} holds a control character, which cannot go in a header", .{key.source});
-    if (opts.base_url.len != 0) {
-        if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
-        if (net.hasHeaderControlBytes(opts.base_url))
-            return configErrorHint(io, base_url_hint, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url.source});
-        if (!net.urlCarriesKey(opts.base_url))
-            return configErrorHint(io, base_url_hint, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
-        if (net.hasIpLiteralHost(opts.base_url))
-            return configError(io, "{s} from {s} names its host as an IP literal in brackets, which this http client cannot dial; use a host name instead (localhost reaches the same loopback gateway)", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
-    }
+    _ = try applyLoadedConfig(io, init, arena, &opts, loaded, env_model != null, env_base_url, &err_buf, false);
 
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();

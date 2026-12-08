@@ -771,13 +771,10 @@ fn unknownArgument(arena: std.mem.Allocator, arg: []const u8) []const u8 {
 /// a few lines and left costs nothing, a full disk does -- so the caller
 /// exits 1 rather than 0 over text that never arrived.
 pub fn printUsage(io: std.Io) bool {
-    net.writeOut(io, usage_text) catch |err| {
-        if (err == error.BrokenPipe) return true;
-        say(io, "microagent update: could not write to stdout", .{});
-        if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write to stdout", "");
-        return false;
-    };
-    return true;
+    if (net.writeOutBestEffort(io, usage_text)) return true;
+    say(io, "microagent update: could not write to stdout", .{});
+    if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write to stdout", "");
+    return false;
 }
 
 /// Subcommand entry, called by main with the arguments after `update`.
@@ -798,10 +795,8 @@ pub fn run(
                     return fail(io, "could not write the version", .{});
                 };
             } else {
-                net.writeOut(io, tool_name ++ " " ++ version ++ "\n") catch |err| {
-                    if (err == error.BrokenPipe) return 0;
+                if (!net.writeOutBestEffort(io, tool_name ++ " " ++ version ++ "\n"))
                     return fail(io, "could not write the version", .{});
-                };
             }
             return 0;
         },
