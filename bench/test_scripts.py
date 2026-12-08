@@ -56,6 +56,7 @@ def check_row_counts() -> None:
         ("review_row.py", ("run", "agent", "1", "0", "2", "12.5", "10", "ok", "0"), ("wall_s",)),
     )
     for name, args, null_fields in cases:
+        # because: this repository's own row scripts, over synthetic counts
         result = subprocess.run(  # noqa: S603
             [sys.executable, str(ROOT / "bench" / name), *args],
             capture_output=True,

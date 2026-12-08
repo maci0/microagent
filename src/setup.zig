@@ -261,7 +261,10 @@ test "a setup rollback copy for a readable config is kept owner-only" {
     // run tightens both cases; this holds the observable half of that promise
     // through `run` itself, which needs stdin answers, so it drives the two
     // operations the fix is made of against the same writer the run uses.
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    if (@import("builtin").os.tag == .windows) {
+        std.debug.print("\nskipped: Windows, where the owner-only mode this test holds has no meaning\n", .{});
+        return error.SkipZigTest;
+    }
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
