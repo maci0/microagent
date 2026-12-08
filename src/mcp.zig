@@ -3284,13 +3284,11 @@ fn fuzzFrame(_: void, smith: *std.testing.Smith) !void {
         const described = try describeError(arena, value);
         // A server's refusal is read by the model and by the operator's
         // terminal, and nothing a terminal acts on survives the escaper.
+        // Bounded at the description ceiling, with a code added to a
+        // message rather than displacing it.
         try std.testing.expect(described.len > 0);
         try std.testing.expect(std.mem.indexOf(u8, described, "\x1b") == null);
         try std.testing.expect(described.len <= max_mcp_description_bytes + 32);
-        // A refusal with a message is bounded at the description ceiling, and
-        // the code is added to it rather than displacing it.
-        if (value == .object and value.object.get("message") != null)
-            try std.testing.expect(described.len <= max_mcp_description_bytes + 32);
     }
 
     const result = object.get("result") orelse return;
@@ -3304,18 +3302,7 @@ fn fuzzFrame(_: void, smith: *std.testing.Smith) !void {
     // Where the text was cut, the note names the cap the caller clamps with and
     // the size the whole text would have had, and the second is past the first
     // or the cut happened for nothing.
-    const marker = "... [tool output truncated at ";
-    if (std.mem.indexOf(u8, text, marker)) |at| {
-        const rest = text[at + marker.len ..];
-        const of_at = std.mem.indexOf(u8, rest, " of ") orelse return error.TestUnexpectedResult;
-        const cap_at = std.fmt.parseInt(u64, rest[0..of_at], 10) catch return error.TestUnexpectedResult;
-        const after = rest[of_at + " of ".len ..];
-        const bytes_at = std.mem.indexOfScalar(u8, after, ' ') orelse return error.TestUnexpectedResult;
-        const total = std.fmt.parseInt(u64, after[0..bytes_at], 10) catch return error.TestUnexpectedResult;
-        try std.testing.expectEqual(tool_mod.max_tool_output, cap_at);
-        try std.testing.expect(total > cap_at);
-        try std.testing.expect(std.mem.endsWith(u8, text, "bytes]"));
-    }
+    _ = try checkTruncationNote(text);
 }
 
 /// The structured half of a `tools/call` result: `structuredContent` beside
@@ -3377,19 +3364,7 @@ fn fuzzStructuredResult(_: void, smith: *std.testing.Smith) !void {
     // model is handed is text, not half a character of the server's.
     try std.testing.expect(std.unicode.utf8ValidateSlice(text));
 
-    const marker = "... [tool output truncated at ";
-    if (std.mem.indexOf(u8, text, marker)) |at| {
-        const rest = text[at + marker.len ..];
-        const of_at = std.mem.indexOf(u8, rest, " of ") orelse return error.TestUnexpectedResult;
-        const cap_at = std.fmt.parseInt(u64, rest[0..of_at], 10) catch return error.TestUnexpectedResult;
-        const after = rest[of_at + " of ".len ..];
-        const bytes_at = std.mem.indexOfScalar(u8, after, ' ') orelse return error.TestUnexpectedResult;
-        const total = std.fmt.parseInt(u64, after[0..bytes_at], 10) catch return error.TestUnexpectedResult;
-        try std.testing.expectEqual(tool_mod.max_tool_output, cap_at);
-        try std.testing.expect(total > cap_at);
-        try std.testing.expect(std.mem.endsWith(u8, text, "bytes]"));
-        return;
-    }
+    if (try checkTruncationNote(text)) return;
 
     // Uncut, the structured payload is the value the server wrote, read back
     // as JSON with the same members: a stringify that lost or invented a
@@ -3403,6 +3378,24 @@ fn fuzzStructuredResult(_: void, smith: *std.testing.Smith) !void {
     _ = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.TestUnexpectedResult;
     const want_text = try std.json.Stringify.valueAlloc(arena, value, .{});
     try std.testing.expectEqualStrings(want_text, text);
+}
+
+/// Whether `text` carries a truncation note, checked: the note names
+/// `tool_mod.max_tool_output` and a larger whole size, and the text ends
+/// with `bytes]`.
+fn checkTruncationNote(text: []const u8) error{ TestUnexpectedResult, TestExpectedEqual }!bool {
+    const marker = "... [tool output truncated at ";
+    const at = std.mem.indexOf(u8, text, marker) orelse return false;
+    const rest = text[at + marker.len ..];
+    const of_at = std.mem.indexOf(u8, rest, " of ") orelse return error.TestUnexpectedResult;
+    const cap_at = std.fmt.parseInt(u64, rest[0..of_at], 10) catch return error.TestUnexpectedResult;
+    const after = rest[of_at + " of ".len ..];
+    const bytes_at = std.mem.indexOfScalar(u8, after, ' ') orelse return error.TestUnexpectedResult;
+    const total = std.fmt.parseInt(u64, after[0..bytes_at], 10) catch return error.TestUnexpectedResult;
+    try std.testing.expectEqual(tool_mod.max_tool_output, cap_at);
+    try std.testing.expect(total > cap_at);
+    try std.testing.expect(std.mem.endsWith(u8, text, "bytes]"));
+    return true;
 }
 
 /// A result frame carrying `bytes` as its text, escaped as JSON. A piece of
@@ -3747,17 +3740,7 @@ test "a structured result over the cap is cut, marked, and named for its size" {
     const cut = try resultText(output_state.allocator(), "srv", try std.json.parseFromSliceLeaky(std.json.Value, big_arena, big, .{}));
     try std.testing.expect(output_state.queryCapacity() < tool_mod.max_tool_output * 6);
     try std.testing.expect(cut.len <= tool_mod.max_tool_output);
-    const marker = "... [tool output truncated at ";
-    const at = std.mem.indexOf(u8, cut, marker) orelse return error.TestUnexpectedResult;
-    const rest = cut[at + marker.len ..];
-    const of_at = std.mem.indexOf(u8, rest, " of ") orelse return error.TestUnexpectedResult;
-    const cap_at = std.fmt.parseInt(u64, rest[0..of_at], 10) catch return error.TestUnexpectedResult;
-    const after = rest[of_at + " of ".len ..];
-    const bytes_at = std.mem.indexOfScalar(u8, after, ' ') orelse return error.TestUnexpectedResult;
-    const total = std.fmt.parseInt(u64, after[0..bytes_at], 10) catch return error.TestUnexpectedResult;
-    try std.testing.expectEqual(tool_mod.max_tool_output, cap_at);
-    try std.testing.expect(total > cap_at);
-    try std.testing.expect(std.mem.endsWith(u8, cut, "bytes]"));
+    try std.testing.expect(try checkTruncationNote(cut));
 }
 
 // The pure checks a remote entry passes before anything is sent: what a url,

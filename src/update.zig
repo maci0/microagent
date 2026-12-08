@@ -951,8 +951,6 @@ fn writeLine(io: std.Io, arena: std.mem.Allocator, line: []const u8) !void {
     try net.writeOut(io, try arena.print("{s}\n", .{line}));
 }
 
-// ── Tests ───────────────────────────────────────────────────────────────────
-
 const abc_sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 const asset_base = "microagent-v0.1.0-x86_64-linux-musl";
 

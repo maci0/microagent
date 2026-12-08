@@ -735,8 +735,6 @@ fn lineCount(v: ?std.json.Value, default: usize) usize {
 /// a count past it costs nothing to lose.
 const git_log_line_ceiling: usize = 1 << 20;
 
-// --- One tool: read-only git --------------------------------------------
-
 /// Read-only git, with the subcommands fixed here rather than assembled by the
 /// model. Deterministic, no shell quoting, and the output is capped.
 fn toolGit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_ms: ?u64, environ_map: ?*const std.process.Environ.Map) ![]const u8 {
@@ -1070,8 +1068,6 @@ fn firstLines(arena: std.mem.Allocator, text: []const u8, limit: usize) ![]const
     if (end == text.len) return text;
     return arena.print("{s}... [output truncated at {d} lines]", .{ text[0..end], limit });
 }
-
-// --- Dispatch: the model's name and arguments, checked then matched ------
 
 /// The one way into the tools below: the name and the arguments are the
 /// model's, so the payload is parsed and checked for an object before any name
@@ -1668,8 +1664,6 @@ fn deniedInCommand(command: []const u8, deny_list: []const []const u8) ?[]const 
     }
     return null;
 }
-
-// --- The tools: one per capability, each ending at a line cap ------------
 
 fn toolBash(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_ms: ?u64, environ_map: ?*const std.process.Environ.Map, deny_commands: []const []const u8) ![]const u8 {
     const command = chat.str(args.get("command")) orelse return "error: missing command";

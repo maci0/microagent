@@ -6798,25 +6798,23 @@ test "every flag the parser reads is a word a misspelling can be answered from" 
     // The list is written out, and a flag added to the parser without being
     // added here is a flag whose misspelling gets no suggestion, silently. The
     // two answer messages are the only place a reader learns the spelling.
+    const named = struct {
+        fn known(word: []const u8) bool {
+            for (known_words) |k| if (std.mem.eql(u8, k, word)) return true;
+            return false;
+        }
+    }.known;
     for (valued_flags) |flag| {
         for ([_][]const u8{ flag.long, flag.short orelse "" }) |word| {
             if (word.len == 0) continue;
-            var found = false;
-            for (known_words) |known| {
-                if (std.mem.eql(u8, known, word)) found = true;
-            }
-            if (!found) {
+            if (!named(word)) {
                 std.debug.print("\n{s} is a flag the parser reads and known_words does not name, so a misspelling of it gets no suggestion\n", .{word});
                 return error.TestUnexpectedResult;
             }
         }
     }
     for ([_][]const u8{ "--help", "--version", help_word, "update" }) |word| {
-        var found = false;
-        for (known_words) |known| {
-            if (std.mem.eql(u8, known, word)) found = true;
-        }
-        if (!found) {
+        if (!named(word)) {
             std.debug.print("\n{s} is a word the parser reads and known_words does not name\n", .{word});
             return error.TestUnexpectedResult;
         }
