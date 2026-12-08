@@ -3469,7 +3469,17 @@ fn waitBounded(
         deadline: Io.Timeout,
         term: std.process.Child.Term = .{ .exited = 0 },
         wait_err: ?anyerror = null,
-        exited: std.atomic.Value(bool) = .init(false),
+        /// Who settled the race: the wait when the child ended, the
+        /// signalling task when the deadline (or an unsleepable poll) claims
+        /// it first. One compare-and-swap from `.none` to `.settled` is the
+        /// whole decision: the loser does nothing. Checking `exited` and
+        /// then signalling was two steps, and between them the waiter could
+        /// claim the child, publish its exit, and retire -- leaving the
+        /// signaller to kill a group whose leader has already been reaped
+        /// (the pid is recyclable from that moment) and to report a
+        /// `Timeout` for a command that exited on its own. Only the claim
+        /// distinguishes "our signal ended it" from "it ended".
+        settled: std.atomic.Value(bool) = .init(false),
         /// Set by the signalling task, and only when it actually signals. The
         /// wait returns either way, and the two answers are different: a child
         /// that exited on its own has a status worth reporting, and a child the
@@ -3488,12 +3498,16 @@ fn waitBounded(
             } else |err| {
                 self.wait_err = err;
             }
-            self.exited.store(true, .release);
+            // Claim before publishing: once the signaller's swap fails it
+            // leaves the settled group alone, and a claim the signaller won
+            // already has its signal in flight, so this task's term is the
+            // kill's, not the command's own.
+            _ = self.settled.cmpxchgStrong(false, true, .acq_rel, .acquire);
         }
 
         fn signalAtDeadline(self: *@This()) void {
             var expired = true;
-            while (!self.exited.load(.acquire)) {
+            while (!self.settled.load(.acquire)) {
                 const left = self.deadline.toDurationFromNow(self.io) orelse return;
                 if (left.raw.nanoseconds <= 0) break;
                 const slice: Io.Clock.Duration = .{
@@ -3521,12 +3535,14 @@ fn waitBounded(
                     break;
                 };
             }
-            // A child that already exited needs no signal, and one that has
-            // not is what this task exists to bound. The group goes rather than
-            // the single process: a command that closed its pipes may have
-            // backgrounded the work it was asked to do, and that work is what
-            // the timeout was for.
-            if (self.exited.load(.acquire)) return;
+            // Only a swap this task wins may signal, and the verdict is
+            // recorded before the signal goes out, so the join that follows
+            // either sees both or neither: a child settled by its own exit
+            // never receives one, not even as the group is retired under it.
+            // The group goes rather than the single process: a command that
+            // closed its pipes may have backgrounded the work it was asked
+            // to do, and that work is what the timeout was for.
+            if (self.settled.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
             if (expired) self.timed_out.store(true, .release);
             signalGroup(self.pgid);
         }
@@ -7782,6 +7798,35 @@ test "a command that times out keeps what it printed before the deadline" {
         "error: command timed out after 300ms",
         try bashCall(arena, "sleep 30", 300),
     );
+}
+
+// A child that ends as its deadline falls is one of two answers, never a
+// third: its own exit, reported whole, or the deadline's kill, reported as
+// the timeout. Checking whether the child had exited and then signalling
+// the group was two steps with the waiter's claim between them, so under
+// load a command that exited cleanly came back as a timeout -- and the
+// signal landed after the group was retired, on a pid the kernel was free
+// to hand to the next child. Repeated at the boundary, where the two
+// tasks are released together, a reporting that mixes the two is visible
+// as a status that belongs to neither.
+test "a child ending at its deadline is its exit or the timeout, never both" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // Exits at about the deadline, with a status only its own exit carries:
+    // a kill reports as the timeout instead, so the two answers stay apart.
+    var i: usize = 0;
+    while (i < 16) : (i += 1) {
+        const res = runCapped(io, arena, &.{ "/bin/sh", "-c", "sleep 0.05; exit 7" }, 4096, net.durationMs(50), null, null) catch |err| {
+            try std.testing.expectEqual(error.Timeout, err);
+            continue;
+        };
+        try std.testing.expectEqual(@as(u8, 7), res.term.exited);
+    }
 }
 
 /// The tool result for one `bash` call, through the argument object the model
