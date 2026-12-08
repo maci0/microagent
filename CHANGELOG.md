@@ -57,6 +57,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- `make lint-python` no longer refuses a covered `noqa` in
+  `bench/test_scripts.py` and now asks a `because:` reason of a
+  `# type: ignore` as it already did of a `noqa`; the pydocstyle rules the
+  tree passes and the Django/gettext rule groups are now enabled in
+  `ruff.toml`, so a new docstring shape or Django/gettext call is linted
+  rather than passing unchecked.
 - The `setup` rollback copy `<path>.bak` is tightened to 0600 before and after
   the atomic write, which carries an existing destination's mode over: a loose
   or fresh `.bak` previously kept the previous config, api key included, at

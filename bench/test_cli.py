@@ -1317,6 +1317,7 @@ def check_stall_over_cap(binary: Path, root: Path, url: str, adapter: object, na
     Provider.reset()
     with patch.dict(os.environ, {"MICROAGENT_API_KEY": "test", "MICROAGENT_BASE_URL": url, name: "601"}, clear=True):
         try:
+            # because: adapter is the Harbor module loaded as object, so its members are untyped here
             adapter.validate_env()  # type: ignore[attr-defined]
         except RuntimeError as error:
             expect(name in str(error), error)
@@ -1336,6 +1337,7 @@ def check_canonical_numbers(binary: Path, root: Path, url: str, adapter: object)
         for value in ("١٢", "+12", "1_2"):
             with patch.dict(os.environ, {name: value}, clear=True):
                 try:
+                    # because: adapter is the Harbor module loaded as object, so its members are untyped here
                     adapter.optional_ceiling(name)  # type: ignore[attr-defined]
                 except RuntimeError as error:
                     expect(name in str(error), error)

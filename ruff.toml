@@ -87,6 +87,30 @@ lint.select = [
     "PYI",   # flake8-pyi: stub conventions, which include a redundant union
     "FAST",  # fastapi: a response_model the return annotation already says
     "PT",    # flake8-pytest-style: fixture parentheses and pytest idioms the test suite already follows
+
+    # The pydocstyle rules the tree already passes, spelled one by one rather
+    # than as `D`: the rest of D is left off on purpose, because D101/D102/
+    # D103/D107 (undocumented public class/method/function/__init__), D401
+    # (non-imperative mood), D205/D209/D213 (summary and closing-quote shape)
+    # and D301/D403 each flag prose this tree carries deliberately, and
+    # enabling them wholesale would mass-fix docstrings to satisfy a style
+    # rule rather than close a defect class. What is on here is the half that
+    # catches a real shape: D212's summary-on-the-first-line (D213's
+    # rival, which would fight it), D211's no blank line before a class
+    # docstring (D203's rival), one-line summaries ending in a period
+    # (D400), and the section-indent forms (D214/D407/D408/D409) a raised
+    # exception's documentation can drift out of. Django and gettext rules
+    # ride along for the same reason NPY/PD/FAST do above: no Django or
+    # gettext call exists today, so they pass for free and close the class
+    # before the first such import lands unlinted.
+    "D100", "D104", "D105", "D106",
+    "D200", "D201", "D202", "D204", "D206", "D207", "D208",
+    "D210", "D211", "D212", "D214",
+    "D300", "D400", "D402", "D404", "D405", "D406",
+    "D407", "D408", "D409", "D410", "D411", "D412",
+    "D413", "D414", "D415", "D416", "D417", "D418", "D419",
+    "DJ",    # flake8-django: no Django code today; on so the first view is linted
+    "INT",   # flake8-gettext: no gettext call today; on so the first one is linted
 ]
 
 lint.ignore = [

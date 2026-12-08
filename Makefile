@@ -796,11 +796,11 @@ lint-python:
 	tmp="$$(mktemp)"; \
 	trap 'rm -f "$$tmp"' EXIT; \
 	awk 'function why(line,   words) { sub(/^[[:space:]]+/, "", line); return split(line, words, /[[:space:]]+/) >= 3 && words[1] == "#" && words[2] == "because:" && length(words[3]) > 0 } \
-	  /# noqa/ { if (!marked) print FILENAME ":" FNR ": " $$0; marked = 0; next } \
+	  /# noqa|# type: ignore/ { if (!marked) print FILENAME ":" FNR ": " $$0; marked = 0; next } \
 	  /^[[:space:]]*#/ { if (why($$0)) marked = 1; next } \
 	  { marked = 0 }' $(PY_SOURCES) > "$$tmp"; \
 	test ! -s "$$tmp" || { cat "$$tmp" >&2; \
-	  echo "every noqa is covered by a '# because:' line saying what it silences:" >&2; \
+	  echo "every noqa and every type ignore is covered by a '# because:' line saying what it silences:" >&2; \
 	  echo "  # because: the name is the one BaseHTTPRequestHandler.log_message declares" >&2; \
 	  echo "  def log_message(self, format: str) -> None:  # noqa: A002" >&2; \
 	  exit 1; }
