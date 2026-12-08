@@ -2616,7 +2616,7 @@ fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable
 
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch |err|
         return readFailed(arena, env, path, err);
-    if (alreadyApplied(raw, old, new, all)) |done| {
+    if (alreadyApplied(arena, raw, old, new, all)) |done| {
         return arena.print("already applied {d} occurrence(s) in {s}", .{ done, shownPath(arena, env, path) });
     }
     const edited = try applyEdit(arena, env, path, raw, old, new, all);
@@ -2836,9 +2836,24 @@ const PendingFile = struct {
 /// narrow case above reaches `edit` too: a typo'd `old_string` in a file that
 /// already holds `new_string` is reported as already applied rather than
 /// refused, and the `read` the answer invites is what tells the two apart.
-fn alreadyApplied(raw: []const u8, old: []const u8, new: []const u8, all: bool) ?usize {
-    if (old.len == 0 or new.len == 0) return null;
-    if (std.mem.eql(u8, old, new)) return null;
+fn alreadyApplied(arena: std.mem.Allocator, raw: []const u8, old_in: []const u8, new_in: []const u8, all: bool) ?usize {
+    if (old_in.len == 0 or new_in.len == 0) return null;
+    if (std.mem.eql(u8, old_in, new_in)) return null;
+    // A CRLF file holds the LF text `applyEdit` matched with a carriage return
+    // in front of every newline, under the same condition `applyEdit` spells
+    // the conversion: the file carries CRLF and the call carries none. Without
+    // it the check below looks for the LF `new_string` in CRLF bytes, finds
+    // neither text, and refuses the retry as not found -- for `multi_edit` on
+    // the first file, stranding the rest of the batch the resume exists to
+    // finish; for `edit`, as a refusal for a change it already made.
+    var old = old_in;
+    var new = new_in;
+    if (std.mem.indexOf(u8, raw, "\r\n") != null and
+        std.mem.indexOf(u8, old_in, "\r") == null and std.mem.indexOf(u8, new_in, "\r") == null)
+    {
+        old = toCrlf(arena, old_in) catch return null;
+        new = toCrlf(arena, new_in) catch return null;
+    }
     if (std.mem.indexOf(u8, raw, old) != null) return null;
     const count = std.mem.count(u8, raw, new);
     if (count == 0) return null;
@@ -2934,7 +2949,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
         // on to the files that never landed. The file itself is not rewritten
         // when nothing else in the batch touched it, below.
         file.edits += 1;
-        if (alreadyApplied(file.text, old, new, all)) |done| {
+        if (alreadyApplied(arena, file.text, old, new, all)) |done| {
             file.resumed += done;
             continue;
         }
@@ -7156,6 +7171,15 @@ test "an edit issued twice leaves the file the first run left" {
     try std.testing.expectEqualStrings("already applied 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
     try std.testing.expectEqualStrings("a y b", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 
+    // The same twice-run, on a CRLF file: first run writes CRLF bytes, call
+    // still carries LF spelling `read` showed, so resume has to read file
+    // the way `applyEdit` matched it or second run refused for its own change.
+    try args.put(arena, "old_string", .{ .string = "one\ntwo" });
+    try args.put(arena, "new_string", .{ .string = "ONE\nTWO" });
+    try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "one\r\ntwo\r\nthree\r\n" });
+    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
+    try std.testing.expectEqualStrings("already applied 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
+    try std.testing.expectEqualStrings("ONE\r\nTWO\r\nthree\r\n", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
     // The nesting shape, refused on the first run rather than applied and
     // nested again on the second.
     try args.put(arena, "old_string", .{ .string = "x" });
@@ -8616,6 +8640,9 @@ test "a multi_edit re-issued after a partial write finishes the files that never
 }
 
 test "alreadyApplied only claims an edit the file proves, and never a nested one" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
     const cases = [_]struct { name: []const u8, raw: []const u8, old: []const u8, new: []const u8, all: bool, want: ?usize }{
         // The shape a first run left: the old text is gone and the new text is
         // in the file exactly once.
@@ -8636,9 +8663,17 @@ test "alreadyApplied only claims an edit the file proves, and never a nested one
         // An empty old_string is the refusal `applyEdit` makes, not a resume.
         .{ .name = "empty old", .raw = "one two", .old = "", .new = "1", .all = false, .want = null },
         .{ .name = "empty new", .raw = "one two", .old = "one", .new = "", .all = false, .want = null },
+        // A CRLF file holds the pair in CRLF bytes while the call carries the
+        // LF spelling `read` showed; the resume has to read it the way
+        // `applyEdit` matched it, or a retry of a landed edit is refused as
+        // not found and a half-written batch strands on its first file.
+        .{ .name = "crlf applied", .raw = "ONE\r\nTWO\r\nthree\r\n", .old = "one\ntwo", .new = "ONE\nTWO", .all = false, .want = 1 },
+        .{ .name = "crlf first run", .raw = "one\r\ntwo\r\n", .old = "one\ntwo", .new = "ONE\nTWO", .all = false, .want = null },
+        .{ .name = "crlf neither", .raw = "three\r\nfour\r\n", .old = "one\ntwo", .new = "ONE\nTWO", .all = false, .want = null },
+        .{ .name = "crlf replace_all", .raw = "ONE\r\nTWO\r\nONE\r\nTWO\r\n", .old = "one\ntwo", .new = "ONE\nTWO", .all = true, .want = 1 },
     };
     for (cases) |case| {
-        std.testing.expectEqualDeep(case.want, alreadyApplied(case.raw, case.old, case.new, case.all)) catch |err| {
+        std.testing.expectEqualDeep(case.want, alreadyApplied(arena, case.raw, case.old, case.new, case.all)) catch |err| {
             std.debug.print("case {s}: {s}\n", .{ case.name, @errorName(err) });
             return err;
         };

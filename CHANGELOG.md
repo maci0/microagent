@@ -30,6 +30,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- A re-issued `edit` or `multi_edit` on a CRLF file is now recognised as
+  already applied instead of refused as not found: the resume check read the
+  LF spelling the call carries against CRLF bytes, so a retry stranded on the
+  first file of a batch whose first run had already landed.
 - `make test` and `make check` now ask `python-floor` before the Zig suite
   runs, so a `python3` below the floor is refused by name up front instead of
   after the suite, and `make help` lists the target.
