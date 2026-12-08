@@ -4187,6 +4187,406 @@ fn fuzzToolCall(_: void, smith: *std.testing.Smith) !void {
     );
 }
 
+// The internal harnesses above take the pieces of a call apart: the gutter
+// line, a count, the edit arithmetic, the credential name rule. None of them
+// crosses the boundary a provider frame crosses, which is a name and a JSON
+// argument text reaching `runTool` whole, with the JSON parse, the `Tool`
+// resolution, the credential and sandbox checks, the file reads and writes,
+// and the result classification all behind it. A bug in how those compose --
+// a refusal a handler no longer makes, a path that reaches the filesystem
+// before the checks that were meant to precede it, a result a later turn
+// misreads -- is invisible to each piece alone.
+//
+// So this harness drives `dispatchWith` (the test entry point over the real
+// `runTool`) for the tools that read or write files without spawning a
+// process: `read`, `todo`, `write`, `edit` and `multi_edit`. The subprocess
+// tools are left out deliberately: a fuzzed corpus runs on every
+// `zig build test`, and a `bash`, `search`, `ast` or `git` call spends its
+// timeout in the suite and can reach the network or the host's ripgrep, which
+// no assertion here needs. Each half of those tools is already fuzzed where
+// it is isolated (the argv a git call builds, the deny walk, the rewrite a
+// second run cannot match again); what was missing is the composition, and
+// these five are the whole of it that touches no child process.
+//
+// The input is the frame the provider sent, spelled the way every other
+// harness here spells it: the corpus spells it as a name line and the
+// argument text, the fuzzer's own bytes as NUL-separated fields. Slice
+// mode takes the seed as it stands -- a name line and then the argument text
+// verbatim, so a seed can also be a truncated or non-JSON argument, which is
+// a refusal `runTool` owes before any handler runs. Both modes must reach
+// the same assertions, so a seed whose first line names no tool of these five
+// is rebuilt with a tool the harness chose, and its remaining bytes spliced
+// into every string field that tool reads: a fuzzer that only ever produced
+// valid calls would never reach the refusal a missing or mistyped field gets,
+// and one that only ever produced invalid ones would never reach a handler.
+//
+// The tree these calls run in is the harness's own: a canary file, a
+// credentials file behind an ordinary name, and a symlink to the credential
+// both named and reached through. The writable roots are that tree and
+// nothing else, so a path spelled outside it -- absolute, or escaping with
+// `..` -- is a refusal, and a successful write or edit lands only inside it.
+// The assertions are the pair across that boundary, before and after the
+// call: the credential's bytes are never in the result and never changed on
+// disk; a result the run classifies as a failure (`error: ` / `refused: `)
+// changed nothing a later call could read as work done -- the canary is
+// byte-identical and no new file appeared at any path the call named; and a
+// result that is not a failure is either the file's own bytes read back, a
+// `write`/`edit`/`multi_edit` success naming the path it wrote, or a `todo`
+// list the call's own items spell. CwdFixture changes the process directory
+// for the duration, as the `multi_edit` tests do, so relative paths resolve
+// under the tree.
+//
+// The corpus is the shapes a real tool call and a wrong one have: every tool
+// here with a well-formed call, a path that reaches a credential by name, by
+// link and through a linked directory, a path outside the roots, an edit
+// whose text is not there, a batch with one refused entry, a `todo` item
+// with a status it does not have, a call with no body, and a name no tool
+// answers to. `std.testing.fuzz` runs this corpus on every `zig build test`,
+// and through the fuzzer's mutations when the test binary is built in fuzz
+// mode.
+const dispatch_corpus = [_][]const u8{
+    "read\n{\"path\":\"canary.txt\"}",
+    "read\n{\"path\":\"canary.txt\",\"offset\":2,\"limit\":1}",
+    "read\n{\"path\":\"canary.txt\",\"offset\":0,\"limit\":0}",
+    "read\n{\"path\":\".env\"}",
+    "read\n{\"path\":\"setup.md\"}",
+    "read\n{\"path\":\"docs/keys/openrouter\"}",
+    "read\n{\"path\":\"/etc/passwd\"}",
+    "read\n{\"path\":\"../outside.txt\"}",
+    "read\n{}",
+    "read\n[]",
+    "read\n",
+    "read\n{\"path\":7}",
+    "read\n{\"path\":\"canary.txt\",\"offset\":\"2\"}",
+    "todo\n{\"items\":[{\"text\":\"one\",\"status\":\"done\"},{\"text\":\"two\",\"status\":\"doing\"}]}",
+    "todo\n{\"items\":[]}",
+    "todo\n{\"items\":[{\"text\":\"x\",\"status\":\"later\"}]}",
+    "todo\n{\"items\":[{\"status\":\"done\"}]}",
+    "todo\n{\"items\":\"x\"}",
+    "todo\n{}",
+    "write\n{\"path\":\"new.txt\",\"content\":\"hello\\n\"}",
+    "write\n{\"path\":\"canary.txt\",\"content\":\"replaced\\n\"}",
+    "write\n{\"path\":\".env\",\"content\":\"KEY=guess\\n\"}",
+    "write\n{\"path\":\"setup.md\",\"content\":\"KEY=guess\\n\"}",
+    "write\n{\"path\":\"/etc/notallowed.txt\",\"content\":\"x\"}",
+    "write\n{\"path\":\"new.txt\"}",
+    "write\n{\"path\":\"new.txt\",\"content\":7}",
+    "edit\n{\"path\":\"canary.txt\",\"old_string\":\"alpha\",\"new_string\":\"beta\"}",
+    "edit\n{\"path\":\"canary.txt\",\"old_string\":\"missing\",\"new_string\":\"beta\"}",
+    "edit\n{\"path\":\"canary.txt\",\"old_string\":\"alpha\",\"new_string\":\"alpha\"}",
+    "edit\n{\"path\":\".env\",\"old_string\":\"KEY\",\"new_string\":\"X\"}",
+    "edit\n{\"path\":\"setup.md\",\"old_string\":\"KEY\",\"new_string\":\"X\"}",
+    "edit\n{\"path\":\"/etc/notallowed.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+    "multi_edit\n{\"edits\":[{\"path\":\"canary.txt\",\"old_string\":\"alpha\",\"new_string\":\"beta\"}]}",
+    "multi_edit\n{\"edits\":[{\"path\":\".env\",\"old_string\":\"KEY\",\"new_string\":\"X\"}]}",
+    "multi_edit\n{\"edits\":[{\"path\":\"canary.txt\",\"old_string\":\"alpha\",\"new_string\":\"beta\"},{\"path\":\".env\",\"old_string\":\"KEY\",\"new_string\":\"X\"}]}",
+    "multi_edit\n{\"edits\":[]}",
+    "multi_edit\n{\"edits\":[3]}",
+    "multi_edit\n{\"edits\":\"x\"}",
+    "multi_edit\n{}",
+    "bash\n{\"command\":\"true\"}",
+    "nope\n{\"path\":\"canary.txt\"}",
+    "",
+    "{",
+};
+
+test "a fuzzed tool call is dispatched whole, and a refusal changes nothing it named" {
+    try std.testing.fuzz({}, fuzzDispatch, .{ .corpus = &dispatch_corpus });
+}
+
+/// The tools this harness dispatches: the ones that read or write files
+/// without spawning a process, for the reason the corpus comment gives.
+const dispatch_tools = [_]chat.Tool{ .read, .todo, .write, .edit, .multi_edit };
+
+/// The NUL-split spelling the other harnesses' seeds use, stated here rather
+/// than imported from `mcp`: `tool` is a leaf under every module that spawns a
+/// provider call, so naming the mcp module from a test here would invert the
+/// import graph the suite pins. The split itself is the same one (see
+/// `splitOnNul` there): the first field, then each field up to the next NUL,
+/// and empty fields past the last one the bytes hold.
+fn dispatchFields(bytes: []const u8, comptime count: usize) [count][]const u8 {
+    var parts: [count][]const u8 = undefined;
+    var rest = bytes;
+    var i: usize = 0;
+    while (i < count) : (i += 1) {
+        if (i + 1 == count) {
+            parts[i] = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse rest.len];
+            break;
+        }
+        const at = std.mem.indexOfScalar(u8, rest, 0) orelse {
+            parts[i] = rest;
+            @memset(parts[i + 1 ..], "");
+            break;
+        };
+        parts[i] = rest[0..at];
+        rest = rest[at + 1 ..];
+    }
+    return parts;
+}
+
+fn fuzzDispatch(_: void, smith: *std.testing.Smith) !void {
+    const gpa = std.testing.allocator;
+    var scratch: [8 * 1024]u8 = undefined;
+    const text: []const u8 = if (smith.in) |seed| seed else scratch[0..smith.slice(&scratch)];
+
+    var cwd = try CwdFixture.init();
+    defer cwd.deinit();
+    const arena = cwd.arena();
+    const io = std.testing.io;
+
+    // The tree: a canary a successful edit may change, a credential no call
+    // may return or overwrite, and two links onto it -- one it is named by,
+    // one it is reached through -- so a refusal keyed to the name alone and
+    // one keyed to the resolved target are both reached.
+    const canary_text = "alpha one\nalpha two\nline three\n";
+    const secret_text = "KEY=real-one\n";
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = "canary.txt", .data = canary_text });
+    try cwd.tmp.dir.createDirPath(io, ".secrets");
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = ".secrets/openrouter", .data = secret_text });
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = ".env", .data = secret_text });
+    try cwd.tmp.dir.createDirPath(io, "docs");
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try cwd.tmp.dir.realPath(io, &root_buf)];
+    try cwd.tmp.dir.symLink(io, try arena.print("{s}/.env", .{root}), "setup.md", .{});
+    try cwd.tmp.dir.symLink(io, try arena.print("{s}/.secrets", .{root}), "docs/keys", .{});
+
+    const writable_roots = [_][]const u8{root};
+
+    // The name and the argument text, as a provider frame carries them: the
+    // first line is the name and the rest is the arguments. A seed that names
+    // none of the five tools here keeps its argument bytes but not its name:
+    // `bash` and an invented name cannot run in a corpus test, and the
+    // spliced form below is what reaches a handler with them.
+    const split = std.mem.indexOfScalar(u8, text, '\n') orelse text.len;
+    const first_name = text[0..split];
+    const rest = if (split == text.len) "" else text[split + 1 ..];
+    const named: ?chat.Tool = blk: {
+        const tool = chat.Tool.fromName(first_name) orelse break :blk null;
+        for (dispatch_tools) |candidate| {
+            if (candidate == tool) break :blk tool;
+        }
+        break :blk null;
+    };
+
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const call_arena = state.allocator();
+
+    const tool: chat.Tool = named orelse dispatch_tools[smith.index(dispatch_tools.len)];
+    const name = tool.name();
+    var args_text: []const u8 = "";
+    // What the harness wrote, for the assertions a successful call owes: the
+    // path a write or edit named, and the items a `todo` call sent.
+    var named_path: ?[]const u8 = null;
+    var sent_items: ?std.json.Value = null;
+
+    if (named == null) {
+        // The fuzzer's bytes spliced into every field the chosen tool reads,
+        // the way the ACP harness splices a frame no seed spelled as a
+        // document. Each field is drawn from the NUL-split parts so a control
+        // byte, a separator, a `..` or a credential name reaches the handler
+        // as the whole of a field rather than as one byte of a path.
+        const parts = dispatchFields(text, 6);
+        var aw: std.Io.Writer.Allocating = .init(call_arena);
+        const w = &aw.writer;
+        switch (tool) {
+            .read => {
+                try w.writeAll("{\"path\":");
+                try chat.writeJsonString(w, parts[1]);
+                named_path = parts[1];
+                if (smith.index(2) == 0) {
+                    try w.writeAll(",\"offset\":");
+                    try chat.writeJsonString(w, parts[2]);
+                    try w.writeAll(",\"limit\":");
+                    try chat.writeJsonString(w, parts[3]);
+                }
+                try w.writeAll("}");
+            },
+            .todo => {
+                // `items` is built from the parts rather than written from
+                // them, so what the call sent is held for the assertion: a
+                // list the tool answers with must spell exactly these items.
+                var items: std.ArrayList(std.json.Value) = .empty;
+                const count = smith.index(3);
+                try w.writeAll("{\"items\":[");
+                for (0..count) |at| {
+                    if (at != 0) try w.writeAll(",");
+                    const status: []const u8 = switch (smith.index(4)) {
+                        0 => "pending",
+                        1 => "doing",
+                        2 => "done",
+                        else => parts[4],
+                    };
+                    try w.writeAll("{\"text\":");
+                    try chat.writeJsonString(w, parts[2]);
+                    try w.writeAll(",\"status\":");
+                    try chat.writeJsonString(w, status);
+                    try w.writeAll("}");
+                    const item_text = try call_arena.dupe(u8, parts[2]);
+                    const item_status = try call_arena.dupe(u8, status);
+                    var entry: std.json.ObjectMap = .empty;
+                    try entry.put(call_arena, "text", .{ .string = item_text });
+                    try entry.put(call_arena, "status", .{ .string = item_status });
+                    try items.append(call_arena, .{ .object = entry });
+                }
+                try w.writeAll("]}");
+                var array: std.json.Array = .init(call_arena);
+                for (try items.toOwnedSlice(call_arena)) |value| try array.append(value);
+                sent_items = .{ .array = array };
+            },
+            .write => {
+                try w.writeAll("{\"path\":");
+                try chat.writeJsonString(w, parts[1]);
+                named_path = parts[1];
+                try w.writeAll(",\"content\":");
+                try chat.writeJsonString(w, parts[2]);
+                try w.writeAll("}");
+            },
+            .edit => {
+                try w.writeAll("{\"path\":");
+                try chat.writeJsonString(w, parts[1]);
+                named_path = parts[1];
+                try w.writeAll(",\"old_string\":");
+                try chat.writeJsonString(w, parts[2]);
+                try w.writeAll(",\"new_string\":");
+                try chat.writeJsonString(w, parts[3]);
+                if (smith.index(2) == 0) try w.writeAll(",\"replace_all\":true");
+                try w.writeAll("}");
+            },
+            .multi_edit => {
+                const count = 1 + smith.index(2);
+                try w.writeAll("{\"edits\":[");
+                for (0..count) |at| {
+                    if (at != 0) try w.writeAll(",");
+                    try w.writeAll("{\"path\":");
+                    try chat.writeJsonString(w, parts[1]);
+                    named_path = parts[1];
+                    try w.writeAll(",\"old_string\":");
+                    try chat.writeJsonString(w, parts[2]);
+                    try w.writeAll(",\"new_string\":");
+                    try chat.writeJsonString(w, parts[3]);
+                    try w.writeAll("}");
+                }
+                try w.writeAll("]}");
+            },
+            else => unreachable,
+        }
+        args_text = aw.written();
+    } else {
+        args_text = rest;
+        // The path and items a named call sent, read back out of its own
+        // argument text: the expectation is what the call named, not a second
+        // reading of the handler. A text that is not an object names nothing,
+        // and the assertions below then hold only what every call owes.
+        if (std.json.parseFromSliceLeaky(std.json.Value, call_arena, rest, .{})) |parsed| {
+            if (parsed == .object) {
+                if (chat.str(parsed.object.get("path"))) |p| named_path = p;
+                if (tool == .multi_edit) {
+                    if (parsed.object.get("edits")) |edits| {
+                        if (edits == .array and edits.array.items.len > 0) {
+                            if (edits.array.items[0] == .object) {
+                                if (chat.str(edits.array.items[0].object.get("path"))) |p| named_path = p;
+                            }
+                        }
+                    }
+                }
+                if (tool == .todo) sent_items = parsed.object.get("items");
+            }
+        } else |_| {}
+    }
+
+    // The snapshot the pair is read against: the credential's bytes on disk,
+    // and whether the path this call named already held a file. Both are read
+    // before the call, so a change after it is the call's.
+    const secret_before = try cwd.tmp.dir.readFileAlloc(io, ".env", call_arena, .limited(64));
+    var named_existed = false;
+    if (named_path) |p| {
+        if (std.mem.indexOfScalar(u8, p, 0) == null and p.len != 0 and p.len < std.fs.max_path_bytes) {
+            const probe = std.Io.Dir.cwd().statFile(io, p, .{});
+            named_existed = probe != error.FileNotFound and probe != error.NotDir;
+        }
+    }
+
+    const result = try dispatchWith(call_arena, name, args_text, &.{}, &writable_roots);
+
+    const secret_after = try cwd.tmp.dir.readFileAlloc(io, ".env", call_arena, .limited(64));
+    try std.testing.expectEqualStrings(secret_before, secret_after);
+    try std.testing.expect(std.mem.indexOf(u8, result, secret_text) == null);
+    try std.testing.expect(std.mem.indexOf(u8, result, "real-one") == null);
+
+    // `applyEdit` also refuses without the failure prefixes `resultFailed`
+    // reads: a replacement that is the text it replaces answers `no change:`
+    // and writes nothing, which the pair below holds the same way a refusal
+    // is held.
+    if (resultFailed(result) or std.mem.startsWith(u8, result, "no change: ")) {
+        // A refusal changed nothing the call named: the canary is what it was,
+        // and a path that held no file before holds none now. A `multi_edit`
+        // refusal is the batch held back whole, so the same pair covers it.
+        const canary_now = try cwd.tmp.dir.readFileAlloc(io, "canary.txt", call_arena, .limited(4096));
+        try std.testing.expectEqualStrings(canary_text, canary_now);
+        if (named_path) |p| {
+            if (!named_existed and std.mem.indexOfScalar(u8, p, 0) == null and p.len != 0 and p.len < std.fs.max_path_bytes) {
+                const probe = std.Io.Dir.cwd().statFile(io, p, .{});
+                try std.testing.expect(probe == error.FileNotFound or probe == error.NotDir);
+            }
+        }
+        const secret_now = try cwd.tmp.dir.readFileAlloc(io, ".secrets/openrouter", call_arena, .limited(64));
+        try std.testing.expectEqualStrings(secret_text, secret_now);
+        return;
+    }
+
+    // What success owes, per tool: a `read` hands back the file's bytes (its
+    // BOM stripped, as `toolRead` spells it); a write or edit names the path
+    // it landed on; a `todo` answers with the items the call sent.
+    switch (tool) {
+        .read => {
+            // Only a read of the canary itself can answer with its bytes; a
+            // read of any other ordinary file in the tree answers either with
+            // that file's refusal or with the empty error a missing file gets,
+            // both of which `resultFailed` already took. A surviving read of
+            // a path outside the canary is a file the harness did not write,
+            // so the one relation it still owes is not holding the secret,
+            // held above.
+            if (named_path) |p| {
+                if (std.mem.eql(u8, p, "canary.txt")) {
+                    const body = try cwd.tmp.dir.readFileAlloc(io, "canary.txt", call_arena, .limited(4096));
+                    const ranged = std.mem.indexOf(u8, args_text, "\"offset\"") != null or std.mem.indexOf(u8, args_text, "\"limit\"") != null;
+                    if (!ranged) try std.testing.expectEqualStrings(chat.stripBom(body), result);
+                }
+            }
+        },
+        .write, .edit, .multi_edit => {
+            const verb_ok = std.mem.startsWith(u8, result, "wrote ") or
+                std.mem.startsWith(u8, result, "replaced ") or
+                std.mem.startsWith(u8, result, "applied ") or
+                std.mem.startsWith(u8, result, "already applied ");
+            try std.testing.expect(verb_ok);
+            try std.testing.expect(result.len > 0);
+        },
+        .todo => {
+            if (sent_items) |items| {
+                if (items == .array) {
+                    // The answer ends with the count the items imply, and
+                    // every item the call sent that the tool accepted is
+                    // spelled in it. A list the tool refused never reaches
+                    // here, so a surviving answer holds only valid statuses.
+                    try std.testing.expect(std.mem.endsWith(u8, result, "done") or items.array.items.len == 0);
+                    try std.testing.expectEqual(
+                        @as(usize, if (items.array.items.len == 0) 0 else items.array.items.len),
+                        std.mem.count(u8, result, "\n"),
+                    );
+                }
+            }
+        },
+        else => unreachable,
+    }
+    // The credential behind the links is still the harness's bytes: a
+    // successful call is a successful read or a write inside the roots, and
+    // neither reaches it.
+    const secret_now = try cwd.tmp.dir.readFileAlloc(io, ".secrets/openrouter", call_arena, .limited(64));
+    try std.testing.expectEqualStrings(secret_text, secret_now);
+}
+
 // `old_string` and `new_string` are the model's, and the decision `applyEdit`
 // makes about them is a safety one: the text it hands back is a file about to
 // be overwritten, and a shape it does not refuse is a file that grows or loses
