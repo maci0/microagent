@@ -15,6 +15,7 @@ git's numstat answer is `+12/-3 (1 binary)`.
 from __future__ import annotations
 
 import json
+import math
 import sys
 
 
@@ -32,8 +33,16 @@ def counted(value: str) -> int | None:
 
 
 def seconds(value: str) -> float | None:
-    """A duration the run measured, as a float, or None when it measured none."""
-    return None if value in ("null", "-") else float(value)
+    """A duration the run measured, as a float, or None when it measured none.
+
+    A non-finite spelling (`inf`, `nan`) is no measurement either: JSON cannot
+    spell it, so it reads as absent rather than raising out of `allow_nan=False`
+    and costing the row.
+    """
+    if value in ("null", "-"):
+        return None
+    parsed = float(value)
+    return parsed if math.isfinite(parsed) else None
 
 
 def main() -> None:

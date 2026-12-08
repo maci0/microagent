@@ -751,14 +751,19 @@ pub fn str(v: ?std.json.Value) ?[]const u8 {
 pub fn countArg(v: ?std.json.Value) ?u64 {
     const value = v orelse return null;
     return switch (value) {
-        .integer => |n| if (n >= 0) @intCast(n) else 0,
+        // A negative count is no count, the same case as NaN below: answering
+        // zero for it folds `-1` into slot 0 (a streamed call index lands on
+        // the first call) and reads a negative limit as one line, where the
+        // count meant was unreadable and the caller's default was wanted.
+        // Callers that default on null already handle this; `numOrZero`
+        // spells it zero for the counters that start at zero.
+        .integer => |n| if (n >= 0) @intCast(n) else null,
         // NaN is no count, not a zero one: `lossyCast` answers 0 for it, and a
         // caller that defaults on null (a git limit) would take that 0 for a
         // count the model sent and clamp it to one line, where the count it
-        // meant to send was unreadable. Every other float keeps the clamp the
-        // integer arm gives: a negative one and -0.0 are zero, and a large
-        // one saturates.
-        .float => |f| if (std.math.isNan(f)) null else std.math.lossyCast(u64, f),
+        // meant to send was unreadable. -0.0 is zero (`-0.0 >= 0` holds) and a
+        // large float saturates; a negative float is no count, as above.
+        .float => |f| if (f >= 0) std.math.lossyCast(u64, f) else null,
         .number_string, .string => |s| std.fmt.parseInt(u64, std.mem.trim(u8, s, " \t\r\n"), 10) catch null,
         else => null,
     };
@@ -797,11 +802,9 @@ pub fn maybeNum(v: ?std.json.Value, unparsable: ?*usize) ?u64 {
             return null;
         },
         // A count below zero is a count nobody sent, not a count of zero:
-        // `countArg` answers zero for it because a line count that clamps to
-        // zero is one line, and folding that zero into a usage total erases
-        // what an earlier frame billed. `usage.total` is what
-        // `spendCeilingReached` reads, so a run that had already spent its
-        // budget read zero and never stopped.
+        // folding that zero into a usage total erases what an earlier frame
+        // billed. `usage.total` is what `spendCeilingReached` reads, so a run
+        // that had already spent its budget read zero and never stopped.
         .integer => |n| return if (n >= 0) @intCast(n) else null,
         // A count spelled as a float is truncated, the way `countArg` reads
         // one, and a negative one is the case the integer arm above names: it
@@ -826,6 +829,20 @@ pub fn maybeNum(v: ?std.json.Value, unparsable: ?*usize) ?u64 {
 /// a number too large to be a line count is a number that means "all of them".
 pub fn numCount(v: ?std.json.Value) usize {
     return std.math.cast(usize, numOrZero(v)) orelse std.math.maxInt(usize);
+}
+
+/// A streamed call index, as a `usize`. A negative, NaN or unreadable index
+/// is no slot at all, so it saturates to the ceiling `applyCallDelta` caps
+/// against and the fragment is counted over-cap rather than landing on slot
+/// zero and gluing its arguments onto the first call. A missing index
+/// (`null`, JSON `null`) keeps the historical slot zero: providers that omit
+/// `index` on a single-call stream mean the first call, and the absent
+/// spelling is the one that carries that meaning.
+pub fn numIndex(v: ?std.json.Value) usize {
+    const value = v orelse return 0;
+    if (value == .null) return 0;
+    const n = countArg(value) orelse return std.math.maxInt(usize);
+    return std.math.cast(usize, n) orelse std.math.maxInt(usize);
 }
 
 /// A provider string this run will own, or the shared empty slice when the

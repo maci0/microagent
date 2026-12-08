@@ -528,15 +528,16 @@ fn applyCallDelta(
     result: *chat_mod.ChatResult,
     calls: *std.ArrayList(chat_mod.ToolCall),
 ) !void {
-    // `numCount` clamps rather than casting: a provider index beyond what a
-    // `usize` holds saturates, so the cap below sees it and drops the call
-    // instead of the cast trapping or wrapping. The index sizes `calls`, so it
-    // is capped before it can ask for billions of empty slots. The cap is
-    // counted rather than applied quietly: a response asking for more parallel
-    // calls than the run dispatches has the rest dropped, and the assistant
-    // message the provider reads next names only the ones that were kept, so
-    // the count is what says what happened to them.
-    const idx = chat_mod.numCount(index);
+    // `numIndex` clamps rather than casting: a provider index beyond what a
+    // `usize` holds, or below zero, saturates, so the cap below sees it and
+    // drops the call instead of the cast trapping or wrapping. The index
+    // sizes `calls`, so it is capped before it can ask for billions of empty
+    // slots. The cap is counted rather than applied quietly: a response
+    // asking for more parallel calls than the run dispatches has the rest
+    // dropped, and the assistant message the provider reads next names only
+    // the ones that were kept, so the count is what says what happened to
+    // them.
+    const idx = chat_mod.numIndex(index);
     if (idx >= max_tool_calls) {
         // Discarded arguments still spend the response allowance. Fragments
         // may interleave, so report their count without calling it a call count.
@@ -1659,12 +1660,28 @@ test "a tool call past the parallel-call ceiling is counted and reported" {
     try std.testing.expect(std.mem.indexOf(u8, joined, "2 additional tool-call fragment(s)") != null);
 
     // An index that saturates rather than wrapping is the same case: the cap is
-    // what catches it, and it is counted.
+    // what catches it, and it is counted. An unreadable or negative index
+    // saturates the same way, so its fragment is counted over-cap rather
+    // than glued onto slot zero; a missing index still means slot zero.
     result.over_cap_fragments = 0;
     try applyCallDelta(arena, .{ .number_string = "not a number" }, null, null, null, &result, &calls);
-    try std.testing.expectEqual(@as(usize, 0), result.over_cap_fragments);
+    try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .integer = -1 }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .float = -1.0 }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .float = std.math.nan(f64) }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
+    result.over_cap_fragments = 0;
     try applyCallDelta(arena, .{ .float = 1e30 }, null, null, null, &result, &calls);
     try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
+    // A missing index is slot zero, the single-call stream that omits it.
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .null = {} }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 0), result.over_cap_fragments);
     try std.testing.expectEqual(@as(usize, 1), calls.items.len);
 }
 

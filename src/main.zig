@@ -6305,11 +6305,12 @@ fn waitBeforeRetry(io: Io, arena: std.mem.Allocator, url: []const u8, attempt: u
 /// `max_backoff_ms`. The loop stops at the cap, so no step or attempt count
 /// overflows it.
 fn fibonacciBackoffMs(attempt: u32, step_ms: u64) u64 {
+    if (attempt == 0 or step_ms == 0) return @min(step_ms, max_backoff_ms);
     var previous: u64 = 0;
     var current: u64 = 1;
     var n: u32 = 1;
     while (n < attempt and current *| step_ms < max_backoff_ms) : (n += 1) {
-        const next = previous + current;
+        const next = previous +| current;
         previous = current;
         current = next;
     }
@@ -9101,6 +9102,11 @@ test "the backoff is Fibonacci steps of the configured size, capped" {
     try std.testing.expectEqual(max_backoff_ms, fibonacciBackoffMs(std.math.maxInt(u32), 1));
     try std.testing.expectEqual(max_backoff_ms, fibonacciBackoffMs(2, std.math.maxInt(u32)));
     try std.testing.expectEqual(@as(u64, 1), fibonacciBackoffMs(1, 1));
+    // A zero step is zero wait at any attempt: the loop guard reads
+    // `current *| step`, which is zero at every step, so nothing stopped the
+    // recurrence before it walked past u64 and trapped a checked build.
+    try std.testing.expectEqual(@as(u64, 0), fibonacciBackoffMs(100, 0));
+    try std.testing.expectEqual(@as(u64, 0), fibonacciBackoffMs(std.math.maxInt(u32), 0));
 }
 
 // The parser reading a past date as zero is right: the wait it names has

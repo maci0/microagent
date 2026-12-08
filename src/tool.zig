@@ -711,7 +711,10 @@ const countArg = chat.countArg;
 /// it. A count a 32-bit `usize` cannot hold is every line rather than a trap.
 ///
 /// `read`, `git` and this module's other line counts all answer through here,
-/// so the same number cannot be read as three different ceilings.
+/// so the same number cannot be read as three different ceilings. A negative
+/// count is no count at all (`countArg` answers null for it, as for NaN), so
+/// it takes the default rather than one line: `-5` as a limit meant an
+/// unreadable count, and one line is a count nobody sent.
 fn lineCount(v: ?std.json.Value, default: usize) usize {
     const n = countArg(v) orelse return default;
     return @max(1, std.math.cast(usize, n) orelse std.math.maxInt(usize));
@@ -6065,7 +6068,10 @@ test "a git line limit is a ceiling, so zero is one line and a huge one is no tr
     try std.testing.expectEqual(@as(usize, 1), gitLineLimit(zero));
     var negative: std.json.ObjectMap = .empty;
     try negative.put(arena, "limit", .{ .integer = -5 });
-    try std.testing.expectEqual(@as(usize, 1), gitLineLimit(negative));
+    // A negative count is no count, so the default stands rather than the
+    // one line a zero earns: `-5` was an unreadable count, not a request
+    // for a single line.
+    try std.testing.expectEqual(git_default_limit, gitLineLimit(negative));
     // A count a 32-bit `usize` cannot hold is every line, not a trap.
     var huge: std.json.ObjectMap = .empty;
     try huge.put(arena, "limit", .{ .number_string = "18446744073709551615" });
