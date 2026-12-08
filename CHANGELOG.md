@@ -42,6 +42,18 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- The `setup` rollback copy `<path>.bak` is tightened to 0600 before and after
+  the atomic write, which carries an existing destination's mode over: a loose
+  or fresh `.bak` previously kept the previous config, api key included, at
+  0644. A tighten that fails beside a readable `.bak` keeps no copy.
+- `make install` to a live prefix now keeps the binary it replaces as
+  `microagent.prev` beside it (the way `microagent update` keeps `<path>.prev`)
+  and fsyncs the staged binary before the rename and its directory after, so a
+  bad install rolls back with no rebuild and a power loss cannot leave the
+  installed name over unsynced bytes. A DESTDIR staging install keeps no copy.
+- A session store prune now stops after 10 age-window deletions per run and
+  names the stop, so a clock set forward cannot empty the store in one pass;
+  a later run continues the prune. Count-window deletions are unchanged.
 - `make check-release` no longer runs `check-hardening`, which reads the
   built assets in `dist/` and so refused every tag on a clean checkout
   (including the release workflow's own runner) before anything was built.

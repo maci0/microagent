@@ -915,6 +915,14 @@ DESTDIR ?=
 # truncated grant is still readable text, and a `.tmp` beside them would be a
 # file `man` and dpkg's copyright scanner both have to know to skip.
 #
+# A live install keeps the binary it replaces as `microagent.prev` beside it,
+# the way `microagent update` keeps `<path>.prev`, so a bad `make install` rolls
+# back by copying it back with no rebuild and no network; a DESTDIR staging
+# install keeps no copy, because a package root must ship exactly the three
+# files above. The staged binary is fsynced before the rename and the bindir
+# after it, the same order the binary's own writer uses, so a power loss cannot
+# leave the installed name over unsynced bytes.
+#
 # The compiler is checked, for the reason `musl` names: this is the target that
 # puts a binary on a machine, and `build` alone compiles with whatever zig is on
 # PATH, so a contributor installing on a newer zig ships bytes no release ever
@@ -923,8 +931,11 @@ DESTDIR ?=
 # on its own.
 install: zig-release-version build
 	install -d -m 755 $(DESTDIR)$(BINDIR)
+	if test -z "$(DESTDIR)" && test -f "$(DESTDIR)$(BINDIR)/microagent"; then cp -f "$(DESTDIR)$(BINDIR)/microagent" "$(DESTDIR)$(BINDIR)/microagent.prev" || exit 1; fi
 	install -m755 $(BIN) $(DESTDIR)$(BINDIR)/microagent.tmp
+	python3 -c 'import os,sys; fd=os.open(sys.argv[1], os.O_RDWR); os.fsync(fd); os.close(fd)' "$(DESTDIR)$(BINDIR)/microagent.tmp"
 	mv -f $(DESTDIR)$(BINDIR)/microagent.tmp $(DESTDIR)$(BINDIR)/microagent
+	python3 -c 'import os,sys; fd=os.open(sys.argv[1], os.O_RDONLY); os.fsync(fd); os.close(fd)' "$(DESTDIR)$(BINDIR)"
 	install -d -m 755 $(DESTDIR)$(MANDIR)/man1
 	install -m644 docs/microagent.1 $(DESTDIR)$(MANDIR)/man1/microagent.1
 	install -d -m 755 $(DESTDIR)$(LICENSEDIR)

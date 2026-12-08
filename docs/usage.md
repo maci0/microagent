@@ -1101,13 +1101,32 @@ different way back:
 | session log (`~/.microagent/sessions`, or `MICROAGENT_SESSION_DIR`) | power loss, unclean stop; pruned at 200 logs / 30 days | operator's own copy only; see below |
 | config (`~/.microagent/config.toml`, or `--config` / `MICROAGENT_CONFIG`) | power loss; written atomically, mode 600 | operator's own copy, or `microagent setup` to rebuild one |
 | working tree the tools edit | power loss mid-write (old or new whole, never half) | operator's version control; there is no undo log |
-| binary (`microagent update`) | power loss mid-install | `<path>.prev` kept beside it; copy it back |
+| binary (`microagent update`, or `make install` to a live prefix) | power loss mid-install | `<path>.prev` kept beside it; copy it back |
 
 Nothing is replicated, queued or held anywhere else, so a lost machine loses all four piles at
 once unless the operator copies them out. In particular the config file and the session store sit
 beside each other under `~/.microagent` in the same failure domain as the working tree the run
 edits: backing up the one without the others, or backing up to a disk in the same machine, does not
-cover machine loss.
+cover machine loss. Skill directories are the one state this table does not keep for you, and
+they are easy to miss because a run only reads them: a `skills/` tree under `~/.microagent` (or
+`MICROAGENT_SKILLS`) that was never put in version control or copied out is lost with the machine,
+including a folder copy that took only `config.toml` and `sessions/`. Copy it with them, or keep
+it in version control; there is no rebuild.
+
+**Restore in this order, when more than one pile comes back together.** (1) The binary, only if
+it is actually gone or bad — and then the earlier release's `.prev` before fetching anything new,
+so the way back does not depend on the network that may be the incident. (2) The config, because
+it names the provider, model and MCP endpoints every later run uses, and a missing or empty one
+is rebuilt from the template `microagent setup` writes rather than copied back as an empty file.
+(3) The session store, which any version reads as plain JSONL, so it carries no version
+constraint. (4) The working tree from version control, last, because nothing above needs it and
+restoring it first can overwrite the tree the recovery commands run in. A config restored against
+a tree already restored from a later commit is the mismatched-version case: `[repository]` files
+named in the config may not exist in the older tree, and the run says so rather than inventing
+them — restore the tree to the commit the config was written against, or accept the named misses.
+No step needs credentials beyond the files being restored and, for step 1's fallback only, the
+network `microagent update` already uses; a recovery that needs a key held only on the lost
+machine is a key you have not backed up.
 
 **Each record is flushed to disk before the run carries on.** A record is written, the file is
 synced, and then the directory that holds the log is synced, so a new log's name is durable along
@@ -1148,10 +1167,12 @@ inside a single file is one completed write, not a torn file.
 anything older than 30 days, on every run and without confirmation, oldest first. A prune past
 the age window, or of more than one log at once, is named on stderr with both counts, so a store
 emptied at once has a line to connect it to. Both windows
-are measured against the machine's own clock, so a clock set forward ages the whole store out at
-once and a single run deletes all of it; back the store up before correcting a clock that jumped,
-and know that `MICROAGENT_SESSION_DIR` decides which directory is pruned, so copy one before
-changing the variable. There is no soft-delete window: a pruned or deleted log is gone, and the
+are measured against the machine's own clock. The age half is capped at 10 deletions per run, so
+a clock set forward cannot empty the store in one pass: the pass stops, says so, and a later run
+continues it — copy the store before correcting a clock that jumped, and treat a run that reports
+the cap as the signal to look, not as a completed prune. The count half is not capped, because
+it is what bounds a busy store. Know also that `MICROAGENT_SESSION_DIR` decides which directory
+is pruned, so copy one before changing the variable to a populated directory. There is no soft-delete window: a pruned or deleted log is gone, and the
 retention windows above (200 logs, 30 days) are also the RPO ceiling for a store nobody backs up —
 anything older cannot be recovered, only re-measured from the provider's billing.
 

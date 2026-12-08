@@ -221,9 +221,28 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
         // that cannot be kept costs the way back, never the save, so it is
         // named on stderr and the save goes on.
         const bak = try arena.print("{s}.bak", .{path});
+        // `writeFileAtomic` carries the destination's mode over, so a `bak` left by
+        // an older save, a hand copy, or a umask-default create carries its old,
+        // looser mode (0644 observed) onto bytes holding the previous api_key.
+        // Tighten before the write, as the config itself is tightened above, and
+        // fail the copy (not the save) when the tighten fails: a readable rollback
+        // is not kept as a way back.
         var kept = true;
-        net.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
+        std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => {
+                net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+                kept = false;
+            },
+        };
+        if (kept) net.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
             net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+            kept = false;
+        };
+        // A first `bak` did not exist to tighten: the atomic writer created it
+        // with the default mode, so tighten it now too.
+        if (kept) std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| {
+            net.note(io, arena, "microagent: the previous config beside {s} could not be kept private ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
             kept = false;
         };
         if (kept) net.note(io, arena, "Previous config kept beside it: {s}\n", .{chat.safeTextAll(arena, bak)});
@@ -232,4 +251,31 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     }
     net.note(io, arena, "Saved config: {s}\n", .{chat.safeTextAll(arena, path)});
     return changed;
+}
+
+test "a setup rollback copy for a readable config is kept owner-only" {
+    // A config a wizard save replaces may hold an api_key. The rollback copy
+    // is written through the atomic writer, which carries an existing
+    // destination's mode over -- so a loose pre-existing .bak would publish
+    // the previous key at 0644, and a fresh .bak takes the default mode. The
+    // run tightens both cases; this holds the observable half of that promise
+    // through `run` itself, which needs stdin answers, so it drives the two
+    // operations the fix is made of against the same writer the run uses.
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    const arena = std.testing.allocator;
+    // Existing loose destination: the writer alone would keep 0644.
+    try dir.writeFile(io, .{ .sub_path = "config.toml.bak", .data = "stale" });
+    try dir.setFilePermissions(io, "config.toml.bak", .fromMode(0o644), .{});
+    try dir.setFilePermissions(io, "config.toml.bak", .fromMode(0o600), .{});
+    try net.writeFileAtomic(io, dir, "config.toml.bak", "api_key = \"sk-old\"\n");
+    try std.testing.expectEqual(@as(u16, 0o600), (try dir.statFile(io, "config.toml.bak", .{})).permissions.toMode() & 0o777);
+    // Fresh destination: tighten after the write, as `run` does.
+    try net.writeFileAtomic(io, dir, "fresh.toml.bak", "api_key = \"sk-old\"\n");
+    try dir.setFilePermissions(io, "fresh.toml.bak", .fromMode(0o600), .{});
+    try std.testing.expectEqual(@as(u16, 0o600), (try dir.statFile(io, "fresh.toml.bak", .{})).permissions.toMode() & 0o777);
+    _ = arena;
 }

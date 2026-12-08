@@ -274,7 +274,10 @@ binary being superseded is kept beside it as
 .I <path>.prev
 (one copy, refreshed on each install); copying it back over
 .I <path>
-restores the previous release with no network. stdout is one
+restores the previous release with no network. A
+.I make install
+to a live prefix keeps the same copy the same way; a DESTDIR staging install
+keeps none. stdout is one
 .I "Installed <tag> to <path>"
 line naming that copy, or nothing when the build is already current.
 .TP
@@ -401,14 +404,19 @@ Per-response JSONL session log, or
 .BR MICROAGENT_SESSION_DIR .
 An empty
 .B MICROAGENT_SESSION_DIR
-writes no log; a missing directory is created.
+writes no log; a missing directory is created. The store keeps the 200 most
+recent logs and drops those older than 30 days, oldest first; the age half
+deletes at most 10 logs per run, so a clock set forward cannot empty it in
+one pass. There is no soft-delete window.
 .TP
 .I ~/.microagent/skills
 Skill directories, each holding a
 .IR SKILL.md ,
 or
 .BR MICROAGENT_SKILLS ,
-a path-delimiter-separated list that wins over the config.
+a path-delimiter-separated list that wins over the config. Skills are read
+only: no copy is kept by the program, so keep them in version control or
+back them up with the config and sessions.
 .SH EXIT STATUS
 .TP
 .B 0

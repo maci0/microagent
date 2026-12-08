@@ -515,6 +515,16 @@ const max_session_log_age_days: u64 = 30;
 const ns_per_day: u128 = 24 * 60 * 60 * std.time.ns_per_s;
 const max_session_log_age_ns: u128 = max_session_log_age_days * ns_per_day;
 
+/// Age-only deletions allowed in one prune pass. A clock jumped forward past
+/// every stamp makes the age window empty the store in one pass, with no
+/// soft-delete window and no copy elsewhere: the only durable record of those
+/// runs gone before anyone reads the prune note. Capping the pass spreads a
+/// genuinely old store over later runs (which convert the remainder to
+/// ordinary over-count deletions) and leaves a jumped clock holding at most
+/// this many more logs than the count window would take, each run named.
+/// Count-window deletions are not capped: they are what bound a busy store.
+const max_age_prune_per_pass = 10;
+
 /// Whether a log's name is further in the past than the age window allows,
 /// against the clock reading the run that is pruning.
 ///
@@ -694,15 +704,23 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     }.lessThan);
 
     var deleting: usize = 0;
+    var age_deleting: usize = 0;
     var i: usize = 0;
     while (i < found.items.len) : (i += 1) {
         // `i + keep` rather than `found.items.len - keep`, so a `keep` past the
         // size of the store underflows into a window that deletes all of it.
         const over_count = i + keep < found.items.len;
-        if (!over_count and !stampExpired(found.items[i].key.stamp, now_ns)) break;
+        const expired = stampExpired(found.items[i].key.stamp, now_ns);
+        if (!over_count and !expired) break;
+        // Stop at the age cap: the prefix stays valid, the rest is left for a
+        // later run, and the report below names the capped pass rather than
+        // claiming the whole store was inside both windows.
+        if (!over_count and age_deleting >= max_age_prune_per_pass) break;
+        if (!over_count) age_deleting += 1;
         deleting += 1;
     }
     if (deleting == 0) return 0;
+    const capped = i < found.items.len and age_deleting >= max_age_prune_per_pass;
 
     var failed: usize = 0;
     var first_err: ?anyerror = null;
@@ -727,6 +745,9 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
             removed, found.items.len, shown, keep, max_session_log_age_days,
         });
     }
+    if (capped) net.note(io, arena, "microagent: the prune under {s} stopped after {d} age-window deletions; older logs past the {d}-day age window remain and a later run continues the prune\n", .{
+        shown, max_age_prune_per_pass, max_session_log_age_days,
+    });
     return removed;
 }
 
@@ -2348,4 +2369,32 @@ fn expectSameString(obj: std.json.ObjectMap, key: []const u8, text: []const u8) 
         try std.testing.expect(std.unicode.utf8ValidateSlice(got));
         try std.testing.expect(got.len <= text.len * 3);
     }
+}
+
+// A clock jumped forward past every stamp would otherwise let the age window
+// empty the store in one pass: the only durable record of those runs gone
+// before anyone reads the prune note, with no soft-delete window. The pass is
+// capped (older count-window deletions still run in full), and a later run
+// continues it, converting the remainder once the store is back under count.
+test "a jumped-forward clock prunes at most the age cap in one pass" {
+    var store = try StoreFixture.init(std.testing.allocator);
+    defer store.deinit();
+    const io = store.io();
+    const arena = store.arena();
+    const dir_path = try store.path();
+    const day_ns = ns_per_day;
+    // 30 logs a day apart starting day 31, all inside the window at day 60.
+    var i: usize = 0;
+    while (i < 30) : (i += 1) {
+        const name = try arena.print("{d}.jsonl", .{31 * day_ns + @as(u128, @intCast(i)) * day_ns});
+        try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
+    }
+    try std.testing.expectEqual(@as(usize, 30), try countSessionLogs(io, arena, dir_path));
+    // The jumped reading (a year on) expires all 30 by age; one pass takes 10.
+    const jumped_now: i128 = @intCast(400 * day_ns + 31 * day_ns);
+    try std.testing.expectEqual(@as(usize, max_age_prune_per_pass), pruneSessions(io, arena, dir_path, jumped_now));
+    try std.testing.expectEqual(@as(usize, 30 - max_age_prune_per_pass), try countSessionLogs(io, arena, dir_path));
+    // The next pass continues: another capful, oldest first.
+    try std.testing.expectEqual(@as(usize, max_age_prune_per_pass), pruneSessions(io, arena, dir_path, jumped_now));
+    try std.testing.expectEqual(@as(usize, 30 - 2 * max_age_prune_per_pass), try countSessionLogs(io, arena, dir_path));
 }
