@@ -881,12 +881,17 @@ fn runMain(init: std.process.Init) !u8 {
             try conversation_mod.appendMessage(gpa, &msgs, "user", opts.prompt);
         }
         _ = prompt_state.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
+        const run_started_ns = Io.Timestamp.now(io, budget_clock).nanoseconds;
         const ended = run(&client, io, gpa, prompt_state.allocator(), opts, &msgs, tool_env, &opts.mcp, prefix, ep, &session, &usage) catch |err| {
             // The endpoint is the one thing every failure below shares, and it is
             // not in the error: a DNS failure, a refused connection and a truncated
-            // stream all arrive here as a bare name.
-            const msg = try arena.print("microagent: the run against {s} failed: {s}\n", .{
+            // stream all arrive here as a bare name. The elapsed time rides
+            // beside it, matching the run summary a run that ends without an
+            // error gets from `run`, so a failed run's total time is on the
+            // same line an operator already greps for the failure.
+            const msg = try arena.print("microagent: the run against {s} failed after {d}ms: {s}\n", .{
                 displayUrl(arena, opts.base_url),
+                session_mod.elapsedMs(io, budget_clock, run_started_ns),
                 @errorName(err),
             });
             net.writeErr(io, msg);
@@ -4004,9 +4009,15 @@ fn run(
     var history = CallHistory.init(gpa);
     defer history.deinit();
     var repeat_rounds: usize = 0;
+    var failed_tools: u64 = 0;
+    var final_end: ?TurnEnd = null;
+    defer if (final_end) |ended| noteRunSummary(io, arena, ended, session_mod.elapsedMs(io, budget_clock, started), @min(turn + 1, opts.max_turns), failed_tools, usage.*, opts.acp_sink);
     while (turn < opts.max_turns) : (turn += 1) {
         _ = turn_state.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
-        if (opts.acp_sink) |s| if (s.isCancelled()) return .cut_off;
+        if (opts.acp_sink) |s| if (s.isCancelled()) {
+            final_end = .cut_off;
+            return .cut_off;
+        };
         // Before the time budget, because the final push below is a turn like
         // any other and would spend past a ceiling the operator set in money
         // rather than in seconds. Announced once, on the turn that crosses the
@@ -4015,6 +4026,7 @@ fn run(
         if (spendNotice(arena, spent, opts.max_spend_tokens, turn)) |notice| {
             if (spendCeilingReached(spent, opts.max_spend_tokens)) {
                 net.writeErr(io, notice);
+                final_end = .cut_off;
                 return .cut_off;
             }
             if (!spend_alarmed) {
@@ -4033,7 +4045,11 @@ fn run(
             // way any other does. A model that answers it finished, and one
             // that asks for more tools was cut off mid-work, which is a
             // different exit status from a finished run.
-            return try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget.withGraceNs(final_push_grace_s), tool_env, &progress, mcp, &history, &repeat_rounds);
+            var turn_failed: u64 = 0;
+            const ended = try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget.withGraceNs(final_push_grace_s), tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed);
+            failed_tools += turn_failed;
+            final_end = if (ended == .wants_tools) .cut_off else ended;
+            return ended;
         }
         // The ceiling is announced on the turn it applies to, before it is
         // spent, so a truncated answer is never the last thing on stdout with no
@@ -4043,13 +4059,21 @@ fn run(
         try conversation_mod.compactMessages(io, gpa, msgs, turn_arena, &compaction_floor);
         // `.wants_tools` keeps the loop going, and `.cut_off` is the budget
         // ending the run mid-turn, so neither is a finished run.
-        switch (try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget, tool_env, &progress, mcp, &history, &repeat_rounds)) {
+        var turn_failed: u64 = 0;
+        switch (try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget, tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed)) {
             // The tool results are already appended, so the next request
             // carries them and the loop asks again. Returning here ended the
             // run on the first turn that asked for a tool, which is every turn
             // of a run that does any work.
-            .wants_tools => continue,
-            .cut_off, .max_tokens, .refusal => |end| return end,
+            .wants_tools => {
+                failed_tools += turn_failed;
+                continue;
+            },
+            .cut_off, .max_tokens, .refusal => |end| {
+                failed_tools += turn_failed;
+                final_end = end;
+                return end;
+            },
             // The model stopped asking for tools. If it changed the tree
             // without ever running a test, ask for that once rather than
             // accepting the answer: a fix nobody ran is the failure mode this
@@ -4063,14 +4087,18 @@ fn run(
                 if (!verify_asked and turn + 1 < opts.max_turns and progress.edited and !progress.tested) {
                     verify_asked = true;
                     net.note(io, arena, "microagent: no test runner was used; asking for one verification turn\n", .{});
+                    failed_tools += turn_failed;
                     try conversation_mod.appendMessage(gpa, msgs, "user", verify_push);
                     continue;
                 }
+                failed_tools += turn_failed;
+                final_end = .answered;
                 return .answered;
             },
         }
     }
     net.note(io, arena, "microagent: stopped at the --max-turns ceiling ({d}); the answer is a prefix of the work\n", .{opts.max_turns});
+    final_end = .cut_off;
     return .cut_off;
 }
 
@@ -4402,6 +4430,7 @@ fn runTurn(
     mcp: *mcp_mod.Servers,
     history: *CallHistory,
     rounds: *usize,
+    failed_tools: *u64,
 ) !TurnEnd {
     var request_opts = opts;
     var request_prefix = prefix;
@@ -4481,6 +4510,9 @@ fn runTurn(
     // sent, before `finishTurn` appends this turn to it).
     spent.* +|= chat_mod.Usage.billedTokens(&result, msgs.items.len);
     try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink, opts.session_pinned_ns != null);
+    for (result.tool_records.items) |rec| if (rec.outcome == .failed) {
+        failed_tools.* +|= 1;
+    };
     session_mod.writeRecord(io, arena, session, model_ms, &result);
     if (result.unusable_calls != 0 or result.over_cap_fragments != 0) {
         try conversation_mod.appendMessage(gpa, msgs, "user", "Some requested tool calls were not dispatched because their id/name or JSON arguments were invalid, or the parallel-call limit was exceeded. Reissue only the missing work as valid tool calls.");
@@ -5829,6 +5861,37 @@ const tool_outcome_name_bytes: usize = 40;
 /// call itself is unaffected by whether it could be announced.
 fn noteToolOutcome(io: Io, arena: std.mem.Allocator, name: []const u8, outcome: ToolOutcome, elapsed_ms: u64) void {
     const line = toolOutcomeLine(arena, name, outcome, elapsed_ms) catch return;
+    net.writeErr(io, line);
+}
+
+/// The one line a terminal run leaves on stderr when it ends, beside `run`:
+/// whether it answered, how long it took, how many turns it spent, and the
+/// failed-tool count a monitor alerts on. The ACP prompt already gets this
+/// line (`acpPromptLine`); a terminal run got none, so a clean run left stderr
+/// empty and a cut-off run differed only by its exit code -- a supervisor
+/// reading stderr alone could not tell a finished run from one stopped at a
+/// ceiling, nor how long either took. `ended` is `TurnEnd`'s own word, so the
+/// line and the exit status cannot disagree about which ending this was.
+/// One line per run-loop iteration rather than per turn: `--repl` serves
+/// prompt after prompt through this same loop and each is the unit an
+/// operator watches, exactly as an ACP prompt is. Suppressed when an ACP
+/// sink owns the run, because `acpPromptLine` already reports that prompt.
+fn runSummaryLine(arena: std.mem.Allocator, ended: TurnEnd, elapsed_ms: u64, turns: usize, failed_tools: u64, usage: chat_mod.Usage) ![]u8 {
+    const word = switch (ended) {
+        .answered => "answered",
+        .wants_tools => "wants_tools",
+        .cut_off => "cut_off",
+        .max_tokens => "max_tokens",
+        .refusal => "refusal",
+    };
+    return arena.print("microagent: run {s} in {d}ms ({d} turn(s), {d} failed tool(s), {d} prompt / {d} completion / {d} total tokens)\n", .{
+        word, elapsed_ms, turns, failed_tools, usage.prompt, usage.completion, usage.total,
+    });
+}
+
+fn noteRunSummary(io: Io, arena: std.mem.Allocator, ended: TurnEnd, elapsed_ms: u64, turns: usize, failed_tools: u64, usage: chat_mod.Usage, sink: ?*acp_mod.Sink) void {
+    if (sink != null) return;
+    const line = runSummaryLine(arena, ended, elapsed_ms, turns, failed_tools, usage) catch return;
     net.writeErr(io, line);
 }
 
@@ -11239,6 +11302,23 @@ test "the outcome line names the call, whether it worked, and how long it took" 
 // same absence. The pair is asserted together here, because either half alone
 // is silent: an announcement with no outcome, or an outcome with nothing naming
 // the call it belongs to.
+test "one terminal run answers did it finish, how long, and what failed" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const usage: chat_mod.Usage = .{ .prompt = 910, .completion = 18, .total = 928 };
+    try std.testing.expectEqualStrings(
+        "microagent: run answered in 1834ms (2 turn(s), 0 failed tool(s), 910 prompt / 18 completion / 928 total tokens)\n",
+        try runSummaryLine(arena, .answered, 1834, 2, 0, usage),
+    );
+    try std.testing.expectEqualStrings(
+        "microagent: run cut_off in 60000ms (1000 turn(s), 3 failed tool(s), 910 prompt / 18 completion / 928 total tokens)\n",
+        try runSummaryLine(arena, .cut_off, 60_000, 1000, 3, usage),
+    );
+    const refused = try runSummaryLine(arena, .refusal, 5, 1, 0, .{});
+    try std.testing.expect(std.mem.indexOf(u8, refused, "run refusal in 5ms") != null);
+}
+
 test "a call the budget refuses announces itself before its outcome" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -11776,6 +11856,10 @@ fn acpErrorData(conn: *AcpConn, id: ?std.json.Value, code: i32, message: []const
     var aw: std.Io.Writer.Allocating = .init(conn.gpa);
     defer aw.deinit();
     acp_mod.writeErrorDataResponse(&aw.writer, request_id, code, message, data_json) catch return;
+    // Through `acpWrite`, which names a dead client once on stderr: an error
+    // reply to a client that stopped reading is the same blind spot a result
+    // reply had, and dropping it here left the operator told about a dead
+    // pipe only when a success happened to go out first.
     acpWrite(conn, aw.written()) catch {};
 }
 
@@ -11786,6 +11870,7 @@ fn acpEnvelopeError(conn: *AcpConn, code: i32, message: []const u8) void {
     var aw: std.Io.Writer.Allocating = .init(conn.gpa);
     defer aw.deinit();
     acp_mod.writeErrorDataResponse(&aw.writer, null, code, message, null) catch return;
+    // As `acpErrorData`: through `acpWrite`, so a dead client is named once.
     acpWrite(conn, aw.written()) catch {};
 }
 
