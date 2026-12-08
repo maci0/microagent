@@ -1304,7 +1304,9 @@ fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u
     // the result again catches the joined spelling; the word named is the
     // joined one, in the arena the caller hands in. Nothing else is
     // unescaped, and a command with none of the three walks exactly as it did.
-    if (std.mem.indexOfAny(u8, command, "'\"\\") == null) return null;
+    const has_quotes = std.mem.indexOfAny(u8, command, "'\"\\") != null;
+    const has_brace = std.mem.indexOfScalar(u8, command, '{') != null;
+    if (!has_quotes and !has_brace) return null;
     // An allocation that fails here does not read as a clean command: the
     // joined pass is the only one that sees a quoted spelling, so returning
     // null would let `cat .e''nv` through on exactly the runs memory is
@@ -1312,12 +1314,156 @@ fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u
     // the caller refuses the command and names the joined text.
     const joined = arena.alloc(u8, command.len) catch return command;
     var kept: usize = 0;
-    for (command) |c| {
+    var i: usize = 0;
+    while (i < command.len) {
+        // ANSI-C quoting (`$'\x2eenv'`, `$'\056env'`, `$'\u002eenv'`) is a
+        // spelling the shells that offer it -- bash, including as `/bin/sh` on
+        // macOS, and zsh -- expand to the bytes it names before the command
+        // runs, so the word it names is walked here decoded. Deleting the
+        // quote characters alone read `$'\x2eenv'` as the word `x2eenv`, which
+        // names nothing the tables carry, while the shell opened `.env`. Only
+        // the escapes that can spell a credential byte are decoded (`\xNN`,
+        // `\NNN`, `\uNNNN`, `\UNNNNNNNN` and the one-letter forms); an escape
+        // it does not name is copied through escaped, as a word the name rule
+        // then refuses on sight rather than one it waves past.
+        if (command[i] == '$' and i + 1 < command.len and command[i + 1] == '\'') {
+            const before = kept;
+            if (decodeAnsiC(command, i + 2, joined, &kept)) |next| {
+                i = next;
+                continue;
+            }
+            kept = before;
+            // Not a closed `$'...'` this walk can read: fall through and
+            // copy the `$`, leaving the quote deletion below to read the
+            // remainder as it read it before.
+        }
+        const c = command[i];
+        i += 1;
         if (c == '\'' or c == '"' or c == '\\') continue;
         joined[kept] = c;
         kept += 1;
     }
-    return credentialWordIn(joined[0..kept]);
+    const spelled = joined[0..kept];
+    if (credentialWordIn(spelled)) |word| return word;
+    // Brace expansion is the other joining the shell does before a word is a
+    // filename: `{.,}env` and `.{env,txt}` are `.env` to bash (and to bash as
+    // `/bin/sh`), and the walk above reads each fragment alone, because `{`
+    // and `}` are separators in its set and a comma is not, so `.` and `env`
+    // arrived as two words naming nothing. One group at a time is expanded
+    // here -- the first `{...}` holding a comma and its close -- and every
+    // alternative spliced into the word around it is walked, which is every
+    // file the expansion names. A group with no comma expands to itself in
+    // the shell, so it is left whole for the walk above. Nested groups are
+    // the indirection this check already declines to parse; one level is the
+    // spelling a command line carries, and a second level is a program.
+    if (std.mem.indexOfScalar(u8, spelled, '{')) |open| {
+        var close = open + 1;
+        var nest: usize = 1;
+        while (close < spelled.len) : (close += 1) {
+            if (spelled[close] == '{') nest += 1;
+            if (spelled[close] == '}') {
+                nest -= 1;
+                if (nest == 0) break;
+            }
+        }
+        if (close < spelled.len and std.mem.indexOfScalar(u8, spelled[open..close], ',') != null) {
+            var alt_start = open + 1;
+            var at = open + 1;
+            while (at <= close) : (at += 1) {
+                if (at == close or spelled[at] == ',') {
+                    const expanded = arena.alloc(u8, spelled.len - (close - open + 1) + (at - alt_start)) catch return spelled;
+                    @memcpy(expanded[0..open], spelled[0..open]);
+                    @memcpy(expanded[open..][0 .. at - alt_start], spelled[alt_start..at]);
+                    @memcpy(expanded[open + (at - alt_start) ..], spelled[close + 1 ..]);
+                    if (credentialWordIn(expanded)) |word| return word;
+                    alt_start = at + 1;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/// Decodes one `$'...'` ANSI-C quoted string starting just after the opening
+/// quote, writing the bytes it names into `out` at `kept`, and returns the
+/// index just past the closing quote. Null when the string never closes, so
+/// the caller reads the remainder the way it read it before. The escapes
+/// decoded are the ones that can spell a byte of a credential name: `\xNN`
+/// (one or two hex digits), `\NNN` (one to three octal digits, the leading
+/// zero included), `\uNNNN`, `\UNNNNNNNN` and the one-letter forms. A decoded
+/// code point past ASCII is written as its UTF-8, which is the bytes the
+/// shell puts in the word. `\cX` control quoting and `\cx` are left to the
+/// copy-through: a control byte names no credential, and the backslash that
+/// stays keeps the word from reading clean.
+fn decodeAnsiC(command: []const u8, start: usize, out: []u8, kept: *usize) ?usize {
+    var i = start;
+    while (i < command.len) {
+        const c = command[i];
+        if (c == '\'') return i + 1;
+        if (c != '\\' or i + 1 >= command.len) {
+            out[kept.*] = c;
+            kept.* += 1;
+            i += 1;
+            continue;
+        }
+        const e = command[i + 1];
+        switch (e) {
+            'a' => { out[kept.*] = 7; kept.* += 1; i += 2; },
+            'b' => { out[kept.*] = 8; kept.* += 1; i += 2; },
+            'e', 'E' => { out[kept.*] = 27; kept.* += 1; i += 2; },
+            'f' => { out[kept.*] = 12; kept.* += 1; i += 2; },
+            'n' => { out[kept.*] = '\n'; kept.* += 1; i += 2; },
+            'r' => { out[kept.*] = '\r'; kept.* += 1; i += 2; },
+            't' => { out[kept.*] = '\t'; kept.* += 1; i += 2; },
+            'v' => { out[kept.*] = 11; kept.* += 1; i += 2; },
+            '\\', '\'', '"', '?' => { out[kept.*] = e; kept.* += 1; i += 2; },
+            'x' => {
+                var value: u32 = 0;
+                var digits: usize = 0;
+                var j = i + 2;
+                while (j < command.len and digits < 2 and std.ascii.isHex(command[j])) : (digits += 1) {
+                    value = value * 16 + (std.fmt.parseInt(u32, command[j..][0..1], 16) catch 0);
+                    j += 1;
+                }
+                if (digits == 0) return null;
+                out[kept.*] = @intCast(value);
+                kept.* += 1;
+                i = j;
+            },
+            'u', 'U' => {
+                const want: usize = if (e == 'u') 4 else 8;
+                if (i + 2 + want > command.len) return null;
+                const value = std.fmt.parseInt(u32, command[i + 2 ..][0..want], 16) catch return null;
+                if (value > 0x10ffff or (value >= 0xd800 and value <= 0xdfff)) return null;
+                const cp: u21 = @intCast(value);
+                const n = std.unicode.utf8CodepointSequenceLength(cp) catch return null;
+                if (kept.* + n > out.len) return null;
+                _ = std.unicode.utf8Encode(cp, out[kept.*..][0..n]) catch return null;
+                kept.* += n;
+                i += 2 + want;
+            },
+            '0'...'7' => {
+                var value: u32 = 0;
+                var digits: usize = 0;
+                var j = i + 1;
+                while (j < command.len and digits < 3 and command[j] >= '0' and command[j] <= '7') : (digits += 1) {
+                    value = value * 8 + (command[j] - '0');
+                    j += 1;
+                }
+                out[kept.*] = @intCast(value & 0xff);
+                kept.* += 1;
+                i = j;
+            },
+            else => {
+                out[kept.*] = '\\';
+                kept.* += 1;
+                out[kept.*] = e;
+                kept.* += 1;
+                i += 2;
+            },
+        }
+    }
+    return null;
 }
 
 /// The first word of `command` naming a credentials file, or null. The word
@@ -8104,6 +8250,26 @@ test "bash refuses a command naming a credentials file" {
     try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .e\"\"nv").?);
     try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .e\"n\"v").?);
     try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .e\\nv").?);
+
+    // ANSI-C quoting names the same file decoded: bash (including as
+    // `/bin/sh` on macOS) expands `$'\x2eenv'` to `.env` before the command
+    // runs, and deleting the quotes alone read that as `x2eenv`, a word no
+    // table carries. Every escape form that can spell the byte is asked.
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat $'\\x2eenv'").?);
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat $'\\x2e\\x65nv'").?);
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat $'\\056env'").?);
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat $'.e\\x6ev'").?);
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat $'\\u002eenv'").?);
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat $'\\U0000002eenv'").?);
+
+    // Brace expansion joins the same way: `{.,}env` is `.env` to bash, and
+    // the walk read `.` and `env` as two words naming nothing. Every
+    // alternative is walked, so a group naming no credential stays allowed.
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat {.,}env").?);
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .{env,txt}").?);
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat {.e,}nv").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), credentialInCommand(arena, "cat {README,CHANGELOG}.md"));
+    try std.testing.expectEqual(@as(?[]const u8, null), credentialInCommand(arena, "echo $'hello\\nworld'"));
 
     // A joined pass the arena cannot pay for refuses the command whole
     // rather than reading clean: the quoted spelling is the one only that
