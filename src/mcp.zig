@@ -1479,14 +1479,20 @@ test "grep_app is offered no argument that names a repository or a path inside o
     // from the wire whatever the model was told. DeepWiki is the exception and
     // is not covered here, because a repository name is how its wiki is
     // addressed and the wiki holds nothing but documentation.
+    var saw_grep_app = false;
     for (terse_tools) |t| {
         if (t.preset != .grep_app) continue;
+        saw_grep_app = true;
         const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, t.schema, .{});
         const properties = schema.object.get("properties").?.object;
+        try std.testing.expect(properties.count() > 0);
         for (properties.keys()) |name| {
             try std.testing.expect(!isRepositoryOrPathArgument(name));
         }
     }
+    // Without this floor, dropping the grep_app rows from `terse_tools`
+    // empties the loop above and the test passes asserting nothing.
+    try std.testing.expect(saw_grep_app);
     const search = terseFor("mcp.grep.app", "searchGitHub").?;
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, arena, search.schema, .{});
     const properties = schema.object.get("properties").?.object;
@@ -3692,6 +3698,24 @@ test "a remote entry's url, key variable and key header are held to what they ca
     try std.testing.expect(!validHeaderName("X Api Key"));
     try std.testing.expect(!validHeaderName("X-Key:"));
     try std.testing.expect(!validHeaderName("X-Key\r\nHost"));
+
+    // A header value: tab is the one control allowed, DEL and every other
+    // C0 byte would end or split the line it is written into.
+    try std.testing.expect(validHeaderValue("Bearer token"));
+    try std.testing.expect(validHeaderValue(""));
+    try std.testing.expect(validHeaderValue("a\tb"));
+    try std.testing.expect(!validHeaderValue("a\rb"));
+    try std.testing.expect(!validHeaderValue("a\nb"));
+    try std.testing.expect(!validHeaderValue("a\x1fb"));
+    try std.testing.expect(!validHeaderValue("a\x7fb"));
+    try std.testing.expect(!validHeaderValue("a\x00b"));
+    for (0..0x20) |c| {
+        const byte = [_]u8{@intCast(c)};
+        try std.testing.expectEqual(c == '\t', validHeaderValue(&byte));
+    }
+    try std.testing.expect(validHeaderValue(&.{0x20}));
+    try std.testing.expect(!validHeaderValue(&.{0x7f}));
+    try std.testing.expect(validHeaderValue(&.{0x80}));
 
     // The bound is the same one `validName` carries, on the two names that
     // reach the wire beside the entry's url. A name past it is refused rather

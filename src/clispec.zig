@@ -329,6 +329,23 @@ test "concurrent status lines each carry the call that wrote them" {
     try std.testing.expect(std.mem.indexOf(u8, status_line, "/tmp/one") == null);
 }
 
+// `matchesAny` decides `error.NoMatch` before `schemaJson` writes a byte, so
+// a wrong answer is a document for a command that does not exist or a refusal
+// of one that does. The prefix form needs the space after the filter: "up"
+// must not match "update", and a longer filter matches no shorter command.
+test "a schema filter matches a command whole or as a path prefix, not inside a name" {
+    try std.testing.expect(matchesAny(""));
+    try std.testing.expect(matchesAny("update"));
+    try std.testing.expect(matchesAny("upgrade"));
+    try std.testing.expect(!matchesAny("update --check"));
+    try std.testing.expect(matchesAny("acp"));
+    try std.testing.expect(!matchesAny("up"));
+    try std.testing.expect(!matchesAny("updates"));
+    try std.testing.expect(!matchesAny("schema2"));
+    try std.testing.expect(!matchesAny("nope"));
+    for (commands) |command| try std.testing.expect(matchesAny(command.name));
+}
+
 pub fn schemaJson(arena: std.mem.Allocator, filter: []const u8, pretty: bool) ![]u8 {
     if (!matchesAny(filter)) return error.NoMatch;
     var aw: std.Io.Writer.Allocating = .init(arena);

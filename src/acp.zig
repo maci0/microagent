@@ -632,6 +632,13 @@ test "JSON-RPC requests preserve IDs and reject invalid envelopes" {
     try std.testing.expectEqualStrings("initialize", request.method);
     const notification = try parseRequest(a, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\"}");
     try std.testing.expect(notification.id == null);
+    try std.testing.expect(notification.isNotification());
+    try std.testing.expect(!request.isNotification());
+    // An explicit JSON null id is a request that expects a response, not a
+    // notification: collapsing the two would answer it with no frame at all.
+    const null_id = try parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"initialize\",\"params\":{}}");
+    try std.testing.expect(null_id.id != null);
+    try std.testing.expect(!null_id.isNotification());
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"1.0\",\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":false}"));

@@ -503,7 +503,11 @@ test "isPathWritable judges a relative path from the directory it lands in" {
     const orig = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch unreachable;
     var orig_dir = std.Io.Dir.openDirAbsolute(io, orig, .{}) catch unreachable;
     defer orig_dir.close(io);
-    defer std.process.setCurrentDir(io, orig_dir) catch {};
+    // A failed restore leaves every later test running in the tmp dir below,
+    // which cleanup then deletes: the pollution shows up in an unrelated test
+    // rather than here. Swallowing it with `catch {}` made that silent, so a
+    // failed restore is a failure of this test instead.
+    defer std.process.setCurrentDir(io, orig_dir) catch unreachable;
     var ed = std.Io.Dir.openDirAbsolute(io, elsewhere, .{}) catch unreachable;
     defer ed.close(io);
     std.process.setCurrentDir(io, ed) catch unreachable;
