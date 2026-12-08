@@ -11459,6 +11459,55 @@ fn acpReplayRemember(gpa: std.mem.Allocator, entries: *std.ArrayList(AcpReplay),
     }
 }
 
+// A prompt that fails before any tool ran appends its user message to the
+// session and then errors. It is remembered in neither replay ledger, so
+// its redelivery runs again -- and without the rollback in acpPromptTurn,
+// that second run appends the same user message a second time, billing a
+// doubled prompt. The rollback is the marker check on the tail past
+// msgs_before: a tool or assistant message means the loop ran and a retry
+// must keep that history; their absence means nothing dispatched. Pinned
+// here on the same shapes the turn appends and fails over, including user
+// text that names the markers, which JSON escaping keeps from matching.
+test "a failed ACP prompt takes its user message back, so a retry asks once" {
+    const gpa = std.testing.allocator;
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(gpa);
+    try conversation_mod.openConversation(gpa, &msgs, conversation_mod.system_prompt, "earlier question");
+    const before = msgs.items.len;
+    const rollback = struct {
+        fn apply(m: *std.ArrayList(u8), b: usize) void {
+            const tail = m.items[b..];
+            if (std.mem.indexOf(u8, tail, "\"role\":\"tool\"") == null and
+                std.mem.indexOf(u8, tail, "\"role\":\"assistant\"") == null)
+                m.shrinkRetainingCapacity(b);
+        }
+    }.apply;
+    // The failed first attempt: appended, then taken back.
+    try conversation_mod.appendMessage(gpa, &msgs, "user", "fix it");
+    rollback(&msgs, before);
+    try std.testing.expectEqual(before, msgs.items.len);
+    // The retry appends once more: one user message, not two.
+    try conversation_mod.appendMessage(gpa, &msgs, "user", "fix it");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, msgs.items, "fix it"));
+    // A prompt that reached the tool loop keeps its history: the tail
+    // carries a tool message, so the rollback leaves it, and the retry
+    // resumes from work already done instead of replaying it.
+    const before_tool = msgs.items.len;
+    try conversation_mod.appendMessage(gpa, &msgs, "assistant", "looking");
+    try conversation_mod.appendMessage(gpa, &msgs, "tool", "result");
+    rollback(&msgs, before_tool);
+    try std.testing.expect(msgs.items.len > before_tool);
+    // User text naming the marker roles is escaped on the wire, so it
+    // does not read as history the loop appended.
+    var fresh: std.ArrayList(u8) = .empty;
+    defer fresh.deinit(gpa);
+    try conversation_mod.openConversation(gpa, &fresh, conversation_mod.system_prompt, "hi");
+    const fresh_before = fresh.items.len;
+    try conversation_mod.appendMessage(gpa, &fresh, "user", "the \"role\":\"tool\" marker");
+    rollback(&fresh, fresh_before);
+    try std.testing.expectEqual(fresh_before, fresh.items.len);
+}
+
 test "a redelivered prompt replays its answer, and the ledger stays bounded" {
     const gpa = std.testing.allocator;
     var entries: std.ArrayList(AcpReplay) = .empty;
@@ -13022,11 +13071,34 @@ fn acpPromptTurn(
     }
     defer if (conn.mailbox) |mailbox| mailbox.setActive(null, "");
 
+    // The length before this prompt's user message, so a prompt that fails
+    // before the tool loop can take it back. A failed prompt is remembered
+    // nowhere (see the `session/prompt` handler), so its redelivery runs
+    // again -- and with the append still in `msgs` that second run carries
+    // the same user message twice, billing a doubled prompt and teaching
+    // the model it was asked twice. Rolling back leaves the conversation
+    // exactly as it was before this prompt, which is what makes the retry
+    // the same prompt rather than a longer one. A prompt that reached the
+    // tool loop keeps everything it appended: truncating tool results
+    // away would make a retry re-dispatch calls the tools already ran.
+    const msgs_before = session.msgs.items.len;
     if (session.msgs.items.len == 0) {
         try conversation_mod.openConversation(conn.gpa, &session.msgs, session.system_text, text);
         session.log = sessionFromOpts(io, conn.arena, environ, &session.opts);
     } else {
         try conversation_mod.appendMessage(conn.gpa, &session.msgs, "user", text);
+    }
+    // On any error exit from here on, take this prompt's user message back
+    // unless the tool loop got as far as appending to the conversation:
+    // a tool or assistant message in the tail means work already happened
+    // that a retry must not replay, and its absence means `run` failed at
+    // the provider before dispatching anything. Content is JSON-escaped
+    // in `msgs`, so the markers cannot match inside the user's own text.
+    errdefer {
+        const tail = session.msgs.items[msgs_before..];
+        if (std.mem.indexOf(u8, tail, "\"role\":\"tool\"") == null and
+            std.mem.indexOf(u8, tail, "\"role\":\"assistant\"") == null)
+            session.msgs.shrinkRetainingCapacity(msgs_before);
     }
 
     // The prefix and the endpoint are one prompt's, and they are built from

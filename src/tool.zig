@@ -3181,10 +3181,20 @@ fn toolAst(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
 }
 
 /// The fewest bytes of literal text a pattern must carry for its replacement to
-/// be read against it. `=` and `(` are punctuation every replacement is full
-/// of, so a skeleton that short says nothing about whether the pattern can match
-/// its own output; `return` and `foo()` are the text the match is anchored on,
-/// so a replacement carrying one is a replacement the pattern can match again.
+/// be read against it without more evidence than the skeleton itself. `=`
+/// alone is punctuation every replacement is full of, so a one-byte skeleton
+/// says nothing about whether the pattern can match its own output; `()` and
+/// `return` and `foo()` are the text the match is anchored on, so a
+/// replacement carrying one is a replacement the pattern can match again.
+///
+/// A skeleton at or over this length needs no more: it is text the pattern is
+/// anchored on, and finding it in the replacement is the evidence. A shorter
+/// skeleton (2 bytes, `()` for a parenthesised pattern) is read with a
+/// second condition, in `astRewriteRefusal`: the replacement must also be
+/// the pattern with its metavariables still in place around that skeleton,
+/// which is what `($A)` -> `($A) == ($A)` does to its own output, one more
+/// comparison per run. Without the second condition the length gate alone
+/// let that shape through, and each duplicate run doubled the comparisons.
 ///
 /// Bytes, not characters, and the count is a byte count on purpose: the
 /// skeleton is a substring tested against the replacement, and every one of
@@ -3259,10 +3269,14 @@ fn continuesMetavarName(c: u8) bool {
 /// next run finds the first run's output and rewrites it again.
 ///
 /// The last is evidence, not a proof: a replacement that re-matches through a
-/// form the pattern's literal text does not spell is still applied, and a
-/// skeleton too short to anchor a match is not read against the replacement at
-/// all. The model reads the tree back on the next turn rather than taking the
-/// tool's word, which is what a rewrite has always asked of it.
+/// form the pattern's literal text does not spell is still applied. A short
+/// skeleton is read only with the pattern's own shape still standing in the
+/// replacement (a metavariable where the pattern had one, around the same
+/// literal text), because `=` alone in a replacement that renames a call
+/// re-matches nothing, while `($A)` rewritten to `($A) == ($A)` matches its
+/// own output on the next run and doubles it. The model reads the tree back
+/// on the next turn rather than taking the tool's word, which is what a
+/// rewrite has always asked of it.
 fn astRewriteRefusal(arena: std.mem.Allocator, pattern: []const u8, rewrite: []const u8) !?[]const u8 {
     if (std.mem.eql(u8, pattern, rewrite))
         return try arena.print("no change: rewrite is the pattern itself ({s})", .{rewrite});
@@ -3270,7 +3284,68 @@ fn astRewriteRefusal(arena: std.mem.Allocator, pattern: []const u8, rewrite: []c
         return try arena.print("error: the pattern {s} is metavariables alone, so it matches whatever its own rewrite produced and a second run of this rewrite would apply again; match on the literal text around the metavariable, or use `edit`", .{pattern});
     if (skeleton.len >= ast_skeleton_min and std.mem.indexOf(u8, rewrite, skeleton) != null)
         return try arena.print("error: rewriting {s} to {s} leaves the text the pattern is anchored on ({s}) in the output, so a second run of this rewrite would match the first one's own result and apply again; rewrite to text the pattern no longer matches, or use `edit`", .{ pattern, rewrite, skeleton });
+    // Below the length gate the skeleton alone is too little evidence, so
+    // the shape has to stand too: the replacement keeps a metavariable
+    // where the pattern had one. `($A)` -> `($A) == ($A)` does (twice),
+    // and a second run matches each side again. A rename whose skeleton
+    // is short (`$A = $B` -> `$A += $B`, skeleton `=`) keeps its
+    // metavariables but cannot match its own output, because `+=` is not
+    // the `=` the pattern anchors on as a whole assignment; the skeleton
+    // substring test plus the metavariable test would refuse it, so the
+    // short-skeleton read is only the skeleton in place, metavariables
+    // and all, which `+=` breaks. See `rewriteKeepsPatternShape`.
+    if (skeleton.len < ast_skeleton_min and
+        try rewriteKeepsPatternShape(arena, pattern, rewrite))
+        return try arena.print("error: rewriting {s} to {s} leaves the pattern {s} standing in its own output, so a second run of this rewrite would match the first one's own result and apply again; rewrite to text the pattern no longer matches, or use `edit`", .{ pattern, rewrite, pattern });
     return null;
+}
+
+/// Whether `rewrite` still carries `pattern`'s shape: every literal byte of
+/// the pattern, in order, with a `$name` where the pattern had one. That is
+/// the short-skeleton evidence `astRewriteRefusal` adds to the substring
+/// test: `($A)` survives in `($A) == ($A)` (twice), while `$A = $B` does not
+/// survive in `$A += $B`, because the `+` stands where the pattern's `=`
+/// stood. A pattern whose literal text is empty was refused earlier, so
+/// there is always a literal byte to anchor the walk on.
+fn rewriteKeepsPatternShape(arena: std.mem.Allocator, pattern: []const u8, rewrite: []const u8) !bool {
+    _ = arena;
+    var ri: usize = 0;
+    var pi: usize = 0;
+    // `anchored` is set just after a metavariable match: the next literal
+    // run must start where the replacement's next byte is, so `$A = $B`
+    // does not stand in `$A += $B` (the `+` is there instead of the run's
+    // first byte). Before the first metavariable a run may be preceded by
+    // the replacement's own leading text, which is how a wrapper rewrite
+    // still carries the pattern it wraps.
+    var anchored = false;
+    while (pi < pattern.len) {
+        if (pattern[pi] == '$' and pi + 1 < pattern.len and startsMetavarName(pattern[pi + 1])) {
+            if (!anchored) {
+                while (ri < rewrite.len and rewrite[ri] != '$') ri += 1;
+            }
+            if (ri >= rewrite.len or rewrite[ri] != '$') return false;
+            ri += 1;
+            if (ri >= rewrite.len or !startsMetavarName(rewrite[ri])) return false;
+            while (ri < rewrite.len and continuesMetavarName(rewrite[ri])) ri += 1;
+            pi += 1;
+            while (pi < pattern.len and continuesMetavarName(pattern[pi])) pi += 1;
+            anchored = true;
+            continue;
+        }
+        // A literal run: every byte of it, contiguous, in order.
+        const run_start = pi;
+        while (pi < pattern.len and !(pattern[pi] == '$' and pi + 1 < pattern.len and startsMetavarName(pattern[pi + 1]))) pi += 1;
+        const run = pattern[run_start..pi];
+        if (anchored) {
+            if (ri + run.len > rewrite.len or !std.mem.eql(u8, rewrite[ri .. ri + run.len], run)) return false;
+            ri += run.len;
+        } else {
+            const at = std.mem.indexOf(u8, rewrite[ri..], run) orelse return false;
+            ri += at + run.len;
+        }
+        anchored = false;
+    }
+    return true;
 }
 
 /// Bytes read from a child pipe per operation. Both pipes are drained in one
@@ -7227,9 +7302,15 @@ test "an ast rewrite whose output still matches its pattern is refused" {
         "error: the pattern $A is metavariables alone, so it matches whatever its own rewrite produced and a second run of this rewrite would apply again; match on the literal text around the metavariable, or use `edit`",
         (try astRewriteRefusal(arena, "$A", "[$A]")).?,
     );
-    // A skeleton too short to anchor a match says nothing about whether the
-    // replacement re-matches, so it is not read against it.
-    try std.testing.expect((try astRewriteRefusal(arena, "($A)", "($A) == ($A)")) == null);
+    // A skeleton too short to anchor a match on its own is read with the
+    // pattern's shape: `($A)` standing in `($A) == ($A)` matches its own
+    // output and doubles it per run, so it is refused now. A short skeleton
+    // whose shape does not stand -- `$A = $B` to `$A += $B`, skeleton `=` --
+    // cannot match its own output and stays allowed.
+    try std.testing.expect((try astRewriteRefusal(arena, "($A)", "($A) == ($A)")) != null);
+    try std.testing.expect((try astRewriteRefusal(arena, "($A)", "($A) + ($A)")) != null);
+    try std.testing.expect((try astRewriteRefusal(arena, "$A = $B", "$A += $B")) == null);
+    try std.testing.expect((try astRewriteRefusal(arena, "($A)", "[$A]")) == null);
     // Punctuation the language spelled, rather than the start of a
     // metavariable, is literal text and is kept; a `$` with a name after it is
     // a metavariable, and is the one that leaves nothing behind.
@@ -7341,6 +7422,10 @@ fn fuzzAstRewrite(_: void, smith: *std.testing.Smith) !void {
         if (skeleton) |literal| {
             if (literal.len >= ast_skeleton_min) {
                 try std.testing.expect(std.mem.indexOf(u8, rewrite, literal) == null);
+            } else if (std.mem.indexOf(u8, rewrite, literal) != null) {
+                // Below the gate, an applied rewrite does not keep the
+                // pattern's shape standing in its output.
+                try std.testing.expect(!(try rewriteKeepsPatternShape(arena, pattern, rewrite)));
             }
         }
     }
