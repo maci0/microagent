@@ -1572,6 +1572,8 @@ fn applyLoadedConfig(
         // byte in one ends that line and everything after it is a request line of
         // the caller's own making. The key is held to the same rule above.
         if (std.Uri.parse(opts.base_url)) |_| {} else |_| return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
+        if (!net.hasUsableHost(opts.base_url))
+            return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
         if (net.hasHeaderControlBytes(opts.base_url))
             return configErrorHint(io, base_url_hint, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url.source});
         if (!net.urlCarriesKey(opts.base_url))

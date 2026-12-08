@@ -1192,6 +1192,22 @@ pub fn hasIpLiteralHost(url: []const u8) bool {
     return host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']';
 }
 
+/// Whether a url has a host this client will actually request, and contains
+/// no space. `std.Uri.parse` accepts `https:///v1` (host absent) and a space
+/// in the path; both pass the scheme/loopback checks above — https carries
+/// the key unconditionally — and then fail mid-run (`UriMissingHost`,
+/// `InvalidHostName`, or a request line the server reads as bad syntax)
+/// instead of the config refusal a typo is promised. A space likewise splits
+/// the request line the client writes from the parsed path.
+pub fn hasUsableHost(url: []const u8) bool {
+    if (std.mem.indexOfScalar(u8, url, ' ') != null) return false;
+    const uri = std.Uri.parse(url) catch return false;
+    const host_comp = uri.host orelse return false;
+    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const host = host_comp.toRaw(&host_buf) catch return false;
+    return host.len != 0;
+}
+
 /// Whether a host names this machine and no other.
 ///
 /// The subdomain check is a label boundary, not a byte suffix: a byte above
