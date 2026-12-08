@@ -16,6 +16,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Added
 
+- Fuzz harnesses, through `std.testing.fuzz`, for two untrusted-input paths
+  that had none: an MCP `tools/call` result's `structuredContent` beside its
+  `content` blocks, held to the tool-output cap on a codepoint boundary and
+  to its uncut payload read back as the value the server wrote; and the
+  trim every environment value and flag value passes through, held to
+  keeping its interior bytes and to taking nothing a second pass would.
+  Both run their corpus on every `zig build test`.
 - Session log records now carry the `turn`, `http_status` and `attempts`
   fields and the turn's `tool_calls` (name, outcome, elapsed milliseconds)
   that the 0.34.0 entry announced, plus a `turn` on failure records, so a

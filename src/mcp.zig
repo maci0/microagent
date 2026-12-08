@@ -3318,6 +3318,94 @@ fn fuzzFrame(_: void, smith: *std.testing.Smith) !void {
     }
 }
 
+/// The structured half of a `tools/call` result: `structuredContent` beside
+/// a `content` block, with `isError` set, so one seed reaches every arm of
+/// `resultText` (the capped-JSON path, the text path that prefixes it, and
+/// the `null`/`{}`/absent spellings of `content` that fall through to it).
+/// `fuzzFrame` carries unparseable bytes only as text, and the unit tests
+/// pin this path at three hand-written sizes; no harness reaches it at the
+/// sizes and shapes a server chooses. `std.testing.fuzz` runs this corpus on
+/// every `zig build test`, and through the fuzzer's mutations when the test
+/// binary is built in fuzz mode.
+const structured_corpus = [_][]const u8{
+    "{\"structuredContent\":{\"n\":1}}",
+    "{\"structuredContent\":null}",
+    "{\"structuredContent\":[1,2,3]}",
+    "{\"structuredContent\":\"plain\"}",
+    "{\"structuredContent\":{\"s\":\"text\"},\"isError\":true}",
+    "{\"content\":null,\"structuredContent\":{\"n\":1}}",
+    "{\"content\":[],\"structuredContent\":{\"n\":1}}",
+    "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"structuredContent\":{\"n\":1}}",
+    "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}",
+    "{\"content\":[{\"type\":\"image\",\"data\":\"x\"}],\"structuredContent\":{\"n\":1}}",
+    "{\"structuredContent\":{\"nested\":{\"deep\":[true,null,1.5]}}}",
+    "{\"structuredContent\":{}}",
+    "\"just a string\"",
+    "[]",
+    "{}",
+    "null",
+};
+
+test "a fuzzed structured result stays inside the cap and out of the terminal, whole when uncut" {
+    try std.testing.fuzz({}, fuzzStructuredResult, .{ .corpus = &structured_corpus });
+}
+
+fn fuzzStructuredResult(_: void, smith: *std.testing.Smith) !void {
+    var raw: [16 * 1024]u8 = undefined;
+    const bytes: []const u8 = if (smith.in) |seed| seed else raw[0..smith.slice(&raw)];
+
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // Bytes that are not JSON are carried as the `structuredContent` text of
+    // a result frame, so the capped-JSON path sees the same shapes.
+    var server: Server = .{ .name = "srv", .run_arena = arena, .transport = undefined, .tools = &.{} };
+    const parsed = server.parseFrame(arena, bytes) catch |err| blk: {
+        if (err == error.FrameTooDeep) return;
+        var jb = chat.JsonBuf.init(arena);
+        const w = jb.writer();
+        try w.writeAll("{\"structuredContent\":");
+        try chat.writeJsonString(w, bytes);
+        try w.writeAll("}");
+        break :blk try server.parseFrame(arena, jb.items());
+    };
+
+    const text = try resultText(arena, "srv", parsed);
+    try std.testing.expect(text.len <= tool_mod.max_tool_output);
+    // A cut on a codepoint boundary, like every other tool result: what the
+    // model is handed is text, not half a character of the server's.
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+
+    const marker = "... [tool output truncated at ";
+    if (std.mem.indexOf(u8, text, marker)) |at| {
+        const rest = text[at + marker.len ..];
+        const of_at = std.mem.indexOf(u8, rest, " of ") orelse return error.TestUnexpectedResult;
+        const cap_at = std.fmt.parseInt(u64, rest[0..of_at], 10) catch return error.TestUnexpectedResult;
+        const after = rest[of_at + " of ".len ..];
+        const bytes_at = std.mem.indexOfScalar(u8, after, ' ') orelse return error.TestUnexpectedResult;
+        const total = std.fmt.parseInt(u64, after[0..bytes_at], 10) catch return error.TestUnexpectedResult;
+        try std.testing.expectEqual(tool_mod.max_tool_output, cap_at);
+        try std.testing.expect(total > cap_at);
+        try std.testing.expect(std.mem.endsWith(u8, text, "bytes]"));
+        return;
+    }
+
+    // Uncut, the structured payload is the value the server wrote, read back
+    // as JSON with the same members: a stringify that lost or invented a
+    // member is a result the model reads as the server's when it is not.
+    if (parsed != .object) return;
+    if (parsed.object.get("content") != null) return;
+    if (parsed.object.get("isError")) |flag| {
+        if (flag == .bool and flag.bool) return;
+    }
+    const value = parsed.object.get("structuredContent") orelse return;
+    const round = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch return error.TestUnexpectedResult;
+    const want_text = try std.json.Stringify.valueAlloc(arena, value, .{});
+    try std.testing.expectEqualStrings(want_text, text);
+    _ = round;
+}
+
 /// A result frame carrying `bytes` as its text, escaped as JSON. A piece of
 /// text of any shape then reaches the reader that builds the tool result.
 fn carriedFrame(arena: std.mem.Allocator, bytes: []const u8) ![]const u8 {

@@ -128,6 +128,57 @@ test "every variable is trimmed of the whitespace a copy carries, and only at it
     try std.testing.expectEqualStrings("/home/me", trimEnvValue(" /home/me\n"));
 }
 
+// Every variable and flag value goes through this trim before it can reach a
+// header, a url or a default path, and the values it sees are the ones a copy
+// out of a page carries: Unicode spaces wrapped around ASCII ones, at either
+// end, over a key nobody can see on screen. The hand-written cases pin the
+// spellings; this is the same property at the fuzzer's shapes. `std.testing.fuzz`
+// runs this corpus on every `zig build test`, and through the fuzzer's
+// mutations when the test binary is built in fuzz mode.
+const trim_corpus = [_][]const u8{
+    "",
+    " ",
+    "\u{00a0}",
+    "\u{3000}sk-x\u{3000}",
+    " \u{00a0}sk-x\u{2028}",
+    "\u{202f}\t sk-x \n\u{205f}",
+    "sk-a key",
+    "sk-a\u{00a0}key",
+    "\u{00a0} \u{3000}",
+    "\x00sk-x\x00",
+    "/tmp/a\xa0",
+    "\xc2",
+    "\xe3\x80",
+    "https://api.example.test/v1\u{00a0}",
+};
+
+test "a fuzzed trimmed value keeps its interior and loses only its ends" {
+    try std.testing.fuzz({}, fuzzTrimEnvValue, .{ .corpus = &trim_corpus });
+}
+
+fn fuzzTrimEnvValue(_: void, smith: *std.testing.Smith) !void {
+    var scratch: [1024]u8 = undefined;
+    const value: []const u8 = if (smith.in) |seed| seed else scratch[0..smith.slice(&scratch)];
+
+    const trimmed = trimEnvValue(value);
+
+    // One trim is the whole trim: a second pass takes nothing more, whichever
+    // set the first pass left for last. A value still carrying a space at an
+    // end reads as a value on screen and is not one.
+    try std.testing.expectEqualStrings(trimmed, trimEnvValue(trimmed));
+    // Interior bytes survive exactly: the trimmed value is the input with a
+    // prefix and a suffix removed, and every byte between them is the input's.
+    if (trimmed.len != 0) {
+        const at = std.mem.indexOf(u8, value, trimmed) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(trimmed, value[at .. at + trimmed.len]);
+        for (unicode_spaces) |space| {
+            try std.testing.expect(!std.mem.startsWith(u8, trimmed, space));
+            try std.testing.expect(!std.mem.endsWith(u8, trimmed, space));
+        }
+        try std.testing.expectEqual(trimmed.len, std.mem.trim(u8, trimmed, env_surrounding).len);
+    }
+}
+
 /// The default `User-Agent`; provider requests can override it in config headers.
 ///
 /// There are three HTTP surfaces here -- the provider completions call, a
