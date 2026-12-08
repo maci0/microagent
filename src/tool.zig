@@ -1378,7 +1378,31 @@ fn componentIsCredential(name: []const u8) bool {
 /// "$f"`) is not caught here. Catching that needs a shell parser, and the
 /// guarantee that matters most, that the run's own key never reaches a child's
 /// environment, is structural rather than textual.
-fn credentialInCommand(command: []const u8) ?[]const u8 {
+fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u8 {
+    if (credentialWordIn(command)) |word| return word;
+    // A credential name split by shell quoting or an escape is the same word
+    // the shell opens: `.e''nv`, `.e\"nv` and `.e\nv` all name `.env`, and
+    // every quote character is a separator above, so each fragment arrived
+    // alone and none of them was a credential. The deny walk reads its words
+    // the same way (`equalsUnquoted`), so the two checks read one command
+    // alike. Deleting the three characters the shell joins away and walking
+    // the result again catches the joined spelling; the word named is the
+    // joined one, in the arena the caller hands in. Nothing else is
+    // unescaped, and a command with none of the three walks exactly as it did.
+    if (std.mem.indexOfAny(u8, command, "'\"\\") == null) return null;
+    const joined = arena.alloc(u8, command.len) catch return null;
+    var kept: usize = 0;
+    for (command) |c| {
+        if (c == '\'' or c == '"' or c == '\\') continue;
+        joined[kept] = c;
+        kept += 1;
+    }
+    return credentialWordIn(joined[0..kept]);
+}
+
+/// The first word of `command` naming a credentials file, or null. The word
+/// is a slice of `command`.
+fn credentialWordIn(command: []const u8) ?[]const u8 {
     var words = std.mem.tokenizeAny(u8, command, credential_word_separators);
     while (words.next()) |word| {
         // The dot test is the one that has to run, so it runs on `word` rather
@@ -1642,7 +1666,7 @@ fn toolBash(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_
     // `git show HEAD -- .env` both come back whole, and a tool result is
     // re-sent to the provider on every later turn. So the same name check runs
     // over the command's own words.
-    if (credentialInCommand(command)) |path| return credentialRefusal(arena, .bash, path, false);
+    if (credentialInCommand(arena, command)) |path| return credentialRefusal(arena, .bash, path, false);
     if (deniedInCommand(command, deny_commands)) |denied| {
         return arena.print("refused: command contains '{s}', which is denied by configuration", .{denied});
     }
@@ -4550,9 +4574,9 @@ test "a glob that cannot reach a credential is not refused for its length alone"
     try std.testing.expect(globsIntersect("?d_rsa", "id_rsa"));
     // Through the walk the model hits: a three-character glob cannot name
     // a four-character `.env`, and a plain `?` word is not a credential.
-    try std.testing.expect(credentialInCommand("cat ???") == null);
-    try std.testing.expect(credentialInCommand("ls ?.zig") == null);
-    try std.testing.expectEqualStrings("????.env", credentialInCommand("cat ????.env").?);
+    try std.testing.expect(credentialInCommand(std.testing.allocator, "cat ???") == null);
+    try std.testing.expect(credentialInCommand(std.testing.allocator, "ls ?.zig") == null);
+    try std.testing.expectEqualStrings("????.env", credentialInCommand(std.testing.allocator, "cat ????.env").?);
 }
 
 test "a read count that is no number reads the file rather than nothing" {
@@ -5046,10 +5070,10 @@ test "the two procfs files that carry this run's own credentials are refused" {
 }
 
 test "bash refuses a command reading this run's own process environment" {
-    try std.testing.expectEqualStrings("/proc/self/environ", credentialInCommand("cat /proc/self/environ").?);
-    try std.testing.expectEqualStrings("/proc/self/cmdline", credentialInCommand("strings /proc/self/cmdline").?);
-    try std.testing.expectEqualStrings("/proc/1/environ", credentialInCommand("head -c 4096 /proc/1/environ").?);
-    try std.testing.expect(credentialInCommand("cat /proc/cpuinfo") == null);
+    try std.testing.expectEqualStrings("/proc/self/environ", credentialInCommand(std.testing.allocator, "cat /proc/self/environ").?);
+    try std.testing.expectEqualStrings("/proc/self/cmdline", credentialInCommand(std.testing.allocator, "strings /proc/self/cmdline").?);
+    try std.testing.expectEqualStrings("/proc/1/environ", credentialInCommand(std.testing.allocator, "head -c 4096 /proc/1/environ").?);
+    try std.testing.expect(credentialInCommand(std.testing.allocator, "cat /proc/cpuinfo") == null);
 }
 
 // The bytes a tool's path and command arguments carry are the model's, and the
@@ -5189,9 +5213,12 @@ fn fuzzCredentialPath(_: void, smith: *std.testing.Smith) !void {
 
     // The same bytes read as a `bash` command. The word a refusal names is
     // one the tokenizer produced, and it is the first such word, so the file
-    // the model is told about is the one the command asks for first.
-    if (credentialInCommand(text)) |word| {
-        try std.testing.expect(isCredentialPath(word));
+    // the model is told about is the one the command asks for first. A word
+    // the joined pass named is one the tokenizer produced from the text with
+    // the shell's quote characters read out of it, which is the word the
+    // shell opens.
+    if (credentialInCommand(arena, text)) |word| {
+        try std.testing.expect(isCredentialPath(word) or wordGlobsCredential(word) or isProcfsCredential(word));
         const leaf = std.fs.path.basename(word);
         try std.testing.expect(std.mem.indexOfScalar(u8, word, path_sep[0]) != null or std.mem.indexOfScalar(u8, leaf, '.') != null);
         var words = std.mem.tokenizeAny(u8, text, credential_word_separators);
@@ -5654,6 +5681,44 @@ test "a search returns no credentials file `read` would refuse" {
     const refused = try toolSearch(io, arena, direct, null, null);
     try std.testing.expect(std.mem.startsWith(u8, refused, "refused: "));
     try std.testing.expect(std.mem.indexOf(u8, refused, "MARKER") == null);
+}
+
+// The model's own `glob` is placed before the exclusion set because a later
+// `--glob` is the one ripgrep applies where two match, which is the claim the
+// exclusions stand on. A glob that names the credential pattern itself is the
+// shape that claim has to survive: a well-formed call asking to search the
+// credentials files by name, with no other field bent.
+test "a search glob naming a credentials file does not re-include it" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "src");
+    const secret_name = "." ++ "env";
+    try tmp.dir.writeFile(io, .{ .sub_path = secret_name, .data = "MARKER=dotenv\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/main.zig", .data = "MARKER=source\n" });
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+
+    for ([_][]const u8{ "*.env", ".env", "**/.env", "!.env" }) |glob| {
+        var args: std.json.ObjectMap = .empty;
+        try args.put(arena, "pattern", .{ .string = "MARKER" });
+        try args.put(arena, "path", .{ .string = root });
+        try args.put(arena, "glob", .{ .string = glob });
+        const out = try toolSearch(io, arena, args, null, null);
+        try skipWithoutDelegatedProgram(out);
+        if (std.mem.indexOf(u8, out, "MARKER=dotenv") != null) {
+            std.debug.print("search glob '{s}' leaked a credentials file\n", .{glob});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "tool output truncation keeps whole lines" {
@@ -7872,11 +7937,27 @@ test "bash refuses a command naming a credentials file" {
         "head -n 1 .e*",
         "cat deploy/production.*",
         "cat server.*pem",
+        // A credential name split by shell quoting or an escape is still the
+        // name the shell opens: the quote characters are separators to the
+        // walk above, so `.e''nv` arrives as `.e` and `nv` and neither piece
+        // is a credential, while the shell joins them back into `.env`.
+        "cat .e''nv",
+        "cat '.e'nv",
+        "cat ~/.ssh/id_ed''25519",
+        "cp .e''nv /tmp/x",
     };
     for (refused) |command| {
         const out = try dispatch(arena, "bash", try arena.print("{{\"command\":\"{s}\"}}", .{command}));
         try std.testing.expect(std.mem.startsWith(u8, out, "refused:"));
     }
+
+    // The double-quoted and escaped spellings are asked of the walk directly:
+    // the JSON the loop above builds by hand cannot carry a bare quote, and
+    // its `\n` is a newline to the JSON parser rather than an escape to the
+    // shell.
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .e\"\"nv").?);
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .e\"n\"v").?);
+    try std.testing.expectEqualStrings(".env", credentialInCommand(arena, "cat .e\\nv").?);
 
     // The narrowness is the point: a bare word that happens to be in the
     // credential names table is an ordinary argument to a search, and refusing
@@ -7895,7 +7976,7 @@ test "bash refuses a command naming a credentials file" {
         "cat docs/*.md",
     };
     for (allowed) |command| {
-        try std.testing.expectEqual(@as(?[]const u8, null), credentialInCommand(command));
+        try std.testing.expectEqual(@as(?[]const u8, null), credentialInCommand(arena, command));
     }
 }
 
@@ -8142,13 +8223,27 @@ fn fuzzDenyList(_: void, smith: *std.testing.Smith) !void {
     // The credential check is the same split over the same separators, so what
     // it names is a word of the command that spells a credential path and
     // nothing else. A word it invented would refuse a command that never read
-    // a key.
-    if (credentialInCommand(command)) |word| {
-        try std.testing.expect(isCredentialPath(word));
-        var found = false;
-        var words = std.mem.tokenizeAny(u8, command, credential_word_separators);
-        while (words.next()) |w| {
-            if (std.mem.eql(u8, w, word)) found = true;
+    // a key. The joined pass names a word of the command with the shell's
+    // quote characters read out of it, which is the word the shell opens, so
+    // the search for the named word runs over that reading too.
+    var join_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer join_state.deinit();
+    const join_arena = join_state.allocator();
+    if (credentialInCommand(join_arena, command)) |word| {
+        try std.testing.expect(isCredentialPath(word) or wordGlobsCredential(word) or isProcfsCredential(word));
+        var found = std.mem.eql(u8, word, credentialWordIn(command) orelse "");
+        if (!found) {
+            const joined = try join_arena.alloc(u8, command.len);
+            var kept: usize = 0;
+            for (command) |c| {
+                if (c == '\'' or c == '"' or c == '\\') continue;
+                joined[kept] = c;
+                kept += 1;
+            }
+            var words = std.mem.tokenizeAny(u8, joined[0..kept], credential_word_separators);
+            while (words.next()) |w| {
+                if (std.mem.eql(u8, w, word)) found = true;
+            }
         }
         try std.testing.expect(found);
     }
