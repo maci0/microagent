@@ -756,8 +756,9 @@ variable from the run's environment; the credential variables a run removes from
 ([tool environment](#tool-environment)) are the exception, and a server that needs one must be
 given it in `env`.
 
-The server inherits stderr, bypassing diagnostic escaping and output caps; terminal escape
-sequences can repaint the terminal. A call carries the tool name and model arguments, not the
+The server's stderr is piped and drained through terminal escaping;
+its volume is uncapped, so a server that logs without bound can fill the
+terminal, but its bytes cannot repaint it. A call carries the tool name and model arguments, not the
 conversation.
 
 Server and tool names may hold only letters, digits, dash and underscore, and a name holding
@@ -969,7 +970,8 @@ and `write` and `edit` refuse to replace one. The name is checked twice, on the 
 and on the path a symlink resolves to, so a link committed under an ordinary name does not leak the
 file it points at. The two `/proc` files that report a process's own environment and argument
 vector are refused by name as well, since `read /proc/self/environ` returned the run's own key
-under a path no name table could have caught. A run also removes its own keys from every
+under a path no name table could have caught; doubled separators and `.`
+components are refused like the plain spelling. A run also removes its own keys from every
 tool subprocess's environment, so `bash: env` has none to print
 ([tool environment](#tool-environment)). What remains open is the name rule itself: a credential
 the tables do not recognize, and a path a command assembles at run time, are still read. See
