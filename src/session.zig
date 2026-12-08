@@ -827,8 +827,7 @@ pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
     // its bottom against a reading at its top), so it is widened first and
     // the largest duration answers both ends: the reading that keeps both
     // builds agreeing.
-    const delta = @as(i128, now) - @as(i128, since);
-    return std.math.cast(u64, @divTrunc(delta, std.time.ns_per_ms)) orelse std.math.maxInt(u64);
+    return net.gapMs(@as(i128, now) - @as(i128, since));
 }
 
 /// Whether `session` was opened from a chosen instant (`openAt`), so its
@@ -1230,6 +1229,13 @@ test "model time is the gap on the clock it was stamped from, and never negative
     // in both build modes; the cast it replaces trapped a checked build
     // and wrapped a release one to a near-zero elapsed.
     try std.testing.expectEqual(std.math.maxInt(u64), elapsedMs(io, .real, std.math.minInt(i96)));
+
+    // The widened gap the test-side readings take: opposite ends of `i96`
+    // saturate instead of overflowing the subtraction, and a negative gap
+    // is zero rather than a wrapped count.
+    try std.testing.expectEqual(@as(u64, 0), net.gapMs(-1));
+    try std.testing.expectEqual(@as(u64, 1), net.gapMs(std.time.ns_per_ms));
+    try std.testing.expectEqual(std.math.maxInt(u64), net.gapMs(@as(i128, std.math.maxInt(i96)) - @as(i128, std.math.minInt(i96))));
 }
 
 // A run that starts twice, or two runs that start together, can read the same
@@ -1649,7 +1655,7 @@ test "the session store keeps the most recent logs and drops the rest" {
     // than it removed, is the failure this count is read for.
     try std.testing.expectEqual(@as(usize, 25), pruneSessions(io, arena, dir_path, test_now_ns));
 
-    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, dir_path));
     try store.tmp.dir.access(io, "notes.jsonl", .{});
     try store.tmp.dir.access(io, "1-.jsonl", .{});
     // The survivors are the newest, so a monitor still sees the current run.
@@ -1691,7 +1697,7 @@ test "a run's own log is counted by the retention window, not left past it" {
 
     // The window, with the log this run opened among them: not the window plus
     // one, and not the window minus one either.
-    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, dir_path));
 }
 
 // A record's `cwd` is the directory the run worked in, which on most machines
@@ -1716,14 +1722,14 @@ test "the session store drops a log the age window has passed" {
         const name = try arena.print("{d}.jsonl", .{now_ns - @as(i128, @intCast(age * day_ns))});
         try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
     }
-    try std.testing.expectEqual(@as(usize, 3), try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(@as(usize, 3), try countSessionLogs(io, dir_path));
 
     // The age window took one log, and the report says one.
     try std.testing.expectEqual(@as(usize, 1), pruneSessions(io, arena, dir_path, now_ns));
 
     // The count was never the thing at issue: the store held three logs against
     // a limit of two hundred, and the one that went is the one past the age.
-    try std.testing.expectEqual(@as(usize, 2), try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(@as(usize, 2), try countSessionLogs(io, dir_path));
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, try arena.print("{d}.jsonl", .{now_ns - @as(i128, @intCast(ages[0] * day_ns))}), .{}));
     try store.tmp.dir.access(io, try arena.print("{d}.jsonl", .{now_ns - @as(i128, @intCast(ages[2] * day_ns))}), .{});
 }
@@ -1769,7 +1775,7 @@ test "a store named relative to the working directory is pruned where it is" {
     // path the operator's `session_dir` can be written as.
     try std.testing.expectEqual(@as(usize, 1), pruneSessions(io, arena, relative, test_now_ns));
 
-    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, arena, relative));
+    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, relative));
 }
 
 // The mode a log and the directory holding it are created with. What a mode
@@ -1903,11 +1909,11 @@ test "the session store prunes by stamp, not by the bytes of the name" {
     }
     const rerun = createSessionLog(io, arena, dir_path, 3) orelse return error.TestUnexpectedResult;
     rerun.close(io);
-    try std.testing.expectEqual(max_session_logs + 1, try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(max_session_logs + 1, try countSessionLogs(io, dir_path));
 
     try std.testing.expectEqual(@as(usize, 1), pruneSessions(io, arena, dir_path, test_now_ns));
 
-    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, dir_path));
     // The first of the pair is what goes; the run behind it is still the one a
     // monitor would read if it were the pair's last run.
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "3.jsonl", .{}));
@@ -1977,7 +1983,7 @@ test "a log named from a clock before 1970 is still one the pruner counts" {
     // window takes, and what is left is the limit rather than the limit plus
     // a log nothing was counting.
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "0.jsonl", .{}));
-    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, dir_path));
 }
 
 test "the session store prunes the logs a re-run wrote beside the first" {
@@ -1996,13 +2002,13 @@ test "the session store prunes the logs a re-run wrote beside the first" {
         const beside = createSessionLog(io, arena, dir_path, @intCast(i + 1)) orelse return error.TestUnexpectedResult;
         beside.close(io);
     }
-    try std.testing.expectEqual(max_session_logs * 2, try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(max_session_logs * 2, try countSessionLogs(io, dir_path));
 
     // A window of this width takes one of each pair, and the report counts
     // only the logs it removed: the `1` stamp twice, the rest once.
     try std.testing.expectEqual(@as(usize, max_session_logs), pruneSessions(io, arena, dir_path, test_now_ns));
 
-    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, dir_path));
     // The oldest stamp is gone entirely, the newest is still there in both of
     // its names, so the monitor reading the store still sees this run.
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "1.jsonl", .{}));
@@ -2017,10 +2023,10 @@ test "the session store prunes the logs a re-run wrote beside the first" {
 /// prunes by, so the count a test asserts is the count the pruner sees. The
 /// store may be named absolute, or relative to the working directory, which
 /// `open` accepts and an absolute path alone would not exercise.
-fn countSessionLogs(io: Io, arena: std.mem.Allocator, session_dir: []const u8) !usize {
+fn countSessionLogs(io: Io, session_dir: []const u8) !usize {
     var dir = try std.Io.Dir.openDir(std.Io.Dir.cwd(), io, session_dir, .{ .iterate = true });
     defer dir.close(io);
-    return countLogsIn(dir, io, arena);
+    return countLogsIn(dir, io);
 }
 
 /// The clock the store tests prune against. The tests write stamps of a few
@@ -2029,8 +2035,7 @@ fn countSessionLogs(io: Io, arena: std.mem.Allocator, session_dir: []const u8) !
 /// stays the thing each of those tests is about. The age window has its own.
 const test_now_ns: i128 = @as(i128, max_session_logs + 1) * std.time.ns_per_s;
 
-fn countLogsIn(dir: Io.Dir, io: Io, arena: std.mem.Allocator) !usize {
-    _ = arena;
+fn countLogsIn(dir: Io.Dir, io: Io) !usize {
     var it = dir.iterate();
     var n: usize = 0;
     while (try it.next(io)) |entry| {
@@ -2066,7 +2071,7 @@ test "a log in a subdirectory is left alone by the top-level pruner" {
     try store.tmp.dir.access(io, "0archive/1.jsonl", .{});
     try store.tmp.dir.access(io, "1.jsonl", .{});
     try store.tmp.dir.access(io, try arena.print("{d}.jsonl", .{total - 1}), .{});
-    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(max_session_logs, try countSessionLogs(io, dir_path));
 }
 
 // A store that cannot be opened is a store that is not pruned, and nothing
@@ -2404,12 +2409,12 @@ test "a jumped-forward clock prunes at most the age cap in one pass" {
         const name = try arena.print("{d}.jsonl", .{31 * day_ns + @as(u128, @intCast(i)) * day_ns});
         try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
     }
-    try std.testing.expectEqual(@as(usize, 30), try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(@as(usize, 30), try countSessionLogs(io, dir_path));
     // The jumped reading (a year on) expires all 30 by age; one pass takes 10.
     const jumped_now: i128 = @intCast(400 * day_ns + 31 * day_ns);
     try std.testing.expectEqual(@as(usize, max_age_prune_per_pass), pruneSessions(io, arena, dir_path, jumped_now));
-    try std.testing.expectEqual(@as(usize, 30 - max_age_prune_per_pass), try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(@as(usize, 30 - max_age_prune_per_pass), try countSessionLogs(io, dir_path));
     // The next pass continues: another capful, oldest first.
     try std.testing.expectEqual(@as(usize, max_age_prune_per_pass), pruneSessions(io, arena, dir_path, jumped_now));
-    try std.testing.expectEqual(@as(usize, 30 - 2 * max_age_prune_per_pass), try countSessionLogs(io, arena, dir_path));
+    try std.testing.expectEqual(@as(usize, 30 - 2 * max_age_prune_per_pass), try countSessionLogs(io, dir_path));
 }

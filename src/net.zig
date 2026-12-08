@@ -681,6 +681,7 @@ pub fn resolveSymlinkTarget(
 /// caller decides whether the write still stands.
 pub fn syncDir(dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    std.debug.assert(sub_path.len != 0);
     const parent = std.fs.path.dirname(sub_path) orelse ".";
     const flags: std.posix.O = switch (builtin.target.os.tag) {
         .linux => .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .DIRECTORY = true },
@@ -1257,6 +1258,17 @@ fn isIpv4Loopback(host: []const u8) bool {
 /// here rather than at each call site.
 pub fn durationMs(ms: u64) Io.Timeout {
     return .{ .duration = .{ .raw = .{ .nanoseconds = ms *| std.time.ns_per_ms }, .clock = .awake } };
+}
+
+/// Milliseconds in `delta` nanoseconds, truncating toward zero and saturating
+/// at the ends of a `u64`. The one spelling for a clock gap: a bare
+/// `@divTrunc(now - since, ns_per_ms)` overflows `i96` when the stamps are at
+/// opposite ends of its range, and a bare `@intCast` of the quotient traps a
+/// checked build where the gap exceeds a `u64` of milliseconds. A negative
+/// gap is zero, the same clamp `session.elapsedMs` applies.
+pub fn gapMs(delta: i128) u64 {
+    if (delta <= 0) return 0;
+    return std.math.cast(u64, @divTrunc(delta, std.time.ns_per_ms)) orelse std.math.maxInt(u64);
 }
 
 /// Runs `operation(args)` as a task raced against the clock, and returns its

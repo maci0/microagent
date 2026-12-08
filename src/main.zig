@@ -4489,11 +4489,14 @@ fn runTurn(
     var request_opts = opts;
     var request_prefix = prefix;
     if (opts.context_window) |window| {
-        // A provider's tokenizer and chat template are unavailable locally.
-        const bytes_per_token = 3;
+        // A provider's tokenizer and chat template are unavailable locally,
+        // so bytes are priced at the same rate the spend ceiling prices a
+        // silent provider (`Usage.bytes_per_est_token`): one rate, so the
+        // two estimates cannot drift apart.
+        const bytes_per_token = chat_mod.Usage.bytes_per_est_token;
         const framing_bytes = prefix.len + body_close.len + if (cacheTtl(ep.refused.apply(opts)) != null) cached_system_extra else 0;
         const reserved = @min(opts.max_tokens, window / 2);
-        const message_budget = (@as(usize, window - reserved) *| bytes_per_token) -| framing_bytes;
+        const message_budget = (@as(usize, window - reserved) *| @as(usize, @intCast(bytes_per_token))) -| framing_bytes;
         if (message_budget < conversation_mod.conversation_soft_limit and msgs.items.len > message_budget) {
             // The floor is this turn's alone, unlike the 400 KB pass's, which
             // `run` remembers for the run. That pass may skip a parse it has
@@ -4509,7 +4512,7 @@ fn runTurn(
             try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, message_budget);
         }
         const bytes = framing_bytes +| msgs.items.len;
-        const prompt_estimate = bytes / bytes_per_token + @intFromBool(bytes % bytes_per_token != 0);
+        const prompt_estimate = chat_mod.ceilDiv(bytes, bytes_per_token);
         const available = window -| prompt_estimate;
         if (available == 0) {
             net.note(io, arena, "microagent: estimated prompt ({d} tokens) leaves no output room in context_window ({d} tokens)\n", .{ prompt_estimate, window });
@@ -8517,7 +8520,7 @@ test "a tool timeout is cut to what is left of the budget" {
     // spend still fails.
     const fresh = Budget.of(now, 600);
     const left = fresh.toolCeilingMs(io).?;
-    const spent_ms = @divTrunc(Io.Timestamp.now(io, budget_clock).nanoseconds - now, std.time.ns_per_ms);
+    const spent_ms = net.gapMs(@as(i128, Io.Timestamp.now(io, budget_clock).nanoseconds) - @as(i128, now));
     // The millisecond is where both answers are rounded, so the gap is allowed
     // the millisecond the two roundings can differ by.
     try std.testing.expect(left <= 600_000);
@@ -9059,7 +9062,7 @@ test "a budget too large to count in milliseconds is a ceiling, not a trap" {
     const io = std.testing.io;
     const now = Io.Timestamp.now(io, budget_clock).nanoseconds;
     const left = Budget.of(now, 60).remainingMs(io).?;
-    const spent_ms = @divTrunc(Io.Timestamp.now(io, budget_clock).nanoseconds - now, std.time.ns_per_ms);
+    const spent_ms = net.gapMs(@as(i128, Io.Timestamp.now(io, budget_clock).nanoseconds) - @as(i128, now));
     // The millisecond is where both answers are rounded, so the gap is allowed
     // the millisecond the two roundings can differ by.
     try std.testing.expect(left <= 60_000);

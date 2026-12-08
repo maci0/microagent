@@ -4859,7 +4859,7 @@ test "a remote server that never answers a call times out and is not asked again
 
     const started = Io.Timestamp.now(io, .awake);
     const first = try Servers.call(io, arena, resolved, "{}", net.durationMs(400));
-    const took_ms = @divTrunc(started.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds, std.time.ns_per_ms);
+    const took_ms = net.gapMs(started.durationTo(Io.Timestamp.now(io, .awake)).nanoseconds);
     try std.testing.expectEqualStrings("error: MCP server slow did not answer mcp__slow__echo (Timeout)", first);
     try std.testing.expect(took_ms < 5_000);
     try std.testing.expect(resolved.server.dead);

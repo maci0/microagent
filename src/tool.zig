@@ -8688,7 +8688,7 @@ test "a command that closes its pipes and keeps running is bounded by the tool t
         null,
         null,
     ));
-    const elapsed_ms = @divTrunc(Io.Timestamp.now(io, .awake).nanoseconds - start, std.time.ns_per_ms);
+    const elapsed_ms = net.gapMs(@as(i128, Io.Timestamp.now(io, .awake).nanoseconds) - @as(i128, start));
     try std.testing.expect(elapsed_ms < 30_000);
 
     // The child the deadline killed is not left holding its process group: the

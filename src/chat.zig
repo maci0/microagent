@@ -136,7 +136,7 @@ pub const Usage = struct {
     /// usage. Three rather than the textbook four: tokenizers do no better
     /// than four bytes on the English that fills a prompt, so pricing at
     /// three overstates the bill and a spend ceiling stops on the safe side.
-    const bytes_per_est_token: u64 = 3;
+    pub const bytes_per_est_token: u64 = 3;
 
     /// What a response cost a spend ceiling, when the provider's own total
     /// says nothing about it.
@@ -159,9 +159,19 @@ pub const Usage = struct {
     pub fn billedTokens(result: *const ChatResult, msgs_len: usize) u64 {
         if (result.total_tokens != 0) return result.total_tokens;
         const est: u64 = @intCast(msgs_len +| result.streamed);
-        return est / bytes_per_est_token +| @intFromBool(est % bytes_per_est_token != 0);
+        return ceilDiv(est, bytes_per_est_token);
     }
 };
+
+/// `value` divided by `divisor`, rounded up: the token estimate both
+/// `billedTokens` and the context-window sizing price bytes with, so a
+/// partial token still reserves its room. Saturating, like the adds beside
+/// it. `divisor` is never zero at either call site, but a zero divisor
+/// answers the ceiling rather than trapping a checked build.
+pub fn ceilDiv(value: u64, divisor: u64) u64 {
+    if (divisor == 0) return std.math.maxInt(u64);
+    return value / divisor +| @intFromBool(value % divisor != 0);
+}
 
 /// The five counters, in the order every JSON usage writer here emits them: a
 /// reader takes them by name, so one place spells the key list.
@@ -2943,6 +2953,11 @@ test "a provider that reports no usage is priced by bytes for the spend ceiling"
     try std.testing.expectEqual(@as(u64, 1), Usage.billedTokens(&tiny, 0));
     var nothing: ChatResult = .{};
     try std.testing.expectEqual(@as(u64, 0), Usage.billedTokens(&nothing, 0));
+    // The ceiling division both estimates share: exact stays exact, a
+    // remainder rounds up, and a zero divisor saturates instead of trapping.
+    try std.testing.expectEqual(@as(u64, 2), ceilDiv(6, 3));
+    try std.testing.expectEqual(@as(u64, 3), ceilDiv(7, 3));
+    try std.testing.expectEqual(std.math.maxInt(u64), ceilDiv(7, 0));
 }
 
 test "a run total saturates instead of wrapping" {

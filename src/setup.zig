@@ -269,7 +269,6 @@ test "a setup rollback copy for a readable config is kept owner-only" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = tmp.dir;
-    const arena = std.testing.allocator;
     // Existing loose destination: the writer alone would keep 0644.
     try dir.writeFile(io, .{ .sub_path = "config.toml.bak", .data = "stale" });
     try dir.setFilePermissions(io, "config.toml.bak", .fromMode(0o644), .{});
@@ -280,5 +279,4 @@ test "a setup rollback copy for a readable config is kept owner-only" {
     try net.writeFileAtomic(io, dir, "fresh.toml.bak", "api_key = \"sk-old\"\n");
     try dir.setFilePermissions(io, "fresh.toml.bak", .fromMode(0o600), .{});
     try std.testing.expectEqual(@as(u16, 0o600), (try dir.statFile(io, "fresh.toml.bak", .{})).permissions.toMode() & 0o777);
-    _ = arena;
 }
