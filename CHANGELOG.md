@@ -83,6 +83,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   a store emptied by a jumped clock now has a line to connect it to.
 - `microagent setup` keeps the config it replaces beside the save as
   `<path>.bak` (0600, one copy), so a bad save rolls back by copying it back.
+- Documentation corrected against the implementation: optimized builds
+  (not only `make install`) require the exact Zig `build.zig.zon` pins;
+  `fmt-check` covers only Zig, the Python format check being `lint-python`;
+  the reproducible check does not vary output directories; the release
+  job's attestation scopes were missing from the contributor guide; the
+  man page's stdout claim is scoped to an ordinary run; and `make help`
+  no longer lists `python-floor` twice or omits the Markdown and citation
+  checks from `lint`.
 - `microagent update` syncs the directory entry of the `<path>.prev` hard link
   it keeps, so the rollback copy it names is durable, not only its bytes.
 - The release workflow now publishes its draft only after the read-back step

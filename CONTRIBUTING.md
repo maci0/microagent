@@ -17,7 +17,9 @@ The root holds the build and version (`build.zig`, `build.zig.zon`),
 
 ## Setup
 
-Use Zig 0.17.1 or newer, the minimum declared in [build.zig.zon](build.zig.zon).
+Use Zig 0.17.1 or newer, the minimum declared in [build.zig.zon](build.zig.zon), for
+Debug and test builds. Optimized builds (`make`, `zig build -Doptimize=...`) accept
+only that exact version: `build.zig` refuses any other.
 The Zig build needs no third-party package installation, service or copied config.
 `make zig-version` rejects older compilers and reports newer ones without rejecting them;
 that is a version check, not a guarantee of compatibility with future Zig releases.
@@ -80,7 +82,8 @@ make instructions CHECK=--check   # instruction counts against baseline bands
 ```
 
 `make help` lists all targets. `make fmt` applies `zig fmt` and `ruff format`,
-and `make fmt-check` checks formatting without changing files. `make check-zig`
+and `make fmt-check` checks the Zig formatting without changing files (the
+Python format check is `ruff format --check` inside `lint-python`). `make check-zig`
 runs the compiler's own `zig ast-check` over each Zig file on its own, which
 reports the errors a build never reaches: `zig build` analyzes only what one of
 its targets uses, and `zig fmt` reads only a file's layout.
@@ -136,7 +139,9 @@ starts three published assets on their native platforms; `aarch64-linux-musl` is
 cross-built and inspected but is not executed in CI.
 
 Neither workflow reads a repository secret. The release uses the automatic
-`GITHUB_TOKEN`: `contents: read` by default, `contents: write` for the release job.
+`GITHUB_TOKEN`: `contents: read` by default; the release job adds
+`contents: write` for publication and `id-token: write` with
+`attestations: write` for the provenance attestation.
 
 ### The instruction gate
 
@@ -260,10 +265,10 @@ and checks its version against `TAG` (the build version when unset), then checks
 each asset's object format and machine and runs `check-hardening` over the Linux
 assets. `check-checksums` requires each asset's sidecar to name its actual digest.
 
-`check-reproducible` builds every target twice with cold caches and different
-clocks, timezones, locales and output directories. It builds the first target
-again from another source path to catch embedded checkout paths. Both push and
-release workflows run it.
+`check-reproducible` builds every target twice with a fresh local cache and different
+clocks, timezones and locales (the shared global cache is emptied once, before the
+loop). It builds the first target again from another source path to catch embedded
+checkout paths. Both push and release workflows run it.
 
 A published release is never replaced: publication refuses an existing non-draft
 release. There is no automated rollback, and

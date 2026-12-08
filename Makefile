@@ -200,13 +200,13 @@ help:
 	  'watch [FILTER=...]    the same tests again on every source change, until Ctrl-C' \
 	  'test-sanitize         optimized tests with Zig runtime safety checks' \
 	  'preflight             name every tool check and lint need that is not on PATH, and every one whose absence skips tests' \
-	  'fmt                   rewrite every tracked .zig and .py file in format style' \
+	  'fmt                   rewrite every tracked .zig, .zon and .py file in format style' \
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
-	  'fmt-check             what check runs over the same files, without rewriting' \
+	  'fmt-check             zig fmt --check over the tracked .zig and .zon files, without rewriting; the .py format check is lint-python' \
 	  'check-zig             zig ast-check over every tracked .zig and .zon file, which needs no build' \
 	  'check                 preflight, zig-version, python-floor, check-unreleased, check-changelog-history, check-changelog-tags, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build' \
 	  'python-floor          refuse a python3 older than the bench scripts need, naming the floor; test runs it first' \
-	  'lint                  the version and lock checks, the release inventory, the target names, then shellcheck, ruff and yamllint' \
+	  'lint                  the version and lock checks, the release inventory, the target names, then shellcheck, ruff, yamllint, the Markdown checks and the citations' \
 	  'lint-shell            shellcheck over every tracked .sh file, and refuse a directive that silences nothing' \
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
 	  'lint-python           ruff check and ruff format --check over every tracked .py file' \
@@ -252,7 +252,6 @@ help:
 	  'required-zig-version  the zig version build.zig.zon declares' \
 	  'required-shellcheck-version  the shellcheck version setup-linters installs' \
 	  'required-uv-version   the uv version setup-linters installs' \
-	  'python-floor          refuse a python3 older than the floor ruff.toml names' \
 	  'clean                 remove zig-out, .zig-cache, dist and the Harbor musl binary'
 
 # The version build.zig.zon declares. ci.yml and release.yml both refuse a

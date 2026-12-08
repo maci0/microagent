@@ -73,9 +73,10 @@ socket after each response is read.
 
 ## The toolchain
 
-The tree builds on Zig 0.17.1 or newer (`minimum_zig_version` in `build.zig.zon`), and the release
-targets (`make install`, `make musl`, the release assets) refuse any compiler but exactly that
-version (`zig-release-version` in the Makefile). A newer stable release is the point at which a
+Debug and test builds accept Zig 0.17.1 or newer (`minimum_zig_version` in `build.zig.zon`);
+optimized builds and the release targets (`make install`, `make musl`, the release assets)
+refuse any compiler but exactly that version (`zig-release-version` in the Makefile, and
+`build.zig` itself for an optimized build). A newer stable release is the point at which a
 compiler upgrade is worth measuring again; `master` is not a release to build a release asset with.
 Measured here, `-mcpu=native` moves the hot paths by less than the run-to-run noise, so there is no
 build flag to reach for either.
