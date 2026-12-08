@@ -30,6 +30,9 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- `make test` and `make check` now ask `python-floor` before the Zig suite
+  runs, so a `python3` below the floor is refused by name up front instead of
+  after the suite, and `make help` lists the target.
 - A session store prune past the age window, or of more than one log at once,
   is named on stderr with both counts, as the usage reference already promised:
   a store emptied by a jumped clock now has a line to connect it to.

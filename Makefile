@@ -185,7 +185,8 @@ help:
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
 	  'fmt-check             what check runs over the same files, without rewriting' \
 	  'check-zig             zig ast-check over every tracked .zig and .zon file, which needs no build' \
-	  'check                 preflight, zig-version, check-unreleased, check-changelog-history, check-changelog-tags, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build' \
+	  'check                 preflight, zig-version, python-floor, check-unreleased, check-changelog-history, check-changelog-tags, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build' \
+	  'python-floor          refuse a python3 older than the bench scripts need, naming the floor; test runs it first' \
 	  'lint                  the version and lock checks, the release inventory, the target names, then shellcheck, ruff and yamllint' \
 	  'lint-shell            shellcheck over every tracked .sh file, and refuse a directive that silences nothing' \
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
@@ -345,7 +346,7 @@ test:
 	if [ -n "$(FILTER)" ]; then \
 	  $(ZIG) build test -Dtest-filter="$(FILTER)" --summary all; \
 	else \
-	  $(ZIG) build test --summary all && $(MAKE) test-cli; \
+	  $(MAKE) --no-print-directory python-floor && $(ZIG) build test --summary all && $(MAKE) test-cli; \
 	fi
 
 # The Python floor the bench scripts need, read out of ruff.toml rather than
@@ -815,6 +816,7 @@ check-refs:
 check:
 	$(MAKE) preflight
 	$(MAKE) zig-version
+	$(MAKE) python-floor
 	$(MAKE) check-unreleased
 	$(MAKE) check-changelog-history
 	$(MAKE) check-changelog-tags

@@ -89,7 +89,7 @@ its targets uses, and `zig fmt` reads only a file's layout.
 
 `make check` runs these targets in order:
 
-1. `preflight` and `zig-version`.
+1. `preflight`, `zig-version` and `python-floor`.
 2. `check-unreleased`, `check-changelog-history`, `check-changelog-tags`, `check-readme`, `check-help`, `check-man`.
 3. `check-zig`, `fmt-check` and `lint`.
 4. `test`, `test-sanitize`, `check-binary OPT=ReleaseSmall`.
