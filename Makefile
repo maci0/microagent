@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -210,6 +210,7 @@ help:
 	  'release-assets TAG=vX.Y.Z  the same, named as release.yml publishes them' \
 	  'release-targets       the published target triples, one per line' \
 	  'check-assets TAG=...  the assets in dist/ are the ones the tag will publish' \
+	  'check-hardening       the linked ELF assets carry RELRO and a non-executable stack' \
 	  'check-asset-run [TARGET=...]  the published asset for this host, cross-built and started' \
 	  'check-binary [OPT=...]  the binary this tree builds, started (what check runs)' \
 	  'check-changelog [VERSION=...]  the changelog entry a tag would publish, its shape, and the 0.y policy on it' \
@@ -943,6 +944,8 @@ check-help: build
 check-man: build
 	@set -eu; \
 	want="$$($(MAKE) --no-print-directory version)"; \
+	$(BIN) --help > /dev/null; \
+	$(BIN) update --help > /dev/null; \
 	grep -q '^\.TH MICROAGENT 1 .* "microagent '"$$want"'"' docs/microagent.1 || { \
 	  echo "docs/microagent.1 does not name microagent $$want, the version build.zig.zon declares" >&2; \
 	  echo "a release would then ship a binary under a man page describing the previous version" >&2; \
@@ -959,14 +962,23 @@ check-man: build
 	  echo "the page is installed beside the binary of the version it names, so its date is the release date the changelog records" >&2; \
 	  exit 1; \
 	}; \
-	for flag in $$($(BIN) --help 2>&1 | sed -n 's/^ *\(-[A-Za-z], \)\{0,1\}--\([a-z0-9-]*\).*/\2/p' | sort -u) \
-	             $$($(BIN) update --help 2>&1 | sed -n 's/^ *\(-[A-Za-z], \)\{0,1\}--\([a-z0-9-]*\).*/\2/p' | sort -u); do \
+	flags="$$($(BIN) --help | sed -n 's/^ *\(-[A-Za-z], \)\{0,1\}--\([a-z0-9-]*\).*/\2/p' | sort -u)"; \
+	test -n "$$flags" || { echo "microagent --help listed no flags, so the man page was checked against nothing" >&2; exit 1; }; \
+	for flag in $$flags; do \
 	  tr -d '\\' < docs/microagent.1 | grep -q -e "--$$flag" || { \
 	    echo "docs/microagent.1 documents no --$$flag, which 'microagent --help' lists" >&2; \
 	    exit 1; \
 	  }; \
 	done; \
-	echo "docs/microagent.1 documents every flag --help lists, as microagent $$want"
+	update_flags="$$($(BIN) update --help | sed -n 's/^ *\(-[A-Za-z], \)\{0,1\}--\([a-z0-9-]*\).*/\2/p' | sort -u)"; \
+	test -n "$$update_flags" || { echo "microagent update --help listed no flags, so the man page was checked against nothing" >&2; exit 1; }; \
+	for flag in $$update_flags; do \
+	  tr -d '\\' < docs/microagent.1 | grep -q -e "--$$flag" || { \
+	    echo "docs/microagent.1 documents no --$$flag, which 'microagent update --help' lists" >&2; \
+	    exit 1; \
+	  }; \
+	done; \
+	echo "docs/microagent.1 documents every flag --help and update --help list, as microagent $$want"
 
 # Every target here is a target `microagent update` asks for, and every target
 # it asks for is published here. The two are separate files that a rename in
@@ -1220,6 +1232,7 @@ check-release:
 	$(MAKE) --no-print-directory check-changelog VERSION=$(patsubst v%,%,$(TAG))
 	$(MAKE) --no-print-directory check-changelog-links
 	$(MAKE) --no-print-directory check-readme
+	$(MAKE) --no-print-directory check-hardening
 
 # The link under every heading in CHANGELOG.md is written by hand, and a
 # release moves two of them: cutting vX.Y.Z renames the `[Unreleased]` heading
@@ -1386,6 +1399,40 @@ check-assets:
 	else \
 	  echo "$${prefix}* is a $$want build of every published target, none of which runs on this host"; \
 	fi
+
+# Binary hardening the linker here can give without a libc: full RELRO
+# (GNU_RELRO covering .got, so the GOT is read-only after relocation) and a
+# non-executable stack (GNU_STACK without X). PIE is deliberately not asked:
+# build.zig links exe.pie = false on Linux for resident memory, documenting the
+# trade, and the macOS assets are PIE regardless (Mach-O MH_PIE). A stack canary
+# is not asked either: enabling it is a build error without a libc. The check
+# reads the ELF program headers rather than trusting a toolchain default, so a
+# future link change that drops one fails `check-release` instead of shipping
+# quietly. readelf is named because od cannot name segment types without a
+# magic-number table duplicated here.
+#
+# Only ELF targets are read: a missing Linux asset is refused (an empty dist/
+# would otherwise pass a loop over nothing), while macOS Mach-O assets are
+# present here but named as not checked by this reader rather than passed.
+check-hardening:
+	@set -eu; \
+	readelf="$$(command -v readelf || true)"; \
+	test -n "$$readelf" || { echo "no readelf on PATH, so the ELF hardening of the assets cannot be checked" >&2; exit 1; }; \
+	checked=; \
+	for target in $(RELEASE_TARGETS); do \
+	  case "$$target" in *-linux-*) ;; *) continue ;; esac; \
+	  asset="dist/$(ASSET_PREFIX)$$target"; \
+	  test -f "$$asset" || { echo "no $$asset: 'make release-assets' builds every published target, and that one is missing" >&2; exit 1; }; \
+	  headers="$$(readelf -lW "$$asset")"; \
+	  printf '%s\n' "$$headers" | grep -q 'GNU_RELRO' || { echo "$$asset has no GNU_RELRO segment, so its GOT is not read-only after relocation" >&2; exit 1; }; \
+	  stack_line="$$(printf '%s\n' "$$headers" | grep 'GNU_STACK' || true)"; \
+	  test -n "$$stack_line" || { echo "$$asset has no GNU_STACK segment, so its stack executability is the loader default" >&2; exit 1; }; \
+	  case "$$stack_line" in *' RWE '*) echo "$$asset GNU_STACK is executable:$$stack_line" >&2; exit 1 ;; esac; \
+	  case "$$stack_line" in *' RW '*) ;; *) echo "$$asset GNU_STACK flags not recognised:$$stack_line" >&2; exit 1 ;; esac; \
+	  checked="$$checked $$target"; \
+	done; \
+	test -n "$$checked" || { echo "no Linux asset in RELEASE_TARGETS, so no hardening was checked" >&2; exit 1; }; \
+	echo "ELF hardening checked for$$checked: GNU_RELRO present, GNU_STACK non-executable"
 
 # The binary this tree builds, started. `update` is the one subcommand that
 # names the running executable, so both of its paths are worth exercising on a

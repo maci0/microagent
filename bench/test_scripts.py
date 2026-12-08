@@ -146,6 +146,7 @@ def check() -> None:
         check_locks(directory, env)
         check_changelog_order(directory, env)
         check_python_floor(directory, env)
+        check_man(directory, env)
 
 
 def check_harbor_ceilings(root: Path, env: dict[str, str], record: Path, ceilings: Path) -> None:
@@ -359,6 +360,41 @@ def check_python_floor(directory: Path, env: dict[str, str]) -> None:
     (fixture / "ruff.toml").write_text("# no target-version here\n", encoding="utf-8")
     result = floor()
     expect(result.returncode != 0 and "names no Python floor" in result.stderr, result)
+
+
+def check_man(directory: Path, env: dict[str, str]) -> None:
+    """The man page check refuses a binary that cannot answer --help.
+
+    Its flag loop reads `--help` through command substitutions, which mask a
+    failing binary's exit status: a binary that exits 1 listing nothing left
+    the loop over no flags and the target passed. The target now asks both
+    help commands to succeed namedly first, and refuses an empty flag list,
+    so a failing or silent binary is a red gate rather than a green one over
+    nothing. A stand-in exits 1 with no output, the case that masked.
+    """
+    fixture = directory / "man-check"
+    fixture.mkdir()
+    shutil.copy2(ROOT / "Makefile", fixture / "Makefile")
+    shutil.copy2(ROOT / "build.zig.zon", fixture / "build.zig.zon")
+    shutil.copy2(ROOT / "CHANGELOG.md", fixture / "CHANGELOG.md")
+    (fixture / "docs").mkdir()
+    shutil.copy2(ROOT / "docs/microagent.1", fixture / "docs/microagent.1")
+    make = shutil.which("make")
+    expect(make is not None, "make is required to run the man page target")
+    failing = directory / "failing-microagent"
+    failing.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    failing.chmod(0o700)
+    # because: this repository's own target, over a synthetic tree in a temporary directory
+    result = subprocess.run(  # noqa: S603
+        [make, "--no-print-directory", "check-man", f"BIN={failing}"],
+        cwd=fixture,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    expect(result.returncode != 0, result)
 
 
 def check_locks(directory: Path, env: dict[str, str]) -> None:

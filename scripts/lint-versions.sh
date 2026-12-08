@@ -22,6 +22,7 @@ set -eu
 : "${1:?usage: lint-versions.sh <path to the Harbor requirements.txt>}"
 : "${RUFF_VERSION:?RUFF_VERSION is required}"
 : "${YAMLLINT_VERSION:?YAMLLINT_VERSION is required}"
+: "${SHELLCHECK_VERSION:?SHELLCHECK_VERSION is required}"
 
 manifest="$1"
 test -f "$manifest" || { echo "no $manifest, so the interpreter the Harbor lock resolves for cannot be checked" >&2; exit 1; }
@@ -36,11 +37,15 @@ have_ruff="$(ruff --version)"
 have_ruff="$(printf '%s\n' "$have_ruff" | awk '{print $2}')"
 have_yamllint="$(yamllint --version)"
 have_yamllint="$(printf '%s\n' "$have_yamllint" | awk '{print $NF}')"
+have_shellcheck="$(shellcheck --version)"
+have_shellcheck="$(printf '%s\n' "$have_shellcheck" | awk '/^version:/ {print $2}')"
 bad=0
 [ "$have_ruff" = "$RUFF_VERSION" ] || {
   echo "ruff $have_ruff, the gate runs $RUFF_VERSION: install it with 'uv tool install ruff@$RUFF_VERSION'" >&2; bad=1; }
 [ "$have_yamllint" = "$YAMLLINT_VERSION" ] || {
   echo "yamllint $have_yamllint, the gate runs $YAMLLINT_VERSION: install it with 'uv tool install yamllint==$YAMLLINT_VERSION'" >&2; bad=1; }
+[ "$have_shellcheck" = "$SHELLCHECK_VERSION" ] || {
+  echo "shellcheck ${have_shellcheck:-no version read}, the gate runs $SHELLCHECK_VERSION: install it as setup-linters does, from the v$SHELLCHECK_VERSION release assets" >&2; bad=1; }
 ruff_pin="$(sed -n 's/^ruff==\([^ ]*\).*/\1/p' lint-requirements.txt)"
 yamllint_pin="$(sed -n 's/^yamllint==\([^ ]*\).*/\1/p' lint-requirements.txt)"
 { [ "$ruff_pin" = "$RUFF_VERSION" ] && [ "$yamllint_pin" = "$YAMLLINT_VERSION" ]; } || {

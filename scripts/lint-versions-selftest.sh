@@ -181,6 +181,25 @@ expect "the shellcheck Makefile read in setup-linters" "$linter_action" drop_she
 drop_shellcheck_url() { edit_in_place "$linter_action" 's|shellcheck/releases/download/v\${version}/|shellcheck/releases/download/v0.0.1/|'; }
 expect "the shellcheck download URL in setup-linters" "$linter_action" drop_shellcheck_url
 
+# The installed shellcheck itself, against the Makefile pin the script is
+# handed. Ruff and yamllint are asked of the installed tool as well as of every
+# file that records them; shellcheck was asked only of the action that installs
+# it in CI, so a contributor running a different shellcheck locally gated with
+# a checker CI never runs and nothing said so. A fake on PATH answering a
+# foreign version is what has to be refused here.
+drop_shellcheck_version() {
+  printf '%s\n' '#!/bin/sh' 'printf "ShellCheck - shell script analysis tool\nversion: 0.0.1\n"' > "$work/shellcheck"
+  chmod +x "$work/shellcheck"
+  if PATH="$work:$PATH" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
+    echo "installed shellcheck version: accepted, as it should not be" >&2
+    bad=1
+  else
+    grep -q "shellcheck 0.0.1, the gate runs" "$work/out" || { cat "$work/out" >&2; bad=1; }
+    echo "the installed shellcheck version: refused, as it should"
+  fi
+}
+drop_shellcheck_version
+
 # The version pins, the other thing the script refuses. RUFF_VERSION names the
 # version the gate runs and the four places that have to agree with it are the
 # Makefile, lint-requirements.in, lint-requirements.txt and ruff.toml, so the file
