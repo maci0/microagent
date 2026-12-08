@@ -31,6 +31,21 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   fields and the turn's `tool_calls` (name, outcome, elapsed milliseconds)
   that the 0.34.0 entry announced, plus a `turn` on failure records, so a
   log reader can correlate a record with its tool outcomes and retries.
+- A terminal run now leaves one summary line on stderr when it ends:
+  `microagent: run answered in 1834ms (2 turn(s), 0 failed tool(s), 910
+  prompt / 18 completion / 928 total tokens)`, with the ending word
+  (`answered`, `cut_off`, `max_tokens` or `refusal`), elapsed
+  milliseconds, turn and failed-tool counts and cumulative usage, so a
+  supervisor reading stderr alone can tell a finished run from one stopped
+  at a ceiling. Before, a clean run left stderr empty. A run that errors
+  instead ends with `microagent: the run against <url> failed after <ms>ms:
+  <error>`. ACP prompts keep their own prompt line and gain no second
+  summary.
+- Memory bounds now apply to what a run keeps: ACP sessions are capped at
+  1024 (past the bound the oldest live session is dropped with a line on
+  stderr saying so) and a run retains at most 1024 skills (past the bound
+  the rest of a root is not read, and the run is told where it stopped).
+  Before, both grew without a bound.
 
 ### Changed
 
@@ -166,11 +181,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Added
 
-- Session log records now carry a 1-based `turn` number, the provider
-  `http_status` and `attempts`, and a `tool_calls` list (name, outcome,
-  elapsed milliseconds) for the calls each turn dispatched, written after
-  the tools run so the outcomes are in the durable record. A budget-cut
-  turn also gets a failure record instead of vanishing from the log.
+- Session log records were announced here as carrying a 1-based `turn`
+  number, the provider `http_status` and `attempts`, and a `tool_calls`
+  list (name, outcome, elapsed milliseconds) for the calls each turn
+  dispatched. That serializer wiring did not survive the merges behind
+  this release, so `0.34.0` (and `0.35.0`) records carry none of those
+  fields; the fields land in the next release. A budget-cut turn already
+  gets a failure record instead of vanishing from the log.
 - `microagent update` keeps the binary it supersedes beside the install as
   `<path>.prev` and names it on the install line, so a bad deploy rolls back
   by copying that file back, with no network or re-download. And a session

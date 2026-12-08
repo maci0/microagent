@@ -1021,6 +1021,19 @@ follows, so a run read from stderr alone answers which calls failed and which we
 Those outcomes otherwise live only in the conversation, which goes to the provider and nowhere an
 operator reads.
 
+When a terminal run ends it leaves one summary line on stderr, so a run read from stderr alone
+says how it ended and what it cost:
+
+```text
+microagent: run answered in 1834ms (2 turn(s), 0 failed tool(s), 910 prompt / 18 completion / 928 total tokens)
+```
+
+The ending word is `answered`, `cut_off`, `max_tokens` or `refusal`; the counts are turns spent,
+failed tools, and cumulative prompt/completion/total tokens. A run that errors instead ends with
+`microagent: the run against <url> failed after <ms>ms: <error>`. One line per prompt in `--repl`;
+ACP prompts keep their own prompt line (see [Agent Client Protocol](#agent-client-protocol)) and
+gain no second summary.
+
 `cached_tokens` is the part of the prompt the provider served from its cache, read from whichever of
 `prompt_tokens_details.cached_tokens`, `prompt_cache_hit_tokens` or `cache_read_input_tokens` the
 endpoint sends. Until a compaction (below), earlier messages are re-sent unchanged, so on a
@@ -1061,11 +1074,11 @@ it. The store keeps the 200 most recent runs and drops any log older than 30 day
 ([pruning](#what-survives-and-how-to-get-it-back)).
 
 ```json
-{"ts":1790608347342,"cwd":"~/Desktop/Projects/microagent","model":"deepseek/deepseek-v4-flash","finish_reason":"stop","served_model":"deepseek/deepseek-v4-flash-0726","fingerprint":"fp_9c1e","stream_error":"","elapsed_ms":1448,"usage":{"prompt_tokens":998,"cached_tokens":896,"completion_tokens":19,"reasoning_tokens":16,"total_tokens":1017}}
+{"ts":1790608347342,"turn":3,"cwd":"~/Desktop/Projects/microagent","model":"deepseek/deepseek-v4-flash","finish_reason":"stop","served_model":"deepseek/deepseek-v4-flash-0726","fingerprint":"fp_9c1e","stream_error":"","elapsed_ms":1448,"http_status":200,"attempts":2,"usage":{"prompt_tokens":998,"cached_tokens":896,"completion_tokens":19,"reasoning_tokens":16,"total_tokens":1017},"tool_calls":[{"name":"bash","outcome":"ok","elapsed_ms":42}]}
 ```
 
 ```json
-{"ts":1790608351204,"cwd":"~/Desktop/Projects/microagent","model":"deepseek/deepseek-v4-flash","finish_reason":"","served_model":"","fingerprint":"","stream_error":"","error":"ConnectionRefused","elapsed_ms":902,"usage":{"prompt_tokens":0,"cached_tokens":0,"completion_tokens":0,"reasoning_tokens":0,"total_tokens":0}}
+{"ts":1790608351204,"turn":4,"cwd":"~/Desktop/Projects/microagent","model":"deepseek/deepseek-v4-flash","finish_reason":"","served_model":"","fingerprint":"","stream_error":"","error":"ConnectionRefused","elapsed_ms":902,"http_status":0,"attempts":0,"usage":{"prompt_tokens":0,"cached_tokens":0,"completion_tokens":0,"reasoning_tokens":0,"total_tokens":0}}
 ```
 
 | key | meaning |
@@ -1077,6 +1090,9 @@ it. The store keeps the 200 most recent runs and drops any log older than 30 day
 | `stream_error` | what the provider said went wrong in the middle of the stream, in the one line the run prints on stderr. The frames around it still carry choices, so this is the field that tells a stream the provider abandoned from one that ran to its end. The empty string is a stream that reported no failure, and every value on a record carrying `error`. |
 | `error` | why the provider call never answered, on a record for a turn that failed rather than a turn that returned. Absent from a record for a turn that returned. |
 | `elapsed_ms` | the model's time on this response, for tokens per second without tool time mixed in. Measured on a clock that stops while the machine is suspended (`--budget`, by contrast, counts suspend: it bounds wall time). |
+| `turn` | the record's 1-based position in this run's log, counting success and failure records alike, so two turns in the same millisecond still order. Absent from records written by `0.34.0` and `0.35.0`. |
+| `http_status` / `attempts` | the provider HTTP status of the successful head (0 when no head arrived) and how many provider asks reaching it took (1 for a clean first try; 0 on a failure record). Absent from records written by `0.34.0` and `0.35.0`. |
+| `tool_calls` | the calls this turn dispatched: name, outcome (`ok`, `failed` or `not_run`) and elapsed milliseconds each. Absent when the turn dispatched no tools, on failure records, and in records written by `0.34.0` and `0.35.0`. |
 
 A directory that cannot be created, or a log that cannot be opened or written, is named on stderr
 and the rest of the run goes unrecorded. Nothing in the log is prompt or output text.
@@ -1136,11 +1152,14 @@ price is two disk round trips per response, against seconds of provider time. A 
 is named on stderr and the run keeps appending: what is at risk is the guarantee, not the data.
 
 **There is no backup and no restore procedure, because there is nothing to restore from.** The
-log is an append-only record of counters, a working directory, a model name, the finish
-reason, served model, fingerprint and stream error, model time and usage, never prompt or
-output text or tool arguments. The turn number, HTTP status, attempt count and per-turn
-tool-call list described for `0.34.0` are not written: those fields were dropped from the
-record serializer in a merge, so the log carries none of them. No reader replays it, so a lost or deleted log loses an accounting trail, not work.
+log is an append-only record of counters, a working directory, a model name, the 1-based
+turn number, the finish reason, served model, fingerprint and stream error, model time,
+the provider HTTP status and attempt count, per-turn usage and the tool calls each turn
+dispatched (name, outcome, elapsed milliseconds) when it dispatched any, never prompt or
+output text or tool arguments. Records in `0.34.0` and `0.35.0` carry none of the turn,
+HTTP status, attempt count or tool-call fields: the serializer wiring announced for
+`0.34.0` did not survive the merges behind that release, so a reader must not expect
+them in those logs. No reader replays it, so a lost or deleted log loses an accounting trail, not work.
 The RPO for that trail is whatever the operator backs up themselves: to keep the store across a
 machine loss, copy `~/.microagent/`, config and sessions (and any `skills/` directory kept there)
 together — the config may hold an `api_key`, so copy it with the same care as a credential — to
