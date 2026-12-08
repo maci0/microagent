@@ -28,8 +28,20 @@ def counted(value: str) -> int | None:
     `Passed:` line, the log was truncated, or git's numstat failed. Writing 0
     for any of them is a review that passed nothing, which is a result rather
     than an absence of one.
+
+    A negative or fractional spelling is no count either, for the same
+    reason `bench/row.py` reads one that way: `wall_s` here is whole
+    seconds, so `12.5` reaching `int()` raised and cost the row, and `-5`
+    landing as a negative wall time would sit beside real durations in the
+    file readers compare. Absent is the reading that does neither.
     """
-    return None if value in ("null", "-") else int(value)
+    if value in ("null", "-"):
+        return None
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
 
 
 def main() -> None:

@@ -28,8 +28,20 @@ def counted(value: str) -> int | None:
     when a substitution failed. Both read as absent rather than 0: writing
     0 would be a harness charged for no tokens rather than a harness that
     reported none.
+
+    A negative or fractional spelling is no count either: a token total is
+    a count of things, and a clock that read backwards or a field that
+    moved units upstream would otherwise land as `-5` tokens in the file
+    every reader averages, or raise out of `int()` and cost the whole row.
+    Absent, like the spellings above, is the reading that charge neither.
     """
-    return None if value in ("null", "-") else int(value)
+    if value in ("null", "-"):
+        return None
+    try:
+        parsed = int(value)
+    except ValueError:
+        return None
+    return parsed if parsed >= 0 else None
 
 
 def seconds(value: str) -> float | None:
@@ -37,12 +49,18 @@ def seconds(value: str) -> float | None:
 
     A non-finite spelling (`inf`, `nan`) is no measurement either: JSON cannot
     spell it, so it reads as absent rather than raising out of `allow_nan=False`
-    and costing the row.
+    and costing the row. A negative duration is no measurement for the same
+    reason: a run cannot take less than no time, so `-0.5` names a clock
+    that moved backwards between its two readings, and recording it beside
+    real durations would drag every mean it joins below what was measured.
     """
     if value in ("null", "-"):
         return None
-    parsed = float(value)
-    return parsed if math.isfinite(parsed) else None
+    try:
+        parsed = float(value)
+    except ValueError:
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0 else None
 
 
 def main() -> None:

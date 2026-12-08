@@ -817,9 +817,18 @@ pub fn close(io: Io, session: *?Session) void {
 /// reading of another is the difference between two unrelated origins, so the
 /// clock the caller took its stamp on is the clock this subtracts it from.
 pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
-    const delta = Io.Timestamp.now(io, clock).nanoseconds - since;
-    if (delta <= 0) return 0;
-    return @intCast(@divTrunc(delta, std.time.ns_per_ms));
+    const now = Io.Timestamp.now(io, clock).nanoseconds;
+    if (now <= since) return 0;
+    // Saturating, like `recordStampMs`: a stamp centuries out makes the
+    // millisecond count past what a `u64` holds, and a plain `@intCast`
+    // there traps a checked build where a release build would wrap to a
+    // near-zero elapsed beside a record that says the run took no time.
+    // The subtraction itself can overflow an `i96` the same way (a stamp at
+    // its bottom against a reading at its top), so it is widened first and
+    // the largest duration answers both ends: the reading that keeps both
+    // builds agreeing.
+    const delta = @as(i128, now) - @as(i128, since);
+    return std.math.cast(u64, @divTrunc(delta, std.time.ns_per_ms)) orelse std.math.maxInt(u64);
 }
 
 /// Whether `session` was opened from a chosen instant (`openAt`), so its
@@ -1215,6 +1224,12 @@ test "model time is the gap on the clock it was stamped from, and never negative
     const took = elapsedMs(io, .real, since);
     try std.testing.expect(took >= 1500);
     try std.testing.expect(took < 60_000);
+
+    // A stamp at the bottom of the clock's range makes the gap past what a
+    // `u64` of milliseconds holds. Saturating answers the largest duration
+    // in both build modes; the cast it replaces trapped a checked build
+    // and wrapped a release one to a near-zero elapsed.
+    try std.testing.expectEqual(std.math.maxInt(u64), elapsedMs(io, .real, std.math.minInt(i96)));
 }
 
 // A run that starts twice, or two runs that start together, can read the same

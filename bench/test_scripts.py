@@ -40,7 +40,37 @@ def run(script: Path, *args: str, env: dict[str, str], **changes: str) -> subpro
     )
 
 
+def check_row_counts() -> None:
+    """A negative or fractional count is absent, never a negative measurement.
+
+    `wall_s` is a duration and `tokens` a count: `-0.5` seconds names a clock
+    that moved backwards between its readings, and `12.5` tokens raised out of
+    `int()` and cost the whole row. Both read as null beside the `null` and
+    `-` spellings the shells already pass for unmeasured fields, so a reader
+    averaging the file never sees a negative duration drag a mean down.
+    """
+    cases = (
+        ("row.py", ("run", "agent", "task", "-0.5", "-5", "+1/-0", "ok"), ("wall_s", "tokens")),
+        ("row.py", ("run", "agent", "task", "1.5", "12.5", "+1/-0", "ok"), ("tokens",)),
+        ("review_row.py", ("run", "agent", "1", "0", "2", "-5", "10", "ok", "0"), ("wall_s",)),
+        ("review_row.py", ("run", "agent", "1", "0", "2", "12.5", "10", "ok", "0"), ("wall_s",)),
+    )
+    for name, args, null_fields in cases:
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "bench" / name), *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        expect(result.returncode == 0, (name, args, result))
+        row = json.loads(result.stdout)
+        for field in null_fields:
+            expect(row[field] is None, (name, args, row))
+
+
 def check() -> None:
+    check_row_counts()
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         commands = directory / "bin"
