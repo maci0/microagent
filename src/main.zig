@@ -140,6 +140,7 @@ const max_turn_tool_output: usize = 256 * 1024;
 /// the model is the one deciding what to do next. The system prompt names it,
 /// the way it names the marker compaction writes.
 const turn_output_capped_marker = "[tool output not carried: this turn's tool results reached their ceiling]";
+const default_compaction_ratio = 0.80;
 const max_turns_default = 1000;
 /// The exit status for a run that stopped at a ceiling rather than finishing:
 /// `--max-turns`, or a budget that ended the last turn. Distinct from 0 (the
@@ -289,13 +290,16 @@ const Jitter = struct {
 
 const Options = struct {
     prompt: []const u8 = "",
+    prompt_file: ?[]const u8 = null,
     repl: bool = false,
     model: []const u8 = default_model,
     /// Every model an ACP session may switch to, `model` among them; empty
     /// for `model` alone.
     models: []const []const u8 = &.{},
     model_limits: []const config_mod.ModelLimits = &.{},
+    discovered_limits: []const config_mod.ModelLimits = &.{},
     context_window: ?u32 = null,
+    compaction_ratio: f64 = default_compaction_ratio,
     /// The OpenAI-compatible endpoint. Empty until the config file, the
     /// environment or the command line names one, and a run with none is
     /// refused rather than sent to an endpoint nobody chose.
@@ -309,6 +313,7 @@ const Options = struct {
     /// Sent as `max_tokens`, the ceiling on one response's generated tokens.
     max_tokens: u32 = default_max_tokens,
     max_tokens_from_env: bool = false,
+    provider_max_tokens: ?u32 = null,
     /// Seconds connection setup or a request write/read may block.
     stall_timeout_s: u32 = default_stall_timeout_s,
     /// Passed to the provider as `reasoning.effort`. Unset by default: on a
@@ -750,11 +755,23 @@ fn runMain(init: std.process.Init) !u8 {
     if (opts.action != .run) return if (writeAction(io, opts.action)) 0 else 1;
     if (env_problem) |problem| reportEnvProblem(io, init.arena.allocator(), problem, opts.from_flag, &err_buf);
 
-    if (opts.prompt.len == 0 and !opts.repl) return usageError(io, "no prompt: pass it as an argument or with --print", .{});
+    if (opts.prompt.len == 0 and opts.prompt_file == null and !opts.repl)
+        return usageError(io, "no prompt: pass it as an argument or with --print or --prompt-file", .{});
     tool_mod.forwardInterruptsToToolGroup();
     // Read before the key and the endpoint are resolved, because the file is
     // one of the sources they are resolved from.
     const arena = init.arena.allocator();
+    if (opts.prompt_file) |path| {
+        if (opts.repl and std.mem.eql(u8, path, "-"))
+            return usageError(io, "--prompt-file - and --repl both read stdin", .{});
+        opts.prompt = readPromptFile(io, arena, path) catch |err| switch (err) {
+            error.StreamTooLong => return usageError(io, "prompt file exceeds {d} bytes", .{max_prompt_bytes}),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return usageError(io, "could not read prompt file '{s}' ({s})", .{ clip(path), @errorName(err) }),
+        };
+        if (!std.unicode.utf8ValidateSlice(opts.prompt)) return usageError(io, "prompt file must contain UTF-8 text", .{});
+        if (net.trimEnvValue(opts.prompt).len == 0) return usageError(io, "{s}", .{empty_prompt_message});
+    }
     const loaded = loadConfig(io, init, arena, opts.config);
     const key = try applyLoadedConfig(io, init, arena, &opts, loaded, env_model != null, env_base_url, &err_buf, true);
 
@@ -774,6 +791,7 @@ fn runMain(init: std.process.Init) !u8 {
     opts.rate_limit_attempts = loaded.rate_limit_attempts;
     opts.rate_limit_backoff_ms = loaded.rate_limit_backoff_ms;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
+    if (loaded.discover_models) try discoverModels(io, &client, arena, &opts);
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
     if (opts.sandbox.enabled) {
@@ -816,7 +834,7 @@ fn runMain(init: std.process.Init) !u8 {
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
     const system_text = try systemText(arena, init.environ_map, cwd, loaded.system_prompt_extra, agents_block, skill_block, opts.disabled_tools);
     opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, system_text);
-    var input_buf: [max_repl_prompt_bytes]u8 = undefined;
+    var input_buf: [64 * 1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &input_buf);
     const prefix = try bodyPrefix(arena, opts);
     const ep = try endpoint(io, arena, &opts);
@@ -826,13 +844,16 @@ fn runMain(init: std.process.Init) !u8 {
     // Prompt-local allocations must be released even when the REPL stays open.
     var prompt_state = std.heap.ArenaAllocator.init(gpa);
     defer prompt_state.deinit();
+    var line: Io.Writer.Allocating = .init(gpa);
+    defer line.deinit();
+    var context: ContextEstimate = .{};
 
     while (true) {
         if (opts.prompt.len == 0) {
-            opts.prompt = (replPrompt(io, &input.interface) catch |err| {
+            opts.prompt = (replPrompt(io, &input.interface, &line) catch |err| {
                 if (err == error.StreamTooLong) {
-                    net.note(io, arena, "microagent: REPL prompt exceeds the {d} byte input buffer\n", .{max_repl_prompt_bytes});
-                    if (clispec.jsonMode()) clispec.writeError(io, "usage", "REPL prompt exceeds the input buffer", "");
+                    net.note(io, arena, "microagent: REPL prompt exceeds {d} bytes\n", .{max_prompt_bytes});
+                    if (clispec.jsonMode()) clispec.writeError(io, "usage", "REPL prompt exceeds the byte limit", "");
                     return 2;
                 }
                 net.note(io, arena, "microagent: reading REPL input failed: {s}\n", .{@errorName(err)});
@@ -848,7 +869,7 @@ fn runMain(init: std.process.Init) !u8 {
         }
         _ = prompt_state.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
         const run_started_ns = Io.Timestamp.now(io, budget_clock).nanoseconds;
-        const ended = run(&client, io, gpa, prompt_state.allocator(), opts, &msgs, tool_env, &opts.mcp, prefix, ep, &session, &usage) catch |err| {
+        const ended = run(&client, io, gpa, prompt_state.allocator(), opts, &msgs, tool_env, &opts.mcp, prefix, ep, &session, &usage, &context) catch |err| {
             // The endpoint is the one thing every failure below shares, and it is
             // not in the error: a DNS failure, a refused connection and a truncated
             // stream all arrive here as a bare name. The elapsed time rides
@@ -877,7 +898,15 @@ fn runMain(init: std.process.Init) !u8 {
     }
 }
 
-const max_repl_prompt_bytes = 64 * 1024;
+const max_prompt_bytes = acp_mod.max_prompt_bytes;
+
+fn readPromptFile(io: Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    if (!std.mem.eql(u8, path, "-"))
+        return chat_mod.stripBom(try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_prompt_bytes + 1)));
+    var buffer: [64 * 1024]u8 = undefined;
+    var input = Io.File.stdin().readerStreaming(io, &buffer);
+    return chat_mod.stripBom(try input.interface.allocRemaining(arena, .limited(max_prompt_bytes + 1)));
+}
 
 /// The one screen of REPL controls a user is given before the first prompt, and
 /// the same text `/help` repeats later.
@@ -891,13 +920,15 @@ const max_repl_prompt_bytes = 64 * 1024;
 const repl_help =
     "one prompt per line; /help lists these, /quit or /exit or EOF ends the session\n";
 
-fn replPrompt(io: Io, reader: *std.Io.Reader) !?[]const u8 {
+fn replPrompt(io: Io, reader: *Io.Reader, line: *Io.Writer.Allocating) !?[]const u8 {
     const interactive = std.Io.File.stdin().isTty(io) catch false;
     if (interactive) net.writeErr(io, repl_help);
     while (true) {
         if (interactive) net.writeErr(io, "> ");
-        const line = (try reader.takeDelimiter('\n')) orelse return null;
-        const prompt = net.trimEnvValue(line);
+        line.clearRetainingCapacity();
+        const n = try reader.streamDelimiterLimit(&line.writer, '\n', .limited(max_prompt_bytes + 1));
+        if (reader.seek != reader.end) reader.toss(1) else if (n == 0) return null;
+        const prompt = net.trimEnvValue(line.written());
         if (std.mem.eql(u8, prompt, "/quit") or std.mem.eql(u8, prompt, "/exit")) return null;
         if (std.mem.eql(u8, prompt, "/help")) {
             net.writeErr(io, repl_help);
@@ -908,13 +939,15 @@ fn replPrompt(io: Io, reader: *std.Io.Reader) !?[]const u8 {
 }
 
 test "repl skips blank lines and exits on quit or EOF" {
+    var line: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer line.deinit();
     var reader = std.Io.Reader.fixed(" \r\nfirst\r\nsecond\n/quit\nignored\n");
-    try std.testing.expectEqualStrings("first", (try replPrompt(std.testing.io, &reader)).?);
-    try std.testing.expectEqualStrings("second", (try replPrompt(std.testing.io, &reader)).?);
-    try std.testing.expectEqual(@as(?[]const u8, null), try replPrompt(std.testing.io, &reader));
+    try std.testing.expectEqualStrings("first", (try replPrompt(std.testing.io, &reader, &line)).?);
+    try std.testing.expectEqualStrings("second", (try replPrompt(std.testing.io, &reader, &line)).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try replPrompt(std.testing.io, &reader, &line));
     var eof = std.Io.Reader.fixed("last");
-    try std.testing.expectEqualStrings("last", (try replPrompt(std.testing.io, &eof)).?);
-    try std.testing.expectEqual(@as(?[]const u8, null), try replPrompt(std.testing.io, &eof));
+    try std.testing.expectEqualStrings("last", (try replPrompt(std.testing.io, &eof, &line)).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), try replPrompt(std.testing.io, &eof, &line));
     var opts: Options = .{};
     var buf: [512]u8 = undefined;
     try std.testing.expectEqual(@as(?[]const u8, null), parseArgs(&buf, &.{"--repl"}, &opts));
@@ -922,15 +955,17 @@ test "repl skips blank lines and exits on quit or EOF" {
 }
 
 test "repl answers /help and stops on /exit without spending a turn" {
+    var line: Io.Writer.Allocating = .init(std.testing.allocator);
+    defer line.deinit();
     // Both words a user types when they mean "end the session" stop it, and
     // `/help` repeats the controls rather than going to the provider: a
     // mistyped command that became a task billed a turn and, for `/help`,
     // ran `bash` in the operator's repository first.
     var quit_alias = std.Io.Reader.fixed("/exit\n");
-    try std.testing.expectEqual(@as(?[]const u8, null), try replPrompt(std.testing.io, &quit_alias));
+    try std.testing.expectEqual(@as(?[]const u8, null), try replPrompt(std.testing.io, &quit_alias, &line));
 
     var reader = std.Io.Reader.fixed("/help\nafter\n");
-    try std.testing.expectEqualStrings("after", (try replPrompt(std.testing.io, &reader)).?);
+    try std.testing.expectEqualStrings("after", (try replPrompt(std.testing.io, &reader, &line)).?);
 }
 
 /// The repository's own instructions, read from `dir` when the run starts, or
@@ -1251,7 +1286,7 @@ fn runConfigError(arena: std.mem.Allocator, loaded: LoadedConfig) ?[]const u8 {
     if (loaded.model_limits_problem) |problem| {
         const path = chat_mod.safeTextAll(arena, loaded.source orelse "");
         const name = chat_mod.safeText(arena, problem, net.quoted_value_bytes);
-        return arena.print("config {s}: invalid or duplicate model_limits entry for '{s}'; use one table per model with positive integer limits and max_tokens below context_window", .{ path, name }) catch "config: invalid model_limits";
+        return arena.print("config {s}: invalid or duplicate model_limits entry for '{s}'; use positive integer token limits, max_tokens below context_window, and a compaction_ratio greater than 0 and at most 1", .{ path, name }) catch "config: invalid model_limits";
     }
     return toolConfigError(arena, loaded);
 }
@@ -1297,6 +1332,7 @@ const help_text =
     \\microagent - tiny OpenAI-compatible coding agent
     \\
     \\usage: microagent [options] "<prompt>"
+    \\       microagent [options] --prompt-file <path>
     \\       microagent --repl [options] ["<prompt>"]
     \\       microagent update [-c | --check]
     \\       microagent upgrade [-c | --check]
@@ -1309,6 +1345,7 @@ const help_text =
     \\                         exits, /help lists the session's commands.
     \\                         History is kept; ceilings reset per prompt
     \\  -p, --print <prompt>   task to run (also accepted as a bare argument)
+    \\      --prompt-file <path>  read the task as UTF-8 text, or use - for stdin
     \\  -m, --model <model>    model id (env MICROAGENT_MODEL, config key
     \\                         model, default
 ++ " " ++ default_model ++ ")\n" ++
@@ -1454,7 +1491,7 @@ const help_text =
     \\examples:
     \\  microagent "fix the failing test in src/net.zig and run it"
     \\  microagent --max-turns 20 "review the diff and stop"
-    \\  microagent --print "$(cat task.txt)"
+    \\  microagent --prompt-file task.txt
     \\  microagent -- "explain why -Werror is failing in src/net.zig"
     \\
     \\exit status: 0 the run finished, 1 the run failed, 2 the command line or the
@@ -2113,7 +2150,7 @@ fn envProblemMessage(buf: []u8, problem: EnvProblem) []const u8 {
         // values the provider refuses, and the base url is checked where the
         // run uses it rather than where it is read. The name is the one line
         // that is true of any of them.
-        .prompt, .model, .base_url, .api_key, .ca_bundle, .config => {},
+        .prompt, .prompt_file, .model, .base_url, .api_key, .ca_bundle, .config => {},
     }
     return problem.name;
 }
@@ -2210,6 +2247,7 @@ fn clip(s: []const u8) []const u8 {
 /// The option a flag that takes a value sets.
 const ValuedOption = enum {
     prompt,
+    prompt_file,
     model,
     base_url,
     api_key,
@@ -2241,6 +2279,7 @@ const ValuedFlag = struct {
 /// which differed only in the option they set.
 const valued_flags = [_]ValuedFlag{
     .{ .short = "-p", .long = "--print", .noun = "a prompt", .option = .prompt },
+    .{ .short = null, .long = "--prompt-file", .noun = "a path or - for stdin", .option = .prompt_file },
     .{ .short = "-m", .long = "--model", .noun = "a model id", .option = .model },
     .{ .short = "-b", .long = "--base-url", .noun = "a url", .option = .base_url },
     .{ .short = "-k", .long = "--api-key", .noun = "a key", .option = .api_key },
@@ -2285,6 +2324,10 @@ fn setValued(
     const trimmed = net.trimEnvValue(value);
     switch (option) {
         .prompt => return setPrompt(buf, opts, value),
+        .prompt_file => {
+            if (opts.prompt.len != 0 or opts.prompt_file != null) return duplicate_prompt_file;
+            opts.prompt_file = value;
+        },
         .model => opts.model = trimmed,
         .base_url => opts.base_url = trimmed,
         .api_key => opts.api_key = trimmed,
@@ -2393,7 +2436,7 @@ fn parseArgs(buf: []u8, argv: []const []const u8, opts: *Options) ?[]const u8 {
             // still empty, so
             // `microagent "help me find the leak"` is a task and
             // `microagent -p help` is a task, both by the existing rules.
-            if (opts.prompt.len == 0 and std.mem.eql(u8, arg, help_word)) {
+            if (opts.prompt.len == 0 and opts.prompt_file == null and std.mem.eql(u8, arg, help_word)) {
                 opts.action = .help;
                 return null;
             }
@@ -2455,6 +2498,7 @@ fn unknownArgument(buf: []u8, arg: []const u8) []const u8 {
 const known_words = [_][]const u8{
     "--repl",
     "--print",
+    "--prompt-file",
     "--model",
     "--base-url",
     "--api-key",
@@ -2586,6 +2630,7 @@ fn isFlag(name: []const u8, short: []const u8, long: []const u8) bool {
 /// spellings can collide. Take the first and say so on the second rather than
 /// silently running whichever came last.
 fn setPrompt(buf: []u8, opts: *Options, value: []const u8) ?[]const u8 {
+    if (opts.prompt_file != null) return duplicate_prompt_file;
     // `-p` reaches here with its value unchecked (the bare-word spellings are
     // refused in `parseArgs`): a whitespace-only task is the empty prompt.
     if (net.trimEnvValue(value).len == 0) return empty_prompt_message;
@@ -2595,6 +2640,8 @@ fn setPrompt(buf: []u8, opts: *Options, value: []const u8) ?[]const u8 {
     opts.prompt = value;
     return null;
 }
+
+const duplicate_prompt_file = "--prompt-file takes the place of the prompt argument / --print and can only be used once";
 
 /// The key this run will use, and where it came from.
 const Key = struct { value: []const u8, source: []const u8 };
@@ -2881,9 +2928,14 @@ fn selectModel(opts: *Options, model: []const u8) void {
     const limits = for (opts.model_limits) |limits| {
         if (std.mem.eql(u8, limits.model, model)) break limits;
     } else config_mod.ModelLimits{ .model = model };
-    opts.context_window = limits.context_window;
+    const discovered = for (opts.discovered_limits) |entry| {
+        if (std.mem.eql(u8, entry.model, model)) break entry;
+    } else config_mod.ModelLimits{ .model = model };
+    opts.context_window = limits.context_window orelse discovered.context_window;
+    opts.compaction_ratio = limits.compaction_ratio orelse default_compaction_ratio;
     if (!opts.from_flag.contains(.max_tokens) and !opts.max_tokens_from_env)
         opts.max_tokens = limits.max_tokens orelse default_max_tokens;
+    opts.provider_max_tokens = discovered.max_tokens;
 }
 
 test "the run's model and the list a client may switch among" {
@@ -2968,6 +3020,8 @@ const max_acp_cached_result_bytes: usize = 64 * 1024;
 /// each frame is already capped, but their count was not. Past this the
 /// reader stops reading (backpressure on stdin) until the loop drains.
 const max_acp_queued_frames: usize = 128;
+const max_acp_frame_bytes = 64 * 1024 * 1024;
+const max_acp_queue_bytes = max_acp_frame_bytes;
 /// The most completed `session/prompt` responses remembered for a redelivered
 /// frame. A client retrying after a lost reply preserves its JSON-RPC id; the
 /// first execution already billed the provider and ran tools, so the duplicate
@@ -2994,7 +3048,7 @@ fn listsModel(ids: []const []const u8, id: []const u8) bool {
 /// `{"data":[{"id":"..."}, ...]}`, sorted. The answer is the provider's, so an
 /// entry without a valid id is dropped, a repeat is named once, and the count
 /// stops at `max_discovered_models`.
-fn parseModelIds(arena: std.mem.Allocator, body_in: []const u8) ![]const []const u8 {
+fn parseModelIds(arena: std.mem.Allocator, body_in: []const u8, limits: ?*std.ArrayList(config_mod.ModelLimits)) ![]const []const u8 {
     // A provider that writes its JSON through a BOM-emitting writer puts the
     // mark ahead of the body, and the parser refuses it there, so discovery
     // named every such provider's list invalid. The mark is not content.
@@ -3015,6 +3069,21 @@ fn parseModelIds(arena: std.mem.Allocator, body_in: []const u8) ![]const []const
         const id = item.object.get("id") orelse continue;
         if (id != .string or !validModelId(id.string) or listsModel(ids.items, id.string)) continue;
         try ids.append(arena, id.string);
+        if (limits) |out| {
+            const top = item.object.get("top_provider") orelse .null;
+            const window = modelTokenLimit(item, "context_length") orelse modelTokenLimit(item, "context_window");
+            const routed_window = modelTokenLimit(top, "context_length");
+            const output = modelTokenLimit(item, "max_output_tokens") orelse
+                modelTokenLimit(item, "max_completion_tokens") orelse modelTokenLimit(top, "max_completion_tokens");
+            try out.append(arena, .{
+                .model = id.string,
+                .context_window = blk: {
+                    const known = if (window) |n| @min(n, routed_window orelse n) else routed_window;
+                    break :blk if ((known orelse 0) >= 2) known else null;
+                },
+                .max_tokens = output,
+            });
+        }
     }
     std.mem.sort([]const u8, ids.items, {}, struct {
         fn lessThan(_: void, a: []const u8, b: []const u8) bool {
@@ -3024,27 +3093,37 @@ fn parseModelIds(arena: std.mem.Allocator, body_in: []const u8) ![]const []const
     return ids.items;
 }
 
+fn modelTokenLimit(item: std.json.Value, key: []const u8) ?u32 {
+    if (item != .object) return null;
+    const value = item.object.get(key) orelse return null;
+    if (value != .integer or value.integer < 1) return null;
+    return std.math.cast(u32, value.integer);
+}
+
 test "a provider's model list is read for valid ids, once each, sorted" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    const ids = try parseModelIds(arena,
+    const ids = try parseModelIds(
+        arena,
         \\{"object":"list","data":[{"id":"grok/grok-4.7","owned_by":"x"},{"id":"a/b"},
         \\{"id":"a/b"},{"id":""},{"id":"has space"},{"id":7},{"name":"no id"},"bare",
         \\{"id":"tab\there"},{"id":"nvidia/nemotron:free"}]}
+    ,
+        null,
     );
     try std.testing.expectEqual(@as(usize, 3), ids.len);
     try std.testing.expectEqualStrings("a/b", ids[0]);
     try std.testing.expectEqualStrings("grok/grok-4.7", ids[1]);
     try std.testing.expectEqualStrings("nvidia/nemotron:free", ids[2]);
-    try std.testing.expectEqual(@as(usize, 0), (try parseModelIds(arena, "{\"data\":[]}")).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parseModelIds(arena, "{\"data\":[]}", null)).len);
     // A BOM ahead of the body is not content, and a lone surrogate never
     // reaches a list: the first is stripped, the second refused by the parser.
     const bommed = try std.mem.concat(arena, u8, &.{ chat_mod.bom, "{\"data\":[{\"id\":\"a/b\"}]}" });
-    try std.testing.expectEqualStrings("a/b", (try parseModelIds(arena, bommed))[0]);
-    try std.testing.expectError(error.SyntaxError, parseModelIds(arena, "{\"data\":[{\"id\":\"a\\ud800b\"}]}"));
+    try std.testing.expectEqualStrings("a/b", (try parseModelIds(arena, bommed, null))[0]);
+    try std.testing.expectError(error.SyntaxError, parseModelIds(arena, "{\"data\":[{\"id\":\"a\\ud800b\"}]}", null));
     for ([_][]const u8{ "[]", "{}", "{\"data\":{}}", "{\"data\":", "not json", "" }) |bad| {
-        if (parseModelIds(arena, bad)) |_| {
+        if (parseModelIds(arena, bad, null)) |_| {
             std.debug.print("accepted: {s}\n", .{bad});
             return error.TestUnexpectedResult;
         } else |_| {}
@@ -3052,16 +3131,16 @@ test "a provider's model list is read for valid ids, once each, sorted" {
     const deep = try arena.alloc(u8, 2 * (max_models_json_depth + 1));
     @memset(deep[0 .. deep.len / 2], '[');
     @memset(deep[deep.len / 2 ..], ']');
-    try std.testing.expectError(error.InvalidModelList, parseModelIds(arena, deep));
+    try std.testing.expectError(error.InvalidModelList, parseModelIds(arena, deep, null));
     var many: std.Io.Writer.Allocating = .init(arena);
     try many.writer.writeAll("{\"data\":[");
     for (0..max_discovered_models + 10) |i| try many.writer.print("{s}{{\"id\":\"m{d}\"}}", .{ if (i == 0) "" else ",", i });
     try many.writer.writeAll("]}");
-    try std.testing.expectEqual(max_discovered_models, (try parseModelIds(arena, many.written())).len);
+    try std.testing.expectEqual(max_discovered_models, (try parseModelIds(arena, many.written(), null)).len);
     const long_id = try arena.alloc(u8, max_model_id_bytes + 1);
     @memset(long_id, 'x');
     const long = try arena.print("{{\"data\":[{{\"id\":\"{s}\"}}]}}", .{long_id});
-    try std.testing.expectEqual(@as(usize, 0), (try parseModelIds(arena, long)).len);
+    try std.testing.expectEqual(@as(usize, 0), (try parseModelIds(arena, long, null)).len);
 }
 
 // The `GET /models` answer is a JSON document written by whatever endpoint the
@@ -3129,7 +3208,7 @@ test "a fuzzed model list offers only ids a request can carry, once each" {
     // back in is the selector's.
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
-    const ids = try parseModelIds(state.allocator(), "{\"data\":[{\"id\":\"b\"},{\"id\":\"a\"}]}");
+    const ids = try parseModelIds(state.allocator(), "{\"data\":[{\"id\":\"b\"},{\"id\":\"a\"}]}", null);
     try std.testing.expectEqual(@as(usize, 2), ids.len);
 }
 
@@ -3145,7 +3224,7 @@ fn fuzzModelList(_: void, smith: *std.testing.Smith) !void {
     // An answer this reader refuses is the case discovery already has a path
     // for: the configured list stands and the run says the answer was not one.
     // What the harness holds is the answers it accepts.
-    const ids = parseModelIds(arena, body) catch return;
+    const ids = parseModelIds(arena, body, null) catch return;
 
     // The cap is the selector's, not the answer's: an endpoint naming a
     // hundred thousand models must not spend the run's memory on names nobody
@@ -3249,7 +3328,7 @@ fn fuzzModelIds(_: void, smith: *std.testing.Smith) !void {
     defer state.deinit();
     const arena = state.allocator();
 
-    const ids = parseModelIds(arena, body) catch |err| {
+    const ids = parseModelIds(arena, body, null) catch |err| {
         if (err == error.OutOfMemory) return err;
         // A refusal needs a defect an independent reading can also find: a
         // scanner that stops, nesting past the ceiling, bytes that are not
@@ -3338,12 +3417,13 @@ fn fetchModels(client: *std.http.Client, arena: std.mem.Allocator, uri: std.Uri,
 
 /// The provider's models joined to the session's list, or the list unchanged
 /// with one line on stderr saying why. Discovery never stops a session.
-fn discoverModels(io: Io, client: *std.http.Client, arena: std.mem.Allocator, opts: Options) error{OutOfMemory}![]const []const u8 {
+fn discoverModels(io: Io, client: *std.http.Client, arena: std.mem.Allocator, opts: *Options) error{OutOfMemory}!void {
     const shown = displayUrl(arena, opts.base_url);
+    var limits: std.ArrayList(config_mod.ModelLimits) = .empty;
     const answer: anyerror![]const []const u8 = discovered: {
         if (opts.base_url.len == 0 or opts.api_key.len == 0) {
-            net.note(io, arena, "microagent: acp: discover_models needs a base url and an API key; the session offers the configured models\n", .{});
-            return opts.models;
+            net.note(io, arena, "microagent: discover_models needs a base url and an API key; using configured models and limits\n", .{});
+            return;
         }
         var uri = std.Uri.parse(opts.base_url) catch break :discovered error.InvalidUrl;
         uri.path = .{ .percent_encoded = try arena.print("{s}/models", .{std.mem.trimEnd(u8, uri.path.percent_encoded, "/")}) };
@@ -3354,14 +3434,16 @@ fn discoverModels(io: Io, client: *std.http.Client, arena: std.mem.Allocator, op
         const headers = try authHeaders(arena, opts.api_key, opts.headers);
         const body = net.withDeadline(io, net.durationMs(discover_timeout_ms), fetchModels, .{ client, arena, uri, headers, extra.items }) catch |err|
             break :discovered err;
-        break :discovered parseModelIds(arena, body);
+        break :discovered parseModelIds(arena, body, &limits);
     };
     const found = answer catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        net.note(io, arena, "microagent: acp: could not discover models from {s} ({s}); the session offers the configured models\n", .{ shown, @errorName(err) });
-        return opts.models;
+        net.note(io, arena, "microagent: could not discover models from {s} ({s}); using configured models and limits\n", .{ shown, @errorName(err) });
+        return;
     };
-    return withDiscovered(arena, opts.model, opts.models, found);
+    opts.models = try withDiscovered(arena, opts.model, opts.models, found);
+    opts.discovered_limits = limits.items;
+    selectModel(opts, opts.model);
 }
 
 /// Everything the config file said, from the TOML named by --config,
@@ -4055,7 +4137,9 @@ fn run(
     ep: Endpoint,
     session: *?session_mod.Session,
     usage: *chat_mod.Usage,
+    context: *ContextEstimate,
 ) !TurnEnd {
+    context.received_response = false;
     const started = Io.Timestamp.now(io, budget_clock).nanoseconds;
     const budget = Budget.of(started, opts.budget_s);
     // What one turn allocates from the wire down -- the request body (a full
@@ -4119,7 +4203,7 @@ fn run(
             // that asks for more tools was cut off mid-work, which is a
             // different exit status from a finished run.
             var turn_failed: u64 = 0;
-            const ended = try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget.withGraceNs(final_push_grace_s), tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed);
+            const ended = try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget.withGraceNs(final_push_grace_s), tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed, context);
             failed_tools += turn_failed;
             final_end = if (ended == .wants_tools) .cut_off else ended;
             return ended;
@@ -4129,11 +4213,12 @@ fn run(
         // word about the ceiling that cut it.
         if (turn + 1 == opts.max_turns)
             net.note(io, arena, "microagent: last turn (--max-turns {d})\n", .{opts.max_turns});
-        try conversation_mod.compactMessages(io, gpa, msgs, turn_arena, &compaction_floor);
+        if (opts.context_window == null)
+            try conversation_mod.compactMessages(io, gpa, msgs, turn_arena, &compaction_floor);
         // `.wants_tools` keeps the loop going, and `.cut_off` is the budget
         // ending the run mid-turn, so neither is a finished run.
         var turn_failed: u64 = 0;
-        switch (try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget, tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed)) {
+        switch (try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget, tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed, context)) {
             // The tool results are already appended, so the next request
             // carries them and the loop asks again. Returning here ended the
             // run on the first turn that asked for a tool, which is every turn
@@ -4481,6 +4566,24 @@ fn hasRepeatableCall(calls: []const chat_mod.ToolCall) bool {
     return false;
 }
 
+/// Provider usage is a baseline for messages that stay byte-identical. Estimate
+/// only the appended bytes until compaction or a model change resets it.
+const ContextEstimate = struct {
+    message_bytes: usize = 0,
+    prompt_tokens: u64 = 0,
+    received_response: bool = false,
+
+    fn estimate(self: ContextEstimate, framing_bytes: usize, message_bytes: usize) u64 {
+        if (self.prompt_tokens != 0 and message_bytes >= self.message_bytes)
+            return self.prompt_tokens +| chat_mod.ceilDiv(message_bytes - self.message_bytes, chat_mod.Usage.bytes_per_est_token);
+        return chat_mod.ceilDiv(framing_bytes +| message_bytes, chat_mod.Usage.bytes_per_est_token);
+    }
+};
+
+fn hasToolHistory(messages: []const u8) bool {
+    return std.mem.indexOf(u8, messages, "\"role\":\"tool\"") != null;
+}
+
 /// One request and everything its answer causes: the completion, the assistant
 /// message and tool results it appends, the usage line, and the session record.
 /// `.answered` when the response asked for no tools, which ends the loop;
@@ -4505,72 +4608,79 @@ fn runTurn(
     history: *CallHistory,
     rounds: *usize,
     failed_tools: *u64,
+    context: *ContextEstimate,
 ) !TurnEnd {
     var request_opts = opts;
-    var request_prefix = prefix;
+    request_opts.max_tokens = @min(opts.max_tokens, opts.provider_max_tokens orelse opts.max_tokens);
+    const bytes_per_token = chat_mod.Usage.bytes_per_est_token;
+    const framing_bytes = prefix.len + body_close.len + if (cacheTtl(ep.refused.apply(opts)) != null) cached_system_extra else 0;
     if (opts.context_window) |window| {
-        // A provider's tokenizer and chat template are unavailable locally,
-        // so bytes are priced at the same rate the spend ceiling prices a
-        // silent provider (`Usage.bytes_per_est_token`): one rate, so the
-        // two estimates cannot drift apart.
-        const bytes_per_token = chat_mod.Usage.bytes_per_est_token;
-        const framing_bytes = prefix.len + body_close.len + if (cacheTtl(ep.refused.apply(opts)) != null) cached_system_extra else 0;
-        const reserved = @min(opts.max_tokens, window / 2);
-        const message_budget = (@as(usize, window - reserved) *| @as(usize, @intCast(bytes_per_token))) -| framing_bytes;
-        if (message_budget < conversation_mod.conversation_soft_limit and msgs.items.len > message_budget) {
-            // The floor is this turn's alone, unlike the 400 KB pass's, which
-            // `run` remembers for the run. That pass may skip a parse it has
-            // already learnt nothing from, because a prompt it then sends too
-            // long only costs bytes. Here the budget is the provider's own
-            // window, so a skipped pass is a request the provider refuses: the
-            // next turn can append a tool result the previous pass never saw,
-            // and the conversation can be over the window while still under a
-            // floor remembered from a shorter one. A pass with nothing to
-            // elide is the price of that, and it is paid only on a run already
-            // sending more than its window holds.
+        const margin = @min(window / 100, 16_384);
+        const reserved = @min(request_opts.max_tokens, window / 2);
+        const trigger: u32 = @intFromFloat(@as(f64, @floatFromInt(window)) * opts.compaction_ratio);
+        const input_budget = @min(trigger, window - reserved - margin);
+        const estimate = context.estimate(framing_bytes, msgs.items.len);
+        if (estimate > input_budget and hasToolHistory(msgs.items)) {
+            // Translate the token excess into bytes to remove from the
+            // current conversation, then leave an eighth of the remaining budget free for subsequent turns.
+            const excess: usize = @intCast(@min(estimate - input_budget, msgs.items.len));
+            const before = msgs.items.len;
+            const limit = before -| (excess *| @as(usize, @intCast(bytes_per_token)));
             var floor: usize = 0;
-            try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, message_budget);
+            try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, limit, limit - limit / 8);
+            if (msgs.items.len != before) context.prompt_tokens = 0;
         }
-        const bytes = framing_bytes +| msgs.items.len;
-        const prompt_estimate = chat_mod.ceilDiv(bytes, bytes_per_token);
-        const available = window -| prompt_estimate;
+        const prompt_estimate = context.estimate(framing_bytes, msgs.items.len);
+        const available = window -| margin -| prompt_estimate;
         if (available == 0) {
-            net.note(io, arena, "microagent: estimated prompt ({d} tokens) leaves no output room in context_window ({d} tokens)\n", .{ prompt_estimate, window });
+            net.note(io, arena, "microagent: estimated prompt ({d} tokens) leaves no output room in context_window ({d} tokens); shorten the prompt or review the configured limit\n", .{ prompt_estimate, window });
             return .max_tokens;
         }
-        if (available < opts.max_tokens) {
-            request_opts.max_tokens = @intCast(available);
-            request_prefix = try bodyPrefix(arena, request_opts);
-        }
+        request_opts.max_tokens = @intCast(@min(available, request_opts.max_tokens));
     }
 
-    // Stamped on `model_clock`, which `elapsedMs` below is read on: the two
-    // ends of one duration on one clock, not the difference between origins.
+    // Take one more attempt only after an explicit context rejection and a
+    // change to the request. No completion or tools ran on that HTTP 400.
     const asked = Io.Timestamp.now(io, model_clock).nanoseconds;
-    // A turn the budget cut off is not a turn: half a tool call's arguments is
-    // not a tool call, so nothing of it is appended and the run ends here with
-    // the reason already on stderr.
-    var result = streamChat(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items) catch |err| switch (err) {
-        error.Cancelled, error.Canceled => return .cut_off,
-        error.BudgetExhausted => {
-            session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
-            return .cut_off;
-        },
-        error.ResponseTooLarge => {
-            session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
-            return .cut_off;
-        },
-        // A call the provider never answered is still a turn the log has to
-        // account for. Without the record the run's last line is the last
-        // response that did arrive, so a monitor counting records reads a run
-        // that ended where it was last heard from rather than one that failed
-        // there, and the reason survives only on a stderr nobody is reading.
-        else => {
-            session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
-            return err;
-        },
+    var retried_context = false;
+    var result = while (true) {
+        const request_prefix = if (request_opts.max_tokens == opts.max_tokens) prefix else try bodyPrefix(arena, request_opts);
+        break streamChat(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items) catch |err| {
+            if (err == error.ContextLengthExceeded and !retried_context) {
+                const before = msgs.items.len;
+                const limit = before -| 1;
+                var floor: usize = 0;
+                if (hasToolHistory(msgs.items))
+                    try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, limit, limit - limit / 8);
+                if (msgs.items.len != before or request_opts.max_tokens > 1) {
+                    if (msgs.items.len != before) context.prompt_tokens = 0 else request_opts.max_tokens = @max(request_opts.max_tokens / 2, 1);
+                    retried_context = true;
+                    net.note(io, arena, "microagent: provider rejected the context; retrying once with a smaller request\n", .{});
+                    continue;
+                }
+            }
+            switch (err) {
+                error.Cancelled, error.Canceled => return .cut_off,
+                error.BudgetExhausted, error.ResponseTooLarge => {
+                    session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
+                    return .cut_off;
+                },
+                else => {
+                    if (err == error.ContextLengthExceeded)
+                        net.note(io, arena, "microagent: provider context limit exceeded; shorten the prompt or lower --max-tokens\n", .{});
+                    session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
+                    return err;
+                },
+            }
+        };
     };
     defer result.deinit(gpa);
+    context.received_response = true;
+    if (result.prompt_tokens != 0) {
+        context.prompt_tokens = result.prompt_tokens;
+        context.message_bytes = msgs.items.len;
+    }
+
     // The model time is taken here, before the tool calls `finishTurn` runs:
     // the record says how long the model generated, and a gap that spans the
     // tools would report a rate for a generation that was never continuous. It
@@ -5565,6 +5675,25 @@ fn applyStreamLine(
     return false;
 }
 
+fn readProviderError(io: Io, arena: std.mem.Allocator, timeout: u32, reader: *Io.Reader) ![]const u8 {
+    return withStallTimeout(io, timeout, Io.Reader.allocRemaining, .{ reader, arena, Io.Limit.limited(max_error_body_bytes) }) catch |err|
+        try arena.print("(the error body could not be read: {s})", .{@errorName(err)});
+}
+
+fn isContextRejection(arena: std.mem.Allocator, body: []const u8) bool {
+    var scanner = std.json.Scanner.initCompleteInput(arena, body);
+    defer scanner.deinit();
+    while ((scanner.next() catch return false) != .end_of_document) {
+        if (scanner.stackHeight() > max_models_json_depth) return false;
+    }
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return false;
+    if (value != .object) return false;
+    const details = value.object.get("error") orelse return false;
+    if (details != .object) return false;
+    const code = details.object.get("code") orelse return false;
+    return code == .string and std.mem.eql(u8, code.string, "context_length_exceeded");
+}
+
 /// Streams one completion, printing visible text as it arrives and accumulating
 /// tool calls and token counters. Text on stderr is tool activity; stdout is
 /// the model's own output plus one JSON usage line per response.
@@ -5669,6 +5798,13 @@ fn streamChatOnce(
         if (response.head.status != .ok) {
             // The resends the declaration above is for, on the status that
             // carries the refusal.
+            const bad_request_body = if (response.head.status == .bad_request)
+                try readProviderError(io, arena, opts.stall_timeout_s, response.readerDecompressing(&transfer, &decompress, &decompress_buffer))
+            else
+                null;
+            if (bad_request_body) |body| {
+                if (isContextRejection(arena, body)) return error.ContextLengthExceeded;
+            }
             if (response.head.status == .bad_request) if (shedOptional(req_opts)) |shed| {
                 // The count is the attempt within one request body, so a body
                 // that changed restarts it. Carrying it over spent one of the
@@ -5732,14 +5868,7 @@ fn streamChatOnce(
                     }
                 }
             }
-            const err_reader = response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
-            // The body is the only thing that says why the provider refused the
-            // turn, so a read of it that fails is named rather than answered
-            // with an empty body: `http 500:` on its own reads as a provider
-            // that said nothing, which is a different thing from a body this
-            // run could not read.
-            const err_body = withStallTimeout(io, opts.stall_timeout_s, Io.Reader.allocRemaining, .{ err_reader, arena, Io.Limit.limited(max_error_body_bytes) }) catch |err|
-                try arena.print("(the error body could not be read: {s})", .{@errorName(err)});
+            const err_body = bad_request_body orelse try readProviderError(io, arena, opts.stall_timeout_s, response.readerDecompressing(&transfer, &decompress, &decompress_buffer));
             const msg = try arena.print("http {d}: {s}\n", .{
                 @backingInt(response.head.status),
                 chat_mod.terminalSafe(arena, err_body),
@@ -11885,6 +12014,7 @@ const AcpSession = struct {
     system_text: []const u8,
     opts: Options,
     msgs: std.ArrayList(u8) = .empty,
+    context: ContextEstimate = .{},
     log: ?session_mod.Session = null,
 };
 
@@ -12384,6 +12514,7 @@ fn acpErrorForCaptured(conn: *AcpConn, request: acp_mod.Request, err: anyerror, 
         error.FrameTooDeep => "Frame too deep",
         error.InvalidRequest => "Invalid request",
         error.RequestCancelled => "Request cancelled",
+        error.ContextLengthExceeded => "Provider context limit exceeded; shorten the prompt or lower the output limit",
         error.MissingProvider => "No provider is configured: set an API key and base URL",
         else => "Internal error",
     };
@@ -12483,11 +12614,11 @@ const AcpMailbox = struct {
     // starting at `head`, wrapping at the buffer end. Popping the oldest is
     // O(1) rather than the O(n) shift `orderedRemove(0)` did on every frame,
     // and the buffer is sized to `max_acp_queued_frames` at compile time, so
-    // the queue never reallocates. The bound check and the backpressure are
-    // unchanged.
+    // the queue never reallocates. A byte limit also bounds large prompts.
     frames_buf: [max_acp_queued_frames][]u8 = undefined,
     head: usize = 0,
     queued: usize = 0,
+    queued_bytes: usize = 0,
     done: std.atomic.Value(bool) = .init(false),
     cancel_mutex: Io.Mutex = .init,
     active: ?*std.atomic.Value(bool) = null,
@@ -12502,13 +12633,17 @@ const AcpMailbox = struct {
         // here (holding only this frame) until the loop pops one. The frame
         // itself stays owned by the caller until this returns, so a reader
         // that gives up while waiting still frees it itself.
-        while (self.queued >= max_acp_queued_frames and !self.done.load(.acquire)) {
+        std.debug.assert(frame.len <= max_acp_frame_bytes);
+        while ((self.queued >= max_acp_queued_frames or frame.len > max_acp_queue_bytes - self.queued_bytes) and
+            !self.done.load(.acquire))
+        {
             self.condition.wait(self.io, &self.mutex) catch return error.Canceled;
         }
         if (self.done.load(.acquire)) return error.Canceled;
         const tail = (self.head + self.queued) % self.frames_buf.len;
         self.frames_buf[tail] = frame;
         self.queued += 1;
+        self.queued_bytes += frame.len;
         self.condition.signal(self.io);
     }
 
@@ -12523,6 +12658,7 @@ const AcpMailbox = struct {
         self.frames_buf[self.head] = undefined;
         self.head = (self.head + 1) % self.frames_buf.len;
         self.queued -= 1;
+        self.queued_bytes -= frame.len;
         // A slot freed may unblock a reader waiting in `push`.
         self.condition.broadcast(self.io);
         return frame;
@@ -12653,7 +12789,7 @@ fn acpReaderThread(mailbox: *AcpMailbox) void {
     while (true) {
         mailbox.waitForRoom();
         const frame = (acpReadFrame(&input.interface, mailbox.gpa, &pending, &scanned, null) catch |err| {
-            _ = arena.reset(.retain_capacity);
+            _ = arena.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
             net.note(mailbox.io, arena.allocator(), "microagent: acp: reading the client's stdin failed ({s}); the frame was not answered and the session ends\n", .{@errorName(err)});
             mailbox.finish();
             return;
@@ -12661,7 +12797,7 @@ fn acpReaderThread(mailbox: *AcpMailbox) void {
             mailbox.finish();
             return;
         };
-        _ = arena.reset(.retain_capacity);
+        _ = arena.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
         if (acp_mod.parseRequest(arena.allocator(), frame)) |request| {
             if (std.mem.eql(u8, request.method, "session/prompt")) mailbox.notePrompt();
             // Closing a session cancels its work, exactly as `session/cancel`
@@ -12715,7 +12851,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
 
     var err_buf: [512]u8 = undefined;
     if (parseArgs(&err_buf, args, &opts)) |msg| return usageError(io, "{s}", .{msg});
-    if (opts.prompt.len != 0 or opts.repl) return usageError(io, "acp takes no prompt; it reads one from its client", .{});
+    if (opts.prompt.len != 0 or opts.prompt_file != null or opts.repl) return usageError(io, "acp takes no prompt; it reads one from its client", .{});
     if (env_problem) |problem| reportEnvProblem(io, arena, problem, opts.from_flag, &err_buf);
     // The long-lived mode: a client that kills this process with SIGINT or
     // SIGTERM must take every tool subprocess and MCP server group with it.
@@ -12811,7 +12947,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             return 0;
         };
         defer gpa.free(frame);
-        _ = frame_arena.reset(.retain_capacity);
+        _ = frame_arena.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
         const fa = frame_arena.allocator();
         const request = acp_mod.parseRequest(fa, frame) catch |err| {
             if (err == error.InvalidRequest or err == error.FrameTooDeep)
@@ -12937,7 +13073,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
             // waits on the provider.
             if (discover_pending) {
                 discover_pending = false;
-                opts.models = try discoverModels(io, &client, arena, opts);
+                try discoverModels(io, &client, arena, &opts);
             }
             if (acpStartSession(io, &client, init.environ_map, &opts, gpa, new_session, config_servers, skill_block, loaded.system_prompt_extra, loaded.agents_files)) |session| {
                 const built = acpNewSessionResult(fa, session) catch {
@@ -13172,6 +13308,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                     acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                     continue;
                 };
+                if (!std.mem.eql(u8, session.opts.model, chosen)) session.context = .{};
                 selectModel(&session.opts, chosen);
             } else if (std.mem.eql(u8, config_id, "mode")) {
                 session.mode = acp_mod.parseMode(value.string) orelse {
@@ -13400,8 +13537,8 @@ const acp_usage =
     \\for a terminal run, and the run flags that set them are accepted here
     \\too (--config, --model, --base-url, --api-key, --ca-bundle,
     \\--reasoning-effort, --temperature, --budget, --max-spend-tokens,
-    \\--max-turns, --max-tokens, --stall-timeout). A prompt, --print and
-    \\--repl are refused: prompts arrive as session/prompt frames.
+    \\--max-turns, --max-tokens, --stall-timeout). ACP reads prompts from
+    \\session/prompt frames and refuses --print, --prompt-file and --repl.
     \\
     \\  -h, --help     this text
     \\  -V, --version  version
@@ -13411,14 +13548,13 @@ const acp_usage =
 
 /// Reads one newline-terminated JSON-RPC frame. The frame may be larger than
 /// the reader's buffer: chunks are accumulated until the newline arrives, so a
-/// prompt carrying a file is not cut at 64 KiB. The ceiling is the same 16 MiB
-/// one model response answers to.
+/// prompt carrying a file is not cut at 64 KiB. The frame cap allows room for
+/// JSON escaping around a decoded prompt.
 ///
 /// `scanned` is how much of `pending` has already been searched for a newline.
 /// A prompt carrying a file arrives in 64 KiB reads, and searching the whole
-/// buffer from the front on every one of them re-reads a 16 MiB frame about
-/// 128 times. `net.nextLineEnd` is the cursor the provider stream and the
-/// ranged read already keep, and it is lowered by the bytes the frame consumed.
+/// buffer from the front on every one of them re-reads a large frame many times.
+/// `net.nextLineEnd` keeps a cursor, lowered by the bytes the frame consumed.
 ///
 /// `searched`, when not null, counts the bytes each scan looked at. The reader
 /// thread passes null; the test that pins the scan at one look per byte passes
@@ -13428,6 +13564,7 @@ fn acpReadFrame(reader: *std.Io.Reader, gpa: std.mem.Allocator, pending: *std.Ar
     while (true) {
         const was = scanned.*;
         if (net.nextLineEnd(pending.items, scanned)) |end| {
+            if (end > max_acp_frame_bytes) return error.StreamTooLarge;
             if (searched) |count| count.* += scanned.* - was;
             const line = std.mem.trimEnd(u8, pending.items[0..end], "\r");
             // The caller parses before the next read. Hand back a stable copy
@@ -13438,7 +13575,7 @@ fn acpReadFrame(reader: *std.Io.Reader, gpa: std.mem.Allocator, pending: *std.Ar
             return copy;
         }
         if (searched) |count| count.* += scanned.* - was;
-        if (pending.items.len > stream_mod.max_response_bytes) return error.StreamTooLarge;
+        if (pending.items.len > max_acp_frame_bytes) return error.StreamTooLarge;
         try pending.ensureUnusedCapacity(gpa, 64 * 1024);
         var slices = [1][]u8{pending.unusedCapacitySlice()};
         const n = Io.Reader.readVec(reader, &slices) catch |err| switch (err) {
@@ -13783,39 +13920,24 @@ fn acpPromptTurn(
     }
     defer if (conn.mailbox) |mailbox| mailbox.setActive(null, "");
 
-    // The length before this prompt's user message, so a prompt that fails
-    // before the tool loop can take it back. A failed prompt is remembered
-    // nowhere (see the `session/prompt` handler), so its redelivery runs
-    // again -- and with the append still in `msgs` that second run carries
-    // the same user message twice, billing a doubled prompt and teaching
-    // the model it was asked twice. Rolling back leaves the conversation
-    // exactly as it was before this prompt, which is what makes the retry
-    // the same prompt rather than a longer one. A prompt that reached the
-    // tool loop keeps everything it appended: truncating tool results
-    // away would make a retry re-dispatch calls the tools already ran.
     const msgs_before = session.msgs.items.len;
-    if (session.msgs.items.len == 0) {
+    if (msgs_before == 0) {
         try conversation_mod.openConversation(conn.gpa, &session.msgs, session.system_text, text);
-        // The log's own slices are the session's, not the connection's:
-        // `conn.arena` is the process's and is never freed, so a log opened
-        // on it retained its name and directory copies for every session
-        // this connection ever served, closed ones included.
-        session.log = sessionFromOpts(io, session.arena_state.allocator(), environ, &session.opts);
+        if (session.log == null)
+            session.log = sessionFromOpts(io, session.arena_state.allocator(), environ, &session.opts);
     } else {
         try conversation_mod.appendMessage(conn.gpa, &session.msgs, "user", text);
     }
-    // On any error exit from here on, take this prompt's user message back
-    // unless the tool loop got as far as appending to the conversation:
-    // a tool or assistant message in the tail means work already happened
-    // that a retry must not replay, and its absence means `run` failed at
-    // the provider before dispatching anything. Content is JSON-escaped
-    // in `msgs`, so the markers cannot match inside the user's own text.
-    errdefer {
-        const tail = session.msgs.items[msgs_before..];
-        if (std.mem.indexOf(u8, tail, "\"role\":\"tool\"") == null and
-            std.mem.indexOf(u8, tail, "\"role\":\"assistant\"") == null)
-            session.msgs.shrinkRetainingCapacity(msgs_before);
-    }
+    session.context.received_response = false;
+    // Compaction can move the trailing user message, so its old offset is
+    // unreliable. The role and key are unescaped JSON, outside message text.
+    defer if (!session.context.received_response) {
+        if (msgs_before == 0) {
+            session.msgs.clearRetainingCapacity();
+        } else if (std.mem.lastIndexOf(u8, session.msgs.items, ",{\"role\":\"user\",\"content\":")) |offset| {
+            session.msgs.shrinkRetainingCapacity(offset);
+        }
+    };
 
     // The prefix and the endpoint are one prompt's, and they are built from
     // this prompt's arena rather than the connection's. `conn.arena` is the
@@ -13832,7 +13954,7 @@ fn acpPromptTurn(
     const prompt_arena = prompt_arena_state.allocator();
     const prefix = try bodyPrefix(prompt_arena, session.opts);
     const ep = try endpoint(io, prompt_arena, &session.opts);
-    const ended = run(client, io, conn.gpa, prompt_arena, session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage) catch |err| {
+    const ended = run(client, io, conn.gpa, prompt_arena, session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage, &session.context) catch |err| {
         if (prompt.cancel.load(.acquire) or err == error.Cancelled or err == error.Canceled)
             return acp_cancelled_stop;
         // The caller names this one on stderr with the prompt's time beside it,

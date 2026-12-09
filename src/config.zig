@@ -268,6 +268,7 @@ pub const ModelLimits = struct {
     model: []const u8,
     context_window: ?u32 = null,
     max_tokens: ?u32 = null,
+    compaction_ratio: ?f64 = null,
 };
 
 /// What the file said, with the defaults for everything it did not say.
@@ -290,8 +291,8 @@ pub const Config = struct {
     models: []const []const u8 = &.{},
     model_limits: []const ModelLimits = &.{},
     model_limits_problem: ?[]const u8 = null,
-    /// Ask the provider's `GET <base_url>/models` for more ids to add to
-    /// `models` when an ACP client opens its first session.
+    /// Ask the provider for model limits and ACP selector entries through
+    /// `GET <base_url>/models`.
     discover_models: bool = false,
     base_url: []const u8 = "",
     api_key: []const u8 = "",
@@ -787,7 +788,8 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     config.model_limits = limits.items;
     for (limits.items) |entry| {
         if (config.model_limits_problem != null) break;
-        if (entry.context_window == null and entry.max_tokens == null) config.model_limits_problem = entry.model;
+        if (entry.context_window == null and entry.max_tokens == null and entry.compaction_ratio == null)
+            config.model_limits_problem = entry.model;
         if (entry.context_window) |window| {
             if (window < 2 or (entry.max_tokens orelse 0) >= window) config.model_limits_problem = entry.model;
         }
@@ -825,6 +827,13 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
     const eq = std.mem.indexOfScalar(u8, line, '=') orelse return false;
     const key = std.mem.trim(u8, line[0..eq], " \t");
     const value = std.mem.trim(u8, stripComment(line[eq + 1 ..]), " \t");
+    if (std.mem.eql(u8, key, "compaction_ratio")) {
+        if (limits.compaction_ratio != null) return false;
+        const ratio = std.fmt.parseFloat(f64, value) catch return false;
+        if (!(ratio > 0 and ratio <= 1)) return false;
+        limits.compaction_ratio = ratio;
+        return true;
+    }
     const target = if (std.mem.eql(u8, key, "context_window"))
         &limits.context_window
     else if (std.mem.eql(u8, key, "max_tokens"))
@@ -1806,6 +1815,7 @@ test "model limits use quoted model ids and positive integer ceilings" {
         \\models = ["vendor/model.1", "b"]
         \\[model_limits."vendor/model.1"] # published limits
         \\context_window = 262_144
+        \\compaction_ratio = 0.85
         \\max_tokens = 65_536 # request cap
         \\[model_limits.'b']
         \\max_tokens = 8192
@@ -1820,6 +1830,7 @@ test "model limits use quoted model ids and positive integer ceilings" {
     try std.testing.expectEqualStrings("vendor/model.1", config.model_limits[0].model);
     try std.testing.expectEqual(@as(?u32, 262144), config.model_limits[0].context_window);
     try std.testing.expectEqual(@as(?u32, 65536), config.model_limits[0].max_tokens);
+    try std.testing.expectEqual(@as(?f64, 0.85), config.model_limits[0].compaction_ratio);
     try std.testing.expect(config.model_limits[1].context_window == null);
 
     const invalid = [_][]const u8{
@@ -1830,6 +1841,10 @@ test "model limits use quoted model ids and positive integer ceilings" {
         "max_tokens = 1\nmax_tokens = 2",
         "max_tokens = 16\ncontext_window = 16",
         "context_window = 1",
+        "compaction_ratio = 0",
+        "compaction_ratio = 1.1",
+        "compaction_ratio = nan",
+        "compaction_ratio = 0.8\ncompaction_ratio = 0.9",
         "unknown = 25",
         "max_tokens = 1\n[model_limits.'a']\nmax_tokens = 2",
     };

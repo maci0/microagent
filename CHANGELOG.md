@@ -14,6 +14,17 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- Read large prompts from a file or stdin with `--prompt-file`.
+
+### Changed
+
+- Base conversation compaction on the selected model's context window, using
+  provider metadata or config. Start at 80% by default, with a per-model
+  `compaction_ratio` override.
+- Accept up to 32 MiB of prompt text on each REPL line and in each ACP prompt.
+
 ## [0.37.0] - 2026-12-08
 
 ### Changed

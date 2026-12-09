@@ -211,7 +211,7 @@ pub fn compactMessages(
     scratch: std.mem.Allocator,
     floor: *usize,
 ) !void {
-    return compactMessagesAt(io, gpa, msgs, scratch, floor, conversation_soft_limit);
+    return compactMessagesAt(io, gpa, msgs, scratch, floor, conversation_soft_limit, conversation_soft_limit / 4);
 }
 
 pub fn compactMessagesAt(
@@ -221,9 +221,11 @@ pub fn compactMessagesAt(
     scratch: std.mem.Allocator,
     floor: *usize,
     soft_limit: usize,
+    target: usize,
 ) !void {
     if (msgs.items.len <= soft_limit) return;
     if (msgs.items.len <= floor.*) return;
+    std.debug.assert(target <= soft_limit);
 
     var arena_state = std.heap.ArenaAllocator.init(scratch);
     defer arena_state.deinit();
@@ -261,18 +263,14 @@ pub fn compactMessagesAt(
         },
     };
 
-    // Compact down to a quarter of the soft limit (100 KB) rather than half,
-    // so the conversation has 3x as much headroom before the next compaction
-    // mutates the prefix and invalidates the provider's KV cache.
-    const target = soft_limit / 4;
     var size = msgs.items.len;
     const wanted = msgs.items.len - target;
     size -= try elideToolResults(arena, array, min_elided_bytes, wanted);
     if (size > soft_limit) {
         // The pass above stopped short of the target, which it only does when
         // it ran out of eligible results: stopping at the target elides at
-        // least `wanted` bytes, which lands the conversation under half the
-        // soft limit and never reaches here. So every result over
+        // least `wanted` bytes, which lands the conversation at the target
+        // and never reaches here. So every result over
         // `min_elided_bytes` is already a marker, and a prompt that grows a
         // turn at a time with no ceiling is a run that eventually asks for a
         // context the provider refuses. Anything longer than the marker it

@@ -29,11 +29,14 @@ microagent -p "fix the failing test and run it"
 ```
 
 The prompt may also be the last bare argument, so `microagent "fix the failing test"` is the same run.
+For a multiline or large prompt, use `microagent --prompt-file task.txt` or pipe UTF-8 text
+into `microagent --prompt-file -`. Prompt files and piped prompts are capped at 32 MiB.
 
 `microagent --repl` reads one prompt per line, keeping conversation history. An optional argument
-runs as the first prompt. Blank lines are skipped; `/quit`, `/exit` or EOF exits, and `/help`
-repeats the session's commands. Each input line, including
-its newline, must fit in 64 KiB. Turn, time and token spending ceilings reset for each prompt;
+or named prompt file runs as the first prompt. A prompt file read from stdin consumes stdin
+and cannot be combined with the REPL. Blank lines are skipped. `/quit`, `/exit` or EOF exits,
+and `/help` repeats the session's commands. Each input line can hold up to 32 MiB of text.
+A terminal may impose a lower line limit. Turn, time and token spending ceilings reset for each prompt;
 stdout usage counters stay cumulative, and all responses share one session log. A failed or
 incomplete prompt ends the REPL with the usual exit status.
 
@@ -45,6 +48,7 @@ incomplete prompt ends the REPL with the usual exit status.
 microagent - tiny OpenAI-compatible coding agent
 
 usage: microagent [options] "<prompt>"
+       microagent [options] --prompt-file <path>
        microagent --repl [options] ["<prompt>"]
        microagent update [-c | --check]
        microagent upgrade [-c | --check]
@@ -57,6 +61,7 @@ usage: microagent [options] "<prompt>"
                          exits, /help lists the session's commands.
                          History is kept; ceilings reset per prompt
   -p, --print <prompt>   task to run (also accepted as a bare argument)
+      --prompt-file <path>  read the task as UTF-8 text, or use - for stdin
   -m, --model <model>    model id (env MICROAGENT_MODEL, config key
                          model, default deepseek/deepseek-v4-flash)
   -b, --base-url <url>   OpenAI-compatible base url (env
@@ -201,7 +206,7 @@ subcommands:
 examples:
   microagent "fix the failing test in src/net.zig and run it"
   microagent --max-turns 20 "review the diff and stop"
-  microagent --print "$(cat task.txt)"
+  microagent --prompt-file task.txt
   microagent -- "explain why -Werror is failing in src/net.zig"
 
 exit status: 0 the run finished, 1 the run failed, 2 the command line or the
@@ -377,7 +382,7 @@ schemas, `max_tokens`, optional reasoning and temperature settings, a Claude mod
 [cache markers](#prompt-cache), and retained assistant reasoning. Headers are authorization, content type, accepted response type, the user agent and
 every entry of the config's `headers` table; OpenCode also receives a random `x-opencode-session`
 ID shared by the turns in one process, which holds no machine name, account name or other local
-identifier. Under ACP with `discover_models = true`, the first session also sends one
+identifier. With `discover_models = true`, a CLI run or the first ACP session also sends one
 `GET <base_url>/models` with the same key and `headers` ([provider settings](#provider-settings)).
 
 The credential guards under [Tools](#tools) keep key material out of a tool result, and the `git`
@@ -573,33 +578,36 @@ models = ["vendor/large", "vendor/small"]
 [model_limits."vendor/large"]
 context_window = 1048576
 max_tokens = 131072
+compaction_ratio = 0.80
 
 [model_limits."vendor/small"]
 context_window = 32768
 max_tokens = 8192
 ```
 
-Either limit can stand alone. Both take positive integers. A context window
-must be at least two tokens, and a configured `max_tokens` must be smaller
-than its window. Invalid or duplicate tables stop startup. CLI runs and ACP
-sessions use the selected model's limits. The requested output cap comes from
-`--max-tokens`, then `MICROAGENT_MAX_TOKENS`, then the model table, then 65,536.
+Each setting is optional. A context window must be at least two tokens. A configured
+`max_tokens` must be positive and smaller than its configured context window.
+`compaction_ratio` must be greater than zero and at most one. Invalid or duplicate
+tables stop startup. CLI runs and ACP sessions use the selected model's limits.
 
-With a context window set, microagent estimates the prompt at one token per
-three serialized request bytes, including tools and conversation history.
-It compacts old tool results earlier when needed to make room for output,
-then lowers the requested output cap to fit the estimated remaining window.
-If the estimate leaves zero output tokens, it stops before sending the
-request. The provider uses its own tokenizer and enforces the exact limit.
+With a known context window, Microagent begins compacting old tool results when
+estimated input exceeds 80% of the window by default. The per-model ratio changes
+that threshold. Compaction can start earlier to reserve output tokens and a small
+estimation margin. Without a known window, the 400 KiB conversation threshold applies.
+Microagent uses reported prompt tokens for unchanged history and estimates new input at
+one token per three serialized bytes. It lowers the requested output cap if necessary.
+If the provider explicitly rejects the context, it retries once when it can trim
+tool history or lower the output cap. User messages are preserved.
 
-`discover_models = true` adds the provider's own list. When an ACP client opens its first session,
-microagent sends one `GET <base_url>/models` with the key and the `headers` table and adds each
-`data[].id` the configured list (or `model` alone) does not already name, sorted, after it. The
-default stays `model`, first among its own list. The answer is the provider's: an id longer than
-256 bytes or holding a space or control byte is dropped, a repeat is named once, at most 512 are
-added, and a body over 4 MiB or nested past 64 levels is refused. Discovery is given 10 seconds;
-a failure, a status other than 200 or a missing base url or key leaves the configured list and
-names the reason once on stderr. A terminal run does not ask, since it only uses the default.
+`discover_models = true` fetches `GET <base_url>/models` once on a terminal run or when
+the first ACP session opens. It uses valid limits advertised for the selected model
+and adds discovered IDs to the ACP selector. An explicit `context_window` overrides
+the advertised window. The requested output cap comes from `--max-tokens`, then
+`MICROAGENT_MAX_TOKENS`, then the model table, then 65,536. An advertised output
+limit can cap any of those values. If a server omits context metadata, set
+`context_window` in the model table to use its full window. Discovery has a
+10-second deadline and a 4 MiB response limit. If it fails, the configured
+models and limits still apply.
 
 `model` defaults to `deepseek/deepseek-v4-flash` when no source names one. `base_url` and `api_key`
 have no default: a run that names neither is refused before the first request, with the message
@@ -1041,7 +1049,8 @@ multi-turn run the counter should climb with the conversation; see [Prompt cache
 
 Two bounds keep a long run from re-sending without limit:
 
-- **Compaction.** Past 400 KB of conversation, the content of the oldest large tool results is
+- **Compaction.** When the selected model approaches its [context budget](#config-file), or when
+  conversation history exceeds 400 KiB with no known context window, old tool output is
   replaced with `[earlier tool output elided: N bytes]`, leaving everything ahead of the first one
   untouched. The system prompt names the marker as the harness's own and tells the model to rerun
   the tool if it needs the output. `cached_tokens` dips on the turn a compaction lands on.
@@ -1280,7 +1289,8 @@ required.
 
 `microagent acp` serves the Agent Client Protocol (ACP) v1 on stdin and stdout. A client
 launches it as a subprocess, sends JSON-RPC 2.0 frames, and receives streamed
-`session/update` notifications and one result per prompt. Configuration, provider
+`session/update` notifications and one result per prompt. Frames are capped at 64 MiB,
+with up to 32 MiB of decoded prompt text. Configuration, provider
 credentials, skills, tools, MCP servers, the [tool environment](#tool-environment)
 and the session log resolve as they do for a terminal run; the sandbox roots are
 fixed at launch ([sandbox](#sandbox)). Each session connects the config's MCP

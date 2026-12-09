@@ -41,7 +41,7 @@ class Provider(BaseHTTPRequestHandler):
     bodies: ClassVar[list[bytes]] = []
     paths: ClassVar[list[str]] = []
     # The request headers of each POST, lower-cased names, in arrival order.
-    headers: ClassVar[list[dict[str, str]]] = []
+    post_headers: ClassVar[list[dict[str, str]]] = []
     # The request headers of each GET, kept apart so a POST count stays one.
     get_headers: ClassVar[list[dict[str, str]]] = []
     # The `GET /models` answer; None answers 404.
@@ -63,6 +63,7 @@ class Provider(BaseHTTPRequestHandler):
     tool_call_args = ""
     # Answer HTTP 400 to a top-level cache marker ("top") or to any ("any").
     refuse_cache = ""
+    context_rejections = 0
     # Answer HTTP 429 to this many requests first, with this `retry-after`
     # ("" sends none), then HTTP 503 to the next `server_errors`.
     rate_limited = 0
@@ -87,6 +88,7 @@ class Provider(BaseHTTPRequestHandler):
         cls.reasoning_content = None
         cls.tool_call_args = ""
         cls.refuse_cache = ""
+        cls.context_rejections = 0
         cls.rate_limited = 0
         cls.retry_after = "3"
         cls.server_errors = 0
@@ -118,7 +120,7 @@ class Provider(BaseHTTPRequestHandler):
         """
         body = Provider.seen[-1]
         refused = {"": False, "top": "cache_control" in body, "any": "cache_control" in json.dumps(body)}
-        if refused[Provider.refuse_cache]:
+        if refused[Provider.refuse_cache] or len(Provider.seen) <= Provider.context_rejections:
             return 400
         if len(Provider.seen) <= Provider.rate_limited:
             return 429
@@ -173,7 +175,7 @@ class Provider(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
         Provider.paths.append(self.path)
-        Provider.headers.append({k.lower(): v for k, v in self.headers.items()})
+        Provider.post_headers.append({k.lower(): v for k, v in self.headers.items()})
         raw = self.rfile.read(int(self.headers["content-length"]))
         Provider.bodies.append(raw)
         Provider.seen.append(json.loads(raw))
@@ -185,8 +187,14 @@ class Provider(BaseHTTPRequestHandler):
             self.send_response(status)
             if status == 429 and Provider.retry_after:
                 self.send_header("retry-after", Provider.retry_after)
-            self.send_header("content-length", "0")
+            body = (
+                b'{"error":{"code":"context_length_exceeded"}}'
+                if status == 400 and len(Provider.seen) <= Provider.context_rejections
+                else b""
+            )
+            self.send_header("content-length", str(len(body)))
             self.end_headers()
+            self.wfile.write(body)
             return
         if Provider.hang:
             if Provider.hang_body:
@@ -290,7 +298,7 @@ def invoke(
     Provider.seen.clear()
     Provider.bodies.clear()
     Provider.paths.clear()
-    Provider.headers.clear()
+    Provider.post_headers.clear()
     # A wholly synthetic environment keeps user credentials and settings out.
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -583,7 +591,10 @@ def check(binary: Path, root: Path, url: str) -> None:
 
     result = invoke(binary, root, url, ["--repl"], "/quit\n")
     expect(result.returncode == 0 and not Provider.seen and not result.stdout, result.stderr)
-    result = invoke(binary, root, url, ["--repl"], "x" * (64 * 1024) + "\n")
+    task = "x" * (300 * 1024)
+    result = invoke(binary, root, url, ["--repl"], task + "\n")
+    expect(result.returncode == 0 and Provider.seen[0]["messages"][-1]["content"] == task, result.stderr)
+    result = invoke(binary, root, url, ["--repl"], "x" * (32 * 1024 * 1024 + 1) + "\n")
     expect(result.returncode == 2 and "REPL prompt" in result.stderr and not Provider.seen, result.stderr)
 
     result = invoke(binary, root, url, ["one task"], "ignored\n")
@@ -901,7 +912,7 @@ def check_provider_headers(binary: Path, root: Path, url: str) -> None:
         path.write_text(f'impersonate = "{preset}"\n')
         result = invoke(binary, root, url, ["agent identity"], "", MICROAGENT_CONFIG=str(path))
         expect(result.returncode == 0, result)
-        sent = Provider.headers[-1]
+        sent = Provider.post_headers[-1]
         expect(sent.get("user-agent", "").startswith(agent), sent)
         if companion:
             expect(bool(sent.get(companion)), sent)
@@ -919,26 +930,29 @@ def check_provider_headers(binary: Path, root: Path, url: str) -> None:
             result = invoke(binary, root, url, ["use a tool"], "", MICROAGENT_CONFIG=str(path))
             Provider.tool_call_args = ""
             Provider.reasoning_content = None
-            expect(result.returncode == 0 and len(Provider.headers) == 2, result)
+            expect(result.returncode == 0 and len(Provider.post_headers) == 2, result)
             session_header = "x-opencode-session" if preset == "opencode" else "session_id"
-            expect(Provider.headers[0][session_header] == Provider.headers[1][session_header], Provider.headers)
+            expect(
+                Provider.post_headers[0][session_header] == Provider.post_headers[1][session_header],
+                Provider.post_headers,
+            )
     path.write_text(
         'impersonate = "codex"\n'
         'headers = { "x-grok-client-version" = "1.0.77", X-Team = "core", USER-AGENT = "opencode/2.4.1" }\n'
     )
     result = invoke(binary, root, url, ["provider headers"], "", MICROAGENT_CONFIG=str(path))
-    expect(result.returncode == 0 and len(Provider.headers) == 1, result)
-    sent = Provider.headers[0]
+    expect(result.returncode == 0 and len(Provider.post_headers) == 1, result)
+    sent = Provider.post_headers[0]
     expect(sent.get("x-grok-client-version") == "1.0.77" and sent.get("x-team") == "core", sent)
     expect(sent.get("authorization") == "Bearer test", sent)
     expect(sent.get("user-agent") == "opencode/2.4.1", sent)
     path.write_text('impersonate = "opencode"\nheaders = { X-Session-Affinity = "custom-affinity" }\n')
     result = invoke(binary, root, url, ["session affinity override"], "", MICROAGENT_CONFIG=str(path))
-    expect(result.returncode == 0 and Provider.headers[0].get("x-session-affinity") == "custom-affinity", result)
+    expect(result.returncode == 0 and Provider.post_headers[0].get("x-session-affinity") == "custom-affinity", result)
     path.write_text('headers = { Authorization = "Bearer stolen" }\n')
     result = invoke(binary, root, url, ["reserved header"], "", MICROAGENT_CONFIG=str(path))
     expect("headers" in result.stderr, result)
-    expect(all(h.get("authorization") == "Bearer test" for h in Provider.headers), Provider.headers)
+    expect(all(h.get("authorization") == "Bearer test" for h in Provider.post_headers), Provider.post_headers)
 
 
 class AcpClient:
@@ -1043,6 +1057,51 @@ def check_model_limits(binary: Path, root: Path, url: str) -> None:
     expect(result.returncode == 2 and not Provider.seen and "model_limits" in result.stderr, result)
 
 
+def check_long_context(binary: Path, root: Path, url: str) -> None:
+    Provider.reset()
+    task = "first line\n" + "example text " * 30_000 + "\nlast line\n"
+    path = root / "task.txt"
+    path.write_text(task)
+    for source, stdin in ((str(path), ""), ("-", task)):
+        result = invoke(binary, root, url, ["--prompt-file", source], stdin)
+        expect(result.returncode == 0 and Provider.seen[0]["messages"][-1]["content"] == task, result.stderr)
+    result = invoke(binary, root, url, ["--prompt-file", "-", "another task"], task)
+    expect(result.returncode == 2 and not Provider.seen, result.stderr)
+
+    config = root / "context.toml"
+    config.write_text('model = "large"\ndiscover_models = true\n')
+    env = {"MICROAGENT_CONFIG": str(config)}
+    Provider.models_body = b'{"data":[{"id":"large","context_length":9000,"max_output_tokens":256}]}'
+    Provider.tool_call_args = json.dumps({"command": "printf '%024000d' 1"})
+    Provider.reasoning_content = ""
+    for settings, elided in (("", True), ("compaction_ratio = 0.98", False), ("context_window = 4000000", False)):
+        config.write_text(
+            f'model = "large"\ndiscover_models = true\n[model_limits.large]\n{settings}\n'
+            if settings
+            else 'model = "large"\ndiscover_models = true\n'
+        )
+        result = invoke(binary, root, url, ["keep the tool output"], "", **env)
+        expect(result.returncode == 0 and len(Provider.seen) == 2, result.stderr)
+        expect(Provider.seen[0]["max_tokens"] == 256, "advertised output cap was ignored")
+        retained = Provider.seen[-1]["messages"][-1]["content"]
+        expect(retained.startswith("[earlier tool output elided:") == elided, result.stderr)
+
+    config.write_text('model = "large"\n[model_limits.large]\ncontext_window = 4_000_000\n')
+    Provider.reset()
+    big_task = "abc " * 2_900_000
+    result = invoke(binary, root, url, ["--prompt-file", "-"], big_task, **env)
+    expect(result.returncode == 0 and Provider.seen[0]["messages"][-1]["content"] == big_task, result.stderr)
+
+    Provider.reset()
+    Provider.context_rejections = 1
+    result = invoke(binary, root, url, ["--max-tokens", "64", "keep this prompt"], "")
+    expect(result.returncode == 0 and [req["max_tokens"] for req in Provider.seen] == [64, 32], result.stderr)
+    expect(Provider.seen[0]["messages"] == Provider.seen[1]["messages"], "retry altered the input")
+    Provider.context_rejections = 3
+    result = invoke(binary, root, url, ["--max-tokens", "64", "keep this prompt"], "")
+    expect(result.returncode == 1 and len(Provider.seen) == 2, result.stderr)
+
+
 def check_claude_cache(binary: Path, root: Path, url: str) -> None:
     """A Claude model's request carries cache markers with the configured TTL, 1 hour unless
     `prompt_cache` says otherwise; `"off"` and any other model's request carry none."""
@@ -1145,16 +1204,29 @@ def check_acp_discover_models(binary: Path, root: Path, url: str) -> None:
         'model = "b"\nmodels = ["b", "a"]\ndiscover_models = true\n'
         'impersonate = "opencode"\nheaders = { X-Team = "core" }\n'
     )
-    listed = [{"id": "z"}, {"id": "a"}, {"id": "bad id"}, {"id": "y"}]
+    listed = [
+        {"id": "z"},
+        {"id": "a"},
+        {"id": "bad id"},
+        {"id": "y", "context_length": 4_000_000, "max_output_tokens": 321},
+    ]
     Provider.models_body = json.dumps({"object": "list", "data": listed}).encode()
     client = AcpClient(binary, root, url, MICROAGENT_CONFIG=str(path))
     try:
         client.call("initialize", {"protocolVersion": 1})
         expect(not Provider.get_headers, "discovery ran before the first session")
         for _ in range(2):
-            model = model_option(client.call("session/new", {"cwd": str(root), "mcpServers": []})["result"])
+            session = client.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]
+            model = model_option(session)
             options = [o["value"] for o in model["options"]]
             expect(model["currentValue"] == "b" and options == ["b", "a", "y", "z"], model)
+        sid = session["sessionId"]
+        client.call("session/set_config_option", {"sessionId": sid, "configId": "model", "value": "y"})
+        text = "example " * (64 * 1024)
+        reply = client.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
+        expect(reply["result"]["stopReason"] == "end_turn", reply)
+        expect(Provider.seen[-1]["max_completion_tokens"] == 321, "ACP ignored the selected model's output cap")
+        expect(Provider.seen[-1]["messages"][-1]["content"] == text, "ACP changed the prompt")
     finally:
         client.close()
     expect(len(Provider.get_headers) == 1, Provider.get_headers)
@@ -1320,13 +1392,12 @@ def load_harbor() -> ModuleType:
     return adapter
 
 
-def check_stall_over_cap(binary: Path, root: Path, url: str, adapter: object, name: str) -> None:
+def check_stall_over_cap(binary: Path, root: Path, url: str, adapter: ModuleType, name: str) -> None:
     # One past the cap is refused on both readers, before any turn.
     Provider.reset()
     with patch.dict(os.environ, {"MICROAGENT_API_KEY": "test", "MICROAGENT_BASE_URL": url, name: "601"}, clear=True):
         try:
-            # because: adapter is the Harbor module loaded as object, so its members are untyped here
-            adapter.validate_env()  # type: ignore[attr-defined]
+            adapter.validate_env()
         except RuntimeError as error:
             expect(name in str(error), error)
         else:
@@ -1340,13 +1411,12 @@ def check_stall_over_cap(binary: Path, root: Path, url: str, adapter: object, na
     )
 
 
-def check_canonical_numbers(binary: Path, root: Path, url: str, adapter: object) -> None:
+def check_canonical_numbers(binary: Path, root: Path, url: str, adapter: ModuleType) -> None:
     for name in ("MICROAGENT_MAX_TOKENS", "MICROAGENT_STALL_TIMEOUT", "MICROAGENT_MAX_SPEND_TOKENS"):
         for value in ("١٢", "+12", "1_2"):
             with patch.dict(os.environ, {name: value}, clear=True):
                 try:
-                    # because: adapter is the Harbor module loaded as object, so its members are untyped here
-                    adapter.optional_ceiling(name)  # type: ignore[attr-defined]
+                    adapter.optional_ceiling(name)
                 except RuntimeError as error:
                     expect(name in str(error), error)
                 else:
@@ -1554,6 +1624,7 @@ if __name__ == "__main__":
             check_reasoning_config(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_provider_headers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_model_limits(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_long_context(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_claude_cache(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_rate_limit(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_models(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

@@ -247,7 +247,7 @@ pub const Prompt = struct {
 /// would be charged for it on every turn after. Past this the prompt is
 /// refused rather than truncated, so a cut prompt never reads as the prompt
 /// the user sent.
-const max_prompt_bytes: usize = 256 * 1024;
+pub const max_prompt_bytes: usize = 32 * 1024 * 1024;
 
 pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt {
     if (params != .object) return error.InvalidParams;
@@ -260,7 +260,7 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
         const kind = try stringField(block, "type");
         if (std.mem.eql(u8, kind, "text")) {
             const text = try stringField(block, "text");
-            try out.appendSlice(allocator, text);
+            try appendPrompt(allocator, &out, text);
             continue;
         }
         if (std.mem.eql(u8, kind, "resource_link")) {
@@ -278,15 +278,15 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
                 try chat.percentDecode(allocator, uri["file://".len..])
             else
                 uri;
-            try out.appendSlice(allocator, "\n[resource: ");
-            try out.appendSlice(allocator, name);
-            try out.appendSlice(allocator, " (");
-            try out.appendSlice(allocator, shown);
+            try appendPrompt(allocator, &out, "\n[resource: ");
+            try appendPrompt(allocator, &out, name);
+            try appendPrompt(allocator, &out, " (");
+            try appendPrompt(allocator, &out, shown);
             if (!std.mem.eql(u8, shown, uri)) {
-                try out.appendSlice(allocator, " from ");
-                try out.appendSlice(allocator, uri);
+                try appendPrompt(allocator, &out, " from ");
+                try appendPrompt(allocator, &out, uri);
             }
-            try out.appendSlice(allocator, ")]\n");
+            try appendPrompt(allocator, &out, ")]\n");
             continue;
         }
         if (std.mem.eql(u8, kind, "resource")) {
@@ -295,11 +295,11 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
             const uri = try stringField(resource, "uri");
             if (resource.object.get("text")) |text_value| {
                 if (text_value != .string) return error.InvalidParams;
-                try out.appendSlice(allocator, "\n[resource: ");
-                try out.appendSlice(allocator, uri);
-                try out.appendSlice(allocator, "]\n");
-                try out.appendSlice(allocator, text_value.string);
-                try out.appendSlice(allocator, "\n");
+                try appendPrompt(allocator, &out, "\n[resource: ");
+                try appendPrompt(allocator, &out, uri);
+                try appendPrompt(allocator, &out, "]\n");
+                try appendPrompt(allocator, &out, text_value.string);
+                try appendPrompt(allocator, &out, "\n");
                 continue;
             }
             // A blob is not text this model can read. Keep the fact that the
@@ -307,15 +307,19 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
             // the context on base64 bytes the model cannot use.
             const blob = resource.object.get("blob") orelse return error.InvalidParams;
             if (blob != .string) return error.InvalidParams;
-            try out.appendSlice(allocator, "\n[resource: ");
-            try out.appendSlice(allocator, uri);
-            try out.appendSlice(allocator, " (binary resource attached; base64 bytes omitted)]\n");
+            try appendPrompt(allocator, &out, "\n[resource: ");
+            try appendPrompt(allocator, &out, uri);
+            try appendPrompt(allocator, &out, " (binary resource attached; base64 bytes omitted)]\n");
             continue;
         }
         return error.InvalidParams;
     }
-    if (out.items.len > max_prompt_bytes) return error.InvalidParams;
     return .{ .text = try out.toOwnedSlice(allocator) };
+}
+
+fn appendPrompt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
+    if (bytes.len > max_prompt_bytes - out.items.len) return error.InvalidParams;
+    try out.appendSlice(allocator, bytes);
 }
 
 /// The session capabilities this agent advertises. `load` is not one of them:

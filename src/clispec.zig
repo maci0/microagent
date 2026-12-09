@@ -364,7 +364,7 @@ fn writeDocument(doc: *Doc, filter: []const u8) !void {
     try doc.fieldStr("clispec", "0.3");
     try doc.fieldStr("name", "microagent");
     try doc.fieldStr("version", version);
-    try doc.fieldStr("description", "Tiny OpenAI-compatible coding agent. The default invocation is microagent [flags] \"<prompt>\" and is not a named subcommand: a bare word other than help, schema, setup, update, or acp is the task. That run's stdout is the model's text plus one {\"type\":\"usage\"} line per response, and -o does not re-encode it. A retry is not safe, because the run edits the tree and calls tools, and there is no idempotency key.");
+    try doc.fieldStr("description", "Tiny OpenAI-compatible coding agent. The default invocation is microagent [flags] \"<prompt>\" and is not a named subcommand: a bare word other than help, schema, setup, update, or acp is the task. The default invocation also accepts --prompt-file PATH for up to 32 MiB of UTF-8 text, or --prompt-file - for stdin. That run's stdout is the model's text plus one {\"type\":\"usage\"} line per response, and -o does not re-encode it. A retry is not safe, because the run edits the tree and calls tools, and there is no idempotency key.");
     try doc.field("output");
     try doc.beginObj();
     try doc.fieldStr("tty", "text");
@@ -565,7 +565,7 @@ fn writeUpdateCommand(doc: *Doc, name: []const u8) !void {
 fn writeAcpCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "acp");
-    try doc.fieldStr("description", "Serve the Agent Client Protocol v1 on stdin and stdout until the client closes stdin, then exit 0. Frames are JSON-RPC, not this program's -o envelope, and -o does not change them. Accepts the run flags that configure a session (--config, --model, --base-url, --api-key, --ca-bundle, --reasoning-effort, --temperature, --budget, --max-spend-tokens, --max-turns, --max-tokens, --stall-timeout); a prompt, --print, or --repl is refused. A terminal is not required. A retry is not safe: a session edits the tree and calls tools, and there is no idempotency key.");
+    try doc.fieldStr("description", "Serve the Agent Client Protocol v1 on stdin and stdout until the client closes stdin, then exit 0. Frames are JSON-RPC, not this program's -o envelope, and -o does not change them. Accepts the run flags that configure a session (--config, --model, --base-url, --api-key, --ca-bundle, --reasoning-effort, --temperature, --budget, --max-spend-tokens, --max-turns, --max-tokens, --stall-timeout); a prompt, --print, --prompt-file, or --repl is refused. A terminal is not required. A retry is not safe: a session edits the tree and calls tools, and there is no idempotency key.");
     try doc.fieldStr("effects", "non_idempotent");
     try doc.fieldStr("output_kind", "opaque");
     try doc.fieldStr("media_type", "application/json");

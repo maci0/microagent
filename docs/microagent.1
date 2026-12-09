@@ -9,6 +9,10 @@ microagent \- tiny OpenAI-compatible coding agent
 .RI [ options ]
 .RI "\(dqprompt\(dq"
 .br
+.B microagent
+.RI [ options ]
+.BI \-\-prompt\-file " path"
+.br
 .B microagent \-\-repl
 .RI [ options ]
 .RI [ "\(dqprompt\(dq" ]
@@ -42,6 +46,9 @@ C library on Linux.
 .PP
 The task is the bare argument, or the value of
 .BR \-\-print .
+Use
+.B \-\-prompt\-file
+for long or multiline tasks.
 Two bare arguments are a usage error rather than a prompt. A bare
 .B help
 prints the built-in usage text when the prompt is still empty, and
@@ -87,16 +94,21 @@ when that variable contains an invalid value. The environment takes precedence
 over the config file.
 .TP
 .B \-\-repl
-Read one prompt per line and keep conversation history. An optional argument
-is the first prompt. Blank lines are skipped; /quit, /exit or EOF exits, and
-/help repeats the session's commands. Each line,
-including its newline, must fit in 64 KiB. Turn, time and token spending
+Read one prompt per line and keep conversation history. A prompt argument or
+named prompt file can provide the first prompt. Blank lines are skipped.
+/quit, /exit or EOF exits, and /help repeats the session's commands. Each line
+can hold up to 32 MiB of text. Turn, time and token spending
 ceilings reset for each prompt. Usage counters stay cumulative and responses
 share one session log. A failed or incomplete prompt ends the REPL with the
 usual exit status.
 .TP
 .BR \-p ", " \-\-print " " \fIprompt\fR
 Task to run, also accepted as a bare argument.
+.TP
+.BI \-\-prompt\-file " path"
+Read up to 32 MiB of UTF-8 prompt text from a file. Use
+.B \-
+to read stdin. A named file can supply the first prompt in the REPL.
 .TP
 .BR \-m ", " \-\-model " " \fImodel\fR
 Model id sent to the provider. Environment
@@ -156,11 +168,15 @@ the built-in defaults apply.
 A table named
 .B [model_limits.\(dqmodel-id\(dq]
 can set
-.B context_window
+.BR context_window ,
+.BR max_tokens ,
 and
-.B max_tokens
-for that model. ACP switches apply the new model's limits. The context budget
-uses a byte-based estimate. The provider enforces its exact token limit.
+.B compaction_ratio
+for that model. When the context window is known, compaction starts at 80%
+by default, with room reserved for output. Set
+.B discover_models
+to true to read model limits advertised by the endpoint. A configured context
+window overrides the advertised window. The provider enforces its exact limit.
 .TP
 .BI \-\-ca\-bundle " file"
 PEM file to trust instead of the system store. Environment
@@ -465,7 +481,7 @@ Run a task whose text is in a file:
 .PP
 .RS
 .EX
-microagent --print "$(cat task.txt)"
+microagent --prompt-file task.txt
 .EE
 .RE
 .PP
