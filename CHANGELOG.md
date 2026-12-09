@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.38.0] - 2026-12-09
+
 ### Added
 
 - Read large prompts from a file or stdin with `--prompt-file`.
@@ -4089,7 +4091,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.37.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.38.0...HEAD
+[0.38.0]: https://github.com/maci0/microagent/compare/v0.37.0...v0.38.0
 [0.37.0]: https://github.com/maci0/microagent/compare/v0.36.0...v0.37.0
 [0.36.0]: https://github.com/maci0/microagent/compare/v0.35.0...v0.36.0
 [0.35.0]: https://github.com/maci0/microagent/compare/v0.34.1...v0.35.0
