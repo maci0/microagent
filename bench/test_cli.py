@@ -10,6 +10,8 @@ import pty
 import re
 import select
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -695,6 +697,46 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 3, result)
         finally:
             Provider.reset()
+            server.shutdown()
+            thread.join()
+
+
+def check_request_write_retry(binary: Path, root: Path) -> None:
+    class DropUpload(Provider):
+        dropped = False
+
+        def do_POST(self) -> None:
+            if type(self).dropped:
+                super().do_POST()
+                return
+            self.rfile.read(4096)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            self.close_connection = True
+            type(self).dropped = True
+
+    Provider.reset()
+    path = root / "write-retry.toml"
+    path.write_text(
+        'model = "write-probe"\nrate_limit_attempts = 2\nrate_limit_backoff_ms = 1\n'
+        "[model_limits.write-probe]\ncontext_window = 4_000_000\nmax_tokens = 64\n"
+    )
+    task = "x" * (8 * 1024 * 1024)
+    with ThreadingHTTPServer(("127.0.0.1", 0), DropUpload) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/v1"
+            result = invoke(binary, root, url, ["--prompt-file", "-"], task, MICROAGENT_CONFIG=str(path))
+            expect(result.returncode == 0 and result.stdout.startswith("answer"), result.stderr)
+            expect(
+                re.search(
+                    r"sending the request body.*(ConnectionResetByPeer|SocketUnconnected).*attempt 2/2", result.stderr
+                )
+                is not None,
+                result.stderr,
+            )
+            expect(len(Provider.seen) == 1 and Provider.seen[0]["messages"][-1]["content"] == task, result.stderr)
+        finally:
             server.shutdown()
             thread.join()
 
@@ -1639,6 +1681,7 @@ if __name__ == "__main__":
             if sys.argv[2:] == ["--retry-check"]:
                 check_rate_limit(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
                 check_response_head_retry(binary, Path(temp))
+                check_request_write_retry(binary, Path(temp))
                 print("Provider retry checks passed")
                 raise SystemExit(0)
             check_refs(Path(temp))
@@ -1648,6 +1691,7 @@ if __name__ == "__main__":
             check_setup_terminal(binary, Path(temp))
             check(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_response_head_retry(binary, Path(temp))
+            check_request_write_retry(binary, Path(temp))
             check_timeouts(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_response_cap(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_failed_turn_record(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

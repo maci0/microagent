@@ -14,6 +14,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- Retry transient socket failures during incomplete request uploads and report
+  the underlying error.
+
 ## [0.39.0] - 2026-12-09
 
 ### Fixed

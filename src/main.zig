@@ -5275,20 +5275,16 @@ fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u
 /// bytes on the wire are the same ones in the same order; only the copy is
 /// gone.
 ///
-/// `on_the_wire` is set once every byte has been handed to the socket, which
-/// is the same moment the provider can stop waiting for more and parse the
-/// turn. A `withStallTimeout` around this call can expire before `flush`
-/// returns and so report `error.Timeout` for a body that is already
-/// completely sent: without the flag the caller would class that as a
-/// pre-wire failure and re-POST a turn the provider has already generated
-/// and billed.
+/// `on_the_wire` is set before the final flush. An error or timeout during
+/// that flush can come after the provider received the complete request, so
+/// the caller must treat the turn as potentially billed.
 fn sendRequest(open: *std.http.Client.Request, chunk: []u8, prefix: []const u8, msgs: WireMessages, on_the_wire: *bool) !void {
     open.transfer_encoding = .{ .content_length = prefix.len + msgs.len() + body_close.len };
     var bw = try open.sendBodyUnflushed(chunk);
     try bw.writer.writeAll(prefix);
     try msgs.write(&bw.writer);
     try bw.writer.writeAll(body_close);
-    try bw.end();
+    try bw.endUnflushed();
     // Everything above wrote into the connection's send buffer; from here the
     // provider can be reading the turn whether or not `flush` reports back.
     on_the_wire.* = true;
@@ -5744,9 +5740,17 @@ fn streamChatOnce(
         var body_sent = false;
         withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, &body_chunk, prefix_now, wire, &body_sent }) catch |err| {
             const stage: request_stage = if (body_sent) .head else .sending;
-            if (worthAnotherAttempt(stage, err) and waitBeforeRetry(io, arena, shown_url, attempts.request, "", budget, &opts, "sending the request body to {s} failed ({s})", .{ shown_url, @errorName(err) })) continue;
-            if (body_sent) noteTurnSentInFull(io, arena, shown_url, @errorName(err));
-            return err;
+            const connection = open.connection.?;
+            connection.closing = true;
+            // The HTTP writer wraps socket errors as WriteFailed.
+            const cause: anyerror = if (err == error.WriteFailed) connection.stream_writer.err orelse err else err;
+            if (worthAnotherAttempt(stage, cause) and waitBeforeRetry(io, arena, shown_url, attempts.request, "", budget, &opts, "sending the request body to {s} failed ({s})", .{ shown_url, @errorName(cause) })) continue;
+            if (body_sent) {
+                noteTurnSentInFull(io, arena, shown_url, @errorName(cause));
+            } else {
+                net.note(io, arena, "microagent: sending the request body to {s} failed before it was complete ({s})\n", .{ shown_url, @errorName(cause) });
+            }
+            return cause;
         };
         if (debugOn()) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + wire.len() + body_close.len});
 
@@ -6543,7 +6547,7 @@ const request_stage = enum {
 /// on a stale connection even when all request bytes were written.
 fn worthAnotherAttempt(stage: request_stage, err: anyerror) bool {
     if (stage == .head) return false;
-    return net.transientTransportError(err);
+    return net.transientTransportError(err) or (stage == .sending and err == error.SocketUnconnected);
 }
 
 /// The operator's half of the head rule: a run that has lost a turn the
