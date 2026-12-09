@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-09
+
 ### Fixed
 
 - Preserve tool-call IDs and names across blank metadata in argument deltas. Ignore
@@ -4110,7 +4112,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.40.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/maci0/microagent/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/maci0/microagent/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/maci0/microagent/compare/v0.38.0...v0.39.0
 [0.38.0]: https://github.com/maci0/microagent/compare/v0.37.0...v0.38.0
