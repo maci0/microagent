@@ -14,6 +14,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- Apply the configured attempt limit and jittered Fibonacci backoff to retryable
+  provider failures, including dropped connections and early stream errors.
+
 ## [0.38.0] - 2026-12-09
 
 ### Added

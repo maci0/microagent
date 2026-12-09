@@ -344,9 +344,8 @@ const Options = struct {
     provider_order: []const []const u8 = &.{},
     provider_fallbacks: ?bool = null,
     provider_routing_off: bool = false,
-    /// Attempts at a request refused with HTTP 429, and the Fibonacci step of
-    /// the waits between them (`retryWaitMs`); config `rate_limit_attempts`
-    /// and `rate_limit_backoff_ms`.
+    /// Configured attempt cap and Fibonacci step for retryable provider failures.
+    /// Rate limits count separately from the other failures.
     rate_limit_attempts: u32 = 16,
     rate_limit_backoff_ms: u32 = 1000,
     /// Stop starting turns once this much time has passed on the monotonic
@@ -4662,6 +4661,8 @@ fn runTurn(
             switch (err) {
                 error.Cancelled, error.Canceled => return .cut_off,
                 error.BudgetExhausted, error.ResponseTooLarge => {
+                    if (err == error.BudgetExhausted)
+                        net.note(io, arena, "microagent: the time budget ran out while contacting {s}; the turn is discarded\n", .{ep.shown_url});
                     session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
                     return .cut_off;
                 },
@@ -5504,16 +5505,37 @@ test "OpenCode endpoints get a fresh session ID for each conversation" {
     try std.testing.expectEqual(@as(usize, 2), seeded.id_cursor);
 }
 
-/// One turn's completion, asked again while the provider reports a failure it
-/// says it did not generate.
-///
-/// A request the provider has is never sent twice, because the completion
-/// behind it may already have been generated and billed. An error frame that
-/// arrives before a byte of content is the provider saying that did not happen:
-/// nothing reached stdout, no tool call is half assembled, and the prompt it
-/// re-reads is the one its cache already holds. That is worth another ask
-/// rather than a lost review; anything with a byte in it is not, and the branch
-/// in `streamChatOnce` is where the two are told apart.
+/// Rate limits have their own counter. Other failures share the request counter.
+const RetryAttempts = struct {
+    request: u32 = 0,
+    rate_limited: u32 = 0,
+};
+
+/// An explicit stream error before any output or reported billing can be
+/// retried. It shares the request's counter with connection and server errors.
+fn streamChatRetrying(
+    client: *std.http.Client,
+    io: Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    opts: Options,
+    ep: Endpoint,
+    prefix: []const u8,
+    budget: Budget,
+    msgs: []const u8,
+) !chat_mod.ChatResult {
+    var attempts: RetryAttempts = .{};
+    while (true) {
+        return streamChatOnce(client, io, gpa, arena, opts, ep, prefix, budget, msgs, &attempts) catch |err| {
+            if (err != error.StreamRetryable) return err;
+            if (waitBeforeRetry(io, arena, ep.shown_url, attempts.request, "", budget, &opts, "the provider failed this turn before any content from {s}", .{ep.shown_url})) continue;
+            return error.StreamError;
+        };
+    }
+}
+
+/// Race the whole exchange against the budget, including DNS, TLS, headers and
+/// blocked reads. Cancellation joins the exchange before its arena is reused.
 fn streamChat(
     client: *std.http.Client,
     io: Io,
@@ -5525,37 +5547,8 @@ fn streamChat(
     budget: Budget,
     msgs: []const u8,
 ) !chat_mod.ChatResult {
-    var ask: u32 = 0;
-    while (true) {
-        if (opts.acp_sink) |s| if (s.isCancelled()) return error.Cancelled;
-        ask += 1;
-        const result = streamChatWithinBudget(client, io, gpa, arena, opts, ep, prefix, budget, msgs) catch |err| {
-            if (err == error.BudgetExhausted)
-                net.note(io, arena, "microagent: the time budget ran out while contacting {s}; the turn is discarded\n", .{ep.shown_url});
-            if (err != error.StreamRetryable) return err;
-            const wait = reaskWaitMs(io, budget, ask, arena, ep.shown_url) orelse return error.StreamError;
-            waitMs(io, wait) catch return error.StreamError;
-            continue;
-        };
-        return result;
-    }
-}
-
-/// Race the whole exchange against the budget, including DNS, TLS, headers and
-/// blocked reads. Cancellation joins the exchange before its arena is reused.
-fn streamChatWithinBudget(
-    client: *std.http.Client,
-    io: Io,
-    gpa: std.mem.Allocator,
-    arena: std.mem.Allocator,
-    opts: Options,
-    ep: Endpoint,
-    prefix: []const u8,
-    budget: Budget,
-    msgs: []const u8,
-) !chat_mod.ChatResult {
     const sink = opts.acp_sink;
-    if (budget.deadline_ns == null and sink == null) return streamChatOnce(client, io, gpa, arena, opts, ep, prefix, budget, msgs);
+    if (budget.deadline_ns == null and sink == null) return streamChatRetrying(client, io, gpa, arena, opts, ep, prefix, budget, msgs);
     if (budget.expired(io)) return error.BudgetExhausted;
     if (sink) |s| if (s.isCancelled()) return error.Cancelled;
 
@@ -5591,7 +5584,7 @@ fn streamChatWithinBudget(
         } else |_| {},
         .expired, .cancelled => {},
     };
-    try select.concurrent(.answered, streamChatOnce, .{ client, io, gpa, arena, opts, ep, prefix, budget, msgs });
+    try select.concurrent(.answered, streamChatRetrying, .{ client, io, gpa, arena, opts, ep, prefix, budget, msgs });
     if (budget.deadline_ns != null) {
         try select.concurrent(.expired, Budget.sleep, .{ budget, io });
     }
@@ -5627,25 +5620,6 @@ fn openChatRequest(client: *std.http.Client, uri: std.Uri, options: std.http.Cli
         .opened => |answer| answer,
         .expired => error.Timeout,
     };
-}
-
-/// How long to wait before asking for a turn the provider failed without
-/// producing anything, or null when this is the last ask. Null is also the
-/// answer when the wait would pass the run's budget: a run killed mid-sleep
-/// has nothing to show for the turn either way, and the note says which of the
-/// two it was.
-fn reaskWaitMs(io: Io, budget: Budget, ask: u32, arena: std.mem.Allocator, shown_url: []const u8) ?u64 {
-    if (ask >= max_attempts) {
-        net.note(io, arena, "microagent: the provider failed this turn before any content {d} time(s); it is not asked again\n", .{ask});
-        return null;
-    }
-    const wait = net.retryBackoffMs(ask, max_backoff_ms);
-    if (!budget.canAffordWait(io, wait)) {
-        net.note(io, arena, "microagent: the provider failed this turn before any content, and the {d}ms before another ask would pass the run's budget; this one is the last\n", .{wait});
-        return null;
-    }
-    net.note(io, arena, "microagent: the provider failed this turn before any content from {s}; asking again in {d}ms\n", .{ shown_url, wait });
-    return wait;
 }
 
 /// One `data:` line of a completion stream, as the raw bytes between the line
@@ -5710,6 +5684,7 @@ fn streamChatOnce(
     prefix: []const u8,
     budget: Budget,
     msgs: []const u8,
+    attempts: *RetryAttempts,
 ) !chat_mod.ChatResult {
     const uri = ep.uri;
     const shown_url = ep.shown_url;
@@ -5743,20 +5718,9 @@ fn streamChatOnce(
     // written straight from the prefix and the conversation, so this only ever
     // holds a flush's worth.
     var body_chunk: [64 * 1024]u8 = undefined;
-    var attempt: u32 = 0;
     var response_head_status: std.http.Status = .ok;
-    // Requests a rate limiter refused (429), counted apart from `attempt` so
-    // that a run paced through many 429s keeps its retries for a 5xx or a
-    // dropped connection, and a 429 does not spend theirs.
-    var rate_limited: u32 = 0;
-    // A rate limit, or a connection that died before the request was on the
-    // wire, is the provider's weather rather than the review's verdict: retry
-    // those rather than making gauntlet redo the whole review against a tree
-    // the agent has already partly changed. A request the provider has already
-    // read whole is a different case, and the head branch below is where the
-    // two are kept apart.
     const reader = retry: while (true) {
-        attempt += 1;
+        attempts.request += 1;
         if (req_slot) |*r| {
             r.deinit();
             req_slot = null;
@@ -5768,7 +5732,7 @@ fn streamChatOnce(
             .headers = auth_headers,
             .extra_headers = ep.extra,
         }, opts.stall_timeout_s) catch |err| {
-            if (worthAnotherAttempt(.opened, err) and waitBeforeRetry(io, arena, shown_url, attempt, "opening the request to", err, budget, &opts)) continue;
+            if (worthAnotherAttempt(.opened, err) and waitBeforeRetry(io, arena, shown_url, attempts.request, "", budget, &opts, "opening the request to {s} failed ({s})", .{ shown_url, @errorName(err) })) continue;
             return err;
         };
         req_slot = req;
@@ -5780,7 +5744,7 @@ fn streamChatOnce(
         var body_sent = false;
         withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, &body_chunk, prefix_now, wire, &body_sent }) catch |err| {
             const stage: request_stage = if (body_sent) .head else .sending;
-            if (worthAnotherAttempt(stage, err) and waitBeforeRetry(io, arena, shown_url, attempt, "sending the request body to", err, budget, &opts)) continue;
+            if (worthAnotherAttempt(stage, err) and waitBeforeRetry(io, arena, shown_url, attempts.request, "", budget, &opts, "sending the request body to {s} failed ({s})", .{ shown_url, @errorName(err) })) continue;
             if (body_sent) noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
@@ -5789,7 +5753,7 @@ fn streamChatOnce(
         var response = withStallTimeout(io, opts.stall_timeout_s, std.http.Client.Request.receiveHead, .{ open, &redirect_buffer }) catch |err| {
             // A clean close before any response headers can be a stale connection.
             if (err == error.HttpConnectionClosing and
-                waitBeforeRetry(io, arena, shown_url, attempt, "waiting for response headers from", err, budget, &opts)) continue;
+                waitBeforeRetry(io, arena, shown_url, attempts.request, "", budget, &opts, "waiting for response headers from {s} failed ({s})", .{ shown_url, @errorName(err) })) continue;
             noteTurnSentInFull(io, arena, shown_url, @errorName(err));
             return err;
         };
@@ -5806,13 +5770,8 @@ fn streamChatOnce(
                 if (isContextRejection(arena, body)) return error.ContextLengthExceeded;
             }
             if (response.head.status == .bad_request) if (shedOptional(req_opts)) |shed| {
-                // The count is the attempt within one request body, so a body
-                // that changed restarts it. Carrying it over spent one of the
-                // three attempts the transient-failure schedule below is
-                // documented to have, and a provider that then answered 503
-                // got one retry where it gets two. The 429 count restarts too.
-                attempt = 0;
-                rate_limited = 0;
+                // The corrected body gets a fresh retry allowance.
+                attempts.* = .{};
                 req_opts = shed.opts;
                 shed_any = true;
                 prefix_now = try bodyPrefix(arena, req_opts);
@@ -5828,45 +5787,13 @@ fn streamChatOnce(
             // anything, and a 429 is a rate
             // limiter refusing before the model ran.
             const limited = response.head.status == .too_many_requests;
-            if (limited) rate_limited += 1;
-            const tries = if (limited) rate_limited else attempt;
-            const attempts = if (limited) opts.rate_limit_attempts else max_attempts;
-            if (net.retryablePostStatus(response.head.status) and tries < attempts) {
-                const step: u64 = if (limited) opts.rate_limit_backoff_ms else provider_backoff_ms;
-                const wait = retryWaitMs(response.head.bytes, net.nowSeconds(io), tries, step, nextJitter(io, &opts));
-                // Three outcomes, each with its own reason. They are spelled
-                // out rather than as a block with a `break` out of it, because
-                // the break landed on the budget note below and reported a
-                // cause that was not the one that had just been given.
-                if (!budget.canAffordWait(io, wait)) {
-                    // The wait is longer than this run has left. Sleeping it
-                    // would put the run to sleep inside the caller's timeout,
-                    // and retrying early is the refusal the wait was meant to
-                    // avoid, so the turn is given up here with the reason below.
-                    net.note(io, arena, "microagent: {s} answered HTTP {d}, and the {d}ms wait before another attempt is past what is left of this run's budget; the turn is given up\n", .{
-                        shown_url, @backingInt(response.head.status), wait,
-                    });
-                } else {
-                    net.note(io, arena, "microagent: {s} answered HTTP {d}, retrying in {d}ms (attempt {d}/{d})\n", .{
-                        shown_url, @backingInt(response.head.status), wait, tries + 1, attempts,
-                    });
-                    // The same rule `waitBeforeRetry` follows: a sleep that
-                    // failed is not a sleep, and continuing would answer a
-                    // provider that asked for a pause with an immediate second
-                    // request, which is the refusal the header was meant to
-                    // prevent. The turn is given up instead, with this reason
-                    // on stderr and the status below still reported.
-                    if (waitMs(io, wait)) |_| {
-                        // The loop counts every request in `attempt`; a 429's
-                        // is counted in `rate_limited` instead.
-                        if (limited) attempt -= 1;
-                        continue;
-                    } else |wait_err| {
-                        net.note(io, arena, "microagent: the {d}ms wait {s} asked for could not be taken ({s}); the turn is given up rather than retried at once\n", .{
-                            wait, shown_url, @errorName(wait_err),
-                        });
-                    }
-                }
+            if (limited) attempts.rate_limited += 1;
+            const attempt = if (limited) attempts.rate_limited else attempts.request;
+            if (net.retryablePostStatus(response.head.status) and
+                waitBeforeRetry(io, arena, shown_url, attempt, response.head.bytes, budget, &opts, "{s} answered HTTP {d}", .{ shown_url, @backingInt(response.head.status) }))
+            {
+                if (limited) attempts.request -= 1;
+                continue;
             }
             const err_body = bad_request_body orelse try readProviderError(io, arena, opts.stall_timeout_s, response.readerDecompressing(&transfer, &decompress, &decompress_buffer));
             const msg = try arena.print("http {d}: {s}\n", .{
@@ -5880,7 +5807,7 @@ fn streamChatOnce(
         break :retry response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
     };
 
-    var result: chat_mod.ChatResult = .{ .http_status = @backingInt(response_head_status), .attempts = attempt };
+    var result: chat_mod.ChatResult = .{ .http_status = @backingInt(response_head_status), .attempts = attempts.request };
     errdefer result.deinit(gpa);
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
     errdefer chat_mod.deinitCalls(gpa, &calls);
@@ -6597,13 +6524,7 @@ fn logUsage(io: Io, arena: std.mem.Allocator, usage: *chat_mod.Usage, result: *c
     };
 }
 
-const max_attempts: u32 = 3;
-/// The Fibonacci step for transport failures and HTTP 5xx responses.
-/// A 429 uses the configured `rate_limit_backoff_ms` instead.
-const provider_backoff_ms: u64 = 1000;
 /// The ceiling on the backoff before jitter or a longer Retry-After.
-/// The provider-error frame path still uses the doubling schedule in `net`.
-/// Downloads use their own ceiling.
 const max_backoff_ms: u64 = 60_000;
 
 /// How far one attempt got with the request before it failed.
@@ -6634,28 +6555,31 @@ fn noteTurnSentInFull(io: Io, arena: std.mem.Allocator, url: []const u8, err: []
     });
 }
 
-/// Names the endpoint and the step that failed, then sleeps before the next
-/// attempt. False means attempts are spent and the caller should surface the
-/// error. A retried request says so: without this line a provider that refuses
-/// two requests in a row and answers the third is a run that merely took
-/// longer, and nothing on the operator's screen explains the gap.
-fn waitBeforeRetry(io: Io, arena: std.mem.Allocator, url: []const u8, attempt: u32, what: []const u8, err: anyerror, budget: Budget, opts: *const Options) bool {
-    if (attempt >= max_attempts) return false;
-    const backoff = retryWaitMs("", 0, attempt, provider_backoff_ms, nextJitter(io, opts));
+/// Apply the shared attempt cap, provider delay, jitter and time budget.
+fn waitBeforeRetry(
+    io: Io,
+    arena: std.mem.Allocator,
+    url: []const u8,
+    attempt: u32,
+    head: []const u8,
+    budget: Budget,
+    opts: *const Options,
+    comptime cause_fmt: []const u8,
+    cause_args: anytype,
+) bool {
+    if (attempt >= opts.rate_limit_attempts) return false;
+    const backoff = retryWaitMs(head, net.nowSeconds(io), attempt, opts.rate_limit_backoff_ms, nextJitter(io, opts));
+    const cause = arena.print(cause_fmt, cause_args) catch return false;
     if (!budget.canAffordWait(io, backoff)) {
-        net.note(io, arena, "microagent: {s} {s} failed ({s}), and the {d}ms before another attempt would pass the run's budget; this one is the last\n", .{
-            what, url, @errorName(err), backoff,
-        });
+        net.note(io, arena, "microagent: {s}, and the {d}ms wait before another attempt would pass the run's budget\n", .{ cause, backoff });
         return false;
     }
-    net.note(io, arena, "microagent: {s} {s} failed ({s}), retrying in {d}ms (attempt {d}/{d})\n", .{
-        what, url, @errorName(err), backoff, attempt + 1, max_attempts,
+    net.note(io, arena, "microagent: {s}, retrying in {d}ms (attempt {d}/{d})\n", .{
+        cause, backoff, attempt + 1, opts.rate_limit_attempts,
     });
-    // A failed sleep must not send the next request immediately.
-    // Report why the announced retry could not be taken.
-    waitMs(io, backoff) catch |wait_err| {
-        net.note(io, arena, "microagent: the {d}ms wait before that attempt to {s} could not be taken ({s}); the attempt is abandoned rather than sent at once\n", .{
-            backoff, url, @errorName(wait_err),
+    waitMs(io, backoff) catch |err| {
+        net.note(io, arena, "microagent: the {d}ms wait before that attempt to {s} could not be taken ({s}); giving up\n", .{
+            backoff, url, @errorName(err),
         });
         return false;
     };
@@ -9189,24 +9113,6 @@ test "a failed final flush is not retried once the body is on the wire" {
     // so the flag narrows the rule rather than replacing it.
     const still_sending = false;
     try std.testing.expect(worthAnotherAttempt(if (still_sending) .head else .sending, error.Timeout));
-}
-
-// A provider error frame with no answer or tool call behind it can be retried.
-test "a provider failure with nothing behind it is asked again, up to the cap" {
-    const io = std.testing.io;
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const shown_url = "https://example.invalid/v1/chat/completions";
-
-    const first = reaskWaitMs(io, .{}, 1, arena, shown_url) orelse return error.TestUnexpectedResult;
-    try std.testing.expectEqual(net.retryBackoffMs(1, max_backoff_ms), first);
-    // The last ask under the cap is not another one.
-    try std.testing.expectEqual(@as(?u64, null), reaskWaitMs(io, .{}, max_attempts, arena, shown_url));
-    // A budget that cannot cover the wait ends the run rather than sleeping
-    // through it, and the note says which of the two it was.
-    const spent: Budget = .{ .deadline_ns = Io.Timestamp.now(io, budget_clock).nanoseconds - 1 };
-    try std.testing.expectEqual(@as(?u64, null), reaskWaitMs(io, spent, 1, arena, shown_url));
 }
 
 // A response that called no tool ends the loop, and a run that ends there is

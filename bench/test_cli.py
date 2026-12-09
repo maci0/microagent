@@ -634,13 +634,23 @@ class SilentTLS(BaseRequestHandler):
 def check_response_head_retry(binary: Path, root: Path) -> None:
     class DropHead(Provider):
         drops = 0
+        stream_failure_at = 0
 
         def do_POST(self) -> None:
-            if len(Provider.seen) >= self.drops:
+            count = len(Provider.seen) + 1
+            if count > self.drops and count != self.stream_failure_at:
                 super().do_POST()
                 return
             Provider.seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
-            self.close_connection = True
+            if count == self.stream_failure_at:
+                body = b'data: {"error":{"message":"provider unavailable"}}\n\n'
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                self.close_connection = True
 
     Provider.reset()
     with ThreadingHTTPServer(("127.0.0.1", 0), DropHead) as server:
@@ -651,11 +661,14 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             DropHead.drops = 1
             result = invoke(binary, root, url, ["retry this turn"], "")
             expect(result.returncode == 0 and result.stdout.startswith("answer"), result)
-            expect("HttpConnectionClosing" in result.stderr and "attempt 2/3" in result.stderr, result)
+            expect("HttpConnectionClosing" in result.stderr and "attempt 2/16" in result.stderr, result)
             expect(len(Provider.seen) == 2 and Provider.seen[0] == Provider.seen[1], Provider.seen)
 
+            path = root / "retry.toml"
+            path.write_text("rate_limit_attempts = 3\n")
+            env = {"MICROAGENT_CONFIG": str(path)}
             DropHead.drops = 3
-            result = invoke(binary, root, url, ["stop at the retry cap"], "")
+            result = invoke(binary, root, url, ["stop at the retry cap"], "", **env)
             expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 3, result)
             waits = re.findall(r"HttpConnectionClosing\), retrying in (\d+)ms \(attempt ([23])/3\)", result.stderr)
             expect([attempt for _, attempt in waits] == ["2", "3"], result.stderr)
@@ -665,7 +678,23 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             result = invoke(binary, root, url, ["--budget", "1", "skip unaffordable retry"], "")
             expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 1, result)
             expect("would pass the run's budget" in result.stderr, result)
+
+            DropHead.drops = 1
+            DropHead.stream_failure_at = 3
+            Provider.server_errors = 2
+            path.write_text("rate_limit_attempts = 4\nrate_limit_backoff_ms = 20\n")
+            result = invoke(binary, root, url, ["retry mixed failures"], "", **env)
+            expect(result.returncode == 0 and len(Provider.seen) == 4, result)
+            waits = re.findall(r"retrying in (\d+)ms \(attempt ([234])/4\)", result.stderr)
+            expect([attempt for _, attempt in waits] == ["2", "3", "4"], result.stderr)
+            expect(all(n <= int(wait) <= n + n // 2 for (wait, _), n in zip(waits, (20, 20, 40), strict=True)), result)
+            expect(all(req == Provider.seen[0] for req in Provider.seen), Provider.seen)
+
+            path.write_text("rate_limit_attempts = 3\nrate_limit_backoff_ms = 20\n")
+            result = invoke(binary, root, url, ["share the retry cap"], "", **env)
+            expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 3, result)
         finally:
+            Provider.reset()
             server.shutdown()
             thread.join()
 
@@ -726,7 +755,11 @@ def check_timeouts(binary: Path, root: Path, url: str) -> None:
             tls_url = f"https://127.0.0.1:{server.server_address[1]}/v1"
             result = invoke(binary, root, tls_url, ["--budget", "1", "TLS deadline"], "")
             expect(result.returncode == 3 and "budget" in result.stderr, result.stderr)
-            result = invoke(binary, root, tls_url, ["--stall-timeout", "1", "TLS stall"], "")
+            path = root / "tls-stall.toml"
+            path.write_text("rate_limit_attempts = 1\n")
+            result = invoke(
+                binary, root, tls_url, ["--stall-timeout", "1", "TLS stall"], "", MICROAGENT_CONFIG=str(path)
+            )
             expect(result.returncode == 1 and "Timeout" in result.stderr, result.stderr)
         finally:
             server.shutdown()
@@ -789,7 +822,7 @@ def check_rate_limit(binary: Path, root: Path, url: str) -> None:
     Provider.rate_limited = 100
     result = invoke(binary, root, url, ["--budget", "6", "hello"], "")
     expect(result.returncode != 0 and len(Provider.seen) in (1, 2), (result.stderr, len(Provider.seen)))
-    expect("wait before another attempt is past what is left of this run's budget" in result.stderr, result.stderr)
+    expect("wait before another attempt would pass the run's budget" in result.stderr, result.stderr)
     # With no header the configured step sets the wait: fib(1) of 1 ms is 1 ms.
     path = root / "rate-limit.toml"
     path.write_text("rate_limit_attempts = 2\nrate_limit_backoff_ms = 1\n")

@@ -1206,34 +1206,23 @@ anything older cannot be recovered, only re-measured from the provider's billing
 
 ## Failure handling
 
-- **Transient failures retry.** A 5xx or a connection that dies before the request reached the
-  provider is retried twice between them, and a 429 rate limit fifteen times, counted apart from
-  those, so a run paced through many 429s still has its retries for a 5xx or a dropped connection.
-  The waits after a connection failure, 5xx or 429 follow the Fibonacci
-  sequence (1, 1, 2, 3, 5, 8, 13, 21, 34, 55 steps of 1 s, each capped at 60 s). A `Retry-After`
-  (capped at 120 s) longer than that wait replaces it. Up to half of the wait is added
-  at random, and the retry diagnostic shows the resulting delay. For a 429,
-  `rate_limit_attempts` (default 16, the first request included) and `rate_limit_backoff_ms` (the
-  step, default 1000) in the config file set both. With the defaults and no `Retry-After` the
-  waits add up to about 7.4 minutes before jitter; a provider sending `Retry-After: 120` every time
-  stretches them to 30 minutes before jitter. The counts are per request body, and a turn
-  re-asked after a provider error frame starts them again for each of its up to three asks.
-  No wait goes past `--budget`: the run exits non-zero instead.
-  A 408, 425 or 409 is not: each of those is the provider answering a request it has already read,
-  and sending the turn again would be a second billable completion of the same turn. Any other rejection (401, 404) fails
-  at once. A 400 does too, unless the request carries a field some providers refuse rather than the
-  request. Then it is sent again with one less thing per 400: the top-level cache marker, the
-  system message's cache marker (neither of which the operator asked for), then the reasoning and
-  temperature fields, which they did. When a resend succeeds, the rest of the run (under ACP, the
-  prompt) leaves out what that success proves refused: the markers it shed, or, when it needed the
-  fields dropped, only the fields, so the next turn tries the markers again without them.
-- **A connection close before any response headers retries the current turn.** An
-  `HttpConnectionClosing` error uses the same attempt limit, backoff and time budget. The
-  provider may have processed the original POST, so a retry can incur another charge. A stalled
-  or truncated response head still ends the turn. A failure the provider reports is named in its own words;
-  one that arrives before any content, with no tool call half assembled, is asked again with waits
-  of 1 s and 2 s, since nothing was generated to pay for. One that arrives part way through a
-  stream ends the run: whatever reached stdout is a prefix of an answer it abandoned.
+- **Transient failures retry.** HTTP 5xx, transient connection failures before the full
+  request is sent, and an explicit provider stream error before any content or reported
+  usage share one attempt counter. HTTP 429 uses a separate counter so rate limits
+  leave room to recover from other failures. A clean connection close before response
+  headers also uses the shared counter. The provider may already have processed that POST,
+  so retrying it can incur another charge.
+- **Retry settings apply to all of those failures.** `rate_limit_attempts` defaults to 16
+  attempts including the original request. `rate_limit_backoff_ms` sets the Fibonacci step
+  and defaults to 1000 ms. The delay follows 1, 1, 2, 3, 5, 8 and successive steps, capped
+  at 60 s before jitter. A longer `Retry-After` replaces that delay, up to 120 s before jitter.
+  Up to half the resulting delay is added at random. Each retry reports the delay and attempt
+  number. A retry stops if the wait would exceed `--budget`.
+- **Other failures end the turn.** This includes authentication errors, HTTP 408, 409
+  and 425, a stalled or truncated response head, and a stream failure after output or
+  reported billing.
+  When an HTTP 400 rejects an optional field, Microagent can resend a changed body
+  with that field removed. A context rejection can also trigger a smaller request.
 - **Every request carries `max_tokens`**, so a model that fails to stop is not billed until something
   else stops it. `--max-turns` counts turns, not tokens, and a turn re-sends the whole conversation,
   so `--max-spend-tokens` is the ceiling on what a run spends.

@@ -308,8 +308,8 @@ pub const Config = struct {
     /// upstream KV-cache routing across turns.
     provider_order: []const []const u8 = &.{},
     provider_fallbacks: ?bool = null,
-    /// Attempts at a request the provider refused with HTTP 429, the first
-    /// included. At least 1.
+    /// Attempts for retryable provider failures, including the first request.
+    /// HTTP 429 is counted separately. At least 1.
     rate_limit_attempts: u32 = 16,
     /// The Fibonacci step between those attempts: the wait before attempt
     /// n + 1 is fib(n) times this (1, 1, 2, 3, 5, ... steps). At least 1.
