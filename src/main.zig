@@ -6002,7 +6002,7 @@ fn streamChatOnce(
     // direction, where a call the model asked for is not dispatched and the
     // assistant message that goes back names fewer calls than the stream did.
     const dropped = stream_mod.keepRunnableCalls(gpa, &result.calls);
-    result.unusable_calls = dropped.unusable;
+    result.unusable_calls = dropped.unusable();
     if (stream_mod.droppedCallNotice(arena, shown_url, dropped, result.over_cap_fragments)) |notice| net.note(io, arena, "{s}\n", .{notice});
     if (dropped.duplicate > 0) net.note(io, arena, "microagent: the completion stream from {s} carried {d} tool call(s) whose id this response had already delivered; they are not dispatched a second time\n", .{ shown_url, dropped.duplicate });
     return result;

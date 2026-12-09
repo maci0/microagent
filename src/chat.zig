@@ -45,6 +45,8 @@ pub fn repeat(comptime count: usize, comptime value: []const u8) *const [count *
 pub const ToolCall = struct {
     id: []u8,
     name: []u8,
+    /// False for a slot allocated to reach a later stream index.
+    received: bool = true,
     /// Grown by appending each streamed fragment. A provider splits one
     /// call's `arguments` across many frames, so this is the buffer that a
     /// per-frame re-copy made quadratic in the argument length.

@@ -14,6 +14,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- Preserve tool-call IDs and names across blank metadata in argument deltas. Ignore
+  unused indices and report why actual malformed calls were rejected.
+
 ## [0.40.0] - 2026-12-09
 
 ### Fixed

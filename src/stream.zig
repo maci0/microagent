@@ -41,46 +41,36 @@ pub fn truncatedNotice(
 /// What the filter below took out of one response, so the caller can say which
 /// of the two reasons applied rather than reporting one number for both.
 const DroppedCalls = struct {
-    /// A call the run cannot carry: no id, no name, or arguments that are not a
-    /// JSON object. The caller names this count, because a call that vanished is
-    /// a call the operator watching the run cannot otherwise account for.
-    unusable: usize = 0,
-    /// A call carrying an id the response already delivered under another index.
+    missing_id: usize = 0,
+    missing_name: usize = 0,
+    invalid_arguments: usize = 0,
     duplicate: usize = 0,
+
+    pub fn unusable(self: DroppedCalls) usize {
+        return self.missing_id + self.missing_name + self.invalid_arguments;
+    }
 };
 
-/// Why a response's tool calls were not all dispatched, in the words the
-/// operator reads. Null when every call the stream carried can be run.
-///
-/// The count is what a reader needs: the turn still completes and the model is
-/// asked again, so a run that dropped a call and said nothing is a run whose
-/// work is smaller than the work it asked for, with nothing on the screen to
-/// connect the two. Both reasons are on one line rather than two because they
-/// are the same fact about the same turn, and a turn that lost calls to each of
-/// them is one line that names both.
+/// Explain rejected calls without printing their arguments.
 pub fn droppedCallNotice(arena: std.mem.Allocator, url: []const u8, dropped: DroppedCalls, over_cap_fragments: usize) ?[]const u8 {
-    if (dropped.unusable == 0 and over_cap_fragments == 0) return null;
-    if (dropped.unusable == 0) return arena.print("microagent: the completion stream from {s} carried {d} tool-call fragment(s) at indices past the {d} calls this run dispatches at once; those calls are not dispatched, and the model is asked again without them", .{
+    const count = dropped.unusable();
+    if (count == 0 and over_cap_fragments == 0) return null;
+    const suffix = "they are not dispatched, and the model is asked again without them";
+    if (count == 0) return arena.print("microagent: the completion stream from {s} carried {d} tool-call fragment(s) past the {d}-call limit; " ++ suffix, .{
         url, over_cap_fragments, max_tool_calls,
-    }) catch "microagent: some tool calls from the completion stream were past the parallel-call ceiling; they are not dispatched";
-    if (over_cap_fragments == 0) return arena.print("microagent: {d} tool call(s) from {s} carried no id or no name, or arguments that are not a JSON object; they are not dispatched, and the model is asked again without them", .{
-        dropped.unusable, url,
-    }) catch "microagent: some tool calls from the completion stream could not be dispatched; the model is asked again without them";
-    return arena.print("microagent: {d} tool call(s) from {s} carried no id or no name, or arguments that are not a JSON object; {d} additional tool-call fragment(s) used indices past the {d} calls this run dispatches at once; those calls are not dispatched, and the model is asked again without them", .{
-        dropped.unusable, url, over_cap_fragments, max_tool_calls,
-    }) catch "microagent: some tool calls from the completion stream could not be dispatched; the model is asked again without them";
+    }) catch "microagent: some tool calls were past the parallel-call limit; they are not dispatched";
+    const reasons = "microagent: {d} tool call(s) rejected (missing id: {d}, missing name: {d}, invalid arguments: {d}) from {s}";
+    if (over_cap_fragments == 0) return arena.print(reasons ++ "; " ++ suffix, .{
+        count, dropped.missing_id, dropped.missing_name, dropped.invalid_arguments, url,
+    }) catch "microagent: some tool calls could not be dispatched; the model is asked again without them";
+    return arena.print(reasons ++ "; {d} additional tool-call fragment(s) were past the {d}-call limit; " ++ suffix, .{
+        count, dropped.missing_id, dropped.missing_name, dropped.invalid_arguments, url, over_cap_fragments, max_tool_calls,
+    }) catch "microagent: some tool calls could not be dispatched; the model is asked again without them";
 }
 
-/// A provider that skips a tool-call index leaves an empty slot where `applyFrame`
-/// sized the list by index, and a response cut at `max_tokens` or at the turn's
-/// byte ceiling leaves a call whose arguments stop mid-object, and a stream whose
-/// id never arrived leaves a call the tool results cannot be paired to. None is a
-/// call the run can carry, and each goes back to the provider inside the assistant
-/// message: a `tool_calls` entry with no `id`, a function with no name, or
-/// `arguments` that are not a JSON object, and the next request is rejected with a
-/// 400 that ends the run. They are dropped here instead, so a truncated turn
-/// costs that turn and not the rest of the run. The ceiling notice above has
-/// already said the arguments were cut.
+/// Skip slots that exist only because a provider used a later index. Reject
+/// actual calls that cannot be paired with a result or have invalid arguments,
+/// because sending them back would make the next request invalid.
 ///
 /// A second call carrying an id the response already carried is dropped for the
 /// other reason. The stream is the transport this program does not control: a
@@ -104,14 +94,20 @@ pub fn keepRunnableCalls(gpa: std.mem.Allocator, calls: *std.ArrayList(chat_mod.
     var dropped: DroppedCalls = .{};
     var kept: usize = 0;
     for (calls.items) |*call| {
-        const usable = call.id.len != 0 and call.name.len != 0 and
-            argumentsAreAnObject(gpa, call.args.items);
-        if (usable and indexOfCallId(calls.items[0..kept], call.id) == null) {
+        if (!call.received) continue;
+        if (call.id.len == 0) {
+            dropped.missing_id += 1;
+        } else if (call.name.len == 0) {
+            dropped.missing_name += 1;
+        } else if (!argumentsAreAnObject(gpa, call.args.items)) {
+            dropped.invalid_arguments += 1;
+        } else if (indexOfCallId(calls.items[0..kept], call.id) != null) {
+            dropped.duplicate += 1;
+        } else {
             calls.items[kept] = call.*;
             kept += 1;
             continue;
         }
-        if (usable) dropped.duplicate += 1 else dropped.unusable += 1;
         if (call.id.len != 0) gpa.free(call.id);
         if (call.name.len != 0) gpa.free(call.name);
         call.args.deinit(gpa);
@@ -545,33 +541,24 @@ fn applyCallDelta(
         result.over_cap_fragments += 1;
         return;
     }
-    while (calls.items.len <= idx) try calls.append(gpa, .{ .id = "", .name = "" });
+    while (calls.items.len <= idx) try calls.append(gpa, .{ .id = "", .name = "", .received = false });
     const call = &calls.items[idx];
-    // A provider may resend the id or the name on a later fragment, so the
-    // previous copy is released rather than left behind. A slot this frame's
-    // index walk filled holds the placeholder rather than a copy, and the
-    // placeholder is not the allocator's to hand back. An id or name the
-    // provider emptied is the shared empty slice, so releasing the previous
-    // copy is the whole of what that frame has to do.
-    //
-    // A value that did not change is not copied at all, for the reason
-    // `chat.recordServed` gives: a provider repeats the id and the name on
-    // every fragment of the arguments that follow them, so a stream that
-    // announces a call once and then streams a few thousand bytes of arguments
-    // arrives here with the same two strings a few thousand times. Copying each
-    // one to hold bytes that did not move is a `dupe` and a `free` per frame
-    // on the run's hottest path, and the id is the very thing the duplicate
-    // check below reads to tell a redelivery from a fragment.
-    if (id) |v| if (!std.mem.eql(u8, call.id, v)) {
-        const owned = try chat_mod.ownString(gpa, v);
-        if (call.id.len != 0) gpa.free(call.id);
-        call.id = owned;
-    };
-    if (name) |v| if (!std.mem.eql(u8, call.name, v)) {
-        const owned = try chat_mod.ownString(gpa, v);
-        if (call.name.len != 0) gpa.free(call.name);
-        call.name = owned;
-    };
+    call.received = true;
+    // Blank metadata accompanying an argument delta is a placeholder.
+    // A different ID starts a call with its own name and arguments.
+    const argument_delta = args != null;
+    if (id) |value| {
+        if ((value.len != 0 or !argument_delta) and !std.mem.eql(u8, call.id, value)) {
+            if (value.len != 0 and call.id.len != 0) {
+                try chat_mod.keepChanged(gpa, &call.name, "");
+                call.args.clearRetainingCapacity();
+            }
+            try chat_mod.keepChanged(gpa, &call.id, value);
+        }
+    }
+    if (name) |value| {
+        if (value.len != 0 or !argument_delta) try chat_mod.keepChanged(gpa, &call.name, value);
+    }
     if (args) |v| {
         const piece = clampToResponseCap(result, v);
         // A relay that reconnects replays the frames it already sent, so one
@@ -901,10 +888,15 @@ test "a changed call id replaces the one it follows" {
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
     defer chat_mod.deinitCalls(arena, &calls);
 
-    try applyCallDelta(arena, .{ .integer = 0 }, "call_1", "read", "", &result, &calls);
+    try applyCallDelta(arena, .{ .integer = 0 }, "call_1", "read", "{}", &result, &calls);
     try applyCallDelta(arena, .{ .integer = 0 }, "call_2", "write", "", &result, &calls);
     try std.testing.expectEqualStrings("call_2", calls.items[0].id);
     try std.testing.expectEqualStrings("write", calls.items[0].name);
+    try std.testing.expectEqualStrings("", calls.items[0].args.items);
+
+    try applyCallDelta(arena, .{ .integer = 0 }, "call_3", "", "{}", &result, &calls);
+    try std.testing.expectEqualStrings("", calls.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), keepRunnableCalls(arena, &calls).missing_name);
 }
 
 test "a response that never stops sending cannot grow the run without bound" {
@@ -1382,7 +1374,7 @@ test "a gap in the tool-call indexes leaves no nameless call behind" {
     try std.testing.expectEqual(@as(usize, 2), named.items.len);
     const dropped = keepRunnableCalls(arena, &named);
     try std.testing.expectEqual(@as(usize, 2), named.items.len);
-    try std.testing.expectEqual(@as(usize, 0), dropped.unusable);
+    try std.testing.expectEqual(@as(usize, 0), dropped.unusable());
     try std.testing.expectEqual(@as(usize, 0), dropped.duplicate);
     try std.testing.expectEqualStrings("call_1", named.items[0].id);
     try std.testing.expectEqualStrings("call_2", named.items[1].id);
@@ -1512,23 +1504,24 @@ test "a dropped tool call is reported, and a turn that dropped none is not" {
     defer run_state.deinit();
     const arena = run_state.allocator();
 
-    // Two slots the index walk left behind are dropped as unusable.
-    const gapped = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}";
+    const malformed =
+        \\{"choices":[{"delta":{"tool_calls":[
+        \\{"index":0,"function":{"name":"read","arguments":"{}"}},
+        \\{"index":1,"id":"call_2","function":{"arguments":"{}"}},
+        \\{"index":2,"id":"call_3","function":{"name":"read","arguments":"[]"}}
+        \\]}}]}
+    ;
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
     var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
-    try applyFrame(arena, arena, gapped, &result, &calls, &out_buf, &unparsable);
-    try std.testing.expectEqual(@as(usize, 3), calls.items.len);
-
+    try applyFrame(arena, arena, malformed, &result, &calls, &out_buf, &unparsable);
     const dropped = keepRunnableCalls(arena, &calls);
-    try std.testing.expectEqual(@as(usize, 2), dropped.unusable);
-    try std.testing.expectEqual(@as(usize, 0), dropped.duplicate);
-    try std.testing.expectEqual(@as(usize, 1), calls.items.len);
+    try std.testing.expectEqual(@as(usize, 3), dropped.unusable());
+    try std.testing.expectEqual(@as(usize, 0), calls.items.len);
 
     const notice = droppedCallNotice(arena, "http://x/v1/chat/completions", dropped, 0).?;
-    try std.testing.expect(std.mem.indexOf(u8, notice, "http://x/v1/chat/completions") != null);
-    try std.testing.expect(std.mem.indexOf(u8, notice, "2 tool call(s)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, notice, "missing id: 1, missing name: 1, invalid arguments: 1") != null);
     try std.testing.expect(std.mem.indexOf(u8, notice, "not dispatched") != null);
 
     // A second delivery of one call is the other reason, and it is named where
@@ -1540,9 +1533,39 @@ test "a dropped tool call is reported, and a turn that dropped none is not" {
     var second: std.ArrayList(chat_mod.ToolCall) = .empty;
     try applyFrame(arena, arena, twice, &result, &second, &out_buf, &unparsable);
     const kept = keepRunnableCalls(arena, &second);
-    try std.testing.expectEqual(@as(usize, 0), kept.unusable);
+    try std.testing.expectEqual(@as(usize, 0), kept.unusable());
     try std.testing.expect(droppedCallNotice(arena, "http://x/v1/chat/completions", kept, 0) == null);
     try std.testing.expect(droppedCallNotice(arena, "http://x", .{}, 0) == null);
+}
+
+test "sparse indices and blank continuation metadata preserve a valid call" {
+    const gpa = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const first =
+        \\{"choices":[{"delta":{"tool_calls":[{"index":2,"id":"call_1","function":{"name":"read","arguments":"{\"pa"}}]}}]}
+    ;
+    for ([_][]const u8{ "null", "5" }) |usage| {
+        var result: chat_mod.ChatResult = .{};
+        defer result.deinit(gpa);
+        var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
+        defer chat_mod.deinitCalls(gpa, &calls);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        var unparsable: usize = 0;
+        const second = try scratch.allocator().print(
+            \\{{"usage":{s},"choices":[{{"delta":{{"tool_calls":[{{"index":2,"id":"","function":{{"name":"","arguments":"th\":\"file.zig\"}}"}}}}]}}}}]}}
+        , .{usage});
+        try applyFrame(scratch.allocator(), gpa, first, &result, &calls, &out, &unparsable);
+        try applyFrame(scratch.allocator(), gpa, second, &result, &calls, &out, &unparsable);
+        try std.testing.expectEqual(@as(usize, 0), unparsable);
+        const dropped = keepRunnableCalls(gpa, &calls);
+        try std.testing.expect(droppedCallNotice(scratch.allocator(), "http://x", dropped, 0) == null);
+        try std.testing.expectEqual(@as(usize, 1), calls.items.len);
+        try std.testing.expectEqualStrings("call_1", calls.items[0].id);
+        try std.testing.expectEqualStrings("read", calls.items[0].name);
+        try std.testing.expectEqualStrings("{\"path\":\"file.zig\"}", calls.items[0].args.items);
+    }
 }
 
 // A relay that reconnects replays the frames it already sent, so the same slot
@@ -1566,7 +1589,7 @@ test "a slot the stream announced twice keeps the arguments the provider sent" {
     for (framed) |payload| try applyFrame(arena, arena, payload, &result, &calls, &out_buf, &unparsable);
 
     const dropped = keepRunnableCalls(arena, &calls);
-    try std.testing.expectEqual(@as(usize, 0), dropped.unusable);
+    try std.testing.expectEqual(@as(usize, 0), dropped.unusable());
     try std.testing.expectEqual(@as(usize, 0), dropped.duplicate);
     try std.testing.expectEqual(@as(usize, 1), calls.items.len);
     try std.testing.expectEqualStrings("call_1", calls.items[0].id);
@@ -1596,7 +1619,7 @@ test "a call streamed in fragments still reads as one argument object" {
     try applyFrame(arena, arena, tail, &result, &calls, &out_buf, &unparsable);
 
     const dropped = keepRunnableCalls(arena, &calls);
-    try std.testing.expectEqual(@as(usize, 0), dropped.unusable);
+    try std.testing.expectEqual(@as(usize, 0), dropped.unusable());
     try std.testing.expectEqualStrings("{\"command\": \"ls -l\"}", calls.items[0].args.items);
 }
 
@@ -1655,7 +1678,7 @@ test "a tool call past the parallel-call ceiling is counted and reported" {
     try std.testing.expectEqual(@as(usize, 4), result.over_cap_fragments);
 
     // Calls and fragments are different units, so each count names its unit.
-    const joined = droppedCallNotice(arena, "http://x", .{ .unusable = 3 }, 2).?;
+    const joined = droppedCallNotice(arena, "http://x", .{ .missing_id = 3 }, 2).?;
     try std.testing.expect(std.mem.indexOf(u8, joined, "3 tool call(s)") != null);
     try std.testing.expect(std.mem.indexOf(u8, joined, "2 additional tool-call fragment(s)") != null);
 
