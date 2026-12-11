@@ -1659,7 +1659,7 @@ fn credentialWordIn(command: []const u8) ?[]const u8 {
         // than on a basename: the guard beside it skips every word that carries
         // a separator, and `basename` of such a word is not the word.
         if (std.mem.indexOfScalar(u8, word, std.fs.path.sep) == null and std.mem.indexOfScalar(u8, word, '.') == null) continue;
-        if (isCredentialPath(word)) return word;
+        if (componentNamesCredential(word)) return word;
         // A word carrying a glob is asked whether the shell could expand it to
         // a credential, because the name rule above is a question about a name
         // and the shell never names the file this word reaches. The glob
@@ -2600,8 +2600,14 @@ fn credentialPath(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     const absolute = if (std.fs.path.isAbsolute(path)) path else blk: {
-        const cwd = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch return path;
-        break :blk std.fs.path.join(arena, &.{ cwd, path }) catch return path;
+        // A stack buffer instead of `realPathFileAlloc`: the same realpath
+        // walk, without an arena allocation for bytes that are read once
+        // by `resolveEveryComponent` and discarded. `join` still
+        // allocates its result on the arena, which the walk below needs
+        // to outlive the call in the common case.
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch return path;
+        break :blk std.fs.path.join(arena, &.{ cwd_buf[0..cwd_len], path }) catch return path;
     };
     const target = net.resolveEveryComponent(io, std.Io.Dir.cwd(), absolute, &name_buf, &cur_buf, &next_buf) catch return path;
     if (!isCredentialPath(target) and !isProcfsCredential(target)) return null;
