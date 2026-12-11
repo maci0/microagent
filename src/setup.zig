@@ -361,6 +361,19 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     defer setup_lock.close(io);
     const locked = setup_lock.tryLock(io, .exclusive) catch return error.ConfigChangedDuringSetup;
     if (!locked) return error.ConfigChangedDuringSetup;
+    // The lock is on the inode this descriptor opened, but the reread and
+    // the save below name the path: a rename over `path` between that open
+    // and this reread (a first setup's save, an editor's atomic save)
+    // leaves this lock on an inode no name reaches, so a second setup
+    // locking the new inode is uncontended past it. When the replacement
+    // carries the same bytes the reread alone cannot tell, and both saves
+    // would land on the same `original`, the second silently replacing
+    // the first. Refuse when the locked inode is no longer the file the
+    // path names, the same check the session prune makes before it
+    // unlinks a name it locked.
+    const locked_stat = setup_lock.stat(io) catch return error.ConfigChangedDuringSetup;
+    const named_stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return error.ConfigChangedDuringSetup;
+    if (locked_stat.inode != named_stat.inode) return error.ConfigChangedDuringSetup;
     const latest = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes));
     if (!std.mem.eql(u8, latest, original)) return error.ConfigChangedDuringSetup;
     var changed = false;
