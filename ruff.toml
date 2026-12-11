@@ -111,6 +111,13 @@ lint.select = [
     "D413", "D414", "D415", "D416", "D417", "D418", "D419",
     "DJ",    # flake8-django: no Django code today; on so the first view is linted
     "INT",   # flake8-gettext: no gettext call today; on so the first one is linted
+    "AIR",   # flake8-airflow: no Airflow DAG today; on so the first task is linted
+    # RUF100 is not in the RUF group above: ruff leaves it out of a bare group
+    # selection, so naming it is what makes the gate ask it. Without it a
+    # `noqa` whose code no diagnostic raises -- S603 on a literal argv, say --
+    # sits in the tree silencing a future finding under a `# because:` line
+    # that reads as its justification, silently.
+    "RUF100",  # unused noqa directives, so a stale suppression cannot outlive its finding
 ]
 
 lint.ignore = [

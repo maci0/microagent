@@ -34,11 +34,7 @@ def _word_frames(count: int) -> tuple[bytes, ...]:
     # JSON and chunk header 5000 times over (once per request, not once per frame).
     shelled = []
     for i in range(count):
-        payload = (
-            b"data: "
-            + json.dumps({"choices": [{"delta": {"content": f"word{i} "}}]}).encode()
-            + b"\n\n"
-        )
+        payload = b"data: " + json.dumps({"choices": [{"delta": {"content": f"word{i} "}}]}).encode() + b"\n\n"
         shelled.append(b"%x\r\n" % len(payload) + payload + b"\r\n")
     return tuple(shelled)
 

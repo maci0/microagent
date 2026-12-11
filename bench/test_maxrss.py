@@ -9,25 +9,23 @@ from unittest.mock import patch
 import maxrss
 
 
-def expect_refused(command: list[str], message: str) -> None:
+def refused(command: list[str], error: type[Exception], message: str) -> None:
     try:
         maxrss.peak_rss_kb(command)
-    except RuntimeError:
-        pass
-    else:
-        raise AssertionError(message)
+    except error:
+        return
+    raise AssertionError(message)
 
 
 def expect_no_child_left(message: str) -> None:
     try:
         os.waitpid(-1, os.WNOHANG)
     except ChildProcessError:
-        pass
-    else:
-        raise AssertionError(message)
+        return
+    raise AssertionError(message)
 
 
-def check_sizes() -> None:
+def measured() -> None:
     # `> 0` alone passes a VmHWM read of the wrong line or a stale value
     # (e.g. always 1, or the tracer's own interpreter): order a 32 MiB
     # allocation against an empty run, which only the child's own HWM can do.
@@ -50,20 +48,15 @@ def check_sizes() -> None:
 
 
 def check() -> None:
-    check_sizes()
+    measured()
     for command in (
         ["/bin/false"],
         ["/bin/sh", "-c", "kill -TERM $$"],
         ["/bin/sh", "-c", "ulimit -c 0; kill -TRAP $$"],
     ):
-        expect_refused(command, "a failed child was reported as a valid measurement")
+        refused(command, RuntimeError, "a failed child was reported as a valid measurement")
     with patch.object(maxrss, "hwm_kb", side_effect=OSError("unreadable /proc")):
-        try:
-            maxrss.peak_rss_kb(["/bin/true"])
-        except OSError:
-            pass
-        else:
-            raise AssertionError("an unreadable high-water mark was accepted")
+        refused(["/bin/true"], OSError, "an unreadable high-water mark was accepted")
     expect_no_child_left("a traced child was left behind")
 
 

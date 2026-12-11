@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -211,6 +211,7 @@ help:
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
 	  'lint-python           ruff check and ruff format --check over every tracked .py file' \
 	  'lint-yaml             yamllint over every tracked .yml and .yaml file' \
+	  'lint-toml             parse every tracked .toml file with tomllib' \
 	  'lint-md               the Markdown checks over every tracked .md file, which no other linter reads' \
 	  'check-refs            every src/path:line citation in a .md file names the line its symbol is on, and a bare one names a line with code on it' \
 	  'check-refs FIX=1      rewrite each stale citation to the line its symbol is on' \
@@ -474,6 +475,11 @@ BUILD_INPUT_PATHS := src build.zig build.zig.zon config.example.toml integration
 # The Python and YAML the linters read, for the same reason.
 PY_SOURCES := $(shell $(TRACKED) '*.py')
 YAML_SOURCES := $(shell $(TRACKED) '*.yml' '*.yaml')
+# The TOML other tools read, for the same reason: a malformed ruff.toml
+# is a lint gate that cannot start, and config.example.toml is embedded
+# in the binary, so a syntax slip there ships broken rather than red.
+# `tomllib` is stdlib from the Python floor up, so no new tool is needed.
+TOML_SOURCES := $(shell $(TRACKED) '*.toml')
 # The prose, for the same reason and one more on top of it: it is the only
 # tracked file kind nothing else here reads, so a defect in a code fence or a
 # trailing space is checked by no target in this file and the gate passes.
@@ -537,7 +543,7 @@ check-zig:
 # repeating the targets, so a linter added here reaches a push and a tag.
 # .github/dependabot.yml is the other thing to keep in step, since it decides
 # what opens a bump for these.
-lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets lint-shell lint-ci lint-python lint-yaml lint-md check-refs
+lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets lint-shell lint-ci lint-python lint-yaml lint-toml lint-md check-refs
 
 # The gate's own checks live in scripts/, not in recipes here, so shellcheck
 # reads them: a recipe is shell nothing lints, and these are the code that
@@ -687,7 +693,14 @@ zig-release-version:
 # It is a defect class rather than a spelling, and enabling its optional
 # check requires ShellCheck 0.11. The three that stay off are enabled per file with a `# shellcheck
 # disable=`, preceded by the `# because:` line lint-shell below asks for.
-SHELLCHECK_CHECKS := check-set-e-suppressed,check-unassigned-uppercase,deprecate-which,avoid-nullary-conditions,check-extra-masked-returns,quote-safe-variables,useless-use-of-cat,avoid-negated-conditions
+#
+# require-double-brackets and require-double-equals are on rather than
+# deferred with them: the tree passes both, over the tracked scripts and
+# over the `run:` bodies lint-ci extracts, after spelling the workflow
+# bodies' `[` tests as `[[`. A `[ a = b ]` in a bash step is one word-split
+# away from a different test than the one written, which is the defect
+# class the bracket buys out.
+SHELLCHECK_CHECKS := check-set-e-suppressed,check-unassigned-uppercase,deprecate-which,avoid-nullary-conditions,check-extra-masked-returns,quote-safe-variables,useless-use-of-cat,avoid-negated-conditions,require-double-brackets,require-double-equals
 SHELLCHECK_OPTS := -x --enable=$(SHELLCHECK_CHECKS)
 
 # A `# because:` line is what stands between a suppression and a finding nobody
@@ -810,6 +823,10 @@ lint-python:
 lint-yaml:
 	@test -n "$(YAML_SOURCES)" || { echo "no tracked .yml or .yaml file to lint" >&2; exit 1; }
 	yamllint -c .yamllint --strict $(YAML_SOURCES)
+
+lint-toml:
+	@test -n "$(TOML_SOURCES)" || { echo "no tracked .toml file to lint" >&2; exit 1; }
+	@python3 -c 'import sys, tomllib; [tomllib.load(open(f, "rb")) for f in sys.argv[1:]]' $(TOML_SOURCES)
 
 # The Markdown, which no other target here reads: zig fmt has no opinion on a
 # prose file, and the three linters above each cover one language that is not
