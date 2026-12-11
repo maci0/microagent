@@ -89,14 +89,21 @@ fn boundedMs(wanted_ms: u64, ceiling_ms: ?u64) u64 {
 const ToolChild = struct {
     child: std.process.Child,
     pgid: std.posix.pid_t,
+    /// Whether this spawn still holds `spawn_gate`. Opened in `spawn`,
+    /// dropped by `publish` (the normal path) or by `reap` for a child
+    /// that was never published, so the counter is balanced exactly once
+    /// per spawn on every path.
+    gate_open: bool = true,
 
     pub fn spawn(io: Io, argv: []const []const u8, environ_map: ?*const std.process.Environ.Map) !ToolChild {
         // POSIX argv is NUL-terminated; an interior NUL would execute a
         // different command from the model argument we checked.
         for (argv) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArguments;
         // The window the signal handler must not walk across: from the fork
-        // until the caller publishes the group. runCapped publishes right
-        // after this returns and drops the gate there; the MCP launcher
+        // until the caller publishes the group. `publish` drops the gate
+        // once the group is in the table, so it is held for that window
+        // only and not for the call that follows; `reap` drops it for a
+        // child that was never published. The MCP launcher
         // spawns raw (no gate) and covers its own window with the
         // post-CAS signal in `publishChildGroup`. Refused once a signal is
         // being handled, so no child starts behind an exiting handler; a
@@ -121,6 +128,21 @@ const ToolChild = struct {
         };
     }
 
+    /// Publishes this child's group for the interrupt handler and drops
+    /// the spawn gate: the handler's walk finds the slot without waiting,
+    /// so holding the gate for the rest of the call only made it spin out
+    /// its bounded wait on an interrupt that had nothing to wait for.
+    pub fn publish(self: *ToolChild) bool {
+        defer self.endGate();
+        return publishChildGroup(self.pgid);
+    }
+
+    fn endGate(self: *ToolChild) void {
+        if (!self.gate_open) return;
+        self.gate_open = false;
+        spawn_gate.end();
+    }
+
     /// Signals the whole group and then reaps the direct child, so a timeout
     /// leaves neither an orphan nor a zombie. A child already reaped by `wait`
     /// is a no-op here, and its group still gets the signal: a command that
@@ -128,6 +150,10 @@ const ToolChild = struct {
     pub fn reap(self: *ToolChild, io: Io) void {
         signalGroup(self.pgid);
         self.child.kill(io);
+        // A child reaped without ever being published (the direct spawns
+        // in tests) still holds the gate; drop it here so the counter
+        // cannot leak a count no interrupt will ever wait out.
+        self.endGate();
     }
 };
 
@@ -3900,30 +3926,31 @@ fn runCapped(
     partial: ?*Partial,
 ) !Captured {
     // `ToolChild.spawn` opened the gate before the fork and clears it on its
-    // own failure paths, so this defer is registered only after a spawn that
-    // succeeded: one registered before the `try` released the gate a second
-    // time for a failed spawn, wrapping the counter to maxInt and leaving
-    // the interrupt handler spinning in `isClosing` for ever. Registered
-    // here it still closes the gate once the group is in the table (or the
-    // table is full and the child is reaped below), so a handler spinning
-    // in `isClosing` finds the slot on its walk. It runs after the retire
-    // below: defers run in reverse order, and the retire is registered last.
+    // own failure paths. `publish` below drops it once this group is in the
+    // table (or the table is full and the child is reaped on that path), so
+    // it is held only across the spawn-to-publish window it exists for: a
+    // gate held for the whole call made the interrupt handler spin out its
+    // bounded wait on every interrupt, and an interrupt landing on this
+    // thread made the handler walk past a group that was already published.
     var spawned = try ToolChild.spawn(io, argv, environ_map);
-    defer spawn_gate.end();
-    // The group is published while the call runs, so an interrupt reaches it,
-    // and retired on the way out, so a later signal does not hit a dead group.
+    // The group is published while the call runs, so an interrupt reaches it.
     // A full table is the one case that cannot be published, and the child is
     // killed before it is waited on rather than left outside the handler. The
     // error is the stdlib's own "no system resources left" rather than one of
     // this program's, so a caller that reports it names a shortage rather than
     // an internal table.
-    if (!publishChildGroup(spawned.pgid)) {
+    if (!spawned.publish()) {
         spawned.reap(io);
         return error.SystemResources;
     }
+    // Reap before retiring: the slot names a live group only while that
+    // group exists, so clearing it first let a signal in the window between
+    // retire and reap be answered by a reused pid the OS had since handed
+    // to an unrelated group. The reap still signals the group itself, so
+    // nothing that outlived the call escapes it.
     defer {
-        retireChildGroup(spawned.pgid);
         spawned.reap(io);
+        retireChildGroup(spawned.pgid);
     }
     const child = &spawned.child;
 
@@ -8347,6 +8374,12 @@ test "an interrupt during a tool call is forwarded to that call's process group"
     while (liveChildGroups() == 0 and attempt < interrupt_publish_attempts) : (attempt += 1)
         try io.sleep(.{ .nanoseconds = interrupt_publish_poll_ms * std.time.ns_per_ms }, .awake);
     try std.testing.expectEqual(@as(usize, 1), liveChildGroups());
+    // The gate covers only the spawn-to-publish window: once the group is
+    // in the table the handler finds it without waiting, so a gate still
+    // held here makes every later interrupt spin out its bounded wait
+    // (and, on the publisher thread itself, walk past this child) for the
+    // whole life of the call.
+    try std.testing.expect(!spawn_gate.isClosing());
     thread.join();
     try std.testing.expectEqual(@as(usize, 0), liveChildGroups());
 }
