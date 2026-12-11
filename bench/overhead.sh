@@ -121,10 +121,23 @@ for agent in $agents; do
 		# ReleaseSmall binary badges identically and its wider lanes
 		# would time as shipped baseline (build.zig defaults every
 		# `-Dtarget=` build to baseline) while faulting on a baseline
-		# CPU. On x86_64 the baseline emits no YMM/ZMM register use, so
-		# refuse a `%ymm`/`%zmm` in the resolved binary the same way
-		# bench/harbor.sh does; objdump absent or another arch leaves
-		# the badge check alone, as harbor's scan does.
+		# CPU. On x86_64 the baseline level (SSE2 only) emits no
+		# VEX-encoded instruction at all, so any VEX mnemonic
+		# (`vmovaps`, `vzeroupper`, ...) or BMI/BMI2 mnemonic
+		# (`bzhi`, `mulx`, `rorx`, ...) in the resolved binary is a
+		# wider level than it ships at -- the same pattern and refusal
+		# bench/harbor.sh and bench/run.sh make. `%ymm`/`%zmm` alone
+		# is not enough: an AVX build can keep values in `%xmm` with
+		# VEX encoding (128-bit lanes, AVX/FMA/BMI2 features still
+		# required to run it), and a YMM-only scan credited such a
+		# build to the baseline it faults on. Checked against real
+		# `-Dcpu=baseline` and `-Dcpu=haswell` ReleaseSmall
+		# disassemblies in harbor.sh: the widened pattern matches
+		# nothing in the baseline binary and the VEX mnemonics
+		# throughout the haswell one. `tzcnt`/`lzcnt`/`popcnt` are
+		# spelled the same at both levels, so neither is matched.
+		# objdump absent or another arch leaves the badge check
+		# alone, as harbor's scan does.
 		host_arch=$(uname -m 2>/dev/null || echo x86_64)
 		case "$host_arch" in
 		amd64) host_arch=x86_64 ;;
@@ -170,7 +183,7 @@ for agent in $agents; do
 			# reads below as a scan that could not run.
 			# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
 			# shellcheck disable=SC2312
-			run_bounded 30 "$work" sh -c '( "$1" -d "$2" 2>/dev/null; echo "$?" >"$3" ) | grep "%ymm\|%zmm" >/dev/null 2>&1; echo "$?" >"$4"' sh objdump "$microagent_binary" "$work/objdump-rc" "$work/grep-rc"
+			run_bounded 30 "$work" sh -c '( "$1" -d "$2" 2>/dev/null; echo "$?" >"$3" ) | grep '\''[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm'\'' >/dev/null 2>&1; echo "$?" >"$4"' sh objdump "$microagent_binary" "$work/objdump-rc" "$work/grep-rc"
 			scan_rc=$?
 			grep_rc=2
 			if [ "$scan_rc" -ne 124 ]; then

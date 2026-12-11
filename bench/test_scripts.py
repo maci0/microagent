@@ -199,6 +199,18 @@ def check_overhead_grep_failed(commands: Path, env: dict[str, str]) -> None:
         (commands / "objdump").unlink()
 
 
+def check_overhead_vex_xmm(commands: Path, env: dict[str, str]) -> None:
+    """A VEX-encoded %xmm form is past the SSE2 baseline, %ymm or not.
+
+    An AVX build can keep values in %xmm with VEX encoding and fault on
+    a baseline CPU, so a YMM-only scan credited it to the shipped level.
+    The widened pattern harbor.sh/run.sh use must refuse it here too.
+    """
+    executable(commands / "objdump", "print(' 123: vmovaps %xmm0, %xmm1')\n")
+    vex_xmm = run(ROOT / "bench/overhead.sh", "microagent", env=env)
+    expect(vex_xmm.returncode == 1 and "YMM/ZMM" in vex_xmm.stderr and "baseline" in vex_xmm.stderr, vex_xmm)
+
+
 def check_overhead_no_answer() -> None:
     """A one-shot run that never answered is not the fastest measured row.
 
@@ -268,6 +280,7 @@ def check_overhead_no_answer() -> None:
         )
         wide = run(ROOT / "bench/overhead.sh", "microagent", env=env)
         expect(wide.returncode == 1 and "YMM/ZMM" in wide.stderr and "baseline" in wide.stderr, wide)
+        check_overhead_vex_xmm(commands, env)
         # Control: the same badge with a baseline-level disassembly
         # (xmm only, which baseline emits) still measures.
         executable(commands / "objdump", "print(' 123: movdqa %xmm0, %xmm1')\n")
