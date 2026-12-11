@@ -25,11 +25,79 @@ umask 077
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bench/monotonic.sh"
+# shellcheck source=bench/portable.sh
+. "$root/bench/portable.sh"
 source_repo="${GAUNTLET_REPO:-$root}"
 reviews="${GAUNTLET_REVIEWS:-quick}"
 max_reviews="${GAUNTLET_MAX_REVIEWS:-3}"
 timeout_per_review="${GAUNTLET_TIMEOUT:-8m}"
 verify_cmd="${GAUNTLET_VERIFY:-}"
+# The whole gauntlet invocation and the verify check run under `run_limited`
+# (bench/limit.py), which owns one process group per run: a gauntlet that
+# ignores or misses its own `-t` deadline, and a verify command that hangs,
+# are both bounded and their groups killed rather than left holding the
+# clone and the row. A shell-side trap below covers the waits this script
+# does itself (a foreground child defers a trap until it exits, so the
+# bounded children are backgrounded and joined with `wait`). `run_limited`
+# needs seconds, so the operator's `-t` duration (90s, 8m, 1h, 2d, and
+# compounds like 1h30m) is summed here; a value that is not that shape is
+# refused rather than guessed at, because a bound guessed wrong either
+# kills a healthy run or bounds nothing. The shell bound adds an allowance
+# for the verify check and startup: it is a ceiling on the process, not
+# the per-review deadline gauntlet keeps.
+run_bound_s=$(printf '%s' "$timeout_per_review" | awk '{
+	total = 0; rest = $0
+	while (match(rest, /^[0-9]+[smhd]/)) {
+		part = substr(rest, RSTART, RLENGTH)
+		num = substr(part, 1, length(part) - 1); unit = substr(part, length(part), 1)
+		total += num * (unit == "s" ? 1 : unit == "m" ? 60 : unit == "h" ? 3600 : 86400)
+		rest = substr(rest, RLENGTH + 1)
+	}
+	if (rest != "" || total <= 0) exit 1
+	print total
+}') || {
+	printf '%s: GAUNTLET_TIMEOUT=%s is not a duration gauntlet accepts (90s, 8m, 1h, 2d), so the shell bound cannot be set\n' "$0" "$timeout_per_review" >&2
+	exit 2
+}
+# Overall ceiling: the per-review bound times how many reviews one
+# invocation may run, plus room for the verify check and clone/startup
+# work. It only has to be finite and larger than a healthy invocation;
+# gauntlet's `-t` remains the deadline a review is measured against.
+case "$max_reviews" in '' | *[!0-9]*) reviews_cap=1 ;; *) reviews_cap=$max_reviews ;; esac
+[ "$reviews_cap" -gt 0 ] || reviews_cap=1
+max_run_bound_s=$((run_bound_s * reviews_cap + 600))
+# The child this script is currently waiting on (a `run_limited`
+# supervisor), or empty. The trap forwards the signal to it, because
+# `limit.py` turns INT into a group kill and a bounded reap; reaping is
+# bounded (polling, then KILL) so a supervisor that ignores INT cannot
+# hold the trap open either.
+child_pid=
+# because: stop_child is invoked only from the trap strings below, which
+# the linter does not follow, so it reads as a dead function (SC2329)
+# shellcheck disable=SC2329
+stop_child() {
+	trap '' INT TERM
+	[ -n "$child_pid" ] || return 0
+	kill -INT "$child_pid" 2>/dev/null || true
+	n=0
+	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
+	kill -KILL "$child_pid" 2>/dev/null || true
+	wait "$child_pid" 2>/dev/null || true
+	child_pid=
+}
+trap 'stop_child; exit 130' INT
+trap 'stop_child; exit 143' TERM
+# Run CMD.. in DIR through `run_limited`, backgrounded so the trap above can
+# interrupt the join, and joined here. The exit status is the child's.
+run_bounded() {
+	_bound_secs=$1; _bound_dir=$2; shift 2
+	run_limited "$_bound_secs" "$_bound_dir" "$@" &
+	child_pid=$!
+	wait "$child_pid"
+	_bound_rc=$?
+	child_pid=
+	return "$_bound_rc"
+}
 # The tree's own gitignored .scratch/, as bench/run.sh and the Makefile's
 # `check-reproducible` use it, for the two reasons that tree's comment gives:
 # /tmp is a world-writable sticky shared by every account on the machine, so
@@ -126,8 +194,14 @@ for agent in $agents; do
 		continue
 	fi
 
-	( cd "$dir" && gauntlet -a "$agent" -r "$reviews" --max-reviews "$max_reviews" --once \
-		-C "$dir" -t "$timeout_per_review" -y --no-color ) >"$dir/.gauntlet.log" 2>&1
+	# Bounded by the shell ceiling above, not only by gauntlet's own `-t`:
+	# a gauntlet that misses its deadline would otherwise hold this loop
+	# (and every agent after it) forever, recording no row at all. The
+	# child's stdout still lands in the log the counts below are read
+	# from; `run_limited` runs it in the clone, as the subshell did.
+	run_bounded "$max_run_bound_s" "$dir" gauntlet -a "$agent" -r "$reviews" \
+		--max-reviews "$max_reviews" --once -C "$dir" -t "$timeout_per_review" \
+		-y --no-color >"$dir/.gauntlet.log" 2>&1
 	rc=$?
 	# Both ends of the clock are checked, not just the first. A second reading
 	# that fails leaves `end` empty, and the shell arithmetic below reads an
@@ -176,9 +250,13 @@ for agent in $agents; do
 	if [ "$tokens" = - ]; then tokens_json=null; else tokens_json=$tokens; fi
 
 	# A diff is not the same as a working diff: run the project's own check.
+	# Bounded like the review itself: a check that hangs (a test waiting on
+	# a lock or a network peer) is a FAILED verify, not a benchmark that
+	# never prints its last row. The allowance is the same 600s the shell
+	# ceiling reserves for it.
 	verify=-
 	if [ -n "$verify_cmd" ]; then
-		if ( cd "$dir" && sh -c "$verify_cmd" ) >"$dir/.verify.log" 2>&1; then verify=ok; else verify=FAILED; fi
+		if run_bounded 600 "$dir" sh -c "$verify_cmd" >"$dir/.verify.log" 2>&1; then verify=ok; else verify=FAILED; fi
 	fi
 
 	printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" "$passed" "$failed" "$changed" "$elapsed" "$tokens" "$verify" "$rc"
