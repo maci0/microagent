@@ -45,6 +45,7 @@ set -eu
 
 dialect=
 if [ "${1:-}" = -s ]; then
+  : "${2:?usage: lint-shell-stale.sh [-s NAME] <file.sh> [file.sh ...]}"
   dialect="-s $2"
   shift 2
 fi
@@ -59,45 +60,87 @@ trap 'rm -rf "$tmp"' EXIT
 # resolved by path, and a set flattened into one directory would check each file
 # as though it were the only one. Every directive in this tree is a whole line,
 # and one trailing a command the line still needs is not a directive at all.
+# Stripped in a single awk pass over every input rather than a `sed` fork (and
+# its `mkdir` fork) per file: the strip is the same whole-line delete either
+# way. The parent dirs the copies land in are made first, one `mkdir` per
+# distinct dirname (named by shell expansion, no `dirname` fork, and skipped
+# when already made), and a copy a file stripped to nothing still exists empty
+# afterwards, as the per-file `sed` left it.
+made=
 for file in "$@"; do
-  mkdir -p "$tmp/$(dirname "$file")"
-  sed '/^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/d' "$file" > "$tmp/$file"
+  dir=${file%/*}
+  case $dir in
+    "$file" | "") dir=. ;;
+  esac
+  case " $made " in
+    *" $dir "*) ;;
+    *)
+      [ "$dir" = . ] || mkdir -p "$tmp/$dir"
+      made="$made $dir"
+      ;;
+  esac
+done
+awk -v tmp="$tmp" '
+  !/^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/ {
+    print > (tmp "/" FILENAME)
+  }
+' "$@"
+for file in "$@"; do
+  [ -f "$tmp/$file" ] || : > "$tmp/$file"
 done
 
 # The checks the tree raises with nothing silenced. The status is dropped on
 # purpose: the question is which checks fire, not whether the tree is clean,
 # and the gate itself is what decides that over the undirectived originals.
+# Two outcomes are not that question and are refused rather than judged over
+# an empty raised set: a run that checked no copy (every input missed by the
+# '*.sh' find, as a body handed over under another name is, which would flag
+# every live directive) and a checker that errored (status past 1, or output
+# on stderr, which the report redirect used to swallow into an empty verdict
+# over a tree never checked). Shellcheck exits 1 on findings, which is the
+# ordinary pass here; 0 is a clean stripped tree, also ordinary.
 find "$tmp" -type f -name '*.sh' > "$tmp/copies"
 sort -o "$tmp/copies" "$tmp/copies"
+[ -s "$tmp/copies" ] || { echo "lint-shell-stale: no '.sh' copy was made of the inputs, so the checker would judge an empty tree" >&2; exit 1; }
 # because: the options arrive as one Makefile variable and shellcheck takes
 # them as separate words, so the split is the point, and the copied paths have
-# to arrive as separate words for the same reason
-# shellcheck disable=SC2086,SC2046
-shellcheck $SHELLCHECK_OPTS $dialect -f gcc $(cat "$tmp/copies") > "$tmp/report" 2>/dev/null || true
+# to arrive as separate words for the same reason. The list is read into a
+# variable on its own line so no command substitution rides on the checked
+# invocation, whose masked return SC2312 would otherwise name.
+# shellcheck disable=SC2086
+status=0
+copies=$(cat "$tmp/copies")
+# because: the options and the list arrive as separate words, so the split is the point
+# shellcheck disable=SC2086
+if shellcheck $SHELLCHECK_OPTS $dialect -f gcc $copies > "$tmp/report" 2> "$tmp/report.err"; then status=0; else status=$?; fi
+[ "$status" -le 1 ] || { cat "$tmp/report.err" >&2; echo "lint-shell-stale: shellcheck exited $status over the stripped copies, so which checks fire was never asked" >&2; exit 1; }
+[ ! -s "$tmp/report.err" ] || { cat "$tmp/report.err" >&2; echo "lint-shell-stale: shellcheck wrote to stderr over the stripped copies, so which checks fire was never cleanly asked" >&2; exit 1; }
 : > "$tmp/raised"
 grep -o 'SC[0-9][0-9]*' "$tmp/report" | sort -u > "$tmp/raised" || true
 
+# One awk pass over every file, with the raised set loaded once: the loop
+# below forked an awk per input file and re-read the raised set in each, so
+# startup cost grew with the file count. A single pass keeps FILENAME/FNR
+# per record, carries `stale` across files, and exits 1 if any directive
+# names a check the stripped tree never raised.
 stale=0
-for file in "$@"; do
-  awk -v raised="$tmp/raised" '
-    function fires(code,   line, found) {
-      while ((getline line < raised) > 0) if (line == code) { found = 1; break }
-      close(raised)
-      return found
-    }
-    /^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/ {
-      line = $0
-      sub(/^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/, "", line)
-      gsub(/[[:space:]]/, "", line)
-      n = split(line, codes, ",")
-      for (i = 1; i <= n; i++)
-        if (codes[i] != "" && !fires(codes[i])) {
-          printf "%s:%d: %s silences nothing: shellcheck raises no %s anywhere over this tree, so the directive hides no finding and covers one only if it comes back\n", FILENAME, FNR, codes[i], codes[i]
-          stale = 1
-        }
-    }
-    END { exit stale ? 1 : 0 }
-  ' "$file" || stale=1
-done
+awk -v raised="$tmp/raised" '
+  BEGIN {
+    while ((getline line < raised) > 0) seen[line] = 1
+    close(raised)
+  }
+  /^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/ {
+    line = $0
+    sub(/^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/, "", line)
+    gsub(/[[:space:]]/, "", line)
+    n = split(line, codes, ",")
+    for (i = 1; i <= n; i++)
+      if (codes[i] != "" && !(codes[i] in seen)) {
+        printf "%s:%d: %s silences nothing: shellcheck raises no %s anywhere over this tree, so the directive hides no finding and covers one only if it comes back\n", FILENAME, FNR, codes[i], codes[i]
+        stale = 1
+      }
+  }
+  END { exit stale ? 1 : 0 }
+' "$@" || stale=$?
 
 test "$stale" -eq 0

@@ -38,6 +38,17 @@ pub fn repeat(comptime count: usize, comptime value: []const u8) *const [count *
     return &S.out;
 }
 
+/// Sorts `items` by a string field `key` names, ascending. `std.mem.sort`
+/// takes a comparator rather than a key, so each caller spelled the same
+/// four-line anonymous struct; this is that struct once.
+pub fn sortByKey(comptime T: type, comptime key: []const u8, items: []T) void {
+    std.mem.sort(T, items, {}, struct {
+        fn lessThan(_: void, a: T, b: T) bool {
+            return std.mem.lessThan(u8, @field(a, key), @field(b, key));
+        }
+    }.lessThan);
+}
+
 /// `args` grows in place as the provider streams the arguments in fragments.
 /// It is a buffer, not a string that is re-spelled per fragment: a large
 /// `write` arrives as thousands of deltas, and copying what has accumulated so
@@ -526,6 +537,26 @@ fn allLiteral(word: u64) bool {
     return ((below_space | word | quote | backslash) & lane_highs) == 0;
 }
 
+/// Whether all eight bytes of `word` are printable ASCII (`0x20..0x7f`): none
+/// below space, none DEL or above. This is `allLiteral` without the quote and
+/// backslash refusals, spelled once here because `safeText` and
+/// `terminalSafeAnswer` each carried the same two SWAR tests inline, so a
+/// changed constant in one copy left the other agreeing with neither and no
+/// test held the pair to the scalar rule.
+fn allPrintable(word: u64) bool {
+    const below_space = (word -% lane_ones * 0x20) & ~word;
+    const del = ((word ^ lane_ones * 0x7f) -% lane_ones) & ~word;
+    return ((below_space | word | del) & lane_highs) == 0;
+}
+
+/// Whether the word at `i` in `s` is printable ASCII, read whole. This
+/// spells `allPrintable(readInt(...s[i..][0..word_bytes]))` once, so a
+/// per-byte loop's word step names one test rather than repeating the
+/// slice and the read at every caller.
+fn wordAllPrintable(s: []const u8, i: usize) bool {
+    return allPrintable(std.mem.readInt(u64, s[i..][0..word_bytes], .little));
+}
+
 /// Writes `s` as a JSON string. Text reaching here came from outside the
 /// process: a tool result, a file's bytes, a working directory, an argv entry.
 /// Bytes above ASCII are copied when they form a UTF-8 sequence and become
@@ -591,17 +622,31 @@ fn jsonNeedsEscape(c: u8) bool {
 
 /// The most bytes one UTF-8 character is made of, which bounds how far back
 /// from the end of a string the search for an unfinished character looks.
-pub const utf8_max_sequence_bytes = 4;
+const utf8_max_sequence_bytes = 4;
 
 /// The length of the UTF-8 sequence starting at `i`, or 0 where the bytes are
 /// not one: a bad lead byte, a truncated tail, or an overlong or surrogate
 /// encoding all read as a replacement rather than being copied through.
 pub fn utf8SequenceLen(s: []const u8, i: usize) usize {
-    const want = std.unicode.utf8ByteSequenceLength(s[i]) catch return 0;
+    const decoded = utf8DecodeAt(s, i) orelse return 0;
+    return decoded.len;
+}
+
+/// The length and code point of the sequence starting at `i`, or null where
+/// the bytes are not one, on the same terms `utf8SequenceLen` gives. One
+/// decode serves both answers: a loop that needs the code point as well as
+/// the length used to decode here to measure the sequence and then decode
+/// the same bytes again for the character, which is the call every
+/// non-ASCII byte of a turn pays twice.
+fn utf8DecodeAt(s: []const u8, i: usize) ?struct { len: usize, cp: u21 } {
+    const want = std.unicode.utf8ByteSequenceLength(s[i]) catch return null;
     const end = i + want;
-    if (end > s.len) return 0;
-    if (!std.unicode.utf8ValidateSlice(s[i..end])) return 0;
-    return want;
+    if (end > s.len) return null;
+    // One decode replaces a whole-slice validation per character: the decoders
+    // reject the same overlong, surrogate and over-ceiling encodings
+    // `utf8ValidateSlice` does (checked exhaustively over short sequences).
+    const cp = std.unicode.utf8Decode(s[i..end]) catch return null;
+    return .{ .len = want, .cp = cp };
 }
 
 /// How many bytes at the end of `s` are the start of a sequence `s` cuts in
@@ -721,19 +766,22 @@ pub fn isInvisibleFormat(cp: u21) bool {
 /// quoted. `\UXXXXXXXX` is the spelling the config reader already takes for the
 /// same reason, so a reader who has met one escape in this program has met both.
 fn appendCodepointEscape(out: *std.ArrayList(u8), arena: std.mem.Allocator, cp: u21) !void {
-    try out.append(arena, '\\');
+    var buf: [10]u8 = undefined;
+    buf[0] = '\\';
     if (cp > 0xffff) {
         const wide: u32 = cp;
-        try out.append(arena, 'U');
-        inline for (.{ 28, 24, 20, 16, 12, 8, 4, 0 }) |shift| {
-            try out.append(arena, hex_digits[@intCast((wide >> shift) & 0xf)]);
+        buf[1] = 'U';
+        inline for (0..8) |k| {
+            buf[2 + k] = hex_digits[@intCast((wide >> @intCast(28 - k * 4)) & 0xf)];
         }
+        try out.appendSlice(arena, buf[0..10]);
         return;
     }
-    try out.append(arena, 'u');
-    inline for (.{ 12, 8, 4, 0 }) |shift| {
-        try out.append(arena, hex_digits[@intCast((cp >> shift) & 0xf)]);
+    buf[1] = 'u';
+    inline for (0..4) |k| {
+        buf[2 + k] = hex_digits[@intCast((cp >> @intCast(12 - k * 4)) & 0xf)];
     }
+    try out.appendSlice(arena, buf[0..6]);
 }
 
 /// How many bytes the escape above is for this code point, which the budget in
@@ -764,6 +812,14 @@ pub fn str(v: ?std.json.Value) ?[]const u8 {
 /// is read as one, and the whitespace around it is part of the spelling rather
 /// than part of the number. A value of some other JSON type is a count nobody
 /// sent.
+///
+/// A negative or over-ceiling integer spelled as a string is no count, not a
+/// huge one: saturating it the way the float arm below saturates would read
+/// `"-5"` as a limit of every line and an over-long digit string as a bill at
+/// the ceiling, where the count meant was unreadable. The bare-integer
+/// spelling of the same value cannot reach the ceiling (`std.json` keeps one
+/// that does not fit an `i64` as a `number_string`), so this arm is the only
+/// spelling that can, and it answers null for it on purpose.
 pub fn countArg(v: ?std.json.Value) ?u64 {
     const value = v orelse return null;
     return switch (value) {
@@ -999,9 +1055,8 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
     // A CR/LF pair is one grapheme (GB3): a cut between them keeps neither,
     // or the kept prefix ends on a bare carriage return.
     while (end > 0) {
-        const len = utf8SequenceLen(s, end);
-        if (len == 0) break;
-        const cp = std.unicode.utf8Decode(s[end..][0..len]) catch break;
+        const decoded = utf8DecodeAt(s, end) orelse break;
+        const cp = decoded.cp;
         if (cp == '\n' and s[end - 1] == '\r') {
             end -= 1;
             continue;
@@ -1020,9 +1075,10 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
         // The last code point of the kept prefix.
         var start = end - 1;
         while (start > 0 and s[start] & 0xc0 == 0x80) start -= 1;
-        const len = utf8SequenceLen(s, start);
-        if (len == 0 or start + len != end) break; // not the whole last code point
-        const cp = std.unicode.utf8Decode(s[start..][0..len]) catch break;
+        const decoded = utf8DecodeAt(s, start) orelse break;
+        const len = decoded.len;
+        if (start + len != end) break; // not the whole last code point
+        const cp = decoded.cp;
         if (!isClusterContinuation(cp)) break;
         // A regional indicator keeps a pair: two at the end of the kept
         // prefix are one flag, so only an odd trailing run loses its last
@@ -1035,9 +1091,10 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
             while (back > 0) {
                 var prev = back - 1;
                 while (prev > 0 and s[prev] & 0xc0 == 0x80) prev -= 1;
-                const plen = utf8SequenceLen(s, prev);
-                if (plen == 0 or prev + plen != back) break;
-                const pcp = std.unicode.utf8Decode(s[prev..][0..plen]) catch break;
+                const decoded_prev = utf8DecodeAt(s, prev) orelse break;
+                const plen = decoded_prev.len;
+                if (prev + plen != back) break;
+                const pcp = decoded_prev.cp;
                 if (pcp < 0x1f1e6 or pcp > 0x1f1ff) break;
                 run += 1;
                 back = prev;
@@ -1085,10 +1142,11 @@ pub fn stripBom(text: []const u8) []const u8 {
 /// query, and reading `+` as a space turns the name of `a+b.txt` into
 /// `a b.txt`.
 pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
-    if (std.mem.indexOfScalar(u8, s, '%') == null) return s;
+    const first = std.mem.indexOfScalar(u8, s, '%') orelse return s;
     var out: std.ArrayList(u8) = .empty;
     try out.ensureTotalCapacity(arena, s.len);
-    var i: usize = 0;
+    try out.appendSlice(arena, s[0..first]);
+    var i: usize = first;
     while (i < s.len) {
         if (s[i] == '%' and s.len - i > 2) {
             // `charToDigit` reads both hex spellings of a value, the way the
@@ -1107,8 +1165,9 @@ pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}
             i += 3;
             continue;
         }
-        try out.append(arena, s[i]);
-        i += 1;
+        const next = std.mem.indexOfScalarPos(u8, s, i + 1, '%') orelse s.len;
+        try out.appendSlice(arena, s[i..next]);
+        i = next;
     }
     return out.items;
 }
@@ -1140,13 +1199,46 @@ pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}
 /// goes in: a control character costs four bytes, so the same `max` holds fewer
 /// of them.
 pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 {
+    // Printable ASCII that fits is its own escaping: one copy replaces the
+    // growth ladder and the per-run appends below. This is the run branch's
+    // byte set, quoted by the same tests. The copy is kept even though the
+    // bytes are unchanged, because callers keep the result past the input:
+    // an MCP description read from a scratch arena outlives that arena, and
+    // returning the input slice aliased memory its owner had dropped.
+    if (s.len <= max) {
+        // Clean means printable ASCII (`0x20..0x7f`): any byte below `0x20` or
+        // at or above `0x7f` fails it, which is exactly the word test below
+        // plus DEL. A word passes only when no byte is below space, none is
+        // high, and none is DEL, so bytes are checked a word at a time once
+        // the first proved printable, as in `writeJsonString`.
+        var clean = true;
+        var at: usize = 0;
+        while (at < s.len) {
+            const c = s[at];
+            if (c < 0x20 or c >= 0x7f) {
+                clean = false;
+                break;
+            }
+            at += 1;
+            while (at + word_bytes <= s.len) {
+                if (!allPrintable(std.mem.readInt(u64, s[at..][0..word_bytes], .little))) break;
+                at += word_bytes;
+            }
+        }
+        if (clean) return arena.dupe(u8, s) catch return s;
+    }
+    // Only the first `max` input bytes can reach the output: every output
+    // byte costs at least one budget byte, so nothing past `max` is ever
+    // quoted. Scanning (and, below, appending) past that is wasted work on
+    // an input a diagnostic shows only the head of.
+    const limit = @min(s.len, max);
     var out: std.ArrayList(u8) = .empty;
     // Every byte that reaches the output costs at least one, so the input
     // length and the budget bound the result, and one reservation replaces the
     // walk up the growth ladder a diagnostic's worth of bytes otherwise takes.
     out.ensureTotalCapacityPrecise(arena, @min(s.len, max)) catch {};
     var i: usize = 0;
-    while (i < s.len) {
+    while (i < limit) {
         const c = s[i];
         // The printable ASCII a diagnostic is mostly made of, and the only
         // ASCII that reaches either branch below. One table rather than a C0
@@ -1157,7 +1249,21 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             const room = max -| out.items.len;
             if (room == 0) break;
             var end = i + 1;
-            while (end < s.len) : (end += 1) {
+            // The same word-at-a-time skip `writeJsonString` takes over a
+            // literal run, spelled without `allLiteral`'s quote/backslash
+            // refusals: a quote or backslash is printable here, so a word
+            // holding one is still a word worth skipping, and the byte loop
+            // below decides the rest. DEL is refused, as in the clean check
+            // above: `allLiteral` accepts DEL (JSON copies it), and a word
+            // holding one skipped whole would copy DEL unescaped.
+            while (end + word_bytes <= limit) {
+                const word = std.mem.readInt(u64, s[end..][0..word_bytes], .little);
+                const below_space = (word -% lane_ones * 0x20) & ~word;
+                const del = ((word ^ lane_ones * 0x7f) -% lane_ones) & ~word;
+                if (((below_space | word | del) & lane_highs) != 0) break;
+                end += word_bytes;
+            }
+            while (end < limit) : (end += 1) {
                 const d = s[end];
                 if (d < 0x20 or d >= 0x7f) break;
             }
@@ -1175,13 +1281,13 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             i += 1;
             continue;
         }
-        const len = utf8SequenceLen(s, i);
-        if (len == 0) {
+        const decoded = utf8DecodeAt(s, i) orelse {
             if (out.items.len + 3 > max) break;
             out.appendSlice(arena, "\u{fffd}") catch break;
             i += 1;
             continue;
-        }
+        };
+        const len = decoded.len;
         // A C1 control is a valid two-byte sequence, so it arrives here rather
         // than on the invalid-byte path above, and it is written as the escape
         // of the code point rather than of the two bytes UTF-8 spells it with.
@@ -1199,10 +1305,7 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
         // quotes. They are written as the code point they are, which is what
         // makes the difference visible: the reader sees the override that was
         // there rather than the file name it reversed.
-        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-            i += len;
-            continue;
-        };
+        const cp = decoded.cp;
         if (isInvisibleFormat(cp)) {
             if (out.items.len + codepointEscapeBytes(cp) > max) break;
             appendCodepointEscape(&out, arena, cp) catch break;
@@ -1260,6 +1363,21 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
+        if (c >= 0x20 and c < 0x7f) {
+            // Ordinary answer text is long ASCII runs: step a word at a time
+            // while every byte is printable, the way `writeJsonString` does,
+            // instead of one branch chain per byte. `allLiteral` also refuses
+            // `"` and `\`, which are safe here, so its tests are spelled
+            // without them, and DEL is refused too: a word holding a quote,
+            // a backslash, or DEL is still safe for a quote but the byte loop
+            // below is what decides DEL, so the word test must refuse it.
+            i += 1;
+            while (i + word_bytes <= s.len) {
+                if (!allPrintable(std.mem.readInt(u64, s[i..][0..word_bytes], .little))) break;
+                i += word_bytes;
+            }
+            continue;
+        }
         if (c == '\n' or c == '\t' or c == '\r') {
             i += 1;
             continue;
@@ -1268,23 +1386,16 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             needs = i;
             break;
         }
-        if (c < 0x80) {
-            i += 1;
-            continue;
-        }
-        const len = utf8SequenceLen(s, i);
-        if (len == 0) {
+        const decoded = utf8DecodeAt(s, i) orelse {
             needs = i;
             break;
-        }
+        };
+        const len = decoded.len;
         if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             needs = i;
             break;
         }
-        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-            needs = i;
-            break;
-        };
+        const cp = decoded.cp;
         if (isInvisibleFormat(cp)) {
             needs = i;
             break;
@@ -1294,12 +1405,22 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     const start = needs orelse return s;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(arena);
+    // An escape costs at most four output bytes per input byte (a control
+    // is one byte and becomes four; an invalid byte becomes a three-byte
+    // replacement, a C1 control two bytes become four, an invisible
+    // 2-byte code point six), so reserve the whole length up front and
+    // the growth ladder never runs on a chunk that needed escaping.
+    try out.ensureTotalCapacityPrecise(arena, s.len *| 4);
     try out.appendSlice(arena, s[0..start]);
     i = start;
     while (i < s.len) {
         const c = s[i];
         if ((c >= 0x20 and c < 0x7f) or c == '\n' or c == '\t' or c == '\r') {
             var end = i + 1;
+            while (end + word_bytes <= s.len) {
+                if (!wordAllPrintable(s, end)) break;
+                end += word_bytes;
+            }
             while (end < s.len) : (end += 1) {
                 const d = s[end];
                 if (d == '\n' or d == '\t' or d == '\r') continue;
@@ -1314,28 +1435,38 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             i += 1;
             continue;
         }
-        const len = utf8SequenceLen(s, i);
-        if (len == 0) {
+        const decoded = utf8DecodeAt(s, i) orelse {
             try out.appendSlice(arena, "\u{fffd}");
             i += 1;
             continue;
-        }
+        };
+        const len = decoded.len;
         if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             try out.appendSlice(arena, &.{ '\\', 'x', hex_digits[s[i + 1] >> 4], hex_digits[s[i + 1] & 0x0f] });
             i += len;
             continue;
         }
-        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-            i += len;
-            continue;
-        };
+        const cp = decoded.cp;
         if (isInvisibleFormat(cp)) {
             try appendCodepointEscape(&out, arena, cp);
             i += len;
             continue;
         }
-        try out.appendSlice(arena, s[i .. i + len]);
-        i += len;
+        // Copy a run of ordinary multi-byte text whole, validating each
+        // character once, rather than one append per character.
+        var run_end = i + len;
+        while (run_end < s.len) {
+            const rc = s[run_end];
+            if (rc < 0x80) break;
+            const rdecoded = utf8DecodeAt(s, run_end) orelse break;
+            const rcp = rdecoded.cp;
+            const rlen = rdecoded.len;
+            if (rlen == 2 and rc == 0xc2 and s[run_end + 1] <= 0x9f) break;
+            if (isInvisibleFormat(rcp)) break;
+            run_end += rlen;
+        }
+        try out.appendSlice(arena, s[i..run_end]);
+        i = run_end;
     }
     return out.items;
 }
@@ -1370,8 +1501,43 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
 /// way a C1 control's do rather than being named, because this pass keeps the
 /// length the caller's assertions are written against.
 pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
-    const out = arena.alloc(u8, s.len) catch return s[0..0];
+    // Clean text is its own escaping, so the common case copies nothing and
+    // allocates nothing. A first bad byte, if any, is where the copy starts.
+    var needs: ?usize = null;
     var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            if (c < 0x20 or c == 0x7f) {
+                needs = i;
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        const decoded = utf8DecodeAt(s, i) orelse {
+            needs = i;
+            break;
+        };
+        const len = decoded.len;
+        // A C1 control is a valid two-byte sequence, so the byte test above
+        // cannot see it, and the lead byte alone does not say C1: C2 80..9F
+        // is the range, and C2 A0..BF is U+00A0..U+00BF, which is text.
+        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+            needs = i;
+            break;
+        }
+        const cp = decoded.cp;
+        if (isInvisibleFormat(cp)) {
+            needs = i;
+            break;
+        }
+        i += len;
+    }
+    const start = needs orelse return s;
+    const out = arena.alloc(u8, s.len) catch return s[0..0];
+    @memcpy(out[0..start], s[0..start]);
+    i = start;
     while (i < s.len) {
         const c = s[i];
         if (c < 0x80) {
@@ -1379,13 +1545,12 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
             i += 1;
             continue;
         }
-        const len = utf8SequenceLen(s, i);
-        if (len == 0) {
+        const decoded = utf8DecodeAt(s, i) orelse {
             out[i] = '.';
             i += 1;
             continue;
-        }
-        @memcpy(out[i .. i + len], s[i .. i + len]);
+        };
+        const len = decoded.len;
         // A C1 control is a valid two-byte sequence, so the test above cannot
         // see it, and the lead byte alone does not say C1: C2 80..9F is the
         // range, and C2 A0..BF is U+00A0..U+00BF, which is text.
@@ -1401,12 +1566,11 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
         // `deploy/\u{202e}gnp.exe` reads as `deploy/exe.png`. A dot per byte is
         // what this function already writes for a byte it cannot render, and
         // one dot per byte is what keeps the fields lined up.
-        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-            i += len;
-            continue;
-        };
+        const cp = decoded.cp;
         if (isInvisibleFormat(cp)) {
             @memset(out[i .. i + len], '.');
+        } else {
+            @memcpy(out[i .. i + len], s[i .. i + len]);
         }
         i += len;
     }
@@ -1434,6 +1598,20 @@ test "streamed answer text is made terminal-safe without touching plain text" {
     try std.testing.expect(std.mem.indexOf(u8, shown, "\\x85") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "\\u202e") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "\u{fffd}d") != null);
+
+    // A hostile head followed by a long printable run: the escaping pass's
+    // run branch steps a word at a time over that run, so pin the whole
+    // output byte for byte on a run longer than a word, with escapes and
+    // invalid bytes after it. A word step that swallowed a special byte, or
+    // stopped a word early, changes these bytes.
+    const long_run = "0123456789abcdef0123456789ABCDEF\x07\xffend";
+    const long_shown = try terminalSafeAnswer(arena, "\x1b" ++ long_run);
+    try std.testing.expectEqualStrings("\\x1b" ++ long_run[0 .. long_run.len - 5] ++ "\\x07\u{fffd}end", long_shown);
+    // A \n, \t or \r inside the long run after the hostile head: the word
+    // step refuses any word holding one, and the byte step keeps it.
+    const control_run = "0123456789abcdef\n\t0123456789\rXYZ\x7f!";
+    const control_shown = try terminalSafeAnswer(arena, "\x1b" ++ control_run);
+    try std.testing.expectEqualStrings("\\x1b" ++ control_run[0 .. control_run.len - 2] ++ "\\x7f!", control_shown);
 }
 
 test "a tool argument cannot repaint the operator's terminal" {
@@ -1908,6 +2086,60 @@ test "a special byte at any offset escapes the way std.json escapes it" {
                 std.debug.print("byte {x:0>2} at offset {d}\n", .{ special, at });
                 return err;
             };
+        }
+    }
+}
+
+// `allLiteral` is the word-at-a-time predicate itself, so it is held to the
+// scalar rule it replaces byte by byte and lane by lane: a word is accepted
+// only when every one of its eight bytes would be copied as it is, and one
+// special byte at any lane refuses the whole word. The escaper test above
+// puts only bytes below 0x80 at each offset; a byte at or above it is the
+// one refusal that comes from the `| word` term joining the three SWAR
+// tests, and dropping that term would copy a non-ASCII byte into the
+// request body without the UTF-8 check `writeJsonString` owes it.
+test "the word predicate agrees with the scalar rule at every lane" {
+    try std.testing.expect(allLiteral(lane_ones * 'a'));
+    for (0..8) |lane| {
+        const shift: u6 = @intCast(lane * 8);
+        // A high byte in one lane of an otherwise literal word is refused.
+        for ([_]u8{ 0x80, 0xc3, 0xff }) |high| {
+            var word = lane_ones * 'a';
+            word &= ~(@as(u64, 0xff) << shift);
+            word |= @as(u64, high) << shift;
+            try std.testing.expect(!allLiteral(word));
+        }
+        // Every byte value in one lane, the other seven literal: accepted
+        // exactly when the scalar table copies that byte as it is.
+        for (0..256) |n| {
+            const c: u8 = @intCast(n);
+            var word = lane_ones * 'a';
+            word &= ~(@as(u64, 0xff) << shift);
+            word |= @as(u64, c) << shift;
+            try std.testing.expectEqual(json_literal_byte[c], allLiteral(word));
+        }
+    }
+}
+
+// `allPrintable` is the same word-at-a-time shape with the quote and backslash
+// refusals dropped, and both callers lean on the difference: `safeText` and
+// `terminalSafeAnswer` quote a quote or a backslash as text, so a word holding
+// one has to pass here while `allLiteral` refuses it. Held to the scalar
+// printable rule at every lane and every byte value, the way `allLiteral` is
+// held to its table above, so a changed constant in the one helper fails here
+// rather than letting one caller quote a control as clean.
+test "the printable word predicate agrees with the scalar rule at every lane" {
+    try std.testing.expect(allPrintable(lane_ones * 'a'));
+    try std.testing.expect(allPrintable(lane_ones * '"'));
+    try std.testing.expect(allPrintable(lane_ones * '\\'));
+    for (0..8) |lane| {
+        const shift: u6 = @intCast(lane * 8);
+        for (0..256) |n| {
+            const c: u8 = @intCast(n);
+            var word = lane_ones * 'a';
+            word &= ~(@as(u64, 0xff) << shift);
+            word |= @as(u64, c) << shift;
+            try std.testing.expectEqual(c >= 0x20 and c < 0x7f, allPrintable(word));
         }
     }
 }
@@ -2871,6 +3103,19 @@ test "every reader of a count reads a quoted number the same way" {
     try std.testing.expectEqual(@as(u64, 0), numOrZero(unquoted));
     try std.testing.expectEqual(@as(?u64, null), countArg(unquoted));
     try std.testing.expectEqual(@as(?u64, null), maybeNum(unquoted, null));
+}
+
+// A quoted count past the ceiling, or below zero, is no count: `std.json`
+// keeps a bare integer that does not fit an `i64` as a `number_string`, so this
+// arm is the only spelling that can carry one, and saturating it the way the
+// float arm saturates would read `"-5"` (a line limit) as every line and an
+// over-long digit string (a token total) as a bill at the ceiling.
+test "a quoted count out of range is absent, not saturated" {
+    try std.testing.expectEqual(@as(?u64, null), countArg(.{ .string = "-5" }));
+    try std.testing.expectEqual(@as(?u64, null), countArg(.{ .number_string = "18446744073709551616" }));
+    try std.testing.expectEqual(@as(?u64, null), maybeNum(.{ .string = "18446744073709551616" }, null));
+    // In range, the quoted spelling still reads as the number it spells.
+    try std.testing.expectEqual(@as(?u64, 5), countArg(.{ .string = "5" }));
 }
 
 // `str` backs every tool argument read, and a non-string there is a call that

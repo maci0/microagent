@@ -26,6 +26,25 @@
 # reason: one spelling of each, in the one file that has it.
 set -eu
 
+# Serialize against a concurrent run on this tree: every case below rewrites
+# shared files in place and restores them, so two runs interleaved restore
+# each other's backups and can leave a moved pin behind (or pass on a tree
+# the other run moved). The lock is anchored at the tree root (this script's
+# parent directory), not at the caller's cwd: the cases below name files
+# relative to the root, so a run launched from elsewhere must lock -- and
+# perturb -- the tree it was pointed at, never a same-named file in the
+# caller's directory. It exits only when this run finishes; a missing flock
+# fails closed, never silently unlocked.
+# because: CDPATH= is a per-command environment prefix, not an assignment
+# shellcheck disable=SC1007
+repo="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+lock_file="$repo/.lint-versions-selftest.lock"
+exec 9>"$lock_file"
+if ! flock 9; then
+    echo "lint-versions-selftest.sh: could not lock $lock_file" >&2
+    exit 1
+fi
+
 : "${1:?usage: lint-versions-selftest.sh <path to the Harbor requirements.txt>}"
 : "${RUFF_VERSION:?RUFF_VERSION is required}"
 : "${YAMLLINT_VERSION:?YAMLLINT_VERSION is required}"
@@ -83,20 +102,33 @@ backup_of() {
 # Put every file back where the copy in $work holds it. Split from the cleanup
 # below because the cases between them still need $work: a case restores the
 # tree so the next one starts from what was found, and only the exit path
-# discards the copies.
+# discards the copies. Each restore is staged beside its target and renamed
+# over it, so a reader (a concurrent lint-versions run) never sees a
+# half-copied pin, and a kill mid-restore leaves either the old bytes or the
+# restored ones whole. A file with no backup (cleanup already ran, or the
+# interrupt landed before the backup loop finished) is skipped rather than
+# copied from a missing source over the live file.
 restore() {
   for file in $files; do
     backup="$(backup_of "$file")"
-    cp "$backup" "$file"
+    test -f "$backup" || continue
+    staged="$file.restore.$$"
+    cp "$backup" "$staged" && mv -f "$staged" "$file"
   done
 }
 # The exit path, on an interrupt as well as a normal finish, so an interrupted
 # run leaves no manifest edited for the next one and no temporary behind.
+# Idempotent, and the signal traps exit: a plain `trap cleanup INT TERM`
+# resumes after the trap, so cleanup would run again on EXIT over a $work
+# it had already removed -- and one signal handler that does not exit lets
+# the script keep perturbing a tree the operator just interrupted.
 cleanup() {
   restore
   rm -rf "$work"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 for file in $files; do
   backup="$(backup_of "$file")"
   cp "$file" "$backup"
@@ -126,6 +158,8 @@ bad=0
 # the unchanged tree, and the case would report a refusal it did not cause.
 ruff_pin_seen="$(sed -n 's/^ruff==\([^ ]*\).*/\1/p' "$linter_lock")"
 test -n "$ruff_pin_seen" || { echo "no ruff pin in $linter_lock, so there is nothing to perturb" >&2; exit 1; }
+yamllint_pin_seen="$(sed -n 's/^yamllint==\([^ ]*\).*/\1/p' "$linter_lock")"
+test -n "$yamllint_pin_seen" || { echo "no yamllint pin in $linter_lock, so there is nothing to perturb" >&2; exit 1; }
 
 # The starting state, asked before anything is perturbed: a check that refuses
 # every tree including the correct one is not a check.
@@ -141,7 +175,22 @@ expect() {
   label="$1"
   file="$2"
   shift 2
-  "$@"
+  "$@" || { echo "$label: the perturbation itself failed, so the tree was never moved and a refusal here would prove nothing" >&2; bad=1; restore; return; }
+  # A perturbation that edited nothing proves nothing either: a sed matching
+  # no line (a floor since bumped past the literal this case spells) leaves
+  # the tree as it stood, lint-versions accepts it, and the case below would
+  # report the gate passing a tree it should refuse when in fact nothing was
+  # asked. The file has to differ from its backup before the verdict is read.
+  # Asked outside the `if` so `set -e` is not suspended for the function call
+  # inside the command substitution, which is what left backup_of's failure
+  # unreadable as anything but a comparison that matched.
+  backup_path="$(backup_of "$file")"
+  if cmp -s "$backup_path" "$file"; then
+    echo "$label: $file was not changed by its perturbation, so nothing was asked of the gate" >&2
+    bad=1
+    restore
+    return
+  fi
   lint_versions
   if [ "$refused" = yes ]; then
     echo "$label: refused, as it should"
@@ -161,11 +210,15 @@ expect() {
 # scratch directory and is renamed over the original. The rename takes the
 # mode the redirect gave the new file rather than the one the old one had,
 # which is why `restore` puts the backup back rather than this being the last
-# write: every case ends with the file as the tree found it.
+# write: every case ends with the file as the tree found it. The staged copy
+# is beside the target, not in $work: a rename across filesystems is a copy
+# followed by a remove, which a concurrent reader can catch half-written,
+# and $work is under the system temp dir while the tree may be mounted
+# elsewhere. A unique suffix keeps two cases from staging over each other.
 edit_in_place() {
   target="$1"
   shift
-  edited="$(backup_of "$target").edited"
+  edited="$target.lint-versions-edited.$$"
   sed "$@" "$target" > "$edited" || return 1
   mv -f "$edited" "$target"
 }
@@ -225,12 +278,49 @@ drop_shellcheck_version() {
 }
 drop_shellcheck_version
 
+# The installed ruff and yamllint themselves, against the Makefile pins the
+# script is handed, for the reason the shellcheck case above gives: a
+# contributor running a different ruff or yamllint locally gated with a checker
+# CI never runs and nothing said so. Fakes on PATH answering foreign versions
+# are what have to be refused here.
+drop_ruff_version() {
+  printf '%s\n' '#!/bin/sh' 'printf "ruff 0.0.1\n"' > "$work/ruff"
+  chmod +x "$work/ruff"
+  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
+    echo "installed ruff version: accepted, as it should not be" >&2
+    bad=1
+  else
+    grep -q "ruff 0.0.1, the gate runs" "$work/out" || { cat "$work/out" >&2; bad=1; }
+    echo "the installed ruff version: refused, as it should"
+  fi
+  rm -f "$work/ruff"
+}
+drop_ruff_version
+drop_yamllint_version() {
+  printf '%s\n' '#!/bin/sh' 'printf "yamllint 0.0.1\n"' > "$work/yamllint"
+  chmod +x "$work/yamllint"
+  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
+    echo "installed yamllint version: accepted, as it should not be" >&2
+    bad=1
+  else
+    grep -q "yamllint 0.0.1, the gate runs" "$work/out" || { cat "$work/out" >&2; bad=1; }
+    echo "the installed yamllint version: refused, as it should"
+  fi
+  rm -f "$work/yamllint"
+}
+drop_yamllint_version
+
 # The version pins, the other thing the script refuses. RUFF_VERSION names the
 # version the gate runs and the four places that have to agree with it are the
 # Makefile, lint-requirements.in, lint-requirements.txt and ruff.toml, so the file
 # the script reads the compiled pin back out of is what moves here.
 drop_ruff_pin() { edit_in_place "$linter_lock" "s/^ruff==$ruff_pin_seen/ruff==0.0.1/"; }
 expect "the ruff pin in lint-requirements.txt" "$linter_lock" drop_ruff_pin
+# The yamllint pin beside it, moved on its own: perturbing only the ruff pin
+# leaves a gate that stopped comparing the yamllint pin (or read the wrong file
+# back) green on a yamllint drift, and nothing else in the tree says so.
+drop_yamllint_pin() { edit_in_place "$linter_lock" "s/^yamllint==$yamllint_pin_seen/yamllint==0.0.1/"; }
+expect "the yamllint pin in lint-requirements.txt" "$linter_lock" drop_yamllint_pin
 
 # The uv setup-linters installs the hashed linters with, the one pin in that
 # action an install can move on its own: a `version:` naming a literal, or none

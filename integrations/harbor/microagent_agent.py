@@ -26,6 +26,8 @@ import json
 import os
 import platform
 import shlex
+import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -166,7 +168,17 @@ def checked_int(name: str, raw: str) -> int:
     would be refused inside the container after an upload."""
     if not raw or not raw.isascii() or not raw.isdigit():
         raise RuntimeError(f"{name} must be a whole number, got {raw!r}")
-    value = int(raw)
+    # Length before `int()`: a value with more digits than Python's conversion
+    # limit (4300 by default) makes `int()` raise ValueError with no variable
+    # named, and every knob but the agent timeout is capped far below it at
+    # 20 digits. The timeout has no cap of its own, so it keeps its 20-digit
+    # bound: no harbor timeout names more seconds than that, and past it the
+    # refusal is this one's rather than a traceback's. Leading zeros are
+    # stripped first, so `000...01` still reads as the one it spells.
+    digits = raw.lstrip("0") or "0"
+    if len(digits) > 20:
+        raise RuntimeError(f"{name} must be a whole number, got {raw!r}")
+    value = int(digits)
     if value < 1:
         raise RuntimeError(f"{name} must be at least 1, got {raw!r}")
     # All published binaries have 64-bit turns/budget/spend counts; the
@@ -303,7 +315,15 @@ def working_budget(agent_timeout: int) -> int:
     cannot disagree about which timeouts are workable.
     """
     room = agent_timeout - FINAL_TURN_ROOM_S
-    return min(int_env("MICROAGENT_BUDGET_SECONDS", DEFAULT_BUDGET_SECONDS), max(1, room))
+    return min(asked_budget(), max(1, room))
+
+
+def asked_budget() -> int:
+    """The budget the operator asked for, read once wherever the run compares
+    it against the room the timeout leaves: `working_budget` and the warning
+    that names a cut budget each read it for themselves before, so one run
+    parsed (and strip-checked) the same variable twice."""
+    return int_env("MICROAGENT_BUDGET_SECONDS", DEFAULT_BUDGET_SECONDS)
 
 
 def validate_env() -> None:
@@ -365,6 +385,48 @@ def normalize_model(model_name: str | None) -> str:
     return model_name
 
 
+def write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    """`text` at `path`, via a unique sibling staging file renamed into place.
+
+    Never an in-place O_TRUNC write: two concurrent writers each keep their
+    own offset, so a later truncate cannot splice one writer's tail onto
+    the other's head, and a reader (the upload awaited after the config
+    write in `setup`) never sees a torn file. The rename is atomic.
+    Sync, so it is called from sync code only; `write_log` shares it.
+
+    The staging file is synced before the rename and its directory after
+    it, the order `net.writeFileAtomic` uses in the Zig writer this mirrors:
+    without the first, a power loss after the rename leaves the name in
+    place over bytes the disk never took, and without the second it can
+    lose the name itself. A directory that cannot be opened or synced
+    (Windows has no fsyncable directory handle) is skipped rather than
+    failing a write whose bytes are already durable.
+    """
+    fd, staging = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        Path(staging).replace(path)
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+        except OSError:
+            pass
+        else:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(dir_fd)
+    except BaseException:
+        with suppress(OSError):
+            Path(staging).unlink()
+        raise
+
+
 class Microagent(BaseAgent):
     """microagent as a harbor agent: uploaded, run once, output kept."""
 
@@ -399,7 +461,7 @@ class Microagent(BaseAgent):
             )
         await environment.upload_file(source_path=source, target_path=REMOTE_PATH)
         config = self.logs_dir / "microagent-config.toml"
-        config.write_text(BENCH_CONFIG, encoding="utf-8")
+        write_atomic(config, BENCH_CONFIG)
         await environment.upload_file(source_path=config, target_path=REMOTE_CONFIG_PATH)
         bundle = host_ca_bundle()
         self._ca_uploaded = False
@@ -507,13 +569,7 @@ class Microagent(BaseAgent):
         """
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                # A log a previous run left keeps the mode it was created with,
-                # and O_TRUNC does not change it, so the mode is set on the open
-                # descriptor rather than left to the create.
-                os.fchmod(handle.fileno(), 0o600)
-                handle.write(text)
+            write_atomic(path, text)
         except OSError as error:
             self.logger.warning("could not write %s (%s)", path, error)
 
@@ -533,13 +589,17 @@ class Microagent(BaseAgent):
         # `working_budget` is the derivation `validate_env` checked, so the
         # budget refused at the command line is the one this run is given.
         agent_timeout = int_env("MICROAGENT_AGENT_TIMEOUT_SEC", DEFAULT_AGENT_TIMEOUT_SEC)
-        budget = str(working_budget(agent_timeout))
+        # The asked budget is read once and compared against the room here,
+        # which used to re-read the same variable in `working_budget` and again
+        # for the warning below.
+        asked_for = asked_budget()
+        working = min(asked_for, max(1, agent_timeout - FINAL_TURN_ROOM_S))
+        budget = str(working)
         # The cap is in this directory's README, but a benchmark is read from
         # the job log and a budget the operator set and did not get is a run
         # scored under working time nobody chose. Named here, once, with both
         # numbers, so the log says which knob was cut and to what.
-        asked_for = int_env("MICROAGENT_BUDGET_SECONDS", DEFAULT_BUDGET_SECONDS)
-        if int(budget) < asked_for:
+        if working < asked_for:
             self.logger.warning(
                 "MICROAGENT_BUDGET_SECONDS=%d exceeds the working time the %ds agent timeout "
                 "leaves after the %ds last-turn room: running with %ss",
@@ -621,8 +681,20 @@ class Microagent(BaseAgent):
 
 
 def last_usage(stdout: str) -> dict[str, int]:
-    """microagent prints one cumulative usage JSON line per model response."""
-    for raw in reversed(stdout.splitlines()):
+    """microagent prints one cumulative usage JSON line per model response.
+
+    Walked backwards from the end with `rfind` rather than split into a list
+    of every line first: `stdout` is the whole transcript of a run (the
+    model's words and every tool result), and the usage line sought is the
+    last one the binary printed, so splitting the transcript copies every
+    line to find the one at its end. A usage line is one line; the scan
+    still walks line by line from the end, so an earlier usage line is
+    found exactly as before when the last line is not one."""
+    end = len(stdout)
+    while end > 0:
+        start = stdout.rfind("\n", 0, end)
+        raw = stdout[start + 1 : end] if start >= 0 else stdout[:end]
+        end = max(start, 0)
         line = raw.strip()
         if line.startswith('{"type":"usage"'):
             try:
@@ -636,5 +708,13 @@ def last_usage(stdout: str) -> dict[str, int]:
             # call sites guessing.
             if not isinstance(usage, dict):
                 return {}
-            return {key: value for key, value in usage.items() if isinstance(value, int)}
+            # A count is a non-negative integer: `bool` is an `int` to
+            # `isinstance`, so `true` read as one token, and a negative value
+            # read as a count below nothing. Both are dropped, as a float
+            # already was, rather than handed to harbor as token totals.
+            return {
+                key: value
+                for key, value in usage.items()
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            }
     return {}

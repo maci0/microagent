@@ -20,28 +20,7 @@ from __future__ import annotations
 import json
 import sys
 
-
-def counted(value: str) -> int | None:
-    """The count a shell field holds, or None when it holds no count.
-
-    `-` is a field the run had no number for: the review loop printed no
-    `Passed:` line, the log was truncated, or git's numstat failed. Writing 0
-    for any of them is a review that passed nothing, which is a result rather
-    than an absence of one.
-
-    A negative or fractional spelling is no count either, for the same
-    reason `bench/row.py` reads one that way: `wall_s` here is whole
-    seconds, so `12.5` reaching `int()` raised and cost the row, and `-5`
-    landing as a negative wall time would sit beside real durations in the
-    file readers compare. Absent is the reading that does neither.
-    """
-    if value in ("null", "-"):
-        return None
-    try:
-        parsed = int(value)
-    except ValueError:
-        return None
-    return parsed if parsed >= 0 else None
+from counts import counted
 
 
 def main() -> None:
@@ -58,7 +37,19 @@ def main() -> None:
         "changed_files": counted(changed),
         "wall_s": counted(wall),
         "tokens": counted(tokens),
-        "verify": None if verify == "null" else verify,
+        # `verify` is a verdict, not a count, and only the spellings the
+        # caller writes (`ok`, `FAILED`) may land in the file as one: an
+        # unrecognized spelling that passed through (a misspelled `ok`, a
+        # stray `null` from a field that did not run) read beside those two
+        # as a third, uncounted verdict a reader grouping by it would
+        # silently drop from both the pass and the fail totals. Refusing
+        # the row costs the caller the whole row rather than a verdict
+        # nobody can classify.
+        "verify": None
+        if verify in ("null", "-")
+        else verify
+        if verify in ("ok", "FAILED")
+        else sys.exit(f"review_row.py: verify {verify!r} is not ok, FAILED, -, or null"),
         "rc": counted(rc),
     }
     print(json.dumps(row))

@@ -20,7 +20,7 @@ import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import BaseRequestHandler, ThreadingTCPServer
-from threading import Thread
+from threading import RLock, Thread
 from types import ModuleType
 from typing import IO, Any, ClassVar
 from unittest.mock import patch
@@ -35,6 +35,11 @@ class Provider(BaseHTTPRequestHandler):
     response whatever the one before it left behind.
     """
 
+    # Serializes recording a request and reading `len(seen)` back as the count
+    # that decides the answer: ThreadingHTTPServer runs each request on its own
+    # thread, so append and the count read must be one atomic step or two
+    # concurrent requests both take the same count and both get the same refusal.
+    lock: ClassVar[RLock] = RLock()
     seen: ClassVar[list[dict[str, Any]]] = []
     # The raw body of each POST, byte for byte and in arrival order. `seen`
     # answers what a run asked; this answers whether two runs asked with the
@@ -94,13 +99,15 @@ class Provider(BaseHTTPRequestHandler):
         cls.rate_limited = 0
         cls.retry_after = "3"
         cls.server_errors = 0
-        cls.get_headers = []
+        with cls.lock:
+            cls.get_headers = []
         cls.models_body = None
 
     def do_GET(self) -> None:
         expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
-        Provider.paths.append(self.path)
-        Provider.get_headers.append({k.lower(): v for k, v in self.headers.items()})
+        with Provider.lock:
+            Provider.paths.append(self.path)
+            Provider.get_headers.append({k.lower(): v for k, v in self.headers.items()})
         body = Provider.models_body
         if body is None or not self.path.endswith("/models"):
             self.send_response(404)
@@ -114,19 +121,21 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     @staticmethod
-    def refusal_status() -> int:
-        """The status refusing the request just recorded, or 0 to answer it:
-        400 to the cache marker `refuse_cache` names, 429 for each of the
-        first `rate_limited` requests, then 503 for the next `server_errors`.
-        Its own method because `do_POST` is at the lint limit.
+    def refusal_status(body: dict[str, Any], count: int) -> int:
+        """The status refusing the request `body` recorded as request `count`,
+        or 0 to answer it: 400 to the cache marker `refuse_cache` names, 429
+        for each of the first `rate_limited` requests, then 503 for the next
+        `server_errors`. Its own method because `do_POST` is at the lint limit.
+        `body` and `count` are this request's, taken under the lock at record
+        time, so a handler thread arriving later cannot change which request
+        this decision was about.
         """
-        body = Provider.seen[-1]
         refused = {"": False, "top": "cache_control" in body, "any": "cache_control" in json.dumps(body)}
-        if refused[Provider.refuse_cache] or len(Provider.seen) <= Provider.context_rejections:
+        if refused[Provider.refuse_cache] or count <= Provider.context_rejections:
             return 400
-        if len(Provider.seen) <= Provider.rate_limited:
+        if count <= Provider.rate_limited:
             return 429
-        if len(Provider.seen) <= Provider.rate_limited + Provider.server_errors:
+        if count <= Provider.rate_limited + Provider.server_errors:
             return 503
         return 0
 
@@ -174,30 +183,51 @@ class Provider(BaseHTTPRequestHandler):
         call = {"index": 0, "id": "call", "function": {"name": "bash", "arguments": Provider.tool_call_args}}
         return {"delta": {"content": "working", "tool_calls": [call]}, "finish_reason": "tool_calls"}
 
+    def record(self, raw: bytes) -> tuple[dict[str, Any], int]:
+        """Record one request body and return it with its 1-based count.
+
+        The append and the count are one step under the lock, so the count a
+        refusal or a drop decision is taken on is this request's own: without
+        it two handler threads interleave append/count and both decide as
+        request 1. Subclasses with their own drop counting claim their number
+        the same way, by recording first and responding second.
+        """
+        parsed = json.loads(raw)
+        with Provider.lock:
+            Provider.paths.append(self.path)
+            Provider.post_headers.append({k.lower(): v for k, v in self.headers.items()})
+            Provider.bodies.append(raw)
+            Provider.seen.append(parsed)
+            return parsed, len(Provider.seen)
+
     def do_POST(self) -> None:
         expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
-        Provider.paths.append(self.path)
-        Provider.post_headers.append({k.lower(): v for k, v in self.headers.items()})
         raw = self.rfile.read(int(self.headers["content-length"]))
-        Provider.bodies.append(raw)
-        Provider.seen.append(json.loads(raw))
+        parsed, count = self.record(raw)
         if Provider.response_bytes:
             self.bulk_response()
             return
-        status = self.refusal_status()
+        status = Provider.refusal_status(parsed, count)
         if status:
             self.send_response(status)
             if status == 429 and Provider.retry_after:
                 self.send_header("retry-after", Provider.retry_after)
             body = (
                 b'{"error":{"code":"context_length_exceeded"}}'
-                if status == 400 and len(Provider.seen) <= Provider.context_rejections
+                if status == 400 and count <= Provider.context_rejections
                 else b""
             )
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
+        self.stream_answer(parsed)
+
+    def stream_answer(self, parsed: dict[str, Any]) -> None:
+        """Stream the ordinary answer to a recorded request. Split from
+        `do_POST` so `respond_recorded` can answer a counted request without
+        recording it a second time.
+        """
         if Provider.hang:
             if Provider.hang_body:
                 self.send_response(200)
@@ -209,15 +239,18 @@ class Provider(BaseHTTPRequestHandler):
         choice = (
             self.tool_call_frame()
             if Provider.tool_call_args
-            and (Provider.reasoning_content is None or Provider.seen[-1]["messages"][-1]["role"] != "tool")
+            and (Provider.reasoning_content is None or parsed["messages"][-1]["role"] != "tool")
             else ({"delta": {"content": "" if Provider.empty else "answer"}, "finish_reason": "stop"})
         )
         frame = {
             "choices": [choice],
             "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
         }
-        if Provider.bad_call:
-            Provider.bad_call = False
+        with Provider.lock:
+            bad_call = Provider.bad_call
+            if bad_call:
+                Provider.bad_call = False
+        if bad_call:
             frame["choices"] = [
                 {
                     "delta": {
@@ -257,6 +290,27 @@ class Provider(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def respond_recorded(self, parsed: dict[str, Any], count: int) -> None:
+        """Answer a request `record` already logged, without logging it again.
+
+        `parsed` and `count` are the two `record` returned for it, so the
+        refusal this request gets is decided on its own body and number even
+        if another handler thread has recorded since -- or the next `invoke`
+        has cleared `seen` and re-indexed it, which a `seen[count - 1]` read
+        here would silently answer the wrong request (or run off the end).
+        Only the refusal half of `do_POST` runs here; the streamed answer is
+        `stream_answer`'s.
+        """
+        status = Provider.refusal_status(parsed, count)
+        if status:
+            self.send_response(status)
+            if status == 429 and Provider.retry_after:
+                self.send_header("retry-after", Provider.retry_after)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        self.stream_answer(parsed)
+
     # because: BaseHTTPRequestHandler declares this parameter name
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         """Keep the check's output free of access logs."""
@@ -276,6 +330,11 @@ MEASURED_OUTCOME = re.compile(r"^(  (?:ok|FAILED|not run) \S+ in )\d+(ms)$", re.
 # The terminal run summary elapsed ms, for the same reason: a wall-clock
 # reading on stderr, not a decision the run made.
 MEASURED_SUMMARY = re.compile(r"^(microagent: run \S+ in )\d+(ms)", re.MULTILINE)
+# The elapsed time on an ACP prompt line, finished or failed, for the same
+# reason. The session id beside it is kept: it is a decision the run made (the
+# client's own bytes, spelled back), not a clock reading, and masking it would
+# let two runs naming different sessions diff clean.
+MEASURED_ACP_PROMPT = re.compile(r"(prompt (?:finished in|failed after) )\d+(ms)")
 # The two fields of a session record that come off a clock: the stamp the record
 # carries and the model time beside it. Every other byte of the line is what the
 # run did, and a replay has to reproduce it.
@@ -285,22 +344,30 @@ MEASURED_RECORD = re.compile(r'"(ts|elapsed_ms)":\d+')
 def without_measurements(text: str) -> str:
     """`text` with the readings a run takes off a clock held to a placeholder.
 
-    Three kinds, and only three: the duration on a tool's outcome line, the
-    elapsed time on the terminal run summary line, and the stamp and model time
-    of a session record. All are how long something took, which no run reproduces
+    Four kinds, and only four: the duration on a tool's outcome line, the
+    elapsed time on the terminal run summary line, the elapsed time on an ACP
+    prompt line, and the stamp and model time of a session record. All are how
+    long something took, which no run reproduces
     twice; everything around them is a decision the run made and has to come
     back as the same bytes.
     """
-    return MEASURED_RECORD.sub(r'"\1":N', MEASURED_OUTCOME.sub(r"\1N\2", MEASURED_SUMMARY.sub(r"\1N\2", text)))
+    return MEASURED_RECORD.sub(
+        r'"\1":N',
+        MEASURED_ACP_PROMPT.sub(r"\1N\2", MEASURED_OUTCOME.sub(r"\1N\2", MEASURED_SUMMARY.sub(r"\1N\2", text))),
+    )
 
 
 def invoke(
     binary: Path, root: Path, url: str, args: list[str], prompts: str, **extra_env: str
 ) -> subprocess.CompletedProcess[str]:
-    Provider.seen.clear()
-    Provider.bodies.clear()
-    Provider.paths.clear()
-    Provider.post_headers.clear()
+    # Clear under the lock: a handler thread from the previous server must
+    # not append into the fresh lists after the clear missed it.
+    with Provider.lock:
+        Provider.seen.clear()
+        Provider.bodies.clear()
+        Provider.paths.clear()
+        Provider.post_headers.clear()
+        Provider.get_headers.clear()
     # A wholly synthetic environment keeps user credentials and settings out.
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -514,8 +581,14 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
             # A host with no pseudo-terminal (a container without /dev/ptmx, a
             # sandboxed runner) cannot exercise the terminal path at all, and
             # the checks after this one do not need a terminal: a traceback
-            # here stops the whole run before any of them has started.
-            print(f"no pseudo-terminal on this host ({err}): the setup terminal check is skipped", file=sys.stderr)
+            # here stops the whole run before any of them has started. Named
+            # as a skip rather than returned past: the run's own output says
+            # this check decided nothing on this host, so a reader does not
+            # take the green run for a terminal that was exercised.
+            print(
+                f"no pseudo-terminal on this host ({err}): the setup terminal check is skipped (decides nothing here)",
+                file=sys.stderr,
+            )
             return
         try:
             # because: the explicitly supplied local binary is the program under test
@@ -639,11 +712,14 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
         stream_failure_at = 0
 
         def do_POST(self) -> None:
-            count = len(Provider.seen) + 1
+            # Record first, then decide on this request's own count: the count
+            # and the append are one locked step in `record`, so two handler
+            # threads cannot both decide as request 1. A dropped request was
+            # still recorded, exactly as the count measured it before.
+            parsed, count = self.record(self.rfile.read(int(self.headers["content-length"])))
             if count > self.drops and count != self.stream_failure_at:
-                super().do_POST()
+                self.respond_recorded(parsed, count)
                 return
-            Provider.seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
             if count == self.stream_failure_at:
                 body = b'data: {"error":{"message":"provider unavailable"}}\n\n'
                 self.send_response(200)
@@ -656,7 +732,7 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
 
     Provider.reset()
     with ThreadingHTTPServer(("127.0.0.1", 0), DropHead) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}/v1"
@@ -706,13 +782,18 @@ def check_request_write_retry(binary: Path, root: Path) -> None:
         dropped = False
 
         def do_POST(self) -> None:
-            if type(self).dropped:
+            # Claim the one drop under the lock: two handler threads must not
+            # both see `dropped` false and both reset their uploads.
+            with Provider.lock:
+                drop = not type(self).dropped
+                if drop:
+                    type(self).dropped = True
+            if not drop:
                 super().do_POST()
                 return
             self.rfile.read(4096)
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             self.close_connection = True
-            type(self).dropped = True
 
     Provider.reset()
     path = root / "write-retry.toml"
@@ -722,7 +803,7 @@ def check_request_write_retry(binary: Path, root: Path) -> None:
     )
     task = "x" * (8 * 1024 * 1024)
     with ThreadingHTTPServer(("127.0.0.1", 0), DropUpload) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}/v1"
@@ -770,6 +851,17 @@ def check_failed_turn_record(binary: Path, root: Path, url: str) -> None:
     # The same shape an answered turn carries, so a reader does not have to know
     # which of the two a line is before it can read it.
     expect(rows[0]["finish_reason"] == "" and rows[0]["served_model"] == "", rows)
+    # The rest of the failed-turn shape `session.zig` writes (see its own
+    # record test): every counter zero, not just the total a monitor sums,
+    # and the remaining string fields empty rather than absent. Checking
+    # only `total_tokens` passes a record that bills prompt tokens while
+    # reporting a zero total.
+    usage = rows[0]["usage"]
+    expect(
+        usage["prompt_tokens"] == 0 and usage["completion_tokens"] == 0 and usage["total_tokens"] == 0,
+        rows,
+    )
+    expect(rows[0]["fingerprint"] == "" and rows[0]["stream_error"] == "", rows)
     expect(isinstance(rows[0]["elapsed_ms"], int) and rows[0]["elapsed_ms"] >= 0, rows)
 
 
@@ -784,14 +876,17 @@ def check_timeouts(binary: Path, root: Path, url: str) -> None:
     result = invoke(binary, root, url, ["--budget", "1", "--stall-timeout", "120", "silent response"], "")
     expect(result.returncode == 3 and len(Provider.seen) == 1 and "budget" in result.stderr, result.stderr)
     result = invoke(binary, root, url, ["--stall-timeout", "1", "silent response without budget"], "")
-    expect(result.returncode == 1 and len(Provider.seen) == 1, result.stderr)
+    # The word is the verdict here, as it is for the silent-stream case below:
+    # rc 1 with one request sent is also what a refusal before the deadline
+    # reads, so without it this case passes a run that never timed out at all.
+    expect(result.returncode == 1 and len(Provider.seen) == 1 and "Timeout" in result.stderr, result.stderr)
     Provider.hang_body = True
     result = invoke(binary, root, url, ["--stall-timeout", "1", "silent stream"], "")
     expect(result.returncode == 1 and len(Provider.seen) == 1 and "Timeout" in result.stderr, result.stderr)
     Provider.hang_body = False
     Provider.hang = False
     with ThreadingTCPServer(("127.0.0.1", 0), SilentTLS) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             tls_url = f"https://127.0.0.1:{server.server_address[1]}/v1"
@@ -837,10 +932,12 @@ def check_tool_outcomes(binary: Path, root: Path, url: str) -> None:
         expect(result.returncode == 3, (command, result.stderr))
         outcomes = [line for line in result.stderr.splitlines() if line.startswith("  ")]
         expect(len(outcomes) == 1, (command, result.stderr))
-        expect(word in outcomes[0], (command, result.stderr))
-        # The duration is a number rather than a placeholder, so the line
-        # answers how long the call took and not only whether it worked.
-        expect(outcomes[0].endswith("ms"), (command, result.stderr))
+        # The whole line, not a substring of it: `word in line` passes a line
+        # naming the other outcome in its tool name, and `endswith("ms")`
+        # passes `in oms` with no duration at all, so neither says the line
+        # answers which call, whether it worked, and how long it took.
+        expect(MEASURED_OUTCOME.fullmatch(outcomes[0]) is not None, (command, result.stderr))
+        expect(outcomes[0].removeprefix("  ").split(" ", 1)[0] == word, (command, result.stderr))
     Provider.tool_call_args = ""
 
 
@@ -1442,7 +1539,7 @@ class CompressedError(Provider):
 
 def check_compressed_error(binary: Path, root: Path) -> None:
     with ThreadingHTTPServer(("127.0.0.1", 0), CompressedError) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             result = invoke(binary, root, f"http://127.0.0.1:{server.server_port}/v1", ["compressed error"], "")
@@ -1727,6 +1824,34 @@ def check_harbor_connection_values(binary: Path, root: Path, url: str) -> None:
             expect(adapter.base_url() == value and adapter.api_key() == "fixture", value)
 
 
+def check_harbor_write_atomic_syncs(root: Path) -> None:
+    """The adapter staging write is synced before and after its rename.
+
+    ``write_atomic`` mirrors ``net.writeFileAtomic`` in miniature: the config
+    it writes is uploaded to the container on the strength of the rename, and a
+    synced staging file renamed without a directory sync can still lose the
+    name. With ``os.fsync`` made to raise, the write must fail and leave no
+    file at the destination, rather than report bytes that a power loss
+    takes: a rename over unsynced bytes is the half-written file the atomic
+    writer exists never to publish.
+    """
+    adapter = load_harbor()
+    target = root / "config.toml"
+    with patch.object(adapter.os, "fsync", side_effect=OSError("no fsync here")):
+        try:
+            adapter.write_atomic(target, 'model = "fixture"\n')
+        except OSError:
+            pass
+        else:
+            raise AssertionError("write_atomic reported a write whose sync failed")
+    expect(not target.exists(), "an unsynced write was renamed into place")
+    staging = [entry for entry in root.iterdir() if entry.suffix == ".tmp"]
+    expect(not staging, f"the failed write left its staging file behind: {staging}")
+    adapter.write_atomic(target, 'model = "fixture"\n')
+    expect(target.read_text(encoding="utf-8") == 'model = "fixture"\n', "a synced write did not land")
+    expect((target.stat().st_mode & 0o777) == 0o600, "the synced write lost its mode")
+
+
 def check_acp_envelopes(binary: Path, root: Path, url: str) -> None:
     """A request is answered once, and a notification is not answered at all.
 
@@ -1818,7 +1943,7 @@ def check_acp_session_paths(binary: Path, root: Path, url: str) -> None:
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             if sys.argv[2:] == ["--retry-check"]:
@@ -1858,6 +1983,7 @@ if __name__ == "__main__":
             check_compressed_error(binary, Path(temp))
             check_harbor_numbers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_harbor_connection_values(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_harbor_write_atomic_syncs(Path(temp))
         finally:
             server.shutdown()
             thread.join()

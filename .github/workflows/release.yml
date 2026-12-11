@@ -182,12 +182,12 @@ jobs:
           # mid-finish rather than here, naming neither the release nor why.
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             is_immutable="$(gh release view "${GITHUB_REF_NAME}" --json isImmutable --jq .isImmutable)"
-            if [ "$is_immutable" = "true" ]; then
+            if [[ "$is_immutable" == "true" ]]; then
               echo "release ${GITHUB_REF_NAME} is immutable; refusing to replace its assets or notes" >&2
               exit 1
             fi
             is_draft="$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft)"
-            if [ "$is_draft" != "true" ]; then
+            if [[ "$is_draft" != "true" ]]; then
               echo "release ${GITHUB_REF_NAME} is already published; refusing to replace it" >&2
               exit 1
             fi
@@ -229,7 +229,7 @@ jobs:
           # here leaves a draft the rerun path can finish rather than a public
           # release carrying assets no run will replace.
           is_draft="$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft)"
-          if [ "$is_draft" != "true" ]; then
+          if [[ "$is_draft" != "true" ]]; then
             echo "release ${GITHUB_REF_NAME} is not the draft publish left behind" >&2
             exit 1
           fi
@@ -246,7 +246,7 @@ jobs:
           # compgen rather than ls, which mangles a name carrying a character
           # its own output columns are made of.
           built="$(cd dist && compgen -G 'microagent-*' | sort)"
-          if [ "$published" != "$built" ]; then
+          if [[ "$published" != "$built" ]]; then
             echo "the published release and this tag's build disagree on the asset list" >&2
             echo "published:" >&2
             echo "$published" >&2
@@ -275,7 +275,7 @@ jobs:
           # it in dist/ is refused instead.
           for name in $built; do
             case "$name" in *.sha256) continue;; esac
-            if [ ! -f "dist/$name.sha256" ]; then
+            if [[ ! -f "dist/$name.sha256" ]]; then
               echo "dist/$name has no sha256 sidecar beside it, so 'microagent update' cannot verify it" >&2
               exit 1
             fi
@@ -285,7 +285,7 @@ jobs:
             # sidecar being compared against on a runner without GNU coreutils.
             got="$(make --no-print-directory sha256-of "FILE=$verify/$name")"
             want="$(cut -d' ' -f1 < "dist/$name.sha256")"
-            if [ "$got" != "$want" ]; then
+            if [[ "$got" != "$want" ]]; then
               echo "$name.sha256 names $want; the published $name is $got" >&2
               exit 1
             fi
@@ -296,7 +296,7 @@ jobs:
           # step's rerun path finishes on the next run.
           gh release edit "${GITHUB_REF_NAME}" --draft=false
           is_draft="$(gh release view "${GITHUB_REF_NAME}" --json isDraft --jq .isDraft)"
-          if [ "$is_draft" != "false" ]; then
+          if [[ "$is_draft" != "false" ]]; then
             echo "release ${GITHUB_REF_NAME} is still a draft after publish" >&2
             exit 1
           fi

@@ -34,6 +34,18 @@ gate="$repo/scripts/check-refs.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+# This self-test writes fixtures into the real tree and resolves citations
+# against it, and a concurrent `make check-refs` (or a second self-test) on
+# the same tree interleaves fixture writes with the gate's read: serialize
+# whole runs with an advisory lock beside the tree, failing closed if flock
+# is unavailable rather than running unlocked on shared files.
+lock_file="$repo/.check-refs-self-test.lock"
+exec 9>"$lock_file"
+if ! flock 9; then
+    echo "check-refs-self-test: could not lock $lock_file" >&2
+    exit 1
+fi
+
 fail() { echo "check-refs-self-test: $1" >&2; exit 1; }
 # The status and the words are kept apart, and the cases below read both. The
 # message alone cannot tell a gate that reports a finding from a gate that
@@ -83,6 +95,8 @@ cat > "$tmp/bare.md" <<EOF
 A control is enforced at \`src/tool.zig:$doc_line\`, which is a comment.
 EOF
 run "$tmp/bare.md"
+test "$status" -eq 1 ||
+  fail "a bare citation on a comment exited $status, not 1: $out"
 printf '%s' "$out" | grep -q 'no code on it' ||
   fail "a bare citation on a comment was accepted, which is how a drift hides: $out"
 
@@ -114,6 +128,8 @@ cat > "$tmp/drift.md" <<EOF
 The control lives in \`safeText\`, \`src/chat.zig:1\`, which is not its line.
 EOF
 run "$tmp/drift.md"
+test "$status" -eq 1 ||
+  fail "a drifted pair exited $status, not 1: $out"
 printf '%s' "$out" | grep -q "cites safeText at src/chat.zig:1" ||
   fail "the report did not name the finding it reported, so the line to fix has to be found again by hand: $out"
 printf '%s' "$out" | grep -q 'toolCallLine' &&
@@ -128,6 +144,8 @@ The control lives in \`safeText\`,
 \`src/chat.zig:1\`, and nowhere else.
 EOF
 run "$tmp/wrapped.md"
+test "$status" -eq 1 ||
+  fail "a wrapped drifted pair exited $status, not 1: $out"
 printf '%s' "$out" | grep -q 'cites safeText at src/chat.zig:1' ||
   fail "a pair wrapped across a line break was not read, so a drifted one passed: $out"
 sh "$gate" -f "$tmp/wrapped.md" >/dev/null
@@ -165,6 +183,8 @@ grep -q "\`optionalCeiling\`, \`src/main.zig:$ceiling_at\`" "$tmp/shared.md" ||
 grep -q "\`displayUrl\`, \`src/main.zig:$url_at\`" "$tmp/shared.md" ||
   fail "the repair stamped both citations sharing a line with one symbol's line, so the pairs trade places between runs: $moved"
 run "$tmp/shared.md"
+test "$status" -eq 0 ||
+  fail "a converged repair exited $status, not 0: $out"
 printf '%s' "$out" | grep -q "$tmp/shared.md: cites" &&
   fail "a converged repair still reads as a finding, so FIX=1 has to be run twice: $out"
 

@@ -82,6 +82,21 @@ pub const Session = struct {
     /// The directory the log is in, so a record that cannot be written says
     /// which store went quiet rather than only why.
     dir: []const u8,
+    /// `dir` escaped for a diagnostic, built once when the store opens.
+    /// `write` runs once a turn and read it per record before this field
+    /// existed, escaping a value that never changes to reach only the
+    /// failure notes a turn almost never takes.
+    shown_dir: []const u8 = "",
+    /// `cwd` and `model` spelled as JSON strings, built once when the store
+    /// opens. They are fixed for the run that holds the store and every
+    /// record carries both, so re-escaping them per record repeats the same
+    /// byte-by-byte work every turn for the same bytes. A store a test
+    /// builds by hand carries no spelled copy, so `write` spells them once
+    /// and keeps them for the next record, the way `shown_dir` is kept. The
+    /// bare strings are kept beside them, so a caller that assigns new
+    /// fields still gets the new spelling on the next record.
+    cwd_json: []const u8 = "",
+    model_json: []const u8 = "",
     /// Nanoseconds the reading this store was opened from is pinned to, or
     /// null for a run that reads the wall clock at each write instead.
     ///
@@ -99,6 +114,13 @@ pub const Session = struct {
     /// update with the record for the turn that produced it; two turns can
     /// land in the same millisecond, where `ts` alone cannot tell them apart.
     turn: u64 = 0,
+    /// Whether the directory entry naming this log has been synced. A log
+    /// created this run is a new name, so its first record syncs the
+    /// directory; later records append to a name already durable, and
+    /// re-syncing it per record is an open plus fsync that buys nothing.
+    /// A store a test builds by hand carries no sync yet, so its first
+    /// record syncs like a created log's does.
+    dir_synced: bool = false,
 };
 
 /// How many names `createSessionLog` tries before it gives the run no log. The
@@ -202,13 +224,28 @@ fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, s
             net.note(io, arena, "microagent: a session log path under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             return null;
         };
-        return std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode }) catch |err| switch (err) {
+        const file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode, .lock = .exclusive }) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => |e| {
                 net.note(io, arena, "microagent: a session log under {s} could not be created ({s}); this run records no usage\n", .{ shown, @errorName(e) });
                 return null;
             },
         };
+        // The create above holds an exclusive flock from open, so a concurrent
+        // pruner can tell a run still writing from a finished log: without it a
+        // pruner whose window reaches this name (a clamped clock reuses stamps,
+        // so a later run can hold a name an earlier run wrote) unlinks the name
+        // under the writer, whose later records land in an unlinked inode no
+        // monitor can read, and the freed name is then reused by a third log
+        // beside the first's lost tail. Locking at open rather than in a
+        // separate `tryLock` after it closes the window between the name
+        // appearing and the lock landing, in which a pruner could take its
+        // own lock on the still-unlocked inode and unlink the name under
+        // this writer before the writer's lock attempt. The file was just
+        // created exclusively, so no other holder can exist and this never
+        // waits. A filesystem that refuses the lock at open still creates
+        // the log above, merely unguarded against a prune.
+        return file;
     }
     net.note(io, arena, "microagent: {d} session log names under {s} were already taken; this run records no usage\n", .{ session_name_attempts, shown });
     return null;
@@ -264,6 +301,10 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         return null;
     };
     const stamp = logStamp(now_ns);
+    // The comment ahead of this call is where the lock a prune takes is
+    // described; the create and the prune are not one locked section: two
+    // runs may interleave create/prune, and the lock only stops a prune
+    // deleting from a walk another prune has overtaken.
     // The store is pruned once, with this run's own log already in place, so
     // the count window counts the log the run is writing rather than leaving the
     // store one past it. Pruning before the open as well cost a second full
@@ -281,7 +322,7 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{shown});
         return null;
     };
-    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .pinned_ns = now_ns };
+    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .pinned_ns = now_ns };
 }
 
 /// The `cwd` a record carries, which is the resolved working directory with
@@ -308,6 +349,30 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
 /// when the home is a whole path prefix of the directory, and a directory
 /// equal to the home is the marker rather than a `.` a reader would have to
 /// recognize.
+/// `text` spelled as a JSON string in the arena, or its empty spelling when
+/// the arena cannot spell it. A store opened through `openAt` spells its
+/// `cwd` and `model` once here so a record only copies the spelling, and a
+/// store built by hand does the same on its first record. The empty spelling
+/// is what `writeJsonString` writes for empty text, so a fallback that
+/// cannot spell still contributes the two quotes a record needs.
+fn spellJsonString(arena: std.mem.Allocator, text: []const u8) []const u8 {
+    var jb = chat.JsonBuf.init(arena);
+    defer jb.deinit();
+    chat.writeJsonString(jb.writer(), text) catch return "\"\"";
+    return arena.dupe(u8, jb.items()) catch "\"\"";
+}
+
+/// Whether `spelling` is `text` with nothing to escape between its quotes:
+/// every byte identical and neither quote escaped. A spelling holding an
+/// escape (`\"`, `\\`, `\n`, …) never matches here, so a field needing
+/// escapes is re-spelled on each record rather than trusted from a stale
+/// copy. That is the safe direction: the check costs a compare and never
+/// lets a wrong spelling through.
+fn spelledAs(spelling: []const u8, text: []const u8) bool {
+    if (spelling.len < 2 or spelling[0] != '"' or spelling[spelling.len - 1] != '"') return false;
+    return std.mem.eql(u8, spelling[1 .. spelling.len - 1], text);
+}
+
 fn recordCwd(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, resolved: []const u8) []const u8 {
     const home = net.homeDir(env) orelse return resolved;
     const root = homeSpelling(io, arena, net.trimEnvValue(home));
@@ -651,6 +716,13 @@ fn partialList(io: Io, arena: std.mem.Allocator, shown: []const u8, seen: usize,
 /// tests read: a run that reports a delete it did not make, and one that makes
 /// a delete it cannot report, both leave the same directory behind, so the
 /// note text cannot tell them apart.
+/// The file whose flock serializes prunes of one store. Not a `.jsonl` name,
+/// so neither the pruner nor a monitor reads it as a log. Left in place when
+/// released rather than unlinked: unlinking a lock file another process may
+/// already hold open would let a third process lock a fresh inode past it,
+/// the same reason the update lock file is kept (see `install_lock_suffix`).
+const prune_lock_name = ".prune.lock";
+
 fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, keep: usize, now_ns: i128) usize {
     // Escaped once for the two notes below, for the reason `createSessionLog`
     // gives: the directory is a variable or a path under `$HOME`.
@@ -660,6 +732,23 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
         return 0;
     };
     defer dir.close(io);
+
+    // Two runs starting together prune from the same walk: each lists the
+    // store, settles on the same oldest prefix, and unlinks it, so the second
+    // counts failures for names the first already took, and a name deleted
+    // and re-created between one run's walk and its delete loop (a clamped
+    // clock reuses stamps, so a later run takes a freed name) is unlinked
+    // from under the run now writing it. Holding one flock from the walk
+    // through the deletes makes the list a prune actually deletes from, and
+    // a store whose lock cannot be taken is left unpruned, as a partial
+    // walk is: pruning from an unlocked snapshot is the failure above.
+    // Advisory only, and every pruner of this store takes it. A crashed
+    // holder loses the lock with its descriptor, so no later run wedges.
+    var prune_lock = dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock = .exclusive, .permissions = log_file_mode }) catch |err| {
+        net.note(io, arena, "microagent: the session store under {s} could not be locked for pruning ({s}); it is not pruned and is left as it stands\n", .{ shown, @errorName(err) });
+        return 0;
+    };
+    defer prune_lock.close(io);
 
     const Found = struct { path: []u8, key: LogName };
     var found: std.ArrayList(Found) = .empty;
@@ -697,20 +786,26 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     // walk, and nothing after it is deletable.
     std.mem.sort(Found, found.items, {}, struct {
         fn lessThan(_: void, a: Found, b: Found) bool {
-            if (a.key.olderThan(b.key)) return true;
-            if (b.key.olderThan(a.key)) return false;
+            // One comparison answers both directions: `olderThan` twice
+            // re-reads both keys on every equal-stamp pair the sort touches.
+            if (a.key.stamp != b.key.stamp) return a.key.stamp < b.key.stamp;
+            if (a.key.attempt != b.key.attempt) return a.key.attempt < b.key.attempt;
             return std.mem.order(u8, a.path, b.path) == .lt;
         }
     }.lessThan);
 
     var deleting: usize = 0;
     var age_deleting: usize = 0;
+    var first_expired = false;
     var i: usize = 0;
     while (i < found.items.len) : (i += 1) {
         // `i + keep` rather than `found.items.len - keep`, so a `keep` past the
         // size of the store underflows into a window that deletes all of it.
-        const over_count = i + keep < found.items.len;
+        // The addition saturates: `i + keep` wrapping at maxInt would compare
+        // as the smallest window and mark the whole store over-count.
+        const over_count = i +| keep < found.items.len;
         const expired = stampExpired(found.items[i].key.stamp, now_ns);
+        if (i == 0) first_expired = expired;
         if (!over_count and !expired) break;
         // Stop at the age cap: the prefix stays valid, the rest is left for a
         // later run, and the report below names the capped pass rather than
@@ -724,11 +819,61 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
 
     var failed: usize = 0;
     var first_err: ?anyerror = null;
+    // A candidate a live run still holds open is skipped, not deleted: the
+    // prune lock above serializes pruners against each other, but a writer
+    // never takes it, and unlinking its name sends its later records to an
+    // unlinked inode. `createSessionLog` flocks every log it opens, so a
+    // non-blocking exclusive attempt distinguishes the two states here, and
+    // the delete runs while this pass holds the candidate's lock, so a name
+    // cannot be re-created between the check and the unlink the way the
+    // prune lock alone once allowed. A skipped log is neither removed nor
+    // failed: it stays counted for the window and a later prune, after its
+    // writer closes it, takes it. The prefix is not extended past a skipped
+    // name, so a store whose oldest prefix is live stays over its window
+    // until those runs end rather than deleting newer logs to meet it.
+    var removed: usize = 0;
     for (found.items[0..deleting]) |f| {
+        var candidate = dir.openFile(io, f.path, .{ .mode = .read_only }) catch |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        // Closed at the end of this candidate, not the end of the pass: a
+        // `defer` here would hold every candidate's fd (and, once locked,
+        // its flock) until the prune returned, doubling fds against the
+        // quota on a large pass and keeping each deleted name's inode
+        // locked past its unlink.
+        defer candidate.close(io);
+        const acquired = candidate.tryLock(io, .exclusive) catch |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        if (!acquired) continue;
+        // The name may have been unlinked and re-created between the walk
+        // and this open: locking the inode now at `f.path` and deleting
+        // the name would then unlink a different, possibly live, log.
+        // Compare the locked inode against the name's current inode and
+        // skip when they differ, so the delete lands only on the file
+        // this pass locked. A name that vanished is a failed delete, not
+        // a skipped live log.
+        const locked_stat = candidate.stat(io) catch |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        const path_stat = dir.statFile(io, f.path, .{}) catch |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        if (locked_stat.inode != path_stat.inode) continue;
         dir.deleteFile(io, f.path) catch |err| {
             failed += 1;
             if (first_err == null) first_err = err;
+            continue;
         };
+        removed += 1;
     }
     if (failed != 0) net.note(io, arena, "microagent: {d} of {d} session logs under {s} could not be deleted ({s}); the store stays over its {d}-log limit and holds logs past the {d}-day age window until they can be\n", .{
         failed, deleting, shown, @errorName(first_err.?), keep, max_session_log_age_days,
@@ -739,8 +884,13 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     // the ordinary case a busy machine hits every run. Only a prune that
     // deleted something is named, so a pass that deleted nothing has no line
     // claiming two windows did work they did not.
-    const removed = deleting - failed;
-    if (removed > 1 or (removed > 0 and stampExpired(found.items[0].key.stamp, now_ns))) {
+    // `deleting > 0` is already held by the `removed > 0` arm's reach:
+    // `removed` counts only the prefix this loop walked, so a removed log
+    // means `found.items[0]` exists and was expired -- the same test the
+    // prefix walk above made at `i == 0`. Reading it back here was a
+    // second expiry computation per prune; the walk's own verdict is
+    // hoisted into `first_expired` instead.
+    if (removed > 1 or (removed > 0 and first_expired)) {
         net.note(io, arena, "microagent: {d} of {d} session logs under {s} were pruned ({d}-log limit, {d}-day age window)\n", .{
             removed, found.items.len, shown, keep, max_session_log_age_days,
         });
@@ -906,11 +1056,27 @@ pub const Record = struct {
 
 fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) void {
     const s = session.* orelse return;
-    session.*.?.turn += 1;
+    // Saturating, like the usage adds in `chat.Usage.add`: a bare `+= 1`
+    // traps a checked build at `maxInt(u64)` and wraps to turn 0 in a
+    // release build, reusing the first turn's join key. Saturation keeps
+    // the last turn's number for every later record instead.
+    session.*.?.turn +|= 1;
     const turn = session.*.?.turn;
-    // `s.dir` is the directory the run was given, escaped for the reason
-    // `createSessionLog` gives.
-    const shown = chat.safeTextAll(arena, s.dir);
+    // `shown_dir` is `s.dir` escaped once at open, for the reason
+    // `createSessionLog` gives: a hostile directory reaches a terminal as
+    // text. A store a test builds by hand carries no escaped copy, so it is
+    // escaped here once and kept for the next record.
+    if (session.*.?.shown_dir.len == 0) session.*.?.shown_dir = chat.safeTextAll(arena, s.dir);
+    const shown = session.*.?.shown_dir;
+    // `cwd_json` and `model_json` are the spellings open built, kept beside
+    // the bare strings they spell. A store built by hand has none, and a
+    // caller that reassigns `cwd` or `model` has outgrown the kept spelling:
+    // both are spelled here once and kept, and a spelling that no longer
+    // spells its field is re-spelled, so a record never carries a stale
+    // directory or model. Comparing the field with its spelling is shorter
+    // than re-escaping it, and the escape is the cost being kept.
+    if (!spelledAs(session.*.?.cwd_json, s.cwd)) session.*.?.cwd_json = spellJsonString(arena, s.cwd);
+    if (!spelledAs(session.*.?.model_json, s.model)) session.*.?.model_json = spellJsonString(arena, s.model);
     // Read at the write, so a log opened from the wall clock says when each
     // response landed rather than when the file was created: a monitor
     // following a run while it is going deltas these against each other to
@@ -925,7 +1091,7 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // name a replay reproduces and a timeline it cannot. `open` does not pin,
     // so a production run is on the clock exactly as before.
     const ts_ms = recordStampMs(s.pinned_ns orelse Io.Clock.real.now(io).nanoseconds);
-    const line = sessionRecord(arena, ts_ms, turn, s.cwd, s.model, record) catch |err| {
+    const line = sessionRecord(arena, ts_ms, turn, session.*.?.cwd_json, session.*.?.model_json, record) catch |err| {
         net.note(io, arena, "microagent: a session record for {s} could not be built ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
         close(io, session);
         return;
@@ -965,12 +1131,19 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // A log created this run is a new name, and a name lives in the directory:
     // a power loss after the file sync and before the directory reaches disk
     // loses the whole log, the record the monitor already counted included.
-    // The same failure costs the same as the file sync, a note and a kept log,
-    // because the bytes are on disk and the next record syncs the directory
-    // again. A directory that cannot be synced at all is not an error.
-    net.syncDir(std.Io.Dir.cwd(), s.dir) catch |err| {
-        net.note(io, arena, "microagent: the session log under {s} could not be recorded in its directory ({s}); records in it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
-    };
+    // Once that entry is durable later records only extend the file, so the
+    // directory is synced on the first record alone; re-syncing it per record
+    // is an open plus fsync per turn for no durability. A failed sync leaves
+    // the flag clear, so the next record retries it like the file sync's
+    // failure retries on the next append. A directory that cannot be synced
+    // at all is not an error.
+    if (!session.*.?.dir_synced) {
+        net.syncDir(std.Io.Dir.cwd(), s.dir) catch |err| {
+            net.note(io, arena, "microagent: the session log under {s} could not be recorded in its directory ({s}); records in it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
+            return;
+        };
+        session.*.?.dir_synced = true;
+    }
 }
 
 /// The parts of a session record that do not vary with the strings in it: the
@@ -991,20 +1164,20 @@ fn sessionRecord(
     allocator: std.mem.Allocator,
     ts_ms: i64,
     turn: u64,
-    cwd: []const u8,
-    model: []const u8,
+    cwd_json: []const u8,
+    model_json: []const u8,
     record: Record,
 ) ![]u8 {
     // Sized from the strings the record carries, so it is allocated once
     // rather than doubling up to a few hundred bytes on a ladder of copies.
     // Escape expansion can still push it past this, which the ladder handles.
     var jb = chat.JsonBuf.initCapacity(allocator, session_record_scaffolding_bytes +
-        cwd.len + model.len + record.failure.len + streamStringBytes(record.response));
+        cwd_json.len + model_json.len + record.failure.len + streamStringBytes(record.response));
     const w = jb.writer();
     try w.print("{{\"ts\":{d},\"turn\":{d},\"cwd\":", .{ ts_ms, turn });
-    try chat.writeJsonString(w, cwd);
+    try w.writeAll(cwd_json);
     try w.writeAll(",\"model\":");
-    try chat.writeJsonString(w, model);
+    try w.writeAll(model_json);
     // A turn with no response is a call that never answered, so the four fields
     // a stream fills are the empty strings and the reason sits beside them.
     const result = record.response;
@@ -1128,7 +1301,7 @@ test "session record carries one response's counters, cwd and model time" {
 
     result.http_status = 200;
     result.attempts = 2;
-    const line = try sessionRecord(arena, 1759000000000, 3, "/home/me/proj", "deepseek/deepseek-v4-flash", .{ .elapsed_ms = 1234, .response = &result, .http_status = 200, .attempts = 2, .tool_calls = &.{
+    const line = try sessionRecord(arena, 1759000000000, 3, spellJsonString(arena, "/home/me/proj"), spellJsonString(arena, "deepseek/deepseek-v4-flash"), .{ .elapsed_ms = 1234, .response = &result, .http_status = 200, .attempts = 2, .tool_calls = &.{
         .{ .name = "bash", .outcome = .failed, .elapsed_ms = 42 },
         .{ .name = "search", .outcome = .ok, .elapsed_ms = 7 },
     } });
@@ -1153,7 +1326,7 @@ test "a turn that never got a response is a record with the reason and no counte
     defer state.deinit();
     const arena = state.allocator();
 
-    const line = try sessionRecord(arena, 1759000000000, 1, "/home/me/proj", "deepseek/deepseek-v4-flash", .{
+    const line = try sessionRecord(arena, 1759000000000, 1, spellJsonString(arena, "/home/me/proj"), spellJsonString(arena, "deepseek/deepseek-v4-flash"), .{
         .elapsed_ms = 900,
         .failure = "ConnectionRefused",
     });
@@ -1169,7 +1342,7 @@ test "a turn that never got a response is a record with the reason and no counte
     // The reason is this program's own vocabulary, but a caller that names its
     // own error is one `writeFailure` call away, and a newline in it would split
     // the record into two the monitor will not join back together.
-    const split = try sessionRecord(arena, 2, 2, "/tmp", "m", .{ .elapsed_ms = 1, .failure = "a\"b\\c\nd" });
+    const split = try sessionRecord(arena, 2, 2, spellJsonString(arena, "/tmp"), spellJsonString(arena, "m"), .{ .elapsed_ms = 1, .failure = "a\"b\\c\nd" });
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, split, "\n"));
 
     // And a line a monitor already parses: the whole record is one JSON object,
@@ -1184,7 +1357,7 @@ test "session record escapes a directory that needs it" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     var result: chat.ChatResult = .{ .completion_tokens = 4 };
-    const line = try sessionRecord(state.allocator(), 1, 1, "/tmp/a\"b\\c", "m", .{ .elapsed_ms = 5, .response = &result });
+    const line = try sessionRecord(state.allocator(), 1, 1, spellJsonString(state.allocator(), "/tmp/a\"b\\c"), spellJsonString(state.allocator(), "m"), .{ .elapsed_ms = 5, .response = &result });
     try std.testing.expectEqualStrings(
         "{\"ts\":1,\"turn\":1,\"cwd\":\"/tmp/a\\\"b\\\\c\",\"model\":\"m\"," ++
             "\"finish_reason\":\"\"," ++
@@ -1387,10 +1560,15 @@ test "a store opened from the wall clock is stamped from the wall clock" {
     var split = std.mem.splitScalar(u8, line, '\n');
     const entry_line = split.next() orelse return error.TestUnexpectedResult;
     const parsed = std.json.parseFromSlice(std.json.Value, arena, entry_line, .{}) catch return error.TestUnexpectedResult;
-    // At or after the reading taken before the store was opened: the pinned
-    // path is the one that makes this exact, and this is the side that keeps
-    // saying otherwise.
-    try std.testing.expect(parsed.value.object.get("ts").?.integer >= before_ms);
+    // At or after the reading taken before the store was opened, and not
+    // after a reading taken now: the lower bound alone passes a `ts` of
+    // maxInt(i64) (a pinned/garbage stamp, or a far-future constant), which
+    // is exactly the sibling pinned-clock test would catch for its path.
+    // The upper bound is the test's own clock, so a loaded host still
+    // passes while a wrong-epoch stamp does not.
+    const ts = parsed.value.object.get("ts").?.integer;
+    try std.testing.expect(ts >= before_ms);
+    try std.testing.expect(ts <= recordStampMs(Io.Clock.real.now(io).nanoseconds));
 }
 
 /// The directory a store is named in, spelled the way a run is given one:
@@ -1456,6 +1634,8 @@ test "a session directory that cannot be used is named, and keeps no log" {
     var it = logs.iterate();
     var lines: std.ArrayList([]const u8) = .empty;
     while (try it.next(io)) |entry| {
+        // Only logs are records; the prune lock beside them is not one.
+        if (logName(entry.name) == null) continue;
         const text = try logs.readFileAlloc(io, entry.name, arena, .unlimited);
         try lines.append(arena, text);
     }
@@ -1814,6 +1994,8 @@ test "a session log is readable by its owner alone" {
     var checked: usize = 0;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
+        // The prune lock is not a log, so its mode is not this claim.
+        if (logName(entry.basename) == null) continue;
         checked += 1;
         // Joined by the path API rather than with a `/` between the two, which
         // is the separator of one family of hosts and a name character on
@@ -2098,6 +2280,58 @@ test "a store that cannot be opened is named, and deletes nothing" {
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "not-a-store", .{}));
 }
 
+// Two prunes of one store serialize on the flock `pruneSessionsTo` holds
+// from its walk through its deletes: without it both settle on the same
+// oldest prefix, and a name freed and re-created between one walk and its
+// deletes (a clamped clock reuses stamps) is unlinked from under the run
+// now writing it. A non-blocking exclusive attempt is refused while one
+// holder keeps the lock, the same shape the update install lock is tested.
+test "a prune lock is held while a prune runs" {
+    var store = try StoreFixture.init(std.testing.allocator);
+    defer store.deinit();
+    const io = store.io();
+
+    var held = try store.tmp.dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock = .exclusive });
+    defer held.close(io);
+
+    var blocked = try store.tmp.dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock_nonblocking = true });
+    defer blocked.close(io);
+    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+    // The lock file is not a log name, so the count window never sees it.
+    try std.testing.expect(logName(prune_lock_name) == null);
+}
+
+// A log a run still holds open is live, and a prune whose window reaches it
+// must not unlink it from under the writer: the flock `createSessionLog`
+// takes is the only thing separating the two, because a writer never takes
+// the prune lock. With a stamp the window reaches (a clamped clock reuses
+// stamps, so the oldest name can be the live one), the held log survives
+// while the unlocked prefix behind it is pruned, and once its writer closes
+// it the next prune takes it.
+test "a prune does not delete a log a run still holds open" {
+    var store = try StoreFixture.init(std.testing.allocator);
+    defer store.deinit();
+    const io = store.io();
+    const arena = store.arena();
+    const dir_path = try store.path();
+
+    var live = createSessionLog(io, arena, dir_path, 1) orelse return error.TestUnexpectedResult;
+    for ([_]u128{ 2, 3 }) |stamp| {
+        const log = createSessionLog(io, arena, dir_path, stamp) orelse return error.TestUnexpectedResult;
+        log.close(io);
+    }
+
+    // A window of one names stamps 1 and 2: 2 goes, the live 1 stays.
+    try std.testing.expectEqual(@as(usize, 1), pruneSessionsTo(io, arena, dir_path, 1, 0));
+    try store.tmp.dir.access(io, "1.jsonl", .{});
+    try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "2.jsonl", .{}));
+    try store.tmp.dir.access(io, "3.jsonl", .{});
+
+    live.close(io);
+    try std.testing.expectEqual(@as(usize, 1), pruneSessionsTo(io, arena, dir_path, 1, 0));
+    try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "1.jsonl", .{}));
+}
+
 // A run whose store cannot be created records nothing, and from outside a
 // monitor sees the same thing as a run whose log was turned off. Only the
 // first is a problem with the machine, so only the first is named.
@@ -2162,6 +2396,30 @@ const store_name_corpus = [_][]const u8{
     "1.jsonl\n\u{65e5}\u{8a00}.jsonl\n2.jsonl\n3.jsonl",
     "1.jsonl\n2.jsonl\n3.jsonl\n4.jsonl\n5.jsonl\n6.jsonl\n7.jsonl\n8.jsonl",
 };
+
+// The count window adds `keep` to the index rather than subtracting it from
+// the store size, so a window past the size of the store deletes nothing.
+// The addition saturates: a plain `+` at maxInt wraps to the smallest
+// window, and every log in the store reads as over-count and is deleted.
+test "a prune window past the size of the store deletes nothing" {
+    var store = try StoreFixture.init(std.testing.allocator);
+    defer store.deinit();
+    const io = store.io();
+    const arena = store.arena();
+    const dir_path = try store.path();
+
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        const name = try arena.print("{d}.jsonl", .{i + 1});
+        try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), pruneSessionsTo(io, arena, dir_path, std.math.maxInt(usize), 0));
+    var n: usize = 0;
+    while (n < 5) : (n += 1) {
+        try store.tmp.dir.access(io, try arena.print("{d}.jsonl", .{n + 1}), .{});
+    }
+}
 
 test "a fuzzed store name is deleted only when the pruner wrote it" {
     try std.testing.fuzz({}, fuzzStoreNames, .{ .corpus = &store_name_corpus });
@@ -2342,7 +2600,7 @@ fn fuzzSessionRecord(_: void, smith: *std.testing.Smith) !void {
         .stream_error = stream_error,
     };
 
-    const line = try sessionRecord(arena, ts_ms, 1, cwd, model, .{ .elapsed_ms = elapsed_ms, .response = &result });
+    const line = try sessionRecord(arena, ts_ms, 1, spellJsonString(arena, cwd), spellJsonString(arena, model), .{ .elapsed_ms = elapsed_ms, .response = &result });
 
     // One record, one line. The store is JSONL and a monitor reads it while the
     // run is still going, so a newline inside any of the strings splits the

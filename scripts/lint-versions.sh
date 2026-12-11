@@ -79,10 +79,17 @@ ruff_required="$(sed -n 's/^required-version = "\(.*\)"/\1/p' ruff.toml)"
 # exists to catch. A manifest with no --python-version line is reported rather
 # than skipped, so a reworded comment cannot silently turn the check off.
 ruff_target="$(sed -n 's/^target-version = "\(py[0-9]*\)"/\1/p' ruff.toml)"
+# A lock's --python-version is X.Y[.Z]; ruff's target is pyXY. Dropping every
+# dot made 3.1.2 read as py312 (a false accept against a py312 target) and
+# 3.12.1 as py3121 (a false refusal of a 3.12 lock). Keep only major.minor:
+# uv resolves 3.12.1 to the 3.12 series ruff checks against, and 3.1.2 stays 3.1.
+python_py() {
+  printf '%s' "$1" | sed 's/^\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/py\1\2/'
+}
 for source in lint-requirements.in "$manifest"; do
   lock_target="$(sed -n 's/.*uv pip compile.*--python-version \([0-9][0-9.]*\).*/\1/p' "$source")"
-  lock_py="$(printf '%s' "$lock_target" | tr -d .)"
-  { [ -n "$ruff_target" ] && [ -n "$lock_target" ] && [ "$ruff_target" = "py$lock_py" ]; } || {
+  lock_py="$(python_py "$lock_target")"
+  { [ -n "$ruff_target" ] && [ -n "$lock_target" ] && [ "$ruff_target" = "$lock_py" ]; } || {
     echo "ruff.toml checks against $ruff_target and $source resolves its lock for $lock_target: a py target raised here without the floor raised there lints against an interpreter the lock does not resolve for" >&2;
     echo "a bump to either has to bump the other, and the 'uv pip compile' at the top of that manifest with it" >&2; bad=1; }
 done
@@ -97,8 +104,8 @@ done
 # rather than skipped.
 venv_action=".github/actions/setup-linters/action.yml"
 venv_target="$(sed -n 's/.*uv venv --python \([0-9][0-9.]*\).*/\1/p' "$venv_action")"
-venv_py="$(printf '%s' "$venv_target" | tr -d .)"
-{ [ -n "$ruff_target" ] && [ -n "$venv_target" ] && [ "$ruff_target" = "py$venv_py" ]; } || {
+venv_py="$(python_py "$venv_target")"
+{ [ -n "$ruff_target" ] && [ -n "$venv_target" ] && [ "$ruff_target" = "$venv_py" ]; } || {
   echo "ruff.toml checks against $ruff_target and $venv_action builds its venv for $venv_target: the gate runs on an interpreter nobody declared, so a bump to the floor has to bump this venv with it" >&2;
   echo "a bump to any of the three has to bump the other three: ruff.toml, the 'uv pip compile' at the top of each manifest, and the 'uv venv --python' in setup-linters" >&2; bad=1; }
 # The interpreter the benchmark's own venv is built for, a fifth record of the
@@ -114,8 +121,8 @@ venv_py="$(printf '%s' "$venv_target" | tr -d .)"
 # have already been paid for, rather than at the install. Read by the same `sed`
 # shape as the venv above, so a reworded line is reported rather than skipped.
 harbor_venv_target="$(sed -n 's/.*uv venv --python \([0-9][0-9.]*\).*/\1/p' "$harbor_readme")"
-harbor_venv_py="$(printf '%s' "$harbor_venv_target" | tr -d .)"
-{ [ -n "$ruff_target" ] && [ -n "$harbor_venv_target" ] && [ "$ruff_target" = "py$harbor_venv_py" ]; } || {
+harbor_venv_py="$(python_py "$harbor_venv_target")"
+{ [ -n "$ruff_target" ] && [ -n "$harbor_venv_target" ] && [ "$ruff_target" = "$harbor_venv_py" ]; } || {
   echo "ruff.toml checks against $ruff_target and $harbor_readme creates its venv for ${harbor_venv_target:-no interpreter at all}: a benchmark is then measured in whatever interpreter uv finds on PATH rather than the one its lock resolves for" >&2;
   echo "a bump to the floor has to bump the 'uv venv --python' there with ruff.toml, the 'uv pip compile' in each manifest, and setup-linters" >&2; bad=1; }
 # The uv setup-linters installs the linters with. It is the only pin in that
@@ -156,6 +163,13 @@ for prose in README.md CONTRIBUTING.md; do
   test -f "$prose" || { echo "no $prose, so the Zig version it names cannot be checked" >&2; exit 1; }
   zig_lines="$(grep -i 'zig' "$prose" || true)"
   zig_versions="$(printf '%s\n' "$zig_lines" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+  # A Zig line naming no version, or no Zig line at all, names no version to
+  # check: the stale test below then reads empty and passes, so a contributor
+  # is told nothing to install while the gate stays green. Require the pin
+  # itself on a Zig line, as the prose-floor checks require their line.
+  printf '%s\n' "$zig_versions" | grep -qx "$ZIG_VERSION" || {
+    echo "$prose names no Zig $ZIG_VERSION on any Zig line: a contributor following it is told no version to install, and the stale-version check has nothing to read" >&2;
+    echo "a bump to .minimum_zig_version has to bump the Zig version named here with it" >&2; bad=1; }
   stale="$(printf '%s\n' "$zig_versions" | grep -vx "$ZIG_VERSION" | sort -u || true)"
   test -z "$stale" || {
     echo "$prose names Zig $stale, not $ZIG_VERSION, the version build.zig.zon declares and setup-zig installs: a contributor following it builds with a compiler no release was built with, and nothing else in the gate reads the line" >&2;

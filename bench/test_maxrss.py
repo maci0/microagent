@@ -9,35 +9,126 @@ from unittest.mock import patch
 import maxrss
 
 
-def check() -> None:
-    if maxrss.peak_rss_kb(["/bin/true"]) <= 0:
+def refused(command: list[str], error: type[Exception], message: str) -> None:
+    try:
+        maxrss.peak_rss_kb(command)
+    except error:
+        return
+    raise AssertionError(message)
+
+
+def expect_no_child_left(message: str) -> None:
+    try:
+        os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        return
+    raise AssertionError(message)
+
+
+def measured() -> None:
+    # `> 0` alone passes a VmHWM read of the wrong line or a stale value
+    # (e.g. always 1, or the tracer's own interpreter): order a 32 MiB
+    # allocation against an empty run, which only the child's own HWM can do.
+    small = maxrss.peak_rss_kb(["/bin/true"])
+    if small <= 0:
         raise AssertionError("a successful child was not measured")
-    if maxrss.peak_rss_kb(["/bin/sh", "-c", "exec /bin/true"]) <= 0:
+    big = maxrss.peak_rss_kb(
+        [sys.executable, "-c", "blob = bytearray(32 * 1024 * 1024); blob[0] = 1; blob[-1] = 1; print(len(blob))"]
+    )
+    if big <= small + 8 * 1024:
+        raise AssertionError(f"a 32MiB child was measured like an empty one: big={big} small={small}")
+    check_exec(big)
+    check_threaded(big)
+    check_descendant(big)
+    check_failed_children()
+    check_unreadable_hwm()
+
+
+def check_exec(big: int) -> None:
+    execed = maxrss.peak_rss_kb(["/bin/sh", "-c", "exec /bin/true"])
+    if execed <= 0:
         raise AssertionError("an exec in the measured command was not measured")
+    # An exec under the tracer must not invent a second measurement: the
+    # exec'd true is the same tiny program as the direct one, so its peak
+    # stays in the same small band rather than the shell's-plus-interpreter's.
+    if execed > big:
+        raise AssertionError(f"exec /bin/true measured {execed} KiB, above a 32MiB allocation ({big})")
+
+
+def check_threaded(big: int) -> None:
+    # Threads share their group's VmHWM, so summing per thread charged one
+    # resident set once per thread: a 4-thread run read several times a
+    # single-threaded one's peak, worst exactly where work moved onto
+    # threads. The documented figure is one peak per thread group (the
+    # maximum over its threads' stops), so a threaded child allocating what
+    # `big` allocated in one thread stays in that band, not multiplied.
+    threaded = maxrss.peak_rss_kb(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import threading, time\n"
+                "blob = bytearray(32 * 1024 * 1024); blob[0] = 1; blob[-1] = 1\n"
+                "threads = [threading.Thread(target=time.sleep, args=(0.2,)) for _ in range(4)]\n"
+                "[t.start() for t in threads]; [t.join() for t in threads]; print(len(blob))"
+            ),
+        ]
+    )
+    if threaded <= 0 or threaded > big + 8 * 1024:
+        raise AssertionError(
+            f"a 4-thread child was measured above its single-thread peak: threaded={threaded} big={big}"
+        )
+
+
+def check_descendant(big: int) -> None:
+    # The figure sums one peak per thread group over the whole tree, so work
+    # handed to a child is charged: a root that spawns a 32 MiB child reads
+    # above the child's own peak by the root group's mark, and a sum that
+    # dropped descendants read as the small root alone, letting a candidate
+    # move its allocation into a child and pass an overhead gate on the
+    # wrapper's small number.
+    descendant = maxrss.peak_rss_kb(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys\n"
+                "subprocess.run([sys.executable, '-c', "
+                "'blob = bytearray(32 * 1024 * 1024); blob[0] = 1; blob[-1] = 1; print(len(blob))'], check=True)\n"
+                "print('done')"
+            ),
+        ]
+    )
+    if descendant <= big:
+        raise AssertionError(
+            f"a child allocating 32MiB was not charged to its root: descendant={descendant} big={big}"
+        )
+
+
+def check() -> None:
+    # Every check this file holds, not only `measured`'s: the tracing-failure
+    # and libc checks below were called only from `__main__`, so a caller
+    # importing `check()` -- the file's own entry point, and the one a
+    # runner that imports rather than executes would use -- ran a suite
+    # silently missing them and reported the same pass line.
+    measured()
+    check_tracing_failure()
+    check_libc_without_ptrace()
+
+
+def check_failed_children() -> None:
     for command in (
         ["/bin/false"],
         ["/bin/sh", "-c", "kill -TERM $$"],
         ["/bin/sh", "-c", "ulimit -c 0; kill -TRAP $$"],
     ):
-        try:
-            maxrss.peak_rss_kb(command)
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("a failed child was reported as a valid measurement")
+        refused(command, RuntimeError, "a failed child was reported as a valid measurement")
+
+
+def check_unreadable_hwm() -> None:
     with patch.object(maxrss, "hwm_kb", side_effect=OSError("unreadable /proc")):
-        try:
-            maxrss.peak_rss_kb(["/bin/true"])
-        except OSError:
-            pass
-        else:
-            raise AssertionError("an unreadable high-water mark was accepted")
-    try:
-        os.waitpid(-1, os.WNOHANG)
-    except ChildProcessError:
-        pass
-    else:
-        raise AssertionError("a traced child was left behind")
+        refused(["/bin/true"], OSError, "an unreadable high-water mark was accepted")
+    expect_no_child_left("a traced child was left behind")
 
 
 def check_tracing_failure() -> None:
@@ -95,8 +186,6 @@ def check_libc_without_ptrace() -> None:
 if __name__ == "__main__":
     if sys.platform.startswith("linux"):
         check()
-        check_tracing_failure()
-        check_libc_without_ptrace()
         print("Memory benchmark checks passed")
     else:
         print("Memory benchmark checks skipped: Linux only")

@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 LC_BUILD_VERSION = 0x32
+LC_VERSION_MIN_MACOSX = 0x24
 PLATFORM_MACOS = 1
 
 
@@ -38,37 +39,117 @@ def version_tuple(word: int) -> tuple[int, int, int]:
 
 def floor_tuple(text: str) -> tuple[int, int, int]:
     parts = text.split(".")
-    if not parts or len(parts) > 3 or any(not part.isdigit() for part in parts):
+    # Packed Mach-O versions hold a byte each for minor/patch and 16 bits for
+    # major, so a wider component can never equal a stamp; refusing it here
+    # beats comparing it against a stamp it cannot match. ASCII digits only:
+    # ``str.isdigit`` also accepts e.g. '²', which ``int`` then refuses with a
+    # traceback instead of this refusal, and a part past the int-string digit
+    # limit raises the same way. Accumulate with an early cap instead of
+    # ``int(part)``, so no length ever reaches the parser.
+    limits = (0xFFFF, 0xFF, 0xFF)
+    if not parts or len(parts) > 3:
         raise RefusedError(f"floor {text!r} is not a MAJOR.MINOR[.PATCH] version")
-    numbers = [int(part) for part in parts] + [0] * (3 - len(parts))
+    numbers: list[int] = []
+    for index, part in enumerate(parts):
+        if not part or any(not "0" <= char <= "9" for char in part):
+            raise RefusedError(f"floor {text!r} is not a MAJOR.MINOR[.PATCH] version")
+        value = 0
+        for char in part:
+            value = value * 10 + (ord(char) - ord("0"))
+            if value > limits[index]:
+                raise RefusedError(f"floor {text!r} is not a MAJOR.MINOR[.PATCH] version")
+        numbers.append(value)
+    numbers += [0] * (3 - len(numbers))
     return (numbers[0], numbers[1], numbers[2])
 
 
-def stamped_floor(path: Path) -> tuple[int, int, int]:
-    try:
-        data = path.read_bytes()
-    except OSError as err:
-        raise RefusedError(f"cannot be read: {err}") from err
-    if len(data) < 32:
-        raise RefusedError("is truncated inside its Mach-O header")
-    if data[:4] != bytes((0xCF, 0xFA, 0xED, 0xFE)):
-        raise RefusedError("is not a 64-bit little-endian Mach-O, so its stamped floor cannot be checked here")
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    offset = 32
+def _build_version_floor(fd: object, size: int, ncmds: int, sizeofcmds: int) -> tuple[int, int, int] | None:
+    # Load commands are contiguous after the 32-byte header and bounded by
+    # the header's own `sizeofcmds`, so one read of that region replaces a
+    # seek+read per command (ncmds syscalls); walking it in memory refuses
+    # the same truncations at the same offsets, and the read never reaches
+    # past the commands into the asset body.
+    if ncmds == 0:
+        return None
+    if 32 > size:
+        raise RefusedError("is truncated inside its load commands")
+    region_len = min(size - 32, sizeofcmds)
+    fd.seek(32)
+    region = fd.read(region_len)
+    if len(region) < region_len:
+        raise RefusedError("is truncated inside its load commands")
+    offset = 0
+    found: tuple[int, int, int] | None = None
     for _ in range(ncmds):
-        if offset + 8 > len(data):
+        if offset + 8 > region_len:
             raise RefusedError("is truncated inside its load commands")
-        cmd, cmdsize = struct.unpack_from("<II", data, offset)
-        if cmdsize < 8 or offset + cmdsize > len(data):
+        cmd, cmdsize = struct.unpack_from("<II", region, offset)
+        if cmdsize < 8 or offset + cmdsize > region_len:
             raise RefusedError("is truncated inside its load commands")
         if cmd == LC_BUILD_VERSION:
             if cmdsize < 24:
                 raise RefusedError("has a truncated LC_BUILD_VERSION load command")
-            platform, minos = struct.unpack_from("<II", data, offset + 8)
+            platform, minos = struct.unpack_from("<II", region, offset + 8)
             if platform != PLATFORM_MACOS:
                 raise RefusedError(f"stamps platform {platform}, not macOS, so its floor is not a macOS floor")
-            return version_tuple(minos)
+            stamped = version_tuple(minos)
+            if found is not None and stamped != found:
+                dotted = ".".join(str(part) for part in stamped)
+                raise RefusedError(f"stamps macOS {dotted} in a later LC_BUILD_VERSION, not the stamped floor it was built for")
+            found = stamped
+            # A second LC_BUILD_VERSION would name a different floor for
+            # the same loader: walk on, so a later stamp cannot hide
+            # behind the first, and the first stamp is not the verdict
+            # until every stamp has agreed to be macOS.
+            offset += cmdsize
+            continue
+        if cmd == LC_VERSION_MIN_MACOSX:
+            # The pre-BUILD_VERSION stamp carries its own floor and stays
+            # in force beside a BUILD_VERSION one: walk on past it rather
+            # than return at the first BUILD_VERSION, so an asset whose
+            # old stamp is above the floor is refused for that stamp and
+            # not passed on the newer one's word alone.
+            if cmdsize < 16:
+                raise RefusedError("has a truncated LC_VERSION_MIN_MACOSX load command")
+            minos = struct.unpack_from("<I", region, offset + 8)[0]
+            legacy = version_tuple(minos)
+            if found is not None and legacy != found:
+                dotted = ".".join(str(part) for part in legacy)
+                raise RefusedError(f"stamps macOS {dotted} in LC_VERSION_MIN_MACOSX, not the stamped floor it was built for")
+            found = legacy
         offset += cmdsize
+    return found
+
+
+def stamped_floor(path: Path) -> tuple[int, int, int]:
+    # Only the header and the load commands are read, at their offsets: the
+    # asset body is never pulled in to answer a question about its header, so
+    # the cost is the commands' size rather than the whole binary's. The file
+    # size from fstat stands in for len(data) in the old whole-file checks, so
+    # every truncation refusal keeps its offset and its word.
+    try:
+        fd = path.open("rb")
+    except OSError as err:
+        raise RefusedError(f"cannot be read: {err}") from err
+    with fd:
+        try:
+            size = fd.seek(0, 2)
+            fd.seek(0)
+            header = fd.read(32)
+        except OSError as err:
+            raise RefusedError(f"cannot be read: {err}") from err
+        if len(header) < 32:
+            raise RefusedError("is truncated inside its Mach-O header")
+        if header[:4] != bytes((0xCF, 0xFA, 0xED, 0xFE)):
+            raise RefusedError("is not a 64-bit little-endian Mach-O, so its stamped floor cannot be checked here")
+        ncmds = struct.unpack_from("<I", header, 16)[0]
+        sizeofcmds = struct.unpack_from("<I", header, 20)[0]
+        try:
+            found = _build_version_floor(fd, size, ncmds, sizeofcmds)
+        except OSError as err:
+            raise RefusedError(f"cannot be read: {err}") from err
+        if found is not None:
+            return found
     raise RefusedError("has no LC_BUILD_VERSION load command, so no minimum macOS version is stamped")
 
 

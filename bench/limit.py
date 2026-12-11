@@ -13,7 +13,11 @@ from contextlib import suppress
 
 def ignore_interrupts() -> None:
     for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, signal.SIG_IGN)
+        # A second signal racing the first handler can leave CPython's
+        # recorded disposition stale, which it reports as this OSError;
+        # SIG_IGN is then already the effective disposition.
+        with suppress(OSError):
+            signal.signal(signum, signal.SIG_IGN)
 
 
 def supervise(directory: str, argv: list[str], status_fd: int) -> None:
@@ -47,12 +51,17 @@ def signal_group(pid: int, signum: int) -> None:
             os.kill(pid, signum)
 
 
-def wait_status(fd: int, seconds: int) -> bool:
+def wait_status(fd: int, seconds: int, interrupted: object = None) -> bool:
     deadline = time.monotonic() + seconds
     while (remaining := deadline - time.monotonic()) > 0:
-        # Keep each native select timeout within its timestamp range.
-        if select.select([fd], [], [], min(remaining, 86400))[0]:
+        # Keep each native select timeout within its timestamp range. Sliced
+        # when an interrupt checker is given, so a recorded signal is seen
+        # within a slice instead of only at the deadline.
+        slice_s = 0.05 if interrupted is not None else remaining
+        if select.select([fd], [], [], min(remaining, 86400, slice_s))[0]:
             return True
+        if interrupted is not None and interrupted():  # type: ignore[operator]
+            return False
     return False
 
 
@@ -78,24 +87,40 @@ def run(seconds: int, directory: str, argv: list[str]) -> int:
     expired, interrupted, result = False, 0, b""
 
     def on_signal(signum: int, _frame: object) -> None:
-        raise InterruptedError(signum)
+        # Record only, never raise or touch dispositions: a handler that
+        # raises can be re-entered by a second signal before the first raise
+        # is handled, and the nested raise escapes as a traceback (the
+        # finally still cleans up but the 128+signum result is lost). A
+        # re-entered call here only rewrites the same value, so the first
+        # signum wins. The caller blocks and ignores once wait_status
+        # notices; until then a repeat signal just re-records.
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = signum
 
     try:
         signal.signal(signal.SIGINT, on_signal)
         signal.signal(signal.SIGTERM, on_signal)
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        ready = wait_status(status_fd, seconds)
-        if not ready:
+        ready = wait_status(status_fd, seconds, lambda: interrupted)
+        if interrupted:
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            ignore_interrupts()
+            signal_group(pid, interrupted)
+            wait_status(status_fd, 5)
+        elif not ready:
             expired = True
             signal_group(pid, signal.SIGTERM)
-            ready = wait_status(status_fd, 5)
-        if ready:
+            ready = wait_status(status_fd, 5, lambda: interrupted)
+            if interrupted:
+                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+                ignore_interrupts()
+                signal_group(pid, interrupted)
+                wait_status(status_fd, 5)
+            elif ready:
+                result = os.read(status_fd, 16)
+        elif ready:
             result = os.read(status_fd, 16)
-    except InterruptedError as error:
-        interrupted = error.args[0]
-        ignore_interrupts()
-        signal_group(pid, interrupted)
-        wait_status(status_fd, 5)
     finally:
         ignore_interrupts()
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
@@ -119,10 +144,17 @@ def main() -> int:
     if len(sys.argv) < 4 or not sys.argv[1].isascii() or not sys.argv[1].isdecimal():
         print("run_limited: expected positive seconds, directory and command", file=sys.stderr)
         return 2
-    try:
-        seconds = int(sys.argv[1])
-    except ValueError:
-        seconds = 0
+    # The bound is checked on the spelling before `int()`, leading zeros
+    # aside: a digit string longer than `int()`'s conversion limit (4300
+    # digits by default) raises `ValueError` there, and reading that as 0
+    # refused a padded spelling of a small deadline (`...0001` over 4300
+    # zeros) beside the oversized ones it meant to refuse. Equal-length
+    # digit strings compare lexically as they compare numerically, so no
+    # length of padding reaches the conversion.
+    digits = sys.argv[1].lstrip("0") or "0"
+    limit = str(sys.maxsize)
+    oversized = len(digits) > len(limit) or (len(digits) == len(limit) and digits > limit)
+    seconds = 0 if oversized else int(digits)
     if not 1 <= seconds <= sys.maxsize:
         print("run_limited: seconds must be between 1 and the platform integer limit", file=sys.stderr)
         return 2

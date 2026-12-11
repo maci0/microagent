@@ -49,13 +49,12 @@
 # stale lock to clean up after a crash (the kernel drops it with the descriptor).
 # It is taken only for the microseconds between the read and the append, so a
 # copy waiting on it waits for another copy's append rather than for its
-# benchmark. A filesystem that refuses `flock` (some network mounts do) falls
-# back to the unlocked read-then-write this had before: a duplicate row on such a
-# host is the outcome there, and losing every row on it would be worse than the
-# duplicate. The fallback says so on stderr, naming this row refused (exit 2)
-# rather than a duplicate silently accepted, so a host whose results file
-# cannot lock reads as inconclusive here instead of as a completed
-# measurement whose sample count a reader cannot trust.
+# benchmark. A filesystem that refuses `flock` (some network mounts do) has no
+# fallback: the row is refused with exit 2 and nothing is appended, because an
+# unlocked read-then-write can append a second row for one measurement and a
+# duplicate a reader counts as a sample is worse than no row. A host whose
+# results file cannot lock therefore reads as inconclusive here instead of as
+# a completed measurement whose sample count a reader cannot trust.
 #
 # A process killed between the row's last byte and its newline leaves a tail with
 # nothing ending it, and the append below would land on that same line: the row
@@ -72,7 +71,7 @@ record_run_row() {
 	# because: a field name or a value carrying a quote would end the program
 	# shellcheck disable=SC2016
 	python3 -c '
-import fcntl, json, os, sys
+import fcntl, json, os, sys, time
 
 path, row_text, *fields = sys.argv[1:]
 row = json.loads(row_text)
@@ -95,61 +94,206 @@ def lock(handle):
     # refuses the row (exit 2) rather than appending unlocked: on it, the
     # read-then-write below can append a second row for one measurement,
     # and a duplicate a reader counts as a sample is worse than no row.
+    #
+    # The wait is bounded by an alarm, because an unbounded blocking flock has
+    # no way out but the holder finishing: a holder stopped or wedged
+    # mid-append holds the lock with its descriptor and every later copy waits
+    # behind it forever, a bench hung on a recorder that takes microseconds.
+    # Timing out refuses the row exactly as an unanswerable flock does (a
+    # TimeoutError is an OSError, so the one refusal below covers both), so
+    # the bound costs a failed recording on a wedged host and never a duplicate
+    # on a slow one: 30 seconds is past the turn of any one copy under the
+    # lock (a read and a flush of this file) by orders of magnitude, and well
+    # inside the timeouts of a bench run beside it. The call keeps its
+    # blocking spelling so the stand-in in bench/test_scripts.py still
+    # replaces this one line; no apostrophe may appear anywhere in this
+    # program, because the shell quoting it ends at the first one.
+    import signal
+
+    def timed_out(signum, frame):
+        raise TimeoutError("timed out waiting for the results-file lock")
+
+    previous = signal.signal(signal.SIGALRM, timed_out)
+    # The caller timer is saved with the handler and put back, not zeroed:
+    # zeroing it here silently cancelled a deadline the caller had armed
+    # before this wait, so a run that armed its own alarm and then recorded
+    # a row hung past the deadline it had set for itself. The time spent
+    # waiting is elapsed from the saved value, not added to it: restoring
+    # the saved value verbatim extended a 0.2s caller deadline to a fresh
+    # 0.2s after a 0.05s lock wait, so the caller deadline drifted later
+    # by every row recorded.
+    pending = signal.getitimer(signal.ITIMER_REAL)
+    started = time.monotonic()
+    signal.setitimer(signal.ITIMER_REAL, 30)
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
     except OSError:
         print(
-            "bench/rows.sh: cannot lock the results file, so this row was "
-            "recorded without the dedup its readers rely on",
+            "bench/rows.sh: cannot lock the results file, so this row is "
+            "refused (exit 2) rather than recorded without dedup",
             file=sys.stderr,
         )
         raise SystemExit(2) from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        if pending[0] > 0:
+            remaining = pending[0] - (time.monotonic() - started)
+            # A caller deadline that passed during the wait is due now,
+            # not cancelled: arm the smallest positive value so its
+            # handler fires on return rather than never.
+            if remaining <= 0:
+                remaining = 1e-6
+            signal.setitimer(signal.ITIMER_REAL, remaining, pending[1])
 
 
-existing = []
-with open(path, "a+", encoding="utf-8") as handle:
+with open(path, "a+b") as handle:
     # The one descriptor is opened for append and read back from the start, so
     # the check and the append below are one step no other copy can interleave
     # with: a caller that opened for reading and then for appending would have
-    # to take the lock twice, and the row could land between them.
+    # to take the lock twice, and the row could land between them. Binary, so
+    # line offsets are byte counts and the file is scanned one line at a time:
+    # the results files are append-only and never shrink, so reading one whole
+    # per recorded row made every row cost the bytes of all rows before it.
     lock(handle)
-    handle.seek(0)
-    content = handle.read()
+    created = os.path.exists(path)
+    size = os.fstat(handle.fileno()).st_size
     # A crashed append left no newline after the last row it wrote, so the tail
     # is repaired before this call compares or writes anything: see the comment
     # above about what an append onto that fragment would cost. A tail that is a
     # whole row is the one a run recorded before it died, and terminating it is
     # what lets the comparison below find that row instead of writing a second.
-    if content and not content.endswith("\n"):
-        cut = content.rfind("\n") + 1
-        tail = content[cut:]
-        try:
-            whole = json.loads(tail)
-        except json.JSONDecodeError:
-            whole = None
-        if isinstance(whole, dict):
-            handle.write("\n")
-            content += "\n"
-        else:
-            # The offset is a byte count, which is what `ftruncate` takes, and
-            # the text layer above counted characters.
-            os.ftruncate(handle.fileno(), len(content[:cut].encode("utf-8")))
-            content = content[:cut]
-    for line in content.splitlines():
-        if not line.strip():
+    # Only the tail is read here: scan back from the end for its newline
+    # instead of holding the file to find one line.
+    if size:
+        handle.seek(size - 1)
+        if handle.read(1) != bytes([10]):
+            cut = 0
+            pos = size
+            while pos > 0:
+                start = max(0, pos - 8192)
+                handle.seek(start)
+                at = handle.read(pos - start).rfind(bytes([10]))
+                if at != -1:
+                    cut = start + at + 1
+                    break
+                pos = start
+            handle.seek(cut)
+            try:
+                whole = json.loads(handle.read())
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                whole = None
+            if isinstance(whole, dict):
+                handle.seek(0, os.SEEK_END)
+                handle.write(bytes([10]))
+                handle.flush()
+                os.fsync(handle.fileno())
+            else:
+                os.ftruncate(handle.fileno(), cut)
+                handle.flush()
+                os.fsync(handle.fileno())
+    # The value spellings and whether the gate applies at all depend
+    # only on `run`, never on the line, so they are built once here instead
+    # of on every line of a long results file. The spellings are the
+    # value dumps variants (raw, ascii-escaped, unescaped): a writer can
+    # put any JSON whitespace around the separator, so the gate below
+    # finds the run key and skips whitespace itself rather than matching
+    # a finite list of spacings, where a hand-spaced row (several spaces
+    # before the colon, say) gated past the comparison and its repeat
+    # was appended beside it as a second sample of one measurement.
+    # Quotes are chr(34) because no apostrophe may appear in this program
+    # (see the lock above).
+    run_forms = None
+    if isinstance(run, str):
+        quote = chr(34)
+        run_forms = tuple(dict.fromkeys((
+            quote + run + quote,
+            json.dumps(run, ensure_ascii=False),
+            json.dumps(run),
+        )))
+
+    def carries_run(line):
+        # Whether the text spells this run as the value of a run key, at
+        # any spacing the separator allows. Every occurrence of the key
+        # is tried, so the word inside another field value costs a parse
+        # below rather than hiding the row after it. A false answer skips
+        # the parse; a true one only sends the line to the comparison,
+        # which decides on the parsed row.
+        quote = chr(34)
+        key_at = quote + "run" + quote
+        start = 0
+        while True:
+            at = line.find(key_at, start)
+            if at == -1:
+                return False
+            pos = at + len(key_at)
+            while pos < len(line) and line[pos] in " \t\r":
+                pos += 1
+            if pos < len(line) and line[pos] == ":":
+                pos += 1
+                while pos < len(line) and line[pos] in " \t\r":
+                    pos += 1
+                if any(line.startswith(form, pos) for form in run_forms):
+                    return True
+            start = at + len(key_at)
+    handle.seek(0)
+    for raw_line in handle:
+        if not raw_line.strip():
+            continue
+        line = raw_line.decode("utf-8", errors="replace")
+        # A line from another run cannot be this run row, so most lines of a
+        # long results file are never this row and never parsed. The gate
+        # reads the run off the raw text before any parse: a line that does
+        # not spell this run as a run value, at any separator spacing, is
+        # another run, and a line that does is parsed and compared below.
+        if run_forms is not None and not carries_run(line):
             continue
         try:
             row_ = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(row_, dict):
-            existing.append(row_)
-    if any(
-        other.get("run") == run and tuple(other.get(name) for name in fields) == key
-        for other in existing
-    ):
-        sys.exit(0)
-    handle.write(row_text + "\n")
+        # Compared as found rather than collected: a matching row ends the
+        # scan, and rows after it cost nothing, where collecting first read
+        # the whole file however early the row of this run sat in it.
+        if (
+            isinstance(row_, dict)
+            and row_.get("run") == run
+            and tuple(row_.get(name) for name in fields) == key
+        ):
+            # A repair above already synced its write before this exit, so the
+            # row found here is durable either way: the flush and sync that
+            # made it so ran before the comparison that found it.
+            sys.exit(0)
+    handle.write((row_text + chr(10)).encode("utf-8"))
     handle.flush()
+    # The flush above puts the row in the kernel page cache, where every later
+    # reader in this boot sees it, and the close that ends the with block takes
+    # no further step: a power loss between the flush and the disk taking the
+    # bytes loses a row this call already reported as recorded, beside the
+    # committed rows it extends. The session log in src/session.zig syncs every
+    # record for the same reason; this recorder is the other durable append in
+    # the tree and owes the same flush, once per row, before it returns. A
+    # repair write above is synced at the point it is made, so a repair whose
+    # row turns out to be this run row is durable before the exit above.
+    os.fsync(handle.fileno())
+    if not created:
+        # The file sync covers the bytes, not the directory entry that names
+        # them when this call created the file: a power loss there loses the
+        # whole results file with the row in it. Sync the parent directory
+        # once, on creation only, the way the session log syncs its entry on
+        # the first record alone. A directory that cannot be synced is a host
+        # whose entries are durable by construction or not at all, and the
+        # file sync above is the whole guarantee there.
+        try:
+            dir_fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+        except OSError:
+            pass
+        else:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(dir_fd)
 ' "$@"
 }

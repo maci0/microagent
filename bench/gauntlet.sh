@@ -25,11 +25,137 @@ umask 077
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 . "$root/bench/monotonic.sh"
+# shellcheck source=bench/portable.sh
+. "$root/bench/portable.sh"
 source_repo="${GAUNTLET_REPO:-$root}"
 reviews="${GAUNTLET_REVIEWS:-quick}"
 max_reviews="${GAUNTLET_MAX_REVIEWS:-3}"
 timeout_per_review="${GAUNTLET_TIMEOUT:-8m}"
 verify_cmd="${GAUNTLET_VERIFY:-}"
+# The whole gauntlet invocation and the verify check run under `run_limited`
+# (bench/limit.py), which owns one process group per run: a gauntlet that
+# ignores or misses its own `-t` deadline, and a verify command that hangs,
+# are both bounded and their groups killed rather than left holding the
+# clone and the row. A shell-side trap below covers the waits this script
+# does itself (a foreground child defers a trap until it exits, so the
+# bounded children are backgrounded and joined with `wait`). `run_limited`
+# needs seconds, so the operator's `-t` duration (90s, 8m, 1h, 2d, and
+# compounds like 1h30m) is summed here; a value that is not that shape is
+# refused rather than guessed at, because a bound guessed wrong either
+# kills a healthy run or bounds nothing. The shell bound adds an allowance
+# for the verify check and startup: it is a ceiling on the process, not
+# the per-review deadline gauntlet keeps.
+# Summed in python3, not awk: awk numbers are doubles, so 9007199254740993s
+# read back as ...992 and a huge duration printed as 1e+24 -- text the shell
+# arithmetic below then refuses (`Illegal number`) or, where the product
+# overflows a signed long, silently wraps to a bound of seconds. Every
+# consumer here is a signed-long shell integer handed to limit.py, so a
+# duration whose parts or running total would overflow one is refused (with
+# the 600s allowance the ceiling adds) rather than summed in a double and
+# hoped back into an integer.
+run_bound_s=$(printf '%s' "$timeout_per_review" | python3 -c '
+import re, sys
+rest = sys.stdin.read()
+total = 0
+limit = 9223372036854775807 - 600
+while True:
+    match = re.match(r"([0-9]+)([smhd])", rest)
+    if not match:
+        break
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
+    # Leading zeros aside, a part past the bound in digits alone overflows
+    # it whatever the multiplier, so refuse it on the spelling rather than
+    # calling int() on a digit string past its conversion limit (4300
+    # digits): a timeout of 5000 zeros and an 8 raises ValueError there
+    # instead of the clean refusal below.
+    digits = match.group(1).lstrip("0") or "0"
+    if len(digits) > 19:
+        sys.exit(1)
+    total = total + int(digits) * mult
+    if total > limit:
+        sys.exit(1)
+    rest = rest[match.end():]
+if rest or total <= 0:
+    sys.exit(1)
+print(total)
+') || {
+	printf '%s: GAUNTLET_TIMEOUT=%s is not a duration gauntlet accepts (90s, 8m, 1h, 2d), so the shell bound cannot be set\n' "$0" "$timeout_per_review" >&2
+	exit 2
+}
+# Overall ceiling: the per-review bound times how many reviews one
+# invocation may run, plus room for the verify check and clone/startup
+# work. It only has to be finite and larger than a healthy invocation;
+# gauntlet's `-t` remains the deadline a review is measured against.
+# The product is checked in python3 for the same reason the sum above is:
+# shell arithmetic wraps past its signed long (a bound of
+# 4611686018427387904 times 4 reviews read back as 600), and a wrapped
+# ceiling bounds nothing. A reviews cap naming no count reads as 1, as it
+# did before, and a leading zero is decimal here (`010` is ten reviews, not
+# the octal eight `$(( ))` read it as) because python3 parses it that way.
+case "$max_reviews" in '' | *[!0-9]*) reviews_cap=1 ;; *) reviews_cap=$max_reviews ;; esac
+# A cap with a leading zero and another digit (`08`) is refused by `$(( ))`
+# as an octal constant; strip leading zeros so it reads as the decimal count
+# the case above validated. A cap of nothing but zeros is one review.
+while [ "${reviews_cap#0}" != "$reviews_cap" ] && [ -n "${reviews_cap#0}" ]; do reviews_cap=${reviews_cap#0}; done
+[ "$reviews_cap" != 0 ] || reviews_cap=1
+max_run_bound_s=$(python3 -c '
+import sys
+# A reviews cap past the int conversion limit (4300 digits) raises there
+# rather than refusing cleanly, so a cap whose digits alone pass the bound
+# is refused on its spelling first, leading zeros aside.
+reviews_digits = sys.argv[1].lstrip("0") or "0"
+if len(reviews_digits) > 19:
+    sys.exit(1)
+reviews = int(reviews_digits)
+total = int(sys.argv[2]) * reviews + 600
+if total > 9223372036854775807:
+    sys.exit(1)
+print(total)
+' "$reviews_cap" "$run_bound_s") || {
+	printf '%s: GAUNTLET_TIMEOUT=%s times GAUNTLET_MAX_REVIEWS=%s overflows the shell bound, so the ceiling cannot be set\n' "$0" "$timeout_per_review" "$max_reviews" >&2
+	exit 2
+}
+# The child this script is currently waiting on (a `run_limited`
+# supervisor), or empty. The trap forwards the signal to it, because
+# `limit.py` turns INT into a group kill and a bounded reap; reaping is
+# bounded (polling, then KILL) so a supervisor that ignores INT cannot
+# hold the trap open either.
+child_pid=
+# because: stop_child is invoked only from the trap strings below, which
+# the linter does not follow, so it reads as a dead function (SC2329)
+# shellcheck disable=SC2329
+stop_child() {
+	trap '' INT TERM
+	[ -n "$child_pid" ] || return 0
+	# Forward the signal that arrived rather than always INT: a background
+	# child starts with INT ignored, and whatever keeps that disposition
+	# would sit out the grace below, while TERM is not ignored that way and
+	# reaches it at once. The grace is for a child that catches the forwarded
+	# signal and needs a moment to stop its own work.
+	kill -"$1" "$child_pid" 2>/dev/null || true
+	n=0
+	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
+	kill -KILL "$child_pid" 2>/dev/null || true
+	wait "$child_pid" 2>/dev/null || true
+	child_pid=
+}
+trap 'stop_child INT; exit 130' INT
+trap 'stop_child TERM; exit 143' TERM
+# Run CMD.. in DIR through `limit.py`, backgrounded so the trap above can
+# interrupt the join, and joined here. The exit status is the child's. The
+# supervisor is exec'd directly rather than through the `run_limited` shell
+# function: backgrounding a function forks a subshell, so `$!` would name
+# that subshell and `stop_child`'s INT would never reach `limit.py`, leaving
+# the review running until its bound fired.
+run_bounded() {
+	_bound_secs=$1; _bound_dir=$2; shift 2
+	python3 "${root:?benchmark checkout root is required}/bench/limit.py" "$_bound_secs" "$_bound_dir" "$@" &
+	child_pid=$!
+	wait "$child_pid"
+	_bound_rc=$?
+	child_pid=
+	return "$_bound_rc"
+}
 # The tree's own gitignored .scratch/, as bench/run.sh and the Makefile's
 # `check-reproducible` use it, for the two reasons that tree's comment gives:
 # /tmp is a world-writable sticky shared by every account on the machine, so
@@ -84,6 +210,11 @@ printf '%s: work saved in %s\n' "$0" "$work_root" >&2
 # gives a row it could not measure, so a missing harness cannot read as a
 # completed review and leaves no row a reader could mistake for a zero.
 skipped=0
+# A verify the project's own check failed is a measured failure, never a
+# silent one: the row below records FAILED, but the exit that follows it must
+# say a patched tree did not verify, or this script exits 0 over a broken
+# diff and a caller gating on it merges one.
+any_failed=0
 printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' agent passed failed files wall_s tokens verify rc
 printf '%s\n' "-------------------------------------------------------------------------------------------------------"
 
@@ -122,12 +253,24 @@ for agent in $agents; do
 	# review that finished instantly.
 	if ! start=$(monotonic_ns); then
 		printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - no-clock - - -
+		# The review never ran, so its null row measures nothing: a run
+		# that exits 0 over it reads as a completed measurement with no
+		# wall time, the silent pass a missing harness is refused for.
+		# any_failed is the measured-failure exit below; skipped (2) is
+		# the stronger refusal and still wins when both hold.
+		any_failed=1
 		record_row "$agent" null null null null null null null || exit 2
 		continue
 	fi
 
-	( cd "$dir" && gauntlet -a "$agent" -r "$reviews" --max-reviews "$max_reviews" --once \
-		-C "$dir" -t "$timeout_per_review" -y --no-color ) >"$dir/.gauntlet.log" 2>&1
+	# Bounded by the shell ceiling above, not only by gauntlet's own `-t`:
+	# a gauntlet that misses its deadline would otherwise hold this loop
+	# (and every agent after it) forever, recording no row at all. The
+	# child's stdout still lands in the log the counts below are read
+	# from; `run_limited` runs it in the clone, as the subshell did.
+	run_bounded "$max_run_bound_s" "$dir" gauntlet -a "$agent" -r "$reviews" \
+		--max-reviews "$max_reviews" --once -C "$dir" -t "$timeout_per_review" \
+		-y --no-color >"$dir/.gauntlet.log" 2>&1
 	rc=$?
 	# Both ends of the clock are checked, not just the first. A second reading
 	# that fails leaves `end` empty, and the shell arithmetic below reads an
@@ -135,6 +278,7 @@ for agent in $agents; do
 	# the start reading alone rather than one that was refused.
 	if ! end=$(monotonic_ns); then
 		printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - no-clock - - -
+		any_failed=1
 		record_row "$agent" null null null null null null null || exit 2
 		continue
 	fi
@@ -143,12 +287,35 @@ for agent in $agents; do
 	# required to be as wide as `long`, so a 32-bit shell wraps a nanosecond
 	# reading of a long-uptime host and records a nonsense elapsed time; awk's
 	# double carries the value and the two scripts cannot disagree about how a
-	# duration is turned into seconds.
-	elapsed=$(echo "$end $start" | awk '{printf "%.0f", ($1-$2+500000000)/1000000000}')
+	# duration is turned into seconds. No half-second is added before the
+	# conversion: `%.0f` already rounds the seconds value to whole seconds,
+	# so adding 0.5 s first rounded twice -- a 17.4 s review recorded 18 and
+	# a 0.4 s review recorded 1. A backwards reading (end before start) is
+	# no duration either: `review_row.py` reads a negative whole-second
+	# value as absent, so it is recorded that way at the source rather than
+	# as a negative `wall_s` beside real durations.
+	elapsed=$(echo "$end $start" | awk '{ d = $1 - $2; printf "%s", d < 0 ? "-" : sprintf("%.0f", d / 1000000000) }')
+	# A backwards pair records `wall_s: null` and decides nothing: the row
+	# below otherwise landed as a measured review with no duration beside
+	# measured ones, and the run exited 0 over it. Same for an empty or
+	# non-numeric conversion, which is no reading at all.
+	case "$elapsed" in
+	'' | - | *[!0-9]*) any_failed=1 ;;
+	esac
 
-	passed=$(awk '/^  Passed:/ { v = $2 } END { print v }' "$dir/.gauntlet.log")
-	failed=$(awk '/^  Failed:/ { v = $2 } END { print v }' "$dir/.gauntlet.log")
-	tokens=$(awk '/^Tokens:/ { v = $2 } END { gsub(/,/, "", v); print v }' "$dir/.gauntlet.log")
+	# One pass over the log, not three: each awk used to re-read the whole
+	# .gauntlet.log (the whole review transcript) to take one field. The
+	# END block prints the three last-seen values in order, with the same
+	# comma-strip on tokens; an absent field is an empty line, which the
+	# case checks below read as `-` exactly as before.
+	counts=$(awk '/^  Passed:/ { p = $2 } /^  Failed:/ { f = $2 } /^Tokens:/ { t = $2 } END { gsub(/,/, "", p); gsub(/,/, "", f); gsub(/,/, "", t); print p; print f; print t }' "$dir/.gauntlet.log") || counts=''
+	{
+		IFS= read -r passed || passed=''
+		IFS= read -r failed || failed=''
+		IFS= read -r tokens || tokens=''
+	} <<EOF_COUNTS
+$counts
+EOF_COUNTS
 	# The two logs above are this script's, not the review's, and are excluded
 	# from the count for that reason. Everything else is staged first, because
 	# `git diff HEAD` leaves an untracked file out of the diff entirely: a
@@ -169,10 +336,27 @@ for agent in $agents; do
 	# failed say so, instead of reading as a harness that reported no tokens.
 	if [ "$tokens" = - ]; then tokens_json=null; else tokens_json=$tokens; fi
 
+	# Fewer results than the review was asked for is no measurement: a log
+	# with no Passed/Failed summary (a gauntlet that died before reporting,
+	# or one whose spelling changed) read here as passed=null beside real
+	# rows and the run exited 0, so a caller gating on the exit merged a
+	# review that ran nothing as a completed measurement. The row still
+	# lands, with its nulls; the exit is the measured failure. A nonzero
+	# gauntlet rc is likewise a failed measurement even when a summary was
+	# parsed out of a partial log -- the row already carries `rc`.
+	if [ "$passed" = - ] || [ "$failed" = - ] || [ "$rc" -ne 0 ]; then
+		any_failed=1
+		printf '%s: %s: gauntlet did not report a complete Passed/Failed summary (passed=%s failed=%s rc=%s), so this row measures nothing\n' "$0" "$agent" "$passed" "$failed" "$rc" >&2
+	fi
+
 	# A diff is not the same as a working diff: run the project's own check.
+	# Bounded like the review itself: a check that hangs (a test waiting on
+	# a lock or a network peer) is a FAILED verify, not a benchmark that
+	# never prints its last row. The allowance is the same 600s the shell
+	# ceiling reserves for it.
 	verify=-
 	if [ -n "$verify_cmd" ]; then
-		if ( cd "$dir" && sh -c "$verify_cmd" ) >"$dir/.verify.log" 2>&1; then verify=ok; else verify=FAILED; fi
+		if run_bounded 600 "$dir" sh -c "$verify_cmd" >"$dir/.verify.log" 2>&1; then verify=ok; else verify=FAILED; any_failed=1; fi
 	fi
 
 	printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" "$passed" "$failed" "$changed" "$elapsed" "$tokens" "$verify" "$rc"
@@ -180,5 +364,10 @@ for agent in $agents; do
 done
 
 # Every harness named above ran, or this run says so with the refusal code
-# bench/instructions.sh uses for a measurement it could not take.
-exit "$skipped"
+# bench/instructions.sh uses for a measurement it could not take. A verify
+# failure is the measured failure bench/overhead.sh exits 1 for; the refusal
+# above stays the stronger answer when both hold.
+if [ "$skipped" -ne 0 ]; then
+	exit "$skipped"
+fi
+exit "$any_failed"

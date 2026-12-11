@@ -41,15 +41,43 @@ def hammer(port: int, requests: int) -> dict[int, int]:
     counts: dict[int, int] = {}
     counts_lock = threading.Lock()
     start = threading.Barrier(requests)
+    # Every successful answer is counted with its decoded shape: the docstring
+    # above and `stub_provider` promise N content deltas then a stop frame
+    # with usage, and a handler that returned 200 with an empty or garbled
+    # body would pass a refusal-only count while the client under profile
+    # measured a provider that never streamed anything.
+    malformed = 0
+    # A thread that escapes `one()` without counting (a non-`OSError`
+    # transport error, say) must fail the run, not quietly shrink the
+    # counts: each of the `requests` threads is accounted for below.
+    escaped: list[str] = []
 
-    def one() -> None:
-        req = urllib.request.Request(
+    # Built before any thread starts, so nothing between a thread starting
+    # and its barrier wait can fail and leave the rest waiting forever: a
+    # barrier with no timeout turns one dead thread into a test that hangs
+    # instead of failing, and this wait is now bounded either way.
+    requests_list = [
+        urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
             data=BODY,
             headers={"content-type": "application/json"},
             method="POST",
         )
-        start.wait()
+        for _ in range(requests)
+    ]
+
+    def record(status: int) -> None:
+        with counts_lock:
+            counts[status] = counts.get(status, 0) + 1
+            counts["malformed"] = malformed
+
+    def one(req: urllib.request.Request) -> None:
+        nonlocal malformed
+        try:
+            start.wait(timeout=30)
+        except threading.BrokenBarrierError:
+            record(-1)
+            return
         # The listen backlog is small, so a thread can be turned away before it
         # is answered. That is this test's own load rather than the counter's
         # behavior, so it waits for a real answer rather than counting a refused
@@ -59,9 +87,20 @@ def hammer(port: int, requests: int) -> dict[int, int]:
                 # because: the URL is this test's own ThreadingHTTPServer on the
                 # loopback address, a literal built two lines above and never
                 # read from a request body or a header
-                with urllib.request.urlopen(req) as response:  # noqa: S310
+                with urllib.request.urlopen(req, timeout=10) as response:  # noqa: S310
                     status = response.status
-                    response.read()
+                    body = response.read()
+                shapes_ok = (
+                    body.count(b"data: ") == Handler.frames + 2  # word frames + stop + [DONE]
+                    and b"word0 " in body
+                    and f"word{Handler.frames - 1} ".encode() in body
+                    and b'"finish_reason": "stop"' in body
+                    and b"data: [DONE]" in body
+                    and b'"total_tokens": 12' in body  # frames(2) + prompt(10)
+                )
+                if not shapes_ok:
+                    with counts_lock:
+                        malformed += 1
                 break
             except urllib.error.HTTPError as err:
                 status = err.code
@@ -71,15 +110,50 @@ def hammer(port: int, requests: int) -> dict[int, int]:
                 time.sleep(0.01)
         else:
             status = -1
-        with counts_lock:
-            counts[status] = counts.get(status, 0) + 1
+        record(status)
 
-    threads = [threading.Thread(target=one) for _ in range(requests)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    def guarded(req: urllib.request.Request) -> None:
+        try:
+            one(req)
+        # because: escapes from `one` are recorded here and judged in `check_hammer_accounted`
+        except BaseException as error:  # noqa: BLE001 - recorded, then judged in `hammer`
+            with counts_lock:
+                escaped.append(repr(error))
+                # `one` escaped before `record`, so without this the thread
+                # is nowhere in the counts: `escaped` alone already fails
+                # the check, and the count stays honest too.
+                counts[-2] = counts.get(-2, 0) + 1
+
+    threads = [threading.Thread(target=guarded, args=(req,)) for req in requests_list]
+    run_threads(threads, start)
+    check_hammer_accounted(counts, escaped, requests)
     return counts
+
+
+def check_hammer_accounted(counts: dict[int, int], escaped: list[str], requests: int) -> None:
+    """Every thread must be counted: none escaped, none quietly shrank the counts."""
+    if escaped:
+        raise AssertionError(f"escaped errors: {escaped}")
+    accounted = sum(count for key, count in counts.items() if key != "malformed")
+    if accounted != requests:
+        raise AssertionError(f"{accounted} answers counted for {requests} requests: {counts}")
+
+
+def run_threads(threads: list[threading.Thread], start: threading.Barrier) -> None:
+    try:
+        for thread in threads:
+            thread.start()
+    except RuntimeError:
+        # A thread that never started never reaches the barrier; breaking it
+        # releases the rest into the counted failure in `one` rather than
+        # leaving them, and the joins below, waiting without bound.
+        start.abort()
+        raise
+    for thread in threads:
+        thread.join(timeout=60)
+    stuck = [thread for thread in threads if thread.is_alive()]
+    if stuck:
+        raise RuntimeError(f"{len(stuck)} hammer thread(s) did not finish")
 
 
 def main() -> int:
@@ -95,12 +169,20 @@ def main() -> int:
         server.server_close()
 
     refused = counts.get(503, 0)
+    ok = counts.get(200, 0)
+    malformed = counts.get("malformed", 0)
     # The flag promises 3; a lost update shows up as 1 or 2 under contention.
-    print(f"statuses: {dict(sorted(counts.items()))}")
+    print(f"statuses: {dict(sorted(counts.items(), key=lambda kv: str(kv[0])))}")
     if refused != 3:
         print(f"FAIL: {refused} refusals, expected exactly 3")
         return 1
-    print("ok: exactly the 3 owed failures were refused")
+    if ok != 21:
+        print(f"FAIL: {ok} successes, expected 21 (24 requests - 3 refusals)")
+        return 1
+    if malformed != 0:
+        print(f"FAIL: {malformed} successful answers with wrong stream shape")
+        return 1
+    print("ok: exactly the 3 owed failures were refused, 21 well-formed streams served")
     return 0
 
 

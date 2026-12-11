@@ -27,6 +27,9 @@
 #
 # Both paths arrive as arguments so the Makefile stays the one place each
 # dependency set is written down, and so the Harbor directory is spelled once.
+#
+# One read of the lock answers its four questions below, so the tagged lines
+# are separate streams by construction rather than by four reads of one file.
 set -eu
 
 : "${1:?usage: lint-lock.sh <manifest> <lock>}"
@@ -43,13 +46,19 @@ bad=0
 # marker or an unparsed line. A wildcard is not one either, so the version the
 # pin pattern accepts carries no `*`: `ruff==0.16.*` is a range uv re-resolves
 # at install time, and reading it as a pin would ask the lock for a version no
-# manifest states. The two seds share one line set because they must read the
-# same lines, and they are separate because a versionless line is not an error
+# manifest states. The manifest is read once into a snapshot and both seds
+# run over that snapshot, because two reads of the path are two reads of
+# whatever is there at two moments: a manifest rewritten between them (an
+# editor saving, a concurrent checkout or regeneration) answers the exactness
+# question from one file and the pin question from another, so the gate can
+# pass a pair no single manifest ever described, or refuse a pair that matches.
+# The two seds stay separate because a versionless line is not an error
 # here: the version of a line nobody can parse is a pin whose lock entry is then
 # neither verified against a pin nor reachable from a root, and the orphan check
 # below reports that.
-pinned_lines="$(sed -n 's/^\([A-Za-z0-9_.-]*==[A-Za-z0-9_.!+-]*\)\(.*\)/\1\2/p' "$manifest")"
-requirement_lines="$(sed -n 's/^[^#][ \t]*\([A-Za-z0-9_.-]*\)\(.*\)/\1\2/p' "$manifest")"
+manifest_text="$(cat "$manifest")"
+pinned_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^\([A-Za-z0-9_.-]*==[A-Za-z0-9_.!+-]*\)\(.*\)/\1\2/p')"
+requirement_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^[^#][ \t]*\([A-Za-z0-9_.-]*\)\(.*\)/\1\2/p')"
 unexact="$(printf '%s\n' "$requirement_lines" | grep -vE '^[A-Za-z0-9_.-]+==[A-Za-z0-9_.!+-]*$' || true)"
 if [ -n "$unexact" ]; then
   echo "$manifest does not pin every requirement to an exact version:" >&2;
@@ -60,51 +69,97 @@ if [ -n "$unexact" ]; then
 fi
 pins="$pinned_lines"
 test -n "$pins" || { echo "$manifest pins no package, so this dependency set is undeclared" >&2; exit 1; }
-# A here-document rather than a pipe: a pipe would run the loop in a subshell
-# and throw away the bad=1 it sets.
-while read -r pin; do
-  awk -v pin="$pin" '
+# One pass over the lock answers every lock question -- which pins are
+# missing, whether the root comment is recorded, which entries carry no valid
+# hash, and which entries no pin reaches -- rather than one awk per question
+# re-reading the file: the Harbor lock is 2,339 lines, so a pass per question
+# (and a fork per pass) read it four times to learn what one read holds. Each
+# answer is one tagged stream, so the order below prints the same refusals in
+# the same order the separate passes did, and a pin's absence is still only
+# known at the end, which the one pass keeps.
+roots="$(printf '%s\n' "$pins" | awk '{ sub(/==.*/, ""); printf "%s ", $0 }')"
+lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
     function norm(s) { s = tolower(s); gsub(/[-._]+/, "-", s); return s }
-    BEGIN { split(pin, wanted, "==") }
-    split($1, actual, "==") == 2 && norm(actual[1]) == norm(wanted[1]) && actual[2] == wanted[2] { found = 1 }
-    END { exit !found }
-  ' "$lock" || {
+    function finish() { if (name != "" && (hashes == 0 || malformed)) print "unverified=" name }
+    BEGIN {
+      npins = split(pins, pinlist, "\n")
+      for (i = 1; i <= npins; i++) {
+        split(pinlist[i], wanted, "==")
+        wantname[i] = norm(wanted[1]); wantver[i] = wanted[2]; pinof[i] = pinlist[i]
+      }
+      nr = split(roots, r, " ")
+      for (i = 1; i <= nr; i++) rootset[norm(r[i])] = 1
+      # Index the pins by normalized name, so finding the pin a lock entry
+      # answers is one hash lookup per entry rather than a scan of every pin
+      # for it (entries * pins string compares, which was seconds on a lock
+      # with thousands of either). A manifest naming one package twice at
+      # different versions keeps every such pin: the scan below is over the
+      # short list the name actually carries.
+      for (i = 1; i <= npins; i++) pinidx[wantname[i]] = pinidx[wantname[i]] " " i
+    }
+    /^[A-Za-z0-9_.-]+==/ {
+      finish()
+      name = $1; sub(/==.*/, "", name); hashes = 0; malformed = 0
+      cur = norm(name); names[cur] = 1; seq[++nseq] = cur; multi = 0
+      if (split($1, actual, "==") == 2) {
+        an = norm(actual[1])
+        nc = split(pinidx[an], cand, " ")
+        # Versions compare as strings, not numbers: awk reads a split
+        # field that spells a number as a numeric string, so `1.1` and
+        # `1.10` compare equal as doubles though they are different
+        # releases, and a lock left at 1.10 passed a manifest edited to
+        # 1.1. Concatenating "" makes each side a plain string.
+        for (ci = 1; ci <= nc; ci++) if (cand[ci] != "" && !found[cand[ci]] && (actual[2] "") == (wantver[cand[ci]] "")) found[cand[ci]] = 1
+      }
+      next
+    }
+    /--hash=/ {
+      for (i = 1; i <= NF; i++) if ($i ~ /^--hash=/) {
+        digest = $i; sub(/^--hash=sha256:/, "", digest);
+        if ($i !~ /^--hash=sha256:/ || length(digest) != 64 || digest ~ /[^0-9a-fA-F]/) malformed = 1;
+        else hashes++;
+      }
+    }
+    /^[[:space:]]*#/ {
+      line = $0; sub(/^[[:space:]]*#[[:space:]]*/, "", line); sub(/^via[[:space:]]+/, "", line);
+      if (line == "-r " manifest) root_found = 1;
+      if ($0 ~ /^[[:space:]]*# via[[:space:]]*$/) { multi = 1; next }
+      if ($0 ~ /^[[:space:]]*# via[[:space:]]+/) { multi = 0; for (i = 2; i <= NF; i++) if ($i != "-r") parents[cur] = parents[cur] " " norm($i); next }
+      if ($0 ~ /^[[:space:]]*#   [^ ]/) { if (multi) for (i = 1; i <= NF; i++) parents[cur] = parents[cur] " " norm($i); next }
+    }
+    END {
+      finish()
+      for (i = 1; i <= npins; i++) if (!found[i]) print "missing=" pinof[i]
+      if (!root_found) print "noroot="
+      for (i = 1; i <= nr; i++) { rn = norm(r[i]); if (rn in names) { seen[rn] = 1; queue[++m] = rn } }
+      for (i = 1; i <= nseq; i++) { c = seq[i]; k = split(parents[c], p, " "); for (j = 1; j <= k; j++) if (p[j] != "" && (p[j] in names)) rev[p[j]] = rev[p[j]] " " c }
+      for (idx = 1; idx <= m; idx++) { c = queue[idx]; k = split(rev[c], ch, " "); for (j = 1; j <= k; j++) if (ch[j] != "" && !(ch[j] in seen)) { seen[ch[j]] = 1; queue[++m] = ch[j] } }
+      for (i = 1; i <= nseq; i++) if (!(seq[i] in seen)) print "orphan=" seq[i]
+    }
+  ' "$lock")"
+missing_pins="$(printf '%s\n' "$lock_scan" | sed -n 's/^missing=//p')"
+unverified="$(printf '%s\n' "$lock_scan" | sed -n 's/^unverified=//p')"
+orphans="$(printf '%s\n' "$lock_scan" | sed -n 's/^orphan=//p')"
+if [ -n "$missing_pins" ]; then
+  printf '%s\n' "$missing_pins" | while read -r pin; do
     echo "$manifest pins $pin, which $lock does not: the lock is older than the pin, so a run installs a release the manifest no longer names" >&2;
     echo "regenerate it with the 'uv pip compile' at the top of $manifest" >&2;
-    bad=1;
-  }
-done <<EOF
-$pins
-EOF
-awk -v manifest="$manifest" '
-  /^[[:space:]]*#/ {
-    line = $0; sub(/^[[:space:]]*#[[:space:]]*/, "", line); sub(/^via[[:space:]]+/, "", line);
-    if (line == "-r " manifest) found = 1;
-  }
-  END { exit !found }
-' "$lock" || {
-  echo "$lock records no root from $manifest, so it was not generated from it" >&2;
+  done
   bad=1;
-};
-unverified="$(awk '
-  function finish() { if (name != "" && (hashes == 0 || malformed)) print name }
-  /^[A-Za-z0-9_.-]+==/ { finish(); name = $1; sub(/==.*/, "", name); hashes = 0; malformed = 0 }
-  /--hash=/ {
-    for (i = 1; i <= NF; i++) if ($i ~ /^--hash=/) {
-      digest = $i; sub(/^--hash=sha256:/, "", digest);
-      if ($i !~ /^--hash=sha256:/ || length(digest) != 64 || digest ~ /[^0-9a-fA-F]/) malformed = 1;
-      else hashes++;
-    }
-  }
-  END { finish() }
-' "$lock")"
+fi
+nl='
+'
+case "$lock_scan" in
+  *"$nl"noroot=*|noroot=*)
+    echo "$lock records no root from $manifest, so it was not generated from it" >&2;
+    bad=1;
+    ;;
+esac
 if [ -n "$unverified" ]; then
   echo "$lock has entries with missing or malformed --hash=sha256 digests:" >&2;
   echo "$unverified" >&2;
   bad=1;
 fi
-roots="$(printf '%s\n' "$pins" | awk '{ sub(/==.*/, ""); printf "%s ", $0 }')"
-orphans="$(awk -v roots="$roots" 'function norm(s) { s = tolower(s); gsub(/[-._]+/, "-", s); return s } /^[A-Za-z0-9_.-]+==/ { name = $0; sub(/[[:space:]].*/, "", name); sub(/==.*/, "", name); cur = norm(name); names[cur] = 1; seq[++n] = cur; multi = 0; next } /^[[:space:]]*# via[[:space:]]*$/ { multi = 1; next } /^[[:space:]]*# via[[:space:]]+/ { multi = 0; for (i = 2; i <= NF; i++) if ($i != "-r") parents[cur] = parents[cur] " " norm($i); next } /^[[:space:]]*#   [^ ]/ { if (multi) for (i = 1; i <= NF; i++) parents[cur] = parents[cur] " " norm($i); next } END { nr = split(roots, r, " "); for (i = 1; i <= nr; i++) { r[i] = norm(r[i]); if (r[i] in names) { seen[r[i]] = 1; queue[++m] = r[i] } } for (i = 1; i <= n; i++) { c = seq[i]; k = split(parents[c], p, " "); for (j = 1; j <= k; j++) if (p[j] != "" && (p[j] in names)) rev[p[j]] = rev[p[j]] " " c } for (idx = 1; idx <= m; idx++) { c = queue[idx]; k = split(rev[c], ch, " "); for (j = 1; j <= k; j++) if (ch[j] != "" && !(ch[j] in seen)) { seen[ch[j]] = 1; queue[++m] = ch[j] } } for (i = 1; i <= n; i++) if (!(seq[i] in seen)) print seq[i] }' "$lock")"
 if [ -n "$orphans" ]; then
   echo "$lock carries packages no pin in $manifest needs, which uv installs into the venv anyway:" >&2;
   echo "$orphans" >&2;

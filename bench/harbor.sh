@@ -33,6 +33,46 @@ harnesses=${*:-"microagent opencode"}
 # disk rather than on the tmpfs a /tmp is on a machine that keeps one.
 jobs_dir=${JOBS_DIR:-$HOME/harbor-jobs}
 jobs=${HARBOR_JOBS:-4}
+# A jobs count that is not a positive whole number reaches harbor as `-n`
+# anyway: `0` asks it for no parallelism and a word asks it to parse the word,
+# both surfacing inside the run rather than at the name of the variable that
+# caused them. Refused here, where the variable is named. Only ASCII digits
+# count, the same spelling the harbor adapter's own ceiling reader accepts.
+# Leading zeros are stripped on the way through: `00` is zero, not a positive
+# count, and `04` reaches harbor as `4` rather than as a spelling its parser
+# may read as octal.
+case "$jobs" in
+*[!0-9]*|'')
+	echo "HARBOR_JOBS must be a positive whole number, got '$jobs'" >&2
+	exit 2
+	;;
+esac
+jobs=$(printf '%s' "$jobs" | sed 's/^0*//')
+if [ -z "$jobs" ]; then
+	echo "HARBOR_JOBS must be a positive whole number, got '${HARBOR_JOBS:-4}'" >&2
+	exit 2
+fi
+# A spelling past 2^53-1 (9007199254740991, 16 digits) is exact in no
+# IEEE-754 double reader of the rows, the ceiling bench/counts.py refuses
+# there; past that the count would read back as a different lanes number.
+# Checked on the spelling, never in shell arithmetic, where a value past
+# the shell's signed integer wraps to a small or negative count and would
+# pass a numeric comparison: more than 16 digits, or a 16-digit spelling
+# past the bound (every first position where it exceeds the bound's digit,
+# with the bound's prefix before it), is refused with the same words. The
+# prefixes below are the whole range past the bound: a shorter list that
+# stopped at `9008...` let `9007199254741000` and `9007999999999999`
+# through, both past 2^53-1 and neither exact in a double reader.
+case "$jobs" in
+?????????????????*)
+	echo "HARBOR_JOBS must be a positive whole number, got '${HARBOR_JOBS:-4}'" >&2
+	exit 2
+	;;
+9007199254740992 | 9007199254740993 | 9007199254740994 | 9007199254740995 | 9007199254740996 | 9007199254740997 | 9007199254740998 | 9007199254740999 | 9007199254741??? | 9007199254742??? | 9007199254743??? | 9007199254744??? | 9007199254745??? | 9007199254746??? | 9007199254747??? | 9007199254748??? | 9007199254749??? | 900719925475???? | 900719925476???? | 900719925477???? | 900719925478???? | 900719925479???? | 90071992548????? | 90071992549????? | 9007199255?????? | 9007199256?????? | 9007199257?????? | 9007199258?????? | 9007199259?????? | 900719926??????? | 900719927??????? | 900719928??????? | 900719929??????? | 90071993???????? | 90071994???????? | 90071995???????? | 90071996???????? | 90071997???????? | 90071998???????? | 90071999???????? | 90072??????????? | 90073??????????? | 90074??????????? | 90075??????????? | 90076??????????? | 90077??????????? | 90078??????????? | 90079??????????? | 9008???????????? | 9009???????????? | 901????????????? | 902????????????? | 903????????????? | 904????????????? | 905????????????? | 906????????????? | 907????????????? | 908????????????? | 909????????????? | 91?????????????? | 92?????????????? | 93?????????????? | 94?????????????? | 95?????????????? | 96?????????????? | 97?????????????? | 98?????????????? | 99??????????????)
+	echo "HARBOR_JOBS must be a positive whole number, got '${HARBOR_JOBS:-4}'" >&2
+	exit 2
+	;;
+esac
 harbor=${HARBOR:-harbor}
 python=${PYTHON:-python3}
 
@@ -101,10 +141,43 @@ tasks=${TASKS:-$default_tasks}
 
 include=""
 task_count=0
+seen_tasks=" "
 for task in $tasks; do
+	# A repeated task word is not a second case: harbor dedupes `-i` ids,
+	# so counting it would make summarize.py refuse a whole 2-task run as
+	# holding fewer trials than asked for, and a blank component in a
+	# sample file (`task-c\r` from a CRLF file) names no task at all.
+	# Refuse the spelling here, where the count is decided, rather than
+	# letting the refusal surface as a short sample nobody can size.
+	case "$task" in
+	''|*"$id_prefix"*)
+		# A bare name already carrying the dataset prefix would be asked
+		# for twice-prefixed and match nothing: refuse rather than count
+		# a case harbor cannot run.
+		if [ -n "$id_prefix" ]; then
+			case "$task" in
+			"$id_prefix"*) echo "duplicate or prefixed task '$task' in TASKS/sample: expected bare task names, one per case" >&2; exit 2 ;;
+			esac
+		fi
+		;;
+	esac
+	case "$seen_tasks" in
+	*" $task "*)
+		echo "duplicate task '$task' in TASKS/sample: one word per case, counted once for summarize.py" >&2
+		exit 2
+		;;
+	esac
+	seen_tasks="$seen_tasks$task "
 	include="$include -i $id_prefix$task"
 	task_count=$((task_count + 1))
 done
+# A tasks value of only whitespace (or CRs) is no tasks: the `[ -z "$tasks" ]`
+# above reads the raw spelling, and a whitespace-only TASKS would otherwise
+# reach harbor with no `-i` at all and summarize a sample nobody chose.
+if [ "$task_count" -eq 0 ]; then
+	echo "no tasks: TASKS/sample holds no task name" >&2
+	exit 2
+fi
 
 allow_host=""
 model_micro=deepseek/deepseek-v4-flash
@@ -195,10 +268,27 @@ new_job() {
 	# UTC (`date -u`), not host-local time: a job name for the same instant is
 	# the same in every TZ, and a DST fall-back repeating a local hour cannot
 	# make a second run reuse a name the collision check then had to repair.
+	#
+	# The name is claimed by creating its directory, not by scanning for its
+	# absence: `[ -e "$jobs_dir/$base" ]` only names a free slot at the
+	# instant it runs, and two runs starting in the same second (a rerun
+	# from a second shell, a pid namespace that repeats pids) or a hostile
+	# pre-created tree can both pass that scan for one name, after which
+	# harbor writes both runs' trials into the one job directory and the
+	# summary is a mean nobody can explain. `mkdir` without `-p` is the
+	# claim: it succeeds for exactly one caller per name, and a name it
+	# refuses is already held, so the next suffix is tried. A hundred
+	# refusals means the names are being held by something that is not
+	# going away, and a colliding name printed anyway would share the
+	# directory this exists to keep separate, so it is refused instead.
 	base="$1-$(date -u +%H%M%S)-$$"
 	n=0
-	while [ -e "$jobs_dir/$base" ] && [ "$n" -lt 100 ]; do
+	while ! mkdir "$jobs_dir/$base" 2>/dev/null; do
 		n=$((n + 1))
+		if [ "$n" -ge 100 ]; then
+			echo "bench/harbor.sh: no free job name for '$1' under $jobs_dir" >&2
+			return 1
+		fi
 		base="$1-$(date -u +%H%M%S)-$$-$n"
 	done
 	printf '%s' "$base"
@@ -206,17 +296,45 @@ new_job() {
 
 mkdir -p "$jobs_dir" || exit 2
 job_log=""
+# The child `run_tail` is currently waiting on, or empty. A foreground child
+# defers this shell's traps until it exits, so a TERM sent to this script
+# alone (a supervisor's timeout, `kill <pid>`) waits out a harbor trial that
+# may run for hours while the trap that would stop it never runs. The child
+# is therefore backgrounded and joined with `wait`, which a trapped signal
+# interrupts, and the trap forwards the signal to it before exiting.
+child_pid=""
+# because: stop_child is invoked only from the trap strings below, which
+# the linter does not follow, so it reads as a dead function (SC2329)
+# shellcheck disable=SC2329
+stop_child() {
+	trap '' INT TERM
+	[ -n "$child_pid" ] || return 0
+	# Forward the signal that arrived rather than always INT: a background
+	# child starts with INT ignored, and whatever keeps that disposition
+	# would sit out the grace below, while TERM is not ignored that way and
+	# reaches it at once. The grace is for a child that catches the forwarded
+	# signal and needs a moment to stop its own work.
+	kill -"$1" "$child_pid" 2>/dev/null || true
+	n=0
+	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
+	kill -KILL "$child_pid" 2>/dev/null || true
+	wait "$child_pid" 2>/dev/null || true
+	child_pid=
+}
+trap 'stop_child INT; exit 130' INT
+trap 'stop_child TERM; exit 143' TERM
 trap '[ -z "$job_log" ] || rm -f "$job_log"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 # Preserve the measured command's status while showing only its final lines.
 run_tail() {
 	line_count=$1
 	shift
 	job_log=$(mktemp "$jobs_dir/.harbor-log-XXXXXX") || return 2
-	"$@" >"$job_log" 2>&1
+	"$@" >"$job_log" 2>&1 &
+	child_pid=$!
+	wait "$child_pid"
 	run_status=$?
+	child_pid=
 	tail -n "$line_count" "$job_log"
 	rm -f "$job_log"
 	job_log=""
@@ -224,7 +342,7 @@ run_tail() {
 }
 
 for harness in $harnesses; do
-	job=$(new_job "$harness-$bench")
+	job=$(new_job "$harness-$bench") || exit 2
 	echo "=== $job: $bench, ${jobs} at a time"
 	# The flags both harnesses share, held as positional parameters rather
 	# than in a string the shell splits and dequotes on the way in. The

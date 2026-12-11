@@ -38,7 +38,7 @@ runs:
       run: |
         set -euo pipefail
         version="$(make --no-print-directory required-shellcheck-version)"
-        if [ -z "$version" ]; then
+        if [[ -z "$version" ]]; then
           echo "the Makefile declares no SHELLCHECK_VERSION to install" >&2
           exit 1
         fi
@@ -100,7 +100,7 @@ runs:
       run: |
         set -euo pipefail
         version="$(make --no-print-directory required-uv-version)"
-        if [ -z "$version" ]; then
+        if [[ -z "$version" ]]; then
           echo "the Makefile declares no UV_VERSION to install" >&2
           exit 1
         fi

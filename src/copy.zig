@@ -26,7 +26,13 @@ pub fn memmoveWords(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[
     return copyWords(dest, src, len, if (@intFromPtr(d) <= @intFromPtr(s)) .forward else .backward);
 }
 
-fn copyWords(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize, direction: enum { forward, backward }) ?[*]u8 {
+// Neither pointer is `noalias` here, though `memcpyWords` promises it: this
+// helper is also `memmoveWords`'s, whose ranges may overlap, and a `noalias`
+// promise on an overlapping call licenses the compiler to move a lane's load
+// after an earlier lane's store -- the reordering that corrupts a backward
+// overlap. The non-overlapping promise stays on `memcpyWords` alone, where
+// the C contract makes it true.
+fn copyWords(dest: ?[*]u8, src: ?[*]const u8, len: usize, direction: enum { forward, backward }) ?[*]u8 {
     @setRuntimeSafety(false);
     if (len == 0) return dest;
     const d = dest.?;
@@ -51,12 +57,16 @@ fn copyWords(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize, direct
         return dest;
     }
     var at: usize = 0;
-    while (at + 4 * word <= len) : (at += 4 * word) {
+    // `len - at` rather than `at + 4 * word <= len`: `at <= len` is the
+    // loop invariant, so the subtraction cannot underflow, where the
+    // addition would wrap (in Release) for a `len` within one block of
+    // `maxInt(usize)` and admit a block the destination has no room for.
+    while (len - at >= 4 * word) : (at += 4 * word) {
         inline for (0..4) |lane| {
             @as(*align(1) u64, @ptrCast(d + at + lane * word)).* = @as(*align(1) const u64, @ptrCast(s + at + lane * word)).*;
         }
     }
-    while (at + word <= len) : (at += word) {
+    while (len - at >= word) : (at += word) {
         @as(*align(1) u64, @ptrCast(d + at)).* = @as(*align(1) const u64, @ptrCast(s + at)).*;
     }
     while (at < len) : (at += 1) d[at] = s[at];
@@ -105,12 +115,52 @@ test "memmoveWords copies overlapping ranges in both directions" {
             const got2 = memmoveWords(buf2[gap..].ptr, buf2[0..].ptr, len);
             try std.testing.expectEqual(@as(?[*]u8, buf2[gap..].ptr), got2);
             try std.testing.expectEqualSlices(u8, src[0..len], buf2[gap..][0..len]);
+            // Bytes outside the destination range survive: a backward copy
+            // that ran one lane too far would still prefix-match above.
+            try std.testing.expectEqualSlices(u8, src[0..gap], buf2[0..gap]);
+            try std.testing.expectEqualSlices(u8, src[gap + len ..], buf2[gap + len ..]);
         }
     }
 }
 
 test "memmoveWords with a zero length accepts null pointers, as the C contract does" {
     try std.testing.expectEqual(@as(?[*]u8, null), memmoveWords(null, null, 0));
+}
+
+test "memmoveWords copies disjoint ranges in both directions" {
+    // The overlapping test above never moves a range wholly clear of the
+    // other: there a wrong direction choice still copies the right bytes by
+    // accident of overlap ordering, while a disjoint move exposes it, and
+    // the bytes outside the destination range must survive untouched.
+    var src: [128]u8 = undefined;
+    for (&src, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
+    for (0..word + 1) |dest_offset| {
+        for (0..word + 1) |src_offset| {
+            for (0..40) |len| {
+                var dest: [128]u8 = @splat(0xaa);
+                const got = memmoveWords(dest[dest_offset..].ptr, src[src_offset..].ptr, len);
+                try std.testing.expectEqual(@as(?[*]u8, dest[dest_offset..].ptr), got);
+                try std.testing.expectEqualSlices(u8, src[src_offset..][0..len], dest[dest_offset..][0..len]);
+                for (dest[0..dest_offset]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+                for (dest[dest_offset + len ..]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+            }
+        }
+    }
+    // A destination ahead of the source inside one buffer, clear of it.
+    for ([_]struct { dest_at: usize, src_at: usize }{
+        .{ .dest_at = 64, .src_at = 0 },
+        .{ .dest_at = 9, .src_at = 0 },
+        .{ .dest_at = 0, .src_at = 9 },
+        .{ .dest_at = 100, .src_at = 0 },
+    }) |pair| {
+        for (0..28) |len| {
+            var buf: [128]u8 = @splat(0xaa);
+            @memcpy(buf[pair.src_at..][0..len], src[0..len]);
+            const got = memmoveWords(buf[pair.dest_at..].ptr, buf[pair.src_at..].ptr, len);
+            try std.testing.expectEqual(@as(?[*]u8, buf[pair.dest_at..].ptr), got);
+            try std.testing.expectEqualSlices(u8, src[0..len], buf[pair.dest_at..][0..len]);
+        }
+    }
 }
 
 test "memmoveWords with a zero length accepts a null source, as the C contract does" {

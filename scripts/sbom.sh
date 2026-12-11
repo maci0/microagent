@@ -83,7 +83,7 @@ for path in "$dist"/microagent-v*; do
 	# there, and a document that changes each time it is regenerated describes
 	# nothing.
 	case "$name" in
-	*.sha256 | *.tmp | *.spdx.json) continue ;;
+	*.sha256 | *.spdx.json | *.spdx.json.tmp.*) continue ;;
 	esac
 	test -f "$path" || continue
 	# A name outside this set is a path a JSON string would have to escape, and
@@ -108,9 +108,61 @@ test -n "$assets" || {
 # because: assets is a space-separated list and each name is one word
 # shellcheck disable=SC2086
 assets="$(printf '%s\n' $assets | sort)"
-first="$(printf '%s\n' "$assets" | head -n 1)"
+# The first sorted name, cut off the sorted list in-process rather than by
+# piping the list through `head` for its first line alone.
+first="${assets%%"
+"*}"
 tag="${first#microagent-}"
 tag="${tag%%-*}"
+# The tag names the document and the version below, so it has to be the
+# spelling a release carries (vX.Y.Z, the check-release form) and the asset
+# has to carry something after it: an asset named microagent-vfoo-<target>, or
+# a bare microagent-v0.2.0 with no target or LICENSE after the tag, read as
+# tag vfoo / v0.2.0 here and wrote an inventory for a release no tag named --
+# version foo in the first case, a document describing a file that is no
+# published asset in the second. `make release-assets` writes only
+# microagent-<tag>-<target> and microagent-<tag>-LICENSE, and check-release
+# refuses a TAG that does not name build.zig.zon's version, so neither shape
+# is a release this tree publishes. Refuse them here rather than naming the
+# document after them, the way ZIG_VERSION above is refused a spelling no
+# scanner can read.
+case "$tag" in
+v*[!0-9.]* | v | *..* | *.)
+	echo "'$first' does not name a versioned asset (microagent-vX.Y.Z-<target>), so the inventory would be named for a release no tag carries" >&2
+	exit 1
+	;;
+esac
+case "$tag" in
+v[0-9]*)
+	;;
+*)
+	echo "'$first' does not name a versioned asset (microagent-vX.Y.Z-<target>), so the inventory would be named for a release no tag carries" >&2
+	exit 1
+	;;
+esac
+case "$first" in
+"microagent-$tag" | "microagent-$tag-")
+	echo "'$first' carries no asset after its tag, so there is no published file for the inventory to describe" >&2
+	exit 1
+	;;
+esac
+# One release, one tag: the document is named and versioned from the first
+# asset alone, so a dist/ holding two tags (a hand-run `make sbom` over last
+# release's leftovers beside this one's) wrote one release's document around
+# the other release's files, digests included, and every reader took it for
+# the tag on its name. `make release-assets` empties dist/, so a tag never
+# produces this; refuse the mixture rather than describing both releases as
+# either one.
+# because: assets is a space-separated list and each name is one word
+# shellcheck disable=SC2086
+for name in $assets; do
+	other="${name#microagent-}"
+	other="${other%%-*}"
+	test "$other" = "$tag" || {
+		echo "$name is not a $tag asset, so this dist/ holds more than one release and one inventory cannot describe both" >&2
+		exit 1
+	}
+done
 # build.zig.zon carries no v and a tag does, so the version the package and
 # the download location name is the tag's second field. The file itself is
 # named after the tag, because the name a release publishes is the one the
@@ -130,17 +182,23 @@ test -n "$copyright" || { echo "LICENSE names no copyright line, so the inventor
 # relicensing is a line added to the list below and nothing else to find.
 license_named="$(sed -n '1{s/[[:space:]]*[Ll]icen[cs]e[[:space:]]*$//;p;}' LICENSE)"
 license=
-# Case folded with the locale's own ranges on both sides, so a LICENSE whose
-# first line reads "mit" or "Mit" is the identifier the list spells rather than
-# a release that stops on a spelling.
-license_folded="$(printf '%s' "$license_named" | tr '[:upper:]' '[:lower:]')"
-for identifier in MIT Apache-2.0 ISC BSD-2-Clause BSD-3-Clause MPL-2.0 Unlicense Zlib CC0-1.0; do
-	folded="$(printf '%s' "$identifier" | tr '[:upper:]' '[:lower:]')"
-	if [ "$license_folded" = "$folded" ]; then
-		license="$identifier"
-		break
-	fi
-done
+# Case folded with the locale's own ranges, so a LICENSE whose first line
+# reads "mit" or "Mit" is the identifier the list spells rather than a
+# release that stops on a spelling. The folded spellings are the constants
+# themselves lowercased, matched directly: the previous form spawned a
+# `tr` per identifier to fold nine known strings, one process start each,
+# to compare against the one folded value.
+case "$(printf '%s' "$license_named" | tr '[:upper:]' '[:lower:]')" in
+mit) license=MIT ;;
+apache-2.0) license=Apache-2.0 ;;
+isc) license=ISC ;;
+bsd-2-clause) license=BSD-2-Clause ;;
+bsd-3-clause) license=BSD-3-Clause ;;
+mpl-2.0) license=MPL-2.0 ;;
+unlicense) license=Unlicense ;;
+zlib) license=Zlib ;;
+cc0-1.0) license=CC0-1.0 ;;
+esac
 test -n "$license" || {
 	echo "LICENSE names '$license_named', which is no SPDX identifier this script writes" >&2
 	exit 1
@@ -164,6 +222,21 @@ case "${SOURCE_DATE_EPOCH:-}" in
 		exit 1
 		;;
 esac
+# A timestamp past a signed 64-bit count is refused here rather than handed
+# to a conversion below: it is outside every one this host offers, and
+# several `date` implementations wrap or clamp it instead of failing, so
+# the document would carry a creation time nobody named. The bound is
+# compared on the spelling, leading zeros aside -- the conversion reads
+# them away -- so no length of padding reaches the arithmetic:
+# 9223372036854775807 is the largest count either form can be handed.
+epoch_digits="${SOURCE_DATE_EPOCH#"${SOURCE_DATE_EPOCH%%[!0]*}"}"
+# because: equal-length digit strings compare lexically exactly as they compare numerically, and POSIX test has no string-greater form shellcheck admits
+# shellcheck disable=SC2071,SC3012
+if [ "${#epoch_digits}" -gt 19 ] || { [ "${#epoch_digits}" -eq 19 ] && [ "$epoch_digits" '>' "9223372036854775807" ]; }; then
+	echo "SOURCE_DATE_EPOCH is '$SOURCE_DATE_EPOCH', which is not a Unix timestamp this inventory can carry: it is past the largest count a date conversion can be handed, so the document would name a creation time nobody set" >&2
+	exit 1
+fi
+
 if created="$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
 	:
 elif created="$(date -u -r "$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
@@ -201,10 +274,24 @@ pins_listed="$(
 )"
 pins="$(printf '%s\n' "$pins_listed" | sort -u -t'|' -k1,1)"
 test -n "$pins" || { echo "no manifest names a package, so the inventory would claim the tree pins nothing" >&2; exit 1; }
-# The count is taken here rather than in the closing report, where a pipeline
-# inside a command substitution hides whether either half of it failed.
-pin_count="$(printf '%s\n' "$pins" | wc -l)"
-pin_count="${pin_count#"${pin_count%%[![:space:]]*}"}"
+# A pin is written into the inventory verbatim as a package name, a version
+# and an SPDXID, so a pin outside the name set the manifests are read with
+# (a quote in a version, say) would be written as an escape no scanner reads
+# back, or as invalid JSON beside the assets it describes. Refused here,
+# before the document block opens its output: the manifests uv writes carry
+# none, and one that does is a manifest this inventory cannot carry.
+# The count is the loop's own tally: taken here, before the document block
+# opens its output, rather than by rereading $pins through a `wc` pipeline
+# in the closing report -- a second pass over the pins and two more process
+# starts to recount what this loop already walked.
+pin_count=0
+while IFS='|' read -r pin _; do
+	case "${pin%%==*}" in *[!A-Za-z0-9._-]*) echo "${pin%%==*} is not a package name this inventory can carry verbatim" >&2; exit 1 ;; esac
+	case "${pin#*==}" in *[!A-Za-z0-9._-]* | '') echo "${pin#*==} is not a version this inventory can carry verbatim for ${pin%%==*}" >&2; exit 1 ;; esac
+	pin_count=$((pin_count + 1))
+done <<EOF
+$pins
+EOF
 
 # The digest of one file, through the command the sidecars beside these assets
 # were written with. SHA256_CMD is that command, which the Makefile resolved
@@ -268,6 +355,18 @@ test -n "$verification_code" || {
 }
 
 out="$dist/microagent-$tag.spdx.json"
+# The staging name is per-invocation, not the fixed "$out.tmp": two concurrent
+# `make sbom` runs over the same dist/ (parallel release jobs, a hand run
+# beside CI) would otherwise open the same staging file, interleave their
+# documents into one corrupt file, and race the rename -- the loser renames
+# (or fails to stat) a name the winner already took, publishing the winner's
+# bytes under its own name or failing after writing them. mktemp beside the
+# destination keeps the rename on one filesystem, and the trap removes the
+# staging file on every exit path the rename did not consume. The asset loop
+# above skips this shape, so a concurrent run (or one started over a killed
+# run's leftover) does not read the staging file as a published asset.
+staging="$(mktemp "$out.tmp.XXXXXX")"
+trap 'rm -f "$staging"' EXIT
 {
 	printf '{\n'
 	printf '  "spdxVersion": "SPDX-2.3",\n'
@@ -318,6 +417,17 @@ out="$dist/microagent-$tag.spdx.json"
 			*)
 				role="Pinned in $manifest, which records no parent for it, and in no published asset."
 				;;
+		esac
+		# The role quotes the manifest's own `via` words, which are text a
+		# comment in the manifest controls: a quote or a backslash among them
+		# ended the string early and left an inventory that is not JSON, beside
+		# the sidecars `make checksums` writes from the same bytes. Escaped
+		# here rather than refused, because the words are description, not
+		# identity: the pin above is refused a spelling no scanner reads back.
+		# Absent both bytes the sed spawn is a fork that cannot change the
+		# string; only a role carrying one pays it (~90 pins per run).
+		case "$role" in
+		*\\* | *\"*) role="$(printf '%s' "$role" | sed 's/\\/\\\\/g; s/"/\\"/g')" ;;
 		esac
 		printf ',\n'
 		printf '    {\n'
@@ -418,15 +528,16 @@ EOF
 # `make release-assets` stages an asset and `make checksums` stages a sidecar.
 # The block above can stop halfway: an asset whose digest cannot be read exits
 # from inside it, and a redirect into the final name leaves half a document
-# there. Both asset loops above already skip `*.spdx.json` and `*.tmp`, and
-# `make checksums` skips `*.tmp` as well, so a leftover is never sidecarred and
+# there. Both asset loops above already skip `*.spdx.json` and the staging
+# shape `*.spdx.json.tmp.*` below, and `make checksums` skips `*.tmp` as well
 # never hashed into the package, but nothing downstream can tell a truncated
 # document from a complete one: `check-checksums` reads every `dist/microagent-*`
 # back, hashes whatever is there and compares it with the sidecar written from
 # the same truncated bytes, so a release would publish an inventory that is not
 # JSON. A rename is atomic, so the name holds the previous document or the new
 # one and never half of either.
-} > "$out.tmp"
-mv "$out.tmp" "$out"
+} > "$staging"
+mv "$staging" "$out"
+trap - EXIT
 
 echo "wrote $out: $asset_count assets, $pin_count declared pins"

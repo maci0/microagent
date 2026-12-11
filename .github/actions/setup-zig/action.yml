@@ -14,15 +14,19 @@ runs:
       run: |
         set -euo pipefail
         version="$(make --no-print-directory required-zig-version)"
-        if [ -z "$version" ]; then
+        if [[ -z "$version" ]]; then
           echo "build.zig.zon has no .minimum_zig_version to install" >&2
           exit 1
         fi
         echo "version=$version" >> "$GITHUB_OUTPUT"
 
+    # use-cache: false, upstream default true. It restores .zig-cache under its
+    # own prefix keys and saves at job end, racing the two caches below which
+    # restore the same path under keys that carry the sources they hash.
     - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
         version: ${{ steps.zig.outputs.version }}
+        use-cache: false
 
     # A cold runner compiles the toolchain's own cache and std from scratch,
     # which is most of a job's wall clock, and the cross build of every
@@ -71,6 +75,7 @@ runs:
     # content-addressed, so a stale restore costs a recompile rather than a
     # wrong binary; the key is here so the restore is a hit instead.
     - name: restore the project build cache
+      id: cache-local
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .zig-cache
@@ -94,7 +99,29 @@ runs:
     # the entry is written once per runner image and every later push restores
     # it.
     - name: restore the zig global cache
+      id: cache-global
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ${{ runner.temp }}/zig-global
         key: zig-global-${{ runner.os }}-${{ runner.arch }}-${{ steps.zig.outputs.version }}
+
+    # actions/cache prints its own hit line in the step log, and the two
+    # restores above are the only caches this action keeps, so a run that
+    # restores neither is visible there as two misses rather than as a cache
+    # that silently stopped helping. This names the outcome in the step
+    # summary as well, where a reader lands first, and prints it in the log
+    # for anyone reading the raw job log.
+    - name: name the cache outcome
+      if: always()
+      shell: bash
+      run: |
+        set -euo pipefail
+        {
+          echo "### Zig caches"
+          echo ""
+          echo "| cache | exact hit |"
+          echo "| --- | --- |"
+          echo "| project (.zig-cache) | ${{ steps.cache-local.outputs.cache-hit }} |"
+          echo "| global (standard library) | ${{ steps.cache-global.outputs.cache-hit }} |"
+        } >> "$GITHUB_STEP_SUMMARY"
+        echo "zig caches: project cache-hit=${{ steps.cache-local.outputs.cache-hit }}, global cache-hit=${{ steps.cache-global.outputs.cache-hit }}"

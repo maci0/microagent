@@ -68,12 +68,15 @@ prelude="$(printf ': "${%s:=}"\n' $RUNNER_VARS)"
 # The lines every extracted file spends before its first line of body: the
 # shell declaration and the prelude. The report is translated back to the
 # workflow by adding this to the number shellcheck prints, so it has to be the
-# same number the extractor wrote. The prelude is written with a trailing
-# newline of its own: command substitution drops the one `printf` emitted, so
-# without it the last declaration and the first line of body share a line, the
-# file is one line shorter than this count says, and the report names every
-# finding a line past where it is.
-prelude_lines="$(printf '%s\n' "$prelude" | awk 'END { print NR }')"
+# same number the extractor wrote. The prelude holds one line per name in
+# RUNNER_VARS, so its line count is that word count, counted here rather than
+# by spawning a printf and an awk over the text just built. The count must
+# stay this loop, not `set -- $RUNNER_VARS`: `$@` is the workflow list the
+# extractor below is handed.
+prelude_lines=0
+# because: the runner names arrive as one space-separated list and the count is its word count, so the split is the point
+# shellcheck disable=SC2086
+for _ in $RUNNER_VARS; do prelude_lines=$((prelude_lines + 1)); done
 
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT

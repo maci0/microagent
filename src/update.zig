@@ -78,7 +78,21 @@ fn parseVersion(release: []const u8) ?Version {
     var n: usize = 0;
     while (it.next()) |c| {
         if (n == out.triple.len or c.len == 0) return null;
-        out.triple[n] = std.fmt.parseInt(u64, c, 10) catch return null;
+        // Digits only, accumulated with an early cap: `parseInt` also reads
+        // `1_0` as 10 and `+1` as 1, so a tag spelled `v1_0.0.0` ordered as
+        // 10.0.0 and could replace a running 9.0.0 build. A version
+        // component is unsigned decimal digits and nothing else, the same
+        // reading `check-macos-floor.py` and the port check above give a
+        // packed byte. Accumulating past `maxInt(u64)` is refused as the
+        // overflow `parseInt` refused it, before the value can wrap.
+        var value: u64 = 0;
+        for (c) |ch| {
+            if (!std.ascii.isDigit(ch)) return null;
+            const digit: u64 = ch - '0';
+            if (value > (std.math.maxInt(u64) - digit) / 10) return null;
+            value = value * 10 + digit;
+        }
+        out.triple[n] = value;
         n += 1;
     }
     return out;
@@ -88,8 +102,10 @@ fn parseVersion(release: []const u8) ?Version {
 /// own triple. Either side that is not a version is `.eq`, which leaves the
 /// caller on `sameRelease`.
 fn compareVersions(running: []const u8, tag: []const u8) std.math.Order {
-    const a = parseVersion(running) orelse return .eq;
-    const b = parseVersion(tag) orelse return .eq;
+    return compareParsed(parseVersion(running) orelse return .eq, parseVersion(tag) orelse return .eq);
+}
+
+fn compareParsed(a: Version, b: Version) std.math.Order {
     for (a.triple, b.triple) |an, bn| {
         if (an != bn) return if (an < bn) .lt else .gt;
     }
@@ -131,7 +147,19 @@ fn trustedGithubUrl(url: []const u8) bool {
     if (std.mem.findScalar(u8, host, ':')) |colon| {
         const port = host[colon + 1 ..];
         if (port.len == 0) return false;
-        for (port) |c| if (!std.ascii.isDigit(c)) return false;
+        // A port is a 16-bit field: digits alone admit 65536 and
+        // 99999999999999999999, which no TCP port can hold. Accumulate with
+        // an early cap (the same shape `check-macos-floor.py` uses for a
+        // packed version byte) so an unbounded digit string is refused
+        // without ever overflowing, and 0 -- never a connectable port --
+        // is refused with it.
+        var value: u32 = 0;
+        for (port) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+            value = value * 10 + (c - '0');
+            if (value > 65535) return false;
+        }
+        if (value == 0) return false;
         host = host[0..colon];
     }
     return hostTrusted(host);
@@ -362,15 +390,25 @@ const fetch_timeout_bytes_per_s: u64 = 2 * 1024 * 1024;
 
 /// The deadline one download of at most `limit` bytes is given.
 fn fetchTimeoutMs(limit: usize) u64 {
-    // Saturating, because a `limit` the caller sets is a size and the product
-    // below is in milliseconds of it: a `usize` near its own top times 1000
-    // does not fit a `u64`, and the wrap lands the other side of the floor
-    // below and gives a 512 MB body a thirty-second deadline. Every `limit` in
-    // this file today is a constant no larger than `max_asset_bytes`, so the
-    // saturating add is a promise rather than a behavior, and the promise is
-    // what keeps it one when the next caller passes a size it read off the
-    // wire.
-    const for_the_body = (@as(u64, @intCast(limit)) *| std.time.ms_per_s) / fetch_timeout_bytes_per_s;
+    // Divide before multiplying, because the product is the overflow: a
+    // `usize` near its own top times 1000 does not fit a `u64`, and the
+    // saturating multiply the product used to get saturates at `maxInt(u64)`,
+    // whose quotient is still the largest deadline -- but only just, and by
+    // accident of the rate: had the saturating product been divided by
+    // anything larger than it, a huge `limit` would have wrapped the other
+    // side of the floor below and been handed a thirty-second deadline.
+    // Splitting the limit into whole rate-seconds and a remainder makes the
+    // largest deadline exact arithmetic rather than a saturation: the first
+    // term is at most `maxInt(u64) / rate` seconds of milliseconds, and the
+    // second is a remainder under the rate times 1000, which fits because
+    // the rate is 2 MiB. Every `limit` in this file today is a constant no
+    // larger than `max_asset_bytes`, so this is a promise rather than a
+    // behavior, and the promise is what keeps it one when the next caller
+    // passes a size it read off the wire.
+    const limit64: u64 = @intCast(limit);
+    const whole_s = limit64 / fetch_timeout_bytes_per_s;
+    const rest_bytes = limit64 % fetch_timeout_bytes_per_s;
+    const for_the_body = whole_s *| std.time.ms_per_s +| (rest_bytes * std.time.ms_per_s) / fetch_timeout_bytes_per_s;
     return @max(fetch_timeout_floor_ms, for_the_body);
 }
 
@@ -584,6 +622,25 @@ fn exchange(
 /// copy it spends is the one the bad deploy already proved broken.
 const prev_binary_suffix = ".prev";
 
+/// Two `microagent update` processes installing to the same binary race on
+/// more than the rename: each first deletes `<target>.prev` and links the
+/// current binary in its place, then renames its download over `target`
+/// through its own random temp. The renames are atomic, so `target` is never
+/// torn, but the pair is not: the later rename can land an older download
+/// over a newer one, and the `.prev` the loser linked (or the winner then
+/// deletes) leaves the rollback naming a binary two releases back rather
+/// than the one the installed bytes superseded. No ordering of the two
+/// processes' steps makes that pair come out right, so the
+/// resolve-to-rename section runs under an exclusive advisory lock on a file
+/// beside the executable's name, taken before the symlink is resolved and
+/// held until the rename and its directory flush are done. Advisory only: a writer that never takes it can still rename, but
+/// every installer of this tool takes it, which is the race here. A crashed
+/// holder loses the lock with its file descriptor, so a later update is
+/// never wedged by a stale lock file; the file itself is left in place,
+/// since unlinking a lock file another process may already hold open would
+/// let a third process lock a fresh inode past it.
+const install_lock_suffix = ".update-lock";
+
 /// Links the file at `target` to `<target>.prev` beside it, replacing any copy
 /// an earlier install kept, and syncs the directory so the name is durable.
 /// A hard link where the filesystem allows it (no bytes copied, same inode);
@@ -617,20 +674,51 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
         return;
     }
     {
-        const bytes = dir.readFileAlloc(io, target, std.heap.page_allocator, .limited(max_asset_bytes)) catch |err| {
+        // Streamed through a fixed buffer rather than read whole: the file
+        // is up to max_asset_bytes, and holding it all to write it back out
+        // is a second full copy of the binary in memory for a fallback the
+        // hard link above already avoids on filesystems that allow it. Positional
+        // reads at explicit offsets keep the count honest: a short read is
+        // bytes copied so far, and one past the cap refuses the copy exactly
+        // where readFileAlloc refused the read.
+        var src = dir.openFile(io, target, .{}) catch |err| {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;
         };
-        defer std.heap.page_allocator.free(bytes);
+        defer src.close(io);
         var af = dir.createFileAtomic(io, prev, .{ .replace = true, .make_path = false, .permissions = exec_mode }) catch |err| {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;
         };
         defer af.deinit(io);
-        af.file.writeStreamingAll(io, bytes) catch |err| {
-            say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
-            return;
-        };
+        var copied: usize = 0;
+        var chunk: [64 * 1024]u8 = undefined;
+        stream_prev: while (true) {
+            const want = @min(chunk.len, max_asset_bytes -| copied);
+            if (want == 0) {
+                // At the cap the next read is the probe: EOF there is a file
+                // of exactly the cap, which the old readFileAlloc accepted,
+                // and one byte is StreamTooLong.
+                const probe = src.readPositionalAll(io, chunk[0..1], copied) catch |err| {
+                    say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+                    return;
+                };
+                if (probe == 0) break :stream_prev;
+                say(io, "microagent update: the previous binary could not be kept beside {s} (StreamTooLong); no rollback copy", .{target});
+                return;
+            }
+            const n = src.readPositionalAll(io, chunk[0..want], copied) catch |err| {
+                say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+                return;
+            };
+            if (n == 0) break :stream_prev;
+            af.file.writeStreamingAll(io, chunk[0..n]) catch |err| {
+                say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+                return;
+            };
+            copied += n;
+            if (n < want) break :stream_prev;
+        }
         af.file.sync(io) catch |err| {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;
@@ -654,6 +742,16 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
 fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(exe) orelse ".", .{});
     defer dir.close(io);
+    // The lock is taken on the executable's own name, before the symlink is
+    // resolved, so the resolve below runs under it: named by the resolved
+    // target, a link swapped while an installer waited would leave it
+    // holding the old target's lock and installing over a file the
+    // executable no longer names, its `.prev` beside the wrong binary.
+    var lock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const lock_path = try std.mem.print(&lock_buf, "{s}{s}", .{ std.fs.path.basename(exe), install_lock_suffix });
+    var install_lock = try dir.createFile(io, lock_path, .{ .read = true, .truncate = false, .lock = .exclusive });
+    defer install_lock.close(io);
+
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
@@ -795,7 +893,7 @@ pub fn run(
                     return fail(io, "could not write the version", .{});
                 };
             } else {
-                if (!net.writeOutBestEffort(io, tool_name ++ " " ++ version ++ "\n"))
+                if (!net.writeOutBestEffort(io, clispec.version_line))
                     return fail(io, "could not write the version", .{});
             }
             return 0;
@@ -833,13 +931,19 @@ pub fn run(
     if (!trustedGithubUrl(rel.page)) return fail(io, "refusing to install unverified binary", .{});
 
     const tag = quoteUntrusted(arena, rel.tag);
-    const order = compareVersions(version, rel.tag);
+    // Parse each side once and compare the results: the run used to re-parse
+    // the tag (and the running version) here after `compareVersions` had
+    // already parsed both, so the same strings were split and parsed three
+    // times to answer three questions that two parses answer.
+    const running_parsed = parseVersion(version);
+    const tag_parsed = parseVersion(rel.tag);
+    const order: std.math.Order = if (running_parsed) |a| (if (tag_parsed) |b| compareParsed(a, b) else .eq) else .eq;
     const current = sameRelease(version, rel.tag);
     // A tag that is not a version triple cannot be ordered against the running
     // build, so the message above says so and nothing is installed from it: an
     // unversioned asset published under such a tag is not a release, and a run
     // that replaced the binary with it said the running build was older.
-    const tag_is_version = parseVersion(rel.tag) != null;
+    const tag_is_version = tag_parsed != null;
     // `compareVersions` reads a missing component as 0, so `0.1` and `v0.1.0`
     // are the same release spelled two ways and a build suffix a tag does not
     // carry compares equal to the triple. Installing over either would download
@@ -847,7 +951,7 @@ pub fn run(
     // It is separate from `current` because that one compares the two names
     // themselves, and a name `parseVersion` cannot read reaches `.eq` without
     // anything to say about the release but that it could not be compared.
-    const same_version = order == .eq and parseVersion(version) != null and parseVersion(rel.tag) != null;
+    const same_version = order == .eq and running_parsed != null and tag_is_version;
     switch (order) {
         .eq => if (current or same_version)
             say(io, "{s} {s} is current (latest release: {s})", .{ tool_name, version, tag })
@@ -977,6 +1081,8 @@ test "update: only a github host is fetched from, however the url spells it" {
     try std.testing.expect(trustedGithubUrl("https://codeload.github.com/x"));
     try std.testing.expect(trustedGithubUrl("https://github.com:443/maci0/microagent"));
     try std.testing.expect(trustedGithubUrl("https://api.github.com:8443/x"));
+    try std.testing.expect(trustedGithubUrl("https://github.com:65535/x"));
+    try std.testing.expect(trustedGithubUrl("https://github.com:0443/x"));
 
     // The bare githubusercontent.com is not trusted, only its subdomains.
     for ([_][]const u8{
@@ -1000,6 +1106,10 @@ test "update: only a github host is fetched from, however the url spells it" {
         "https://",
         "https:///maci0/microagent",
         "https://github.com:/x",
+        "https://github.com:0/x",
+        "https://github.com:0000/x",
+        "https://github.com:65536/x",
+        "https://github.com:99999999999999999999/x",
         "https://github.com:443abc/x",
         "https://github.com:443@evil.com/x",
         "https://user@github.com/x",
@@ -1183,7 +1293,20 @@ fn fuzzTrustedUrl(_: void, smith: *std.testing.Smith) !void {
     const slash = std.mem.findScalar(u8, rest, '/') orelse rest.len;
     const authority = rest[0..slash];
     var host = authority;
-    if (std.mem.findScalar(u8, host, ':')) |colon| host = host[0..colon];
+    if (std.mem.findScalar(u8, host, ':')) |colon| {
+        // A trusted url's port, when it spells one, is a connectable TCP
+        // port: 1..=65535, read with the same early cap the check uses so
+        // a mutation cannot overflow the oracle either.
+        const port = host[colon + 1 ..];
+        var value: u32 = 0;
+        for (port) |c| {
+            if (!std.ascii.isDigit(c)) return error.TestUnexpectedResult;
+            value = value * 10 + (c - '0');
+            if (value > 65535) return error.TestUnexpectedResult;
+        }
+        try std.testing.expect(value != 0);
+        host = host[0..colon];
+    }
     if (!githubHostByLabels(host)) {
         std.debug.print("\ntrusted a url whose host is '{s}': {s}\n", .{ host, url });
         return error.TestUnexpectedResult;
@@ -1372,6 +1495,13 @@ test "update: a build ahead of the latest release is not downgraded" {
     try std.testing.expectEqual(std.math.Order.eq, compareVersions("0.2.0", "nightly"));
     try std.testing.expectEqual(std.math.Order.eq, compareVersions("0.2.0", "v0.1.x"));
     try std.testing.expectEqual(std.math.Order.eq, compareVersions("0.2.0", "v1.2.3.4"));
+    // An underscore or a sign is not a digit: `v1_0.0.0` is not 10.0.0, so
+    // it carries no order against a running 9.0.0 either, and a component
+    // past `u64` is still refused rather than wrapping onto a small one.
+    try std.testing.expectEqual(std.math.Order.eq, compareVersions("9.0.0", "v1_0.0.0"));
+    try std.testing.expectEqual(std.math.Order.eq, compareVersions("0.2.0", "v18446744073709551616.0.0"));
+    try std.testing.expect(parseVersion("v1_0.0.0") == null);
+    try std.testing.expect(parseVersion("v18446744073709551615.0.0") != null);
 }
 
 // The spellings a GitHub tag really carries, plus the ones that are not a
@@ -1748,6 +1878,16 @@ test "update: a download's deadline is its floor until the body needs more" {
     // Monotone in the cap, so a bigger download is never given less time than
     // a smaller one.
     try std.testing.expect(fetchTimeoutMs(2 * max_asset_bytes) >= fetchTimeoutMs(max_asset_bytes));
+    // Exact at the top of the range, not saturated onto it: the deadline for
+    // the largest `usize` limit is whole rate-seconds converted in
+    // milliseconds plus the remainder's share, and a deadline computed
+    // through a saturating product would land on `maxInt(u64) / rate * 1000`
+    // for two different huge limits instead of ordering them.
+    const top = std.math.maxInt(usize);
+    try std.testing.expect(fetchTimeoutMs(top) > fetchTimeoutMs(top / 2));
+    try std.testing.expect(fetchTimeoutMs(top) > fetchTimeoutMs(max_asset_bytes));
+    // Forty rate-seconds of body buy exactly forty seconds of deadline.
+    try std.testing.expectEqual(@as(u64, 40_000), fetchTimeoutMs(@intCast(40 * fetch_timeout_bytes_per_s)));
 }
 
 // The sentence a status is read with. Three statuses carry one and the rest
@@ -2023,6 +2163,81 @@ test "update: replacing the binary twice leaves the one install" {
     const n = try tmp.dir.readLink(io, "microagent", &link_buf);
     try std.testing.expectEqualStrings("real_bin", link_buf[0..n]);
     try expectFile(tmp.dir, "real_bin", "new-content");
+}
+
+// The lock `replaceBinary` holds from the resolve through the rename is
+// what serializes two installers: without it, keep-prev, keep-prev, rename,
+// rename interleavings delete the first installer's `.prev` link before
+// either rename lands, leaving the installed binary's rollback two releases
+// back. A non-blocking exclusive attempt is refused while one is held.
+test "update: a second installer is refused the install lock while one is held" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var held = try tmp.dir.createFile(io, "microagent" ++ install_lock_suffix, .{ .read = true, .truncate = false, .lock = .exclusive });
+    defer held.close(io);
+
+    var blocked = try tmp.dir.createFile(io, "microagent" ++ install_lock_suffix, .{ .read = true, .truncate = false, .lock_nonblocking = true });
+    defer blocked.close(io);
+    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+}
+
+// Resolving before the lock is taken splits installers across lock files: a
+// link swapped while an installer waits for the lock leaves it holding the
+// old target's lock and landing its verified bytes (and its `.prev`) on a
+// file the executable no longer names. The resolve has to happen under the
+// lock, taken on the executable's own name, so a waiter re-reads the link
+// once it holds the lock and installs where the link then points.
+test "update: an installer blocked on the lock re-resolves the symlink once it holds it" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try tmpFile(tmp, "microagent");
+    defer std.testing.allocator.free(exe);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_bin", .data = "old-real" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other_bin", .data = "old-other" });
+    try tmp.dir.symLink(io, "real_bin", "microagent", .{});
+
+    // The install lock a first installer would hold, on the executable's name.
+    var held = try tmp.dir.createFile(io, "microagent" ++ install_lock_suffix, .{ .read = true, .truncate = false, .lock = .exclusive });
+
+    const Install = struct {
+        fn run(task_io: std.Io, task_exe: []const u8, task_bytes: []const u8, done: *std.atomic.Value(bool)) void {
+            replaceBinary(task_io, task_exe, task_bytes) catch {};
+            done.store(true, .release);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    var future = io.async(Install.run, .{ io, exe, @as([]const u8, "new-bytes"), &done });
+    defer _ = future.cancel(io);
+
+    // While the lock is held the installer must not have resolved or landed
+    // anything: given half a second, an installer that resolved first would
+    // already be done, over `real_bin`.
+    try net.durationMs(500).sleep(io);
+    try std.testing.expect(!done.load(.acquire));
+
+    // The link is repointed while the installer waits, then the lock frees.
+    try tmp.dir.deleteFile(io, "microagent");
+    try tmp.dir.symLink(io, "other_bin", "microagent", .{});
+    held.close(io);
+
+    // Join, do not poll: `future.await` blocks until `run` returns, and `run`
+    // stores `done` before returning, so the flag read after the join is the
+    // synchronizing read the poll loop only approximated with sleeps — a load
+    // under load could spin past the old 5s bound on a merely slow installer
+    // and fail a correct run, and a 25ms poll quantum could also read `done`
+    // before `run` had finished publishing anything after the store.
+    _ = future.await(io);
+    try std.testing.expect(done.load(.acquire));
+
+    try expectFile(tmp.dir, "other_bin", "new-bytes");
+    try expectFile(tmp.dir, "other_bin.prev", "old-other");
+    try expectFile(tmp.dir, "real_bin", "old-real");
 }
 
 const asset_fixture = "{\"name\":\"" ++ asset_base ++

@@ -27,13 +27,41 @@ trap 'rm -f "$tmp"' EXIT
 
 # One pass over every file, and one finding per line, so a file with three
 # problems is reported three times rather than stopping at the first. A fence
-# is a line whose first non-space characters are three backticks; the state it
-# toggles is what tells a code block from prose, and a hard tab inside a shell
-# transcript is content the author chose while one in a paragraph is a tab stop
-# nobody asked for.
+# is a line whose first non-space characters, after at most three leading
+# spaces, are three or more backticks or tildes -- CommonMark's indent, so a
+# ``` line indented four spaces is an indented code block's content rather
+# than a fence, and reading it as one invented an unclosed fence over the
+# rest of a file that had none; it opens a block only a run of the same character at least as long
+# closes, so a ``` line inside a ```` block is content, not a second toggle
+# that would leave the file looking closed while the renderer still shows
+# code, and a ~~~ block hides its tabs the way a ``` block does. The state it
+# tells a code block from prose, and a hard tab inside a shell transcript is
+# content the author chose while one in a paragraph is a tab stop nobody
+# asked for.
 awk '
   function say(what) { printf "%s:%d: %s\n", FILENAME, FNR, what }
-  function unbalanced(name) { printf "%s: an odd number of ``` lines, so the last fence is never closed and the rest of the file renders as code\n", name }
+  function unbalanced(name) { printf "%s: a fence that is never closed, so the rest of the file renders as code\n", name }
+  function fence_run(line,   s, n) {
+    s = fence_sub(line)
+    n = 0
+    while (substr(s, n + 1, 1) == substr(s, 1, 1)) n++
+    return n
+  }
+  # The line past a fence indent, or empty when the indent is past what a
+  # fence may carry, so a four-space indented code block fence line is
+  # content, not a fence.
+  function fence_sub(line,   s, n) {
+    s = line
+    n = 0
+    while (substr(s, 1, 1) == " " && n < 4) { s = substr(s, 2); n++ }
+    if (n == 4) return ""
+    return s
+  }
+  function linesub(line,   s) {
+    s = line
+    sub(/^[[:space:]]*/, "", s)
+    return s
+  }
   # The fence state belongs to one file. Left to run from the file before, an
   # unclosed fence in one file is cancelled by the first fence in the next, and
   # a tree where two files each have one passes with both of them unbalanced:
@@ -43,16 +71,27 @@ awk '
   FNR == 1 { if (NR > 1 && infence) unbalanced(name); name = FILENAME; infence = 0; blanks = 0 }
   {
     if (/\r$/) say("a CRLF line ending; .gitattributes writes LF, and git hands a script one that dies on set -u")
-    is_fence = $0 ~ /^[[:space:]]*```/
-    if (is_fence) {
-      infence = !infence
-      blanks = 0
+    stripped = fence_sub($0)
+    is_fence = 0
+    if (substr(stripped, 1, 3) == "```" || substr(stripped, 1, 3) == "~~~") {
+      if (infence) {
+        # Only a run of the fence character alone closes: a closing fence
+        # carries no info string in CommonMark, so a ```rust line inside the
+        # block is content. Closing on it read the rest of the block as
+        # prose and the real closing line as a new opening, so everything
+        # after it went unchecked inside a fence the gate thought was open.
+        if (substr(stripped, 1, 1) == fence_char && fence_run(stripped) == length(stripped) && fence_run(stripped) >= fence_n) { infence = 0; is_fence = 1 }
+      } else {
+        fence_char = substr(stripped, 1, 1); fence_n = fence_run(stripped); infence = 1; is_fence = 1
+      }
     }
+    if (is_fence) blanks = 0
     if (!infence || is_fence) {
       if ($0 ~ /[ \t]+$/) say("trailing whitespace; it is invisible in the rendered page and rewrites the line in every diff")
       if (index($0, "\t") > 0) say("a hard tab outside a code fence; use spaces, which is what the rest of the file is")
     }
     if (is_fence) next
+    if (infence) next
     if ($0 ~ /^[[:space:]]*$/) {
       blanks++
       if (blanks > 1) say("two blank lines in a row; one is a paragraph break, two is a paragraph and a half")

@@ -280,7 +280,7 @@ fn writeAction(io: Io, action: Action) bool {
                 break :blk stdoutFailed(io);
             };
             break :blk true;
-        } else writeText(io, "microagent " ++ version ++ "\n"),
+        } else writeText(io, clispec.version_line),
         .run => true,
     };
 }
@@ -1084,15 +1084,10 @@ fn defuseFences(arena: std.mem.Allocator, text: []const u8, marked: *usize) ![]c
 
 fn readAgentsFile(io: Io, arena: std.mem.Allocator, dir: std.Io.Dir, path: []const u8, named: bool) ?[]const u8 {
     if (path.len == 0) return null;
-    if (dir.statFile(io, path, .{})) |stat| {
-        if (stat.kind != .file) {
-            reportAgentsUnreadable(io, arena, path, error.NotFile);
-            return null;
-        }
-    } else |err| {
-        if (named or err != error.FileNotFound) reportAgentsUnreadable(io, arena, path, err);
-        return null;
-    }
+    // One open, then the kind from the opened handle: a statFile first
+    // named the same path again for the same answer, so a startup with
+    // several instruction files paid two lookups (and a TOCTOU window)
+    // per file where one open plus its fstat pays for both.
     var file = dir.openFile(io, path, .{}) catch |err| {
         // A named file that is not there is the operator's own spelling of a
         // setting that did nothing, and the run says so. The default name is
@@ -1102,6 +1097,15 @@ fn readAgentsFile(io: Io, arena: std.mem.Allocator, dir: std.Io.Dir, path: []con
         return null;
     };
     defer file.close(io);
+    if (file.stat(io)) |stat| {
+        if (stat.kind != .file) {
+            reportAgentsUnreadable(io, arena, path, error.NotFile);
+            return null;
+        }
+    } else |err| {
+        reportAgentsUnreadable(io, arena, path, err);
+        return null;
+    }
     // One byte past the cap is what says the file is longer than the run
     // follows: the read stops there, so a repository cannot hand the prompt a
     // megabyte by naming the file.
@@ -1424,8 +1428,8 @@ const help_text =
     \\                         line is an error envelope with the same exit
     \\                         status. The API key is never printed
     \\  -h, --help             this text ("help" as the only argument too)
-    \\  -V, --version          version. With -o json, one document of name and
-    \\                         version
+    \\  -V, --version          version and build mode. With -o json, one
+    \\                         document of name, version and build mode
     \\
     \\every long flag taking a value also takes --flag=value. A flag wins over the environment
     \\variable for the same option, and wins over one the run could not use:
@@ -1991,8 +1995,12 @@ fn temperature(buf: []u8, from: []const u8, value: []const u8, out: *?f64) ?[]co
     // `-0` reaches here: it is in range, and it is also a spelling of zero no
     // provider has to read as the greedy decode the range promises. Stored as
     // positive zero, it is written `0`, and the two spellings of the one value
-    // cannot diverge on the wire.
-    out.* = n + 0;
+    // cannot diverge on the wire. A subnormal reaches here too (`1e-320`):
+    // in range and nearer zero than any temperature a provider distinguishes,
+    // `[d]` would spell it as a 322-digit decimal a JSON reader parses back
+    // to a different value, so the same collapse to zero keeps the wire
+    // spelling the value the range check accepted.
+    out.* = if (n < std.math.floatMin(f64)) min_temperature else n + 0;
     return null;
 }
 
@@ -4039,7 +4047,11 @@ const Budget = struct {
     /// when the budget covers it.
     fn canAffordWait(self: Budget, io: Io, want_ms: u64) bool {
         const left = self.remainingMs(io) orelse return true;
-        return want_ms < left;
+        // `<=`, not `<`: a wait exactly filling what is left is covered, and
+        // `<` refused it, ending a run whose budget the wait would have
+        // exactly spent. The sub-millisecond remainder `remainingMs`
+        // truncates is the only slack either way.
+        return want_ms <= left;
     }
 
     /// The same budget with `seconds` more to run. The final push is the one
@@ -4128,6 +4140,25 @@ fn spendAlarmDue(spent: u64, cap: ?u64) bool {
 /// announced.
 fn spendAlarmThreshold(limit: u64) u64 {
     return @intCast((@as(u128, limit) * spend_alarm_percent) / 100);
+}
+
+/// Ratio of `window` tokens, floored, on a widened integer product. The
+/// float cast truncated the exact product's last token whenever it landed
+/// a fraction below a whole number (100 at 0.29 read 28.999… and answered
+/// 28; 200000 at 0.29 answered 57999). Scaling by 10^15 and truncating the
+/// scaled float lost the same token the other way for ratios whose nearest
+/// f64 sits a fraction below the decimal spelled in config (10000 at
+/// 0.0021 answered 20, not 21): the scaled product landed just under a
+/// whole scaled unit and `@intFromFloat` dropped it. Rounding the scaled
+/// product to nearest recovers the spelled decimal, whose error is far
+/// below one scaled unit, and the widened integer product then floors
+/// exactly. A ratio past the range is clamped; `NaN` clamps to 0 through
+/// `@max`.
+fn compactionTrigger(window: u32, ratio: f64) u32 {
+    const scaled_scale: u64 = 1_000_000_000_000_000;
+    const clamped = @min(@max(ratio, 0), 1);
+    const ratio_scaled: u64 = @intFromFloat(@round(clamped * @as(f64, @floatFromInt(scaled_scale))));
+    return @intCast((@as(u128, window) * ratio_scaled) / scaled_scale);
 }
 
 /// Why a run stopped at its spend ceiling, in the words the operator reads, and
@@ -4527,29 +4558,42 @@ const CallHistory = struct {
     /// next turn's first call look new: a run that only writes has nothing to
     /// loop on, and the count is not raised against a turn that was never
     /// compared with anything.
-    fn record(self: *CallHistory, calls: []const chat_mod.ToolCall) !void {
+    ///
+    /// `repeatable` aligns with `calls`: the judgement `repeatedTurn` already
+    /// made for this turn (see there). A shorter slice, or an empty one from a
+    /// caller that made no judgement, leaves the tail to be judged here, so a
+    /// slice past the stream's call cap is still entered exactly. Re-deriving
+    /// the whole turn here parsed an `ast` call's arguments a second time for
+    /// every recorded call.
+    fn record(self: *CallHistory, calls: []const chat_mod.ToolCall, repeatable: []const bool) !void {
         var it = self.set.keyIterator();
         while (it.next()) |key| self.arena.free(key.*);
         self.set.clearRetainingCapacity();
-        for (calls) |call| {
-            if (!isRepeatable(call.name, call.args.items)) continue;
+        for (calls, 0..) |call, i| {
+            if (!(if (i < repeatable.len) repeatable[i] else isRepeatable(call.name, call.args.items))) continue;
             const key = try callKey(self.arena, call.name, call.args.items);
             errdefer self.arena.free(key);
             try self.set.put(self.arena, key, {});
         }
     }
 
-    /// Whether this turn carried a call the last one did not, which is the only
-    /// thing that separates progress from a loop.
+    /// Whether this turn carried a repeatable call the last one did not, which
+    /// is the only thing that separates progress from a loop. `repeatable`
+    /// aligns with `calls` and is the judgement the caller already made for
+    /// this turn (see `repeatedTurn`): re-deriving it here parsed an `ast`
+    /// call's arguments again for every lookup the turn needed.
     ///
     /// The key it looks for is built in the history's own arena and handed
     /// back, so a lookup the run makes on every turn of a thousand does not
     /// leave a turn's worth of keys behind on the run's heap. One is enough:
     /// the call names and the arguments are the call's own bytes, so the key is
     /// the same on every turn and the one built first is reused.
-    fn madeProgress(self: *CallHistory, calls: []const chat_mod.ToolCall) bool {
-        for (calls) |call| {
-            if (!isRepeatable(call.name, call.args.items)) continue;
+    fn madeProgress(self: *CallHistory, calls: []const chat_mod.ToolCall, repeatable: []const bool) bool {
+        for (calls, 0..) |call, i| {
+            // Past the caller's judgement buffer (past the stream's call cap)
+            // the judgement is made here, so a longer slice is still answered
+            // exactly; within it, the caller's judgement is reused verbatim.
+            if (!(if (i < repeatable.len) repeatable[i] else isRepeatable(call.name, call.args.items))) continue;
             const key = callKey(self.arena, call.name, call.args.items) catch continue;
             defer self.arena.free(key);
             if (!self.set.contains(key)) return true;
@@ -4585,25 +4629,35 @@ fn isRepeatable(call_name: []const u8, args: []const u8) bool {
 /// raising it: there is no evidence a run that only writes is stuck, and
 /// `stuck_repeat_turns` rounds of nothing would otherwise stop every run that
 /// makes its changes in one turn, which is most of them.
-fn repeatedTurn(calls: []const chat_mod.ToolCall, history: *CallHistory, rounds: *usize) bool {
-    if (hasRepeatableCall(calls)) {
-        if (history.madeProgress(calls)) {
+fn repeatableJudgements(calls: []const chat_mod.ToolCall, buf: *[stream_mod.max_tool_calls]bool) []const bool {
+    // One judgement per call for the whole turn, on the caller's stack: at
+    // most `max_tool_calls` calls reach the loop detector, so the buffer is
+    // fixed-size and the turn spends no allocation. Beyond the cap a longer
+    // slice is judged by its readers here, per call, and still exactly.
+    const n = @min(calls.len, buf.len);
+    for (calls[0..n], 0..) |call, i| buf[i] = isRepeatable(call.name, call.args.items);
+    return buf[0..n];
+}
+
+fn repeatedTurn(calls: []const chat_mod.ToolCall, history: *CallHistory, rounds: *usize, repeatable: []const bool) bool {
+    var n_repeatable: usize = 0;
+    for (repeatable) |rep| if (rep) {
+        n_repeatable += 1;
+    };
+    // Past the judgement buffer (past the stream's call cap) the judgement is
+    // made once here for the count, and by `madeProgress` per lookup below;
+    // within it, `repeatable` is that judgement and nothing is re-derived.
+    for (calls[repeatable.len..]) |call| if (isRepeatable(call.name, call.args.items)) {
+        n_repeatable += 1;
+    };
+    if (n_repeatable != 0) {
+        if (history.madeProgress(calls, repeatable)) {
             rounds.* = 0;
         } else {
             rounds.* += 1;
         }
     }
     return rounds.* >= stuck_repeat_turns;
-}
-
-/// Whether any of this turn's calls is one the repeat count can judge. A turn
-/// of nothing but writes, or of names this program refused, has nothing to
-/// compare and must not be counted.
-fn hasRepeatableCall(calls: []const chat_mod.ToolCall) bool {
-    for (calls) |call| {
-        if (isRepeatable(call.name, call.args.items)) return true;
-    }
-    return false;
 }
 
 /// Provider usage is a baseline for messages that stay byte-identical. Estimate
@@ -4657,7 +4711,7 @@ fn runTurn(
     if (opts.context_window) |window| {
         const margin = @min(window / 100, 16_384);
         const reserved = @min(request_opts.max_tokens, window / 2);
-        const trigger: u32 = @intFromFloat(@as(f64, @floatFromInt(window)) * opts.compaction_ratio);
+        const trigger: u32 = compactionTrigger(window, opts.compaction_ratio);
         const input_budget = @min(trigger, window - reserved - margin);
         const estimate = context.estimate(framing_bytes, msgs.items.len);
         if (estimate > input_budget and hasToolHistory(msgs.items)) {
@@ -4761,8 +4815,15 @@ fn runTurn(
         // than the ones before it. A run that is about to be stopped has no
         // next turn, so recording after the check would only ever be the path
         // that returns `.wants_tools`.
-        const stuck = repeatedTurn(result.calls.items, history, rounds);
-        history.record(result.calls.items) catch |err| switch (err) {
+        // One `isRepeatable` judgement per call serves both the check and
+        // the recording below: an `ast` call's arguments are parsed once for
+        // the turn, not once per reader. The buffer is on the stack and
+        // fixed-size, as in `repeatableJudgements`; a slice past the stream's
+        // call cap is judged per call by each reader, still exactly.
+        var judgement_buf: [stream_mod.max_tool_calls]bool = undefined;
+        const judgement = repeatableJudgements(result.calls.items, &judgement_buf);
+        const stuck = repeatedTurn(result.calls.items, history, rounds, judgement);
+        history.record(result.calls.items, judgement) catch |err| switch (err) {
             // The history is a diagnostic: a run that cannot afford the
             // bookkeeping still runs, and loses only the loop bound.
             error.OutOfMemory => net.note(io, arena, "microagent: the turn's tool calls could not be recorded for loop detection (OutOfMemory); a stuck run will stop at the turn ceiling instead\n", .{}),
@@ -5911,6 +5972,9 @@ fn streamChatOnce(
     var scanned: usize = 0;
     var done = false;
     var unparsable: usize = 0;
+    // Sampled once for the stream: stdout does not change kind mid-turn,
+    // and every chunk flush used to pay an isatty syscall to relearn it.
+    const stdout_tty = opts.acp_sink == null and (std.Io.File.stdout().isTty(io) catch false);
     while (!done and !result.dropped) {
         // A client that cancelled the prompt must not wait for the whole
         // billable completion. The check sits beside the budget check for the
@@ -5979,7 +6043,7 @@ fn streamChatOnce(
         // nothing waits on it that would not have waited on the next read
         // anyway, and the run's last flush holds the same tail back.
         const held = chat_mod.partialTailLen(out_buf.items);
-        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - held, shown_url);
+        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - held, shown_url, stdout_tty);
     }
 
     if (unparsable > 0)
@@ -5988,11 +6052,11 @@ fn streamChatOnce(
     // Discard every call from the incomplete turn. `dropped` preserves exact
     // cap answers and UTF-8 cuts just below the cap.
     if (result.dropped) {
-        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - chat_mod.partialTailLen(out_buf.items), shown_url);
+        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - chat_mod.partialTailLen(out_buf.items), shown_url, stdout_tty);
         out_buf.clearRetainingCapacity();
         if (result.content.items.len != 0) {
             try out_buf.append(gpa, '\n');
-            try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len, shown_url);
+            try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len, shown_url, stdout_tty);
         }
         net.note(io, arena, "microagent: the completion stream from {s} passed the {d} byte ceiling for one turn with {d} tool call(s); the turn is discarded, its calls are not dispatched, and what is on stdout is a prefix of the answer\n", .{
             shown_url, stream_mod.max_response_bytes, calls.items.len,
@@ -6054,7 +6118,7 @@ fn streamChatOnce(
             // The same terminal rule as `writeOutPrefix`: the tail of an
             // answer is model text too, and it reaches the operator's screen
             // by this flush rather than by the streaming writes.
-            const shown = if (std.Io.File.stdout().isTty(itself.io) catch false)
+            const shown = if (itself.stdout_tty)
                 chat_mod.terminalSafeAnswer(itself.arena, bytes) catch bytes
             else
                 bytes;
@@ -6063,8 +6127,9 @@ fn streamChatOnce(
         io: Io,
         arena: std.mem.Allocator,
         sink: ?*acp_mod.Sink,
+        stdout_tty: bool,
     };
-    var emit: Emit = .{ .io = io, .arena = arena, .sink = opts.acp_sink };
+    var emit: Emit = .{ .io = io, .arena = arena, .sink = opts.acp_sink, .stdout_tty = stdout_tty };
     flushAnswer(arena, &out_buf, result.content.items.len > 0, &emit) catch |err| {
         net.note(io, arena, "microagent: the text streamed from {s} could not be written to stdout ({s}); the rest of this run's output is not on it either, and the run fails rather than finishing with a partial answer\n", .{ shown_url, @errorName(err) });
         return err;
@@ -6211,6 +6276,7 @@ fn writeOutPrefix(
     out_buf: *std.ArrayList(u8),
     len: usize,
     shown_url: []const u8,
+    stdout_tty: bool,
 ) !void {
     if (len == 0) return;
     if (sink) |s| {
@@ -6221,7 +6287,10 @@ fn writeOutPrefix(
         // back) that streams an ESC hyperlink or CSI sequence must not act
         // on the operator's terminal. Piped stdout keeps the bytes exactly,
         // so a caller parsing the answer sees what the model sent.
-        const shown = if (std.Io.File.stdout().isTty(io) catch false)
+        // `stdout_tty` is sampled once per stream by the caller: this runs
+        // per read chunk, and an isatty syscall per chunk is work the
+        // stream's own lifetime makes redundant.
+        const shown = if (stdout_tty)
             chat_mod.terminalSafeAnswer(arena, out_buf.items[0..len]) catch out_buf.items[0..len]
         else
             out_buf.items[0..len];
@@ -6486,7 +6555,7 @@ fn finishTurn(
             result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = outcome_ms }) catch |err| noteRecordDropped(io, arena, err, &record_dropped_said);
             noteToolOutcome(io, arena, call.name, outcome, outcome_ms);
             if (telemetry) |t| t.toolCall(span_started, call.name, if (outcome == .failed) "tool_error" else null);
-            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (chat_mod.resultFailed(answer)) .failed else .completed, answer);
+            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (outcome == .failed) .failed else .completed, answer);
             break :blk answer;
         };
         // A tool result is capped at `max_tool_output`, so the message holding
@@ -7437,6 +7506,22 @@ test "a run stops at the spend ceiling, and announces itself before it does" {
     try std.testing.expect(spendAlarmDue(99, 124));
 }
 
+test "the compaction trigger is the exact product, floored" {
+    try std.testing.expectEqual(@as(u32, 29), compactionTrigger(100, 0.29));
+    try std.testing.expectEqual(@as(u32, 58_000), compactionTrigger(200_000, 0.29));
+    try std.testing.expectEqual(@as(u32, 57), compactionTrigger(100, 0.57));
+    try std.testing.expectEqual(@as(u32, 58), compactionTrigger(100, 0.58));
+    try std.testing.expectEqual(@as(u32, 102_400), compactionTrigger(128_000, 0.80));
+    try std.testing.expectEqual(@as(u32, 8820), compactionTrigger(9000, 0.98));
+    try std.testing.expectEqual(@as(u32, 3_400_000), compactionTrigger(4_000_000, 0.85));
+    // A ratio whose nearest f64 scaled by 10^15 lands just under a whole
+    // scaled unit (0.0021 * 10^15 truncates to one less): truncating the
+    // scaled product answered 20 here, rounding answers the spelled 21.
+    try std.testing.expectEqual(@as(u32, 21), compactionTrigger(10_000, 0.0021));
+    try std.testing.expectEqual(@as(u32, 210), compactionTrigger(100_000, 0.0021));
+    try std.testing.expectEqual(@as(u32, 0), compactionTrigger(100, std.math.nan(f64)));
+}
+
 /// One tool call for a test to judge, built the way a stream builds it: the id
 /// and the name are duplicated into the arena and the arguments are appended as
 /// they arrive, a fragment at a time, because that is the shape
@@ -7459,28 +7544,31 @@ test "a model that asks the same tool call over and over is stopped before the t
     var history = CallHistory.init(std.testing.allocator);
     defer history.deinit();
     var rounds: usize = 0;
+    var judgement_buf: [stream_mod.max_tool_calls]bool = undefined;
 
     var calls = [_]chat_mod.ToolCall{try newCall(arena, "call_0", "read", "{\"path\":\"src/main.zig\"}")};
 
     // The first turn has nothing to be judged against -- the set is empty, so
     // every call in it is new -- and it is recorded. A run is allowed one look
-    // before the bound means anything.
-    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds));
-    try history.record(&calls);
+    // before the bound means anything. One judgement serves the check and
+    // the recording, as it does in `runTurn`.
+    const judgement = repeatableJudgements(&calls, &judgement_buf);
+    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds, judgement));
+    try history.record(&calls, judgement);
 
     // The next three are the same question, and a round or two of that is not
     // a stuck model: a run that re-reads a file it has just written, or reruns
     // a test it has just run, is doing what it was asked.
-    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds));
-    try history.record(&calls);
-    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds));
-    try history.record(&calls);
+    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds, judgement));
+    try history.record(&calls, judgement);
+    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds, judgement));
+    try history.record(&calls, judgement);
     try std.testing.expectEqual(@as(usize, 2), rounds);
 
     // The third round of it is the bound, and the run stops there rather than
     // at the turn ceiling, which at its default is a thousand billed requests
     // away.
-    try std.testing.expect(repeatedTurn(&calls, &history, &rounds));
+    try std.testing.expect(repeatedTurn(&calls, &history, &rounds, judgement));
     try std.testing.expectEqual(@as(usize, stuck_repeat_turns), rounds);
 
     // A turn that asks for something new clears the count, so a run that loops,
@@ -7488,9 +7576,10 @@ test "a model that asks the same tool call over and over is stopped before the t
     // the strength of a loop it has already come out of.
     rounds = 0;
     var other = [_]chat_mod.ToolCall{try newCall(arena, "call_1", "read", "{\"path\":\"src/chat.zig\"}")};
-    try std.testing.expect(!repeatedTurn(&other, &history, &rounds));
+    const other_judgement = repeatableJudgements(&other, &judgement_buf);
+    try std.testing.expect(!repeatedTurn(&other, &history, &rounds, other_judgement));
     try std.testing.expectEqual(@as(usize, 0), rounds);
-    try history.record(&other);
+    try history.record(&other, other_judgement);
 }
 
 test "the loop detector counts the calls that only look, and leaves the ones that write alone" {
@@ -7500,14 +7589,16 @@ test "the loop detector counts the calls that only look, and leaves the ones tha
     var history = CallHistory.init(std.testing.allocator);
     defer history.deinit();
     var rounds: usize = 0;
+    var judgement_buf: [stream_mod.max_tool_calls]bool = undefined;
 
     // A turn of nothing but writes has nothing to compare, so it must not be
     // counted as a round: a model that makes its whole change in one turn is
     // working, and three such turns is most runs.
     var write = [_]chat_mod.ToolCall{try newCall(arena, "w0", "write", "{\"path\":\"a\",\"content\":\"b\"}")};
     for (0..stuck_repeat_turns + 3) |_| {
-        try std.testing.expect(!repeatedTurn(&write, &history, &rounds));
-        try history.record(&write);
+        const judgement = repeatableJudgements(&write, &judgement_buf);
+        try std.testing.expect(!repeatedTurn(&write, &history, &rounds, judgement));
+        try history.record(&write, judgement);
     }
     try std.testing.expectEqual(@as(usize, 0), rounds);
 
@@ -7516,8 +7607,9 @@ test "the loop detector counts the calls that only look, and leaves the ones tha
     // repeating.
     var refused = [_]chat_mod.ToolCall{try newCall(arena, "x0", "deploy", "{}")};
     for (0..stuck_repeat_turns + 3) |_| {
-        try std.testing.expect(!repeatedTurn(&refused, &history, &rounds));
-        try history.record(&refused);
+        const judgement = repeatableJudgements(&refused, &judgement_buf);
+        try std.testing.expect(!repeatedTurn(&refused, &history, &rounds, judgement));
+        try history.record(&refused, judgement);
     }
     try std.testing.expectEqual(@as(usize, 0), rounds);
 
@@ -7526,8 +7618,9 @@ test "the loop detector counts the calls that only look, and leaves the ones tha
     // than the model asking for the same answer again.
     var rewrite = [_]chat_mod.ToolCall{try newCall(arena, "a0", "ast", "{\"lang\":\"rust\",\"pattern\":\"$A == $A\",\"rewrite\":\"$B\",\"path\":\"src/main.zig\"}")};
     for (0..stuck_repeat_turns + 3) |_| {
-        try std.testing.expect(!repeatedTurn(&rewrite, &history, &rounds));
-        try history.record(&rewrite);
+        const judgement = repeatableJudgements(&rewrite, &judgement_buf);
+        try std.testing.expect(!repeatedTurn(&rewrite, &history, &rounds, judgement));
+        try history.record(&rewrite, judgement);
     }
     try std.testing.expectEqual(@as(usize, 0), rounds);
 
@@ -7535,10 +7628,14 @@ test "the loop detector counts the calls that only look, and leaves the ones tha
     // third round of it is the bound.
     var search = [_]chat_mod.ToolCall{try newCall(arena, "a1", "ast", "{\"lang\":\"rust\",\"pattern\":\"$A == $A\",\"path\":\"src/main.zig\"}")};
     for (0..stuck_repeat_turns) |_| {
-        try std.testing.expect(!repeatedTurn(&search, &history, &rounds));
-        try history.record(&search);
+        const judgement = repeatableJudgements(&search, &judgement_buf);
+        try std.testing.expect(!repeatedTurn(&search, &history, &rounds, judgement));
+        try history.record(&search, judgement);
     }
-    try std.testing.expect(repeatedTurn(&search, &history, &rounds));
+    {
+        const judgement = repeatableJudgements(&search, &judgement_buf);
+        try std.testing.expect(repeatedTurn(&search, &history, &rounds, judgement));
+    }
 }
 
 test "two calls are the same call only when the name and the arguments both match" {
@@ -7565,18 +7662,18 @@ test "two calls are the same call only when the name and the arguments both matc
     // The same arguments under a different tool are a different question.
     var third = [_]chat_mod.ToolCall{try newCall(arena, "c2", "read", "{}")};
     var fourth = [_]chat_mod.ToolCall{try newCall(arena, "c3", "search", "{}")};
-    try history.record(&third);
-    try std.testing.expect(history.madeProgress(&fourth));
+    try history.record(&third, &.{});
+    try std.testing.expect(history.madeProgress(&fourth, &.{true}));
 
     // Identical name and identical arguments is the same call.
-    try history.record(&third);
-    try std.testing.expect(!history.madeProgress(&third));
+    try history.record(&third, &.{});
+    try std.testing.expect(!history.madeProgress(&third, &.{true}));
 
     // One argument different is a different call: a `read` of another path is
     // the model asking something new, and a loop detector that called it the
     // same question would stop every run that walks a file one edit at a time.
     var fifth = [_]chat_mod.ToolCall{try newCall(arena, "c4", "read", "{\"path\":\"b\"}")};
-    try std.testing.expect(history.madeProgress(&fifth));
+    try std.testing.expect(history.madeProgress(&fifth, &.{true}));
 }
 
 test "the spend ceiling is set from a flag or its variable, and the run trace names it" {
@@ -9112,6 +9209,11 @@ test "a temperature is a number in range, or a message naming both" {
     try std.testing.expect(temperature(&buf, "--temperature", "-0", &out) == null);
     try std.testing.expectEqual(@as(?f64, 0), out);
     try std.testing.expect(!std.math.signbit(out.?));
+    // A subnormal is in range but below every temperature a provider
+    // distinguishes, and `[d]` spells `1e-320` as 322 digits: stored as the
+    // zero it collapses to, the wire carries the value that was accepted.
+    try std.testing.expect(temperature(&buf, "--temperature", "1e-320", &out) == null);
+    try std.testing.expectEqual(@as(?f64, 0), out);
 
     // The two a provider would answer 400 for, and `nan`, which no comparison
     // is true of and so fails the same range check the out-of-range values do.
@@ -9401,8 +9503,9 @@ test "a turn that outgrows the retained size gives the memory back" {
 // second billable refusal the header was there to prevent. So the decision is
 // the budget's.
 //
-// The two ends only, because std.testing.io's clock does not advance and a
-// deadline between them is arithmetic that needs a real one.
+// The ends, and the exact fit between them, because std.testing.io's clock
+// does not advance: a deadline built off one reading is still that reading
+// when the wait is asked of it, so the fit is exact arithmetic.
 test "a wait the budget cannot cover is not taken" {
     // No budget: every wait is affordable, which is the behaviour for a run
     // nobody put a ceiling on. This is the two-minute ask and the run's own
@@ -9410,6 +9513,15 @@ test "a wait the budget cannot cover is not taken" {
     const unbounded: Budget = .{};
     try std.testing.expect(unbounded.canAffordWait(std.testing.io, net.max_retry_after_ms));
     try std.testing.expect(unbounded.canAffordWait(std.testing.io, net.retryBackoffMs(2, max_backoff_ms)));
+
+    // Exactly covered: a wait filling what is left is affordable, where `<`
+    // refused it and ended a run the wait would have exactly spent. The
+    // second reading is taken after the deadline is built, so what is left
+    // is the truncated remainder the first check reads back.
+    const exact: Budget = .of(Io.Timestamp.now(std.testing.io, budget_clock).nanoseconds, 5);
+    const left_ms = exact.remainingMs(std.testing.io).?;
+    try std.testing.expect(exact.canAffordWait(std.testing.io, left_ms));
+    try std.testing.expect(!exact.canAffordWait(std.testing.io, left_ms + 1));
 
     // Spent: nothing is affordable, not even a millisecond, so no attempt is
     // made and the run ends with the reason already on stderr.
@@ -11297,7 +11409,11 @@ const max_man_page_bytes: usize = 256 * 1024;
 // compile -- Zig resolves lazily -- so the graph, not the build, is what has
 // to refuse one. Every sibling `@import` in `src/*.zig` (excluding the two
 // modules outside the graph, `copy` and the `clispec_check` executable) must
-// be an edge the map lists, and `main` must import every module in the map.
+// be an edge the map lists, `main` must import every module in the map, and
+// the `test` block that references every module must reference each one:
+// following the import proves the file is reached, not that a filtered run
+// collects its tests, so a module added to the map without a reference
+// there runs nowhere filtered while the unfiltered suite stays green.
 test "the import graph is a DAG with no edge from a module to one above it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -11360,6 +11476,41 @@ test "the import graph is a DAG with no edge from a module to one above it" {
                 defer gpa.free(needle);
                 if (std.mem.indexOf(u8, text, needle) == null) {
                     std.debug.print("\nmain.zig does not import {s}.zig, which the layer map lists under it\n", .{r.name});
+                    return error.TestUnexpectedResult;
+                }
+                // The test collection block references each module by its
+                // const name, except `chat` (reached through every module
+                // above it) and `main` itself. The const names are not the
+                // stems: `net` is `net`, `clispec` is `clispec`, the rest
+                // carry `_mod`. A missing reference leaves that module's
+                // tests uncollected in a filtered run.
+                // The const name each stem is imported as in src/main.zig.
+                const table = [_]struct { stem: []const u8, ref: []const u8 }{
+                    .{ .stem = "acp", .ref = "acp_mod" },
+                    .{ .stem = "chat", .ref = "chat_mod" },
+                    .{ .stem = "clispec", .ref = "clispec" },
+                    .{ .stem = "config", .ref = "config_mod" },
+                    .{ .stem = "conversation", .ref = "conversation_mod" },
+                    .{ .stem = "mcp", .ref = "mcp_mod" },
+                    .{ .stem = "net", .ref = "net" },
+                    .{ .stem = "sandbox", .ref = "sandbox_mod" },
+                    .{ .stem = "session", .ref = "session_mod" },
+                    .{ .stem = "setup", .ref = "setup_mod" },
+                    .{ .stem = "skill", .ref = "skill_mod" },
+                    .{ .stem = "stream", .ref = "stream_mod" },
+                    .{ .stem = "tool", .ref = "tool_mod" },
+                    .{ .stem = "update", .ref = "update_mod" },
+                };
+                const ref_name: []const u8 = for (table) |row2| {
+                    if (std.mem.eql(u8, row2.stem, r.name)) break row2.ref;
+                } else {
+                    std.debug.print("\n{s}: a module in the layer map with no const name in the test collection table; name its import in src/main.zig here\n", .{r.name});
+                    return error.TestUnexpectedResult;
+                };
+                const ref = try std.mem.concat(gpa, u8, &.{ "_ = ", ref_name, ";" });
+                defer gpa.free(ref);
+                if (std.mem.indexOf(u8, text, ref) == null) {
+                    std.debug.print("\nmain.zig does not reference {s} in its test collection block, so a filtered run collects no tests from {s}.zig; add `_ = {s};` there\n", .{ ref_name, r.name, ref_name });
                     return error.TestUnexpectedResult;
                 }
             }
@@ -11834,6 +11985,50 @@ test "cstrlen agrees with std.mem.len at every alignment and length" {
     try std.testing.expectEqual(@as(usize, tricky.len), cstrlen(&tricky));
 }
 
+test "cstrlen agrees with std.mem.len on every byte value before the terminator" {
+    // The word-at-a-time scan decides a whole word with one subtraction, so
+    // the byte before the terminator can borrow into it: a 0x01 there makes
+    // the scan's borrow land on the terminator lane, and a variant that
+    // read the borrow back as a zero one lane early would return one short
+    // here and nowhere in a scan of 'a's. The cases above hold no 0x01
+    // before the terminator at any alignment but the offset the word
+    // containing the terminator happens to start at. So: every byte value
+    // in that lane, at every alignment, against the scalar `std.mem.len`.
+    // A fault planted in the lane arithmetic (a borrow read one lane
+    // early) has to fail this test; it was checked to.
+    const gpa = std.testing.allocator;
+    for (0..word_bytes) |offset| {
+        for (0..word_bytes) |len| {
+            // Two words past the start, so the terminator can sit in the
+            // second word of the scan with a full word behind it.
+            const cap = offset + 2 * word_bytes + len + 1;
+            const buf = try gpa.alloc(u8, cap);
+            defer gpa.free(buf);
+            var value: usize = 1;
+            while (value < 256) : (value += 1) {
+                @memset(buf, @intCast(value));
+                buf[offset + len] = 0;
+                // The bytes after the terminator in its word are the same
+                // value again: the scan must not read past the terminator
+                // into them and report a later lane either.
+                const s: [*:0]const u8 = @ptrCast(buf.ptr + offset);
+                try std.testing.expectEqual(len, cstrlen(s));
+                try std.testing.expectEqual(std.mem.len(s), cstrlen(s));
+            }
+            // Every value, then, and a second lane carrying a different
+            // value after the terminator: a scan that skipped the
+            // terminator lane entirely would run on into this fill and
+            // report a longer length.
+            @memset(buf, 0xff);
+            buf[offset] = 0x01;
+            if (len > 0) buf[offset + len - 1] = 0x01;
+            buf[offset + len] = 0;
+            const short: [*:0]const u8 = @ptrCast(buf.ptr + offset);
+            try std.testing.expectEqual(len, cstrlen(short));
+        }
+    }
+}
+
 test "the working directory is quoted data in the system prompt" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -12030,6 +12225,12 @@ const AcpSession = struct {
     msgs: std.ArrayList(u8) = .empty,
     context: ContextEstimate = .{},
     log: ?session_mod.Session = null,
+    /// The request prefix for this session's current opts, built once in
+    /// the session arena and reused by every later prompt. Null until the
+    /// first prompt; cleared when set_config_option changes the model,
+    /// which is the one opts field a client can change between prompts
+    /// that the prefix spells. Freed with the session arena.
+    cached_prefix: ?[]const u8 = null,
 };
 
 /// One completed `session/new` or `session/prompt` request and the result
@@ -12615,6 +12816,22 @@ fn acpSessionParams(conn: *AcpConn, request: acp_mod.Request) ?AcpSessionParams 
     return .{ .params = params, .sid = sid };
 }
 
+/// The session a session method names, with its params, or null after
+/// answering `Invalid params` or the unknown-session error. Five methods
+/// open with that lookup and the same two answers, so it is read once here;
+/// `session/close` and `session/delete` keep `acpSessionParams` alone,
+/// because ending a session this connection never held is no error there.
+const AcpNamedSession = struct { params: std.json.Value, session: *AcpSession };
+
+fn acpNamedSession(conn: *AcpConn, request: acp_mod.Request) ?AcpNamedSession {
+    const named = acpSessionParams(conn, request) orelse return null;
+    const session = conn.sessions.get(named.sid) orelse {
+        acpUnknownSession(conn, request.id, named.sid);
+        return null;
+    };
+    return .{ .params = named.params, .session = session };
+}
+
 /// Frames read from stdin, handed to the protocol loop. A dedicated reader
 /// thread is what lets `session/cancel` arrive while a prompt is running: the
 /// main thread is inside the provider request, so it cannot be the one
@@ -12637,8 +12854,28 @@ const AcpMailbox = struct {
     cancel_mutex: Io.Mutex = .init,
     active: ?*std.atomic.Value(bool) = null,
     active_id: ?[]const u8 = null,
+    /// A cancel that arrived before its prompt installed `active`, with the
+    /// session it named. The id is not optional: `pending_cancel` alone
+    /// would let a cancel for session A, queued behind a prompt for A that
+    /// then never ran, cancel the next prompt for B. It slices the reader
+    /// thread's frame arena, which the reader resets per frame, so it is
+    /// duplicated under `cancel_mutex` in `noteCancel` -- the slice never outlives
+    /// the frame it was parsed from.
     pending_cancel: bool = false,
+    pending_cancel_id: ?[]u8 = null,
     prompt_pending: bool = false,
+    /// Owned duplicate of the pending prompt's session id, for the same
+    /// reason `pending_cancel_id` is: the reader's frame arena is reset
+    /// before the frame after the prompt's, so a slice into it would dangle
+    /// by the time a later cancel compared against it.
+    prompt_pending_id: ?[]u8 = null,
+    /// Set by `acpRun` once it has stopped touching the mailbox and is about
+    /// to detach the reader. The reader checks it only as it exits: a
+    /// detached reader that outlives `acpRun` (blocked on stdin) frees the
+    /// heap mailbox itself then, instead of leaving the storage to be
+    /// reused under a live thread. The joined path never sets it and is
+    /// freed by `runAcp` after `join`.
+    owner_gone: std.atomic.Value(bool) = .init(false),
 
     fn push(self: *AcpMailbox, frame: []u8) !void {
         self.mutex.lockUncancelable(self.io);
@@ -12703,22 +12940,46 @@ const AcpMailbox = struct {
         self.active_id = if (flag != null) session_id else null;
     }
 
-    fn takePending(self: *AcpMailbox) bool {
+    fn takePending(self: *AcpMailbox, session_id: []const u8) bool {
         self.cancel_mutex.lockUncancelable(self.io);
         defer self.cancel_mutex.unlock(self.io);
-        const pending = self.pending_cancel;
+        defer self.prompt_pending = false;
+        defer if (self.prompt_pending_id) |id| {
+            self.gpa.free(id);
+            self.prompt_pending_id = null;
+        };
+        const pending = self.pending_cancel and blk: {
+            // A pending cancel with no id stored means the allocation that
+            // would have kept it failed; the prompt that follows it is the
+            // one `prompt_pending` gated, so it still applies. A stored id
+            // must name this prompt's session exactly.
+            if (self.pending_cancel_id) |id| break :blk std.mem.eql(u8, id, session_id);
+            break :blk true;
+        };
+        // Whatever the outcome, this prompt consumed the pending state: a
+        // cancel for another session must not survive to cancel a third.
+        if (self.pending_cancel_id) |id| {
+            self.gpa.free(id);
+            self.pending_cancel_id = null;
+        }
         self.pending_cancel = false;
-        self.prompt_pending = false;
         return pending;
     }
 
     /// The reader sees a prompt request before the main thread has installed
     /// its cancel flag. A cancel that follows it belongs to that prompt; a
     /// cancel sent while the connection is idle does not belong to the next.
-    fn notePrompt(self: *AcpMailbox) void {
+    /// The id is duplicated, not sliced: it names the prompt in a frame the
+    /// reader's arena is reset before it parses the next one, so the slice
+    /// would dangle by the time a following cancel compared against it. On
+    /// OOM the id stays null and `noteCancel` falls back to the pre-id
+    /// behaviour for that prompt.
+    fn notePrompt(self: *AcpMailbox, session_id: []const u8) void {
         self.cancel_mutex.lockUncancelable(self.io);
         defer self.cancel_mutex.unlock(self.io);
         self.prompt_pending = true;
+        if (self.prompt_pending_id) |old| self.gpa.free(old);
+        self.prompt_pending_id = if (session_id.len != 0) self.gpa.dupe(u8, session_id) catch null else null;
     }
 
     /// Called by the reader thread, which may see the notification before the
@@ -12732,6 +12993,16 @@ const AcpMailbox = struct {
                 if (std.mem.eql(u8, id, session_id)) flag.store(true, .release);
             } else flag.store(true, .release);
         } else if (self.prompt_pending) {
+            if (self.prompt_pending_id) |id| {
+                if (!std.mem.eql(u8, id, session_id)) return;
+            }
+            // The cancel names the pending prompt's session; keep that id
+            // (duplicated, because `session_id` slices this frame's arena,
+            // which the reader resets before the prompt runs) so
+            // `takePending` can refuse it if the prompt that starts next
+            // is another session's.
+            if (self.pending_cancel_id) |old| self.gpa.free(old);
+            self.pending_cancel_id = self.gpa.dupe(u8, session_id) catch null;
             self.pending_cancel = true;
         }
     }
@@ -12748,7 +13019,25 @@ const AcpMailbox = struct {
         }
     }
 
+    fn releaseIfDetached(self: *AcpMailbox) void {
+        if (!self.owner_gone.load(.acquire)) return;
+        self.deinit();
+        self.gpa.destroy(self);
+    }
+
     fn deinit(self: *AcpMailbox) void {
+        self.cancel_mutex.lockUncancelable(self.io);
+        if (self.pending_cancel_id) |id| {
+            self.gpa.free(id);
+            self.pending_cancel_id = null;
+        }
+        if (self.prompt_pending_id) |id| {
+            self.gpa.free(id);
+            self.prompt_pending_id = null;
+        }
+        self.pending_cancel = false;
+        self.prompt_pending = false;
+        self.cancel_mutex.unlock(self.io);
         self.mutex.lockUncancelable(self.io);
         self.done.store(true, .release);
         self.condition.broadcast(self.io);
@@ -12792,7 +13081,149 @@ test "the ACP mailbox queue delivers frames in order across the ring wrap" {
     try std.testing.expectEqual(max_acp_queued_frames, i);
 }
 
+test "the ACP mailbox delivers every frame once, in order, across two threads" {
+    // The single-threaded ring test above cannot see a lost wakeup or a
+    // frame delivered twice: the reader thread pushes while the protocol
+    // loop pops, and backpressure makes the producer block on a full queue
+    // exactly while the consumer is between frames. So push from a spawned
+    // thread and pop here, more frames than the queue holds (the producer
+    // must wait for room, not overwrite), and require the sequence back
+    // byte for byte: a frame skipped, duplicated or reordered fails the
+    // comparison at its index. The join is the producer finishing; the
+    // consumer drains what is left only after `finish`, as `runAcp` does
+    // when the reader ends.
+    const gpa = std.testing.allocator;
+    var mailbox: AcpMailbox = .{ .io = std.testing.io, .gpa = gpa };
+    defer mailbox.deinit();
+    const total = max_acp_queued_frames * 2 + 7;
+    const Produce = struct {
+        fn run(mb: *AcpMailbox, count: usize) void {
+            var n: usize = 0;
+            while (n < count) : (n += 1) {
+                const frame = std.fmt.allocPrint(mb.gpa, "f{d}", .{n}) catch return;
+                mb.push(frame) catch {
+                    mb.gpa.free(frame);
+                    return;
+                };
+            }
+            mb.finish();
+        }
+    };
+    const producer = try std.Thread.spawn(.{}, Produce.run, .{ &mailbox, total });
+    defer producer.join();
+    var i: usize = 0;
+    while (mailbox.pop()) |frame| : (i += 1) {
+        defer gpa.free(frame);
+        const want = try std.fmt.allocPrint(gpa, "f{d}", .{i});
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, frame);
+    }
+    try std.testing.expectEqual(total, i);
+}
+
+// A cancel that arrives before its prompt installs its flag is held pending
+// for that prompt -- but only that prompt. A cancel naming session A must
+// not cancel the next prompt for session B when A's prompt never ran to
+// `takePending` (a malformed prompt frame, a session closed in between):
+// the pending flag carries the session id it arrived for, and
+// `takePending` for another session drops it instead of applying it. A
+// cancel for a session other than the pending prompt's is not held at all.
+test "a pending ACP cancel names its session and does not spill to the next prompt" {
+    const gpa = std.testing.allocator;
+    var mailbox: AcpMailbox = .{ .io = std.testing.io, .gpa = gpa };
+    defer mailbox.deinit();
+
+    // Cancel for A arrives while A's prompt is pending: applies to A.
+    mailbox.notePrompt("sess_a");
+    mailbox.noteCancel("sess_a");
+    try std.testing.expect(mailbox.takePending("sess_a"));
+    // Consumed: a second take for the same prompt does not replay it.
+    try std.testing.expect(!mailbox.takePending("sess_a"));
+
+    // Cancel for A arrives while B's prompt is pending: not held for B,
+    // and not held for A either (it named a prompt that was not pending).
+    mailbox.notePrompt("sess_b");
+    mailbox.noteCancel("sess_a");
+    try std.testing.expect(!mailbox.takePending("sess_b"));
+
+    // A's prompt was noted pending but never ran; its cancel is left
+    // pending. B's prompt must not be cancelled by it, and must not leave
+    // it behind for a third prompt.
+    mailbox.notePrompt("sess_a");
+    mailbox.noteCancel("sess_a");
+    mailbox.notePrompt("sess_b");
+    try std.testing.expect(!mailbox.takePending("sess_b"));
+    try std.testing.expect(!mailbox.takePending("sess_a"));
+
+    // A cancel with no prompt pending is not held for the next prompt.
+    mailbox.noteCancel("sess_a");
+    try std.testing.expect(!mailbox.takePending("sess_a"));
+}
+
+// The frame-count cap and the byte cap are two bands on the same queue: a
+// producer filling only the byte band (`queued_bytes` at
+// `max_acp_queue_bytes`) must wait for a pop exactly as one filling the count
+// band does, and every frame must still arrive once, in order. The count
+// tests above never reach the byte band -- their frames are a few bytes and
+// the queue empties each round -- so a `queued_bytes` that never grew, or
+// grew by count instead of by `frame.len`, would pass them while the real
+// reader piled past 64 MB of unread frames. Push from a spawned thread, as
+// the two-thread count test does, so the byte-full wait is exercised while
+// the consumer is between pops. The band is read back only after the join,
+// when the producer cannot refill it, so the accounting is checked without
+// a timing assumption.
+test "the ACP mailbox byte band admits every frame once, in order, across two threads" {
+    const gpa = std.testing.allocator;
+    var mailbox: AcpMailbox = .{ .io = std.testing.io, .gpa = gpa };
+    defer mailbox.deinit();
+    // Frames sized so two fill the byte band with room to spare and the
+    // third cannot fit: the producer's third push blocks until the consumer
+    // pops. Shorter frames would leave the band untested; a frame of the
+    // whole band would not fit beside any other.
+    const frame_bytes = max_acp_queue_bytes / 4 + 1;
+    const total = 4;
+    const Produce = struct {
+        fn run(mb: *AcpMailbox, count: usize, bytes: usize) void {
+            var n: usize = 0;
+            while (n < count) : (n += 1) {
+                const frame = mb.gpa.alloc(u8, bytes) catch return;
+                @memset(frame, @intCast('a' + n));
+                mb.push(frame) catch {
+                    mb.gpa.free(frame);
+                    return;
+                };
+            }
+            mb.finish();
+        }
+    };
+    const producer = try std.Thread.spawn(.{}, Produce.run, .{ &mailbox, total, frame_bytes });
+    defer producer.join();
+    var i: usize = 0;
+    while (mailbox.pop()) |frame| : (i += 1) {
+        defer gpa.free(frame);
+        try std.testing.expectEqual(frame_bytes, frame.len);
+        for (frame) |byte| try std.testing.expectEqual(@as(u8, @intCast('a' + i)), byte);
+    }
+    try std.testing.expectEqual(total, i);
+    // Every popped frame's bytes left the band: a `queued_bytes` decremented
+    // by count instead of by `frame.len` leaves the band short of zero here
+    // and the next batch's pushes wait against a band that is already used.
+    try std.testing.expectEqual(@as(usize, 0), mailbox.queued_bytes);
+    try std.testing.expectEqual(@as(usize, 0), mailbox.queued);
+}
+
 fn acpReaderThread(mailbox: *AcpMailbox) void {
+    // The mailbox is heap-owned (see `runAcp`): on the detached path nobody
+    // joins this thread, so it frees the mailbox itself when its read
+    // returns, instead of leaving storage a returned frame has reused under
+    // a live thread. `owner_gone` is set by `runAcp` before detaching, and
+    // only this thread's own exit reaches `releaseIfDetached` check it; a
+    // joined reader never has it set and is freed by `runAcp` after `join`.
+    defer mailbox.releaseIfDetached();
+    acpReaderThreadInner(mailbox);
+}
+
+fn acpReaderThreadInner(mailbox: *AcpMailbox) void {
     var input_storage: [64 * 1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(mailbox.io, &input_storage);
     var pending: std.ArrayList(u8) = .empty;
@@ -12813,7 +13244,11 @@ fn acpReaderThread(mailbox: *AcpMailbox) void {
         };
         _ = arena.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
         if (acp_mod.parseRequest(arena.allocator(), frame)) |request| {
-            if (std.mem.eql(u8, request.method, "session/prompt")) mailbox.notePrompt();
+            if (std.mem.eql(u8, request.method, "session/prompt")) {
+                var sid: []const u8 = "";
+                if (request.params) |params| sid = acp_mod.stringField(params, "sessionId") catch "";
+                mailbox.notePrompt(sid);
+            }
             // Closing a session cancels its work, exactly as `session/cancel`
             // does. Handling that on the reader thread is what lets a close
             // arrive while the prompt it is closing is still streaming.
@@ -12926,27 +13361,37 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         conn.completed.deinit(gpa);
     }
 
-    var mailbox: AcpMailbox = .{ .io = io, .gpa = gpa };
-    conn.mailbox = &mailbox;
-    const reader = std.Thread.spawn(.{}, acpReaderThread, .{&mailbox}) catch {
+    // The reader thread owns the mailbox for its whole life and may still be
+    // blocked on stdin when this function returns (a cancelled wait, an
+    // error). Stack storage would end under it, so the mailbox is heap-owned:
+    // a finished reader is joined and freed here, an unfinished one is
+    // detached and frees itself when the read finally returns, and no frame
+    // is ever pushed into storage this frame has handed back.
+    const mailbox = gpa.create(AcpMailbox) catch {
+        net.note(io, arena, "microagent: acp: could not start the stdin reader\n", .{});
+        if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not start the ACP stdin reader", "");
+        return 1;
+    };
+    mailbox.* = .{ .io = io, .gpa = gpa };
+    conn.mailbox = mailbox;
+    const reader = std.Thread.spawn(.{}, acpReaderThread, .{mailbox}) catch {
         net.note(io, arena, "microagent: acp: could not start the stdin reader\n", .{});
         if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not start the ACP stdin reader", "");
         mailbox.deinit();
+        gpa.destroy(mailbox);
         return 1;
     };
-    // The reader frees its buffers after `finish`, so a reader that has
-    // returned is joined and then `mailbox` is handed back, which checks for
-    // leaks under it. A reader still blocked on stdin (a cancelled wait, an
-    // error) is left to process exit, and its mailbox with it: it owns the
-    // frame list and may `push` into it after this function returns, so
-    // freeing the list here would hand a live thread memory the allocator has
-    // already taken back. Nothing of it is lost but the frames it queued, and
-    // the process is on its way out either way.
     var reader_finished = false;
     defer if (reader_finished) {
         reader.join();
         mailbox.deinit();
-    } else reader.detach();
+        gpa.destroy(mailbox);
+    } else {
+        // Ownership passes to the reader: it frees the heap mailbox when
+        // its blocked read returns (see `acpReaderThread`).
+        mailbox.owner_gone.store(true, .release);
+        reader.detach();
+    };
     var initialized = false;
     // Completed prompt responses, oldest first, for redelivered frames.
     // Freed with the loop's other per-connection state at return.
@@ -12964,6 +13409,11 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     while (true) {
         const frame = mailbox.pop() orelse {
             reader_finished = mailbox.done.load(.acquire);
+            // A reader left blocked owns the heap mailbox and frees it when
+            // its read returns; stop naming it so no later frame can reach a
+            // mailbox this loop has handed back. The reader never reads
+            // `conn`, so clearing the pointer needs no lock.
+            if (!reader_finished) conn.mailbox = null;
             return 0;
         };
         defer gpa.free(frame);
@@ -13139,13 +13589,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 }
             }
             if (replay_key) |rk| gpa.free(rk);
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             const prompt = acp_mod.parsePrompt(fa, params) catch |err| {
                 acpErrorFor(&conn, request, err);
                 continue;
@@ -13245,13 +13691,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/resume")) {
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             // A resume names the same working directory again; a different
             // one would make the history belong to a tree the tools no longer
             // see.
@@ -13270,13 +13712,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/load")) {
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             // As with `session/resume`, a load names the session's working
             // directory again; a different one would replay history from a
             // tree its tools no longer run in.
@@ -13299,13 +13737,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/set_config_option")) {
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             const config_id = acp_mod.stringField(params, "configId") catch {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
@@ -13328,7 +13762,12 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                     acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                     continue;
                 };
-                if (!std.mem.eql(u8, session.opts.model, chosen)) session.context = .{};
+                if (!std.mem.eql(u8, session.opts.model, chosen)) {
+                    session.context = .{};
+                    // The cached prefix spells the old model; the next
+                    // prompt rebuilds it for the chosen one.
+                    session.cached_prefix = null;
+                }
                 selectModel(&session.opts, chosen);
             } else if (std.mem.eql(u8, config_id, "mode")) {
                 session.mode = acp_mod.parseMode(value.string) orelse {
@@ -13348,13 +13787,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/set_mode")) {
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             const mode_value = acp_mod.stringField(params, "modeId") catch {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
@@ -13390,11 +13825,7 @@ fn acpListSessions(arena: std.mem.Allocator, conn: *AcpConn, cwd: []const u8) ![
         if (cwd.len != 0 and !std.mem.eql(u8, session.cwd, cwd)) continue;
         try matching.append(arena, session);
     }
-    std.mem.sort(*AcpSession, matching.items, {}, struct {
-        fn lessThan(_: void, a: *AcpSession, b: *AcpSession) bool {
-            return std.mem.lessThan(u8, a.id, b.id);
-        }
-    }.lessThan);
+    chat_mod.sortByKey(*AcpSession, "id", matching.items);
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     try w.writeAll("{\"sessions\":[");
@@ -13690,11 +14121,7 @@ fn sessionServers(arena: std.mem.Allocator, config: []const mcp_mod.Entry, clien
     }
     const config_kept = out.items.len;
     try out.appendSlice(arena, client);
-    std.mem.sort(mcp_mod.Entry, out.items[config_kept..], {}, struct {
-        fn lessThan(_: void, a: mcp_mod.Entry, b: mcp_mod.Entry) bool {
-            return std.mem.order(u8, a.name, b.name) == .lt;
-        }
-    }.lessThan);
+    chat_mod.sortByKey(mcp_mod.Entry, "name", out.items[config_kept..]);
     return out.items;
 }
 
@@ -13937,7 +14364,7 @@ fn acpPromptTurn(
     prompt.cancel.store(false, .release);
     if (conn.mailbox) |mailbox| {
         mailbox.setActive(&prompt.cancel, session.id);
-        if (mailbox.takePending()) prompt.cancel.store(true, .release);
+        if (mailbox.takePending(session.id)) prompt.cancel.store(true, .release);
     }
     defer if (conn.mailbox) |mailbox| mailbox.setActive(null, "");
 
@@ -13960,20 +14387,25 @@ fn acpPromptTurn(
         }
     };
 
-    // The prefix and the endpoint are one prompt's, and they are built from
-    // this prompt's arena rather than the connection's. `conn.arena` is the
-    // process's and is never freed, and an ACP connection serves prompt after
-    // prompt for as long as the editor keeps it open: the prefix is the tool
-    // schema, a few kilobytes before any MCP server adds its own, so building
-    // it per prompt on the connection's arena was that many bytes retained for
-    // every prompt the connection ever answered. Nothing outside `run` reads
-    // either one, and the endpoint's refusal memory is already per prompt under
-    // ACP, which is the lifetime this arena has.
+    // The prefix is constant for a session's opts: the model, the tool
+    // schema and the framing fields do not change between prompts (the one
+    // client-visible change, set_config_option's model, clears the cache
+    // below), so it is built once into the session arena -- freed with the
+    // session, never retained per prompt -- and every later prompt reuses
+    // those bytes instead of re-serializing the schema and re-joining the
+    // MCP tools. The endpoint stays per prompt: it mints the provider
+    // session id and carries the refusal ledger, both this prompt's.
     var prompt_arena_state = std.heap.ArenaAllocator.init(conn.gpa);
     defer prompt_arena_state.deinit();
     var usage: chat_mod.Usage = .{};
     const prompt_arena = prompt_arena_state.allocator();
-    const prefix = try bodyPrefix(prompt_arena, session.opts);
+    const prefix = if (session.cached_prefix) |cached|
+        cached
+    else blk: {
+        const built = try bodyPrefix(session.arena_state.allocator(), session.opts);
+        session.cached_prefix = built;
+        break :blk built;
+    };
     const ep = try endpoint(io, prompt_arena, &session.opts);
     const ended = run(client, io, conn.gpa, prompt_arena, session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage, &session.context) catch |err| {
         if (prompt.cancel.load(.acquire) or err == error.Cancelled or err == error.Canceled)

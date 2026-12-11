@@ -3,13 +3,11 @@ set -e
 cat > wc.py <<'PY'
 import sys
 
-def count(text, unique=False):
-    words = text.split()
-    return len(words)
+def count(text):
+    return len(text.split())
 
 def main(argv):
-    text = sys.stdin.read()
-    print(count(text))
+    print(count(sys.stdin.read()))
 
 if __name__ == "__main__":
     main(sys.argv[1:])

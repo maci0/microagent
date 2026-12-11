@@ -249,8 +249,8 @@ pub const Server = struct {
         // an fd under a blocked reader races reuse of the number. Detached,
         // the handle is this function's to close exactly once, after the
         // join; the child's death closes the pipe's write end, which is the
-        // drain's end of stream.
-        const stderr_file = stdio.child.stderr;
+        // drain's end of stream. The drain owns and closes the handle itself
+        // on every exit path, so nothing here closes it.
         stdio.child.stderr = null;
         std.posix.kill(-stdio.pgid, .KILL) catch {};
         stdio.child.kill(io);
@@ -258,7 +258,6 @@ pub const Server = struct {
             thread.join();
             stdio.stderr_thread = null;
         }
-        if (stderr_file) |err_file| err_file.close(io);
         // The buffer is this allocator's, not the arena's, so it is handed
         // back here rather than with the run.
         stdio.pending.deinit(pending_allocator);
@@ -319,16 +318,42 @@ pub const Server = struct {
     /// Reads until the pipe closes -- the child exits, or `reap` kills it --
     /// and a read error ends the drain the same way, because there is
     /// nothing left to forward. The scratch arena is this thread's own and
-    /// is handed back when it ends; the pipe handle stays the child's and
-    /// is closed by `reap` after the join, so nothing here closes a handle
-    /// another thread still reads.
+    /// is handed back when it ends. This thread owns the pipe handle and
+    /// closes it on every exit path: `reap` joins before it hands the
+    /// number back to the operating system, so no other thread ever reads
+    /// a descriptor this one still holds, and a read interrupted by the
+    /// io's cancelation (a batch or group cancel that reaches this thread)
+    /// is retried rather than taken as end of stream, since the pipe is
+    /// still open. Where the io cannot cancel a thread it did not spawn
+    /// (`ConcurrencyUnavailable`), the read runs without a cancel point
+    /// and the child's death remains the only way out, as before.
     fn drainStderr(io: Io, file: Io.File) void {
+        defer file.close(io);
         var state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer state.deinit();
         const arena = state.allocator();
         var buf: [4096]u8 = undefined;
+        var storage: [1]Io.Operation.Storage = undefined;
         while (true) {
-            const n = file.readStreaming(io, &.{&buf}) catch return;
+            var batch: Io.Batch = .init(&storage);
+            batch.addAt(0, .{ .file_read_streaming = .{ .file = file, .data = &.{&buf} } });
+            batch.awaitConcurrent(io, .none) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => {
+                    const n = file.readStreaming(io, &.{&buf}) catch return;
+                    if (n == 0) return;
+                    net.writeErr(io, chat.terminalSafe(arena, buf[0..n]));
+                    _ = state.reset(.retain_capacity);
+                    continue;
+                },
+                error.Canceled => {
+                    batch.cancel(io);
+                    continue;
+                },
+                else => return,
+            };
+            const completion = batch.next() orelse return;
+            batch.cancel(io);
+            const n = completion.result.file_read_streaming catch return;
             if (n == 0) return;
             net.writeErr(io, chat.terminalSafe(arena, buf[0..n]));
             _ = state.reset(.retain_capacity);
@@ -400,6 +425,16 @@ pub const Server = struct {
         timeout: Io.Timeout,
     ) !std.json.Value {
         defer self.retireIfDead(io);
+        // Ids start at 1 and climb; 0 is never assigned, so a frame carrying
+        // id 0 cannot be mistaken for an answer. At the u64 ceiling the next
+        // increment would trap in a checked build or wrap to 0 in a fast one
+        // and collide with that never-assigned id, so the server is dead
+        // instead: honest exhaustion, not a reused id.
+        if (self.next_id == 0 or self.next_id == std.math.maxInt(u64)) {
+            self.last_error = "request id exhausted";
+            self.dead = true;
+            return error.IdExhausted;
+        }
         const id = self.next_id;
         self.next_id += 1;
         switch (self.transport) {
@@ -463,21 +498,28 @@ pub const Server = struct {
     /// parse opened before that point is outside a string here and counted.
     fn exceedsFrameDepth(frame: []const u8) bool {
         var depth: usize = 0;
-        var in_string = false;
-        var escaped = false;
-        for (frame) |c| {
-            if (in_string) {
-                if (escaped) {
-                    escaped = false;
-                } else if (c == '\\') {
-                    escaped = true;
-                } else if (c == '"') {
-                    in_string = false;
-                }
-                continue;
-            }
+        var at: usize = 0;
+        while (at < frame.len) {
+            const c = frame[at];
+            at += 1;
             switch (c) {
-                '"' => in_string = true,
+                '"' => {
+                    // Inside a string only a backslash or the closing quote
+                    // can change the read, so the next such byte is found as
+                    // one span rather than tested byte by byte: a long
+                    // `tools/list` string cost one iteration per ordinary
+                    // byte to learn it held no quote. A backslash skips the
+                    // byte after it, which cannot close the string.
+                    while (at < frame.len) {
+                        const next = std.mem.indexOfAny(u8, frame[at..], "\"\\") orelse {
+                            at = frame.len;
+                            break;
+                        };
+                        const sc = frame[at + next];
+                        at += next + 1;
+                        if (sc == '\\') at += 1 else break;
+                    }
+                },
                 '{', '[' => {
                     depth += 1;
                     if (depth > max_frame_depth) return true;
@@ -532,6 +574,10 @@ pub const Server = struct {
             else => return null,
         };
         const answer = object.get("id") orelse return null;
+        // A float id (1.0, 1e2) never matches: JSON-RPC ids we send are
+        // integers, and accepting a float would route through f64, which
+        // cannot represent ids past 2^53 exactly and would silently alias
+        // distinct ids onto one answer.
         const answer_id: u64 = switch (answer) {
             .integer => |n| std.math.cast(u64, n) orelse return null,
             else => return null,
@@ -762,7 +808,7 @@ pub const Server = struct {
                 error.ReadFailed => return error.ReadFailed,
             };
             pending.items.len += n;
-            total += n;
+            total +|= n;
             if (total > max_frame_bytes) return error.ResponseTooLarge;
             if (!is_sse) continue;
 
@@ -1130,13 +1176,21 @@ pub const Servers = struct {
 fn callParams(arena: std.mem.Allocator, tool_name: []const u8, args_text: []const u8) ![]u8 {
     const args = std.mem.trim(u8, args_text, " \t\r\n");
     if (args.len != 0) {
-        // The parse is here only to decide whether the request can be sent,
-        // so the tree it builds is dropped before the round trip rather than
-        // kept in the run's arena, for the reason the handshake gives.
-        var args_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer args_state.deinit();
-        _ = std.json.parseFromSliceLeaky(std.json.Value, args_state.allocator(), args, .{}) catch
-            return error.ArgumentsNotJson;
+        // The check is here only to decide whether the request can be sent,
+        // so it tokenizes rather than parses: the tree a parse builds is
+        // thrown away before the round trip, and building it allocates its
+        // share of the argument text (every string, number and container)
+        // on a scratch arena per call. The scanner walks the same grammar
+        // and refuses the same bytes; what it does not do is check number
+        // ranges or duplicate keys, neither of which the spliced bytes
+        // need decided here, because the server parses them itself.
+        // `args` is trimmed, so the scanner's complete-input read starts
+        // at the first byte of the value.
+        var scanner = std.json.Scanner.initCompleteInput(arena, args);
+        defer scanner.deinit();
+        while (scanner.next()) |token| {
+            if (token == .end_of_document) break;
+        } else |_| return error.ArgumentsNotJson;
     }
     var pb = chat.JsonBuf.init(arena);
     try pb.writer().writeAll("{\"name\":");
@@ -1220,7 +1274,7 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
     }
     if (total == 0) return "(the MCP server returned no text)";
     if (total > cap) {
-        const kept = chat.clamp(buf.items, cap - chat.truncation_note_room);
+        const kept = chat.clamp(buf.items, cap -| chat.truncation_note_room);
         return chat.truncationNote(arena, kept, cap, total);
     }
     return buf.items;
@@ -1235,21 +1289,33 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
 /// reported as such instead, because a tool result that is half an object reads
 /// to the model as the whole of one.
 ///
-/// Count without allocating, then write into a fixed buffer so the run keeps
-/// only the prefix even when the scratch value is much larger than the cap.
+/// Written into a fixed buffer of `cap` so the run keeps only the prefix even
+/// when the scratch value is much larger than the cap; the full length is
+/// counted only on the path that overflowed, where the note needs it.
 fn cappedJson(arena: std.mem.Allocator, value: std.json.Value, cap: usize) ![]const u8 {
-    var count: Io.Writer.Discarding = .init(&.{});
-    try std.json.Stringify.value(value, .{}, &count.writer);
-    const total: usize = @intCast(count.fullCount());
-    const buffer = try arena.alloc(u8, @min(total, cap));
+    // Serialized once, into the capped buffer, rather than counted by a
+    // discarding pass and written again into a second one: the count and
+    // the write walked the same tree twice over text the cap then cut, on
+    // every structured result and every non-object error. A fixed writer
+    // reports its overflow as the cut, so the total still has to be known
+    // only when the value did not fit, and then the discarding pass runs
+    // once over a value already known to be over the cap. When it fits --
+    // the ordinary structured result -- there is one walk, not two.
+    const buffer = try arena.alloc(u8, cap);
     var writer: Io.Writer = .fixed(buffer);
-    std.json.Stringify.value(value, .{}, &writer) catch |err| {
-        if (total <= cap) return err;
+    std.json.Stringify.value(value, .{}, &writer) catch |err| switch (err) {
+        // A fixed writer reports a full buffer as WriteFailed, which is the
+        // one error this function treats as the cut rather than a failure.
+        error.WriteFailed => {
+            var count: Io.Writer.Discarding = .init(&.{});
+            try std.json.Stringify.value(value, .{}, &count.writer);
+            const total: usize = @intCast(count.fullCount());
+            const text = writer.buffered();
+            const kept = chat.clamp(text, cap -| chat.truncation_note_room);
+            return chat.truncationNote(arena, kept, cap, total);
+        },
     };
-    const text = writer.buffered();
-    if (total <= cap) return text;
-    const kept = chat.clamp(text, cap - chat.truncation_note_room);
-    return chat.truncationNote(arena, kept, cap, total);
+    return writer.buffered();
 }
 
 /// A JSON-RPC error value as a line: its message, with the code when there is
@@ -1445,26 +1511,68 @@ fn presetHost(url: []const u8) []const u8 {
     return rest[0..(std.mem.indexOfScalar(u8, rest, '/') orelse rest.len)];
 }
 
+/// Every preset's host, spelled once. These four urls are compile-time
+/// constants, so their hosts do not move between lookups; recomputing them
+/// inside the scan below redid the `://` and `/` searches per preset per
+/// lookup. Derived from `url` here, so a url edit cannot leave a stale
+/// host behind: this block is the only place the spelling is made.
+const preset_hosts = blk: {
+    var hosts: [std.enums.values(Preset).len][]const u8 = undefined;
+    for (std.enums.values(Preset), 0..) |preset, i| hosts[i] = presetHost(preset.url());
+    break :blk hosts;
+};
+
 /// The preset a host belongs to, or null for an endpoint a config wrote.
 fn presetForHost(host: []const u8) ?Preset {
-    for (std.enums.values(Preset)) |preset| {
-        if (std.ascii.eqlIgnoreCase(presetHost(preset.url()), host)) return preset;
+    for (std.enums.values(Preset), preset_hosts) |preset, preset_host| {
+        if (std.ascii.eqlIgnoreCase(preset_host, host)) return preset;
     }
     return null;
+}
+
+/// The compact form of `tool` for `preset`, or null when the table does
+/// not know the pair. The table is grouped by preset in enum order —
+/// asserted at comptime below, so reordering an entry fails to compile
+/// rather than silently narrowing this scan — and the scan stops at the
+/// end of the preset's own run rather than walking the other presets'
+/// entries and testing a tag that cannot match.
+fn terseForPreset(preset: Preset, tool: []const u8) ?Terse {
+    for (terse_tools) |t| {
+        if (@backingInt(t.preset) < @backingInt(preset)) continue;
+        if (@backingInt(t.preset) > @backingInt(preset)) break;
+        if (std.mem.eql(u8, t.tool, tool)) return t;
+    }
+    return null;
+}
+
+// `terseForPreset` stops its scan at the first entry past the preset it
+// seeks, which is exact only while `terse_tools` never goes backwards in
+// enum order. Asserted here, next to the ordering it protects, so a
+// reordered entry is a compile error instead of a tool quietly losing
+// its compact form.
+comptime {
+    var previous: ?Preset = null;
+    for (terse_tools) |t| {
+        if (previous) |p| {
+            if (@backingInt(t.preset) < @backingInt(p)) @compileError("terse_tools must stay grouped in Preset enum order");
+        }
+        previous = t.preset;
+    }
 }
 
 /// The compact form of `tool` on the host of `preset`, or null when the table
 /// does not know the pair.
 fn terseFor(host: []const u8, tool: []const u8) ?Terse {
     const preset = presetForHost(host) orelse return null;
-    for (terse_tools) |t| {
-        if (t.preset == preset and std.mem.eql(u8, t.tool, tool)) return t;
-    }
-    return null;
+    return terseForPreset(preset, tool);
 }
 
-/// `terseFor` for a connected server: only a remote one has a host to match.
-fn terseForServer(server: *const Server, tool: []const u8) ?Terse {
+/// The preset a connected server's host names, or null for stdio and for a
+/// host the table does not know. Decoded once for the whole `tools/list`
+/// loop in `buildTools`: the server and its uri do not change across that
+/// loop, so re-deriving the host percent-decoding and scanning the preset
+/// urls per tool was invariant work per item.
+fn presetForServer(server: *const Server) ?Preset {
     const http = switch (server.transport) {
         .http => |h| h,
         .stdio => return null,
@@ -1474,7 +1582,7 @@ fn terseForServer(server: *const Server, tool: []const u8) ?Terse {
     // component stores.
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const host = (http.uri.host orelse return null).toRaw(&host_buf) catch return null;
-    return terseFor(host, tool);
+    return presetForHost(host);
 }
 
 test "the compact preset tools are valid schemas for exactly the tools they name" {
@@ -1734,7 +1842,14 @@ pub fn validEnvName(name: []const u8) bool {
 pub fn validHeaderName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name_bytes) return false;
     for (name) |c| {
-        const ok = std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
+        // The token set as a switch, not a scan of it per byte: the scan
+        // tested up to fifteen bytes for every character of a name that is
+        // read once per configured header, and a character outside the set
+        // paid the whole scan before the refusal.
+        const ok = std.ascii.isAlphanumeric(c) or switch (c) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
         if (!ok) return false;
     }
     return true;
@@ -1849,6 +1964,34 @@ const HandshakeAllocator = struct {
     }
 };
 
+/// The client's trust store, populated before any handshake runs in
+/// parallel. `std.http.Client` fills an empty one on the first TLS request:
+/// it checks `now` under a shared lock, rescans outside any lock, then sets
+/// `now` and swaps the bundle under the exclusive lock — and the connection
+/// that follows reads `now` holding no lock at all. Two handshakes racing
+/// that first fill can therefore read a torn multi-word timestamp while the
+/// other writes it, and both pay a full system-store rescan. Filling it
+/// here, on this thread, leaves every parallel request on the locked fast
+/// path. A store that cannot be scanned stays empty, and each request then
+/// fails the way it would have without the pre-warm.
+fn ensureCaBundle(io: Io, client: *std.http.Client) void {
+    if (std.http.Client.disable_tls) return;
+    client.ca_bundle_lock.lockSharedUncancelable(io);
+    const filled = client.now != null;
+    client.ca_bundle_lock.unlockShared(io);
+    if (filled) return;
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(client.allocator);
+    const now = Io.Clock.real.now(io);
+    bundle.rescan(client.allocator, io, now) catch return;
+    client.ca_bundle_lock.lockUncancelable(io);
+    defer client.ca_bundle_lock.unlock(io);
+    if (client.now == null) {
+        client.now = now;
+        std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
+    }
+}
+
 /// Connects to every server the config declared, in the order the tables
 /// appeared. An entry that cannot run, or that fails its handshake, is said on
 /// stderr and skipped, because a server the operator wrote down and this run
@@ -1904,6 +2047,15 @@ pub fn connect(
         return .{ .items = &.{} };
     };
     @memset(ready, false);
+    // One thread fills the shared client's trust store before the parallel
+    // handshakes below race its first TLS request (see `ensureCaBundle`).
+    // Skipped when no remote server will actually be spoken to now.
+    for (spawned.items) |*server| {
+        if (server.transport == .http and !server.lazy) {
+            ensureCaBundle(io, client);
+            break;
+        }
+    }
     var remote: Io.Group = .init;
     defer remote.cancel(io);
     for (spawned.items, ready) |*server, *ok| {
@@ -1952,6 +2104,28 @@ pub fn connect(
         };
     }
     return .{ .items = connected.items };
+}
+
+test "ensureCaBundle fills an empty client trust store once, before parallel handshakes" {
+    // The parallel handshakes share one http client. Its first TLS request
+    // would fill the store from several workers at once — rescanning outside
+    // the lock, then publishing `now` under it while another worker's
+    // connection reads that timestamp holding no lock — so `connect` fills
+    // it on one thread first. This pins the fill itself: a fresh client has
+    // no store, and after the call it has one, with `now` set, which is the
+    // state every later request reads under the shared lock.
+    const io = std.testing.io;
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    if (std.http.Client.disable_tls) return;
+    try std.testing.expect(client.now == null);
+    ensureCaBundle(io, &client);
+    try std.testing.expect(client.now != null);
+    try std.testing.expect(client.ca_bundle.map.count() > 0);
+    // A second call is the fast path: the store it filled stands.
+    const filled_at = client.now.?;
+    ensureCaBundle(io, &client);
+    try std.testing.expectEqual(filled_at.nanoseconds, client.now.?.nanoseconds);
 }
 
 /// `handshake`, with the answer stored where a task can leave it.
@@ -2033,6 +2207,85 @@ test "MCP commands and arguments refuse embedded NUL before spawning" {
         defer servers.shutdown(io);
         try std.testing.expectEqual(@as(usize, 0), servers.items.len);
         try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, name, .{}));
+    }
+}
+
+test "concurrent jobs run exactly once and match the inline result byte for byte" {
+    // The remote-handshake fork in `connect` runs each job on a pool thread
+    // when the io has threads and inline otherwise (`remote.concurrent(...)
+    // catch handshakeInto(...)`). Both shapes owe the same answer: every job
+    // exactly once, and bytes identical to the one-thread form, read back in
+    // the order the jobs were submitted, not completion order. A job dropped
+    // or run twice shows up as a wrong count; a slot written from the wrong
+    // job shows up as bytes that differ from the inline reference. Batch
+    // sizes cover fewer jobs than workers (1), a pair, and more jobs than
+    // workers (17), so a pool that drops or repeats the tail of a batch
+    // fails here rather than in a run. Each job holds itself "active" for a
+    // few milliseconds, so a multi-job batch on a multi-CPU machine must
+    // show two jobs active at once: without that, every assertion below
+    // would also pass if the pool silently fell back to running the jobs
+    // one at a time on this thread, comparing the one-thread code with
+    // itself.
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+
+    const Job = struct {
+        fn run(io_: Io, gate_: *Io.Event, m: u8, runs_: *std.atomic.Value(u32), active: *std.atomic.Value(u32), max_active: *std.atomic.Value(u32), out: []u8) void {
+            gate_.wait(io_) catch return;
+            _ = runs_.fetchAdd(1, .acq_rel);
+            const now = active.fetchAdd(1, .acq_rel) + 1;
+            var seen = max_active.load(.acquire);
+            while (now > seen) {
+                if (max_active.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
+                    seen = prev;
+                    continue;
+                }
+                break;
+            }
+            net.durationMs(20).sleep(io_) catch {};
+            _ = active.fetchSub(1, .acq_rel);
+            for (out, 0..) |*byte, at| byte.* = m +% @as(u8, @intCast(at % 251));
+        }
+    };
+    for ([_]usize{ 1, 2, 5, 17 }) |count| {
+        var gate: Io.Event = .unset;
+        const runs = try gpa.alloc(std.atomic.Value(u32), count);
+        defer gpa.free(runs);
+        for (runs) |*counter| counter.* = .init(0);
+        var active: std.atomic.Value(u32) = .init(0);
+        var max_active: std.atomic.Value(u32) = .init(0);
+        const threaded_out = try gpa.alloc([64]u8, count);
+        defer gpa.free(threaded_out);
+        for (threaded_out) |*slot| @memset(slot, 0xaa);
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (threaded_out, runs, 0..) |*out, *counter, index| {
+            try group.concurrent(io, Job.run, .{ io, &gate, @as(u8, @intCast(index + 1)), counter, &active, &max_active, out });
+        }
+        gate.set(io);
+        try group.await(io);
+        for (runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+        if (count > 1 and cpu_count > 1)
+            try std.testing.expect(max_active.load(.acquire) >= 2);
+
+        // Inline reference: the same job body on this thread, no pool.
+        // Threaded slots were pre-filled with 0xaa, so a slot no job wrote,
+        // or a write past its slot, shows as bytes that differ from this
+        // reference.
+        const inline_out = try gpa.alloc([64]u8, count);
+        defer gpa.free(inline_out);
+        for (inline_out) |*slot| @memset(slot, 0xaa);
+        const inline_runs = try gpa.alloc(std.atomic.Value(u32), count);
+        defer gpa.free(inline_runs);
+        for (inline_runs) |*counter| counter.* = .init(0);
+        for (inline_out, inline_runs, 0..) |*out, *counter, index| {
+            Job.run(io, &gate, @as(u8, @intCast(index + 1)), counter, &active, &max_active, out);
+        }
+        for (inline_runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+        for (threaded_out, inline_out) |*got_slot, *want_slot| try std.testing.expectEqualSlices(u8, want_slot, got_slot);
     }
 }
 
@@ -2349,21 +2602,25 @@ fn readTools(io: Io, scratch: std.mem.Allocator, server: *Server, timeout: Io.Ti
         const listed = try server.request(io, page, "tools/list", params.written(), timeout);
         if (listed != .object or (listed.object.get("tools") orelse return error.InvalidToolCatalog) != .array)
             return error.InvalidToolCatalog;
+        // The catalog allowance is a running total against one ceiling, so
+        // the per-page length is what the check needs and a discarding pass
+        // is the only way to get it without building the page's text: the
+        // frame that arrived is already bounded by the response allowance
+        // in `request`, and this pass is over the parsed tree the page was
+        // built from. It is counted once here and kept, rather than counted
+        // again by the caller.
         var count: Io.Writer.Discarding = .init(&.{});
         try std.json.Stringify.value(listed, .{}, &count.writer);
-        if (count.fullCount() > max_frame_bytes - used) return error.ToolCatalogTooLarge;
-        used += count.fullCount();
+        const page_bytes: u64 = count.fullCount();
+        if (page_bytes > max_frame_bytes - used) return error.ToolCatalogTooLarge;
+        used += @intCast(page_bytes);
         const tools = buildTools(io, server.run_arena, page, server, listed) orelse return error.InvalidToolCatalog;
         for (tools) |tool| {
             if ((try names.getOrPut(tool.name)).found_existing) continue;
             try found.append(server.run_arena, tool);
         }
         const next = listed.object.get("nextCursor") orelse {
-            std.mem.sort(Tool, found.items, {}, struct {
-                fn lessThan(_: void, a: Tool, b: Tool) bool {
-                    return std.mem.order(u8, a.exposed, b.exposed) == .lt;
-                }
-            }.lessThan);
+            chat.sortByKey(Tool, "exposed", found.items);
             return found.items;
         };
         const cursor = chat.str(next) orelse return error.InvalidToolCursor;
@@ -2397,6 +2654,9 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
     var found: std.ArrayList(Tool) = .empty;
     var names: std.StringHashMap(void) = .init(scratch);
     defer names.deinit();
+    // Invariant across the loop below: one server, one uri. Hoisting it
+    // verbatim keeps every per-tool answer byte-identical.
+    const server_preset = presetForServer(server);
     for (tools) |item| {
         const entry = switch (item) {
             .object => |o| o,
@@ -2425,7 +2685,8 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
             error.NameTooLong => continue,
             else => return null,
         };
-        if (terseForServer(server, name)) |terse| {
+        const terse_hit = if (server_preset) |preset| terseForPreset(preset, name) else null;
+        if (terse_hit) |terse| {
             const terse_description = presetDescription(arena, terse) catch return null;
             found.append(arena, .{ .name = kept_name, .exposed = exposed, .description = terse_description, .schema = terse.schema }) catch return null;
             continue;
@@ -2590,9 +2851,21 @@ fn fuzzTools(_: void, smith: *std.testing.Smith) !void {
 fn schemaJson(arena: std.mem.Allocator, value: ?std.json.Value) ![]const u8 {
     const v = value orelse return "{\"type\":\"object\"}";
     if (v != .object) return "{\"type\":\"object\"}";
-    const text = try std.json.Stringify.valueAlloc(arena, v, .{});
-    if (text.len > max_schema_bytes) return omitted_schema_json;
-    return text;
+    // Serialized into a capped buffer rather than allocated whole and then
+    // measured: a schema past the ceiling is replaced either way, so the
+    // bytes past it are work nobody keeps. `valueAlloc` grew a copy the
+    // size of the server's schema (up to the 4 MB frame ceiling) on the
+    // arena for a result the next line threw away, times every oversized
+    // tool on the server. A fixed writer reports a full buffer as
+    // WriteFailed, which is the one overflow treated as the cut here,
+    // the same reading `cappedJson` gives it. One byte past the ceiling
+    // is allocated so a schema that exactly fits is kept whole.
+    const buffer = try arena.alloc(u8, max_schema_bytes + 1);
+    var writer: Io.Writer = .fixed(buffer);
+    std.json.Stringify.value(v, .{}, &writer) catch |err| switch (err) {
+        error.WriteFailed => return omitted_schema_json,
+    };
+    return writer.buffered();
 }
 
 // Every schema the request can carry is bounded, and a server's own bytes
@@ -3222,8 +3495,38 @@ test "a lazy MCP handshake shares the tool call deadline and a dead server is no
     slow.items[0].lazy = true;
     const slow_answer = try Servers.call(io, arena, .{ .server = &slow.items[0], .tool = &tool }, "{}", net.durationMs(100));
     try std.testing.expect(std.mem.indexOf(u8, slow_answer, "Timeout") != null);
-    // initialize and tools/list may be attempted; tools/call must not start.
-    try std.testing.expect(slow.items[0].next_id <= 3);
+    try std.testing.expect(std.mem.startsWith(u8, slow_answer, "error: MCP server slow did not answer"));
+    try std.testing.expect(slow.items[0].dead);
+    // Exactly the handshake's two requests are issued (ids 1 and 2, so
+    // next_id is 3): `initialize` is answered after the 75ms delay, then
+    // `tools/list` takes the remaining deadline. A `tools/call` would be
+    // id 3 (next_id 4); never attempting the handshake leaves next_id at 1.
+    // `<= 3` passed both of those wrong values.
+    try std.testing.expectEqual(@as(u64, 3), slow.items[0].next_id);
+}
+
+test "request ids are not reused at the u64 ceiling, and float ids never match" {
+    const io = std.testing.io;
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    var spawned: std.ArrayList(Server) = .empty;
+    spawnOne(io, arena, &env, .{ .name = "silent", .command = "/bin/sh", .args = &.{ "-c", "sleep 2" } }, &spawned);
+    defer for (spawned.items) |*server| server.reap(io);
+    try std.testing.expectEqual(@as(usize, 1), spawned.items.len);
+    const server = &spawned.items[0];
+    server.next_id = std.math.maxInt(u64);
+    try std.testing.expectError(error.IdExhausted, server.request(io, arena, "tools/call", "{}", net.durationMs(100)));
+    try std.testing.expect(server.dead);
+    try std.testing.expectEqual(std.math.maxInt(u64), server.next_id);
+    var answer_server: Server = .{ .name = "fuzz", .run_arena = arena, .transport = undefined, .tools = &.{} };
+    const float_id = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":1.0,\"result\":{}}", .{});
+    try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(float_id, 1));
+    const big_float = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":9007199254740993.0,\"result\":{}}", .{});
+    try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(big_float, 9007199254740992));
+    const int_id = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":1,\"result\":{}}", .{});
+    try std.testing.expect((try answer_server.answerIn(int_id, 1)) != null);
 }
 
 // A handshake that fails after `initialize` was answered is the one path that
@@ -3778,6 +4081,28 @@ test "a text result cut at the cap keeps whole characters" {
     const cut_emoji = try resultText(arena, "srv", try std.json.parseFromSliceLeaky(std.json.Value, emoji_arena, emoji, .{}));
     try std.testing.expect(cut_emoji.len <= chat.max_tool_output);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut_emoji));
+}
+
+// A cap below the truncation note's room cannot be reached through
+// resultText (its cap is the tool-output ceiling) or describeError (1024),
+// but cappedJson is the one place the subtraction lives: with an ordinary
+// subtraction a small cap panics in Debug and wraps in Release, so the cut
+// needs the saturating form, and this is the test that would have caught the
+// plain one.
+test "a structured value under a cap smaller than the note's room is cut without wrapping" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", .{});
+    const cut = try cappedJson(arena, value, 16);
+    // Not checkTruncationNote: that helper pins resultText's own cap. Here
+    // the note's figures are parsed directly so both numbers are pinned.
+    const marker = "... [tool output truncated at 16 of ";
+    const at = std.mem.indexOf(u8, cut, marker) orelse return error.TestUnexpectedResult;
+    const total = std.fmt.parseInt(u64, cut[at + marker.len ..][0..2], 10) catch return error.TestUnexpectedResult;
+    try std.testing.expect(total > 16);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "bytes]"));
 }
 
 // A server's structured result is server output the model reads, so it is
@@ -5031,8 +5356,8 @@ test "a stdio server stderr drain escapes terminal bytes" {
     child.stderr = null;
     const thread = try std.Thread.spawn(.{}, Server.drainStderr, .{ io, stderr_file });
     _ = child.wait(io) catch {};
+    // The drain owns and has closed the handle by the time the join returns.
     thread.join();
-    stderr_file.close(io);
     const shown = chat.terminalSafe(arena, "diag\x1b]8;;http://evil\x07before\x1b[2J after\u{009b}31m\nplain line\n");
     try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x1b) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x07) == null);

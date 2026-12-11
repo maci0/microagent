@@ -91,6 +91,15 @@ def text_of(node):
     return node.value.strip() if isinstance(node, yaml.ScalarNode) else ""
 
 
+# Compiled once, not per ref: a string pattern to re.fullmatch/re.search
+# pays a compile-cache lookup on every call, and this runs per uses: ref.
+SHA_PIN = re.compile(r"[0-9a-f]{40}")
+VERSION_COMMENT = re.compile(r"#[ \t]*v[ \t]*$")
+# The pattern is fixed for every file, so it is compiled with the other two
+# rather than once per file before its step loop.
+UNTRUSTED = re.compile(r"\$\{\{[^}]*\b(?:github\.event\b|github\.head_ref\b|github\.base_ref\b|github\.ref\b|github\.ref_name\b|inputs\.)")
+
+
 bad = False
 for filename in sys.argv[1:]:
     try:
@@ -98,11 +107,19 @@ for filename in sys.argv[1:]:
         document = yaml.compose(text, Loader=yaml.BaseLoader)
     except (OSError, UnicodeError, yaml.YAMLError) as error:
         sys.exit(f"{filename}: {error}")
+    # Split once per file, not once per `uses:` ref: indexing a fresh
+    # `splitlines()` list per ref re-splits the whole document per ref.
+    lines = text.splitlines()
     root = fields(document)
     owners = [*fields(root.get("jobs")).values(), root.get("runs")]
-    refs = [fields(owner).get("uses") for owner in owners]
-    for owner in owners:
-        steps = fields(owner).get("steps")
+    # `fields(owner)` once per owner, not once per pass below: the refs loop,
+    # the `run:` interpolation loop and `steps_of` each rebuilt the same
+    # mapping for the same owner on every file. The dicts are the same
+    # objects the passes already read, so the output is unchanged.
+    owner_fields = [fields(owner) for owner in owners]
+    refs = [f.get("uses") for f in owner_fields]
+    for f in owner_fields:
+        steps = f.get("steps")
         if isinstance(steps, yaml.SequenceNode):
             refs.extend(fields(step).get("uses") for step in steps.value)
     for node in refs:
@@ -113,12 +130,12 @@ for filename in sys.argv[1:]:
             continue
         name, separator, pin = ref.rpartition("@")
         message = ""
-        if not name or not separator or not re.fullmatch(r"[0-9a-f]{40}", pin):
+        if not name or not separator or not SHA_PIN.fullmatch(pin):
             message = f"uses: must pin an external action or workflow to a full commit SHA: {ref}"
         else:
             mark = node.start_mark if node.style in ("|", ">") else node.end_mark
-            comment = text.splitlines()[mark.line][mark.column:]
-            if re.search(r"#[ \t]*v[ \t]*$", comment):
+            comment = lines[mark.line][mark.column:]
+            if VERSION_COMMENT.search(comment):
                 message = "uses: version comment names no release"
         if message:
             print(f"{filename}:{node.start_mark.line + 1}: {message}", file=sys.stderr)
@@ -129,8 +146,8 @@ for filename in sys.argv[1:]:
     # interpolation in either reaches the same `.git/config` and the same
     # shell. The `shell:` rule is composite-only, because a job step has the
     # runner's bash default and a composite step has none.
-    def steps_of(owner):
-        steps = fields(owner).get("steps")
+    def steps_of(f):
+        steps = f.get("steps")
         return steps.value if isinstance(steps, yaml.SequenceNode) else []
 
     def refuse(message):
@@ -142,11 +159,10 @@ for filename in sys.argv[1:]:
     # composite action alike. Substitution happens before the shell parses,
     # so the quoting around the expression is not a defence the checker can
     # credit; the defence is the `env:` block, read quoted by the script.
-    untrusted = re.compile(r"\$\{\{[^}]*\b(?:github\.event\b|github\.head_ref\b|github\.base_ref\b|github\.ref\b|github\.ref_name\b|inputs\.)")
-    for owner in owners:
-        for step in steps_of(owner):
+    for f in owner_fields:
+        for step in steps_of(f):
             body = fields(step).get("run")
-            if isinstance(body, yaml.ScalarNode) and untrusted.search(body.value):
+            if isinstance(body, yaml.ScalarNode) and UNTRUSTED.search(body.value):
                 refuse(
                     f"{body.start_mark.line + 1}: a run: body interpolates an attacker-writable context, "
                     "and Actions substitutes before the shell parses, so quoting it does not quote the value; "
@@ -160,7 +176,7 @@ for filename in sys.argv[1:]:
     # above are asked of them alone.
     composite_runs = root.get("runs")
     if isinstance(composite_runs, yaml.MappingNode):
-        for step in steps_of(composite_runs):
+        for step in steps_of(fields(composite_runs)):
             step_fields = fields(step)
             if "run" in step_fields and "shell" not in step_fields:
                 print(
@@ -176,7 +192,7 @@ for filename in sys.argv[1:]:
         # A composite action's steps run in the calling job, so its checkout
         # is asked the persist-credentials question here rather than skipped
         # with the workflow rules it has no jobs for.
-        for step in steps_of(composite_runs):
+        for step in steps_of(fields(composite_runs)):
             step_fields = fields(step)
             uses = step_fields.get("uses")
             if not isinstance(uses, yaml.ScalarNode) or not uses.value.startswith("actions/checkout@"):
@@ -211,6 +227,14 @@ for filename in sys.argv[1:]:
         job_permissions = job.get("permissions")
         if text_of(job_permissions) == "write-all":
             workflow_message(job_permissions, f"job {label} requests permissions: write-all; name the scopes it needs")
+        # A job that calls a reusable workflow runs that workflow, not its
+        # own steps: Actions has no steps of its own to run on a caller, so
+        # a `steps:` beside a job-level `uses:` is never executed. It reads
+        # in review as the check that ran while the caller shipped nothing,
+        # the same silent pass as a dropped scenario, rather than an error
+        # the runner reports. Refuse the combination here.
+        if "uses" in job and "steps" in job:
+            workflow_message(job_key, f"job {label} declares both uses: and steps:, so its steps never run: a reusable-workflow caller has no steps of its own")
         steps = job.get("steps")
         if not isinstance(steps, yaml.SequenceNode):
             continue

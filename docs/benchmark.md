@@ -15,7 +15,7 @@ installed, and only a Linux host without perl falls back to `/proc/uptime`. `/pr
 time spent in suspend and `CLOCK_MONOTONIC` does not, so a fallback reading on a laptop that
 suspended mid-run includes the suspend and is not comparable with a `CLOCK_MONOTONIC` reading. A host with neither source reports
 no-clock rather than a wall-clock figure. The run ceiling, process-group cleanup and JSON result
-records require Python 3. Cleanup uses the same standard-library runner on both platforms. An
+records require the Python floor `make python-floor` reads from `ruff.toml`. Cleanup uses the same standard-library runner on both platforms. An
 interrupted command receives the signal and has up to five seconds to flush its logs before group
 cleanup. Overhead rows whose prompt failed report the exit status instead of a timing. Task and
 gauntlet runs keep their logs in separate directories, printed on stderr at startup.
@@ -204,7 +204,7 @@ and affect the cacheable prefix.
 
 A remote server on one of the four preset hosts is offered the eight compact descriptions and
 schemas in `terse_tools` (`src/mcp.zig`): a keyless one straight from that table, a keyed one in
-place of what its `tools/list` reports for the same names (`terseForServer`). When each connects is
+place of what its `tools/list` reports for the same names. When each connects is
 in [Tool set](usage.md#tool-set). What they add to the body depends on configuration: each
 tool is offered under `mcp__<server>__<tool>`, so its entry's length depends on the server names the
 config gives them.
@@ -895,17 +895,21 @@ exception column.
 ## Reproducing
 
 ```sh
-make OPT=ReleaseFast install      # needs exactly the Zig build.zig.zon names
+make install                        # ReleaseSmall (install pins it), exactly the Zig build.zig.zon names
+zig build -Doptimize=ReleaseSmall # the shipped mode, for the direct scripts below
 export MICROAGENT_API_KEY=...
 export MICROAGENT_BASE_URL=https://openrouter.ai/api/v1
 export MICROAGENT_MODEL=deepseek/deepseek-v4-flash
-sh bench/run.sh microagent kimi opencode
-sh bench/overhead.sh
-GAUNTLET_TIMEOUT=12m GAUNTLET_VERIFY='zig build test' sh bench/gauntlet.sh microagent kimi
+PATH="$PWD/zig-out/bin:$PATH" sh bench/run.sh microagent kimi opencode
+PATH="$PWD/zig-out/bin:$PATH" sh bench/overhead.sh
+GAUNTLET_TIMEOUT=12m GAUNTLET_VERIFY='zig build test' PATH="$PWD/zig-out/bin:$PATH" sh bench/gauntlet.sh microagent kimi
 ```
 
-`make bench`, `make overhead` and `make gauntlet` wrap those three, each building the binary and
-putting it on PATH first. `make instructions CHECK=--check` checks retired instructions against
+`make bench`, `make overhead` and `make gauntlet` wrap those three, each building the binary
+(`ReleaseSmall`, the shipped build, whatever `OPT` names) and
+putting it on PATH first. A direct script run takes whatever `microagent` PATH names, so the
+`zig build -Doptimize=ReleaseSmall` line above is what keeps its figures in the shipped mode;
+`microagent --version` names the mode the binary was built in. `make instructions CHECK=--check` checks retired instructions against
 `bench/instructions.baseline`. Harbor runs are driven by `bench/harbor.sh`; see
 [integrations/harbor/README.md](../integrations/harbor/README.md).
 

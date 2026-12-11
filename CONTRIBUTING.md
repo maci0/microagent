@@ -49,19 +49,19 @@ names the floor, read from `ruff.toml`'s `target-version`. `make preflight`
 reports missing tools and installation commands. It also notes missing `rg` and
 `ast-grep`: tests using them skip rather than fail, so install both to cover those paths.
 
-Install the pinned Python tools with:
+Install the pinned Python tools with `make lintenv` (needs `uv`, at the
+version `make required-uv-version` names):
 
 ```sh
-uv venv .scratch/lintenv --python 3.12
-uv pip install --python .scratch/lintenv/bin/python --require-hashes -r lint-requirements.txt
+make lintenv
 export PATH="$PWD/.scratch/lintenv/bin:$PATH"
 ```
 
 CI installs the ShellCheck `make required-shellcheck-version` names, from an
-upstream release with a pinned SHA-256. Run that version locally too: 0.11
-passes a pipeline in a command substitution that 0.12's
-`check-extra-masked-returns` refuses (`brew install shellcheck`, or use the
-upstream binary). `make lint-versions` checks the Python tool pins against the
+upstream release with a pinned SHA-256. Run that version locally too: an older
+ShellCheck passes a pipeline in a command substitution that the pinned
+version's `check-extra-masked-returns` refuses (`brew install shellcheck`, or
+use the upstream binary). `make lint-versions` checks the Python tool pins against the
 Makefile. Ruff targets Python 3.12, the Harbor adapter's floor.
 
 ## Before you push

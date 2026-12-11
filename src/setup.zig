@@ -56,10 +56,20 @@ test "setup takes its config from no flag, or only from a named file" {
     try std.testing.expectError(error.InvalidArguments, configArg(&.{ "--confi", "a.toml" }));
 }
 
-var key_terminal: ?std.posix.termios = null;
+/// The terminal settings `answer` saves while a secret is hidden, read by
+/// `cancelKeyInput` when SIGINT/SIGTERM arrives. The ready flag is atomic and
+/// is stored only after the copy is complete, so the handler never reads a
+/// torn `termios` if the signal lands between the copy and the handler
+/// install below: it sees either not-ready (nothing to restore yet -- ECHO is
+/// untouched at that point) or the whole saved value. Copying a whole struct
+/// through an atomic is not offered, so the plain slot is published by the
+/// release/acquire pair on `key_terminal_ready`, the same way `select`
+/// publishes `json_mode` in clispec.zig.
+var key_terminal: std.posix.termios = undefined;
+var key_terminal_ready: std.atomic.Value(bool) = .init(false);
 
 fn cancelKeyInput(_: std.posix.SIG) callconv(.c) void {
-    if (key_terminal) |saved| std.posix.tcsetattr(std.Io.File.stdin().handle, .NOW, saved) catch {};
+    if (key_terminal_ready.load(.acquire)) std.posix.tcsetattr(std.Io.File.stdin().handle, .NOW, key_terminal) catch {};
     std.process.exit(130);
 }
 
@@ -80,6 +90,7 @@ const Wizard = struct {
         var old_term: std.posix.Sigaction = undefined;
         if (terminal) |saved| {
             key_terminal = saved;
+            key_terminal_ready.store(true, .release);
             const action: std.posix.Sigaction = .{ .handler = .{ .handler = cancelKeyInput }, .mask = std.posix.sigemptyset(), .flags = 0 };
             std.posix.sigaction(.INT, &action, &old_int);
             std.posix.sigaction(.TERM, &action, &old_term);
@@ -88,7 +99,7 @@ const Wizard = struct {
             std.posix.tcsetattr(std.Io.File.stdin().handle, .NOW, saved) catch {};
             std.posix.sigaction(.INT, &old_int, null);
             std.posix.sigaction(.TERM, &old_term, null);
-            key_terminal = null;
+            key_terminal_ready.store(false, .release);
             net.writeErr(self.io, "\n");
         };
         if (terminal) |saved| {
@@ -163,22 +174,29 @@ const Wizard = struct {
         if (sandbox != cfg.sandbox.enabled) try self.set("sandbox", "enabled", if (sandbox) "true" else "false");
 
         var disabled = cfg.disabled_tools;
-        for (std.enums.values(chat.Tool)) |builtin_tool| {
+        const tools = chat.tools();
+        // Kept in step with `disabled` below, so the check inside the
+        // loop reads a maintained count rather than recounting the set
+        // on every answer, and the closing test reads the same figure.
+        var disabled_count: isize = @intCast(disabled.count());
+        for (tools) |builtin_tool| {
+            const was_disabled = disabled.contains(builtin_tool);
             const label = try self.arena.print("Enable {s} tool?", .{@tagName(builtin_tool)});
             const enabled = enabled: while (true) {
-                const wanted = try self.yes(label, !disabled.contains(builtin_tool));
-                if (!wanted and !disabled.contains(builtin_tool) and disabled.count() + 1 == std.enums.values(chat.Tool).len) {
+                const wanted = try self.yes(label, !was_disabled);
+                if (!wanted and !was_disabled and disabled_count + 1 == @as(isize, @intCast(tools.len))) {
                     net.writeErr(self.io, "At least one built-in tool must stay enabled.\n");
                     continue;
                 }
                 break :enabled wanted;
             };
-            if (enabled == disabled.contains(builtin_tool)) {
+            if (enabled == was_disabled) {
                 try self.set(try self.arena.print("tools.{s}", .{@tagName(builtin_tool)}), "enabled", if (enabled) "true" else "false");
                 disabled.setPresent(builtin_tool, !enabled);
+                disabled_count += if (enabled) -@as(isize, @intFromBool(was_disabled)) else @as(isize, 1);
             }
         }
-        if (disabled.count() == std.enums.values(chat.Tool).len) return error.AllToolsDisabled;
+        if (disabled_count == @as(isize, @intCast(tools.len))) return error.AllToolsDisabled;
         net.writeErr(self.io, "Remote tools send queries to their configured endpoints when called.\n");
         for (std.enums.values(mcp.Preset)) |preset| {
             const setting = cfg.presets.get(preset);
@@ -194,6 +212,86 @@ const Wizard = struct {
     }
 };
 
+/// Two `microagent setup` processes saving the same config cannot both
+/// pass the unchanged-file check and then overwrite each other: the reread
+/// before the save is a compare, not a lock, and the window between that
+/// reread and the rename that publishes the wizard's text is where a second
+/// save's bytes (and the first save's `<path>.bak`, written from the same
+/// `original`) would be lost without a trace. The reread-to-rename section
+/// in `run` therefore runs under an exclusive advisory lock, held until the
+/// rename and its directory flush are done, non-blocking so a second setup
+/// refuses at once instead of waiting on a prompt the holder may never
+/// answer. Advisory only: a writer that never takes it can still rename,
+/// but every setup of this tool takes it, which is the race here. A crashed
+/// holder loses the lock with its file descriptor, so a later setup is
+/// never wedged by a stale lock.
+///
+/// The lock is taken on the config file itself, opened through the caller's
+/// spelling, never on a sibling named from that spelling (`<path>.setup-lock`):
+/// a sibling keys the lock to the name, not the file, so two setups naming
+/// one config through different spellings -- a symlink and its target, a
+/// relative and an absolute path -- take locks on different files, both
+/// proceed past the reread, and the second rename silently replaces the
+/// first. Opening the config follows the spelling to the one inode every
+/// spelling names, so every setup of that file contends on one lock. The
+/// holder saves by rename, which replaces the name while the lock stays on
+/// the old inode: a setup that opens the name after that rename locks the
+/// new inode uncontended, but its reread then compares against the bytes
+/// the first save published and refuses, which is the same refusal the
+/// contended path gives -- no save built on replaced bytes lands either way.
+const setup_lock_suffix = ".setup-lock";
+
+/// Keep one owner-only copy of the config a save replaces, beside it as
+/// `<path>.bak`. Best-effort: a copy that cannot be kept costs the way back,
+/// never the save, so failure is named on stderr and reported as `false`
+/// rather than propagated. `writeFileAtomic` carries an existing
+/// destination's mode over, so a loose pre-existing `.bak` is tightened
+/// before the write and a fresh one is created owner-only first (and
+/// tightened again after the write), the way the config itself is
+/// tightened in `run`.
+fn keepRollbackCopy(io: std.Io, arena: std.mem.Allocator, path: []const u8, original: []const u8) !bool {
+    const bak = try arena.print("{s}.bak", .{path});
+    var kept = true;
+    // `writeFileAtomic` carries the destination's mode over, so a `bak` left by
+    // an older save, a hand copy, or a umask-default create carries its old,
+    // looser mode (0644 observed) onto bytes holding the previous api_key.
+    // Tighten before the write, as the config itself is tightened in `run`, and
+    // fail the copy (not the save) when the tighten fails: a readable rollback
+    // is not kept as a way back. A first `bak` has no mode to tighten, and
+    // the tighten after the write would leave the renamed copy readable
+    // (0644) until it runs -- another local process can open it in that
+    // window -- so create it owner-only first instead: the writer then
+    // carries 0600 onto the first copy from the start, and this whole
+    // section runs under the save lock in `run`, so no second setup races
+    // the create.
+    {
+        var placeholder = std.Io.Dir.cwd().createFile(io, bak, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) }) catch |err| blk: {
+            net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+            kept = false;
+            break :blk null;
+        };
+        if (placeholder) |*file| file.close(io);
+    }
+    if (kept) std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| {
+        net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+        kept = false;
+    };
+    if (kept) net.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
+        net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+        kept = false;
+    };
+    // The pre-create above already tightens a first `bak` before the
+    // writer can publish it; tighten again after the write, so a copy
+    // whose writer carried a looser mode over is still refused a readable
+    // rollback rather than kept as one.
+    if (kept) std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| {
+        net.note(io, arena, "microagent: the previous config beside {s} could not be kept private ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+        kept = false;
+    };
+    if (kept) net.note(io, arena, "Previous config kept beside it: {s}\n", .{chat.safeTextAll(arena, bak)});
+    return kept;
+}
+
 pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model: []const u8, max_bytes: usize) !bool {
     const original = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes));
     const cfg = config.parse(arena, original);
@@ -206,6 +304,26 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     try wizard.questions(default_model);
     const result = config.parse(arena, wizard.text);
     if (result.problem != null or result.tool_problem != null or wizard.text.len > max_bytes) return error.InvalidConfig;
+    // The final reread-and-save section, under the lock named at
+    // `setup_lock_suffix`: without it two setups answering the same
+    // questions read the same file, reread the same file, and rename over
+    // each other, the second save silently replacing the first and both
+    // `<path>.bak` copies holding the bytes neither save replaced.
+    // Non-blocking, so a second setup refuses at once instead of waiting
+    // on a lock whose holder is saving for the same seconds it is: the
+    // operator re-runs it against the config the first save left, which is
+    // the answer the reread below gives for a save that already landed.
+    // Locked on the config itself (see `setup_lock_suffix`): opening it
+    // follows any spelling -- symlink, relative, hard link -- to the one
+    // inode every setup of this file contends on, where a `<path>.setup-lock`
+    // sibling would give each spelling its own uncontended lock file.
+    var setup_lock = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.FileNotFound => return error.ConfigChangedDuringSetup,
+        else => |e| return e,
+    };
+    defer setup_lock.close(io);
+    const locked = setup_lock.tryLock(io, .exclusive) catch return error.ConfigChangedDuringSetup;
+    if (!locked) return error.ConfigChangedDuringSetup;
     const latest = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes));
     if (!std.mem.eql(u8, latest, original)) return error.ConfigChangedDuringSetup;
     var changed = false;
@@ -220,32 +338,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
         // the operator knows where the way back is. Best-effort only: a copy
         // that cannot be kept costs the way back, never the save, so it is
         // named on stderr and the save goes on.
-        const bak = try arena.print("{s}.bak", .{path});
-        // `writeFileAtomic` carries the destination's mode over, so a `bak` left by
-        // an older save, a hand copy, or a umask-default create carries its old,
-        // looser mode (0644 observed) onto bytes holding the previous api_key.
-        // Tighten before the write, as the config itself is tightened above, and
-        // fail the copy (not the save) when the tighten fails: a readable rollback
-        // is not kept as a way back.
-        var kept = true;
-        std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => {
-                net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
-                kept = false;
-            },
-        };
-        if (kept) net.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
-            net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
-            kept = false;
-        };
-        // A first `bak` did not exist to tighten: the atomic writer created it
-        // with the default mode, so tighten it now too.
-        if (kept) std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| {
-            net.note(io, arena, "microagent: the previous config beside {s} could not be kept private ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
-            kept = false;
-        };
-        if (kept) net.note(io, arena, "Previous config kept beside it: {s}\n", .{chat.safeTextAll(arena, bak)});
+        _ = try keepRollbackCopy(io, arena, path, original);
         try net.writeFileAtomic(io, std.Io.Dir.cwd(), path, wizard.text);
         changed = true;
     }
@@ -253,30 +346,84 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     return changed;
 }
 
+test "a second setup is refused the save lock while one is held" {
+    // The lock `run` holds from the final reread through the rename is
+    // what makes that reread a lock rather than a compare: without it two
+    // setups answering the same questions reread the same file and rename
+    // over each other, the second save silently replacing the first. A
+    // non-blocking exclusive attempt is refused while one is held, so the
+    // second setup reports the conflict the reread reports for a save that
+    // already landed instead of waiting on the first one's seconds.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    var held = try dir.createFile(io, "config.toml", .{ .read = true, .truncate = false, .lock = .exclusive });
+    defer held.close(io);
+    var blocked = try dir.openFile(io, "config.toml", .{ .mode = .read_only });
+    defer blocked.close(io);
+    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+}
+
+test "a second setup through a symlink is refused the save lock" {
+    // `run` locks the config the caller's spelling opens, not a sibling
+    // named from that spelling: a `<path>.setup-lock` file would key the
+    // lock to the name, so a setup naming the config through a symlink (or
+    // a relative path, or a hard link) would take a different, uncontended
+    // lock file past a holder using the target's own name, both rereads
+    // would pass, and the second save would replace the first without a
+    // trace. Opening the spelled path follows the link to the one inode
+    // every spelling names, so the attempt through the link is refused
+    // while the target itself holds the lock -- the same refusal `run`
+    // gives a setup that arrives while another is saving.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.writeFile(io, .{ .sub_path = "config.toml", .data = "model = \"x\"\n" });
+    try dir.symLink(io, "config.toml", "link.toml", .{});
+    var held = try dir.openFile(io, "config.toml", .{ .mode = .read_only });
+    defer held.close(io);
+    try std.testing.expect(try held.tryLock(io, .exclusive));
+    var blocked = try dir.openFile(io, "link.toml", .{ .mode = .read_only });
+    defer blocked.close(io);
+    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+}
+
 test "a setup rollback copy for a readable config is kept owner-only" {
     // A config a wizard save replaces may hold an api_key. The rollback copy
     // is written through the atomic writer, which carries an existing
     // destination's mode over -- so a loose pre-existing .bak would publish
-    // the previous key at 0644, and a fresh .bak takes the default mode. The
-    // run tightens both cases; this holds the observable half of that promise
-    // through `run` itself, which needs stdin answers, so it drives the two
-    // operations the fix is made of against the same writer the run uses.
+    // the previous key at 0644, and a fresh .bak takes the default mode.
+    // `run` tightens both cases through `keepRollbackCopy`; driving that
+    // helper (rather than re-enacting its chmod calls here) is what keeps
+    // this test honest: deleting either tighten from the helper fails it.
     if (@import("builtin").os.tag == .windows) {
         std.debug.print("\nskipped: Windows, where the owner-only mode this test holds has no meaning\n", .{});
         return error.SkipZigTest;
     }
     const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = tmp.dir;
+    // `keepRollbackCopy` works relative to the cwd, as `run` does; run this
+    // test from inside its directory and restore the cwd on the way out.
+    const saved_cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
+    const tmp_rel = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const tmp_path = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, arena);
+    defer std.process.setCurrentPath(io, saved_cwd) catch {};
+    try std.process.setCurrentPath(io, tmp_path);
     // Existing loose destination: the writer alone would keep 0644.
     try dir.writeFile(io, .{ .sub_path = "config.toml.bak", .data = "stale" });
     try dir.setFilePermissions(io, "config.toml.bak", .fromMode(0o644), .{});
-    try dir.setFilePermissions(io, "config.toml.bak", .fromMode(0o600), .{});
-    try net.writeFileAtomic(io, dir, "config.toml.bak", "api_key = \"sk-old\"\n");
+    try std.testing.expect(try keepRollbackCopy(io, arena, "config.toml", "api_key = \"sk-old\"\n"));
     try std.testing.expectEqual(@as(u16, 0o600), (try dir.statFile(io, "config.toml.bak", .{})).permissions.toMode() & 0o777);
-    // Fresh destination: tighten after the write, as `run` does.
-    try net.writeFileAtomic(io, dir, "fresh.toml.bak", "api_key = \"sk-old\"\n");
-    try dir.setFilePermissions(io, "fresh.toml.bak", .fromMode(0o600), .{});
+    try std.testing.expectEqualStrings("api_key = \"sk-old\"\n", try dir.readFileAlloc(io, "config.toml.bak", arena, .limited(1024)));
+    // Fresh destination: no pre-existing .bak to tighten before the write.
+    try std.testing.expect(try keepRollbackCopy(io, arena, "fresh.toml", "api_key = \"sk-old\"\n"));
     try std.testing.expectEqual(@as(u16, 0o600), (try dir.statFile(io, "fresh.toml.bak", .{})).permissions.toMode() & 0o777);
+    try std.testing.expectEqualStrings("api_key = \"sk-old\"\n", try dir.readFileAlloc(io, "fresh.toml.bak", arena, .limited(1024)));
 }

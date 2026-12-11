@@ -1,7 +1,18 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    // Default to each architecture's baseline CPU unless the caller names one
+    // with `-Dcpu=`. Release assets are built with only `-Dtarget=` (see the
+    // Makefile), which resolves to that baseline, so the shipped level is the
+    // baseline on every arch. The empty default target instead resolves a
+    // bare host build to the build machine's native CPU:
+    // the binary then carries AVX/AVX-512 and faults on any simpler CPU,
+    // while passing every test run on the machine that built it. Naming the
+    // baseline here makes the README's plain `zig build -Doptimize=ReleaseSmall`
+    // and the Makefile's host build the level that ships, and leaves an
+    // explicit `-Dcpu=<model>` (including `native` for a local experiment) as
+    // the only way off it.
+    const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline } });
     const optimize = b.standardOptimizeOption(.{});
     // A bare `zig build` is the README's first command, so it cannot leave the
     // compiler question to the Makefile: `make install` and `release-assets`
@@ -134,7 +145,15 @@ pub fn build(b: *std.Build) void {
     // sources behind the tests are unchanged, so it costs a run that edited
     // the test fixtures nothing and a run that touched main the seconds an
     // optimizing-less build of one file costs.
-    test_step.dependOn(&exe.step);
+    //
+    // A filtered run is the edit loop and names the tests it runs, so it
+    // brings neither the compile above nor the clispec run below into the
+    // test step, and pays for neither on every iteration. The unfiltered
+    // run keeps both, because it is the one that has to say the entry
+    // point compiles, and CONTRIBUTING.md already says a green filtered
+    // run is not the gate. The safety step below keeps its filter either
+    // way: it compiles no program, so there is nothing to skip there.
+    if (test_filter == null) test_step.dependOn(&exe.step);
 
     // The suite cannot call `main` with a real argv. This runs the binary the
     // test step just compiled and checks schema, `-o json`, and a JSON failure.
@@ -151,7 +170,7 @@ pub fn build(b: *std.Build) void {
     const run_clispec = b.addRunArtifact(clispec_check);
     run_clispec.addArtifactArg2(exe, .{});
     pin_test_env(run_clispec);
-    test_step.dependOn(&run_clispec.step);
+    if (test_filter == null) test_step.dependOn(&run_clispec.step);
 
     // Keep the existing test-sanitize command, but use Zig's optimized safety
     // checks: sanitize_c only instruments C, and this program has no C sources.
@@ -184,7 +203,7 @@ pub fn build(b: *std.Build) void {
     pin_test_env(run_safe_copy);
 
     // These tests read tracked files directly from the build root.
-    for ([_][]const u8{
+    const fixed_inputs = [_][]const u8{
         "src/acp.zig",
         "src/chat.zig",
         "src/clispec.zig",
@@ -205,9 +224,48 @@ pub fn build(b: *std.Build) void {
         "config.example.toml",
         "integrations/harbor/microagent_agent.py",
         "integrations/harbor/README.md",
-    }) |path| {
+    };
+    for (fixed_inputs) |path| {
         run_tests.addFileInput(b.path(path));
         run_safety.addFileInput(b.path(path));
+    }
+
+    // The import-graph test iterates src/ itself, so the set of files there
+    // is an input no fixed list can name: a new module nobody imports yet
+    // changed no listed file, and the cached run step passed without
+    // re-reading the directory the test exists to check. Depend on the
+    // directory's entries so adding or removing a file re-configures the
+    // graph (and the run step's hash), and enumerate src/*.zig at graph
+    // time so each file is named as a run input.
+    b.dependOnDirectoryContents(b.path("src"));
+    {
+        var src_dir = std.Io.Dir.cwd().openDir(b.graph.io, "src", .{ .iterate = true }) catch
+            @panic("cannot open src/ to name the test inputs it holds");
+        defer src_dir.close(b.graph.io);
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = src_dir.iterate();
+        while (it.next(b.graph.io) catch @panic("cannot list src/ to name the test inputs it holds")) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+            names.append(b.allocator, b.dupe(entry.name)) catch @panic("OOM");
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                return std.mem.lessThan(u8, lhs, rhs);
+            }
+        }.lessThan);
+        for (names.items) |name| {
+            const path = b.pathJoin(&.{ "src", name });
+            var listed = false;
+            for (fixed_inputs) |fixed| {
+                if (std.mem.eql(u8, fixed, path)) {
+                    listed = true;
+                    break;
+                }
+            }
+            if (listed) continue;
+            run_tests.addFileInput(b.path(path));
+            run_safety.addFileInput(b.path(path));
+        }
     }
 
     const safety_step = b.step("test-sanitize", "Run unit tests optimized with runtime safety checks");
@@ -229,7 +287,11 @@ fn fixedSpawnLibrary(b: *std.Build) std.Build.LazyPath {
     const lib_dir = library.path orelse cwd;
     const threaded_path = b.pathJoin(&.{ lib_dir, "std/Io/Threaded.zig" });
     b.dependOnFileContents(b.graph.cwdRelativePath(threaded_path));
-    const source = std.Io.Dir.cwd().readFileAlloc(b.graph.io, threaded_path, b.allocator, .unlimited) catch
+    // Bounded, not `.unlimited`: the pinned file is 829,113 bytes on 0.17.1.
+    // A larger bound that still refuses a runaway read (a replaced lib dir
+    // handing back something else) without refusing the pinned toolchain;
+    // the `count != 1` check below proves the content is the expected one.
+    const source = std.Io.Dir.cwd().readFileAlloc(b.graph.io, threaded_path, b.allocator, .limited(4 * 1024 * 1024)) catch
         @panic("cannot read Zig's process spawn implementation");
     const old =
         \\        const child_err: process.SpawnError = @errorCast(@errorFromInt(child_err_int));
@@ -254,8 +316,14 @@ fn fixedSpawnLibrary(b: *std.Build) std.Build.LazyPath {
         @panic("Zig's process spawn implementation changed; review the cleanup workaround");
     const patched = std.mem.replaceOwned(u8, b.allocator, source, old, replacement) catch @panic("OOM");
     const files = b.addWriteFiles();
+    // Only the `.zig` sources (and `zig.h`) are ever opened by compiling this
+    // graph: it links no libc, imports no C, and `@embedFile`s nothing from
+    // std. Copying the whole lib dir beside them put 19,515 files (187 MB,
+    // 133 MB of it `libc/` headers no target here reads) into every cold
+    // cache; `include_extensions` keeps the 887 `.zig`/`zig.h` files.
     _ = files.addCopyDirectory(b.graph.cwdRelativePath(lib_dir), "", .{
         .exclude_extensions = &.{"Threaded.zig"},
+        .include_extensions = &.{ ".zig", "zig.h" },
     });
     _ = files.add("std/Io/Threaded.zig", patched);
     return files.getDirectory();

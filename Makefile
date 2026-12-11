@@ -15,9 +15,20 @@ BIN := zig-out/bin/microagent
 export LC_ALL := C
 export TZ := UTC
 
+# SOURCE_DATE_EPOCH is the reproducible-builds.org timestamp every build
+# here honors: `sbom` already defaults it to the commit's author date, and
+# `check-reproducible` varies it between builds expecting no byte to move.
+# Defaulting it once, here, means a plain `make`, `make musl` and
+# `make release-assets` stamp that same source-derived time rather than
+# the wall clock on the machine that happened to build them, so a laptop
+# rehearsal and the tag publish byte-identical assets even if a future
+# toolchain or codegen starts embedding a build timestamp. A caller that
+# sets SOURCE_DATE_EPOCH still decides, the same way `sbom` lets it.
+export SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%at 2>/dev/null)
+
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight lintenv version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -161,9 +172,9 @@ preflight:
 	    shellcheck) \
 	      echo "$$tool is not on PATH: a system package, 'apt-get install -y shellcheck', or 'brew install shellcheck'" >&2 ;; \
 	    ruff) \
-	      echo "$$tool is not on PATH: 'uv tool install ruff@$(RUFF_VERSION)'" >&2 ;; \
+	      echo "$$tool is not on PATH: 'make lintenv' builds the pinned venv, then export PATH=\"\$$PWD/.scratch/lintenv/bin:\$$PATH\"" >&2 ;; \
 	    yamllint) \
-	      echo "$$tool is not on PATH: 'uv tool install yamllint==$(YAMLLINT_VERSION)'" >&2 ;; \
+	      echo "$$tool is not on PATH: 'make lintenv' builds the pinned venv, then export PATH=\"\$$PWD/.scratch/lintenv/bin:\$$PATH\"" >&2 ;; \
 	    git) \
 	      echo "$$tool is not on PATH: every linter's file list is read from it with 'git ls-files', so a clone without it lints nothing" >&2 ;; \
 	    python3) \
@@ -173,7 +184,7 @@ preflight:
 	  esac; \
 	done; \
 	if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import yaml' >/dev/null 2>&1; then \
-	  echo "python3 cannot import PyYAML: install lint-requirements.txt into a venv on PATH (see CONTRIBUTING.md)" >&2; \
+	  echo "python3 cannot import PyYAML: 'make lintenv' builds the pinned venv, then export PATH=\"\$$PWD/.scratch/lintenv/bin:\$$PATH\" (see CONTRIBUTING.md)" >&2; \
 	  bad=1; \
 	fi; \
 	for tool in $(PREFLIGHT_SKIPPED_TOOLS); do \
@@ -187,19 +198,39 @@ preflight:
 	done; \
 	test "$$bad" -eq 0
 
+# The pinned linter venv `make check` needs, at the path CONTRIBUTING.md names.
+# CI builds the same venv in setup-linters; this is the local spelling of that
+# step, so a fresh clone reaches a green `make check` with two commands
+# (`make lintenv`, then the export line it prints) instead of hand-running the
+# three from CONTRIBUTING. The venv goes in gitignored .scratch/, never a
+# global `uv tool install`, which would put a second, unpinned-by-hash ruff
+# and yamllint on PATH ahead of the gate's versions. Needs uv itself; when it
+# is missing the remedy names the pinned version CI installs. The Python floor
+# is PYTHON_FLOOR's source (ruff.toml's target-version), not a second literal:
+# lint-versions holds that line and the venv floor to the same value.
+LINTENV := .scratch/lintenv
+lintenv:
+	@command -v uv >/dev/null 2>&1 || { \
+	  echo "uv is not on PATH: 'make lintenv' needs it to build $(LINTENV); install uv $(UV_VERSION) (the version required-uv-version names and CI installs) from its pinned release at https://github.com/astral-sh/uv/releases/tag/$(UV_VERSION) and verify it before running it; do not pipe an installer into a shell" >&2; \
+	  exit 1; }
+	uv venv $(LINTENV) --python $(PYTHON_FLOOR) --clear --allow-existing
+	uv pip install --python $(LINTENV)/bin/python --require-hashes -r lint-requirements.txt
+	@printf '%s\n' "lintenv ready: export PATH=\"\$$PWD/$(LINTENV)/bin:\$$PATH\"  # then 'make check'"
+
 # `make check` is what CI runs; run it before pushing.
 help:
 	@printf '%s\n' \
 	  'help                  this list' \
 	  'default               the ReleaseSmall build, the target bare make runs' \
 	  'build                 zig build -Doptimize=$(OPT) -> $(BIN)' \
-	  'musl                  static musl binary for integrations/harbor, for this host ($(MUSL_ARCH))' \
+	  'musl                  static musl binary for integrations/harbor, for this host ($(MUSL_ARCH)), on the ReleaseSmall (shipped) build' \
 	  'version               the version build.zig.zon declares' \
 	  'test [FILTER=...]     the whole unit test suite, or only the tests FILTER names' \
 	  'test-cli              built CLI against a loopback provider (also in unfiltered test)' \
 	  'watch [FILTER=...]    the same tests again on every source change, until Ctrl-C' \
 	  'test-sanitize         optimized tests with Zig runtime safety checks' \
 	  'preflight             name every tool check and lint need that is not on PATH, and every one whose absence skips tests' \
+	  'lintenv               build the pinned linter venv in .scratch/lintenv (then export its bin on PATH)' \
 	  'fmt                   rewrite every tracked .zig, .zon and .py file in format style' \
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
 	  'fmt-check             zig fmt --check over the tracked .zig and .zon files, without rewriting; the .py format check is lint-python' \
@@ -211,6 +242,7 @@ help:
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
 	  'lint-python           ruff check and ruff format --check over every tracked .py file' \
 	  'lint-yaml             yamllint over every tracked .yml and .yaml file' \
+	  'lint-toml             parse every tracked .toml file with tomllib' \
 	  'lint-md               the Markdown checks over every tracked .md file, which no other linter reads' \
 	  'check-refs            every src/path:line citation in a .md file names the line its symbol is on, and a bare one names a line with code on it' \
 	  'check-refs FIX=1      rewrite each stale citation to the line its symbol is on' \
@@ -221,10 +253,10 @@ help:
 	  'check-targets         the published targets are the asset names update asks for, and the Harbor adapter names the same binary' \
 	  'zig-version           refuse a zig older than build.zig.zon requires, and name a newer one' \
 	  'zig-release-version  refuse a zig other than the one the release assets are built with' \
-	  'bench AGENTS=...      three coding tasks through each harness' \
-	  'gauntlet AGENTS=...   the same gauntlet review on a fresh clone, per harness' \
+	  'bench AGENTS=...      three coding tasks through each harness, on the ReleaseSmall (shipped) build' \
+	  'gauntlet AGENTS=...   the same gauntlet review on a fresh clone, per harness, on the ReleaseSmall build' \
 	  'instructions [CHECK=--check]  retired instructions per unit, against bench/instructions.baseline' \
-	  'overhead              startup and first-request cost per harness' \
+	  'overhead              startup and first-request cost per harness, on the ReleaseSmall build' \
 	  'install               install the binary, man page and license into ~/.local, or PREFIX= and DESTDIR= elsewhere' \
 	  'release-assets        cross-build every published target into dist/' \
 	  'release-assets TAG=vX.Y.Z  the same, named as release.yml publishes them' \
@@ -252,7 +284,7 @@ help:
 	  'required-zig-version  the zig version build.zig.zon declares' \
 	  'required-shellcheck-version  the shellcheck version setup-linters installs' \
 	  'required-uv-version   the uv version setup-linters installs' \
-	  'clean                 remove zig-out, .zig-cache, dist and the Harbor musl binary'
+	  'clean                 remove zig-out, .zig-cache, dist, the cross-build prefix (.scratch/cross) and the Harbor musl binary'
 
 # The version build.zig.zon declares. ci.yml and release.yml both refuse a
 # release whose tag and whose binary disagree, and both read it through here so
@@ -351,8 +383,15 @@ endif
 # `check-reproducible`, which compares two builds rather than a build against a
 # pin. `zig-release-version` is what makes a rehearsal on a laptop the same
 # bytes the tag publishes, which is the claim CONTRIBUTING.md makes.
+# Pin ReleaseSmall, the shipped mode, whatever OPT names, for the reason
+# `bench` names above it: the Harbor adapter runs this binary inside task
+# containers and a scored run reads its figures, so an ambient
+# `OPT=Debug` or `OPT=ReleaseFast` would put an unshipped mode's binary
+# where the shipped one is expected, with no sign on the result. The
+# release targets below (`release-assets`, `check-asset-run`,
+# `check-reproducible`) already pin the same mode.
 musl: zig-release-version
-	$(ZIG) build -Dtarget=$(MUSL_ARCH)-linux-musl -Doptimize=$(OPT) --prefix $(CROSS_PREFIX)/$(MUSL_ARCH)-linux-musl
+	$(ZIG) build -Dtarget=$(MUSL_ARCH)-linux-musl -Doptimize=ReleaseSmall --prefix $(CROSS_PREFIX)/$(MUSL_ARCH)-linux-musl
 	cp $(CROSS_PREFIX)/$(MUSL_ARCH)-linux-musl/bin/microagent $(MUSL_BINARY).tmp
 	mv $(MUSL_BINARY).tmp $(MUSL_BINARY)
 
@@ -474,6 +513,11 @@ BUILD_INPUT_PATHS := src build.zig build.zig.zon config.example.toml integration
 # The Python and YAML the linters read, for the same reason.
 PY_SOURCES := $(shell $(TRACKED) '*.py')
 YAML_SOURCES := $(shell $(TRACKED) '*.yml' '*.yaml')
+# The TOML other tools read, for the same reason: a malformed ruff.toml
+# is a lint gate that cannot start, and config.example.toml is embedded
+# in the binary, so a syntax slip there ships broken rather than red.
+# `tomllib` is stdlib from the Python floor up, so no new tool is needed.
+TOML_SOURCES := $(shell $(TRACKED) '*.toml')
 # The prose, for the same reason and one more on top of it: it is the only
 # tracked file kind nothing else here reads, so a defect in a code fence or a
 # trailing space is checked by no target in this file and the gate passes.
@@ -537,7 +581,7 @@ check-zig:
 # repeating the targets, so a linter added here reaches a push and a tag.
 # .github/dependabot.yml is the other thing to keep in step, since it decides
 # what opens a bump for these.
-lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets lint-shell lint-ci lint-python lint-yaml lint-md check-refs
+lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets lint-shell lint-ci lint-python lint-yaml lint-toml lint-md check-refs
 
 # The gate's own checks live in scripts/, not in recipes here, so shellcheck
 # reads them: a recipe is shell nothing lints, and these are the code that
@@ -687,7 +731,14 @@ zig-release-version:
 # It is a defect class rather than a spelling, and enabling its optional
 # check requires ShellCheck 0.11. The three that stay off are enabled per file with a `# shellcheck
 # disable=`, preceded by the `# because:` line lint-shell below asks for.
-SHELLCHECK_CHECKS := check-set-e-suppressed,check-unassigned-uppercase,deprecate-which,avoid-nullary-conditions,check-extra-masked-returns,quote-safe-variables,useless-use-of-cat,avoid-negated-conditions
+#
+# require-double-brackets and require-double-equals are on rather than
+# deferred with them: the tree passes both, over the tracked scripts and
+# over the `run:` bodies lint-ci extracts, after spelling the workflow
+# bodies' `[` tests as `[[`. A `[ a = b ]` in a bash step is one word-split
+# away from a different test than the one written, which is the defect
+# class the bracket buys out.
+SHELLCHECK_CHECKS := check-set-e-suppressed,check-unassigned-uppercase,deprecate-which,avoid-nullary-conditions,check-extra-masked-returns,quote-safe-variables,useless-use-of-cat,avoid-negated-conditions,require-double-brackets,require-double-equals
 SHELLCHECK_OPTS := -x --enable=$(SHELLCHECK_CHECKS)
 
 # A `# because:` line is what stands between a suppression and a finding nobody
@@ -811,6 +862,10 @@ lint-yaml:
 	@test -n "$(YAML_SOURCES)" || { echo "no tracked .yml or .yaml file to lint" >&2; exit 1; }
 	yamllint -c .yamllint --strict $(YAML_SOURCES)
 
+lint-toml:
+	@test -n "$(TOML_SOURCES)" || { echo "no tracked .toml file to lint" >&2; exit 1; }
+	@python3 -c 'import sys, tomllib; [tomllib.load(open(f, "rb")) for f in sys.argv[1:]]' $(TOML_SOURCES)
+
 # The Markdown, which no other target here reads: zig fmt has no opinion on a
 # prose file, and the three linters above each cover one language that is not
 # this one. It is the largest surface in the tree and carries the install
@@ -841,22 +896,45 @@ check-refs:
 # the other direction: ci.yml does not run this target whole, because the
 # linters are installed in the lint job's own step, so it names that target in a
 # step of its own rather than letting it gate a laptop alone.
+#
+# Each step is timed and its line printed as it finishes, pass or fail
+# (`check: test 42s`), because nothing else here records where this gate's
+# minutes go: without the line a slow step is known only after the whole run,
+# and a step that grows between runs has no history to compare against. The
+# times are whole seconds from `date +%s`, which both GNU and BSD date spell
+# the same way; a step under a second prints 0s. A failure prints its line on
+# stderr and exits with the step's own status, so a red run still names the
+# step that stopped it and what it cost. The hosted jobs keep the same
+# information per step from the runner's own step timings; this is the local
+# gate's copy of it, and the two read the same targets.
 check:
-	$(MAKE) preflight
-	$(MAKE) zig-version
-	$(MAKE) python-floor
-	$(MAKE) check-unreleased
-	$(MAKE) check-changelog-history
-	$(MAKE) check-changelog-tags
-	$(MAKE) check-readme
-	$(MAKE) check-help
-	$(MAKE) check-man
-	$(MAKE) check-zig
-	$(MAKE) fmt-check
-	$(MAKE) lint
-	$(MAKE) test
-	$(MAKE) test-sanitize
-	$(MAKE) check-binary OPT=ReleaseSmall
+	@set -eu; \
+	run_timed() { \
+	  _t_name=$$1; shift; \
+	  _t_start=$$(date +%s); \
+	  if "$$@"; then \
+	    echo "check: $$_t_name $$(( $$(date +%s) - _t_start ))s"; \
+	  else \
+	    _t_rc=$$?; \
+	    echo "check: $$_t_name FAILED in $$(( $$(date +%s) - _t_start ))s" >&2; \
+	    exit $$_t_rc; \
+	  fi; \
+	}; \
+	run_timed preflight $(MAKE) preflight; \
+	run_timed zig-version $(MAKE) zig-version; \
+	run_timed python-floor $(MAKE) python-floor; \
+	run_timed check-unreleased $(MAKE) check-unreleased; \
+	run_timed check-changelog-history $(MAKE) check-changelog-history; \
+	run_timed check-changelog-tags $(MAKE) check-changelog-tags; \
+	run_timed check-readme $(MAKE) check-readme; \
+	run_timed check-help $(MAKE) check-help; \
+	run_timed check-man $(MAKE) check-man; \
+	run_timed check-zig $(MAKE) check-zig; \
+	run_timed fmt-check $(MAKE) fmt-check; \
+	run_timed lint $(MAKE) lint; \
+	run_timed test $(MAKE) test; \
+	run_timed test-sanitize $(MAKE) test-sanitize; \
+	run_timed check-binary $(MAKE) check-binary OPT=ReleaseSmall
 
 # The bench scripts invoke each harness by bare name and skip the ones that are
 # not on PATH, so the binary this build just produced has to be findable.
@@ -864,17 +942,29 @@ BIN_DIR := $(dir $(abspath $(BIN)))
 
 # Three coding tasks through the selected harnesses; see bench/run.sh.
 #   make bench AGENTS="microagent kimi"
-bench: build
+#
+# These three build ReleaseSmall, the shipped mode, whatever OPT names, and
+# say so by building it themselves rather than inheriting $(OPT): each one
+# takes a figure a record reads (a wall time, a startup mean, a scored run),
+# and an ambient OPT=Debug or OPT=ReleaseFast would put that figure in a
+# mode nothing ships, with no sign on the row that it did. check-binary and
+# check-asset-run pin the same mode for the same reason. A comparator who
+# wants another mode builds it and runs the bench script directly, as
+# "Reproducing" in docs/benchmark.md does with ReleaseFast.
+bench:
+	$(MAKE) --no-print-directory build OPT=ReleaseSmall
 	PATH="$(BIN_DIR):$$PATH" sh bench/run.sh $(or $(AGENTS),microagent)
 
 # Startup latency and first-request cost per installed harness.
-overhead: build
+overhead:
+	$(MAKE) --no-print-directory build OPT=ReleaseSmall
 	PATH="$(BIN_DIR):$$PATH" sh bench/overhead.sh
 
 # The same gauntlet review on a pristine clone, once per harness, scored on what
 # landed rather than on plumbing; see bench/gauntlet.sh.
 #   make gauntlet AGENTS="microagent kimi"
-gauntlet: build
+gauntlet:
+	$(MAKE) --no-print-directory build OPT=ReleaseSmall
 	PATH="$(BIN_DIR):$$PATH" sh bench/gauntlet.sh $(or $(AGENTS),microagent)
 
 # Retired instructions per unit of work, per path a run walks. Not in `check`:
@@ -936,7 +1026,11 @@ DESTDIR ?=
 # PATH, so a contributor installing on a newer zig ships bytes no release ever
 # published and no checksum describes. `check` reached this only as one step
 # among the gate's, and a contributor reading the README runs `make install`
-# on its own.
+# on its own. Pin ReleaseSmall, the shipped mode, whatever OPT names (the
+# same pin `musl` and `bench` carry): an ambient `OPT=Debug` left an
+# unstripped debug binary, or `OPT=ReleaseFast` an unshipped mode's binary,
+# where the released one is expected, with no sign on the installed file.
+install: override OPT := ReleaseSmall
 install: zig-release-version build
 	install -d -m 755 $(DESTDIR)$(BINDIR)
 	if test -z "$(DESTDIR)" && test -f "$(DESTDIR)$(BINDIR)/microagent"; then cp -f "$(DESTDIR)$(BINDIR)/microagent" "$(DESTDIR)$(BINDIR)/microagent.prev" || exit 1; fi
@@ -1497,9 +1591,11 @@ check-hardening:
 # a clean tree, and `check-asset-run` asks the same two questions of the
 # cross-built asset, so the host build and the published one are never checked
 # by different commands.
+check-binary: override OPT := ReleaseSmall
 check-binary: build
 	./$(BIN) --version
 	./$(BIN) update --help >/dev/null
+	@test "$$(./$(BIN) --version)" = "microagent $$($(MAKE) --no-print-directory version) (ReleaseSmall)" || { echo "check-binary: the binary does not name the shipped mode" >&2; exit 1; }
 
 # The published asset for this host, cross-built and started. ci.yml runs it on
 # every push, once per runner that has a published target, and it was the one

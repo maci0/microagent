@@ -132,6 +132,22 @@ const Lines = struct {
         const at = std.mem.indexOfScalar(u8, self.rest, '\n') orelse return if (self.rest.len == 0) null else self.rest;
         return self.rest[0..at];
     }
+
+    /// Advance past the line `peek` just returned, without rescanning for
+    /// its newline: callers that peeked already paid for that scan.
+    fn skipPeeked(self: *Lines, line: []const u8) void {
+        // `line` is the head of `rest` by construction of `peek`.
+        self.rest = if (line.len == self.rest.len) "" else self.rest[line.len + 1 ..];
+    }
+
+    /// The next line and whether it opens a table, from the one newline scan
+    /// `completedValue` needs both answers from: `peek` then `next` scanned
+    /// to the same newline twice for every continuation line of a value.
+    fn nextPeeked(self: *Lines) ?struct { line: []const u8, opens_table: bool } {
+        const line = self.peek() orelse return null;
+        const trimmed = std.mem.trimStart(u8, line, " \t\r");
+        return .{ .line = line, .opens_table = trimmed.len != 0 and trimmed[0] == '[' };
+    }
 };
 
 /// Change one setting without serializing away comments, MCP tables or lists.
@@ -651,41 +667,29 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             continue;
         };
         {
-            // The table instance the key belongs to: the file top (always
-            // one), the sandbox, the open tool table by target, or the open
-            // MCP server by identity — a second `[[mcp]]` is a new table, so
-            // its keys are not repetitions of the first one's.
-            const qualified = if (section == .mcp and open != null)
-                arena.print("mcp{d}:{s}", .{ @intFromPtr(open.?), key }) catch key
-            else if (section == .sandbox)
-                arena.print("sandbox:{s}", .{key}) catch key
-            else if (section == .tool and open_tool != null)
-                arena.print("tool{s}:{s}", .{ switch (open_tool.?) {
-                    .builtin => |tool| @tagName(tool),
-                    .preset => |preset| @tagName(preset),
-                }, key }) catch key
-            else
-                arena.print(":{s}", .{key}) catch key;
-            // Only the file top is named: a repeated list key joins
-            // (`writable`, `deny_commands`), and a
-            // repeated `enabled` in a tool table is the documented
-            // last-line-wins, both pinned by tests with no problem counted.
-            // A repeated scalar at the top (`model`, `base_url`, `api_key`)
-            // drops the first line whole, which is the case worth a line.
+            // Only a top-level repetition is named (see below), so only a
+            // top-level key is recorded or printed into its qualified name:
+            // the qualified strings for the other sections are read by no
+            // comparison, and a key in one of them owes one allocation less
+            // per line. The `seen_keys` append failing for a top-level key
+            // is what `duplicate_untracked` names below.
             if (section == .top) {
+                // The qualified name for the file top, which is always one
+                // table: `:{key}` beside the bare key the fallback spelled.
+                const qualified = arena.print(":{s}", .{key}) catch key;
                 for (seen_keys.items) |seen| {
                     if (std.mem.eql(u8, seen, qualified)) {
                         config.note(.{ .key = key, .kind = .duplicate_key });
                         break;
                     }
                 }
+                seen_keys.append(arena, qualified) catch {
+                    // Unrecorded, a later line for this key reads as a first
+                    // one and the repetition is never named, so the loss is
+                    // named here (beyond a first problem).
+                    config.note(.{ .key = key, .kind = .duplicate_untracked });
+                };
             }
-            seen_keys.append(arena, qualified) catch {
-                // Unrecorded, a later line for this key reads as a first
-                // one and the repetition is never named, so the loss is
-                // named here (a top-level key only, beyond a first problem).
-                if (section == .top) config.note(.{ .key = key, .kind = .duplicate_untracked });
-            };
         }
 
         switch (section) {
@@ -829,8 +833,20 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
     const value = std.mem.trim(u8, stripComment(line[eq + 1 ..]), " \t");
     if (std.mem.eql(u8, key, "compaction_ratio")) {
         if (limits.compaction_ratio != null) return false;
+        // A decimal ratio only, as `parseDecimalU32` spells an integer:
+        // `parseFloat` also takes a hex float (`0x1p-1`, `+0x1p-1`), an
+        // infinity and TOML underscores (`0.8_5`), and a leading zero (`01.0`)
+        // where token limits refuse one -- none is a ratio spelling this
+        // reader accepts, and the range check below is not a spelling check.
+        if (!validDecimalRatio(value)) return false;
         const ratio = std.fmt.parseFloat(f64, value) catch return false;
-        if (!(ratio > 0 and ratio <= 1)) return false;
+        // Normal only: a subnormal ratio (1e-320, 5e-324) passes `> 0`
+        // but the consumer scales it by 10^15 and rounds to zero, so
+        // every window compacted at 0 -- the spelled ratio silently
+        // became no compaction trigger at all. A ratio too small to
+        // name a whole token in any window this reader accepts is
+        // refused here, where the config problem is named, not there.
+        if (!(ratio > 0 and ratio <= 1) or !std.math.isNormal(ratio)) return false;
         limits.compaction_ratio = ratio;
         return true;
     }
@@ -841,10 +857,50 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
     else
         return false;
     if (target.* != null) return false;
-    const number = std.fmt.parseInt(u32, value, 10) catch return false;
+    const number = parseDecimalU32(value) orelse return false;
     if (number == 0) return false;
     target.* = number;
     return true;
+}
+
+/// Whether `text` spells a decimal ratio the way `parseDecimalU32` spells an
+/// integer: digits with at most one dot and an optional exponent, no sign, no
+/// underscores, no leading zero on a multi-digit integer part, and a nonzero
+/// mantissa digit so `0.0` and `0e5` stay refused by meaning, not by spelling.
+/// The range check on the parsed value is the authority on the value; this
+/// only keeps `parseFloat`'s other spellings (hex, infinity, underscores)
+/// from being read as a decimal ratio.
+fn validDecimalRatio(text: []const u8) bool {
+    if (text.len == 0) return false;
+    var i: usize = 0;
+    var int_digits: usize = 0;
+    var leading_zero = false;
+    while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {
+        if (int_digits == 0 and text[i] == '0') leading_zero = true;
+        int_digits += 1;
+    }
+    if (int_digits == 0) return false;
+    // The caller checks the value is in (0, 1], so a bare integer part is 0 or 1.
+    if (int_digits > 1) return false;
+    if (leading_zero and int_digits != 1) return false;
+    var mantissa_nonzero = text[0] != '0';
+    if (i < text.len and text[i] == '.') {
+        i += 1;
+        var frac_digits: usize = 0;
+        while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {
+            if (text[i] != '0') mantissa_nonzero = true;
+            frac_digits += 1;
+        }
+        if (frac_digits == 0) return false;
+    }
+    if (i < text.len and (text[i] == 'e' or text[i] == 'E')) {
+        i += 1;
+        if (i < text.len and (text[i] == '+' or text[i] == '-')) i += 1;
+        var exp_digits: usize = 0;
+        while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) exp_digits += 1;
+        if (exp_digits == 0) return false;
+    }
+    return i == text.len and mantissa_nonzero;
 }
 
 /// A key at the top of the file, outside any table: `system_prompt_extra`,
@@ -873,9 +929,10 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     }
     if (std.mem.eql(u8, key, "model")) return topString(arena, config, key, value_text, &config.model);
     if (std.mem.eql(u8, key, "models")) {
-        const raw_ids = stringArray(arena, value_text) orelse
+        var quoted_empty = false;
+        const raw_ids = stringArrayMarked(arena, value_text, &quoted_empty) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
-        if (quotesEmptyString(arena, value_text)) return config.note(.{ .key = key, .kind = .bad_value });
+        if (quoted_empty) return config.note(.{ .key = key, .kind = .bad_value });
         // Each entry trimmed the way `model` is: `models = ["  a  "]` named
         // a padded id no provider answers to, and `[" "]` a run whose first
         // entry was one space.
@@ -919,9 +976,10 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
         return;
     }
     if (std.mem.eql(u8, key, "provider_order")) {
-        const raw_names = stringArray(arena, value_text) orelse
+        var quoted_empty = false;
+        const raw_names = stringArrayMarked(arena, value_text, &quoted_empty) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
-        if (quotesEmptyString(arena, value_text)) return config.note(.{ .key = key, .kind = .bad_value });
+        if (quoted_empty) return config.note(.{ .key = key, .kind = .bad_value });
         const names = arena.dupe([]const u8, raw_names) catch return config.note(.{ .key = key, .kind = .bad_value });
         for (names) |*name| name.* = std.mem.trim(u8, name.*, " \t\r\n");
         for (names) |name| if (name.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
@@ -940,7 +998,7 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     else
         null;
     if (rate_limit_target) |target| {
-        const number = std.fmt.parseInt(u32, std.mem.trim(u8, stripComment(value_text), " \t"), 10) catch
+        const number = parseDecimalU32(std.mem.trim(u8, stripComment(value_text), " \t")) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
         if (number == 0) return config.note(.{ .key = key, .kind = .bad_value });
         target.* = number;
@@ -1042,6 +1100,28 @@ fn addToList(
     return merged.items;
 }
 
+/// A TOML decimal integer in the file's grammar, read as `u32`: an optional
+/// sign, then digits with single underscores between them, and no leading
+/// zero. The generic parser takes `010` as decimal 10, a spelling the
+/// file's grammar does not hold, so both halves are settled here, where
+/// every decimal key in the file goes through the one spelling. Null is a
+/// value this reader cannot use.
+fn parseDecimalU32(raw: []const u8) ?u32 {
+    const digits = if (raw.len != 0 and (raw[0] == '+' or raw[0] == '-')) raw[1..] else raw;
+    if (digits.len == 0 or digits.len > 1 and digits[0] == '0') return null;
+    // One underscore at most between digits: not first, not last, not doubled.
+    var prev_underscore = true;
+    for (digits, 0..) |byte, i| {
+        if (byte == '_') {
+            if (prev_underscore or i + 1 == digits.len) return null;
+        } else if (!std.ascii.isDigit(byte)) {
+            return null;
+        }
+        prev_underscore = byte == '_';
+    }
+    return std.fmt.parseInt(u32, raw, 10) catch null;
+}
+
 /// The TOML booleans, `true` and `false`, and nothing else.
 fn parseBool(raw: []const u8) ?bool {
     const text = std.mem.trim(u8, stripComment(raw), " \t\r\n");
@@ -1125,7 +1205,7 @@ fn remoteOption(arena: std.mem.Allocator, api_key_env: *[]const u8, api_key_head
         api_key_header.* = value;
         return true;
     }
-    const seconds = std.fmt.parseInt(u32, value, 10) catch return false;
+    const seconds = parseDecimalU32(value) orelse return false;
     if (seconds == 0 or seconds > mcp_mod.max_timeout_s) return false;
     timeout_s.* = seconds;
     return true;
@@ -1369,26 +1449,47 @@ fn unescape(arena: std.mem.Allocator, body: []const u8) ?[]const u8 {
 /// file. A value with no closing bracket, or one past the cap, is null and the
 /// key is named.
 fn completedValue(arena: std.mem.Allocator, lines: *Lines, first: []const u8) ?[]const u8 {
-    if (bracketBalance(stripComment(first)) <= 0) return first;
+    const first_step = bracketStep(0, 0, stripComment(first));
+    if (first_step.depth <= 0) return first;
     var joined: std.ArrayList(u8) = .empty;
     joined.appendSlice(arena, first) catch return null;
+    // State after the first line, for the incremental scan in the loop below.
+    // A comment on the first line already cut its tail in `stripComment`, so
+    // resuming from the stripped state needs no comment fallback there.
+    var balance = first_step.depth;
+    var quote = first_step.quote;
+    var line_start = joined.items.len;
     while (true) {
-        const next = std.mem.trim(u8, lines.peek() orelse return null, " \t\r");
-        if (next.len != 0 and next[0] == '[') return null;
-        _ = lines.next();
+        const peeked = lines.nextPeeked() orelse return null;
+        if (peeked.opens_table) return null;
+        lines.skipPeeked(peeked.line);
+        const next = std.mem.trim(u8, peeked.line, " \t\r");
         joined.append(arena, '\n') catch return null;
         joined.appendSlice(arena, next) catch return null;
         if (joined.items.len > max_value_bytes) return null;
-        const whole = stripComments(arena, joined.items) orelse return null;
-        if (bracketBalance(whole) <= 0) return joined.items;
+        // Balance the new line only, continuing where the joined value left
+        // off: rescanning the whole joined value per line made a value over
+        // N lines cost O(N^2) on its way to the 64K cap.
+        // `#` outside quotes ends this line for the balance scan (the rest
+        // is comment text), which is exactly where the scan resumes on the
+        // next line: no whole-value rescan on either path.
+        const step = bracketStep(balance, quote, joined.items[line_start..]);
+        balance = step.depth;
+        quote = step.quote;
+        line_start = joined.items.len;
+        if (balance <= 0) return joined.items;
     }
 }
 
-/// How far the brackets of a value open, counted outside quotes so a bracket in
-/// a string is text. Zero is a value that closes on the line it started on.
-fn bracketBalance(text: []const u8) i32 {
-    var depth: i32 = 0;
-    var quote: u8 = 0;
+const BracketStep = struct { depth: i32, quote: u8 };
+
+/// One line of the incremental balance `completedValue` carries across the
+/// lines of a multi-line value: the depth and open quote a previous line
+/// left, continued over `text`. A `#` outside quotes ends the scan of the
+/// line, because the rest of it is a comment the balance does not read.
+fn bracketStep(depth_in: i32, quote_in: u8, text: []const u8) BracketStep {
+    var depth = depth_in;
+    var quote = quote_in;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         const c = text[i];
@@ -1400,10 +1501,11 @@ fn bracketBalance(text: []const u8) i32 {
             '"', '\'' => quote = c,
             '[', '{' => depth += 1,
             ']', '}' => depth -= 1,
+            '#' => return .{ .depth = depth, .quote = quote },
             else => {},
         }
     }
-    return depth;
+    return .{ .depth = depth, .quote = quote };
 }
 
 /// An array of strings, or null when the text is not one. A bare `[]` is an
@@ -1411,28 +1513,31 @@ fn bracketBalance(text: []const u8) i32 {
 /// Elements may be quoted or bare, and a trailing comma is accepted, because
 /// the file is written by hand.
 fn stringArray(arena: std.mem.Allocator, raw: []const u8) ?[]const []const u8 {
+    return stringArrayMarked(arena, raw, null);
+}
+
+/// `stringArray`, also reporting whether an accepted array named a quoted
+/// empty string, which `stringArray` skips like the gap a trailing comma
+/// leaves. The flag is read off the same parts and the same `unquote` call,
+/// so a caller that needs it does not pay a second strip, split and unquote
+/// of the whole value for one boolean.
+fn stringArrayMarked(arena: std.mem.Allocator, raw: []const u8, quoted_empty: ?*bool) ?[]const []const u8 {
+    if (quoted_empty) |flag| flag.* = false;
     const text = std.mem.trim(u8, stripComments(arena, raw) orelse return null, " \t");
     if (text.len < 2 or text[0] != '[' or text[text.len - 1] != ']') return null;
     const parts = splitQuoted(arena, text[1 .. text.len - 1], ',') orelse return null;
     var out: std.ArrayList([]const u8) = .empty;
     for (parts) |part| {
         const item = unquote(arena, part) orelse return null;
-        if (item.len == 0) continue;
+        if (item.len == 0) {
+            if (quoted_empty) |flag| {
+                if (std.mem.trim(u8, part, " \t\r\n").len != 0) flag.* = true;
+            }
+            continue;
+        }
         out.append(arena, item) catch return null;
     }
     return out.items;
-}
-
-/// Whether an array `stringArray` accepts names a quoted empty string, which
-/// it skips like the gap a trailing comma leaves.
-fn quotesEmptyString(arena: std.mem.Allocator, raw: []const u8) bool {
-    const text = std.mem.trim(u8, stripComments(arena, raw) orelse return false, " \t");
-    const parts = splitQuoted(arena, text[1 .. text.len - 1], ',') orelse return false;
-    for (parts) |part| {
-        const item = unquote(arena, part) orelse return false;
-        if (item.len == 0 and std.mem.trim(u8, part, " \t\r\n").len != 0) return true;
-    }
-    return false;
 }
 
 /// An inline table of strings: `{ K = "v", J = "w" }`. Null when the text is
@@ -1688,7 +1793,7 @@ test "rate_limit_attempts and rate_limit_backoff_ms are positive integers, 16 an
     try std.testing.expectEqual(@as(u32, 30), set.rate_limit_attempts);
     try std.testing.expectEqual(@as(u32, 500), set.rate_limit_backoff_ms);
     try std.testing.expectEqual(@as(u32, 1), parse(arena, "rate_limit_attempts = 1\n").rate_limit_attempts);
-    for ([_][]const u8{ "0", "-1", "2.5", "\"16\"", "", "4294967296" }) |value| {
+    for ([_][]const u8{ "0", "-1", "2.5", "\"16\"", "", "4294967296", "016", "0_16" }) |value| {
         for ([_][]const u8{ "rate_limit_attempts", "rate_limit_backoff_ms" }) |key| {
             const config = parse(arena, try std.fmt.allocPrint(arena, "{s} = {s}\n", .{ key, value }));
             try std.testing.expectEqualStrings(key, config.problem.?.key);
@@ -1838,13 +1943,29 @@ test "model limits use quoted model ids and positive integer ceilings" {
         "max_tokens = 0",
         "max_tokens = \"8192\"",
         "max_tokens = 4294967296",
+        "max_tokens = 010",
+        "max_tokens = 0_8",
         "max_tokens = 1\nmax_tokens = 2",
         "max_tokens = 16\ncontext_window = 16",
         "context_window = 1",
         "compaction_ratio = 0",
         "compaction_ratio = 1.1",
         "compaction_ratio = nan",
+        "compaction_ratio = 0x1p-1",
+        "compaction_ratio = -0x1p-1",
+        "compaction_ratio = +0x1p-1",
+        "compaction_ratio = 01.0",
+        "compaction_ratio = 0.8_5",
+        "compaction_ratio = .5",
+        "compaction_ratio = +0.5",
+        "compaction_ratio = 0.5e",
         "compaction_ratio = 0.8\ncompaction_ratio = 0.9",
+        // Subnormal ratios pass a bare `> 0` check but scale to zero in
+        // the compaction consumer, so they are refused as values, not
+        // silently read as a zero trigger.
+        "compaction_ratio = 1e-320",
+        "compaction_ratio = 5e-324",
+        "compaction_ratio = 1e-400",
         "unknown = 25",
         "max_tokens = 1\n[model_limits.'a']\nmax_tokens = 2",
     };
@@ -3040,6 +3161,7 @@ test "a preset is one more remote server once it is enabled, with its options va
         .{ .line = "url = \"nonsense\"", .key = "url" },
         .{ .line = "timeout = 0", .key = "timeout" },
         .{ .line = "timeout = 601", .key = "timeout" },
+        .{ .line = "timeout = 030", .key = "timeout" },
         .{ .line = "timeout = 30s", .key = "timeout" },
         .{ .line = "timeout = -1", .key = "timeout" },
         .{ .line = "api_key_env = \"A=B\"", .key = "api_key_env" },

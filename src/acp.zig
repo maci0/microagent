@@ -352,8 +352,19 @@ pub fn parseMode(value: []const u8) ?[]const u8 {
 
 /// `mode` is the session's current mode.
 pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    try writeModesJson(&aw.writer, mode);
+    return aw.toOwnedSlice();
+}
+
+fn writeModesJson(w: *std.Io.Writer, mode: []const u8) !void {
     const current = parseMode(mode) orelse "auto";
-    return allocator.print("{{\"currentModeId\":\"{s}\",\"availableModes\":{s}}}", .{ current, mode_ids_json });
+    try w.writeAll("{\"currentModeId\":\"");
+    try w.writeAll(current);
+    try w.writeAll("\",\"availableModes\":");
+    try w.writeAll(mode_ids_json);
+    try w.writeAll("}");
 }
 
 /// The `configOptions` a session advertises. The model option is what makes an
@@ -364,7 +375,12 @@ pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
 /// reads `configOptions` sees the value it set rather than the default.
 pub fn configOptionsJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
-    const w = &aw.writer;
+    errdefer aw.deinit();
+    try writeConfigOptionsJson(&aw.writer, model, models, mode);
+    return aw.toOwnedSlice();
+}
+
+fn writeConfigOptionsJson(w: *std.Io.Writer, model: []const u8, models: []const []const u8, mode: []const u8) !void {
     const current = parseMode(mode) orelse "auto";
     // `auto` and `code` are the modes `session/set_mode` accepts. Omitting
     // either leaves a client that reads only `configOptions` disagreeing
@@ -384,18 +400,37 @@ pub fn configOptionsJson(allocator: std.mem.Allocator, model: []const u8, models
         try w.writeAll(",\"description\":\"A model this session may switch to\"}");
     }
     try w.writeAll("]}]");
-    return aw.toOwnedSlice();
 }
 
 pub fn configOptionsResultJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
-    const options = try configOptionsJson(allocator, model, models, mode);
-    return allocator.print("{{\"configOptions\":{s}}}", .{options});
+    // One writer, not an intermediate slice embedded in a second: this is
+    // the value a `session/set_config_option` frame builds, so the options
+    // bytes are written once into the one allocation instead of twice more
+    // into temporaries. Same shape `sessionStateJson` already follows.
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("{\"configOptions\":");
+    try writeConfigOptionsJson(w, model, models, mode);
+    try w.writeAll("}");
+    return aw.toOwnedSlice();
 }
 
 pub fn sessionStateJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
-    const modes = try modesJson(allocator, mode);
-    const options = try configOptionsJson(allocator, model, models, mode);
-    return allocator.print("{{\"modes\":{s},\"configOptions\":{s}}}", .{ modes, options });
+    // One writer, not two intermediate slices embedded in a third: this is
+    // the value `session/resume`, `session/load` and `acpNewSessionResult`
+    // build per session frame, so the modes and options bytes are written
+    // once into the one allocation instead of twice more into temporaries
+    // the caller then frees with its arena.
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("{\"modes\":");
+    try writeModesJson(w, mode);
+    try w.writeAll(",\"configOptions\":");
+    try writeConfigOptionsJson(w, model, models, mode);
+    try w.writeAll("}");
+    return aw.toOwnedSlice();
 }
 
 /// The prompt capabilities: text, resource_link and embedded text resources.
@@ -480,9 +515,14 @@ fn writeNotification(w: *std.Io.Writer, method: []const u8, params_json: []const
     try w.writeAll("}\n");
 }
 
-/// The method every `session/update` frame names. The chunk frames below write
-/// it themselves so the whole frame is one pass into the caller's buffer.
-const session_update = "session/update";
+/// The notification envelope up to the params, with `session/update` already
+/// JSON-encoded: the method every chunk and tool frame names, spelled out so
+/// it is not re-escaped by `writeNotificationPrefix` once per frame. The
+/// bytes are the ones that prefix writes for that method: nothing in
+/// `session/update` needs an escape, so its encoding is itself quoted.
+fn writeSessionUpdatePrefix(w: *std.Io.Writer) !void {
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":");
+}
 
 /// Writes one whole `session/update` frame for a message chunk: envelope,
 /// params and newline.
@@ -493,7 +533,7 @@ const session_update = "session/update";
 /// prompt that streams thousands of chunks allocates the frame once instead of
 /// once per chunk.
 pub fn writeMessageUpdateNotification(w: *std.Io.Writer, session_id: []const u8, kind: MessageKind, text: []const u8) !void {
-    try writeNotificationPrefix(w, session_update);
+    try writeSessionUpdatePrefix(w);
     try writeMessageUpdate(w, session_id, kind, text);
     try w.writeAll("}\n");
 }
@@ -511,7 +551,7 @@ pub fn writeToolUpdateNotification(
     status: ToolStatus,
     output: []const u8,
 ) !void {
-    try writeNotificationPrefix(w, session_update);
+    try writeSessionUpdatePrefix(w);
     try writeToolUpdate(w, allocator, session_id, id, name, args_json, status, output);
     try w.writeAll("}\n");
 }
@@ -537,12 +577,24 @@ fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, kind:
     return aw.toOwnedSlice();
 }
 
+/// A JSON string whose bytes need no escape, quoted directly. Only for
+/// spellings this file fixes at compile time -- an enum tag here or a
+/// `toolKind` arm -- which carry no quote, backslash or control byte, so
+/// the bytes are the ones `chat.writeJsonString` writes for them without
+/// scanning the string to prove it. The streaming path writes one such
+/// tag per chunk, and the frame-equality test below pins the bytes.
+fn writeQuotedLiteral(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    try w.writeAll(s);
+    try w.writeByte('"');
+}
+
 /// The `session/update` params for a message chunk, into the caller's writer.
 fn writeMessageUpdate(w: *std.Io.Writer, session_id: []const u8, kind: MessageKind, text: []const u8) !void {
     try w.writeAll("{\"sessionId\":");
     try chat.writeJsonString(w, session_id);
     try w.writeAll(",\"update\":{\"sessionUpdate\":");
-    try chat.writeJsonString(w, @tagName(kind));
+    try writeQuotedLiteral(w, @tagName(kind));
     try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
     try chat.writeJsonString(w, text);
     try w.writeAll("}}}");
@@ -600,7 +652,7 @@ fn writeToolUpdate(
         try w.writeAll(",\"name\":");
         try chat.writeJsonString(w, name);
         try w.writeAll(",\"kind\":");
-        try chat.writeJsonString(w, toolKind(name));
+        try writeQuotedLiteral(w, toolKind(name));
         // The one frame the arguments travel on, and the one place they are
         // validated: a `rawInput` that is not JSON is left out rather than
         // written into the notification, and a later status has nothing to
@@ -611,7 +663,7 @@ fn writeToolUpdate(
         }
     }
     try w.writeAll(",\"status\":");
-    try chat.writeJsonString(w, @tagName(status));
+    try writeQuotedLiteral(w, @tagName(status));
     if (output.len != 0) {
         try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
         try chat.writeJsonString(w, output);
@@ -1598,7 +1650,7 @@ pub fn parseRequest(allocator: std.mem.Allocator, frame_in: []const u8) !Request
     var scanner = std.json.Scanner.initCompleteInput(allocator, frame);
     defer scanner.deinit();
     while (try scanner.next() != .end_of_document) {
-        if (scanner.stackHeight() > 256) return error.FrameTooDeep;
+        if (scanner.stackHeight() > max_frame_depth) return error.FrameTooDeep;
     }
     const value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, frame, .{});
     if (value != .object) return error.InvalidRequest;

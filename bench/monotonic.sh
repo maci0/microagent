@@ -37,7 +37,15 @@ monotonic_ns() {
 	if command -v perl >/dev/null 2>&1; then
 		# The constant has to be Time::HiRes's own: a bare CLOCK_MONOTONIC in
 		# the main package is not defined and reads CLOCK_REALTIME instead.
-		# clock_gettime answers in seconds, not nanoseconds.
+		# clock_gettime answers in seconds as a double, not nanoseconds:
+		# scalar context is the only form it has, and `sec * 1000000000`
+		# in one multiply rounds the whole reading to the double spacing
+		# at that magnitude (256 ns at a day of uptime, 32 us at a year),
+		# so the integer and fractional parts are split before scaling:
+		# the fraction is below one second and its nanoseconds stay exact
+		# to the double's resolution of a sub-second value. Rounding the
+		# fraction half-up, rather than truncating it, keeps the split
+		# reading no farther from the double than the multiply was.
 		#
 		# A perl that is installed but does not answer refuses here: falling
 		# through to /proc/uptime would let the second reading of a pair
@@ -47,7 +55,7 @@ monotonic_ns() {
 		# duration of neither clock. Refusing is the no-clock row the
 		# callers already write.
 		value=$(perl -MTime::HiRes -e \
-			'printf "%.0f\n", Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) * 1000000000' 2>/dev/null) || value=
+			'my $s = Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); my $sec = int($s); printf "%d\n", $sec * 1000000000 + int(($s - $sec) * 1000000000 + 0.5)' 2>/dev/null) || value=
 		case "$value" in
 		'' | *[!0-9]*)
 			printf '%s\n' 'bench/monotonic.sh: perl is installed but its CLOCK_MONOTONIC reading failed, so no duration measured here can be trusted; refusing rather than subtracting a different clock' >&2
@@ -62,6 +70,16 @@ monotonic_ns() {
 		# in seconds, suspend included: see the header for why that makes
 		# these durations a different quantity, named once on stderr rather
 		# than recorded beside perl durations as if they were the same one.
+		# Every caller reads this through a command substitution
+		# (`start=$(monotonic_ns)`), which forks: a variable set here dies
+		# with that subshell and the next reading warns again -- one warning
+		# per reading of a long run, not once per run, and no variable a
+		# subshell sets reaches its parent. Naming the fallback once per
+		# run can only be done where the run's own shell still runs, so
+		# it is done when this file is sourced (below), and a caller that
+		# sources it in a command substitution of its own warns once for
+		# that substitution instead. This test stays as the guard for a
+		# caller that unset the flag after sourcing.
 		if [ -z "${MONOTONIC_WARNED:-}" ]; then
 			MONOTONIC_WARNED=1
 			printf '%s\n' 'bench/monotonic.sh: no perl clock here, so durations are read from /proc/uptime: they include time spent suspended and are not comparable with a CLOCK_MONOTONIC reading' >&2
@@ -80,3 +98,18 @@ monotonic_ns() {
 	printf 'bench/monotonic.sh: no monotonic clock: perl is not installed and /proc/uptime is unreadable, so no duration measured here can be trusted\n' >&2
 	return 1
 }
+
+# Name the uptime fallback once, here, where the sourcing shell still runs:
+# every caller reads `monotonic_ns` through a command substitution, whose
+# fork cannot set a variable its parent shell reads, so a warning deferred
+# to the first reading repeats on every reading. Sourcing decides which
+# clock this run has -- perl absent and /proc/uptime readable -- and a
+# perl that is present but failing is not named here: it refuses per
+# reading, and naming it at source time would warn on a host whose perl
+# answers perfectly well later. A caller that sources this file inside
+# its own command substitution gets one warning for that substitution,
+# which is the wording's own scope -- once per shell that sources it.
+if [ -z "${MONOTONIC_WARNED:-}" ] && ! command -v perl >/dev/null 2>&1 && [ -r /proc/uptime ]; then
+	MONOTONIC_WARNED=1
+	printf '%s\n' 'bench/monotonic.sh: no perl clock here, so durations are read from /proc/uptime: they include time spent suspended and are not comparable with a CLOCK_MONOTONIC reading' >&2
+fi

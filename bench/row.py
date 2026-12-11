@@ -18,30 +18,9 @@ import json
 import math
 import sys
 
+from counts import MAX_EXACT, counted
 
-def counted(value: str) -> int | None:
-    """The count a shell field holds, or None when it holds no count.
-
-    `null` is what the shell passes for a field it never measured, and `-`
-    is the spelling `bench/run.sh` uses for a harness that reported no
-    tokens, normalized to `null` on the common path but able to reach here
-    when a substitution failed. Both read as absent rather than 0: writing
-    0 would be a harness charged for no tokens rather than a harness that
-    reported none.
-
-    A negative or fractional spelling is no count either: a token total is
-    a count of things, and a clock that read backwards or a field that
-    moved units upstream would otherwise land as `-5` tokens in the file
-    every reader averages, or raise out of `int()` and cost the whole row.
-    Absent, like the spellings above, is the reading that charge neither.
-    """
-    if value in ("null", "-"):
-        return None
-    try:
-        parsed = int(value)
-    except ValueError:
-        return None
-    return parsed if parsed >= 0 else None
+_MAX_EXACT_SPELLING = str(MAX_EXACT)
 
 
 def seconds(value: str) -> float | None:
@@ -53,14 +32,59 @@ def seconds(value: str) -> float | None:
     reason: a run cannot take less than no time, so `-0.5` names a clock
     that moved backwards between its two readings, and recording it beside
     real durations would drag every mean it joins below what was measured.
+
+    The spelling is plain ASCII, the form the shell producer emits
+    (`%.1f`): `float()` alone also reads `1_0.5`, a leading `+` or spaces,
+    non-ASCII decimal digits, and spellings `%.1f` never emits (`1e3`,
+    `.5`, `5.`), none of which a duration field ever held, so each reads
+    as absent rather than as a measurement nobody made. `-0.0` -- what
+    `%.1f` prints for a gap under a twentieth of a second read backwards
+    -- is zero, and is written as `0.0` rather than `-0.0`, a spelling no
+    duration reader should have to special-case.
+
+    A whole part past `2**53 - 1` is absent for the reason `counts.counted`
+    gives one: the JSON readers of these rows hold numbers as IEEE-754
+    doubles, which cannot spell every integer past that bound, so
+    `9007199254740993.0` read back as `9007199254740992.0` -- a duration a
+    second shorter than the one spelled, beside real durations in every
+    mean it joins. The bound is checked on the spelling, leading zeros
+    aside, before `float()` rounds it away -- and on the parsed value
+    after, because a fraction at the bound rounds the other way:
+    `9007199254740991.5` spells a whole part inside it and parses to
+    `9007199254740992.0`, past it, which is absent for the same reason.
     """
     if value in ("null", "-"):
+        return None
+    if not value.isascii():
+        return None
+    body = value.removeprefix("-")
+    whole, dot, fraction = body.partition(".")
+    whole_digits = whole.lstrip("0") or "0"
+    oversized = len(whole_digits) > len(_MAX_EXACT_SPELLING) or (
+        len(whole_digits) == len(_MAX_EXACT_SPELLING) and whole_digits > _MAX_EXACT_SPELLING
+    )
+    if not whole.isdigit() or oversized or (dot and not fraction.isdigit()):
+        return None
+    # A whole part longer than 309 digits overflows a double whatever the
+    # fraction holds, so the parse below would only spell `inf` to reject:
+    # 10**309 is already past the largest finite double, and a longer
+    # spelling is larger still. It reads as absent without the conversion.
+    if len(whole_digits) > 309:
         return None
     try:
         parsed = float(value)
     except ValueError:
         return None
-    return parsed if math.isfinite(parsed) and parsed >= 0 else None
+    if not math.isfinite(parsed) or parsed < 0 or abs(parsed) > MAX_EXACT:
+        return None
+    # A negative spelling too small for a double (`-0.` then 400 zeros
+    # and a `1`) parses to `-0.0`, which the `< 0` check above cannot
+    # see: without its spelling checked it would read as a measured
+    # `0.0`, beside the `-0.0` the `%.1f` producer spells for a gap under
+    # a twentieth of a second read backwards, which is genuinely zero.
+    if parsed == 0 and value.startswith("-") and any(c not in "0." for c in value[1:]):
+        return None
+    return 0.0 if parsed == 0 else parsed
 
 
 def main() -> None:

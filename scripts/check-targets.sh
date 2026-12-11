@@ -87,26 +87,68 @@ test -n "$adapter_shape" || {
 	echo "$adapter declares no BINARY_NAME f-string, so the name it uploads cannot be read" >&2
 	exit 1
 }
-adapter_shape="$(printf '%s\n' "$adapter_shape" | sed 's/{HOST_ARCH}/%s/')"
+# Every occurrence, not the first: the placeholder is spelled once today, and
+# a second one left standing made its shape read as a rename that never
+# happened, failing a tree whose two spellings agree.
+adapter_shape="$(printf '%s\n' "$adapter_shape" | sed 's/{HOST_ARCH}/%s/g')"
 test "$musl_shape" = "$adapter_shape" || {
 	echo "the Harbor adapter uploads '$adapter_shape', and 'make musl' writes '$musl_shape':" >&2
 	echo "one of the two was renamed and the other was not, so the adapter cannot find the binary beside it" >&2
 	exit 1
 }
 
+# The keys are the machine spellings the adapter folds, and amd64/arm64 are
+# the two of them (`uname -m` on Darwin and some Linux images, the spellings
+# the Makefile's MUSL_ARCH_amd64/MUSL_ARCH_arm64 and the Harbor README name):
+# a key renamed to the spelling it maps to (amd64 -> x86_64) left every value
+# published, so the loop below passed, while a host answering amd64 fell
+# through the adapter's .get fallback to a binary name make musl never writes.
+# Adding a machine spelling is a line here and in the adapter together; losing
+# one is refused here rather than discovered on that host.
 # Every alias the adapter resolves has to name an architecture the release
 # publishes a musl asset for, since that is the file `make musl` produces and
 # the one it uploads.
 sed -n 's/^_ARCH_ALIASES = {\(.*\)}$/\1/p' "$adapter" >"$work/aliases_line"
 tr ',' '\n' <"$work/aliases_line" >"$work/aliases_pairs"
 sed -n 's/^[[:space:]]*"[^"]*":[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' "$work/aliases_pairs" >"$work/aliases"
+sed -n 's/^[[:space:]]*"\([^"]*\)":[[:space:]]*"[^"]*"[[:space:]]*$/\1/p' "$work/aliases_pairs" >"$work/alias_keys"
+for key in amd64 arm64; do
+	case "
+$(cat "$work/alias_keys")
+" in
+	*"
+$key
+"*) ;;
+	*)
+		echo "the Harbor adapter does not fold '$key' onto a published architecture, so a host answering '$key' looks for a binary make musl never writes" >&2
+		exit 1
+		;;
+	esac
+done
 aliases="$(cat "$work/aliases")"
 test -n "$aliases" || {
 	echo "$adapter declares no architecture alias, so the name it resolves cannot be checked" >&2
 	exit 1
 }
+# One scan of the published list for every alias, rather than a `grep` process
+# per alias: the list is respelled from "$@" once here, and each alias is a
+# shell test against it. Two aliases today, so the saving is two process
+# starts on a gate that runs on every push; the shape is the one that holds
+# when the alias table grows.
+published="$(printf '%s\n' "$@")"
 for arch in $aliases; do
-	if ! printf '%s\n' "$@" | grep -qx -- "$arch-linux-musl"; then
+	musl_target="$arch-linux-musl"
+	found=""
+	# A newline-delimited list needs no word splitting to test: the case is
+	# taken against the whole list with the target bracketed by newlines.
+	case "
+$published
+" in
+	*"
+$musl_target
+"*) found=1 ;;
+	esac
+	if [ -z "$found" ]; then
 		echo "the Harbor adapter resolves an alias to '$arch', and no published target is a linux-musl build of it" >&2
 		exit 1
 	fi

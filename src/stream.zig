@@ -47,7 +47,9 @@ const DroppedCalls = struct {
     duplicate: usize = 0,
 
     pub fn unusable(self: DroppedCalls) usize {
-        return self.missing_id + self.missing_name + self.invalid_arguments;
+        // Saturating: a count that wrapped would read as fewer dropped calls
+        // than the stream carried, and past the cap is still past it.
+        return self.missing_id +| self.missing_name +| self.invalid_arguments;
     }
 };
 
@@ -96,13 +98,13 @@ pub fn keepRunnableCalls(gpa: std.mem.Allocator, calls: *std.ArrayList(chat_mod.
     for (calls.items) |*call| {
         if (!call.received) continue;
         if (call.id.len == 0) {
-            dropped.missing_id += 1;
+            dropped.missing_id +|= 1;
         } else if (call.name.len == 0) {
-            dropped.missing_name += 1;
+            dropped.missing_name +|= 1;
         } else if (!argumentsAreAnObject(gpa, call.args.items)) {
-            dropped.invalid_arguments += 1;
+            dropped.invalid_arguments +|= 1;
         } else if (indexOfCallId(calls.items[0..kept], call.id) != null) {
-            dropped.duplicate += 1;
+            dropped.duplicate +|= 1;
         } else {
             calls.items[kept] = call.*;
             kept += 1;
@@ -128,8 +130,11 @@ fn indexOfCallId(calls: []const chat_mod.ToolCall, id: []const u8) ?usize {
 /// `runTool` dispatches. A stream that was cut mid-argument is a prefix such as
 /// `{"command": "ls -`, and sending it on turns every later request into a 400.
 fn argumentsAreAnObject(gpa: std.mem.Allocator, args: []const u8) bool {
+    // The trailing scan decides no more than the leading one here: a value
+    // whose last non-space byte is not `}` is not a whole object, and
+    // `validate` reads the whole slice either way when it is.
     const trimmed = std.mem.trim(u8, args, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[0] != '{') return false;
+    if (trimmed.len == 0 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
     return std.json.validate(gpa, trimmed) catch false;
 }
 
@@ -140,17 +145,26 @@ fn argumentsAreAnObject(gpa: std.mem.Allocator, args: []const u8) bool {
 /// every frame that re-announces an id. `keepRunnableCalls` still validates
 /// each call's arguments whole before anything is dispatched.
 fn heldIsWholeObject(held: []const u8) bool {
-    const trimmed = std.mem.trimEnd(u8, held, " \t\r\n");
-    return trimmed.len != 0 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
+    // The last byte decides this alone needs no trim scan: a held buffer whose
+    // last byte is not `}` cannot end a whole object after trimming trailing
+    // space, and the common held case is a whole object ending in `}`.
+    if (held.len == 0 or held[held.len - 1] != '}') return false;
+    // Ending in `}` already settles the trimmed tail: the trim above could
+    // only trim trailing space, and there is none past a final `}`.
+    return held[0] == '{';
 }
 
 /// The frame shapes `applyFrame` reads, declared so the common frame parses
 /// without building a `std.json.Value` tree.
 ///
-/// A stream sends one frame per token, and the tree measured ~7,200 retired
-/// instructions a frame against ~4,100 for this. Every field the generic path
-/// reads is named here, all three cached-token spellings included, and the
-/// counters stay `Value` so `chat_mod.num` reads them exactly as it did before.
+/// A stream sends one frame per token. The declared parse is the faster of
+/// the two (`bench/instructions.baseline` records the content-frame row it
+/// gates, on the machine and toolchain that file names); the generic parse
+/// it replaces measured roughly 7,200 retired instructions a frame against
+/// roughly 4,100 for this one when the shapes were introduced, on that
+/// machine. Every field the generic path reads is named here, all three
+/// cached-token spellings included, and the counters stay `Value` so
+/// `chat_mod.num` reads them exactly as it did before.
 const StreamFrame = struct {
     usage: ?UsageFrame = null,
     choices: []const Choice = &.{},
@@ -443,9 +457,20 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
     // with the counter at its default reported no cached prompt for a run the
     // provider served out of its cache.
     var frame_cached: ?u64 = null;
-    for ([_]?std.json.Value{ u.cached, u.cache_hit, u.cache_read }) |spelling| {
-        if (frame_cached != null) break;
-        if (chat_mod.maybeNum(spelling, unparsable)) |v| {
+    // Each spelling is read only until the ranking reaches one carrying a
+    // count. A spelling past that rank is not read at all, so an unparsable
+    // spelling there does not count in `unparsable`: within one frame the
+    // three names are one counter, and the ranked name is the one read.
+    if (chat_mod.maybeNum(u.cached, unparsable)) |v| {
+        if (v != 0) frame_cached = v;
+    }
+    if (frame_cached == null) {
+        if (chat_mod.maybeNum(u.cache_hit, unparsable)) |v| {
+            if (v != 0) frame_cached = v;
+        }
+    }
+    if (frame_cached == null) {
+        if (chat_mod.maybeNum(u.cache_read, unparsable)) |v| {
             if (v != 0) frame_cached = v;
         }
     }
@@ -462,10 +487,29 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
 /// `max_response_bytes` bounds a whole response rather than each stream in it,
 /// so answer text, reasoning and every call's arguments share one budget; two copies
 /// of this arithmetic is two places for the ceiling to be read at half of.
+///
+/// A fragment that fits whole is `clamp` returning it, spelled here so the
+/// common case walks no tail; a spent cap keeps nothing and still reports
+/// the drop. Every other fragment — the cut `clamp` walks back over — goes
+/// through `clamp` unchanged.
 fn clampToResponseCap(result: *chat_mod.ChatResult, text: []const u8) []const u8 {
-    const kept = chat_mod.clamp(text, max_response_bytes -| result.streamed);
+    const room = max_response_bytes -| result.streamed;
+    // The cap is spent: `clamp` at 0 keeps nothing and reports the drop.
+    // An empty fragment drops nothing. A room of 1 still goes through
+    // `clamp`, which walks back over a cut character.
+    if (room == 0) {
+        if (text.len != 0) result.dropped = true;
+        return text[0..0];
+    }
+    // Fitting whole in the room is `clamp` returning the fragment, spelled
+    // out so it owes `clamp` no call.
+    if (text.len <= room) {
+        result.streamed +|= text.len;
+        return text;
+    }
+    const kept = chat_mod.clamp(text, room);
     if (kept.len != text.len) result.dropped = true;
-    result.streamed += kept.len;
+    result.streamed +|= kept.len;
     return kept;
 }
 
@@ -478,13 +522,21 @@ fn appendStreamed(
     out_buf: *std.ArrayList(u8),
 ) !void {
     const kept = clampToResponseCap(result, text);
+    // Appending nothing needs no capacity check per fragment: `appendSlice`
+    // of an empty slice still ensures capacity, and a spent cap makes every
+    // later fragment empty for the rest of the turn.
+    if (kept.len == 0) return;
     try result.content.appendSlice(gpa, kept);
     try out_buf.appendSlice(gpa, kept);
 }
 
 fn appendReasoning(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.ChatResult) !void {
     result.has_reasoning_content = true;
-    try result.reasoning_content.appendSlice(gpa, clampToResponseCap(result, text));
+    // Same empty-append skip as `appendStreamed`: a spent cap makes every
+    // later reasoning fragment empty.
+    const kept = clampToResponseCap(result, text);
+    if (kept.len == 0) return;
+    try result.reasoning_content.appendSlice(gpa, kept);
 }
 
 test "reasoning_content is retained silently on both parse paths under the shared byte cap" {
@@ -543,8 +595,15 @@ fn applyCallDelta(
     if (idx >= max_tool_calls) {
         // Discarded arguments still spend the response allowance. Fragments
         // may interleave, so report their count without calling it a call count.
-        if (args) |text| _ = clampToResponseCap(result, text);
-        result.over_cap_fragments += 1;
+        // Whether the allowance is spent is the only question this branch
+        // asks of `text`: at the cap every fragment drops without the scan
+        // `clamp` would walk only past the cut.
+        if (args) |text| {
+            if (result.streamed >= max_response_bytes) {
+                if (text.len != 0) result.dropped = true;
+            } else _ = clampToResponseCap(result, text);
+        }
+        result.over_cap_fragments +|= 1;
         return;
     }
     while (calls.items.len <= idx) try calls.append(gpa, .{ .id = "", .name = "", .received = false });
@@ -582,7 +641,7 @@ fn applyCallDelta(
         {
             call.args.clearRetainingCapacity();
         }
-        try call.args.appendSlice(gpa, piece);
+        if (piece.len != 0) try call.args.appendSlice(gpa, piece);
     }
 }
 
@@ -624,12 +683,12 @@ pub fn applyFrame(
         // second one sends them the wrong way.
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            unparsable.* += 1;
+            unparsable.* +|= 1;
             return;
         },
     };
     if (root != .object) {
-        unparsable.* += 1;
+        unparsable.* +|= 1;
         return;
     }
 
@@ -2460,4 +2519,211 @@ fn frameWithUsage(arena: std.mem.Allocator, prompt: u64, completion: u64, total:
         total,
     });
     return buf.items();
+}
+
+// The declared parse and the generic parse are two forms of one frame: the
+// first is taken when the whole payload matches the declared frame, the
+// second when it does not, and a provider never says which one a frame took.
+// Every field either form folds must therefore land the same way, or the
+// same response folds differently by which spellings a gateway happened to
+// use. Each pair below is one frame written twice: once in the declared
+// shape, once with a second choice whose delta is not a delta, which the
+// declared parse refuses whole and the generic walk never reads past the
+// first choice. Feeding the pair must leave the same result, call for call
+// and token for token, and neither may count as unparsable. A change to one
+// form that the other does not share fails here instead of in a run whose
+// provider spoke the other spelling.
+test "the declared and generic parses fold one frame the same way" {
+    const gpa = std.testing.allocator;
+    // A shape the declared frame cannot hold, past a first choice both read.
+    const refuse = ",{\"delta\":{\"content\":5}}";
+    const Case = struct { declared: []const u8, generic: []const u8 };
+    const cases = [_]Case{
+        .{ .declared = "{\"model\":\"m1\",\"system_fingerprint\":\"fp1\",\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22,\"total_tokens\":33,\"completion_tokens_details\":{\"reasoning_tokens\":44},\"prompt_tokens_details\":{\"cached_tokens\":55}},\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"reasoning_content\":\"why\",\"content\":\"hello\"}}]}", .generic = "{\"model\":\"m1\",\"system_fingerprint\":\"fp1\",\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22,\"total_tokens\":33,\"completion_tokens_details\":{\"reasoning_tokens\":44},\"prompt_tokens_details\":{\"cached_tokens\":55}},\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"reasoning_content\":\"why\",\"content\":\"hello\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"usage\":{\"prompt_tokens\":900,\"cache_read_input_tokens\":768},\"choices\":[{\"delta\":{}}]}", .generic = "{\"usage\":{\"prompt_tokens\":900,\"cache_read_input_tokens\":768},\"choices\":[{\"delta\":{}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}},{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":1}\"}},{\"id\":\"c\",\"function\":{\"name\":\"bash\",\"arguments\":\"x\"}},{\"index\":\"2\",\"id\":\"d\",\"function\":{\"name\":\"git\",\"arguments\":\"y\"}}]}}]}", .generic = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}},{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":1}\"}},{\"id\":\"c\",\"function\":{\"name\":\"bash\",\"arguments\":\"x\"}},{\"index\":\"2\",\"id\":\"d\",\"function\":{\"name\":\"git\",\"arguments\":\"y\"}}]}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":true,\"id\":\"t\",\"function\":{\"arguments\":\"aa\"}},{\"index\":1.9,\"id\":\"f\",\"function\":{\"arguments\":\"bb\"}},{\"index\":-1,\"id\":\"n\",\"function\":{\"arguments\":\"cc\"}},{\"index\":1e30,\"id\":\"h\",\"function\":{\"arguments\":\"dd\"}}]}}]}", .generic = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":true,\"id\":\"t\",\"function\":{\"arguments\":\"aa\"}},{\"index\":1.9,\"id\":\"f\",\"function\":{\"arguments\":\"bb\"}},{\"index\":-1,\"id\":\"n\",\"function\":{\"arguments\":\"cc\"}},{\"index\":1e30,\"id\":\"h\",\"function\":{\"arguments\":\"dd\"}}]}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"error\":{\"code\":\"E1\",\"message\":\"boom\"},\"choices\":[{\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"error\":{\"code\":\"E1\",\"message\":\"boom\"},\"choices\":[{\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"error\":\"plain failure\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"error\":\"plain failure\",\"choices\":[{\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"error\":5,\"choices\":[{\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"error\":5,\"choices\":[{\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"error\":{\"code\":\"onlycode\"},\"choices\":[{\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"error\":{\"code\":\"onlycode\"},\"choices\":[{\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"finish_reason\":7,\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"choices\":[{\"finish_reason\":7,\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"finish_reason\":\"length\"}]}", .generic = "{\"choices\":[{\"finish_reason\":\"length\"}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":null,\"finish_reason\":\"stop\"}]}", .generic = "{\"choices\":[{\"delta\":null,\"finish_reason\":\"stop\"}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}", .generic = "{\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"prompt_cache_hit_tokens\":0},\"choices\":[{\"delta\":{\"content\":\"caf\\u00e9 \\ud83d\\ude80\"}}]}", .generic = "{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"prompt_cache_hit_tokens\":0},\"choices\":[{\"delta\":{\"content\":\"caf\\u00e9 \\ud83d\\ude80\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":{\"tool_calls\":[]}},{\"delta\":{\"content\":\"second-choice\"}}]}", .generic = "{\"choices\":[{\"delta\":{\"tool_calls\":[]}}" ++ refuse ++ "]}" },
+    };
+    for (cases) |case| {
+        var a = FrameSink.init(gpa);
+        defer a.deinit();
+        try a.feed(case.declared);
+        var b = FrameSink.init(gpa);
+        defer b.deinit();
+        try b.feed(case.generic);
+        try std.testing.expectEqual(@as(usize, 0), a.unparsable);
+        try std.testing.expectEqual(@as(usize, 0), b.unparsable);
+        try std.testing.expectEqualStrings(a.result.content.items, b.result.content.items);
+        try std.testing.expectEqualStrings(a.result.reasoning_content.items, b.result.reasoning_content.items);
+        try std.testing.expectEqualStrings(a.out_buf.items, b.out_buf.items);
+        try std.testing.expectEqualStrings(a.result.served_model, b.result.served_model);
+        try std.testing.expectEqualStrings(a.result.fingerprint, b.result.fingerprint);
+        try std.testing.expectEqualStrings(a.result.finish_reason, b.result.finish_reason);
+        try std.testing.expectEqualStrings(a.result.stream_error, b.result.stream_error);
+        try std.testing.expectEqual(a.result.prompt_tokens, b.result.prompt_tokens);
+        try std.testing.expectEqual(a.result.completion_tokens, b.result.completion_tokens);
+        try std.testing.expectEqual(a.result.total_tokens, b.result.total_tokens);
+        try std.testing.expectEqual(a.result.total_from_provider, b.result.total_from_provider);
+        try std.testing.expectEqual(a.result.reasoning_tokens, b.result.reasoning_tokens);
+        try std.testing.expectEqual(a.result.cached_tokens, b.result.cached_tokens);
+        try std.testing.expectEqual(a.result.streamed, b.result.streamed);
+        try std.testing.expectEqual(a.result.dropped, b.result.dropped);
+        try std.testing.expectEqual(a.calls.items.len, b.calls.items.len);
+        for (a.calls.items, b.calls.items) |ca, cb| {
+            try std.testing.expectEqualStrings(ca.id, cb.id);
+            try std.testing.expectEqualStrings(ca.name, cb.name);
+            try std.testing.expectEqualStrings(ca.args.items, cb.args.items);
+            try std.testing.expectEqual(ca.received, cb.received);
+        }
+    }
+}
+
+// The seam cases above move fields by spelling a second choice the
+// declared shapes refuse whole and the generic walk never reads past the
+// first choice, so the guards inside the generic walk itself -- a
+// non-object choice, a non-object delta, a non-object tool call, a
+// non-object `function`, non-object usage detail blocks -- are reached in
+// neither form there, and deleting one of them (a `choices` walk that
+// indexes a number, say) passed every pair case while taking the shapes
+// that send a frame down the long way. These frames refuse the declared
+// shapes at the seam itself and are read by the generic walk alone, each
+// pinned to the fields it does and does not move, so a dropped guard
+// fails here instead of in a run whose provider spoke the other spelling.
+test "the generic parse keeps its type guards on frames the declared shapes refuse" {
+    const gpa = std.testing.allocator;
+    const Case = struct {
+        payload: []const u8,
+        content: []const u8 = "",
+        prompt: u64 = 0,
+        completion: u64 = 0,
+        reasoning: u64 = 0,
+        cached: u64 = 0,
+        total: u64 = 0,
+        calls: usize = 0,
+        unparsable: usize = 0,
+    };
+    const cases = [_]Case{
+        // `choices` itself, and entries in it, of the wrong type: nothing
+        // moves, and nothing counts as unparsable -- the frame parsed.
+        .{ .payload = "{\"choices\":\"none\"}" },
+        .{ .payload = "{\"choices\":[5]}" },
+        .{ .payload = "{\"choices\":[null]}" },
+        .{ .payload = "{\"choices\":[{\"delta\":5}]}" },
+        .{ .payload = "{\"choices\":[{\"delta\":null}]}" },
+        .{ .payload = "{\"choices\":[{\"delta\":\"x\",\"finish_reason\":\"stop\"}]}" },
+        // A finish reason beside a refused delta still lands: the
+        // generic walk records it before it looks at the delta.
+        .{ .payload = "{\"choices\":[{\"delta\":5,\"finish_reason\":\"length\"}]}" },
+        // Wrong-typed tool calls and functions are skipped, not fatal:
+        // the valid call beside them still lands whole.
+        .{ .payload = "{\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":[5,null,{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", .content = "hi", .calls = 1 },
+        .{ .payload = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":5}]}}]}", .calls = 1 },
+        .{ .payload = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":null}]}}]}", .calls = 1 },
+        .{ .payload = "{\"choices\":[{\"delta\":{\"tool_calls\":5}}]}" },
+        // Non-object usage detail blocks carry no counter, while the
+        // counters beside them still fold as if the block were absent.
+        .{ .payload = "{\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22,\"completion_tokens_details\":5,\"prompt_tokens_details\":null},\"choices\":\"none\"}", .prompt = 11, .completion = 22, .total = 33 },
+        .{ .payload = "{\"usage\":{\"prompt_tokens\":11,\"completion_tokens_details\":{\"reasoning_tokens\":7},\"prompt_tokens_details\":5},\"choices\":\"none\"}", .prompt = 11, .reasoning = 7, .total = 11 },
+        // A usage block that is not an object folds nothing, beside
+        // content the same frame still lands.
+        .{ .payload = "{\"usage\":5,\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", .content = "hi" },
+    };
+    for (cases) |case| {
+        var sink = FrameSink.init(gpa);
+        defer sink.deinit();
+        try sink.feed(case.payload);
+        try std.testing.expectEqualStrings(case.content, sink.result.content.items);
+        try std.testing.expectEqualStrings(case.content, sink.out_buf.items);
+        try std.testing.expectEqual(case.prompt, sink.result.prompt_tokens);
+        try std.testing.expectEqual(case.completion, sink.result.completion_tokens);
+        try std.testing.expectEqual(case.reasoning, sink.result.reasoning_tokens);
+        try std.testing.expectEqual(case.cached, sink.result.cached_tokens);
+        try std.testing.expectEqual(case.total, sink.result.total_tokens);
+        try std.testing.expectEqual(case.calls, sink.calls.items.len);
+        try std.testing.expectEqual(case.unparsable, sink.unparsable);
+    }
+
+    // The two kept calls above, named: a skipped wrong-typed entry must
+    // not have eaten the id slot or the name beside it, and a
+    // non-object `function` leaves the call carrying only its id.
+    var mixed = FrameSink.init(gpa);
+    defer mixed.deinit();
+    try mixed.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[5,{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}");
+    try std.testing.expectEqual(@as(usize, 1), mixed.calls.items.len);
+    try std.testing.expectEqualStrings("c1", mixed.calls.items[0].id);
+    try std.testing.expectEqualStrings("read", mixed.calls.items[0].name);
+    try std.testing.expectEqualStrings("{}", mixed.calls.items[0].args.items);
+
+    var bare = FrameSink.init(gpa);
+    defer bare.deinit();
+    try bare.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":5}]}}]}");
+    try std.testing.expectEqual(@as(usize, 1), bare.calls.items.len);
+    try std.testing.expectEqualStrings("c1", bare.calls.items[0].id);
+    try std.testing.expectEqualStrings("", bare.calls.items[0].name);
+    try std.testing.expectEqual(@as(usize, 0), bare.calls.items[0].args.items.len);
+}
+
+// The pair test above compares the fields its cases happen to move. Two
+// fields it never moves are left standing at their defaults on both sinks,
+// so a divergence there — `has_reasoning_content` set only when reasoning
+// text is non-empty, say, or `over_cap_fragments` counted only on the
+// declared parse — passes it while the same frame folds differently by
+// spelling. This feeds each form one frame that moves both, plus an
+// unreceived slot from a sparse index, and compares the whole state.
+test "the declared and generic parses agree on every field one frame moves" {
+    const gpa = std.testing.allocator;
+    // A second choice the declared shapes refuse whole and the generic
+    // walk never reads past the first choice: same trick as the pair
+    // test above, so one payload takes each form.
+    const refuse = ",{\"delta\":{\"content\":5}}";
+    const at_cap = "{\"index\":64,\"id\":\"over\",\"function\":{\"name\":\"bash\",\"arguments\":\"aa\"}}";
+    const sparse = "{\"index\":2,\"id\":\"c\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}";
+    const declared = "{\"choices\":[{\"delta\":{\"reasoning_content\":\"why\",\"content\":\"hi\",\"tool_calls\":[" ++ at_cap ++ "," ++ sparse ++ "]}}]}";
+    const generic = "{\"choices\":[{\"delta\":{\"reasoning_content\":\"why\",\"content\":\"hi\",\"tool_calls\":[" ++ at_cap ++ "," ++ sparse ++ "]}}" ++ refuse ++ "]}";
+    var a = FrameSink.init(gpa);
+    defer a.deinit();
+    try a.feed(declared);
+    var b = FrameSink.init(gpa);
+    defer b.deinit();
+    try b.feed(generic);
+    // Each field is pinned, not only compared: two sinks that both left a
+    // field at its default agree with each other and prove nothing.
+    for ([_]*const FrameSink{ &a, &b }) |sink| {
+        try std.testing.expectEqual(@as(usize, 0), sink.unparsable);
+        try std.testing.expect(sink.result.has_reasoning_content);
+        try std.testing.expectEqual(@as(usize, 1), sink.result.over_cap_fragments);
+        try std.testing.expectEqualStrings("why", sink.result.reasoning_content.items);
+        try std.testing.expectEqualStrings("hi", sink.result.content.items);
+        // Reasoning, content and both calls' arguments are all charged:
+        // 3 + 2 + 2 + 2, the dropped over-cap call's arguments included.
+        try std.testing.expectEqual(@as(usize, 9), sink.result.streamed);
+        try std.testing.expectEqual(@as(usize, 3), sink.calls.items.len);
+        try std.testing.expect(!sink.calls.items[0].received);
+        try std.testing.expect(!sink.calls.items[1].received);
+        try std.testing.expectEqualStrings("", sink.calls.items[0].id);
+        try std.testing.expectEqualStrings("", sink.calls.items[1].name);
+        try std.testing.expectEqual(@as(usize, 0), sink.calls.items[0].args.items.len);
+        try std.testing.expect(sink.calls.items[2].received);
+        try std.testing.expectEqualStrings("c", sink.calls.items[2].id);
+    }
+    try std.testing.expectEqual(a.result.has_reasoning_content, b.result.has_reasoning_content);
+    try std.testing.expectEqual(a.result.over_cap_fragments, b.result.over_cap_fragments);
+    try std.testing.expectEqual(a.result.streamed, b.result.streamed);
+    try std.testing.expectEqual(a.calls.items.len, b.calls.items.len);
+    for (a.calls.items, b.calls.items) |ca, cb| {
+        try std.testing.expectEqualStrings(ca.id, cb.id);
+        try std.testing.expectEqualStrings(ca.name, cb.name);
+        try std.testing.expectEqualStrings(ca.args.items, cb.args.items);
+        try std.testing.expectEqual(ca.received, cb.received);
+    }
 }

@@ -43,6 +43,22 @@ work_root=$(mktemp -d "$work_root/run-XXXXXX") || exit 2
 printf '%s: work saved in %s\n' "$0" "$work_root" >&2
 results="$root/bench/results.jsonl"
 timeout_s="${BENCH_TIMEOUT:-600}"
+# BENCH_TIMEOUT goes to limit.py, which refuses anything but a positive
+# integer ceiling: validate here, before any task runs, so a typo (`0`,
+# `1.5`, `abc`) exits 2 unsolved instead of recording every task as an agent
+# failure under a deadline no agent ever ran against. Leading zeros are
+# fine; stripping them makes the zero test exact however it was spelled.
+case "$timeout_s" in
+''|*[!0-9]*)
+	printf '%s\n' "bench/run.sh: BENCH_TIMEOUT must be a positive integer number of seconds, got '$timeout_s'" >&2
+	exit 2
+	;;
+esac
+while [ "${timeout_s#0}" != "$timeout_s" ]; do timeout_s="${timeout_s#0}"; done
+[ -n "$timeout_s" ] || {
+	printf '%s\n' "bench/run.sh: BENCH_TIMEOUT must be a positive number of seconds, got '0'" >&2
+	exit 2
+}
 # Every row of this invocation carries the same `run`, because the file is
 # appended to and a re-run of the same script writes rows beside the ones it
 # wrote before: a second row for one (agent, task) is a re-measurement nobody
@@ -82,6 +98,22 @@ argv_for() {
 # completed benchmark. A harness with no row is also not the same as a row
 # reporting fail: results readers group by run and would never see it was asked for.
 skipped=0
+# No task is not a run of no tasks: with an empty tasks directory the glob
+# below stays literal, the loop runs once against a task named `*`, its
+# setup fails, and the invocation exits 0 over a bogus setup-error row for a
+# case nobody defined. Refuse before the loop, as a missing harness is
+# refused, so an empty task set cannot read as a completed benchmark.
+found_task=0
+for task_dir in "$tasks_dir"/*; do
+	[ -d "$task_dir" ] || continue
+	found_task=1
+	break
+done
+if [ "$found_task" -eq 0 ]; then
+	printf '%s: no task in %s, so there is nothing to measure and no row is written\n' \
+		"$0" "$tasks_dir" >&2
+	exit 2
+fi
 printf '%-10s %-14s %8s %10s %8s  %s\n' agent task wall_s tokens lines result
 printf '%s\n' "--------------------------------------------------------------------------"
 
@@ -97,6 +129,11 @@ for agent in $agents; do
 		continue
 	fi
 	for task_dir in "$tasks_dir"/*; do
+		# Only a directory is a case: a stray file in tasks/ sorted into the
+		# loop ran its (missing) setup.sh, wrote a setup-error row for a
+		# case nobody defined, and inflated the row count a reader groups.
+		# The found_task scan above already counts directories only.
+		[ -d "$task_dir" ] || continue
 		task=$(basename "$task_dir")
 		work="$work_root/$task/$agent"
 		rm -rf "$work"
@@ -117,7 +154,17 @@ for agent in $agents; do
 			continue
 		fi
 
-		prompt=$(cat "$task_dir/prompt.txt")
+		# A prompt the task does not define is not an empty prompt: `cat`
+		# failing here left PROMPT empty, the agent ran on nothing, and a
+		# tree that passes the check the task never posed was recorded as
+		# a measured pass with a wall time and a token count. Written as
+		# an error row and skipped, exactly as a failed setup is, because
+		# the run measured a tree the task never defined.
+		if ! prompt=$(cat "$task_dir/prompt.txt"); then
+			printf '%-10s %-14s %8s %10s %8s  %s\n' "$agent" "$task" - - - prompt-error
+			record_row "$agent" "$task" null null "n/a" "prompt-error" || exit 2
+			continue
+		fi
 		# Exported rather than prefixed to the call: a `VAR=x func` prefix
 		# persists after the function in a POSIX shell.
 		PROMPT=$prompt
@@ -153,7 +200,11 @@ for agent in $agents; do
 			record_row "$agent" "$task" null null "n/a" "no-clock" || exit 2
 			continue
 		fi
-		wall=$(echo "$end $start" | awk '{printf "%.1f", ($1-$2)/1000000000}')
+		# A backwards pair is no duration either: the row writer already
+		# reads a negative wall time as absent, so writing `-` here keeps
+		# the printed table and the row saying the same thing instead of
+		# printing a negative duration the row disowns.
+		wall=$(awk -v e="$end" -v s="$start" 'BEGIN { if (e < s) { printf "%s", "-"; exit } d = e - s; r = d % 1000000000 + 50000000; printf "%d.%d", int(d / 1000000000) + int(r / 1000000000), int(r % 1000000000 / 100000000) }')
 
 		# `git add -A` first, because a bare `git diff` compares the worktree
 		# with the index and an untracked file is in neither, so a task whose
@@ -168,14 +219,23 @@ for agent in $agents; do
 		# image or archive reported +0/-0: the same false zero the untracked
 		# file above caused, reached through a file git did see. They are
 		# counted as files instead, which is the number git can still answer.
-		if numstat=$(cd "$work" && git --git-dir=.git --work-tree=. add -A && git --git-dir=.git --work-tree=. diff --cached --numstat); then
-			lines=$(printf '%s\n' "$numstat" | awk '$1 == "-" { b += 1; next } { a += $1; d += $2 }
-			    END { printf "+%d/-%d", a, d; if (b > 0) printf " (%d binary)", b }')
+		# The numstat is written to a file first so its exit status decides
+		# this branch: a pipeline's status is its last command's, so piping
+		# straight into awk would read a failed git add/diff as a clean tree
+		# with no lines instead of `n/a`.
+		if (cd "$work" && git --git-dir=.git --work-tree=. add -A && git --git-dir=.git --work-tree=. diff --cached --numstat) >"$work/.numstat" 2>/dev/null; then
+			lines=$(awk '$1 == "-" { b += 1; seen = 1; next } $0 != "" { a += $1; d += $2; seen = 1 }
+			    END { if (!seen) printf "+0/-0"; else { printf "+%d/-%d", a, d; if (b > 0) printf " (%d binary)", b } }' "$work/.numstat")
 		else
 			lines=n/a
 		fi
-		# microagent prints cumulative usage per response; the last line is the run total.
-		tokens=$(awk '{ s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v }' "$work/.out" 2>/dev/null)
+		# microagent prints cumulative usage per response; the last such line
+		# is the run total. It is the only stdout that is not model output, so
+		# a `"total_tokens":N` the model prints after it (a quoted log line, an
+		# echoed tool result) must not outvote it: prefer the last usage line,
+		# and fall back to the last bare match only for a harness whose output
+		# has no usage line at all.
+		tokens=$(awk '{ s = $0; u = ($0 ~ /^\{"type":"usage"/); while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } if (v != "") { if (u) uv = v; av = v } } END { print (uv != "" ? uv : av) }' "$work/.out" 2>/dev/null)
 		[ -z "$tokens" ] && tokens=-
 		# The JSONL column is a number or null, and `-` is this script's spelling
 		# of a harness that reported none. Deciding it here rather than inside a

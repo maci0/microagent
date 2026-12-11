@@ -73,17 +73,58 @@ $untracked"
 fi
 
 if [ -z "$changed" ]; then
+	# Named rather than silent: an empty diff is also what a base read wrong
+	# looks like, and a gate line that says what was skipped and why is the
+	# only sign in the log that the question was asked at all.
+	echo "check-changelog-entry: no file a release note describes differs from $base, so no [Unreleased] entry is owed"
 	exit 0
 fi
 
 # A bullet is the entry. A heading with nothing under it is the shape
 # `check-unreleased` already accepts, and it is exactly the tree this refuses:
-# the section was edited and still describes no change.
+# the section was edited and still describes no change. A fenced block is not
+# the section: a template showing the heading or a bullet inside ``` fences
+# describes no change, so fences are tracked (any run of 3+ backticks or
+# tildes opens one, and only a run of the same character alone, at least as
+# long, closes it) and their lines are never read as a heading or an entry.
 entry="$(awk '
+	function fence_len(line,   n) {
+		n = 0
+		while (substr(line, n + 1, 1) == substr(line, 1, 1)) n++
+		return n
+	}
+	# The line past a fence indent of at most three spaces, the same indent
+	# lint-md.sh reads a fence at. A fence indented one to three spaces is a
+	# fence to a renderer, so a template bullet under one describes no
+	# change; reading it only at column one counted that bullet as the
+	# entry and passed a tree with none, and its indented closing line
+	# never closed the phantom block a column-one reading opened for the
+	# lines after it.
+	function fence_sub(line,   s, n) {
+		s = line
+		n = 0
+		while (substr(s, 1, 1) == " " && n < 4) { s = substr(s, 2); n++ }
+		if (n == 4) return ""
+		return s
+	}
+	{
+		stripped = fence_sub($0)
+		if (in_fence) {
+			if (substr(stripped, 1, 3) == fence_char fence_char fence_char && fence_len(stripped) == length(stripped) && fence_len(stripped) >= fence_n) in_fence = 0
+			next
+		}
+		if (substr(stripped, 1, 3) == "```" || substr(stripped, 1, 3) == "~~~") {
+			fence_char = substr(stripped, 1, 1); fence_n = fence_len(stripped); in_fence = 1; next
+		}
+	}
 	index($0, "## [Unreleased]") == 1 { inside = 1; next }
 	/^## / { inside = 0 }
 	inside && /^- / { print "entry"; exit }
 ' CHANGELOG.md)"
+
+if [ -n "$entry" ]; then
+	echo "check-changelog-entry: the changed files carry an [Unreleased] entry"
+fi
 
 if [ -z "$entry" ]; then
 	echo "this tree changes files a release note describes, and CHANGELOG.md has no entry under [Unreleased]:" >&2

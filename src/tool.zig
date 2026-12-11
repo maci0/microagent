@@ -94,6 +94,16 @@ const ToolChild = struct {
         // POSIX argv is NUL-terminated; an interior NUL would execute a
         // different command from the model argument we checked.
         for (argv) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArguments;
+        // The window the signal handler must not walk across: from the fork
+        // until the caller publishes the group. runCapped publishes right
+        // after this returns and drops the gate there; the MCP launcher
+        // spawns raw (no gate) and covers its own window with the
+        // post-CAS signal in `publishChildGroup`. Refused once a signal is
+        // being handled, so no child starts behind an exiting handler; a
+        // spawn failure clears the gate here via `errdefer`.
+        spawn_gate.begin();
+        errdefer spawn_gate.end();
+        if (spawn_gate.wasInterrupted()) return error.Interrupted;
         const child = try std.process.spawn(io, .{
             .argv = argv,
             .pgid = 0, // its own group leader, so the group signal stays ours
@@ -267,8 +277,62 @@ fn signalGroup(pgid: std.posix.pid_t) void {
 /// of them reaching the same free slot between its load and its store left one
 /// group outside the table -- the exact child Ctrl+C then leaves running. `0` is
 /// the free marker, never a pid, so it can stay the initial value.
+///
+/// Publication only reaches one of the two consumers of this table: the signal
+/// handler. A signal delivered to the process between `spawn` and
+/// `publishChildGroup` finds no slot yet, the handler signals the groups that
+/// are published and exits 130, and the just-spawned child -- which leads its
+/// own group precisely so the terminal's Ctrl+C never reaches it -- is left
+/// running behind the exiting parent. `spawn_gate` closes that window with
+/// the Dekker-flag pair the handler and the publisher both observe: the
+/// publisher stores `closing` before it forks, the handler stores
+/// `interrupted` before it walks the table, and the seq_cst fences the two
+/// stores order against each other's load, so exactly one of them sees the
+/// other first. A handler that saw `closing` stops and re-walks once
+/// `publishChildGroup` clears it (or the spawn fails and clears it itself), so
+/// the child is signalled before the exit on whichever thread the kernel
+/// picked; a publisher that saw `interrupted` never forks at all. Neither side
+/// waits on a lock a signal can interrupt while held, and neither side's mask
+/// reaches the forked child: a blocked mask would be inherited across `exec`
+/// (std's spawn has no option to clear it), leaving the tool itself unable to
+/// receive SIGINT/SIGTERM. `closing` is a counter, not a flag, because two
+/// spawns can be in the window at once on two io workers, and one finishing
+/// must not clear the other's cover.
 const max_child_groups: usize = 64;
 var child_groups: [max_child_groups]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
+
+const spawn_gate = struct {
+    var closing: std.atomic.Value(u32) = .init(0);
+    var interrupted: std.atomic.Value(bool) = .init(false);
+
+    fn begin() void {
+        _ = closing.fetchAdd(1, .seq_cst);
+        std.atomic.spinLoopHint();
+    }
+
+    fn end() void {
+        _ = closing.fetchSub(1, .seq_cst);
+    }
+
+    /// Whether a signal is being handled. The publisher's fork is refused
+    /// while this is set: the handler is already walking (or is about to
+    /// walk) the table and will exit, so no new child may start behind it.
+    fn wasInterrupted() bool {
+        return interrupted.load(.seq_cst);
+    }
+
+    fn markInterrupted() void {
+        interrupted.store(true, .seq_cst);
+    }
+
+    /// Whether a spawn is still inside its window. The handler's re-walk
+    /// waits on this: once it reaches zero every in-flight spawn has either
+    /// published (and its slot is visible to the re-walk's loads) or failed
+    ///.
+    fn isClosing() bool {
+        return closing.load(.seq_cst) != 0;
+    }
+};
 
 /// Publishes a child's group so `onInterrupt` can signal it. False when the
 /// table is full, and the caller stops the child rather than start one the
@@ -276,7 +340,20 @@ var child_groups: [max_child_groups]std.atomic.Value(std.posix.pid_t) = @splat(.
 pub fn publishChildGroup(pgid: std.posix.pid_t) bool {
     std.debug.assert(pgid > 0);
     for (&child_groups) |*slot| {
-        if (slot.cmpxchgStrong(0, pgid, .monotonic, .monotonic) == null) return true;
+        if (slot.cmpxchgStrong(0, pgid, .monotonic, .monotonic) == null) {
+            // A handler that walked while this group was still unpublished
+            // (the raw-spawn MCP path takes no gate) has set `interrupted`
+            // and is re-walking only for gated spawns. Signal this group
+            // here, before returning, so the exit that follows still kills
+            // it; the handler's walk may signal it a second time, which
+            // `kill` on a dying group absorbs. The seq_cst load orders
+            // against the handler's store: a walk that has not yet stored
+            // cannot have missed this CAS, because the CAS precedes the
+            // load and the handler's walk follows its store, so either the
+            // walk sees the slot or this signal does.
+            if (spawn_gate.wasInterrupted()) signalGroup(pgid);
+            return true;
+        }
     }
     return false;
 }
@@ -307,6 +384,23 @@ pub fn liveChildGroups() usize {
 /// holds, so the shutdown that would have stopped an MCP server never runs, and
 /// `kill(2)` is the whole of what a handler may do to another process.
 fn onInterrupt(_: std.posix.SIG) callconv(.c) void {
+    // Dekker partner of `spawn_gate.begin`: this store orders (seq_cst)
+    // against the publisher's increment, so a spawn in flight either sees
+    // `interrupted` and never forks, or is seen by `isClosing` here and its
+    // group is on the re-walk below before the exit. The spin waits only for
+    // a spawn already inside the window to publish or fail -- a bounded
+    // CAS loop plus, on the MCP path, one thread spawn -- never for a lock
+    // the interrupted thread holds, which is the hang this handler must not
+    // introduce. Signals arriving during the spin stay blocked by the
+    // handler's own mask (sigaction with an empty mask blocks the delivered
+    // signal for the handler's duration), so the walk runs once.
+    spawn_gate.markInterrupted();
+    while (spawn_gate.isClosing()) {
+        // Yield, not only a pause hint: on a single-core host the publisher
+        // is another thread, and a handler that only spins never lets it run
+        // to the publish that drops the gate.
+        std.Thread.yield() catch std.atomic.spinLoopHint();
+    }
     for (&child_groups) |*slot| {
         const group = slot.load(.monotonic);
         if (group > 0) signalGroup(group);
@@ -650,7 +744,16 @@ fn fuzzCaptureResult(_: void, smith: *std.testing.Smith) !void {
         // A reason past the cap is written whole or cut by the caller in front
         // of it, and which of those it is belongs to `toolResult` rather than
         // here, so a reason is held to being present only while it fits.
-        if (r.len < chat.max_tool_output) try std.testing.expect(std.mem.indexOf(u8, result, r) != null);
+        if (r.len < chat.max_tool_output) {
+            try std.testing.expect(std.mem.indexOf(u8, result, r) != null);
+        } else {
+            // The oversized reason is written whole and the caller (`toolResult`)
+            // cuts it: pinning that here catches a reason silently dropped or
+            // truncated inside `captureResult`, which the cap check alone
+            // would pass (a dropped reason only makes the result shorter).
+            // It is the last line, so it is the suffix, whole.
+            try std.testing.expect(std.mem.endsWith(u8, result, r));
+        }
     }
 
     // What the child printed is what the result opens with. A note is written
@@ -828,7 +931,7 @@ fn toolGit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
     var got: Partial = .{ .stdout = &.{}, .stderr = &.{}, .dropped = .{ false, false } };
     var res = runCapped(io, arena, argv, chat.max_tool_output * capture_limit_factor, net.durationMs(boundedMs(tool_timeout_ms, ceiling_ms)), environ_map, &got) catch |err|
         return failedOutput(arena, got, try missingProgram(arena, try arena.print("git {s}", .{cmd}), git_install, err));
-    if (std.mem.eql(u8, cmd, "blame")) res.stdout = try blameOutput(arena, res.stdout, limit);
+    if (std.mem.eql(u8, cmd, "blame")) res.stdout = @constCast(try blameOutput(arena, res.stdout, limit));
     const text = if (res.stdout.len > 0) res.stdout else res.stderr;
     if (text.len == 0) return gitRanNothing(arena, cmd, res, limit);
     return gitResult(arena, res, limit);
@@ -845,7 +948,7 @@ fn toolGit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
 /// conversation. Cutting first also bounds the redaction walk. `firstLines` is
 /// the same cut `gitResult` makes and spells the same note, so a capped blame
 /// is not a different shape from a capped log.
-fn blameOutput(arena: std.mem.Allocator, stdout: []const u8, limit: usize) ![]u8 {
+fn blameOutput(arena: std.mem.Allocator, stdout: []const u8, limit: usize) ![]const u8 {
     const capped = try firstLines(arena, stdout, limit);
     return redactBlameNames(arena, capped);
 }
@@ -878,8 +981,8 @@ const blame_sep = 1;
 /// all. A line without it is passed through as git printed it, which is the same
 /// bytes the tool returned before this and not a line this has mangled to hide
 /// something.
-fn redactBlameNames(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
-    if (std.mem.indexOf(u8, text, " (") == null) return arena.dupe(u8, text);
+fn redactBlameNames(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.mem.indexOf(u8, text, " (") == null) return text;
     var out: std.ArrayList(u8) = .empty;
     var start: usize = 0;
     while (std.mem.indexOfScalarPos(u8, text, start, '\n')) |nl| {
@@ -959,6 +1062,25 @@ fn gitRanNothing(arena: std.mem.Allocator, cmd: []const u8, res: Captured, limit
 /// picking one stream and dropping the other is what made the truncated history
 /// look like the whole one.
 fn gitResult(arena: std.mem.Allocator, res: Captured, limit: usize) ![]const u8 {
+    // A clean call that printed only on stdout and whose lines all fit is
+    // handed back as the capture itself: `captureResult`'s fast path would
+    // hand back the same lone stream, but only after `firstLines` had been
+    // asked to cut it and the exit note formatted. Only the shape with no
+    // note beside it qualifies, so the cut, the exit line and the at-limit
+    // flag are all absent here, and a capped one keeps the note the shape
+    // below writes.
+    if (res.stdout.len > 0 and res.stderr.len == 0 and res.term == .exited and res.term.exited == 0 and
+        !res.partial().atCaptureLimit())
+    {
+        const capped = try firstLines(arena, res.stdout, limit);
+        if (capped.len == res.stdout.len) return capped;
+        return captureResult(arena, .{
+            .stdout = capped,
+            .stderr = "",
+            .at_limit = false,
+            .term = res.term,
+        });
+    }
     // The line cap is the one git is cut by, and it only says so when it is the
     // one that cut. A capture the byte cap ended short of the line cap is
     // marked by `captureResult` for the reason `runSearchTool` marks one: a
@@ -1081,19 +1203,27 @@ fn gitPathspecs(arena: std.mem.Allocator, argv: *std.ArrayList([]const u8), cmd:
 /// only reads it, and copying a cap's worth of git output per call bought
 /// nothing.
 fn firstLines(arena: std.mem.Allocator, text: []const u8, limit: usize) ![]const u8 {
+    // A limit of zero is one line, the clamp `lineCount` applies to a count
+    // the model sent: `lines == limit` never holds for a zero limit before
+    // every newline is counted, so the whole capture went back uncut and
+    // the note's `{d}` would have named a limit nobody was held to.
+    const keep = @max(limit, 1);
     var lines: usize = 0;
     var end: usize = text.len;
     var at: usize = 0;
     while (std.mem.indexOfScalarPos(u8, text, at, '\n')) |nl| {
         lines += 1;
-        if (lines == limit) {
+        if (lines == keep) {
             end = nl + 1;
             break;
         }
         at = nl + 1;
     }
+    // One line with no newline is that line only when it is the one kept,
+    // and the loop above never saw it: at a limit of one it is kept whole
+    // either way, so nothing to cut.
     if (end == text.len) return text;
-    return arena.print("{s}... [output truncated at {d} lines]", .{ text[0..end], limit });
+    return arena.print("{s}... [output truncated at {d} lines]", .{ text[0..end], keep });
 }
 
 /// The one way into the tools below: the name and the arguments are the
@@ -1339,8 +1469,17 @@ fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u
     // the result again catches the joined spelling; the word named is the
     // joined one, in the arena the caller hands in. Nothing else is
     // unescaped, and a command with none of the three walks exactly as it did.
-    const has_quotes = std.mem.indexOfAny(u8, command, "'\"\\") != null;
-    const has_brace = std.mem.indexOfScalar(u8, command, '{') != null;
+    // One scan answers both: two whole-command scans ran per bash call even
+    // when the first had already found the quote that sends the call into the
+    // joined pass, so every quoted command paid the brace scan on top of the
+    // walk that finds it.
+    var has_quotes = false;
+    var has_brace = false;
+    for (command) |c| {
+        if (c == '\'' or c == '"' or c == '\\') has_quotes = true;
+        if (c == '{') has_brace = true;
+        if (has_quotes and has_brace) break;
+    }
     if (!has_quotes and !has_brace) return null;
     // An allocation that fails here does not read as a clean command: the
     // joined pass is the only one that sees a quoted spelling, so returning
@@ -1493,7 +1632,9 @@ fn decodeAnsiC(command: []const u8, start: usize, out: []u8, kept: *usize) ?usiz
                 var digits: usize = 0;
                 var j = i + 2;
                 while (j < command.len and digits < 2 and std.ascii.isHex(command[j])) : (digits += 1) {
-                    value = value * 16 + (std.fmt.parseInt(u32, command[j..][0..1], 16) catch 0);
+                    const hc = command[j];
+                    const digit: u32 = if (hc <= '9') hc - '0' else (hc | 0x20) - 'a' + 10;
+                    value = value * 16 + digit;
                     j += 1;
                 }
                 if (digits == 0) return null;
@@ -1546,11 +1687,16 @@ fn credentialWordIn(command: []const u8) ?[]const u8 {
         // than on a basename: the guard beside it skips every word that carries
         // a separator, and `basename` of such a word is not the word.
         if (std.mem.indexOfScalar(u8, word, std.fs.path.sep) == null and std.mem.indexOfScalar(u8, word, '.') == null) continue;
-        if (isCredentialPath(word)) return word;
+        if (componentNamesCredential(word)) return word;
         // A word carrying a glob is asked whether the shell could expand it to
         // a credential, because the name rule above is a question about a name
-        // and the shell never names the file this word reaches.
-        if (wordGlobsCredential(word)) return word; // `cat /proc/self/environ` is a word the name rule above clears, for
+        // and the shell never names the file this word reaches. The glob
+        // question copies the word to a stack row and scans it for `*?`
+        // before any table is read, and answers false for a word with
+        // neither -- which is most of them -- so the cheap test runs first
+        // and the copy is paid only where a glob could still be in it. A
+        // bracket class is `?` to that function, so the gate includes it.
+        if (std.mem.indexOfAny(u8, word, "*?[") != null and wordGlobsCredential(word)) return word; // `cat /proc/self/environ` is a word the name rule above clears, for
         // the reason `isProcfsCredential` gives. A `$PPID` in the spelling is
         // expanded by the shell after this walk rather than by it, so that
         // word arrives here in three pieces and is not caught; the file behind
@@ -1903,6 +2049,16 @@ fn foldCodepoint(cp: u21) u21 {
 /// the filesystem allowed and the model spelled is walked through rather than
 /// refused as unreadable.
 fn nextFolded(s: []const u8, i: *usize) u21 {
+    // An ASCII byte folds to itself lowered, with no decode behind it: measuring
+    // the sequence and then decoding the same byte measured every byte of every
+    // name and command word twice, for the one-byte sequences that are almost
+    // every byte in either. A byte at or above 0x80 still takes the walk below,
+    // so the long s and the Kelvin sign fold exactly as they did.
+    if (s[i.*] < 0x80) {
+        const folded = std.ascii.toLower(s[i.*]);
+        i.* += 1;
+        return folded;
+    }
     const len = chat.utf8SequenceLen(s, i.*);
     if (len == 0) {
         const byte = s[i.*];
@@ -1954,15 +2110,35 @@ fn endsWithIgnoreCase(s: []const u8, suffix: []const u8) bool {
         _ = nextFolded(suffix, &xi);
         want += 1;
     }
-    var i: usize = 0;
+    // One walk over `s` instead of three (count, re-walk to the tail
+    // offset, compare): the walk records each code point's start offset in
+    // a ring, so the tail -- the last `want` starts -- is read back from
+    // where the walk already passed. The folded sequence compared below is
+    // the same one this walk stepped, so the answer cannot move. `want`
+    // over the ring's size keeps the old count-then-rewalk shape; every
+    // caller passes a fixed suffix of at most nine code points.
+    var ring: [64]usize = undefined;
     var have: usize = 0;
+    var i: usize = 0;
+    if (want <= ring.len) {
+        while (i < s.len) {
+            ring[have % ring.len] = i;
+            _ = nextFolded(s, &i);
+            have += 1;
+        }
+        if (have < want) return false;
+        var si = ring[(have - want) % ring.len];
+        var xi2: usize = 0;
+        while (xi2 < suffix.len) {
+            if (nextFolded(s, &si) != nextFolded(suffix, &xi2)) return false;
+        }
+        return si == s.len;
+    }
     while (i < s.len) {
         _ = nextFolded(s, &i);
         have += 1;
     }
     if (have < want) return false;
-    // The byte offset where the tail starts: `want` folded code points from
-    // the end, walked forward from the start.
     var tail: usize = 0;
     var seen: usize = 0;
     while (seen < have - want) : (seen += 1) {
@@ -2423,8 +2599,11 @@ fn isProcfsCredential(path: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, path, &path_sep);
     // Case-insensitively, as `isCredentialName` is: a name the rule is about
     // to refuse must not become readable by being spelled another way.
+    // The leaf is the same on every iteration, so it is read once rather
+    // than rescanned per name.
+    const leaf = std.fs.path.basename(trimmed);
     for (procfs_credential_leaves) |name| {
-        if (!eqlIgnoreCase(std.fs.path.basename(trimmed), name)) continue;
+        if (!eqlIgnoreCase(leaf, name)) continue;
         // `/proc/<pid>/environ`, `/proc/self/environ` and
         // `/proc/thread-self/environ` are the three spellings; all of them
         // carry the prefix, and nothing outside `/proc` is refused. The
@@ -2462,8 +2641,14 @@ fn credentialPath(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     const absolute = if (std.fs.path.isAbsolute(path)) path else blk: {
-        const cwd = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch return path;
-        break :blk std.fs.path.join(arena, &.{ cwd, path }) catch return path;
+        // A stack buffer instead of `realPathFileAlloc`: the same realpath
+        // walk, without an arena allocation for bytes that are read once
+        // by `resolveEveryComponent` and discarded. `join` still
+        // allocates its result on the arena, which the walk below needs
+        // to outlive the call in the common case.
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch return path;
+        break :blk std.fs.path.join(arena, &.{ cwd_buf[0..cwd_len], path }) catch return path;
     };
     const target = net.resolveEveryComponent(io, std.Io.Dir.cwd(), absolute, &name_buf, &cur_buf, &next_buf) catch return path;
     if (!isCredentialPath(target) and !isProcfsCredential(target)) return null;
@@ -2570,6 +2755,49 @@ fn writeFailed(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, p
         "error: cannot write the file";
 }
 
+/// The refusal a rewriting tool gets when its target is not a regular file,
+/// or null when the target is one. `edit` and `multi_edit` rewrite by
+/// renaming a replacement over the name, which is a fine way to replace a
+/// file's bytes and a way to destroy almost anything else at that name: a
+/// directory is replaced only to fail, a symbolic link is replaced by a
+/// regular file that severs the link the caller meant to follow, and a
+/// device or socket is replaced by a plain file. The read that came first
+/// already refuses the pipe and socket by name, because opening one waits;
+/// this is the same refusal for the rest of the non-regular kinds, checked
+/// where the write is about to happen rather than where the bytes were
+/// fetched, so a name swapped for a non-file between the read and the
+/// rename is refused on the later check instead of replaced. A stat that
+/// fails is left to the write that follows, so a missing file keeps saying
+/// the words `writeFailed` has always given it.
+fn nonRegularPathAt(io: Io, arena: std.mem.Allocator, path: []const u8, env: ?*const std.process.Environ.Map) ?[]const u8 {
+    // Symlinks are followed by default, which would call a link to a
+    // regular file one: the rename below does not follow it, it replaces
+    // the link itself, so the name is stat'd without following.
+    const kind = (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null).kind;
+    if (kind == .file) return null;
+    return arena.print(
+        "error: cannot write {s}: it is a {s}, not a regular file, and a rewrite there would replace it rather than its contents",
+        .{ shownPath(arena, env, path), @tagName(kind) },
+    ) catch "error: cannot write a path that is not a regular file";
+}
+
+/// What `edit` and `multi_edit` say when the bytes they read are no longer
+/// the bytes on disk. The replacement is computed from a snapshot and then
+/// renamed over the name, so another writer landing between the read and
+/// the rename would have its change overwritten by text computed without
+/// it, and nothing in the result would say so. The reread is the check: a
+/// file whose bytes differ from the snapshot was changed under the edit,
+/// and the edit refuses rather than publishing over it, leaving the other
+/// writer's text intact for a retry to read fresh.
+fn changedSinceRead(io: Io, arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, snapshot: []const u8) ?[]const u8 {
+    const current = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch return null;
+    if (std.mem.eql(u8, current, snapshot)) return null;
+    return arena.print(
+        "error: cannot write {s}: it changed since it was read, so this edit was not applied; read it again and retry",
+        .{shownPath(arena, env, path)},
+    ) catch "error: cannot write the file: it changed since it was read";
+}
+
 /// Bytes one read of a streamed file brings in.
 const read_chunk = 8 * 1024;
 
@@ -2649,16 +2877,14 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
             }
             // Only a found newline ends a line, so this is the only thing that
             // moves the start. Anything else would drop bytes the line is made
-            // of, and truncate it.
+            // of, and truncate it. A line the range did not keep needs no copy
+            // of its own: `start` already sits past it, the pending bytes are
+            // dropped once below when the read's lines are done, and the next
+            // read shifts what is left of the partial line forward once.
+            // Dropping it per skipped line instead moved every byte still in
+            // the chunk left on each one, so skipping a deep window in one
+            // chunk was quadratic in that chunk.
             start = pos + 1;
-            // A line the range did not keep is bytes the answer will never
-            // hold, and leaving it in `rest` makes the next read shift the
-            // whole prefix forward. Dropping it here, once the line is
-            // counted, keeps the buffer to the line still arriving.
-            if (line < offset) {
-                net.dropPending(&rest, &scanned, start);
-                start = 0;
-            }
         }
         // Nothing was consumed on a read that completed no line, which `dropPending`
         // leaves alone rather than shifting the whole pending line onto itself:
@@ -2763,6 +2989,10 @@ fn toolWrite(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writabl
     // `applyEdit` refuses a replacement that would grow the file.
     if (content.len > max_edited_bytes)
         return arena.print("error: content is {d} bytes, over the {d}-byte limit; write it in pieces, or use `bash` if the file is a generated artifact", .{ content.len, max_edited_bytes });
+    // A path the target already holds as a non-file is refused rather
+    // than replaced (see `nonRegularPathAt`): the `write` tool creates
+    // files, it does not swap whatever sits at a name for one.
+    if (nonRegularPathAt(io, arena, path, env)) |refused| return refused;
     net.writeFileAtomic(io, std.Io.Dir.cwd(), path, content) catch |err|
         return writeFailed(arena, env, path, err);
     return arena.print("wrote {d} bytes to {s}", .{ content.len, shownPath(arena, env, path) });
@@ -2788,11 +3018,19 @@ fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable
     if (alreadyApplied(arena, raw, old, new, all)) |done| {
         return arena.print("already applied {d} occurrence(s) in {s}", .{ done, shownPath(arena, env, path) });
     }
+    // The bytes this edit was computed from, kept beside the result: the
+    // write below renames over the name, so a writer that landed between
+    // the read above and that rename would be overwritten by text that
+    // never saw its change. `applyEdit` rewrites its buffer in place, so
+    // the snapshot is a copy, and the copy is what the reread compares.
+    const snapshot = try arena.dupe(u8, raw);
     const edited = try applyEdit(arena, env, path, raw, old, new, all);
     const done = switch (edited) {
         .refused => |message| return message,
         .text => |text| text,
     };
+    if (nonRegularPathAt(io, arena, path, env)) |refused| return refused;
+    if (changedSinceRead(io, arena, env, path, snapshot)) |refused| return refused;
     net.writeFileAtomic(io, std.Io.Dir.cwd(), path, done.bytes) catch |err|
         return writeFailed(arena, env, path, err);
     return arena.print("replaced {d} occurrence(s) in {s}", .{ done.count, shownPath(arena, env, path) });
@@ -2839,8 +3077,13 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
     // endings the lines around it already have. Text that already carries a
     // carriage return is left exactly as it came, which is a model quoting the
     // bytes it read rather than the lines it was shown.
-    if (std.mem.indexOf(u8, raw, "\r\n") != null and
-        std.mem.indexOf(u8, old, "\r") == null and std.mem.indexOf(u8, new, "\r") == null)
+    // The short texts are asked first: they decide most calls (no carriage
+    // return, or no newline for the conversion to change), and only a call
+    // they pass pays the scan of the whole file. With no newline in either
+    // text the conversion is the identity, so skipping it changes nothing.
+    if (std.mem.indexOf(u8, old, "\r") == null and std.mem.indexOf(u8, new, "\r") == null and
+        (std.mem.indexOfScalar(u8, old, '\n') != null or std.mem.indexOfScalar(u8, new, '\n') != null) and
+        std.mem.indexOf(u8, raw, "\r\n") != null)
     {
         old = try toCrlf(arena, old);
         new = try toCrlf(arena, new);
@@ -2870,14 +3113,32 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
         return .{ .refused = "error: new_string contains old_string, so a second run of this edit would match inside the first one's output and apply again; include more context in old_string" };
     }
 
-    const count = std.mem.count(u8, raw, old);
-    if (count == 0) return .{ .refused = try arena.print("error: old_string not found in {s}", .{shownPath(arena, env, path)}) };
-    if (count > 1 and !all) return .{ .refused = try arena.print("error: old_string occurs {d} times in {s}; add context or set replace_all", .{ count, shownPath(arena, env, path) }) };
-
-    // The checks above leave either every occurrence replaced or, without
-    // `all`, exactly one to replace, and one match is the loop below run once.
-    const replacements = if (all) count else 1;
+    // How many occurrences the rewrite will take, and where the first two
+    // are only needed to refuse the ambiguous one: counting every occurrence
+    // walked the whole file here and then again at every splice below, so
+    // the common single replacement paid two full scans to learn what the
+    // rewrite itself counts as it goes. `all` still needs the exact count
+    // up front, because the growing branch sizes its one allocation from
+    // it; the single-replacement shape stops after the second match, which
+    // is all the refusal below reads, and the exact total is the rewrite's.
+    const replacements: usize = blk: {
+        var scan: usize = 0;
+        var found: usize = 0;
+        while (std.mem.indexOfPos(u8, raw, scan, old)) |at| {
+            found += 1;
+            if (!all and found > 1) break;
+            scan = at + old.len;
+        }
+        if (found == 0) return .{ .refused = try arena.print("error: old_string not found in {s}", .{shownPath(arena, env, path)}) };
+        if (found > 1 and !all) return .{ .refused = try arena.print("error: old_string occurs {d} times in {s}; add context or set replace_all", .{ found, shownPath(arena, env, path) }) };
+        break :blk found;
+    };
     var buf: std.ArrayList(u8) = .empty;
+    // The splices the rewrite makes, in output coordinates, so the
+    // matchable check below reads them without re-walking `raw` -- which
+    // the in-place branch has already overwritten by then.
+    var splices: std.ArrayList(usize) = .empty;
+    try splices.ensureTotalCapacity(arena, replacements);
     if (new.len <= old.len) {
         // Every replacement is at least as long as the text it replaces is
         // short of it, so the rewrite never runs ahead of what it reads and
@@ -2898,6 +3159,7 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
         while (std.mem.indexOf(u8, rest, old)) |at| {
             if (at != 0) @memmove(raw[written..][0..at], rest[0..at]);
             written += at;
+            splices.appendAssumeCapacity(written);
             @memmove(raw[written..][0..new.len], new);
             written += new.len;
             rest = rest[at + old.len ..];
@@ -2926,6 +3188,7 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
         var rest = raw;
         while (std.mem.indexOf(u8, rest, old)) |at| {
             try buf.appendSlice(arena, rest[0..at]);
+            splices.appendAssumeCapacity(buf.items.len);
             try buf.appendSlice(arena, new);
             rest = rest[at + old.len ..];
         }
@@ -2940,15 +3203,41 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
     // real code, where a line of five spaces replaced by four re-matches on the
     // space in front of it and walks one column left per duplicate.
     //
-    // The rewritten buffer is the only place the question can be asked of, and
-    // asking it of anything else is what left the hole: both branches of the
-    // loop above replace every occurrence they reach, so a match still in here
-    // is one this rewrite created, and the next run of this call would find it
-    // and apply again.
-    if (std.mem.indexOf(u8, buf.items, old) != null) {
-        return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, env, path)}) };
+    // Only a match this rewrite created can be in the buffer: every
+    // occurrence the loops above reached is replaced, and `new` holds none,
+    // so a surviving match has to touch a splice -- it lies within
+    // `old.len - 1` bytes either side of some inserted `new` (the window a
+    // match crossing that splice can occupy), or it spans the junction of
+    // two splices with no untouched bytes between their windows' reach.
+    // Windows that overlap or touch are one span, and an occurrence inside
+    // a merged span is found by searching the span; an occurrence partly
+    // in one is one no splice window holds, so the span search answers the
+    // whole-buffer question without walking untouched file the rewrite
+    // already scanned. The exact count is the rewrite's own, which the
+    // `all` pre-count already had and the single shape now learns here.
+    {
+        var span_start: usize = 0;
+        var span_end: usize = 0;
+        var have_span = false;
+        for (splices.items) |splice| {
+            const open = splice -| (old.len - 1);
+            const close = @min(buf.items.len, splice + new.len + (old.len - 1));
+            if (have_span and open <= span_end) {
+                span_end = @max(span_end, close);
+            } else {
+                if (have_span and std.mem.indexOf(u8, buf.items[span_start..span_end], old) != null) {
+                    return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, env, path)}) };
+                }
+                span_start = open;
+                span_end = close;
+                have_span = true;
+            }
+        }
+        if (have_span and std.mem.indexOf(u8, buf.items[span_start..span_end], old) != null) {
+            return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, env, path)}) };
+        }
     }
-    return .{ .text = .{ .bytes = buf.items, .count = count } };
+    return .{ .text = .{ .bytes = buf.items, .count = replacements } };
 }
 
 /// The most replacements one `multi_edit` call carries. Every file it names is read whole before
@@ -2959,6 +3248,12 @@ const max_multi_edits: usize = 64;
 /// one path share an entry by their resolved path, so a later edit sees an earlier one's result
 /// and the file is written once.
 const PendingFile = struct {
+    /// The bytes as first read, kept beside the working text: the write
+    /// loop renames over the name, so a writer that landed between the
+    /// read and that rename would be overwritten by text that never saw
+    /// its change. The working text is rewritten in place by `applyEdit`,
+    /// so this is a copy, and it is what the reread compares.
+    snapshot: []u8,
     key: []const u8,
     path: []const u8,
     text: []u8,
@@ -3017,14 +3312,29 @@ fn alreadyApplied(arena: std.mem.Allocator, raw: []const u8, old_in: []const u8,
     // finish; for `edit`, as a refusal for a change it already made.
     var old = old_in;
     var new = new_in;
-    if (std.mem.indexOf(u8, raw, "\r\n") != null and
-        std.mem.indexOf(u8, old_in, "\r") == null and std.mem.indexOf(u8, new_in, "\r") == null)
+    // As in `applyEdit`: the short texts first, and no conversion at all
+    // when neither holds a newline for it to change.
+    if (std.mem.indexOf(u8, old_in, "\r") == null and std.mem.indexOf(u8, new_in, "\r") == null and
+        (std.mem.indexOfScalar(u8, old_in, '\n') != null or std.mem.indexOfScalar(u8, new_in, '\n') != null) and
+        std.mem.indexOf(u8, raw, "\r\n") != null)
     {
         old = toCrlf(arena, old_in) catch return null;
         new = toCrlf(arena, new_in) catch return null;
     }
     if (std.mem.indexOf(u8, raw, old) != null) return null;
-    const count = std.mem.count(u8, raw, new);
+    // `count` walks the whole file counting every occurrence, but the only
+    // values the caller distinguishes past this point are 0, 1 and >1
+    // (`all` returns 1 for any count > 0 above). Stop at the second match:
+    // the result is identical and a file holding many copies of `new` is
+    // not walked to its end for a number nobody reads.
+    var count: usize = 0;
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, raw, scan, new)) |at| {
+        count += 1;
+        if (count > 1 and !all) break;
+        if (all) break;
+        scan = at + new.len;
+    }
     if (count == 0) return null;
     // `replace_all` is the one shape where a count is not a match: the first
     // run replaced every occurrence, and how many there were is not
@@ -3107,7 +3417,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
         var file: *PendingFile = seen orelse blk: {
             const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch |err|
                 return refusedAt(arena, n, list.len, readFailed(arena, env, path, err));
-            try files.append(arena, .{ .key = key, .path = path, .text = raw });
+            try files.append(arena, .{ .snapshot = try arena.dupe(u8, raw), .key = key, .path = path, .text = raw });
             break :blk &files.items[files.items.len - 1];
         };
         // The resume point. A batch whose earlier run wrote this file and then
@@ -3140,6 +3450,16 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
     var wrote: usize = 0;
     for (files.items) |file| {
         if (file.resumed == file.edits) continue;
+        if (nonRegularPathAt(io, arena, file.path, env)) |refused| {
+            return arena.print("{s}; {d} of {d} file(s) had already been written", .{
+                refused, wrote, files.items.len,
+            });
+        }
+        if (changedSinceRead(io, arena, env, file.path, file.snapshot)) |refused| {
+            return arena.print("{s}; {d} of {d} file(s) had already been written", .{
+                refused, wrote, files.items.len,
+            });
+        }
         net.writeFileAtomic(io, std.Io.Dir.cwd(), file.path, file.text) catch |err| {
             return arena.print("{s}; {d} of {d} file(s) had already been written", .{
                 writeFailed(arena, env, file.path, err), wrote, files.items.len,
@@ -3327,17 +3647,21 @@ const ast_skeleton_min = 3;
 /// literal text like any other.
 fn patternSkeleton(arena: std.mem.Allocator, pattern: []const u8) !?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, pattern.len);
     var i: usize = 0;
+    var run_start: usize = 0;
     while (i < pattern.len) {
         const name_at = i + 1;
         if (pattern[i] == '$' and name_at < pattern.len and startsMetavarName(pattern[name_at])) {
+            if (i > run_start) out.appendSliceAssumeCapacity(pattern[run_start..i]);
             i = name_at;
             while (i < pattern.len and continuesMetavarName(pattern[i])) i += 1;
+            run_start = i;
             continue;
         }
-        try out.append(arena, pattern[i]);
         i += 1;
     }
+    if (i > run_start) out.appendSliceAssumeCapacity(pattern[run_start..i]);
     const literal = std.mem.trim(u8, out.items, " \t\r\n");
     if (literal.len == 0) return null;
     return literal;
@@ -3463,7 +3787,14 @@ fn rewriteKeepsPatternShape(pattern: []const u8, rewrite: []const u8) !bool {
 
 /// Bytes read from a child pipe per operation. Both pipes are drained in one
 /// batch, so neither can fill up and wedge the child while the other is read.
-const capture_chunk = 8 * 1024;
+///
+/// 64 KiB is the default pipe capacity on Linux: one batch completion then
+/// carries a full pipe's worth instead of an eighth of it, so a chatty child
+/// costs 8x fewer batch waits and appends. The two stack buffers are 128 KiB
+/// of stack in `runCapped`: the run's 1 MiB io-worker stacks (`main.zig`) take
+/// it, and so do the test threads' default stacks; keep `capture_chunk` at or
+/// below 64 KiB on that account.
+const capture_chunk = 64 * 1024;
 
 /// What a capped child produced: the first `limit` bytes of each stream, and the
 /// status it exited with.
@@ -3533,7 +3864,17 @@ fn runCapped(
     environ_map: ?*const std.process.Environ.Map,
     partial: ?*Partial,
 ) !Captured {
+    // `ToolChild.spawn` opened the gate before the fork and clears it on its
+    // own failure paths, so this defer is registered only after a spawn that
+    // succeeded: one registered before the `try` released the gate a second
+    // time for a failed spawn, wrapping the counter to maxInt and leaving
+    // the interrupt handler spinning in `isClosing` for ever. Registered
+    // here it still closes the gate once the group is in the table (or the
+    // table is full and the child is reaped below), so a handler spinning
+    // in `isClosing` finds the slot on its walk. It runs after the retire
+    // below: defers run in reverse order, and the retire is registered last.
     var spawned = try ToolChild.spawn(io, argv, environ_map);
+    defer spawn_gate.end();
     // The group is published while the call runs, so an interrupt reaches it,
     // and retired on the way out, so a later signal does not hit a dead group.
     // A full table is the one case that cannot be published, and the child is
@@ -3697,6 +4038,7 @@ fn waitBounded(
 
         fn signalAtDeadline(self: *@This()) void {
             var expired = true;
+            var poll_err_local: ?anyerror = null;
             while (!self.settled.load(.acquire)) {
                 const left = self.deadline.toDurationFromNow(self.io) orelse return;
                 if (left.raw.nanoseconds <= 0) break;
@@ -3721,7 +4063,7 @@ fn waitBounded(
                 // was killed with time left on the clock.
                 slice.sleep(self.io) catch |err| {
                     expired = false;
-                    self.poll_err = err;
+                    poll_err_local = err;
                     break;
                 };
             }
@@ -3733,6 +4075,11 @@ fn waitBounded(
             // closed its pipes may have backgrounded the work it was asked
             // to do, and that work is what the timeout was for.
             if (self.settled.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+            // A poll error is published only by the task that won the claim,
+            // after the claim: publishing it before the claim let a signaller
+            // that lost the race to the child's own exit still replace a
+            // clean exit with a sleep error it never acted on.
+            if (poll_err_local) |err| self.poll_err = err;
             if (expired) self.timed_out.store(true, .release);
             signalGroup(self.pgid);
         }
@@ -3830,6 +4177,10 @@ fn dispatchWith(arena: std.mem.Allocator, name: []const u8, args: []const u8, de
 fn expectedLines(arena: std.mem.Allocator, raw: []const u8, offset: usize, limit: usize) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     if (raw.len == 0) return buf.toOwnedSlice(arena);
+    // The result is a slice of `raw` plus one newline per kept line, so
+    // `raw.len + limit` bounds it exactly instead of doubling up to it on
+    // the arena, which keeps every intermediate block.
+    try buf.ensureTotalCapacity(arena, raw.len +| @min(limit, raw.len + 1));
     const body = if (raw[raw.len - 1] == '\n') raw[0 .. raw.len - 1] else raw;
     var lines = std.mem.splitScalar(u8, body, '\n');
     var n: usize = 1;
@@ -5491,6 +5842,22 @@ test "a name rule folds Unicode case, not only ASCII, and still reads a bad byte
     try std.testing.expect(isCredentialName("id_rsa"));
     try std.testing.expect(isProcfsCredential("/proc/self/environ"));
     try std.testing.expect(!isProcfsCredential("/proc/self/environ2"));
+    // The one-walk tail agrees with the count-then-rewalk shape it replaced
+    // wherever the ring wraps. A short name keeps the tail inside the
+    // ring's first entries, so a ring that read the wrong slot once it
+    // wrapped answered from a stale onset and the answer moved only on
+    // names longer than the ring. These names run past it plain, signed
+    // and folded, and the negatives beside them are the ones a stale onset
+    // would have waved through: a tail that is not the suffix must not
+    // become one because the ring wrapped onto its onset.
+    try std.testing.expect(isCredentialName(chat.repeat(64, "x").* ++ ".pem"));
+    try std.testing.expect(!isCredentialName(chat.repeat(64, "x").* ++ ".peq"));
+    const kelvin_key = chat.repeat(64, "x").* ++ "server." ++ "\u{212a}" ++ "ey";
+    try std.testing.expect(isCredentialName(kelvin_key));
+    const kelvin_kex = chat.repeat(64, "x").* ++ "server." ++ "\u{212b}" ++ "ey";
+    try std.testing.expect(!isCredentialName(kelvin_kex));
+    try std.testing.expect(isCredentialName(chat.repeat(201, "x").* ++ "." ++ "PEM"));
+    try std.testing.expect(!isCredentialName(chat.repeat(201, "x").* ++ "." ++ "PEQ"));
 }
 
 test "a fuzzed path is refused exactly when one of its components names a credential" {
@@ -6064,6 +6431,10 @@ test "tool output truncation keeps whole lines" {
     // No newline at all means one line, which a limit of one keeps whole.
     try std.testing.expectEqualStrings("solo", try firstLines(arena, "solo", 1));
     try std.testing.expectEqualStrings("solo\n", try firstLines(arena, "solo\n", 1));
+    // A limit of zero is one line, as `lineCount` spells it: it cut nothing
+    // before, because no line count ever equalled zero.
+    try std.testing.expectEqualStrings("1\n... [output truncated at 1 lines]", try firstLines(arena, "1\n2\n3\n", 0));
+    try std.testing.expectEqualStrings("solo", try firstLines(arena, "solo", 0));
 }
 
 test "a clean one-stream result is the capture itself, and a note still reaches it" {
@@ -6244,10 +6615,16 @@ test "git tool refuses a rev that names a blob or a tree object" {
     // The blob's own hash, asked of the repository under test rather than
     // spelled here: a hash written into the test is one checkout's answer.
     const parsed = runCapped(std.testing.io, arena, &.{ "git", "rev-parse", "HEAD:src/tool.zig" }, 1 << 20, net.durationMs(30_000), null, null) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
+        error.FileNotFound => {
+            std.debug.print("\nskipped: git is not on PATH, so this test ran nothing\n", .{});
+            return error.SkipZigTest;
+        },
         else => return err,
     };
-    if (parsed.term != .exited or parsed.term.exited != 0) return error.SkipZigTest;
+    if (parsed.term != .exited or parsed.term.exited != 0) {
+        std.debug.print("\nskipped: git rev-parse HEAD:src/tool.zig answered {s}, so this test ran nothing\n", .{parsed.stderr});
+        return error.SkipZigTest;
+    }
     const blob = std.mem.trim(u8, parsed.stdout, " \t\r\n");
     try std.testing.expect(blob.len >= 7);
     var show: std.json.ObjectMap = .empty;
@@ -8037,6 +8414,21 @@ test "children claimed on several threads each hold a slot of the interrupt tabl
     for (&child_groups) |*slot| try std.testing.expectEqual(@as(std.posix.pid_t, 0), slot.load(.monotonic));
 }
 
+test "a failed spawn leaves the spawn gate at zero" {
+    // `ToolChild.spawn` opens the gate and clears it on its own error paths.
+    // `runCapped` also clears it, on the assumption the gate is still held
+    // after a successful spawn. A failed spawn therefore released the gate
+    // twice for one acquisition: the counter wrapped to maxInt, and the
+    // interrupt handler's wait for it to reach zero never ended.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expect(spawn_gate.isClosing() == false);
+    try std.testing.expectError(error.FileNotFound, runCapped(std.testing.io, arena, &.{"microagent-no-such-program"}, 1024, net.durationMs(1000), null, null));
+    try std.testing.expect(spawn_gate.isClosing() == false);
+    try std.testing.expectEqual(@as(u32, 0), spawn_gate.closing.load(.seq_cst));
+}
+
 test "a tool call reports the exit status of the command it ran" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -8877,6 +9269,77 @@ test "write and edit refuse paths outside sandbox writable roots" {
         error.FileNotFound,
         std.Io.Dir.cwd().statFile(io, "/etc/notallowed.txt", .{}),
     );
+}
+
+// `edit`, `multi_edit` and `write` rewrite by renaming over the name, which
+// replaces whatever sits at that name rather than the contents of a file:
+// a directory, a symbolic link, a device. The refusal names the kind and
+// leaves the node at the name alone, and a regular file is still written,
+// so the check is the kind and not a refusal of every path. The link case
+// is the one that matters: renaming over it severs the link and leaves a
+// plain file where the caller pointed at its target.
+test "a rewriting tool refuses a target that is not a regular file" {
+    var cwd = try CwdFixture.init();
+    defer cwd.deinit();
+    const arena = cwd.arena();
+    const io = std.testing.io;
+
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = "real.txt", .data = "one two\n" });
+    try cwd.tmp.dir.symLink(io, "real.txt", "link.txt", .{});
+
+    const edit_link = try dispatch(arena, "edit",
+        \\{"path":"link.txt","old_string":"two","new_string":"2"}
+    );
+    try std.testing.expect(std.mem.indexOf(u8, edit_link, "not a regular file") != null);
+    try std.testing.expectEqualStrings("one two\n", try cwd.tmp.dir.readFileAlloc(io, "real.txt", arena, .limited(64)));
+
+    const multi_link = try dispatch(arena, "multi_edit",
+        \\{"edits":[{"path":"link.txt","old_string":"two","new_string":"2"}]}
+    );
+    try std.testing.expect(std.mem.indexOf(u8, multi_link, "not a regular file") != null);
+    try std.testing.expectEqualStrings("one two\n", try cwd.tmp.dir.readFileAlloc(io, "real.txt", arena, .limited(64)));
+
+    const write_link = try dispatch(arena, "write",
+        \\{"path":"link.txt","content":"replaced\n"}
+    );
+    try std.testing.expect(std.mem.indexOf(u8, write_link, "not a regular file") != null);
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const link_len = try cwd.tmp.dir.readLink(io, "link.txt", &link_buf);
+    try std.testing.expectEqualStrings("real.txt", link_buf[0..link_len]);
+
+    const edit_dir = try dispatch(arena, "edit",
+        \\{"path":".","old_string":"two","new_string":"2"}
+    );
+    // A directory is refused at the read, which fails before the write
+    // check is reached: the refusal is the same either way, the node is
+    // left alone, and no rename is attempted over it.
+    try std.testing.expect(std.mem.indexOf(u8, edit_dir, "IsDir") != null);
+
+    // The regular file itself is still written by all three.
+    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in real.txt", try dispatch(arena, "edit",
+        \\{"path":"real.txt","old_string":"two","new_string":"2"}
+    ));
+    try std.testing.expectEqualStrings("one 2\n", try cwd.tmp.dir.readFileAlloc(io, "real.txt", arena, .limited(64)));
+}
+
+// An edit is computed from the bytes it read and then renamed over the
+// name, so a writer landing between the read and the rename would be
+// overwritten by text that never saw its change. The reread before the
+// rename is the check: bytes that differ from the snapshot refuse the
+// edit, and the other writer's text is what stays on disk.
+test "an edit whose file changed since it was read is refused rather than overwriting" {
+    var cwd = try CwdFixture.init();
+    defer cwd.deinit();
+    const arena = cwd.arena();
+    const io = std.testing.io;
+
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one two\n" });
+    const snapshot: []const u8 = "one two\n";
+    try std.testing.expect(changedSinceRead(io, arena, null, "a.txt", snapshot) == null);
+
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one two three\n" });
+    const refused = changedSinceRead(io, arena, null, "a.txt", snapshot) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, refused, "changed since it was read") != null);
 }
 
 test "multi_edit applies every edit, across files, each on what the earlier ones left" {

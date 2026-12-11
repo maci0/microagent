@@ -21,7 +21,8 @@ looks for. The architecture is the host's own (`uname -m`, with `amd64` and
 `arm64` folded to `x86_64` and `aarch64`). Harbor runs the task container on
 that architecture, so an `x86_64` binary does not execute in an arm64
 container. Pick another with `make musl MUSL_ARCH=<arch>`, or pass any binary
-through `MICROAGENT_BINARY`. Neither file is committed.
+through `MICROAGENT_BINARY`; build that one `ReleaseSmall` too, or the
+score is taken in a mode nothing ships. Neither file is committed.
 
 The binary is statically linked and links no libc (sizes by build mode are in
 [docs/benchmark.md](../../docs/benchmark.md#binary-size-and-source)). The
@@ -107,7 +108,7 @@ command that regenerates the lock is in the comment at the top of
 | `MICROAGENT_STALL_TIMEOUT` | seconds the response socket may stay silent before the read fails, 1 to 600, passed to the binary (its own 120 s default when unset). Raise it for a provider slow to a first token on a large prompt: NVIDIA NIM took over two minutes on one, and the run died of the default rather than of its own answer |
 | `MICROAGENT_CA_BUNDLE` | PEM file to upload as the container's trust store, else `SSL_CERT_FILE`, else the host's system store |
 | `MICROAGENT_AGENT_TIMEOUT_SEC` | hard cap on the in-container process (default 1500), and the ceiling the budget is derived from |
-| `MICROAGENT_BINARY` | path to the static binary, if not next to this file |
+| `MICROAGENT_BINARY` | path to the static binary, if not next to this file; build it `ReleaseSmall` (`make musl` does), because a scored run in another mode reads as the shipped mode's score |
 | `MICROAGENT_VERSION` | version string reported to harbor, if not the binary's own |
 
 An empty value counts as unset for every variable here, and each value is

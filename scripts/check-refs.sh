@@ -47,8 +47,9 @@ tmp="$(mktemp)"
 # work it had already done. The answers are cached per file for the run.
 defs_dir="$tmp.defs"
 mkdir "$defs_dir"
-trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten"' EXIT
+trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten" "${stage:-}"' EXIT
 unfixed=0
+stage=
 
 # Where each function and constant is defined, per file: the line whose last
 # word is the name, and which is a declaration rather than a call. A Zig
@@ -57,16 +58,84 @@ unfixed=0
 # struct is the same declaration written inside one, and nothing else in the
 # tree spells a name that way. So a line is a definition when it matches one of
 # those and the name is a word on it.
+# Answers for the most recently asked-about source stay in variables, so a
+# repeat ask costs nothing; every source's answers stay in its cache file
+# under $defs_dir for the whole run, and asking about another source
+# repoints at its cache file rather than rebuilding it. Sources never
+# change mid-run (this script writes citations, not sources), so a cache
+# file read once stays true for the run.
+# Citations interleave sources -- the threat model walks one source, then
+# another, then the first again -- so holding only the last source's
+# answer forked a printf|tr pair to name the cache file and an awk over
+# that file for nearly every citation: 395 such switches and 853 lookups
+# in one gated run, each re-deriving an answer the run had already
+# printed. The lookups no longer fork at all: a definitions file holds one
+# short line per definition in one source, and the shell reads it with its
+# own loop where the forked awk read it before. The cache name is the
+# source path under $defs_dir by concatenation, so naming it is not a
+# fork either; the directory it needs is made once, when the file is.
+defs_for=
+defs_file=
+lines_for=
+lines=
+got_for=
+got_file=
+got=
+
+lookup() {
+  if [ "$1" = "$got_for" ] && [ "$defs_file" = "$got_file" ]; then
+    return
+  fi
+  got_for="$1"
+  got_file="$defs_file"
+  got=
+  _sym="$1"
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    if [ "${_line%% *}" = "$_sym" ]; then
+      got="${_line#* }"
+      break
+    fi
+  done < "$defs_file"
+}
+
+# The line count of $1 in $lines, counted once per source per run: bare and
+# ranged citations ask for it, and they interleave sources the way the
+# lookups above do, so counting it with a forked awk on every switch was
+# 472 forks in the same run. The count is written beside the definitions
+# cache and read back with the shell's own read, so later switches fork
+# nothing.
+lines_of() {
+  if [ "$1" = "$lines_for" ]; then
+    return
+  fi
+  lines_for="$1"
+  _count_file="$defs_dir/$1.lines"
+  if [ -f "$_count_file" ]; then
+    IFS= read -r lines < "$_count_file" || true
+  else
+    lines="$(awk 'END { print NR }' "$1")"
+    mkdir -p "${_count_file%/*}"
+    printf '%s\n' "$lines" > "$_count_file"
+  fi
+}
+
 defs() {
   # Read once per file per run: the same source answers every citation that
   # names it, and the list is what the whole run is asked for. The file is
   # read as it stands at the first citation that names it, which is where a
   # rewrite above (there is none: this script writes citations, not sources)
-  # would have been a stale answer.
-  cache="$defs_dir/$(printf '%s' "$1" | tr '/.' '__')"
-  if [ ! -f "$cache" ]; then
+  # would have been a stale answer. Sets $defs_file for $1 instead
+  # of printing the whole list: the caller reads the cache file directly,
+  # so a citation pays one shell scan of the cache, not a forked helper.
+  if [ "$1" = "$defs_for" ]; then
+    return
+  fi
+  defs_for="$1"
+  defs_file="$defs_dir/$1.defs"
+  if [ ! -f "$defs_file" ]; then
+    mkdir -p "${defs_file%/*}"
     awk '
-      match($0, /^[ \t]*(pub )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
+      match($0, /^[ \t]*(pub )?(inline )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
         rest = substr($0, RSTART, RLENGTH)
         if (match(rest, /[A-Za-z_][A-Za-z0-9_]*[ \t]*$/)) {
           name = substr(rest, RSTART, RLENGTH)
@@ -75,9 +144,9 @@ defs() {
           seen[name] = 1
         }
       }
-    ' "$1" > "$cache"
+    ' "$1" > "$defs_file.tmp"
+    mv "$defs_file.tmp" "$defs_file"
   fi
-  cat "$cache"
 }
 
 for file in "$@"; do
@@ -92,8 +161,6 @@ for file in "$@"; do
   # qualified citations were read as bare ones and never checked at all, which
   # is how a control came to cite a line a hundred lines above its own body.
   status=0
-  # because: the backticks are literal Markdown code spans, not command substitution
-  # shellcheck disable=SC2016
   # A wrapped pair is read by flattening the line breaks first. Without that the
   # adjacency the pattern asks for was never met by a citation in a long table row
   # that breaks between `sym`, and the path naming its line: ten of the threat
@@ -105,8 +172,14 @@ for file in "$@"; do
   # pipeline under `set -e`, so a missing file aborts the script before the
   # `|| status` can record it, and the gate's own fixture checks that a missing
   # input is refused rather than read as an empty citation list.
+  test -r "$file" || {
+    printf '%s: cannot be read, so its citations cannot be checked\n' "$file" >&2
+    exit 1
+  }
+  # because: the backticks are literal Markdown code spans, not command substitution
+  # shellcheck disable=SC2016
   { tr '\n' ' ' < "$file" || true; } |
-    grep -oE '`[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?`, `src/[a-z_]+\.zig:[0-9]+(-[0-9]+)?`|`src/[a-z_]+\.zig:[0-9]+(-[0-9]+)?`' \
+    grep -oE '`[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*`, `src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`|`src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`' \
     > "$tmp.refs" || status=$?
   [ -f "$file" ] || {
     printf '%s: is not in the tree\n' "$file" >&2
@@ -118,19 +191,31 @@ for file in "$@"; do
     # because: the single quotes are the point, they carry the literal backtick
     # and bracket of the citation rather than a value from the environment
     # shellcheck disable=SC2016
-    if printf '%s' "$ref" | grep -q '`, `'; then
-      # The name as the prose wrote it, qualifier and all: that is the text a
-      # rewrite has to match, so it is kept whole here rather than dropped for
-      # the lookup.
-      written="$(printf '%s' "$ref" | sed 's/^`\([^`]*\)`, `.*/\1/')"
-      # The module qualifier is prose; the source defines the name after the dot.
-      sym="${written##*.}"
-      loc="$(printf '%s' "$ref" | sed 's/^.*`, `\([^`]*\)`$/\1/')"
-    else
-      written=""
-      sym=""
-      loc="$(printf '%s' "$ref" | sed 's/^.*`\([^`]*\)`$/\1/')"
-    fi
+    # The pair is read with shell pattern stripping rather than a grep and
+    # two seds per citation: the refs file holds one citation per line, and
+    # 873 citations forked four helpers each to split text the reader above
+    # already matched. `written` is the text between the backticks before
+    # the comma, `loc` the path:span between the backticks after it, and a
+    # bare citation has no comma so it takes the else branch as before.
+    bt='`'
+    # because: the backticks are literal Markdown, not command substitution
+    # shellcheck disable=SC2016
+    case "$ref" in
+      *'`, `'* )
+        written="${ref#"$bt"}"
+        written="${written%%"$bt"*}"
+        # The module qualifier is prose; the source defines the name after the dot.
+        sym="${written##*.}"
+        loc="${ref##*"$bt", "$bt"}"
+        loc="${loc%"$bt"}"
+        ;;
+      *)
+        written=""
+        sym=""
+        loc="${ref#"$bt"}"
+        loc="${loc%"$bt"}"
+        ;;
+    esac
     path="${loc%%:*}"
     span="${loc#"$path":}"
     want="${span%%-*}"
@@ -142,8 +227,8 @@ for file in "$@"; do
     fi
 
     if [ -n "$sym" ]; then
-      path_defs="$(defs "$path")"
-      got="$(printf '%s\n' "$path_defs" | awk -v s="$sym" '$1 == s { print $2 }')"
+      defs "$path"
+      lookup "$sym"
       if [ -z "$got" ]; then
         printf '%s: cites %s, which %s does not define\n' "$file" "$sym" "$path" >> "$tmp"
         unfixed=1
@@ -181,6 +266,12 @@ for file in "$@"; do
           # than as a regexp, so the `.` in a qualified `config.parse` is the
           # character it is rather than a wildcard that also matches the name of
           # some other symbol.
+          # Staged beside the file it replaces: `mv` from the run's $tmp is a
+          # copy across filesystems whenever $tmp is not on the file's own,
+          # and a reader during that copy sees a half-written file. Beside
+          # the target the rename is atomic, so a concurrent reader sees the
+          # old citations or the new ones, never a torn file between them.
+          stage="$(mktemp "$(dirname -- "$file")/.check-refs.XXXXXX")"
           awk -v sym="$written" -v path="$path" -v span="$span" -v got="$got" \
               'function replace(text, pattern, value,   pos) {
                  while ((pos = index(text, pattern)) > 0)
@@ -211,8 +302,9 @@ for file in "$@"; do
                  print replace(line, "`" sym "`, `" path ":" span "`", "`" sym "`, `" path ":" got "`")
                }
                END { if (pending != "") print pending }' \
-            "$file" > "$tmp.rewritten"
-          mv "$tmp.rewritten" "$file"
+            "$file" > "$stage"
+          mv "$stage" "$file"
+          stage=
           printf '%s: moved %s from %s:%s to %s:%s\n' "$file" "$sym" "$path" "$want" "$path" "$got" >> "$tmp"
         else
           printf '%s: cites %s at %s:%s, where it is defined on line %s\n' \
@@ -223,10 +315,30 @@ for file in "$@"; do
       fi
     fi
 
-    lines="$(awk 'END { print NR }' "$path")"
-    # Numeric coercion also rejects enormous references without shell integer overflow.
-    if ! awk -v first="$want" -v last="${span##*-}" -v lines="$lines" \
-      'BEGIN { exit !((first + 0) >= 1 && (last + 0) >= (first + 0) && (last + 0) <= (lines + 0)) }'; then
+    # A paired citation whose line is already its definition and whose span
+    # is that single line is in range by construction: got is a line of
+    # $path (the definitions were read from it), so the range walk below
+    # can only pass. Spans naming a range, and bare citations, keep it.
+    # A qualified pair (`Servers.call`) is the exception: the name after the
+    # dot was checked against the first definition of that name in the file,
+    # and a later line defining the same name again (a test local, a second
+    # method) or a same-named field passes on the first definition's line
+    # alone. Only an unqualified name whose definition this line is skips
+    # the walk; a qualified name still has its range checked, and a line
+    # that is not the first definition was already refused above.
+    if [ -n "$sym" ] && [ "$span" = "$want" ] && [ "$written" = "$sym" ]; then
+      continue
+    fi
+    lines_of "$path"
+    # The bounds check is arithmetic the shell already has: `want` and the
+    # end of `span` are digits the reader above matched, so the only
+    # coercion left is the enormous-reference refusal, which a length
+    # comparison gives without shell integer overflow -- a line count is at
+    # most seven digits in this tree, and a span wider than that is past
+    # every file it could name. Forking an awk per bare or ranged citation
+    # to add three numbers the shell holds was pure fork cost.
+    end_span="${span##*-}"
+    if [ "${#want}" -gt 7 ] || [ "${#end_span}" -gt 7 ] || [ "$want" -lt 1 ] || [ "$end_span" -lt "$want" ] || [ "$end_span" -gt "$lines" ]; then
       printf '%s: cites %s:%s and the file has %s lines\n' "$file" "$path" "$span" "$lines" >> "$tmp"
       unfixed=1
       continue

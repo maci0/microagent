@@ -16,6 +16,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Added
 
+- `make lintenv` builds the pinned linter venv in gitignored `.scratch/lintenv`
+  from `lint-requirements.txt`, the local spelling of CI's setup-linters step.
+  `make preflight` now names it as the remedy for a missing `ruff`, `yamllint`
+  or PyYAML instead of a global `uv tool install`.
+- The Makefile now defaults `SOURCE_DATE_EPOCH` to the commit's author date
+  for every build (not only `make sbom`), and `bench/portable.sh` pins
+  `LC_ALL`, `TZ` and `SOURCE_DATE_EPOCH` for direct bench runs, so a build
+  or measurement is a function of the source rather than the host clock
+  and locale. The missing-`uv` remedy in `make lintenv` no longer suggests
+  piping an installer into a shell.
 - Text-only runs: a config that disables every built-in tool, with no skill or
   MCP tool, now runs instead of stopping with exit status 2. The request carries
   no `tools` member and the system message is `system_prompt_extra` (plus any
@@ -31,6 +41,52 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `OTEL_*_EXPORTER` variable this does not read, exits 2 naming it.
   `OTEL_EXPORTER_OTLP_HEADERS` is removed from every tool's environment, and
   `TRACEPARENT` and `TRACESTATE` are while export is on.
+
+### Changed
+
+- `make bench`, `make overhead` and `make gauntlet` now build `ReleaseSmall`,
+  the shipped mode, instead of inheriting `OPT`, so an ambient
+  `OPT=Debug` or `OPT=ReleaseFast` cannot put an unshipped mode's figures
+  into a bench record with no sign on the row. A filtered
+  `zig build test -Dtest-filter=...` (the edit loop) no longer compiles the
+  program or runs `clispec_check`; the unfiltered run still does both.
+- `make musl` now builds `ReleaseSmall`, the shipped mode, instead of
+  inheriting `OPT`, for the same reason: the Harbor adapter runs that
+  binary in scored containers, so an ambient `OPT=Debug` would have put
+  an unshipped mode's binary where the shipped one is expected. The
+  import-graph test now also refuses a module missing from the test
+  collection block in `src/main.zig`, whose tests a filtered run would
+  otherwise never collect.
+- `make install` now builds `ReleaseSmall`, the shipped mode, instead of
+  inheriting `OPT`, for the same reason, and `make check-hardening` now
+  refuses a dynamically linked Linux asset, whose partial RELRO would
+  otherwise pass as the full RELRO the fully static assets carry.
+- `microagent --version` now names the build mode in its text line and in
+  its JSON document (`optimize`), and `make check-binary` pins the shipped
+  `ReleaseSmall` spelling, so a timing, benchmark or profile figure records
+  the mode that produced it instead of reading as the shipped mode's whatever
+  mode was on PATH. The direct-script reproductions in `docs/benchmark.md`
+  and the Harbor adapter's `MICROAGENT_BINARY` row now say to build
+  `ReleaseSmall`, and `bench/overhead.sh` warns when a `microagent` on PATH
+  names another mode. The packed mode shape and its line buffer carry
+  compile-time size checks, so the byte-packed form cannot widen back to a
+  word-wide backing integer whose every access is a whole-width load, shift
+  and truncate.
+
+### Fixed
+
+- Sync the results file after `record_run_row` appends or repairs a row, and
+  its directory when the call created the file, so a row reported as recorded
+  survives a power loss; the Harbor adapter's `write_atomic` now syncs its
+  staging file before the rename and its directory after it, the order the
+  binary's own atomic writer uses.
+- The test run steps now depend on the directory `src/` and name every
+  `src/*.zig` file present at graph time, so adding a module no listed file
+  changed re-runs the import-graph test instead of reusing a cached pass
+  that never read the new file.
+- `check-changelog-entry` now names the skip or the entry it read on every
+  pass, so a green gate line shows the question was asked rather than an
+  empty diff being mistaken for one.
 
 ## [0.41.0] - 2026-12-09
 

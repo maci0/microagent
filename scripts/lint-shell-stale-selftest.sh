@@ -34,7 +34,14 @@ work="$(mktemp -d)"
 cleanup() {
   rm -rf "$work"
 }
-trap cleanup EXIT INT TERM
+# One trap per signal, not one trap for all three: a trap on INT or TERM that
+# only cleans up and returns lets the signal handler finish and the script
+# resume at the next command, so a killed self-test keeps running its (now
+# deleted fixtures') cases and can even exit 0 after cleanup has run once.
+# `cleanup` on EXIT still runs when the signal trap exits.
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # A script that trips one check the gate can see, so the file below has
 # something for a directive to silence. SC2086 fires on an unquoted expansion,
@@ -79,6 +86,27 @@ expect() {
   file="$2"
   shift 2
   "$@"
+  # The plant itself is checked before the gate is: a case file the plant
+  # failed to write reaches the gate as a missing input, the gate refuses
+  # it for that reason alone, and the case reads "refused, as it should"
+  # over a directive nobody planted. A refusal over nothing is the false
+  # green this self-test exists to close, so the planted directive has to
+  # be on disk, naming the code the case is about, before the gate runs.
+  # Naming is checked, not only existence: a plant that wrote the wrong
+  # code (or a code the gate refuses for another reason) leaves a file
+  # the gate refuses too, and existence alone would read that as the
+  # case passing over a directive nobody planted.
+  if [ ! -f "$work/case.sh" ] || ! grep -q 'shellcheck disable=' "$work/case.sh"; then
+    echo "$label: the planted case file was never written, so the refusal below would say nothing" >&2
+    exit 1
+  fi
+  case "$(cat "$work/case.sh")" in
+  *"disable=SC2154"* | *"disable=SC2086,SC2154"*) ;;
+  *)
+    echo "$label: the planted case file names no planted code, so the refusal below would say nothing" >&2
+    exit 1
+    ;;
+  esac
   run_stale "$work/live.sh" "$work/case.sh"
   if [ "$refused" = yes ]; then
     echo "$label: refused, as it should"

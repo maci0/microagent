@@ -110,15 +110,54 @@ pub const Skills = struct {
             "`" ++ tool_name ++ "` with its name first and follow what it returns; the listing " ++
             "says when each applies.\n");
         for (self.items, 0..) |skill, i| {
-            const line = try arena.print("- {s}: {s}\n", .{
-                skill.name,
-                chat.safeText(arena, skill.description, max_skill_description_bytes),
-            });
-            if (buf.items.len + line.len > max_prompt_bytes) {
+            // The line is appended piece by piece rather than printed to a
+            // scratch slice and copied in whole: the gate reads the would-be
+            // length before any of it lands, so a skill past the cap pays no
+            // copy at all, and a kept one pays one. The bytes are the same
+            // ones `print` wrote, in the same order.
+            //
+            // The gate needs the escaped length, which costs at most four
+            // bytes a byte, so a name and a raw description that already
+            // overflow at one byte a byte overflow escaped too, without
+            // paying `safeText`'s copy for a line that is never appended.
+            // Only the skill the cap actually cuts is escaped whole: every
+            // one after it was escaped before this gate existed, up to
+            // `max_skills` copies the run arena kept for its life.
+            const raw_shown_len = @min(skill.description.len, max_skill_description_bytes);
+            if (buf.items.len + 2 + skill.name.len + 2 + raw_shown_len + 1 > max_prompt_bytes) {
+                // Past the cap at the raw length: escaped is only longer,
+                // so this is the cut, with no escape paid for it.
                 if (i > 0) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));
                 break;
             }
-            try buf.appendSlice(arena, line);
+            // Discovery already cut the description to what the listing can
+            // show, so only the first `max_skill_description_bytes` reach the
+            // escape. A head that is all printable ASCII is its own escaping
+            // at or under that budget, so it is appended from the stored
+            // bytes: `safeText` would copy it into the run arena only for
+            // this loop to copy it into `buf`, paying two copies and the
+            // arena retention the second gate was added to avoid. Anything
+            // else still goes through `safeText`, whose escaping, budget and
+            // boundary rules are unchanged, and the second gate still
+            // decides whether the escaped line fits.
+            const head = skill.description[0..raw_shown_len];
+            var printable = true;
+            for (head) |c| {
+                if (c < 0x20 or c >= 0x7f) {
+                    printable = false;
+                    break;
+                }
+            }
+            const shown = if (printable) head else chat.safeText(arena, skill.description, max_skill_description_bytes);
+            if (buf.items.len + 2 + skill.name.len + 2 + shown.len + 1 > max_prompt_bytes) {
+                if (i > 0) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));
+                break;
+            }
+            try buf.appendSlice(arena, "- ");
+            try buf.appendSlice(arena, skill.name);
+            try buf.appendSlice(arena, ": ");
+            try buf.appendSlice(arena, shown);
+            try buf.appendSlice(arena, "\n");
         }
         return buf.items;
     }
@@ -322,18 +361,20 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             break;
         };
     }
-    std.mem.sort(listed_entry, entries.items, {}, struct {
-        fn lessThan(_: void, a: listed_entry, b: listed_entry) bool {
-            return std.mem.lessThan(u8, a.name, b.name);
-        }
-    }.lessThan);
+    chat.sortByKey(listed_entry, "name", entries.items);
     for (entries.items) |listed_entry_item| {
         const entry = listed_entry_item;
         if (found.items.len >= max_skills) {
             net.note(io, arena, "microagent: skills directory {s} holds more than the {d} skills this run retains; the rest are not read\n", .{ chat.safeTextAll(arena, root_path), max_skills });
             break;
         }
-        _ = scratch_state.reset(.free_all);
+        // Retain the one page-sized chunk a head read needs instead of
+        // freeing every page per entry: freed pages go back to the OS and
+        // the next head re-mmaps them, so a root holding many directories
+        // paid a syscall pair per entry for a buffer that is reused at once.
+        // The retained capacity is bounded by the scratch arena's own high
+        // water mark (one head, one joined path), freed at the root's end.
+        _ = scratch_state.reset(.retain_capacity);
         // `Dir.iterate` reports a symlinked directory as a link, so an
         // operator who linked a skill into the root had it dropped in
         // silence: a skill installed and never offered. The link is
@@ -365,7 +406,15 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             continue;
         }
         const text = readHead(io, scratch, dir, rel, entry.name, stat.size) orelse continue;
-        const name = skillName(scratch, entry.name, text) catch |err| switch (err) {
+        // One split for both readers: `skillName` and `skillDescription`
+        // each cut the same frontmatter, so the head was walked twice and
+        // the closing-delimiter search repeated for every skill.
+        const split = splitFrontmatter(text);
+        // One walk of the block collects both fields: `fieldIn` scans from
+        // the top each time, so the description lookup re-walked every line
+        // the name lookup had already read (and re-found the name line).
+        const fields = fieldsIn(split.block);
+        const name = skillNameIn(scratch, entry.name, fields.name) catch |err| switch (err) {
             error.InvalidName => {
                 net.note(io, arena, "microagent: skill {s} is skipped: a name may hold only letters, digits, dot, dash and underscore\n", .{chat.safeTextAll(arena, entry.name)});
                 continue;
@@ -388,7 +437,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             net.note(io, arena, "microagent: skill {s} is already loaded from another directory; the first one wins\n", .{chat.safeTextAll(arena, name)});
             continue;
         }
-        const stated = skillDescription(text);
+        const stated = skillDescriptionIn(split, fields.description);
         const description = arena.dupe(u8, stated[0..@min(stated.len, max_skill_description_bytes)]) catch |err| {
             net.note(io, arena, "microagent: skill {s}: its description could not be read ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
@@ -474,11 +523,7 @@ fn readHead(
 /// Sorted by name, so the listing a provider sees is the same for the same
 /// directory contents: the iteration order the filesystem reports is not.
 fn sortByName(items: []Skill) void {
-    std.mem.sort(Skill, items, {}, struct {
-        fn lessThan(_: void, a: Skill, b: Skill) bool {
-            return std.mem.lessThan(u8, a.name, b.name);
-        }
-    }.lessThan);
+    chat.sortByKey(Skill, "name", items);
 }
 
 /// A skill's name: the frontmatter's, else the directory's, as long as it is a
@@ -492,7 +537,11 @@ fn sortByName(items: []Skill) void {
 /// both as one thing, and the caller would report a name it could not hold as
 /// a name it could not spell.
 fn skillName(arena: std.mem.Allocator, dir_name: []const u8, text: []const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
-    const named = field(text, "name") orelse dir_name;
+    return skillNameIn(arena, dir_name, field(text, "name"));
+}
+
+fn skillNameIn(arena: std.mem.Allocator, dir_name: []const u8, named_field: ?[]const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
+    const named = named_field orelse dir_name;
     const raw = if (named.len == 0) dir_name else named;
     if (raw.len == 0 or raw.len > max_name_bytes) return error.InvalidName;
     for (raw) |c| {
@@ -506,13 +555,16 @@ fn skillName(arena: std.mem.Allocator, dir_name: []const u8, text: []const u8) (
 /// line of the body. A body written as `# Heading` then prose has its heading
 /// as the description, which is the line its author wrote for a reader first.
 fn skillDescription(text: []const u8) []const u8 {
-    const body = splitFrontmatter(text).body;
+    const split = splitFrontmatter(text);
+    return skillDescriptionIn(split, fieldIn(split.block, "description"));
+}
+
+fn skillDescriptionIn(split: Split, stated: ?[]const u8) []const u8 {
     // A `description:` with nothing after it reads as absent, the same rule
     // `skillName` applies to `name:`. Left as the field's own empty value the
     // listing showed a skill with no line at all, while a file that left the
     // key out entirely got its heading.
-    const stated = field(text, "description");
-    const line = if (stated == null or stated.?.len == 0) firstLine(body) else stated.?;
+    const line = if (stated == null or stated.?.len == 0) firstLine(split.body) else stated.?;
     return std.mem.trim(u8, line, " \t\r\n");
 }
 
@@ -559,19 +611,54 @@ fn splitFrontmatter(raw: []const u8) Split {
 /// space keeps it, and a key the block does not carry answers null the way an
 /// absent block does.
 fn field(raw_text: []const u8, key: []const u8) ?[]const u8 {
-    const block = splitFrontmatter(raw_text).block;
+    return fieldIn(splitFrontmatter(raw_text).block, key);
+}
+
+/// `field` over a block `splitFrontmatter` already cut: one skill is split
+/// for its name and again for its description, and the second split only
+/// re-walked the same lines to reach the same block.
+fn fieldIn(block: []const u8, key: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, block, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
         if (line.len == 0 or line[0] == '#') continue;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         if (!std.mem.eql(u8, std.mem.trim(u8, line[0..colon], " \t"), key)) continue;
-        var value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (value.len >= 2 and (value[0] == '"' or value[0] == '\'') and value[value.len - 1] == value[0])
-            value = value[1 .. value.len - 1];
-        return value;
+        return fieldValue(line, colon);
     }
     return null;
+}
+
+/// The two fields discovery reads, from one walk of the block: `fieldIn`
+/// twice re-walks every line for the second key, past the first key's line.
+const Fields = struct { name: ?[]const u8 = null, description: ?[]const u8 = null };
+
+fn fieldsIn(block: []const u8) Fields {
+    var out: Fields = .{};
+    var lines = std.mem.splitScalar(u8, block, '\n');
+    while (lines.next()) |raw| {
+        if (out.name != null and out.description != null) break;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const key = std.mem.trim(u8, line[0..colon], " \t");
+        if (out.name == null and std.mem.eql(u8, key, "name")) {
+            out.name = fieldValue(line, colon);
+        } else if (out.description == null and std.mem.eql(u8, key, "description")) {
+            out.description = fieldValue(line, colon);
+        }
+    }
+    return out;
+}
+
+/// One `key: value` line's value: surrounding spaces trimmed, a matched
+/// pair of quotes dropped. Shared by `fieldIn` and `fieldsIn` so the two
+/// walks read a value identically.
+fn fieldValue(line: []const u8, colon: usize) []const u8 {
+    var value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    if (value.len >= 2 and (value[0] == '"' or value[0] == '\'') and value[value.len - 1] == value[0])
+        value = value[1 .. value.len - 1];
+    return value;
 }
 
 /// The body of one skill, frontmatter removed: what the model gets back from a

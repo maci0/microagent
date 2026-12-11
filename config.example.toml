@@ -240,7 +240,10 @@ runnable check behind for non-trivial logic.
 
 # Limits for one model ID. Either limit can stand alone. The context window
 # covers the estimated prompt plus output. --max-tokens and
-# MICROAGENT_MAX_TOKENS override the model's output cap.
+# MICROAGENT_MAX_TOKENS override the model's output cap. compaction_ratio
+# (greater than 0, at most 1) sets when compaction starts as a fraction of a
+# known window; unset it is 0.80.
 # [model_limits."vendor/model"]
 # context_window = 262144
 # max_tokens = 65536
+# compaction_ratio = 0.80

@@ -81,40 +81,49 @@ const unicode_spaces = [_][]const u8{
 /// buys is a key copied out of a page, and a directory whose name really ends
 /// in U+00A0 is the rarer of the two by far.
 pub fn trimEnvValue(value: []const u8) []const u8 {
-    var s = value;
     // Ends only: advance from the front and retreat from the back, checking
-    // both sets at each end. The previous form rescanned the whole value with
-    // `std.mem.trim` after every single Unicode space removed, so a value
-    // padded with k spaces cost O(k * n) in mem.trim scans (n = whole value)
-    // plus 18 startsWith/endsWith probes per space.
-    while (s.len > 0) {
-        if (std.mem.indexOfScalar(u8, env_surrounding, s[0]) != null) {
-            s = s[1..];
+    // both sets at each end, but probe the Unicode set only at an end whose
+    // byte is not ASCII: every entry there is multi-byte, so an ASCII end byte
+    // matches none of them. The previous form rescanned the whole value with
+    // `std.mem.trim` after every space removed: O(k * n) scans, 18 probes each.
+    // The interior is never rescanned: each end is walked inward once,
+    // front set and back set together, because one pass over either set
+    // alone lets the other hide behind it (`" \u{3000} "`). What remains
+    // between the two cursors is the trimmed value verbatim.
+    var lo: usize = 0;
+    var hi: usize = value.len;
+    while (lo < hi) {
+        if (std.mem.indexOfScalar(u8, env_surrounding, value[lo]) != null) {
+            lo += 1;
             continue;
         }
-        if (s.len > 1 and std.mem.indexOfScalar(u8, env_surrounding, s[s.len - 1]) != null) {
-            s = s[0 .. s.len - 1];
+        if (hi > lo + 1 and std.mem.indexOfScalar(u8, env_surrounding, value[hi - 1]) != null) {
+            hi -= 1;
             continue;
         }
         var advanced = false;
-        for (unicode_spaces) |space| {
-            if (std.mem.startsWith(u8, s, space)) {
-                s = s[space.len..];
-                advanced = true;
-                break;
+        if (value[lo] >= 0x80) {
+            for (unicode_spaces) |space| {
+                if (hi - lo >= space.len and std.mem.startsWith(u8, value[lo..hi], space)) {
+                    lo += space.len;
+                    advanced = true;
+                    break;
+                }
             }
         }
         if (advanced) continue;
-        for (unicode_spaces) |space| {
-            if (s.len >= space.len and std.mem.endsWith(u8, s, space)) {
-                s = s[0 .. s.len - space.len];
-                advanced = true;
-                break;
+        if (value[hi - 1] >= 0x80) {
+            for (unicode_spaces) |space| {
+                if (hi - lo >= space.len and std.mem.endsWith(u8, value[lo..hi], space)) {
+                    hi -= space.len;
+                    advanced = true;
+                    break;
+                }
             }
         }
-        if (!advanced) return s;
+        if (!advanced) break;
     }
-    return s;
+    return value[lo..hi];
 }
 
 test "every variable is trimmed of the whitespace a copy carries, and only at its ends" {
@@ -224,17 +233,15 @@ pub const user_agent = "microagent/" ++ @import("build_options").version;
 /// caller did not ask for. A credential is the value that matters, and there
 /// are now three places a run reads one: the provider key, and a remote MCP
 /// server's `api_key_env` name and its value.
-const header_control_bytes = blk: {
-    var b: [0x21]u8 = undefined;
-    for (b[0..0x20], 0..) |*x, c| x.* = @intCast(c);
-    b[0x20] = 0x7f;
-    break :blk b;
-};
-
 /// Whether a value carries a byte that cannot go in a header: every C0
-/// control and DEL.
+/// control and DEL. The test is the range itself, one compare pair per
+/// byte, rather than a scan over a 33-byte table per byte: the set is
+/// contiguous, so the table's per-byte walk bought nothing.
 pub fn hasHeaderControlBytes(value: []const u8) bool {
-    return std.mem.indexOfAny(u8, value, &header_control_bytes) != null;
+    for (value) |b| {
+        if (b < 0x20 or b == 0x7f) return true;
+    }
+    return false;
 }
 
 test "every HTTP surface names the program rather than the toolchain" {
@@ -302,11 +309,17 @@ pub fn loadCaBundle(
     client.now = now;
 }
 
-/// One write to stderr at a time, so two notes writing at once do not
-/// interleave byte by byte. The mutex is uncancelable: a note is short, and
-/// dropping it on cancelation would only lose the line the cancelation
-/// already made urgent.
+/// One write to a shared sink at a time, so two writers writing at once do
+/// not interleave byte by byte. The mutexes are uncancelable: a note is
+/// short, and dropping it on cancelation would only lose the line the
+/// cancelation already made urgent. Stdout gets the same guard stderr has:
+/// `writeStreamingAll` loops until every byte is out, so two concurrent
+/// stdout writers (the ACP frame loop and a prompt streaming through the
+/// same `writeOut`) can split each other's frames at every partial write,
+/// and a caller parsing stdout then reads JSON it cannot parse. The two
+/// mutexes are never held together here, so no lock order is introduced.
 var stderr_mutex: Io.Mutex = .init;
+var stdout_mutex: Io.Mutex = .init;
 
 /// Bytes on stderr, which is where gauntlet shows harness notes. A closed
 /// stream costs the run nothing: the reader left, it is not a fault.
@@ -323,7 +336,17 @@ pub fn writeErr(io: Io, bytes: []const u8) void {
 /// means the answer this run was asked for never arrives, which is a run that
 /// failed rather than one that finished. Text nobody is waiting on (the help
 /// text, `--version`) may drop it; the model's own words may not.
+///
+/// Serialized like `writeErr`, for the same reason: concurrent `writeOut`
+/// calls (the ACP connection lock already serializes its own frames, but a
+/// second writer through this function races it) would interleave at each
+/// partial `writeStreamingAll` step and corrupt the caller's stream.
 pub fn writeOut(io: Io, bytes: []const u8) !void {
+    // Uncancelable, as `writeErr` is: a cancelled lock wait would drop
+    // stdout bytes the caller was promised, and report it as a write
+    // failure it never made.
+    stdout_mutex.lockUncancelable(io);
+    defer stdout_mutex.unlock(io);
     try Io.File.stdout().writeStreamingAll(io, bytes);
 }
 
@@ -390,10 +413,15 @@ pub fn colorEnabled(env: *const std.process.Environ.Map) bool {
 /// does not have.
 pub fn nearestFlag(word: []const u8, candidates: []const []const u8) ?[]const u8 {
     if (word.len < 3) return null;
+    // The word's stripped form and codepoint count are measured once, here,
+    // rather than once per candidate: `flagDistance` used to recount the
+    // word for every flag in the list and again inside `editDistance`.
+    const w = if (std.mem.startsWith(u8, word, "--")) word[2..] else word;
+    const w_len = codepointCount(w);
     var best: ?[]const u8 = null;
     var best_distance: usize = 0;
     for (candidates) |candidate| {
-        const d = flagDistance(word, candidate) orelse continue;
+        const d = flagDistance(w, w_len, candidate) orelse continue;
         if (best == null or d < best_distance) {
             best_distance = d;
             best = candidate;
@@ -416,17 +444,22 @@ pub fn nearestFlag(word: []const u8, candidates: []const []const u8) ?[]const u8
 /// not. A short flag and a long one are both measured this way, so `-m` is
 /// suggested for `--m` and `--m` is suggested for `-m`, and neither is suggested
 /// for a word three letters away.
-fn flagDistance(word: []const u8, candidate: []const u8) ?usize {
+fn flagDistance(w: []const u8, w_len: usize, candidate: []const u8) ?usize {
     const c = if (std.mem.startsWith(u8, candidate, "--")) candidate[2..] else candidate;
-    const w = if (std.mem.startsWith(u8, word, "--")) word[2..] else word;
     if (c.len == 0 or w.len == 0) return null;
     // A word that starts a candidate and stops is a truncated flag, and costs
     // one edit whatever tail is missing: `--reasoning` is a prefix of exactly
     // one flag, and measuring the missing half would put it level with
     // `--config`, which is what it is not.
     if (std.mem.startsWith(u8, c, w)) return 1;
-    const d = editDistance(w, c) orelse return null;
-    const longer = @max(codepointCount(w), codepointCount(c));
+    const c_len = codepointCount(c);
+    // The edit distance is at least the difference in lengths, so a
+    // candidate more than two codepoints longer or shorter than the word
+    // cannot pass the two-edit budget below. Refusing it here skips the
+    // full distance table for every such candidate.
+    if (c_len > w_len + 2 or w_len > c_len + 2) return null;
+    const d = editDistance(w, w_len, c, c_len) orelse return null;
+    const longer = @max(w_len, c_len);
     if (d > 2 or d * 3 > longer) return null;
     return d;
 }
@@ -441,10 +474,15 @@ fn flagDistance(word: []const u8, candidate: []const u8) ?usize {
 fn codepointCount(s: []const u8) usize {
     var n: usize = 0;
     var i: usize = 0;
+    // An ASCII byte spelling a whole codepoint needs no decode to count it,
+    // which is what a flag name is in the overwhelming case: `utf8SequenceLen`
+    // validates (byte length, then decode) for every byte otherwise. Only a
+    // byte at or above 0x80 reaches the decode.
+    while (i < s.len and s[i] < 0x80) : (i += 1) n += 1;
     while (i < s.len) {
         // Bytes that are not a valid sequence are one byte each, so a run of
         // bytes that is not text still has to be walked to the end.
-        const want = chat.utf8SequenceLen(s, i);
+        const want = if (s[i] < 0x80) 1 else chat.utf8SequenceLen(s, i);
         i += if (want == 0) 1 else want;
         n += 1;
     }
@@ -468,18 +506,29 @@ fn codepointCount(s: []const u8) usize {
 /// The rows are fixed-size buffers on the stack: `b_len` is under 255, so
 /// they fit. No allocator is reached, so a misspelling cannot pay a page
 /// mapping per candidate.
-fn editDistance(a: []const u8, b: []const u8) ?usize {
-    if (a.len == 0) return codepointCount(b);
-    if (b.len == 0) return codepointCount(a);
-    const a_len = codepointCount(a);
+fn editDistance(a: []const u8, a_len: usize, b: []const u8, b_len: usize) ?usize {
     if (a_len >= std.math.maxInt(u8)) return null;
-    const b_len = codepointCount(b);
     if (b_len >= std.math.maxInt(u8)) return null;
     var prev: [std.math.maxInt(u8)]u8 = undefined;
     var cur: [std.math.maxInt(u8)]u8 = undefined;
-    const prev_row = prev[0 .. b_len + 1];
-    const cur_row = cur[0 .. b_len + 1];
+    var prev_row = prev[0 .. b_len + 1];
+    var cur_row = cur[0 .. b_len + 1];
     for (0..b_len + 1) |j| prev_row[j] = @intCast(j);
+    // The codepoints of `b` are cut once, here, rather than re-decoded on
+    // every row of `a`: the row loop walked `b` from the front for each
+    // codepoint of `a`, paying a `utf8SequenceLen` decode per cell for a
+    // boundary that never changes between rows. The slices below are the
+    // same ones that walk produced, in the same order.
+    var b_starts: [std.math.maxInt(u8)]usize = undefined;
+    {
+        var bj: usize = 0;
+        var j: usize = 0;
+        while (bj < b.len) : (j += 1) {
+            b_starts[j] = bj;
+            const raw_b = chat.utf8SequenceLen(b, bj);
+            bj += @max(raw_b, 1);
+        }
+    }
     var i: usize = 0;
     var at: usize = 0;
     while (i < a.len) {
@@ -488,17 +537,16 @@ fn editDistance(a: []const u8, b: []const u8) ?usize {
         i += ca.len;
         at += 1;
         cur_row[0] = @intCast(at);
-        var j: usize = 0;
-        var bj: usize = 0;
-        while (bj < b.len) {
-            const raw_b = chat.utf8SequenceLen(b, bj);
-            const cb = b[bj .. bj + @max(raw_b, 1)];
-            bj += cb.len;
-            j += 1;
+        for (0..b_len) |j| {
+            const start = b_starts[j];
+            const end = if (j + 1 < b_len) b_starts[j + 1] else b.len;
+            const cb = b[start..end];
             const cost: u8 = if (std.mem.eql(u8, ca, cb)) 0 else 1;
-            cur_row[j] = @min(@min(cur_row[j - 1] + 1, prev_row[j] + 1), prev_row[j - 1] + cost);
+            cur_row[j + 1] = @min(@min(cur_row[j] + 1, prev_row[j + 1] + 1), prev_row[j] + cost);
         }
-        @memcpy(prev_row, cur_row);
+        // Swap the rows rather than copying the finished one over the
+        // other: the copy is another O(b_len) pass per codepoint of `a`.
+        std.mem.swap([]u8, &prev_row, &cur_row);
     }
     return prev_row[b_len];
 }
@@ -563,13 +611,14 @@ pub fn expandHome(env: *const std.process.Environ.Map, arena: std.mem.Allocator,
 /// `expandHome`, cut only on a real boundary, and a path outside the home
 /// keeps its whole spelling.
 pub fn shownPath(env: *const std.process.Environ.Map, arena: std.mem.Allocator, path: []const u8) []const u8 {
-    const home = homeDir(env) orelse return path;
-    const root = trimEnvValue(home);
+    // `homeDir` already trimmed the value and took any trailing separator
+    // off it, so there is nothing left here for a second trim to take.
+    const root = homeDir(env) orelse return path;
     if (root.len == 0 or !std.fs.path.isAbsolute(root)) return path;
-    if (std.mem.eql(u8, path, root)) return "~";
     if (!std.mem.startsWith(u8, path, root)) return path;
     const tail = path[root.len..];
-    if (tail.len == 0 or tail[0] != std.fs.path.sep) return path;
+    if (tail.len == 0) return "~";
+    if (tail[0] != std.fs.path.sep) return path;
     return arena.print("~{s}", .{tail}) catch path;
 }
 
@@ -759,12 +808,14 @@ pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const
     const target = try resolveSymlinkTarget(io, dir, path, &link_buf, &cur_buf, &next_buf);
     // Only the permission bits: the stat also carries the file type, and a
     // create mode is a permission set.
-    const permissions: Io.File.Permissions = if (dir.statFile(io, target, .{})) |stat|
-        .fromMode(stat.permissions.toMode() & permission_bits)
-    else |err| switch (err) {
-        error.FileNotFound => .default_file,
+    const before_stat = dir.statFile(io, target, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
         else => |e| return e,
     };
+    const permissions: Io.File.Permissions = if (before_stat) |stat|
+        .fromMode(stat.permissions.toMode() & permission_bits)
+    else
+        .default_file;
     var af = try dir.createFileAtomic(io, target, .{
         .replace = true,
         .make_path = true,
@@ -778,6 +829,31 @@ pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const
     // report and the model can act on, rather than a file that is half a
     // source file.
     try af.file.sync(io);
+    // Re-validate the destination immediately before the rename. The resolve
+    // and stat above ran before the write and sync, so a concurrent writer
+    // (another run, an editor, a build) landing in between would otherwise be
+    // silently clobbered, or a swapped symlink would redirect these bytes to
+    // a file this write never named. The rename itself is still the atomic
+    // publish; this check only narrows the window to the rename, it does not
+    // close it (closing it needs a no-replace rename plus a directory lock,
+    // which `createFileAtomic`/`replace` do not offer). Fail closed: abort
+    // rather than publish over a destination that changed under us.
+    {
+        var link2: [std.fs.max_path_bytes]u8 = undefined;
+        var cur2: [2 * std.fs.max_path_bytes]u8 = undefined;
+        var next2: [2 * std.fs.max_path_bytes]u8 = undefined;
+        const again = try resolveSymlinkTarget(io, dir, path, &link2, &cur2, &next2);
+        if (!std.mem.eql(u8, again, target)) return error.PathAlreadyExists;
+        const now_stat = dir.statFile(io, again, .{}) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => |e| return e,
+        };
+        if (before_stat) |before| {
+            const now = now_stat orelse return error.PathAlreadyExists;
+            if (now.inode != before.inode or now.mtime.nanoseconds != before.mtime.nanoseconds or now.size != before.size)
+                return error.PathAlreadyExists;
+        } else if (now_stat != null) return error.PathAlreadyExists;
+    }
     try af.replace(io);
     // The rename published the name; the name lives in the parent directory,
     // which the file sync above does not cover. Without this, a power loss
@@ -1228,8 +1304,16 @@ pub fn isLoopbackHost(host: []const u8) bool {
 /// neither is `gateÅway.localhost`.
 pub fn asciiLabelSuffix(host: []const u8, name: []const u8) bool {
     if (host.len <= name.len or host[host.len - name.len - 1] != '.') return false;
-    for (host) |c| if (c > 0x7f) return false;
-    return std.ascii.eqlIgnoreCase(host[host.len - name.len ..], name);
+    const suffix = host[host.len - name.len ..];
+    // The suffix compare first: a host that does not end with `name` --
+    // nearly every host this is asked about -- is refused on it alone,
+    // without scanning the labels in front of it for a byte above ASCII.
+    if (!std.ascii.eqlIgnoreCase(suffix, name)) return false;
+    // The suffix already passed `eqlIgnoreCase` against `name`, whose bytes
+    // are ASCII here (`localhost`), so it carries no byte above 0x7f to find:
+    // only the labels in front of it can hold one.
+    for (host[0 .. host.len - name.len - 1]) |c| if (c > 0x7f) return false;
+    return true;
 }
 
 const max_ipv4_octet: u16 = 255;
@@ -1414,16 +1498,28 @@ pub fn retryAfterMs(head_bytes: []const u8, now_seconds: i64) ?u64 {
 /// agent run spends its backoff there, so a gateway whose clock runs ahead of
 /// the run's does not talk it into three refusals in a row.
 fn retryAfterValueMs(raw: []const u8, now_seconds: i64) ?u64 {
-    if (std.fmt.parseInt(u64, raw, 10)) |seconds| {
-        // Saturating, so a count too large for milliseconds is the ceiling
-        // rather than an unreadable header. The count is unbounded in RFC 9110
-        // and a sender's is not always sane (`retry-after: 99999999999` is a
-        // gateway that divided milliseconds by the wrong constant); reading
-        // that as unreadable drops the caller onto the 1 s, 2 s, 4 s backoff, so
-        // it comes back while the server is still refusing, which is the
-        // failure the header exists to prevent.
-        return @min(seconds *| std.time.ms_per_s, max_retry_after_ms);
-    } else |_| {}
+    // A count of seconds is plain decimal digits, the same spelling
+    // `counts.counted` holds a shell field to: `parseInt` alone also reads
+    // `+8` and `1_0`, spellings RFC 9110's delay-seconds does not give a
+    // sender, so `retry-after: +120` or `1_20` named a wait the grammar's
+    // `120` also names, through a door the date form below then never gets
+    // to refuse. Digits only here, before the parse.
+    const is_count = raw.len != 0 and blk: {
+        for (raw) |c| if (!std.ascii.isDigit(c)) break :blk false;
+        break :blk true;
+    };
+    if (is_count) {
+        if (std.fmt.parseInt(u64, raw, 10)) |seconds| {
+            // Saturating, so a count too large for milliseconds is the ceiling
+            // rather than an unreadable header. The count is unbounded in RFC 9110
+            // and a sender's is not always sane (`retry-after: 99999999999` is a
+            // gateway that divided milliseconds by the wrong constant); reading
+            // that as unreadable drops the caller onto the 1 s, 2 s, 4 s backoff, so
+            // it comes back while the server is still refusing, which is the
+            // failure the header exists to prevent.
+            return @min(seconds *| std.time.ms_per_s, max_retry_after_ms);
+        } else |_| {}
+    }
     const target = httpDateEpochSeconds(raw) orelse return null;
     // A date already past is a wait of none, and a date so far ahead that the
     // gap is not representable is a wait past the cap, which is what comes
@@ -1548,19 +1644,31 @@ fn httpDateEpochSeconds(raw: []const u8) ?i64 {
     if (!std.mem.eql(u8, zone, "GMT")) return null;
 
     var clock = std.mem.splitScalar(u8, time_text, ':');
-    const hour = std.fmt.parseInt(i64, clock.next() orelse return null, 10) catch return null;
-    const minute = std.fmt.parseInt(i64, clock.next() orelse return null, 10) catch return null;
-    const second = std.fmt.parseInt(i64, clock.next() orelse return null, 10) catch return null;
+    // Each field is its two grammar digits and no sign: `parseInt` alone
+    // reads `+8`, a run of leading zeros and, at a wider type, a value the
+    // range check below then has to catch, so `008:49:37` or `+8:49:37`
+    // named a wait the grammar's `08:49:37` also names, and a field of
+    // unbounded digits reached the multiply with only the range check
+    // between it and the epoch. Two digits is what the grammar spells for
+    // every clock field, and the day field below is the same shape.
+    const hour_text = clock.next() orelse return null;
+    const minute_text = clock.next() orelse return null;
+    const second_text = clock.next() orelse return null;
     if (clock.next() != null) return null;
+    if (hour_text.len != 2 or minute_text.len != 2 or second_text.len != 2) return null;
+    const hour = std.fmt.parseInt(u32, hour_text, 10) catch return null;
+    const minute = std.fmt.parseInt(u32, minute_text, 10) catch return null;
+    const second = std.fmt.parseInt(u32, second_text, 10) catch return null;
 
     if (year < 1) return null;
 
+    if (day_text.len != 2) return null;
     const day = std.fmt.parseInt(u32, day_text, 10) catch return null;
     if (day == 0 or day > std.time.epoch.getDaysInMonth(@intCast(year), @fromBackingInt(@intCast(month)))) return null;
-    if (hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 60) return null;
+    if (hour > 23 or minute > 59 or second > 60) return null;
 
     return daysFromCivil(year, month, day) * @as(i64, std.time.s_per_day) +
-        hour * std.time.s_per_hour + minute * std.time.s_per_min + second;
+        @as(i64, hour) * std.time.s_per_hour + @as(i64, minute) * std.time.s_per_min + @as(i64, second);
 }
 
 /// The year an IMF-fixdate names, or null when it is not the four digits
@@ -1587,6 +1695,10 @@ const http_date_year_digits = 4;
 
 /// The month a header's three-letter name names, 1 through 12, or null.
 fn monthFromName(name: []const u8) ?u32 {
+    // A month name is three letters whatever its case, so a name of any other
+    // width names none: refusing it here skips the twelve case-insensitive
+    // compares a `Sept` or an empty field used to pay.
+    if (name.len != 3) return null;
     for (calendar_months, 1..) |candidate, number| {
         if (std.ascii.eqlIgnoreCase(name, candidate)) return @intCast(number);
     }
@@ -2749,6 +2861,11 @@ test "a fuzzed Retry-After head waits for the header it names, and never past th
     // a counted wait and a head with no header on it.
     try std.testing.expectEqual(@as(?u64, 30_000), retryAfterMs("HTTP/1.1 429\r\nretry-after: 30\r\n\r\n", 0));
     try std.testing.expectEqual(@as(?u64, null), retryAfterMs("HTTP/1.1 429\r\ncontent-length: 0\r\n\r\n", 0));
+    // `parseInt`'s wider spelling is no count either: `+30` and `1_0` are
+    // not the digits delay-seconds spells, so both read as unreadable
+    // rather than as the waits their digits name.
+    try std.testing.expectEqual(@as(?u64, null), retryAfterMs("HTTP/1.1 429\r\nretry-after: +30\r\n\r\n", 0));
+    try std.testing.expectEqual(@as(?u64, null), retryAfterMs("HTTP/1.1 429\r\nretry-after: 1_0\r\n\r\n", 0));
 }
 
 fn fuzzRetryAfter(_: void, smith: *std.testing.Smith) !void {
@@ -2791,10 +2908,17 @@ fn fuzzRetryAfter(_: void, smith: *std.testing.Smith) !void {
     // reader that reads a body or a different name.
     if (firstRetryAfterLine(head)) |value| {
         // What the first header names is what the caller waits for, and no
-        // later header changes it.
-        if (std.fmt.parseInt(u64, value, 10)) |seconds| {
-            try std.testing.expectEqual(@min(seconds *| std.time.ms_per_s, max_retry_after_ms), got);
-        } else |_| {}
+        // later header changes it. The count is digits only, as the reader
+        // holds it: `parseInt` alone reads `+30`, which is no count here.
+        const is_count = value.len != 0 and blk: {
+            for (value) |c| if (!std.ascii.isDigit(c)) break :blk false;
+            break :blk true;
+        };
+        if (is_count) {
+            if (std.fmt.parseInt(u64, value, 10)) |seconds| {
+                try std.testing.expectEqual(@min(seconds *| std.time.ms_per_s, max_retry_after_ms), got);
+            } else |_| {}
+        }
     } else {
         try std.testing.expectEqual(@as(?u64, null), got);
     }
