@@ -128,8 +128,11 @@ fn indexOfCallId(calls: []const chat_mod.ToolCall, id: []const u8) ?usize {
 /// `runTool` dispatches. A stream that was cut mid-argument is a prefix such as
 /// `{"command": "ls -`, and sending it on turns every later request into a 400.
 fn argumentsAreAnObject(gpa: std.mem.Allocator, args: []const u8) bool {
+    // The trailing scan decides no more than the leading one here: a value
+    // whose last non-space byte is not `}` is not a whole object, and
+    // `validate` reads the whole slice either way when it is.
     const trimmed = std.mem.trim(u8, args, " \t\r\n");
-    if (trimmed.len == 0 or trimmed[0] != '{') return false;
+    if (trimmed.len == 0 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
     return std.json.validate(gpa, trimmed) catch false;
 }
 
@@ -140,6 +143,10 @@ fn argumentsAreAnObject(gpa: std.mem.Allocator, args: []const u8) bool {
 /// every frame that re-announces an id. `keepRunnableCalls` still validates
 /// each call's arguments whole before anything is dispatched.
 fn heldIsWholeObject(held: []const u8) bool {
+    // The last byte decides this alone needs no trim scan: a held buffer whose
+    // last byte is not `}` cannot end a whole object after trimming trailing
+    // space, and the common held case is a whole object ending in `}`.
+    if (held.len == 0 or held[held.len - 1] != '}') return false;
     const trimmed = std.mem.trimEnd(u8, held, " \t\r\n");
     return trimmed.len != 0 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
 }
@@ -437,9 +444,20 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
     // with the counter at its default reported no cached prompt for a run the
     // provider served out of its cache.
     var frame_cached: ?u64 = null;
-    for ([_]?std.json.Value{ u.cached, u.cache_hit, u.cache_read }) |spelling| {
-        if (frame_cached != null) break;
-        if (chat_mod.maybeNum(spelling, unparsable)) |v| {
+    // Each spelling is read only until the ranking reaches one carrying a
+    // count. A spelling past that rank is not read at all, so an unparsable
+    // spelling there does not count in `unparsable`: within one frame the
+    // three names are one counter, and the ranked name is the one read.
+    if (chat_mod.maybeNum(u.cached, unparsable)) |v| {
+        if (v != 0) frame_cached = v;
+    }
+    if (frame_cached == null) {
+        if (chat_mod.maybeNum(u.cache_hit, unparsable)) |v| {
+            if (v != 0) frame_cached = v;
+        }
+    }
+    if (frame_cached == null) {
+        if (chat_mod.maybeNum(u.cache_read, unparsable)) |v| {
             if (v != 0) frame_cached = v;
         }
     }
@@ -456,8 +474,27 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
 /// `max_response_bytes` bounds a whole response rather than each stream in it,
 /// so answer text, reasoning and every call's arguments share one budget; two copies
 /// of this arithmetic is two places for the ceiling to be read at half of.
+///
+/// A fragment that fits whole is `clamp` returning it, spelled here so the
+/// common case walks no tail; a spent cap keeps nothing and still reports
+/// the drop. Every other fragment — the cut `clamp` walks back over — goes
+/// through `clamp` unchanged.
 fn clampToResponseCap(result: *chat_mod.ChatResult, text: []const u8) []const u8 {
-    const kept = chat_mod.clamp(text, max_response_bytes -| result.streamed);
+    const room = max_response_bytes -| result.streamed;
+    // The cap is spent: `clamp` at 0 keeps nothing and reports the drop.
+    // An empty fragment drops nothing. A room of 1 still goes through
+    // `clamp`, which walks back over a cut character.
+    if (room == 0) {
+        if (text.len != 0) result.dropped = true;
+        return text[0..0];
+    }
+    // Fitting whole in the room is `clamp` returning the fragment, spelled
+    // out so it owes `clamp` no call.
+    if (text.len <= room) {
+        result.streamed += text.len;
+        return text;
+    }
+    const kept = chat_mod.clamp(text, room);
     if (kept.len != text.len) result.dropped = true;
     result.streamed += kept.len;
     return kept;
@@ -472,13 +509,21 @@ fn appendStreamed(
     out_buf: *std.ArrayList(u8),
 ) !void {
     const kept = clampToResponseCap(result, text);
+    // Appending nothing needs no capacity check per fragment: `appendSlice`
+    // of an empty slice still ensures capacity, and a spent cap makes every
+    // later fragment empty for the rest of the turn.
+    if (kept.len == 0) return;
     try result.content.appendSlice(gpa, kept);
     try out_buf.appendSlice(gpa, kept);
 }
 
 fn appendReasoning(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.ChatResult) !void {
     result.has_reasoning_content = true;
-    try result.reasoning_content.appendSlice(gpa, clampToResponseCap(result, text));
+    // Same empty-append skip as `appendStreamed`: a spent cap makes every
+    // later reasoning fragment empty.
+    const kept = clampToResponseCap(result, text);
+    if (kept.len == 0) return;
+    try result.reasoning_content.appendSlice(gpa, kept);
 }
 
 test "reasoning_content is retained silently on both parse paths under the shared byte cap" {
@@ -537,7 +582,14 @@ fn applyCallDelta(
     if (idx >= max_tool_calls) {
         // Discarded arguments still spend the response allowance. Fragments
         // may interleave, so report their count without calling it a call count.
-        if (args) |text| _ = clampToResponseCap(result, text);
+        // Whether the allowance is spent is the only question this branch
+        // asks of `text`: at the cap every fragment drops without the scan
+        // `clamp` would walk only past the cut.
+        if (args) |text| {
+            if (result.streamed >= max_response_bytes) {
+                if (text.len != 0) result.dropped = true;
+            } else _ = clampToResponseCap(result, text);
+        }
         result.over_cap_fragments += 1;
         return;
     }
@@ -576,7 +628,7 @@ fn applyCallDelta(
         {
             call.args.clearRetainingCapacity();
         }
-        try call.args.appendSlice(gpa, piece);
+        if (piece.len != 0) try call.args.appendSlice(gpa, piece);
     }
 }
 

@@ -651,41 +651,29 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             continue;
         };
         {
-            // The table instance the key belongs to: the file top (always
-            // one), the sandbox, the open tool table by target, or the open
-            // MCP server by identity — a second `[[mcp]]` is a new table, so
-            // its keys are not repetitions of the first one's.
-            const qualified = if (section == .mcp and open != null)
-                arena.print("mcp{d}:{s}", .{ @intFromPtr(open.?), key }) catch key
-            else if (section == .sandbox)
-                arena.print("sandbox:{s}", .{key}) catch key
-            else if (section == .tool and open_tool != null)
-                arena.print("tool{s}:{s}", .{ switch (open_tool.?) {
-                    .builtin => |tool| @tagName(tool),
-                    .preset => |preset| @tagName(preset),
-                }, key }) catch key
-            else
-                arena.print(":{s}", .{key}) catch key;
-            // Only the file top is named: a repeated list key joins
-            // (`writable`, `deny_commands`), and a
-            // repeated `enabled` in a tool table is the documented
-            // last-line-wins, both pinned by tests with no problem counted.
-            // A repeated scalar at the top (`model`, `base_url`, `api_key`)
-            // drops the first line whole, which is the case worth a line.
+            // Only a top-level repetition is named (see below), so only a
+            // top-level key is recorded or printed into its qualified name:
+            // the qualified strings for the other sections are read by no
+            // comparison, and a key in one of them owes one allocation less
+            // per line. The `seen_keys` append failing for a top-level key
+            // is what `duplicate_untracked` names below.
             if (section == .top) {
+                // The qualified name for the file top, which is always one
+                // table: `:{key}` beside the bare key the fallback spelled.
+                const qualified = arena.print(":{s}", .{key}) catch key;
                 for (seen_keys.items) |seen| {
                     if (std.mem.eql(u8, seen, qualified)) {
                         config.note(.{ .key = key, .kind = .duplicate_key });
                         break;
                     }
                 }
+                seen_keys.append(arena, qualified) catch {
+                    // Unrecorded, a later line for this key reads as a first
+                    // one and the repetition is never named, so the loss is
+                    // named here (beyond a first problem).
+                    config.note(.{ .key = key, .kind = .duplicate_untracked });
+                };
             }
-            seen_keys.append(arena, qualified) catch {
-                // Unrecorded, a later line for this key reads as a first
-                // one and the repetition is never named, so the loss is
-                // named here (a top-level key only, beyond a first problem).
-                if (section == .top) config.note(.{ .key = key, .kind = .duplicate_untracked });
-            };
         }
 
         switch (section) {

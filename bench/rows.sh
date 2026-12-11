@@ -138,6 +138,28 @@ with open(path, "a+", encoding="utf-8") as handle:
     for line in content.splitlines():
         if not line.strip():
             continue
+        # A line from another run cannot be this run row, so most lines of a
+        # long results file are never this row. The gate reads the run off
+        # the raw text before any parse: a line carrying neither spelling
+        # below is another run only while this run value spells itself in
+        # JSON as its raw text, and only while a row this recorder writes
+        # spells its run one of those two ways. Both hold for the rows
+        # `bench/run.sh` and `bench/gauntlet.sh` write, which build the row
+        # with `printf` compact or one space after each colon, so the gate
+        # is exact for every row this process writes and parse-all for
+        # every other run value. A run carrying a quote or a backslash
+        # spells its JSON differently from its raw text, so such a run
+        # parses every line, and a hand-edited row spelling its run with
+        # different spacing is the one shape the gate can miss: it reads
+        # as another run here, and the comparison below never sees it.
+        if (
+            isinstance(run, str)
+            and chr(34) not in run
+            and chr(92) not in run
+            and (chr(34) + "run" + chr(34) + ":" + chr(34) + run + chr(34)) not in line
+            and (chr(34) + "run" + chr(34) + ": " + chr(34) + run + chr(34)) not in line
+        ):
+            continue
         try:
             row_ = json.loads(line)
         except json.JSONDecodeError:
