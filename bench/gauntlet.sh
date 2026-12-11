@@ -307,19 +307,58 @@ for agent in $agents; do
 		record_row "$agent" null null null null null null null || exit 2
 		continue
 	fi
-	# Subtracted in awk rather than in `$(( ))`, which is what bench/run.sh and
-	# bench/overhead.sh do for the same measurement. Shell arithmetic is only
-	# required to be as wide as `long`, so a 32-bit shell wraps a nanosecond
-	# reading of a long-uptime host and records a nonsense elapsed time; awk's
-	# double carries the value and the two scripts cannot disagree about how a
-	# duration is turned into seconds. No half-second is added before the
-	# conversion: `%.0f` already rounds the seconds value to whole seconds,
-	# so adding 0.5 s first rounded twice -- a 17.4 s review recorded 18 and
-	# a 0.4 s review recorded 1. A backwards reading (end before start) is
-	# no duration either: `review_row.py` reads a negative whole-second
-	# value as absent, so it is recorded that way at the source rather than
-	# as a negative `wall_s` beside real durations.
-	elapsed=$(echo "$end $start" | awk '{ d = $1 - $2; printf "%s", d < 0 ? "-" : sprintf("%.0f", d / 1000000000) }')
+	# Subtracted in awk over the decimal spellings, not in awk doubles and
+	# not in `$(( ))`: shell arithmetic is only required to be as wide as
+	# `long`, so a 32-bit shell wraps a nanosecond reading of a
+	# long-uptime host, and an awk double spells every integer only to
+	# 2^53, so past about 104 days of uptime each reading was rounded
+	# before the subtraction -- a 99,000,000 ns review at 400 days of
+	# uptime recorded 0 whole seconds instead of the half-up 0 it should
+	# have recorded only by luck, and `%.0f` rounds ties to even besides
+	# (2.5 s recorded 2, where bench/run.sh's integer conversion records
+	# 3 for the same interval). The subtraction and the half-up rounding
+	# are done digit by digit on the spellings, so no reading, however
+	# large, is rounded before it is subtracted. A backwards or
+	# non-numeric reading is no duration either: `review_row.py` reads a
+	# negative whole-second value as absent, so it is recorded that way
+	# at the source rather than as a negative `wall_s` beside real
+	# durations.
+	elapsed=$(echo "$end $start" | awk '
+function strip0(x) { sub(/^0+/, "", x); return x == "" ? "0" : x }
+function cmpstr(a, b,   na, nb) { na = length(a); nb = length(b); if (na != nb) return na < nb ? -1 : 1; return a < b ? -1 : (a > b ? 1 : 0) }
+function substr_digits(a, b,   i, borrow, da, db, r, out) {
+	# Requires a >= b (checked by the caller).
+	out = ""; borrow = 0
+	for (i = 1; i <= length(a); i++) {
+		da = substr(a, length(a) - i + 1, 1) + 0
+		db = i <= length(b) ? substr(b, length(b) - i + 1, 1) + 0 : 0
+		r = da - borrow - db
+		if (r < 0) { r += 10; borrow = 1 } else borrow = 0
+		out = r out
+	}
+	return strip0(out)
+}
+function add1(x,   i, d, c) {
+	c = 1
+	for (i = length(x); i >= 1 && c; i--) {
+		d = substr(x, i, 1) + 1
+		if (d == 10) { x = substr(x, 1, i - 1) "0" substr(x, i + 1) } else { x = substr(x, 1, i - 1) d substr(x, i + 1); c = 0 }
+	}
+	if (c) x = "1" x
+	return x
+}
+{
+	e = strip0($1); s = strip0($2)
+	if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || cmpstr(e, s) < 0) { printf "-"; exit }
+	d = substr_digits(e, s)
+	# Whole seconds are all but the last nine digits; the last nine,
+	# padded, decide the half-up rounding.
+	sec = length(d) > 9 ? substr(d, 1, length(d) - 9) : "0"
+	rem = length(d) > 9 ? substr(d, length(d) - 8) : ("000000000" substr(d, 1))
+	rem = substr("000000000" rem, length("000000000" rem) - 8)
+	if (rem >= "5" "00000000") sec = add1(sec)
+	printf "%s", sec
+}')
 	# A backwards pair records `wall_s: null` and decides nothing: the row
 	# below otherwise landed as a measured review with no duration beside
 	# measured ones, and the run exited 0 over it. Same for an empty or

@@ -119,19 +119,48 @@ for agent in $agents; do
 	# -- not the bag of number-ish characters the looser pattern took: it
 	# matched `-1` (a negative startup), `1e999` (inf milliseconds) and `1.2.3`
 	# (1.2 seconds) and printed each as a measured startup. A negative or
-	# non-finite mean is no measurement either: seconds < 0 rejects the
-	# negative spellings the pattern still admits, and `seconds != seconds`
-	# or an infinite product is inf, which %.1f spells `inf` beside real
-	# ones. Either leaves the column `-` and fails the run below.
-	if [ "$hf_rc" -ne 0 ] || ! startup=$(awk 'match($0, /"mean"[[:space:]]*:[[:space:]]*-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?([[:space:],}]|$)/) {
-			seconds = substr($0, RSTART, RLENGTH)
-			sub(/^[^:]*:[[:space:]]*/, "", seconds)
-			sub(/([[:space:],}]|$)/, "", seconds)
-			ms = seconds * 1000
-			if (seconds < 0 || ms != ms || ms >= 1.7976931348623157e308 * 2) exit 1
-			printf "%.1f", ms
-			exit
-		}' "$work/startup.json"); then
+	# non-finite mean is no measurement either, and `-0` is a negative
+	# spelling too. The conversion is done in Decimal, not in an awk
+	# double: a double spells every integer only to 2^53, so 0.00015 s
+	# read back 0.1 ms instead of the half-up 0.2 ms, and `%.1f` rounds
+	# ties to even besides. A mean past 1e15 seconds is no startup any
+	# harness ran; refusing it there also refuses the `1e999` spelling
+	# without ever materialising an infinite product. Either refusal
+	# leaves the column `-` and fails the run below.
+	if [ "$hf_rc" -ne 0 ]; then
+		startup=-
+	else
+		startup=$(python3 -c '
+import re, sys
+from decimal import Decimal, ROUND_HALF_UP, localcontext
+try:
+    text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+except OSError:
+    print("-", end="")
+    raise SystemExit
+match = re.search(r"""\"mean\"\s*:\s*(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[\s,}]|$)""", text)
+if not match:
+    print("-", end="")
+    raise SystemExit
+try:
+    seconds = Decimal(match.group(1))
+except Exception:
+    print("-", end="")
+    raise SystemExit
+if seconds.is_signed() or not seconds.is_finite() or seconds > Decimal(10) ** 15:
+    print("-", end="")
+    raise SystemExit
+try:
+    with localcontext() as ctx:
+        ctx.prec = 80
+        ms = (seconds * 1000).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
+except Exception:
+    print("-", end="")
+    raise SystemExit
+print(ms, end="")
+' "$work/startup.json" 2>/dev/null || printf '%s' -)
+	fi
+	if [ "$startup" = - ]; then
 		startup=-
 		failed=1
 	fi
@@ -229,8 +258,56 @@ for agent in $agents; do
 	# which spells it `-` for review_row.py to null, this row has no null
 	# spelling, so a negative wall time printed here beside real ones read as
 	# a harness faster than zero. Spell it no-clock, as a failed reading
-	# above does, rather than a negative measurement.
-	wall=$(echo "$end $start" | awk '{ d = $1 - $2; printf "%s", d < 0 ? "no-clock" : sprintf("%.1f", d / 1000000000) }')
+	# above does, rather than a negative measurement. Subtracted over the
+	# decimal spellings, as bench/gauntlet.sh does for the same
+	# measurement: an awk double spells every integer only to 2^53, so
+	# past about 104 days of uptime a 49,999,999 ns run recorded 0.1 s
+	# instead of 0.0 s, and `%.1f` rounds ties to even besides (0.15 s
+	# recorded 0.1, not the half-up 0.2 bench/run.sh writes for the same
+	# interval). The subtraction and the half-up rounding to tenths are
+	# done digit by digit, so no reading is rounded before it is
+	# subtracted.
+	wall=$(echo "$end $start" | awk '
+function strip0(x) { sub(/^0+/, "", x); return x == "" ? "0" : x }
+function cmpstr(a, b,   na, nb) { na = length(a); nb = length(b); if (na != nb) return na < nb ? -1 : 1; return a < b ? -1 : (a > b ? 1 : 0) }
+function sub_digits(a, b,   i, borrow, da, db, r, out) {
+	out = ""; borrow = 0
+	for (i = 1; i <= length(a); i++) {
+		da = substr(a, length(a) - i + 1, 1) + 0
+		db = i <= length(b) ? substr(b, length(b) - i + 1, 1) + 0 : 0
+		r = da - borrow - db
+		if (r < 0) { r += 10; borrow = 1 } else borrow = 0
+		out = r out
+	}
+	return strip0(out)
+}
+function add1(x,   i, d, c) {
+	c = 1
+	for (i = length(x); i >= 1 && c; i--) {
+		d = substr(x, i, 1) + 1
+		if (d == 10) { x = substr(x, 1, i - 1) "0" substr(x, i + 1) } else { x = substr(x, 1, i - 1) d substr(x, i + 1); c = 0 }
+	}
+	if (c) x = "1" x
+	return x
+}
+{
+	e = strip0($1); s = strip0($2)
+	if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || cmpstr(e, s) < 0) { printf "no-clock"; exit }
+	d = sub_digits(e, s)
+	sec = length(d) > 9 ? substr(d, 1, length(d) - 9) : "0"
+	rem = length(d) > 9 ? substr(d, length(d) - 8) : ("000000000" substr(d, 1))
+	rem = substr("000000000" rem, length("000000000" rem) - 8)
+	# Tenths are the first rem digit, rounded half-up on the rest: a
+	# remainder of 50000000 or more carries into the tenths digit, and
+	# a tenths digit of ten carries into the seconds.
+	tenth = substr(rem, 1, 1) + 0
+	rest = substr(rem, 2)
+	if (rest >= "50000000") {
+		tenth += 1
+		if (tenth == 10) { sec = add1(sec); tenth = 0 }
+	}
+	printf "%s.%d", sec, tenth
+}')
 	# A backwards pair decides nothing: the rc / pong checks below only
 	# run on a measured row, so without this the row printed `no-clock`
 	# beside measured ones and the run still exited 0.

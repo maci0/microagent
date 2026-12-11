@@ -1821,7 +1821,8 @@ fn httpDateEpochSeconds(raw: []const u8) ?i64 {
 
     if (day_text.len != 2) return null;
     const day = std.fmt.parseInt(u32, day_text, 10) catch return null;
-    if (day == 0 or day > std.time.epoch.getDaysInMonth(@intCast(year), @fromBackingInt(@intCast(month)))) return null;
+    const year_u16: u16 = std.math.cast(u16, year) orelse return null;
+    if (day == 0 or day > std.time.epoch.getDaysInMonth(year_u16, @fromBackingInt(@intCast(month)))) return null;
     if (hour > 23 or minute > 59 or second > 60) return null;
 
     return daysFromCivil(year, month, day) * @as(i64, std.time.s_per_day) +
