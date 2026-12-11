@@ -2561,8 +2561,11 @@ fn isProcfsCredential(path: []const u8) bool {
     const trimmed = std.mem.trimEnd(u8, path, &path_sep);
     // Case-insensitively, as `isCredentialName` is: a name the rule is about
     // to refuse must not become readable by being spelled another way.
+    // The leaf is the same on every iteration, so it is read once rather
+    // than rescanned per name.
+    const leaf = std.fs.path.basename(trimmed);
     for (procfs_credential_leaves) |name| {
-        if (!eqlIgnoreCase(std.fs.path.basename(trimmed), name)) continue;
+        if (!eqlIgnoreCase(leaf, name)) continue;
         // `/proc/<pid>/environ`, `/proc/self/environ` and
         // `/proc/thread-self/environ` are the three spellings; all of them
         // carry the prefix, and nothing outside `/proc` is refused. The
@@ -3038,8 +3041,13 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
     // endings the lines around it already have. Text that already carries a
     // carriage return is left exactly as it came, which is a model quoting the
     // bytes it read rather than the lines it was shown.
-    if (std.mem.indexOf(u8, raw, "\r\n") != null and
-        std.mem.indexOf(u8, old, "\r") == null and std.mem.indexOf(u8, new, "\r") == null)
+    // The short texts are asked first: they decide most calls (no carriage
+    // return, or no newline for the conversion to change), and only a call
+    // they pass pays the scan of the whole file. With no newline in either
+    // text the conversion is the identity, so skipping it changes nothing.
+    if (std.mem.indexOf(u8, old, "\r") == null and std.mem.indexOf(u8, new, "\r") == null and
+        (std.mem.indexOfScalar(u8, old, '\n') != null or std.mem.indexOfScalar(u8, new, '\n') != null) and
+        std.mem.indexOf(u8, raw, "\r\n") != null)
     {
         old = try toCrlf(arena, old);
         new = try toCrlf(arena, new);
@@ -3069,14 +3077,32 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
         return .{ .refused = "error: new_string contains old_string, so a second run of this edit would match inside the first one's output and apply again; include more context in old_string" };
     }
 
-    const count = std.mem.count(u8, raw, old);
-    if (count == 0) return .{ .refused = try arena.print("error: old_string not found in {s}", .{shownPath(arena, env, path)}) };
-    if (count > 1 and !all) return .{ .refused = try arena.print("error: old_string occurs {d} times in {s}; add context or set replace_all", .{ count, shownPath(arena, env, path) }) };
-
-    // The checks above leave either every occurrence replaced or, without
-    // `all`, exactly one to replace, and one match is the loop below run once.
-    const replacements = if (all) count else 1;
+    // How many occurrences the rewrite will take, and where the first two
+    // are only needed to refuse the ambiguous one: counting every occurrence
+    // walked the whole file here and then again at every splice below, so
+    // the common single replacement paid two full scans to learn what the
+    // rewrite itself counts as it goes. `all` still needs the exact count
+    // up front, because the growing branch sizes its one allocation from
+    // it; the single-replacement shape stops after the second match, which
+    // is all the refusal below reads, and the exact total is the rewrite's.
+    const replacements: usize = blk: {
+        var scan: usize = 0;
+        var found: usize = 0;
+        while (std.mem.indexOfPos(u8, raw, scan, old)) |at| {
+            found += 1;
+            if (!all and found > 1) break;
+            scan = at + old.len;
+        }
+        if (found == 0) return .{ .refused = try arena.print("error: old_string not found in {s}", .{shownPath(arena, env, path)}) };
+        if (found > 1 and !all) return .{ .refused = try arena.print("error: old_string occurs {d} times in {s}; add context or set replace_all", .{ found, shownPath(arena, env, path) }) };
+        break :blk found;
+    };
     var buf: std.ArrayList(u8) = .empty;
+    // The splices the rewrite makes, in output coordinates, so the
+    // matchable check below reads them without re-walking `raw` -- which
+    // the in-place branch has already overwritten by then.
+    var splices: std.ArrayList(usize) = .empty;
+    try splices.ensureTotalCapacity(arena, replacements);
     if (new.len <= old.len) {
         // Every replacement is at least as long as the text it replaces is
         // short of it, so the rewrite never runs ahead of what it reads and
@@ -3097,6 +3123,7 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
         while (std.mem.indexOf(u8, rest, old)) |at| {
             if (at != 0) @memmove(raw[written..][0..at], rest[0..at]);
             written += at;
+            splices.appendAssumeCapacity(written);
             @memmove(raw[written..][0..new.len], new);
             written += new.len;
             rest = rest[at + old.len ..];
@@ -3125,6 +3152,7 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
         var rest = raw;
         while (std.mem.indexOf(u8, rest, old)) |at| {
             try buf.appendSlice(arena, rest[0..at]);
+            splices.appendAssumeCapacity(buf.items.len);
             try buf.appendSlice(arena, new);
             rest = rest[at + old.len ..];
         }
@@ -3139,15 +3167,41 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
     // real code, where a line of five spaces replaced by four re-matches on the
     // space in front of it and walks one column left per duplicate.
     //
-    // The rewritten buffer is the only place the question can be asked of, and
-    // asking it of anything else is what left the hole: both branches of the
-    // loop above replace every occurrence they reach, so a match still in here
-    // is one this rewrite created, and the next run of this call would find it
-    // and apply again.
-    if (std.mem.indexOf(u8, buf.items, old) != null) {
-        return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, env, path)}) };
+    // Only a match this rewrite created can be in the buffer: every
+    // occurrence the loops above reached is replaced, and `new` holds none,
+    // so a surviving match has to touch a splice -- it lies within
+    // `old.len - 1` bytes either side of some inserted `new` (the window a
+    // match crossing that splice can occupy), or it spans the junction of
+    // two splices with no untouched bytes between their windows' reach.
+    // Windows that overlap or touch are one span, and an occurrence inside
+    // a merged span is found by searching the span; an occurrence partly
+    // in one is one no splice window holds, so the span search answers the
+    // whole-buffer question without walking untouched file the rewrite
+    // already scanned. The exact count is the rewrite's own, which the
+    // `all` pre-count already had and the single shape now learns here.
+    {
+        var span_start: usize = 0;
+        var span_end: usize = 0;
+        var have_span = false;
+        for (splices.items) |splice| {
+            const open = splice -| (old.len - 1);
+            const close = @min(buf.items.len, splice + new.len + (old.len - 1));
+            if (have_span and open <= span_end) {
+                span_end = @max(span_end, close);
+            } else {
+                if (have_span and std.mem.indexOf(u8, buf.items[span_start..span_end], old) != null) {
+                    return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, env, path)}) };
+                }
+                span_start = open;
+                span_end = close;
+                have_span = true;
+            }
+        }
+        if (have_span and std.mem.indexOf(u8, buf.items[span_start..span_end], old) != null) {
+            return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, env, path)}) };
+        }
     }
-    return .{ .text = .{ .bytes = buf.items, .count = count } };
+    return .{ .text = .{ .bytes = buf.items, .count = replacements } };
 }
 
 /// The most replacements one `multi_edit` call carries. Every file it names is read whole before
@@ -3222,8 +3276,11 @@ fn alreadyApplied(arena: std.mem.Allocator, raw: []const u8, old_in: []const u8,
     // finish; for `edit`, as a refusal for a change it already made.
     var old = old_in;
     var new = new_in;
-    if (std.mem.indexOf(u8, raw, "\r\n") != null and
-        std.mem.indexOf(u8, old_in, "\r") == null and std.mem.indexOf(u8, new_in, "\r") == null)
+    // As in `applyEdit`: the short texts first, and no conversion at all
+    // when neither holds a newline for it to change.
+    if (std.mem.indexOf(u8, old_in, "\r") == null and std.mem.indexOf(u8, new_in, "\r") == null and
+        (std.mem.indexOfScalar(u8, old_in, '\n') != null or std.mem.indexOfScalar(u8, new_in, '\n') != null) and
+        std.mem.indexOf(u8, raw, "\r\n") != null)
     {
         old = toCrlf(arena, old_in) catch return null;
         new = toCrlf(arena, new_in) catch return null;
