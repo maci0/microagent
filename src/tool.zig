@@ -6269,10 +6269,16 @@ test "git tool refuses a rev that names a blob or a tree object" {
     // The blob's own hash, asked of the repository under test rather than
     // spelled here: a hash written into the test is one checkout's answer.
     const parsed = runCapped(std.testing.io, arena, &.{ "git", "rev-parse", "HEAD:src/tool.zig" }, 1 << 20, net.durationMs(30_000), null, null) catch |err| switch (err) {
-        error.FileNotFound => return error.SkipZigTest,
+        error.FileNotFound => {
+            std.debug.print("\nskipped: git is not on PATH, so this test ran nothing\n", .{});
+            return error.SkipZigTest;
+        },
         else => return err,
     };
-    if (parsed.term != .exited or parsed.term.exited != 0) return error.SkipZigTest;
+    if (parsed.term != .exited or parsed.term.exited != 0) {
+        std.debug.print("\nskipped: git rev-parse HEAD:src/tool.zig answered {s}, so this test ran nothing\n", .{parsed.stderr});
+        return error.SkipZigTest;
+    }
     const blob = std.mem.trim(u8, parsed.stdout, " \t\r\n");
     try std.testing.expect(blob.len >= 7);
     var show: std.json.ObjectMap = .empty;

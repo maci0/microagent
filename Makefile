@@ -841,22 +841,45 @@ check-refs:
 # the other direction: ci.yml does not run this target whole, because the
 # linters are installed in the lint job's own step, so it names that target in a
 # step of its own rather than letting it gate a laptop alone.
+#
+# Each step is timed and its line printed as it finishes, pass or fail
+# (`check: test 42s`), because nothing else here records where this gate's
+# minutes go: without the line a slow step is known only after the whole run,
+# and a step that grows between runs has no history to compare against. The
+# times are whole seconds from `date +%s`, which both GNU and BSD date spell
+# the same way; a step under a second prints 0s. A failure prints its line on
+# stderr and exits with the step's own status, so a red run still names the
+# step that stopped it and what it cost. The hosted jobs keep the same
+# information per step from the runner's own step timings; this is the local
+# gate's copy of it, and the two read the same targets.
 check:
-	$(MAKE) preflight
-	$(MAKE) zig-version
-	$(MAKE) python-floor
-	$(MAKE) check-unreleased
-	$(MAKE) check-changelog-history
-	$(MAKE) check-changelog-tags
-	$(MAKE) check-readme
-	$(MAKE) check-help
-	$(MAKE) check-man
-	$(MAKE) check-zig
-	$(MAKE) fmt-check
-	$(MAKE) lint
-	$(MAKE) test
-	$(MAKE) test-sanitize
-	$(MAKE) check-binary OPT=ReleaseSmall
+	@set -eu; \
+	run_timed() { \
+	  _t_name=$$1; shift; \
+	  _t_start=$$(date +%s); \
+	  if "$$@"; then \
+	    echo "check: $$_t_name $$(( $$(date +%s) - _t_start ))s"; \
+	  else \
+	    _t_rc=$$?; \
+	    echo "check: $$_t_name FAILED in $$(( $$(date +%s) - _t_start ))s" >&2; \
+	    exit $$_t_rc; \
+	  fi; \
+	}; \
+	run_timed preflight $(MAKE) preflight; \
+	run_timed zig-version $(MAKE) zig-version; \
+	run_timed python-floor $(MAKE) python-floor; \
+	run_timed check-unreleased $(MAKE) check-unreleased; \
+	run_timed check-changelog-history $(MAKE) check-changelog-history; \
+	run_timed check-changelog-tags $(MAKE) check-changelog-tags; \
+	run_timed check-readme $(MAKE) check-readme; \
+	run_timed check-help $(MAKE) check-help; \
+	run_timed check-man $(MAKE) check-man; \
+	run_timed check-zig $(MAKE) check-zig; \
+	run_timed fmt-check $(MAKE) fmt-check; \
+	run_timed lint $(MAKE) lint; \
+	run_timed test $(MAKE) test; \
+	run_timed test-sanitize $(MAKE) test-sanitize; \
+	run_timed check-binary $(MAKE) check-binary OPT=ReleaseSmall
 
 # The bench scripts invoke each harness by bare name and skip the ones that are
 # not on PATH, so the binary this build just produced has to be findable.
