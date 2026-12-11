@@ -65,38 +65,86 @@ for tool in rg ast-grep; do
 done
 
 tmp="$(mktemp)"
-trap 'rm -f "$tmp" "$tmp.reasons" "$tmp.count"; rm -f "$tmp.cached"; rm -f "$tmp.timed"' EXIT
+trap 'rm -f "$tmp" "$tmp.reasons"; rm -f "$tmp.timed"' EXIT
 
 status=0
 if "$@" > "$tmp" 2>&1; then status=0; else status=$?; fi
 cat "$tmp"
 
-# `|| grep_rc=$?` keeps the zero-match exit 1 from killing the script
-# under `set -e` before the count is read: a grep that finds nothing
-# still prints its zero, and only an exit past 1 is a failed count.
-grep_rc=0
-grep -c '^skipped: ' "$tmp" > "$tmp.count" || grep_rc=$?
-# grep exits 1 when the count is zero and still prints that zero, and 2 on
-# an error. Only the printed zero is a count: a failed grep that left the
-# file empty -- or, worse, a partial count from a grep that died midway --
-# must refuse here rather than be zeroed below into "no skips", which is
-# the silent full-coverage verdict this wrapper exists to prevent.
-if [ "$grep_rc" -gt 1 ] || [ ! -s "$tmp.count" ]; then
-  echo "tests: the skipped count could not be taken (grep failed), so this run decides nothing about skips" >&2
+# One pass over the run's output for every fact this wrapper reads off it:
+# the skipped lines, the cached count, the timed `run test` lines, the
+# summary's presence, and whether any line named tests or only zeros.
+# Reading the whole file once per fact (nine greps before) re-read the
+# largest output the gate produces that many times over bytes unchanged
+# since the run ended. The pass is plain shell pattern matching over the
+# file's lines -- no new tool, so the minimal PATH this script already
+# tolerates (see the self-test: `grep`, `cat`, and no `awk` or `sed`)
+# needs nothing new, and the scan reads the file once rather than nine
+# greps reading it each. A scan that cannot read the file whole fails
+# its exit, which refuses exactly as a failed grep refused before,
+# rather than being zeroed into "no skips", the silent full-coverage
+# verdict this wrapper exists to prevent. The counts are taken from the
+# same pass that holds the lines beside them, so they can never disagree
+# the way nine separate reads could when one grep died midway.
+: > "$tmp.reasons"
+: > "$tmp.timed"
+skips=0
+cached=0
+has_steps=0
+has_zero=0
+has_work=0
+scan_rc=0
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+  'skipped: '*)
+    skips=$((skips + 1))
+    printf '%s\n' "$line" >> "$tmp.reasons"
+    ;;
+  esac
+  case "$line" in
+  *'run test cached'*) cached=$((cached + 1)) ;;
+  esac
+  case "$line" in
+  '+'*'run test '*)
+    printf '%s\n' "$line" >> "$tmp.timed"
+    ;;
+  '|'*'run test '*)
+    printf '%s\n' "$line" >> "$tmp.timed"
+    ;;
+  '+'*'run test')
+    printf '%s\n' "$line" >> "$tmp.timed"
+    ;;
+  '|'*'run test')
+    printf '%s\n' "$line" >> "$tmp.timed"
+    ;;
+  esac
+  case "$line" in
+  *'steps succeeded'*) has_steps=1 ;;
+  *'run test 0 pass (0 total)'*) has_zero=1 ;;
+  *'run test cached'* | *'run test success'*) has_work=1 ;;
+  *'run test '*[1-9]*' pass'*) has_work=1 ;;
+  esac
+done < "$tmp" || scan_rc=$?
+if [ "$scan_rc" -ne 0 ]; then
+  echo "tests: the skipped count could not be taken (scan failed), so this run decides nothing about skips" >&2
   exit 2
 fi
-skips=0
-IFS= read -r skips < "$tmp.count" || skips=0
 case "$skips" in
 '' | *[!0-9]*)
   echo "tests: the skipped count could not be read ($skips), so this run decides nothing about skips" >&2
   exit 2
   ;;
 esac
+case "$cached" in
+'' | *[!0-9]*)
+  echo "tests: the cached count could not be read ($cached), so this run decides nothing about cache coverage" >&2
+  exit 2
+  ;;
+esac
 
 if [ "$skips" -gt 0 ]; then
   echo "tests: $skips skipped"
-  if grep '^skipped: ' "$tmp" > "$tmp.reasons"; then
+  if [ -s "$tmp.reasons" ]; then
     while IFS= read -r line || [ -n "$line" ]; do
       printf '  %s\n' "$line"
     done < "$tmp.reasons"
@@ -115,20 +163,6 @@ fi
 # per test binary this invocation ran: the suite has several, and a binary
 # whose inputs all hit is cached while its neighbour re-ran and printed its
 # skips, so naming "cached" without how many hid which half was reused.
-grep_rc=0
-grep -c 'run test cached' "$tmp" > "$tmp.cached" || grep_rc=$?
-if [ "$grep_rc" -gt 1 ] || [ ! -s "$tmp.cached" ]; then
-  echo "tests: the cached count could not be taken (grep failed), so this run decides nothing about cache coverage" >&2
-  exit 2
-fi
-cached=0
-IFS= read -r cached < "$tmp.cached" || cached=0
-case "$cached" in
-'' | *[!0-9]*)
-  echo "tests: the cached count could not be read ($cached), so this run decides nothing about cache coverage" >&2
-  exit 2
-  ;;
-esac
 if [ "$cached" -gt 0 ]; then
   echo "tests: $cached run(s) cached, so no per-test output was produced for those; this run says nothing about skips after the last uncached execution of a cached binary"
 fi
@@ -168,68 +202,29 @@ if [ "$is_zig_test" -eq 1 ]; then
     # run's.
     :
   else
-    grep_rc=0
-    grep -q 'steps succeeded' "$tmp" || grep_rc=$?
-    if [ "$grep_rc" -eq 1 ]; then
+    # `has_steps` and the timed lines are the one-pass facts above: the
+    # summary's presence was read in the same pass as every other fact,
+    # so these branches are indexed checks, not fresh reads of the file.
+    if [ "$has_steps" != 1 ]; then
       echo "tests: this zig test run printed no 'steps succeeded' summary, so it ran no test step this wrapper can name and decides nothing" >&2
       exit 2
     fi
-    if [ "$grep_rc" -gt 1 ]; then
-      echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
-      exit 2
-    fi
-    grep_rc=0
-    grep -qE '^[+|].*run test( |$)' "$tmp" || grep_rc=$?
-    if [ "$grep_rc" -eq 1 ]; then
+    if [ ! -s "$tmp.timed" ]; then
       echo "tests: the summary names no 'run test' binary line, so no test binary ran and this run decides nothing" >&2
-      exit 2
-    fi
-    if [ "$grep_rc" -gt 1 ]; then
-      echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
       exit 2
     fi
     # Zero tests on every line: at least one `run test` line exists
     # (checked above), so require no uncounted line beside the zeros.
-    grep_rc=0
-    grep -qE '^[+|].*run test 0 pass \(0 total\)' "$tmp" || grep_rc=$?
-    if [ "$grep_rc" -gt 1 ]; then
-      echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
+    if [ "$has_zero" = 1 ] && [ "$has_work" != 1 ]; then
+      echo "tests: this zig test run names no test on any 'run test' line (0 pass of 0 total), so it ran no test and decides nothing" >&2
       exit 2
-    fi
-    if [ "$grep_rc" -eq 0 ]; then
-      grep_rc=0
-      grep -qE '^[+|].*run test (cached|[1-9][0-9]* pass|success)' "$tmp" || grep_rc=$?
-      if [ "$grep_rc" -gt 1 ]; then
-        echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
-        exit 2
-      fi
-      if [ "$grep_rc" -eq 1 ]; then
-        echo "tests: this zig test run names no test on any 'run test' line (0 pass of 0 total), so it ran no test and decides nothing" >&2
-        exit 2
-      fi
     fi
   fi
 fi
-if grep -q 'steps succeeded' "$tmp"; then
-  # No pipeline here runs under pipefail, so the grep's status is read by
-  # holding its lines first and walking the file: a grep that found nothing
-  # is an empty file to walk, and one that failed is the same empty array, so
-  # neither prints a timed line this run never had.
+if [ "$has_steps" = 1 ]; then
+  # No line matched: the empty file above is read correctly as no
+  # per-binary time lines, same as before.
   timed="$tmp.timed"
-  grep_rc=0
-  grep -E '^[+|].*run test( |$)' "$tmp" > "$timed" || grep_rc=$?
-  if [ "$grep_rc" -gt 1 ]; then
-    echo "tests: the timed lines could not be read whole (grep failed), so this run decides nothing about step times" >&2
-    exit 2
-  fi
-  if [ "$grep_rc" -eq 1 ] && [ -s "$timed" ]; then
-    # grep found nothing yet wrote lines: the read is torn, so the lines
-    # held are not the whole set and must not be printed as if they were.
-    echo "tests: the timed lines could not be read whole (grep failed), so this run decides nothing about step times" >&2
-    exit 2
-  fi
-  # No line matched: grep's no-match is the empty file above, read
-  # correctly as no per-binary time lines, same as before.
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
     *' run test cached'*) continue ;;

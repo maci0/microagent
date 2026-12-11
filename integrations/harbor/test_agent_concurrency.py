@@ -159,8 +159,22 @@ class WriteAtomicConcurrency(unittest.TestCase):
                     # because: agent_mod.os is the stdlib os module; restoring the patched fsync is the test subject
                     agent_mod.os.fsync = original  # type: ignore[misc]
                 await agent.write_log(path, "finished")
-                # Let the orphaned worker thread reach its gate check.
-                await asyncio.sleep(0.5)
+                # Let the orphaned worker thread reach its gate check and
+                # drop its staging file. Poll for that observable outcome
+                # instead of a fixed half-second guess: the guess burned
+                # 0.5s on every run yet could still pass over a worker
+                # that had not yet staged (vacuous, cleared below) on a
+                # loaded host. The 5s deadline refuses rather than
+                # publishing a verdict over a staging file still in
+                # flight, the same bound the fsync-entry poll above uses.
+                staging_deadline = loop.time() + 5.0
+                while True:
+                    # because: the glob runs while the orphaned worker may still be staging, so it waits for the outcome it polls for rather than blocking an event loop that has nothing else to run
+                    staging = list(Path(tmp).glob(".*.tmp"))  # noqa: ASYNC240
+                    if not staging:
+                        break
+                    expect(loop.time() < staging_deadline, "orphaned writer never dropped its staging file")
+                    await asyncio.sleep(0.005)
                 # because: the glob runs after every writer joined, so it blocks nothing
                 expect(list(Path(tmp).glob(".*.tmp")) == [], "no staging file left behind")  # noqa: ASYNC240
                 return path.read_text(encoding="utf-8")
