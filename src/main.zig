@@ -12939,6 +12939,58 @@ test "a pending ACP cancel names its session and does not spill to the next prom
     try std.testing.expect(!mailbox.takePending("sess_a"));
 }
 
+// The frame-count cap and the byte cap are two bands on the same queue: a
+// producer filling only the byte band (`queued_bytes` at
+// `max_acp_queue_bytes`) must wait for a pop exactly as one filling the count
+// band does, and every frame must still arrive once, in order. The count
+// tests above never reach the byte band -- their frames are a few bytes and
+// the queue empties each round -- so a `queued_bytes` that never grew, or
+// grew by count instead of by `frame.len`, would pass them while the real
+// reader piled past 64 MB of unread frames. Push from a spawned thread, as
+// the two-thread count test does, so the byte-full wait is exercised while
+// the consumer is between pops. The band is read back only after the join,
+// when the producer cannot refill it, so the accounting is checked without
+// a timing assumption.
+test "the ACP mailbox byte band admits every frame once, in order, across two threads" {
+    const gpa = std.testing.allocator;
+    var mailbox: AcpMailbox = .{ .io = std.testing.io, .gpa = gpa };
+    defer mailbox.deinit();
+    // Frames sized so two fill the byte band with room to spare and the
+    // third cannot fit: the producer's third push blocks until the consumer
+    // pops. Shorter frames would leave the band untested; a frame of the
+    // whole band would not fit beside any other.
+    const frame_bytes = max_acp_queue_bytes / 4 + 1;
+    const total = 4;
+    const Produce = struct {
+        fn run(mb: *AcpMailbox, count: usize, bytes: usize) void {
+            var n: usize = 0;
+            while (n < count) : (n += 1) {
+                const frame = mb.gpa.alloc(u8, bytes) catch return;
+                @memset(frame, @intCast('a' + n));
+                mb.push(frame) catch {
+                    mb.gpa.free(frame);
+                    return;
+                };
+            }
+            mb.finish();
+        }
+    };
+    const producer = try std.Thread.spawn(.{}, Produce.run, .{ &mailbox, total, frame_bytes });
+    defer producer.join();
+    var i: usize = 0;
+    while (mailbox.pop()) |frame| : (i += 1) {
+        defer gpa.free(frame);
+        try std.testing.expectEqual(frame_bytes, frame.len);
+        for (frame) |byte| try std.testing.expectEqual(@as(u8, @intCast('a' + i)), byte);
+    }
+    try std.testing.expectEqual(total, i);
+    // Every popped frame's bytes left the band: a `queued_bytes` decremented
+    // by count instead of by `frame.len` leaves the band short of zero here
+    // and the next batch's pushes wait against a band that is already used.
+    try std.testing.expectEqual(@as(usize, 0), mailbox.queued_bytes);
+    try std.testing.expectEqual(@as(usize, 0), mailbox.queued);
+}
+
 fn acpReaderThread(mailbox: *AcpMailbox) void {
     var input_storage: [64 * 1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(mailbox.io, &input_storage);
