@@ -1,7 +1,7 @@
 <h1 align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.svg">
-    <img src="docs/logo-light.svg" width="420" alt="microagent">
+    <img src="docs/logo-light.svg" width="420" height="117" fetchpriority="high" decoding="async" alt="microagent">
   </picture>
 </h1>
 
