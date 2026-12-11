@@ -143,6 +143,13 @@ pub const Session = struct {
     /// a new value is re-spelled before use.
     cwd_spelled_from: []const u8 = "",
     model_spelled_from: []const u8 = "",
+    /// Scratch for the next record's line, in the caller's arena and grown
+    /// only to the largest record this run has written. One record per turn
+    /// in the run arena otherwise retained a fresh several-hundred-byte
+    /// buffer per turn for the run's life. Cleared at the top of `write`
+    /// under `write_mutex`, so the borrowed slice handed to the file write
+    /// is dead by the next record.
+    line_scratch: std.ArrayList(u8) = .empty,
     /// Nanoseconds the reading this store was opened from is pinned to, or
     /// null for a run that reads the wall clock at each write instead.
     ///
@@ -1240,7 +1247,7 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // name a replay reproduces and a timeline it cannot. `open` does not pin,
     // so a production run is on the clock exactly as before.
     const ts_ms = recordStampMs(s.pinned_ns orelse Io.Clock.real.now(io).nanoseconds);
-    const line = sessionRecord(arena, ts_ms, turn, session.*.?.cwd_json, session.*.?.model_json, record) catch |err| {
+    const line = sessionRecordInto(arena, &session.*.?.line_scratch, ts_ms, turn, session.*.?.cwd_json, session.*.?.model_json, record) catch |err| {
         net.note(io, arena, "microagent: a session record for {s} could not be built ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
         // Inline close under the lock held above: `close` would retake the
         // non-reentrant `write_mutex` and self-deadlock. Nulling the slot
@@ -1322,17 +1329,38 @@ fn sessionRecord(
     model_json: []const u8,
     record: Record,
 ) ![]u8 {
-    // Sized from the strings the record carries, so it is allocated once
-    // rather than doubling up to a few hundred bytes on a ladder of copies.
-    // Escape expansion can still push it past this, which the ladder handles.
-    // Tool calls are sized in too: their names are cut to 40 bytes by
-    // `safeText` below, so each call's reservation is its name (capped)
-    // plus its fixed scaffolding -- a record with many calls otherwise
-    // outgrew the reservation on the first call and reallocated mid-write.
+    var scratch: std.ArrayList(u8) = .empty;
+    return sessionRecordInto(allocator, &scratch, ts_ms, turn, cwd_json, model_json, record);
+}
+
+/// `sessionRecord` into a caller-owned buffer kept across records: cleared
+/// on entry, so the slice the file write borrowed last turn is overwritten
+/// only after that write returned, and `write` holds `write_mutex` for the
+/// whole build-write-sync span. Sized from the strings the record carries,
+/// so it is allocated once rather than doubling up to a few hundred bytes
+/// on a ladder of copies -- and, across records, not reallocated per turn
+/// into the run arena. Escape expansion can still push it past this, which
+/// the ladder handles. Tool calls are sized in too: their names are cut to
+/// 40 bytes by `safeText` below, so each call's reservation is its name
+/// (capped) plus its fixed scaffolding -- a record with many calls
+/// otherwise outgrew the reservation on the first call and reallocated
+/// mid-write.
+fn sessionRecordInto(
+    allocator: std.mem.Allocator,
+    scratch: *std.ArrayList(u8),
+    ts_ms: i64,
+    turn: u64,
+    cwd_json: []const u8,
+    model_json: []const u8,
+    record: Record,
+) ![]u8 {
     var tool_bytes: usize = 0;
     for (record.tool_calls) |call| tool_bytes +|= @min(call.name.len, @as(usize, 40)) +| 48;
-    var jb = chat.JsonBuf.initCapacity(allocator, session_record_scaffolding_bytes +
+    scratch.clearRetainingCapacity();
+    try scratch.ensureTotalCapacity(allocator, session_record_scaffolding_bytes +
         cwd_json.len + model_json.len + record.failure.len + streamStringBytes(record.response) + tool_bytes);
+    var jb = chat.JsonBuf{ .allocating = std.Io.Writer.Allocating.fromArrayList(allocator, scratch) };
+    defer scratch.* = jb.allocating.toArrayList();
     const w = jb.writer();
     try w.print("{{\"ts\":{d},\"turn\":{d},\"cwd\":", .{ ts_ms, jsonCount(turn) });
     try w.writeAll(cwd_json);

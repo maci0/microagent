@@ -290,7 +290,9 @@ pub fn setupJson(arena: std.mem.Allocator, changed: bool, path: []const u8, pret
         }
     };
     const body: Body = .{ .changed_bit = changed, .path_text = path };
-    var aw: std.Io.Writer.Allocating = .init(arena);
+    // Reserved once from the path length: the ladder this writer otherwise
+    // walks doubles a few-hundred-byte line a handful of times per call.
+    var aw = std.Io.Writer.Allocating.initCapacity(arena, path.len + 64) catch std.Io.Writer.Allocating.init(arena);
     var doc: Doc = .{ .w = &aw.writer, .pretty = pretty };
     try Body.body(&body, &doc);
     return aw.written();
@@ -332,7 +334,7 @@ fn updateStatusJson(arena: std.mem.Allocator, status: UpdateStatus, pretty: bool
         }
     };
     const body: Body = .{ .held = status };
-    var aw: std.Io.Writer.Allocating = .init(arena);
+    var aw = std.Io.Writer.Allocating.initCapacity(arena, status.tag.len + status.page.len + status.running.len + status.relation.len + (status.path orelse @as([]const u8, "")).len + 128) catch std.Io.Writer.Allocating.init(arena);
     var doc: Doc = .{ .w = &aw.writer, .pretty = pretty };
     try Body.body(&body, &doc);
     return aw.written();
@@ -695,7 +697,11 @@ pub fn schemaJson(arena: std.mem.Allocator, filter: []const u8, pretty: bool) ![
     // keeps nothing moves below, after the document is built: it is then
     // the absence of every command, read off the count the writer kept,
     // with the same `error.NoMatch` and no partial document handed back.
-    var aw: std.Io.Writer.Allocating = .init(arena);
+    // Reserved near the document's whole size (7.4 KiB compact measured on
+    // this document, less for a filtered one) so the writer does not walk
+    // the doubling ladder copying the prefix a dozen times; a filtered
+    // call over-reserves arena bytes it never writes, bounded by this size.
+    var aw = std.Io.Writer.Allocating.initCapacity(arena, 8192) catch std.Io.Writer.Allocating.init(arena);
     var doc: Doc = .{ .w = &aw.writer, .pretty = pretty };
     if (!try writeDocument(&doc, filter)) return error.NoMatch;
     return aw.written();
