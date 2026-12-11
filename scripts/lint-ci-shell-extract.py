@@ -73,6 +73,9 @@ def substitute_expressions(value: str) -> str:
     out: list[str] = []
     index = start = 0
     in_single = in_double = False
+    # Length of `value`, re-read per iteration in the loops below: hoisted
+    # once here rather than as `len(value)` at every test.
+    value_len = len(value)
     # Heredocs queued on the current line (`pending`) become the body at the
     # next newline; bodies are then taken in order (`active`). A body is
     # literal text to the shell, so quotes there flip nothing: an apostrophe
@@ -85,7 +88,7 @@ def substitute_expressions(value: str) -> str:
     pending: list[tuple[str, bool]] = []
     active: list[tuple[str, bool]] = []
     arith = 0
-    while index < len(value):
+    while index < value_len:
         if active and (index == 0 or value[index - 1] == "\n"):
             delimiter, dash = active[0]
             end = value.find("\n", index)
@@ -94,7 +97,7 @@ def substitute_expressions(value: str) -> str:
             if body.rstrip("\r") == delimiter:
                 # The terminator line stays in the pending slice, verbatim.
                 active.pop(0)
-                index = len(value) if end < 0 else end
+                index = value_len if end < 0 else end
                 continue
             # One body line: verbatim except expressions, which take the
             # plain-word stand-in. Flush the pending slice first so the
@@ -102,13 +105,13 @@ def substitute_expressions(value: str) -> str:
             if start < index:
                 out.append(value[start:index])
             pos = index
-            for match in GITHUB_EXPR.finditer(value, index, len(value) if end < 0 else end):
+            for match in GITHUB_EXPR.finditer(value, index, value_len if end < 0 else end):
                 out.append(value[pos : match.start()])
                 out.append("github_expr")
                 out.append("\\\n" * match.group().count("\n"))
                 pos = match.end()
             out.append(value[pos:] if end < 0 else value[pos:end])
-            index = start = len(value) if end < 0 else end
+            index = start = value_len if end < 0 else end
             continue
         if value[index] == "$":
             if not in_single and value[index : index + 3] == "$((":
@@ -151,20 +154,20 @@ def substitute_expressions(value: str) -> str:
                 continue
         if char == "#" and not in_single and not in_double and (index == 0 or value[index - 1] in " \t\n;|&()"):
             end = value.find("\n", index)
-            index = len(value) if end < 0 else end
+            index = value_len if end < 0 else end
             continue
         if char == "\\" and not in_single:
             # The escaped character cannot flip a quote or open a comment, so
             # it stays in the pending slice; running past the end is a step
             # of one, as before.
-            index += 2 if index + 1 < len(value) else 1
+            index += 2 if index + 1 < value_len else 1
             continue
         if char == "'" and not in_double:
             in_single = not in_single
         elif char == '"' and not in_single:
             in_double = not in_double
         index += 1
-    if start < len(value):
+    if start < value_len:
         out.append(value[start:])
     return "".join(out)
 

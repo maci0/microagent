@@ -1228,6 +1228,20 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             const room = max -| out.items.len;
             if (room == 0) break;
             var end = i + 1;
+            // The same word-at-a-time skip `writeJsonString` takes over a
+            // literal run, spelled without `allLiteral`'s quote/backslash
+            // refusals: a quote or backslash is printable here, so a word
+            // holding one is still a word worth skipping, and the byte loop
+            // below decides the rest. DEL is refused, as in the clean check
+            // above: `allLiteral` accepts DEL (JSON copies it), and a word
+            // holding one skipped whole would copy DEL unescaped.
+            while (end + word_bytes <= limit) {
+                const word = std.mem.readInt(u64, s[end..][0..word_bytes], .little);
+                const below_space = (word -% lane_ones * 0x20) & ~word;
+                const del = ((word ^ lane_ones * 0x7f) -% lane_ones) & ~word;
+                if (((below_space | word | del) & lane_highs) != 0) break;
+                end += word_bytes;
+            }
             while (end < limit) : (end += 1) {
                 const d = s[end];
                 if (d < 0x20 or d >= 0x7f) break;

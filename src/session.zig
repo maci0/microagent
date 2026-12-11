@@ -762,6 +762,7 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
 
     var deleting: usize = 0;
     var age_deleting: usize = 0;
+    var first_expired = false;
     var i: usize = 0;
     while (i < found.items.len) : (i += 1) {
         // `i + keep` rather than `found.items.len - keep`, so a `keep` past the
@@ -770,6 +771,7 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
         // as the smallest window and mark the whole store over-count.
         const over_count = i +| keep < found.items.len;
         const expired = stampExpired(found.items[i].key.stamp, now_ns);
+        if (i == 0) first_expired = expired;
         if (!over_count and !expired) break;
         // Stop at the age cap: the prefix stays valid, the rest is left for a
         // later run, and the report below names the capped pass rather than
@@ -848,7 +850,13 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     // the ordinary case a busy machine hits every run. Only a prune that
     // deleted something is named, so a pass that deleted nothing has no line
     // claiming two windows did work they did not.
-    if (removed > 1 or (removed > 0 and stampExpired(found.items[0].key.stamp, now_ns))) {
+    // `deleting > 0` is already held by the `removed > 0` arm's reach:
+    // `removed` counts only the prefix this loop walked, so a removed log
+    // means `found.items[0]` exists and was expired -- the same test the
+    // prefix walk above made at `i == 0`. Reading it back here was a
+    // second expiry computation per prune; the walk's own verdict is
+    // hoisted into `first_expired` instead.
+    if (removed > 1 or (removed > 0 and first_expired)) {
         net.note(io, arena, "microagent: {d} of {d} session logs under {s} were pruned ({d}-log limit, {d}-day age window)\n", .{
             removed, found.items.len, shown, keep, max_session_log_age_days,
         });
