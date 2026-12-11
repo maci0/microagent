@@ -4709,13 +4709,24 @@ fn runTurn(
     request_opts.max_tokens = @min(opts.max_tokens, opts.provider_max_tokens orelse opts.max_tokens);
     const bytes_per_token = chat_mod.Usage.bytes_per_est_token;
     const framing_bytes = prefix.len + body_close.len + if (cacheTtl(ep.refused.apply(opts)) != null) cached_system_extra else 0;
+    // One scan of the conversation per turn where the gate below scans:
+    // the windowed gate and the context-rejection retry ask the same
+    // question within one turn, and compaction elides tool results in place
+    // without removing a tool message, so the gate's answer stands for the
+    // retry. Two scans made each a full pass over every byte a long
+    // conversation holds.
+    var msg_has_tool_history: ?bool = null;
     if (opts.context_window) |window| {
         const margin = @min(window / 100, 16_384);
         const reserved = @min(request_opts.max_tokens, window / 2);
         const trigger: u32 = compactionTrigger(window, opts.compaction_ratio);
         const input_budget = @min(trigger, window - reserved - margin);
         const estimate = context.estimate(framing_bytes, msgs.items.len);
-        if (estimate > input_budget and hasToolHistory(msgs.items)) {
+        if (estimate > input_budget and blk: {
+            const found = hasToolHistory(msgs.items);
+            msg_has_tool_history = found;
+            break :blk found;
+        }) {
             // Translate the token excess into bytes to remove from the
             // current conversation, then leave an eighth of the remaining budget free for subsequent turns.
             const excess: usize = @intCast(@min(estimate - input_budget, msgs.items.len));
@@ -4740,7 +4751,10 @@ fn runTurn(
     var retried_context = false;
     // The context-retry arm below asks the same question of the same bytes;
     // msgs does not change between this read and that arm within one turn.
-    const has_tool_history = hasToolHistory(msgs.items);
+    // Reused from the windowed gate above when that gate scanned (compaction
+    // elides tool results in place but never removes a tool message, so the
+    // answer stands); scanned here only when no window named one.
+    const has_tool_history = msg_has_tool_history orelse hasToolHistory(msgs.items);
     var billed: chat_mod.ChatResult = .{};
     var result = while (true) {
         const request_prefix = if (request_opts.max_tokens == opts.max_tokens) prefix else try bodyPrefix(arena, request_opts);
