@@ -2180,8 +2180,23 @@ pub fn connect(
         handshakeInto(io, arena, server, client_version, ok);
     }
     // A cancelation here ends the tasks, and a task that did not finish left
-    // its slot false, so its server is skipped below.
-    remote.await(io) catch remote.cancel(io);
+    // its slot false, so its server is skipped below. The cancelled tasks
+    // are joined before any slot is read: a task that had not reached a
+    // cancellation point when `cancel` returned is still writing its server
+    // and its ready slot, and the loop below reads both (and reaps, and
+    // copies) as if joined. `await` on an already-cancelled io reports the
+    // cancellation again, so retry until it joins or the tasks are done.
+    remote.await(io) catch {
+        remote.cancel(io);
+        var joined = false;
+        while (!joined) {
+            remote.await(io) catch |err| {
+                if (err != error.Canceled) joined = true;
+                continue;
+            };
+            joined = true;
+        }
+    };
 
     var connected: std.ArrayList(Server) = .empty;
     for (spawned.items, ready) |*server, ok| {

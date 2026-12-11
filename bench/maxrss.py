@@ -535,6 +535,14 @@ def _refuse_unfinished(argv0: str, root_exit: int | None, live: set[int], deadli
 
 
 def _peak_rss_kb(exe: str, argv: list[str]) -> int:
+    # Warm the ptrace cache here, under `_measure_lock`, before the fork:
+    # the child reaches `ptrace` (through `exec_traced`) before it execs,
+    # and a cold cache there resolves libc under `functools.cache`'s lock
+    # in the child. A fork landing while another thread holds that lock
+    # (a concurrent first `ptrace` call) leaves the child waiting on a
+    # lock whose holder does not exist in the child, so it hangs instead
+    # of execing or exiting. Warmed, the child's call is a cache hit.
+    _libc_ptrace()
     pid = os.fork()
     if pid == 0:
         exec_traced(exe, argv)
