@@ -151,6 +151,16 @@ pub const Server = struct {
     /// is a call's and dies with it.
     run_arena: std.mem.Allocator,
     transport: Transport,
+    /// Serializes one request at a time per server. `request` is a
+    /// read-modify-write over `next_id`, the stdio read-ahead buffer and the
+    /// HTTP session state, and the lazy handshake is a check-then-act over
+    /// `lazy`/`tools`: two calls on one server at once would hand the same
+    /// id to two frames, interleave their reads, and publish a torn tool
+    /// table. Held only for the round trip in `Servers.call`, never across
+    /// `connect`'s parallel handshakes (each owns a distinct server), and
+    /// uncancelable so a cancelled waiter cannot skip its turn half-way
+    /// through that sequence.
+    call_mutex: Io.Mutex = .init,
     next_id: u64 = 1,
     tools: []const Tool,
     /// Why the last request failed, when it did. Set and read by `request`
@@ -1099,6 +1109,11 @@ pub const Servers = struct {
     /// that streamed a truncated object gets an error string rather than a
     /// server-side parse failure reported as the server's fault.
     pub fn call(io: Io, arena: std.mem.Allocator, call_: Call, args_text: []const u8, timeout: Io.Timeout) ![]const u8 {
+        // One in-flight request per server (see `call_mutex`): the lazy
+        // handshake, the id assignment and the stdio read-ahead are one
+        // sequence whose steps must not interleave with a second call's.
+        call_.server.call_mutex.lockUncancelable(io);
+        defer call_.server.call_mutex.unlock(io);
         const deadline = timeout.toDeadline(io);
         var tool_call = call_;
         const server = tool_call.server;
@@ -2965,6 +2980,68 @@ test "a configured server is connected, listed and called" {
     // An argument payload that is not JSON is refused here, before it reaches
     // the server as a malformed frame.
     try std.testing.expectEqualStrings("error: tool arguments are not valid JSON", try Servers.call(io, arena, resolved, "{", net.durationMs(10_000)));
+}
+
+// Two calls on one server at once must not interleave: `request` assigns the
+// id, writes the frame and reads the answer through the shared read-ahead
+// buffer as one sequence, so a second call started mid-round-trip would take
+// the first call's id and answer. `Servers.call` holds the server's mutex
+// for the round trip; this drives two real calls from two threads at the
+// same stdio server and both must come back with their own answer.
+test "concurrent calls on one server are serialized" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // `fake_server` answers with a fixed id per method, which only matches
+    // the first call a server takes. This responder echoes the request's
+    // own id, so the second serialized call is answered as itself.
+    const echo_server =
+        \\while IFS= read -r line; do
+        \\  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+        \\  case "$line" in
+        \\    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
+        \\    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"Echo text back","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}}\n' "$id" ;;
+        \\    *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"pong"}]}}\n' "$id" ;;
+        \\  esac
+        \\done
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "server.sh", .data = echo_server });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const script = try std.fs.path.join(arena, &.{ base, "server.sh" });
+
+    var env: std.process.Environ.Map = .init(arena);
+    const entries = [_]Entry{.{ .name = "fake", .command = "/bin/sh", .args = &.{script} }};
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    var servers = connect(io, arena, &env, &client, &entries, "test");
+    defer servers.shutdown(io);
+    const resolved = servers.resolve("mcp__fake__echo") orelse return error.TestUnexpectedResult;
+
+    const Worker = struct {
+        fn run(io_: Io, call_: Servers.Call, slot: *?[]const u8, state_: *std.heap.ArenaAllocator) void {
+            // Each caller answers into its own arena, as two turns would.
+            slot.* = Servers.call(io_, state_.allocator(), call_, "{\"text\":\"hi\"}", net.durationMs(10_000)) catch null;
+        }
+    };
+    var states = [_]std.heap.ArenaAllocator{
+        std.heap.ArenaAllocator.init(std.testing.allocator),
+        std.heap.ArenaAllocator.init(std.testing.allocator),
+    };
+    defer for (&states) |*s| s.deinit();
+    var answers: [2]?[]const u8 = .{ null, null };
+    var threads: [2]std.Thread = undefined;
+    for (&threads, &answers, &states) |*thread, *slot, *s| {
+        thread.* = try std.Thread.spawn(.{}, Worker.run, .{ io, resolved, slot, s });
+    }
+    for (&threads) |*thread| thread.join();
+    for (answers) |answer| {
+        try std.testing.expectEqualStrings("pong", answer orelse return error.TestUnexpectedResult);
+    }
 }
 
 // A handshake mostly waits for the server's own boot, so the run starts every
