@@ -116,8 +116,9 @@ def program_headers(path: Path) -> Iterator[tuple[int, int]]:
                 block = handle.read(take * phentsize)
                 if len(block) < take * phentsize:
                     raise RefusedError("is truncated inside its program headers")
+                unpack_entry = struct.Struct("<II").unpack_from
                 for at in range(0, len(block), phentsize):
-                    yield struct.unpack_from("<II", block, at)
+                    yield unpack_entry(block, at)
                 remaining -= take
     except (OSError, ValueError) as err:
         # ValueError beside OSError: a header can spell an e_shoff past

@@ -414,10 +414,11 @@ function add1(x,   i, d, c) {
 	# quoted log line) must not outvote the harness's own cumulative
 	# line, and a fallback bare match counts only when no usage line
 	# exists at all, for harnesses with no usage line to print.
-	parsed=$(awk '{
-		line = $0
+	parsed=$(awk 'BEGIN {
 		lo = "abcdefghijklmnopqrstuvwxyz"
 		up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	}{
+		line = $0
 		if ((index(line, "pong") && !found)) {
 			s = line
 			while ((at = index(s, "pong"))) {
@@ -450,7 +451,8 @@ EOF_PARSED
 		tokens=-
 		;;
 	*)
-		tokens_digits=$(printf '%s' "$tokens" | awk '{ s = $0; sub(/^0+/, "", s); if (s == "") s = "0"; print s }')
+		tokens_digits=$tokens
+		while [ "${tokens_digits#0}" != "$tokens_digits" ] && [ -n "${tokens_digits#0}" ]; do tokens_digits=${tokens_digits#0}; done
 		case ${#tokens_digits} in
 		16)
 			# Integer `-gt`, not string `>`: the latter is
