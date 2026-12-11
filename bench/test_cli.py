@@ -973,7 +973,8 @@ def check_rate_limit(binary: Path, root: Path, url: str) -> None:
     expect(record["elapsed_ms"] < waited, record)
     # The second wait (3 s or more) never fits in what 6 s leaves after the
     # first (3-4.5 s); the first may not either on a slow start.
-    Provider.seen.clear()
+    with Provider.lock:
+        Provider.seen.clear()
     Provider.rate_limited = 100
     result = invoke(binary, root, url, ["--budget", "6", "hello"], "")
     expect(result.returncode != 0 and len(Provider.seen) in (1, 2), (result.stderr, len(Provider.seen)))
@@ -981,14 +982,16 @@ def check_rate_limit(binary: Path, root: Path, url: str) -> None:
     # With no header the configured step sets the wait: fib(1) of 1 ms is 1 ms.
     path = root / "rate-limit.toml"
     path.write_text("rate_limit_attempts = 2\nrate_limit_backoff_ms = 1\n")
-    Provider.seen.clear()
+    with Provider.lock:
+        Provider.seen.clear()
     Provider.retry_after = ""
     result = invoke(binary, root, url, ["hello"], "", MICROAGENT_CONFIG=str(path))
     expect(result.returncode != 0 and len(Provider.seen) == 2, (result.stderr, len(Provider.seen)))
     expect("retrying in 1ms (attempt 2/2)" in result.stderr and "http 429" in result.stderr, result.stderr)
     # Three 429s then a 503: the 503 still gets its own retry.
     path.write_text("rate_limit_backoff_ms = 1\n")
-    Provider.seen.clear()
+    with Provider.lock:
+        Provider.seen.clear()
     Provider.rate_limited = 3
     Provider.server_errors = 1
     result = invoke(binary, root, url, ["hello"], "", MICROAGENT_CONFIG=str(path))
@@ -1360,7 +1363,8 @@ def check_acp_models(binary: Path, root: Path, url: str) -> None:
     path.write_text(
         'model = "b"\nmodels = ["a", "b"]\n[model_limits."b"]\ncontext_window = 100000\nmax_tokens = 8192\n'
     )
-    Provider.seen.clear()
+    with Provider.lock:
+        Provider.seen.clear()
     client = AcpClient(binary, root, url, MICROAGENT_CONFIG=str(path))
     try:
         client.call("initialize", {"protocolVersion": 1})
@@ -1583,10 +1587,20 @@ class Collector(BaseHTTPRequestHandler):
     """The loopback OTLP/HTTP receiver: every POST as its path, lower-cased headers and parsed body."""
 
     posts: ClassVar[list[tuple[str, dict[str, str], Any]]] = []
+    # ThreadingHTTPServer appends on handler threads while a check clears
+    # between invokes; the lock makes clear-then-append one step, as
+    # Provider.lock does for the provider's lists.
+    lock: ClassVar[RLock] = RLock()
+
+    @classmethod
+    def snapshot(cls) -> list[tuple[str, dict[str, str], Any]]:
+        with cls.lock:
+            return list(cls.posts)
 
     def do_POST(self) -> None:
         raw = self.rfile.read(int(self.headers["content-length"]))
-        Collector.posts.append((self.path, {k.lower(): v for k, v in self.headers.items()}, json.loads(raw)))
+        with Collector.lock:
+            Collector.posts.append((self.path, {k.lower(): v for k, v in self.headers.items()}, json.loads(raw)))
         self.send_response(200)
         self.send_header("content-length", "0")
         self.end_headers()
@@ -1609,7 +1623,8 @@ def check_otel_export(binary: Path, root: Path, url: str, endpoint: str) -> None
     """Two tool turns exported: spans under the TRACEPARENT parent, token and duration histograms."""
     Provider.reset()
     Provider.tool_call_args = json.dumps({"command": "env"})
-    Collector.posts.clear()
+    with Collector.lock:
+        Collector.posts.clear()
     result = invoke(
         binary,
         root,
@@ -1628,8 +1643,8 @@ def check_otel_export(binary: Path, root: Path, url: str, endpoint: str) -> None
     tool_output = Provider.seen[-1]["messages"][-1]["content"]
     expect("OTEL_EXPORTER_OTLP_ENDPOINT=" in tool_output, tool_output)
     expect("x-token" not in tool_output and "TRACEPARENT" not in tool_output, tool_output)
-    posts = {path: (headers, body) for path, headers, body in Collector.posts}
-    expect(sorted(posts) == ["/v1/metrics", "/v1/traces"] and len(Collector.posts) == 2, Collector.posts)
+    posts = {path: (headers, body) for path, headers, body in Collector.snapshot()}
+    expect(sorted(posts) == ["/v1/metrics", "/v1/traces"] and len(Collector.snapshot()) == 2, Collector.snapshot())
     for headers, _ in posts.values():
         expect(headers.get("x-token") == "a b" and headers.get("content-type") == "application/json", headers)
 
@@ -1691,24 +1706,27 @@ def check_otel_export(binary: Path, root: Path, url: str, endpoint: str) -> None
 def check_otel_config(binary: Path, root: Path, url: str, endpoint: str) -> None:
     """An invalid TRACEPARENT is ignored, no endpoint exports nothing, and what cannot be used exits 2."""
     Provider.reset()
-    Collector.posts.clear()
+    with Collector.lock:
+        Collector.posts.clear()
     result = invoke(binary, root, url, ["hi"], "", OTEL_EXPORTER_OTLP_ENDPOINT=endpoint, TRACEPARENT="00-bogus")
     expect(result.returncode == 0, result.stderr)
-    traces = next(body for path, _, body in Collector.posts if path == "/v1/traces")
+    traces = next(body for path, _, body in Collector.snapshot() if path == "/v1/traces")
     (root_span,) = (s for s in traces["resourceSpans"][0]["scopeSpans"][0]["spans"] if s["name"].startswith("invoke"))
     expect("parentSpanId" not in root_span and root_span["traceId"] != TRACE_ID, root_span)
 
     # `none` drops a signal; the logs settings other agents read are left alone.
-    Collector.posts.clear()
+    with Collector.lock:
+        Collector.posts.clear()
     logs = {"OTEL_LOGS_EXPORTER": "otlp", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": endpoint}
     result = invoke(
         binary, root, url, ["hi"], "", OTEL_EXPORTER_OTLP_ENDPOINT=endpoint, OTEL_TRACES_EXPORTER="none", **logs
     )
-    expect(result.returncode == 0 and [p for p, _, _ in Collector.posts] == ["/v1/metrics"], result.stderr)
+    expect(result.returncode == 0 and [p for p, _, _ in Collector.snapshot()] == ["/v1/metrics"], result.stderr)
 
-    Collector.posts.clear()
+    with Collector.lock:
+        Collector.posts.clear()
     result = invoke(binary, root, url, ["hi"], "", TRACEPARENT=f"00-{TRACE_ID}-{PARENT_SPAN_ID}-01")
-    expect(result.returncode == 0 and not Collector.posts, (result.stderr, Collector.posts))
+    expect(result.returncode == 0 and not Collector.snapshot(), (result.stderr, Collector.snapshot()))
 
     for name, value, says in (
         ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc", "only http/json is supported"),
@@ -1723,7 +1741,7 @@ def collected_spans() -> list[dict[str, Any]]:
     """Every span the collector received, across posts."""
     return [
         span
-        for path, _, body in Collector.posts
+        for path, _, body in Collector.snapshot()
         if path == "/v1/traces"
         for span in body["resourceSpans"][0]["scopeSpans"][0]["spans"]
     ]
@@ -1732,7 +1750,8 @@ def collected_spans() -> list[dict[str, Any]]:
 def check_otel_failed_usage(binary: Path, root: Path, url: str, endpoint: str) -> None:
     """A response that fails after reporting usage keeps its counts on the `chat` span."""
     Provider.reset()
-    Collector.posts.clear()
+    with Collector.lock:
+        Collector.posts.clear()
     Provider.billed_error = True
     Provider.failure_usage = json.dumps(
         {
@@ -1758,7 +1777,8 @@ def check_otel_acp_failure(binary: Path, root: Path, url: str, endpoint: str) ->
     """A failed ACP prompt marks the connection's root span ERROR."""
     Provider.reset()
     Provider.billed_error = True
-    Collector.posts.clear()
+    with Collector.lock:
+        Collector.posts.clear()
     client = AcpClient(binary, root, url, OTEL_EXPORTER_OTLP_ENDPOINT=endpoint)
     try:
         client.call("initialize", {"protocolVersion": 1})
@@ -1775,7 +1795,8 @@ def check_otel_acp_failure(binary: Path, root: Path, url: str, endpoint: str) ->
 def check_otel_signal(binary: Path, root: Path, url: str, endpoint: str) -> None:
     """SIGTERM exits 130 after exporting the root span, status ERROR naming the signal."""
     Provider.reset()
-    Collector.posts.clear()
+    with Collector.lock:
+        Collector.posts.clear()
     Provider.hang = True
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -1786,7 +1807,8 @@ def check_otel_signal(binary: Path, root: Path, url: str, endpoint: str) -> None
         "MICROAGENT_SESSION_DIR": str(root / "sessions"),
         "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
     }
-    Provider.seen.clear()
+    with Provider.lock:
+        Provider.seen.clear()
     # because: the explicitly supplied local binary is the program under test
     proc = subprocess.Popen(  # noqa: S603
         [str(binary), "wait for the signal"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=root
