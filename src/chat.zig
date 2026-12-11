@@ -1985,6 +1985,37 @@ test "a special byte at any offset escapes the way std.json escapes it" {
     }
 }
 
+// `allLiteral` is the word-at-a-time predicate itself, so it is held to the
+// scalar rule it replaces byte by byte and lane by lane: a word is accepted
+// only when every one of its eight bytes would be copied as it is, and one
+// special byte at any lane refuses the whole word. The escaper test above
+// puts only bytes below 0x80 at each offset; a byte at or above it is the
+// one refusal that comes from the `| word` term joining the three SWAR
+// tests, and dropping that term would copy a non-ASCII byte into the
+// request body without the UTF-8 check `writeJsonString` owes it.
+test "the word predicate agrees with the scalar rule at every lane" {
+    try std.testing.expect(allLiteral(lane_ones * 'a'));
+    for (0..8) |lane| {
+        const shift: u6 = @intCast(lane * 8);
+        // A high byte in one lane of an otherwise literal word is refused.
+        for ([_]u8{ 0x80, 0xc3, 0xff }) |high| {
+            var word = lane_ones * 'a';
+            word &= ~(@as(u64, 0xff) << shift);
+            word |= @as(u64, high) << shift;
+            try std.testing.expect(!allLiteral(word));
+        }
+        // Every byte value in one lane, the other seven literal: accepted
+        // exactly when the scalar table copies that byte as it is.
+        for (0..256) |n| {
+            const c: u8 = @intCast(n);
+            var word = lane_ones * 'a';
+            word &= ~(@as(u64, 0xff) << shift);
+            word |= @as(u64, c) << shift;
+            try std.testing.expectEqual(json_literal_byte[c], allLiteral(word));
+        }
+    }
+}
+
 test "a string that is not UTF-8 still serializes as valid JSON" {
     const cases = [_]struct { name: []const u8, bytes: []const u8 }{
         .{ .name = "lone lead byte", .bytes = "\xff" },
