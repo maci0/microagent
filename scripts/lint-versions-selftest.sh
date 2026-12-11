@@ -29,17 +29,22 @@ set -eu
 # Serialize against a concurrent run on this tree: every case below rewrites
 # shared files in place and restores them, so two runs interleaved restore
 # each other's backups and can leave a moved pin behind (or pass on a tree
-# the other run moved). The lock is keyed on the tree root (this script's
-# parent directory), not at the caller's cwd: the cases below name files
-# relative to the root, so a run launched from elsewhere must lock -- and
-# perturb -- the tree it was pointed at, never a same-named file in the
-# caller's directory. It exits only when this run finishes; a missing flock
-# fails closed, never silently unlocked. The lock lives in the system temp
-# dir rather than beside the tree: a lock file in the tree is untracked
-# state `git ls-files --cached --others --exclude-standard` hands other
-# gates this run perturbs beside, and a cut-short run leaves it behind.
-# It is never unlinked while runs may hold it: removing it would let a
-# later run lock a fresh inode underneath a holder.
+# the other run moved). The perturbations below happen in a private copy
+# ($sandbox), never on the shared files, and the lock stays held across every
+# invocation of the script under test, so a nested run and a concurrent
+# self-test -- which also perturbs only its copy, under the same lock --
+# cannot interleave a write with a read of the shared tree. The lock is
+# anchored at the tree root (this script's parent directory), not at the
+# caller's cwd: the cases below name files relative to the root, so a run
+# launched from elsewhere must lock -- and perturb -- the tree it was pointed
+# at, never a same-named file in the caller's directory. It exits only when
+# this run finishes; a missing flock fails closed, never silently unlocked.
+# The lock lives in the system temp dir rather than beside the tree: a lock
+# file in the tree is untracked state `git ls-files --cached --others
+# --exclude-standard` hands other gates this run perturbs beside, and a
+# cut-short run leaves it behind. It is never unlinked while runs may hold
+# it: removing it would let a later run lock a fresh inode underneath a
+# holder.
 # because: CDPATH= is a per-command environment prefix, not an assignment
 # shellcheck disable=SC1007
 repo="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -90,6 +95,32 @@ for file in $files; do
 done
 
 work="$(mktemp -d)"
+# The private copy every perturbation lands in, with the same relative
+# layout the real files have, so the script under test reads the sandbox
+# exactly as it reads the tree -- it takes its inputs by bare name and by
+# the manifest path it is handed, both resolved under the sandbox (see
+# lint_versions below). Nothing a case perturbs is ever written to the
+# shared file, so a gate, linter or editor reading the tree alongside this
+# run (`make -j lint`) never sees a staged refusal as the tree, and an
+# interrupted run has nothing to put back: the copy is removed with $work.
+# Every path a case edits is repointed at its sandbox copy first, manifest
+# and its README included, so an edit naming the old spelling cannot reach
+# the shared file by mistake.
+sandbox="$work/sandbox"
+mkdir -p "$sandbox"
+for file in $files; do
+  mkdir -p "$sandbox/$(dirname -- "$file")"
+  cp "$file" "$sandbox/$file"
+done
+linter_manifest="$sandbox/$linter_manifest"
+linter_lock="$sandbox/$linter_lock"
+ruff_config="$sandbox/$ruff_config"
+manifest="$sandbox/$manifest"
+linter_action="$sandbox/$linter_action"
+harbor_readme="$sandbox/$harbor_readme"
+project_readme="$sandbox/$project_readme"
+project_contributing="$sandbox/$project_contributing"
+files="$linter_manifest $linter_lock $ruff_config $manifest $linter_action $harbor_readme $project_readme $project_contributing"
 # The backup copy of one file in $files, named by its position there rather
 # than its basename: two files in the list share a basename now, and a copy
 # keyed on that alone would restore one file's bytes over the other.
@@ -140,8 +171,11 @@ for file in $files; do
 done
 
 # lint-versions.sh as the Makefile runs it, spelled once here because every case
-# below asks the same question of it. The answer is left in a variable rather
-# than returned, so no case has to call it in a condition: `set -e` is suspended
+# below asks the same question of it. It runs with its cwd at the sandbox,
+# which now holds every file it reads, so the bare names it opens
+# (lint-requirements.in and the rest) and the manifest it is handed resolve
+# there and nowhere else; the script itself is named from the tree. The
+# answer is left in a variable rather than returned, so no case has to call it in a condition: `set -e` is suspended
 # for the duration of a function called in an `if`, which would mean a case that
 # thought it was checking a failure was running with the exit-on-error off.
 # lint-versions.sh is run with its output discarded because the reason it refused
@@ -149,7 +183,7 @@ done
 refused=
 lint_versions() {
   if ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" \
-    sh scripts/lint-versions.sh "$manifest" >/dev/null 2>&1; then
+    sh -c 'cd "$1" && shift && exec sh "$@"' sh "$sandbox" "$repo/scripts/lint-versions.sh" "$manifest" >/dev/null 2>&1; then
     refused=no
   else
     refused=yes
@@ -279,7 +313,7 @@ expect "the shellcheck download URL in setup-linters" "$linter_action" drop_shel
 drop_shellcheck_version() {
   printf '%s\n' '#!/bin/sh' 'printf "ShellCheck - shell script analysis tool\nversion: 0.0.1\n"' > "$work/shellcheck"
   chmod +x "$work/shellcheck"
-  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
+  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh -c 'cd "$1" && shift && exec sh "$@"' sh "$sandbox" "$repo/scripts/lint-versions.sh" "$manifest" > "$work/out" 2>&1; then
     echo "installed shellcheck version: accepted, as it should not be" >&2
     bad=1
   else
@@ -297,7 +331,7 @@ drop_shellcheck_version
 drop_ruff_version() {
   printf '%s\n' '#!/bin/sh' 'printf "ruff 0.0.1\n"' > "$work/ruff"
   chmod +x "$work/ruff"
-  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
+  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh -c 'cd "$1" && shift && exec sh "$@"' sh "$sandbox" "$repo/scripts/lint-versions.sh" "$manifest" > "$work/out" 2>&1; then
     echo "installed ruff version: accepted, as it should not be" >&2
     bad=1
   else
@@ -310,7 +344,7 @@ drop_ruff_version
 drop_yamllint_version() {
   printf '%s\n' '#!/bin/sh' 'printf "yamllint 0.0.1\n"' > "$work/yamllint"
   chmod +x "$work/yamllint"
-  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
+  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh -c 'cd "$1" && shift && exec sh "$@"' sh "$sandbox" "$repo/scripts/lint-versions.sh" "$manifest" > "$work/out" 2>&1; then
     echo "installed yamllint version: accepted, as it should not be" >&2
     bad=1
   else
