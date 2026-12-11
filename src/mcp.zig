@@ -5221,6 +5221,86 @@ test "remote servers connect together, keep the config order, and one that fails
     try std.testing.expect(std.mem.indexOf(u8, json, "mcp__one__echo").? < std.mem.indexOf(u8, json, "mcp__three__echo").?);
 }
 
+test "concurrent handshakes keep an odd tail in config order, byte for byte as one thread would" {
+    // `connect` reads its parallel results back in config order, so a pool
+    // that drops or repeats the tail of an odd batch, or a slot written from
+    // the wrong job, shows here rather than in a run: 5 remote servers make
+    // an odd batch, and an even count could hide a dropped tail a full round
+    // of workers never misses. The threaded
+    // run is compared with the one-thread form (`std.testing.io` refuses
+    // `concurrent`, so every handshake runs inline) down to the bytes of the
+    // tool schema `connect` builds, and each server's own call is checked:
+    // a table crossed between workers resolves under the wrong exposed name
+    // or not at all.
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const threaded_io = threaded.io();
+
+    const count = 5;
+    // Both shapes: the threaded io of a run, and the inline io every other
+    // test here uses. Each run starts its own fakes and arena, so nothing is
+    // shared between the two forms except the expected bytes.
+    const Shape = struct {
+        io: Io,
+        servers: Servers,
+        schema: []const u8,
+        fakes: []*FakeMcp,
+        state: *std.heap.ArenaAllocator,
+        // The servers' http transport borrows this client, so it outlives
+        // `run` and is ended in `stop`, after the servers are shut down.
+        client: *std.http.Client,
+        fn run(io: Io) !@This() {
+            var out: @This() = undefined;
+            out.io = io;
+            out.state = try gpa.create(std.heap.ArenaAllocator);
+            out.state.* = std.heap.ArenaAllocator.init(gpa);
+            const arena = out.state.allocator();
+            out.fakes = try gpa.alloc(*FakeMcp, count);
+            for (out.fakes) |*slot| slot.* = try FakeMcp.start(gpa, io, .normal);
+            out.client = try gpa.create(std.http.Client);
+            out.client.* = .{ .allocator = gpa, .io = io };
+            var env: std.process.Environ.Map = .init(arena);
+            const entries = try arena.alloc(Entry, count);
+            for (entries, 0..) |*entry, index| {
+                entry.* = .{ .name = try arena.print("tail{d}", .{index}) };
+                entry.url = try out.fakes[index].url(arena);
+            }
+            out.servers = connect(io, arena, &env, out.client, entries, "test");
+            out.schema = try out.servers.toolsJson(arena);
+            return out;
+        }
+        fn stop(self: *@This()) void {
+            self.servers.shutdown(self.io);
+            self.client.deinit();
+            gpa.destroy(self.client);
+            for (self.fakes) |fake| fake.finish();
+            gpa.free(self.fakes);
+            self.state.deinit();
+            gpa.destroy(self.state);
+        }
+    };
+    var threaded_run = try Shape.run(threaded_io);
+    defer threaded_run.stop();
+    var inline_run = try Shape.run(std.testing.io);
+    defer inline_run.stop();
+
+    try std.testing.expectEqual(@as(usize, count), threaded_run.servers.items.len);
+    try std.testing.expectEqual(@as(usize, count), inline_run.servers.items.len);
+    // Config order, not completion order: the names read back are the file's.
+    for (threaded_run.servers.items, 0..) |*server, index| {
+        const arena = threaded_run.state.allocator();
+        try std.testing.expectEqualStrings(try arena.print("tail{d}", .{index}), server.name);
+        const exposed = try arena.print("mcp__tail{d}__echo", .{index});
+        const resolved = threaded_run.servers.resolve(exposed) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(server.name, resolved.server.name);
+        try std.testing.expectEqualStrings("pong", try Servers.call(threaded_io, arena, resolved, "{}", net.durationMs(10_000)));
+    }
+    // Byte for byte the one-thread form: the schema the model is offered.
+    try std.testing.expectEqualSlices(u8, inline_run.schema, threaded_run.schema);
+    try std.testing.expectEqual(inline_run.servers.toolCount(), threaded_run.servers.toolCount());
+}
+
 test "a stream that ends without the answer, and a body past the ceiling, are errors" {
     const gpa = std.testing.allocator;
     var state = std.heap.ArenaAllocator.init(gpa);
