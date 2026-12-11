@@ -8634,6 +8634,48 @@ test "a child ending at its deadline is its exit or the timeout, never both" {
     }
 }
 
+test "waitBounded answers the same on a threaded io as inline" {
+    // `waitBounded` forks the wait and the deadline onto io workers only when
+    // a deadline remains; with `.none` it waits inline, and with a spent
+    // deadline it answers inline without waiting at all. Those are two
+    // spellings of one question -- the child's own exit, the timeout, or an
+    // unbounded wait -- so the same child must get the same answer either
+    // way, or a runner on an io that cannot run tasks has a different tool
+    // from a runner on one that can. Comparing only the threaded end left
+    // the inline end free to drift: a spent-deadline branch that waited, or
+    // an unbounded branch that raced a zero deadline, would pass every
+    // threaded test above.
+    // The exit the threaded form reports, for a child that ends well inside
+    // its deadline with a status only its own exit carries.
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var threaded_child = try ToolChild.spawn(threaded.io(), &.{ "/bin/sh", "-c", "exit 7" }, null);
+    defer threaded_child.reap(threaded.io());
+    const threaded_term = try waitBounded(threaded.io(), &threaded_child.child, threaded_child.pgid, net.durationMs(10_000).toDeadline(threaded.io()));
+    try std.testing.expectEqual(@as(u8, 7), threaded_term.exited);
+
+    // The same exit inline: the test io is the non-threaded one the
+    // no-deadline branch is spelled for, so `.none` must hand back the
+    // child's own status unchanged rather than a race against nothing.
+    var inline_child = try ToolChild.spawn(std.testing.io, &.{ "/bin/sh", "-c", "exit 7" }, null);
+    defer inline_child.reap(std.testing.io);
+    const inline_term = try waitBounded(std.testing.io, &inline_child.child, inline_child.pgid, .none);
+    try std.testing.expectEqual(threaded_term.exited, inline_term.exited);
+
+    // A spent deadline is answered without waiting, on either io: the child
+    // is still running and the caller reaps it, so the answer is the timeout
+    // and not the exit the child would eventually have had. Waiting here
+    // would report that later exit and let a call that already spent its
+    // budget run on past it.
+    var spent = try ToolChild.spawn(threaded.io(), &.{ "/bin/sh", "-c", "sleep 30; exit 9" }, null);
+    defer spent.reap(threaded.io());
+    try std.testing.expectError(error.Timeout, waitBounded(threaded.io(), &spent.child, spent.pgid, net.durationMs(0).toDeadline(threaded.io())));
+
+    var spent_inline = try ToolChild.spawn(std.testing.io, &.{ "/bin/sh", "-c", "sleep 30; exit 9" }, null);
+    defer spent_inline.reap(std.testing.io);
+    try std.testing.expectError(error.Timeout, waitBounded(std.testing.io, &spent_inline.child, spent_inline.pgid, net.durationMs(0).toDeadline(std.testing.io)));
+}
+
 /// The tool result for one `bash` call, through the argument object the model
 /// sends rather than through the struct the tool reads.
 fn bashCall(arena: std.mem.Allocator, command: []const u8, timeout_ms: i64) ![]const u8 {
