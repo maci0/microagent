@@ -227,6 +227,13 @@ def main() -> None:
         sys.exit(f"lint-ci-shell-extract.py: head must be a whole number, got {sys.argv[3]!r}")
     if head < 0:
         sys.exit(f"lint-ci-shell-extract.py: head must not be negative, got {head}")
+    # No YAML is no extraction, not an empty one that passes: the caller's
+    # `test -s manifest` catches its own invocation shape, but a direct call
+    # with no files wrote an empty manifest and exited 0, so a dropped
+    # argument upstream reads as "workflows carry no shell to check" -- the
+    # vacuous pass lint-ci-shell.sh exists to refuse. Refuse here too.
+    if len(sys.argv) < 5:
+        sys.exit("usage: lint-ci-shell-extract.py <directory> <prelude> <head> [yaml ...]")
     extract(Path(sys.argv[1]), sys.argv[2], head, sys.argv[4:])
 
 

@@ -141,10 +141,43 @@ tasks=${TASKS:-$default_tasks}
 
 include=""
 task_count=0
+seen_tasks=" "
 for task in $tasks; do
+	# A repeated task word is not a second case: harbor dedupes `-i` ids,
+	# so counting it would make summarize.py refuse a whole 2-task run as
+	# holding fewer trials than asked for, and a blank component in a
+	# sample file (`task-c\r` from a CRLF file) names no task at all.
+	# Refuse the spelling here, where the count is decided, rather than
+	# letting the refusal surface as a short sample nobody can size.
+	case "$task" in
+	''|*"$id_prefix"*)
+		# A bare name already carrying the dataset prefix would be asked
+		# for twice-prefixed and match nothing: refuse rather than count
+		# a case harbor cannot run.
+		if [ -n "$id_prefix" ]; then
+			case "$task" in
+			"$id_prefix"*) echo "duplicate or prefixed task '$task' in TASKS/sample: expected bare task names, one per case" >&2; exit 2 ;;
+			esac
+		fi
+		;;
+	esac
+	case "$seen_tasks" in
+	*" $task "*)
+		echo "duplicate task '$task' in TASKS/sample: one word per case, counted once for summarize.py" >&2
+		exit 2
+		;;
+	esac
+	seen_tasks="$seen_tasks$task "
 	include="$include -i $id_prefix$task"
 	task_count=$((task_count + 1))
 done
+# A tasks value of only whitespace (or CRs) is no tasks: the `[ -z "$tasks" ]`
+# above reads the raw spelling, and a whitespace-only TASKS would otherwise
+# reach harbor with no `-i` at all and summarize a sample nobody chose.
+if [ "$task_count" -eq 0 ]; then
+	echo "no tasks: TASKS/sample holds no task name" >&2
+	exit 2
+fi
 
 allow_host=""
 model_micro=deepseek/deepseek-v4-flash

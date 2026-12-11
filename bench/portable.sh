@@ -43,6 +43,14 @@ run_limited() {
 #   harness_argv AGENT -> the words that precede the prompt, or no output
 #                         and a non-zero status for an agent not listed
 harness_argv() {
+	# One agent name, exactly: `harness_argv kimi extra` read as kimi before,
+	# so a caller that spelled a second word (a flag, a model) measured a
+	# different agent than it named and recorded the row under the first.
+	# Refused alongside the unknown-name arm below, which is the same fault.
+	if [ "$#" -ne 1 ] || [ -z "${1:-}" ]; then
+		printf '%s\n' "bench/portable.sh: harness_argv takes exactly one agent name" >&2
+		return 1
+	fi
 	case "$1" in
 	microagent) printf '%s' "microagent --print" ;;
 	claude) printf '%s' "claude -p" ;;
