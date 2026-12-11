@@ -123,6 +123,20 @@ class Handler(BaseHTTPRequestHandler):
     _body_cache: tuple[int, bytes] = (-1, b"")
 
     def do_POST(self) -> None:
+        try:
+            self._serve_post()
+        except (BrokenPipeError, ConnectionResetError):
+            # The measured client went away mid-answer (its deadline, or a
+            # probe that read the head and closed). That is the client's
+            # verdict, not a stub fault: without this, socketserver prints
+            # a traceback per disconnect onto the operator's stderr beside
+            # the run being profiled, and the handler thread's formatting
+            # work lands in the same seconds the client timed. Headers are
+            # written as well as bodies (wbufsize is 0), so the guard wraps
+            # the whole answer rather than the body write alone.
+            self.close_connection = True
+
+    def _serve_post(self) -> None:
         length_header = self.headers.get("content-length", "0")
         # Digits only, accumulated under the cap: `int()` also reads `1_0`
         # as 10, `+5` as 5 and surrounding whitespace away, none of which a

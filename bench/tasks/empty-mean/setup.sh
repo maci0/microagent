@@ -1,10 +1,11 @@
 #!/bin/sh
-# Broken module + the test that defines "done".
+# Broken module + the test that defines "done". The starter must fail its
+# check: a calc.py that already raises on [] passes with no edit at all, so
+# every harness reads pass and +0/-0 in seconds while having done no work,
+# and a regression in the agent loop is credited as a correct fix.
 set -e
 cat > calc.py <<'PY'
 def mean(xs):
-    if not xs:
-        raise ValueError("mean of empty sequence")
     total = 0
     for x in xs:
         total += x
