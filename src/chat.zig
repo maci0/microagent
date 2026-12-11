@@ -1405,8 +1405,28 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             continue;
         }
         if (out.items.len + len > max) break;
-        out.appendSlice(arena, s[i .. i + len]) catch break;
-        i += len;
+        // Copy a run of ordinary multi-byte text whole, validating each
+        // character once and keeping the per-character budget test, rather
+        // than one append per character. The run stops where the next
+        // character is ASCII (the run branch above copies it), invalid, a
+        // C1 control, invisible, or past the budget; each of those is then
+        // decided by its own branch on the next iteration, exactly as the
+        // per-character append decided it here. Output is byte for byte
+        // the per-character form: every character in the run passed the
+        // same C1, invisible and budget tests, in the same order.
+        var run_end = i + len;
+        while (run_end < limit) {
+            const rc = s[run_end];
+            if (rc < 0x80) break;
+            const rdecoded = utf8DecodeAt(s, run_end) orelse break;
+            const rlen = rdecoded.len;
+            if (rlen == 2 and rc == 0xc2 and s[run_end + 1] <= 0x9f) break;
+            if (isInvisibleFormat(rdecoded.cp)) break;
+            if (out.items.len + (run_end + rlen - i) > max) break;
+            run_end += rlen;
+        }
+        out.appendSlice(arena, s[i..run_end]) catch break;
+        i = run_end;
     }
     return out.items;
 }
@@ -1477,7 +1497,16 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             continue;
         }
         if (c == '\n' or c == '\t' or c == '\r') {
+            // A run of the three controls an answer is made of, taken
+            // whole: the branch above refuses the word holding one, so
+            // without this a blank-lines run paid the branch chain per
+            // byte. The byte after the run is decided afresh, exactly as
+            // the per-byte form decided it.
             i += 1;
+            while (i < s.len) : (i += 1) {
+                const d = s[i];
+                if (d != '\n' and d != '\t' and d != '\r') break;
+            }
             continue;
         }
         if (c < 0x20 or c == 0x7f) {
