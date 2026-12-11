@@ -1791,16 +1791,21 @@ fn rawFloatId(frame: []const u8) ?[]const u8 {
         if (frame[at] == '}') return null;
         if (frame[at] != '"') return null;
         const key_start = at + 1;
+        // The closing quote is found as one span, as in `exceedsFrameDepth`:
+        // a backslash skips the next byte, which cannot close the key, so
+        // the search is for a quote or a backslash rather than a
+        // byte-at-a-time test over a key the frame repeats on every request.
         var scan = key_start;
         while (scan < frame.len) {
-            const c = frame[scan];
-            if (c == '\\') {
+            const next = std.mem.indexOfAny(u8, frame[scan..], "\"\\") orelse return null;
+            scan += next;
+            if (frame[scan] == '\\') {
                 scan += 2;
                 continue;
             }
-            if (c == '"') break;
-            scan += 1;
-        } else return null;
+            break;
+        }
+        if (scan >= frame.len) return null;
         const key_end = scan;
         const is_id = blk: {
             const raw_key = frame[key_start..key_end];

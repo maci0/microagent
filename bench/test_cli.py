@@ -672,9 +672,18 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
                     expect(not termios.tcgetattr(slave)[3] & termios.ECHO, "API key input was echoed")
                     if not cancel:
                         os.write(master, b"test-terminal-key\n")
-                        while b"Enable the system prompt" not in output:
+                        # The search resumes where the last read left off:
+                        # the marker cannot start in the bytes already
+                        # scanned except across the boundary, so only the
+                        # tail that could be its prefix is re-examined.
+                        # The whole-output search was O(output^2) in reads.
+                        checked = max(0, len(output) - len(b"Enable the system prompt") + 1)
+                        while b"Enable the system prompt" not in output[checked:]:
                             expect(select.select([master], [], [], 5)[0], "setup did not finish key input")
                             output += os.read(master, 4096)
+                            if b"Enable the system prompt" in output[checked:]:
+                                break
+                            checked = max(checked, len(output) - len(b"Enable the system prompt") + 1)
                         expect(b"test-terminal-key" not in output, output)
                         expect(termios.tcgetattr(slave)[3] & termios.ECHO, "terminal echo was not restored")
                         updated = path.read_bytes() + b"\n# edited during setup\n"

@@ -340,7 +340,7 @@ pub const Telemetry = struct {
         io.random(&t.root_id);
         var trace_id: [16]u8 = undefined;
         if (cfg.parent) |p| trace_id = p.trace_id else io.random(&trace_id);
-        _ = std.fmt.bytesToHex(trace_id, .lower, &t.trace_id_hex);
+        t.trace_id_hex = std.fmt.bytesToHex(trace_id, .lower);
         net.loadCaBundle(&t.client, io, gpa, ca_bundle, arena);
         // Deferred before the ticker starts, not after it: the handler reads
         // this flag right after claiming the signal, so a signal landing
@@ -579,7 +579,14 @@ pub const Telemetry = struct {
         };
         try w.writeAll(",\"name\":");
         try chat.writeJsonString(w, name);
-        try w.print(",\"kind\":{d},\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\",\"attributes\":[", .{ @backingInt(kind), started, now(t.io) });
+        // `started` and the end read are the two clock values of this span,
+        // widened once here rather than formatted straight from the i96
+        // stamps: the formatter takes the wider path on i96 (it is not a
+        // native integer the fast decimal routine covers), so the cast to
+        // the i128 it holds costs less than the widened formatting saves on
+        // every span. A stamp past i128 does not exist here: `now` is a
+        // nanosecond clock reading, far inside it.
+        try w.print(",\"kind\":{d},\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\",\"attributes\":[", .{ @backingInt(kind), @as(i128, started), @as(i128, now(t.io)) });
         for (attrs, 0..) |a, i| {
             if (i != 0) try w.writeAll(",");
             try writeAttr(w, a.key, a.value);
