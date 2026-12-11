@@ -2479,6 +2479,135 @@ test "every lane reaches the scalar answer at every offset, short tail included"
     }
 }
 
+// The caller tests above put one special byte in a clean run, so a refused
+// word is retried byte by byte from a word holding a single refusal. Two
+// specials in one word are the case the word predicates' borrow test proves
+// only as a value: a caller that steps over the first special, or that
+// leaves the second to the wrong tail, still passes every one-special case
+// above. Held here byte for byte against the same scalar twins, with two
+// specials sharing a word across every lane pair and in a short tail.
+test "two specials in one word each reach the scalar answer" {
+    const specials = [_]u8{ 0x00, 0x1f, 0x7f, '"', '\\', 0x80, 0xff };
+    const spans = [_]usize{ 9, 16, 17 };
+    for (spans) |span| {
+        for (specials) |first| {
+            for (specials) |second| {
+                for (0..8) |lane| {
+                    const at = lane;
+                    // The pair shares the word at `at`; `second` sits in the
+                    // next lane, the neighbour a subtraction borrow reaches.
+                    const next = lane + 1;
+                    if (next >= span) continue;
+                    var text: [17]u8 = undefined;
+                    @memset(&text, 'a');
+                    text[at] = first;
+                    text[next] = second;
+                    const input = text[0..span];
+                    {
+                        var buf = JsonBuf.init(std.testing.allocator);
+                        defer buf.deinit();
+                        try writeJsonString(buf.writer(), input);
+                        var want: std.ArrayList(u8) = .empty;
+                        defer want.deinit(std.testing.allocator);
+                        try want.append(std.testing.allocator, '"');
+                        for (input) |c| {
+                            if (json_literal_byte[c]) {
+                                try want.append(std.testing.allocator, c);
+                            } else if (jsonNeedsEscape(c)) {
+                                switch (c) {
+                                    '"' => try want.appendSlice(std.testing.allocator, "\\\""),
+                                    '\\' => try want.appendSlice(std.testing.allocator, "\\\\"),
+                                    else => {
+                                        try want.appendSlice(std.testing.allocator, "\\u00");
+                                        try want.append(std.testing.allocator, hex_digits[c >> 4]);
+                                        try want.append(std.testing.allocator, hex_digits[c & 0x0f]);
+                                    },
+                                }
+                            } else {
+                                try want.appendSlice(std.testing.allocator, "\u{fffd}");
+                            }
+                        }
+                        try want.append(std.testing.allocator, '"');
+                        std.testing.expectEqualStrings(want.items, buf.items()) catch |err| {
+                            std.debug.print("writeJsonString span {d} bytes {x:0>2},{x:0>2} at {d}\n", .{ span, first, second, at });
+                            return err;
+                        };
+                    }
+                    {
+                        var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+                        defer state.deinit();
+                        const arena = state.allocator();
+                        const got = try terminalSafeAnswer(arena, input);
+                        var want: std.ArrayList(u8) = .empty;
+                        defer want.deinit(std.testing.allocator);
+                        for (input) |c| {
+                            if ((c >= 0x20 and c < 0x7f) or c == '\n' or c == '\t' or c == '\r') {
+                                try want.append(std.testing.allocator, c);
+                            } else if (c < 0x80) {
+                                try want.appendSlice(std.testing.allocator, &.{ '\\', 'x', hex_digits[c >> 4], hex_digits[c & 0x0f] });
+                            } else {
+                                try want.appendSlice(std.testing.allocator, "\u{fffd}");
+                            }
+                        }
+                        std.testing.expectEqualStrings(want.items, got) catch |err| {
+                            std.debug.print("terminalSafeAnswer span {d} bytes {x:0>2},{x:0>2} at {d}\n", .{ span, first, second, at });
+                            return err;
+                        };
+                    }
+                    {
+                        var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+                        defer state.deinit();
+                        const arena = state.allocator();
+                        const got = terminalSafe(arena, input);
+                        var want: std.ArrayList(u8) = .empty;
+                        defer want.deinit(std.testing.allocator);
+                        for (input) |c| {
+                            try want.append(std.testing.allocator, if (c >= 0x20 and c < 0x7f) c else '.');
+                        }
+                        std.testing.expectEqualStrings(want.items, got) catch |err| {
+                            std.debug.print("terminalSafe span {d} bytes {x:0>2},{x:0>2} at {d}\n", .{ span, first, second, at });
+                            return err;
+                        };
+                    }
+                    {
+                        var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+                        defer state.deinit();
+                        const arena = state.allocator();
+                        const got = safeTextAll(arena, input);
+                        var want: std.ArrayList(u8) = .empty;
+                        defer want.deinit(std.testing.allocator);
+                        for (input) |c| {
+                            if (c >= 0x20 and c < 0x7f) {
+                                try want.append(std.testing.allocator, c);
+                            } else if (c < 0x80) {
+                                try want.appendSlice(std.testing.allocator, &.{ '\\', 'x', hex_digits[c >> 4], hex_digits[c & 0x0f] });
+                            } else {
+                                try want.appendSlice(std.testing.allocator, "\u{fffd}");
+                            }
+                        }
+                        std.testing.expectEqualStrings(want.items, got) catch |err| {
+                            std.debug.print("safeTextAll span {d} bytes {x:0>2},{x:0>2} at {d}\n", .{ span, first, second, at });
+                            return err;
+                        };
+                    }
+                }
+            }
+        }
+    }
+    // A printable `"\n\t\r"` run sharing one word with a control and DEL:
+    // `allPrintable` refuses the word whole, and the caller must let the
+    // control escapes stand while the three controls pass through, rather
+    // than copying the word or dropping the refusals the word test made.
+    {
+        const input = "aaaaaaaa\x00\n\t\r\x7fbbbbbbbb";
+        var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer state.deinit();
+        const arena = state.allocator();
+        const got = try terminalSafeAnswer(arena, input);
+        try std.testing.expectEqualStrings("aaaaaaaa\\x00\n\t\r\\x7fbbbbbbbb", got);
+    }
+}
+
 test "a string that is not UTF-8 still serializes as valid JSON" {
     const cases = [_]struct { name: []const u8, bytes: []const u8 }{
         .{ .name = "lone lead byte", .bytes = "\xff" },
