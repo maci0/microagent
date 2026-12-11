@@ -2576,6 +2576,91 @@ test "the declared and generic parses fold one frame the same way" {
     }
 }
 
+// The seam cases above move fields by spelling a second choice the
+// declared shapes refuse whole and the generic walk never reads past the
+// first choice, so the guards inside the generic walk itself -- a
+// non-object choice, a non-object delta, a non-object tool call, a
+// non-object `function`, non-object usage detail blocks -- are reached in
+// neither form there, and deleting one of them (a `choices` walk that
+// indexes a number, say) passed every pair case while taking the shapes
+// that send a frame down the long way. These frames refuse the declared
+// shapes at the seam itself and are read by the generic walk alone, each
+// pinned to the fields it does and does not move, so a dropped guard
+// fails here instead of in a run whose provider spoke the other spelling.
+test "the generic parse keeps its type guards on frames the declared shapes refuse" {
+    const gpa = std.testing.allocator;
+    const Case = struct {
+        payload: []const u8,
+        content: []const u8 = "",
+        prompt: u64 = 0,
+        completion: u64 = 0,
+        reasoning: u64 = 0,
+        cached: u64 = 0,
+        total: u64 = 0,
+        calls: usize = 0,
+        unparsable: usize = 0,
+    };
+    const cases = [_]Case{
+        // `choices` itself, and entries in it, of the wrong type: nothing
+        // moves, and nothing counts as unparsable -- the frame parsed.
+        .{ .payload = "{\"choices\":\"none\"}" },
+        .{ .payload = "{\"choices\":[5]}" },
+        .{ .payload = "{\"choices\":[null]}" },
+        .{ .payload = "{\"choices\":[{\"delta\":5}]}" },
+        .{ .payload = "{\"choices\":[{\"delta\":null}]}" },
+        .{ .payload = "{\"choices\":[{\"delta\":\"x\",\"finish_reason\":\"stop\"}]}" },
+        // A finish reason beside a refused delta still lands: the
+        // generic walk records it before it looks at the delta.
+        .{ .payload = "{\"choices\":[{\"delta\":5,\"finish_reason\":\"length\"}]}" },
+        // Wrong-typed tool calls and functions are skipped, not fatal:
+        // the valid call beside them still lands whole.
+        .{ .payload = "{\"choices\":[{\"delta\":{\"content\":\"hi\",\"tool_calls\":[5,null,{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}", .content = "hi", .calls = 1 },
+        .{ .payload = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":5}]}}]}", .calls = 1 },
+        .{ .payload = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":null}]}}]}", .calls = 1 },
+        .{ .payload = "{\"choices\":[{\"delta\":{\"tool_calls\":5}}]}" },
+        // Non-object usage detail blocks carry no counter, while the
+        // counters beside them still fold as if the block were absent.
+        .{ .payload = "{\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22,\"completion_tokens_details\":5,\"prompt_tokens_details\":null},\"choices\":\"none\"}", .prompt = 11, .completion = 22, .total = 33 },
+        .{ .payload = "{\"usage\":{\"prompt_tokens\":11,\"completion_tokens_details\":{\"reasoning_tokens\":7},\"prompt_tokens_details\":5},\"choices\":\"none\"}", .prompt = 11, .reasoning = 7, .total = 11 },
+        // A usage block that is not an object folds nothing, beside
+        // content the same frame still lands.
+        .{ .payload = "{\"usage\":5,\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", .content = "hi" },
+    };
+    for (cases) |case| {
+        var sink = FrameSink.init(gpa);
+        defer sink.deinit();
+        try sink.feed(case.payload);
+        try std.testing.expectEqualStrings(case.content, sink.result.content.items);
+        try std.testing.expectEqualStrings(case.content, sink.out_buf.items);
+        try std.testing.expectEqual(case.prompt, sink.result.prompt_tokens);
+        try std.testing.expectEqual(case.completion, sink.result.completion_tokens);
+        try std.testing.expectEqual(case.reasoning, sink.result.reasoning_tokens);
+        try std.testing.expectEqual(case.cached, sink.result.cached_tokens);
+        try std.testing.expectEqual(case.total, sink.result.total_tokens);
+        try std.testing.expectEqual(case.calls, sink.calls.items.len);
+        try std.testing.expectEqual(case.unparsable, sink.unparsable);
+    }
+
+    // The two kept calls above, named: a skipped wrong-typed entry must
+    // not have eaten the id slot or the name beside it, and a
+    // non-object `function` leaves the call carrying only its id.
+    var mixed = FrameSink.init(gpa);
+    defer mixed.deinit();
+    try mixed.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[5,{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}");
+    try std.testing.expectEqual(@as(usize, 1), mixed.calls.items.len);
+    try std.testing.expectEqualStrings("c1", mixed.calls.items[0].id);
+    try std.testing.expectEqualStrings("read", mixed.calls.items[0].name);
+    try std.testing.expectEqualStrings("{}", mixed.calls.items[0].args.items);
+
+    var bare = FrameSink.init(gpa);
+    defer bare.deinit();
+    try bare.feed("{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":5}]}}]}");
+    try std.testing.expectEqual(@as(usize, 1), bare.calls.items.len);
+    try std.testing.expectEqualStrings("c1", bare.calls.items[0].id);
+    try std.testing.expectEqualStrings("", bare.calls.items[0].name);
+    try std.testing.expectEqual(@as(usize, 0), bare.calls.items[0].args.items.len);
+}
+
 // The pair test above compares the fields its cases happen to move. Two
 // fields it never moves are left standing at their defaults on both sinks,
 // so a divergence there — `has_reasoning_content` set only when reasoning
