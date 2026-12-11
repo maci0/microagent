@@ -162,12 +162,17 @@ def load_job(job: Path) -> tuple[dict, list[Path]] | None:
             # pass over it, so a second scan of the same iterator would
             # read an empty job and refuse nothing.
             dirs = [Path(entry.path) for entry in entries if entry.is_dir()]
+        # One is_file pass over the trials: the second partition below is
+        # its complement, so a trial's result.json is statted once per
+        # partition it used to be checked in twice. The sorted order each
+        # reader gets is the same.
+        has_result = [(trial, (trial / "result.json").is_file()) for trial in dirs]
         trials = sorted(
-            (trial for trial in dirs if (trial / "result.json").is_file()),
+            (trial for trial, found in has_result if found),
             key=lambda trial: trial.name,
         )
         unresulted = sorted(
-            (trial for trial in dirs if not (trial / "result.json").is_file()),
+            (trial for trial, found in has_result if not found),
             key=lambda trial: trial.name,
         )
     except OSError:

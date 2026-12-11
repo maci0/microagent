@@ -4774,12 +4774,15 @@ fn runTurn(
     // change to the request. No completion or tools ran on that HTTP 400.
     const asked = Io.Timestamp.now(io, model_clock).nanoseconds;
     var retried_context = false;
-    // The context-retry arm below asks the same question of the same bytes;
-    // msgs does not change between this read and that arm within one turn.
-    // Reused from the windowed gate above when that gate scanned (compaction
-    // elides tool results in place but never removes a tool message, so the
-    // answer stands); scanned here only when no window named one.
-    const has_tool_history = msg_has_tool_history orelse hasToolHistory(msgs.items);
+    // The context-retry arm below is the only reader of whether this
+    // conversation holds a tool message, so scanning for it here would
+    // make every turn pay a full pass over every byte of a growing
+    // conversation for a rejection that almost never comes. Reused from
+    // the windowed gate above when that gate scanned (compaction elides
+    // tool results in place but never removes a tool message, so the
+    // answer stands); scanned inside the retry arm only when no window
+    // named one.
+    const has_tool_history = msg_has_tool_history;
     var billed: chat_mod.ChatResult = .{};
     var result = while (true) {
         const request_prefix = if (request_opts.max_tokens == opts.max_tokens) prefix else try withMaxTokens(arena, prefix, opts.max_tokens, request_opts.max_tokens);
@@ -4788,7 +4791,7 @@ fn runTurn(
                 const before = msgs.items.len;
                 const limit = before -| 1;
                 var floor: usize = 0;
-                if (has_tool_history)
+                if (has_tool_history orelse hasToolHistory(msgs.items))
                     try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, limit, limit - limit / 8);
                 if (msgs.items.len != before or request_opts.max_tokens > 1) {
                     if (msgs.items.len != before) context.prompt_tokens = 0 else request_opts.max_tokens = @max(request_opts.max_tokens / 2, 1);
