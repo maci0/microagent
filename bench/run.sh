@@ -172,9 +172,21 @@ for agent in $agents; do
 		# binary badges identically and its wider lanes would be credited
 		# to the shipped baseline (`build.zig` defaults every `-Dtarget=`
 		# build to baseline) while faulting on a baseline CPU. On x86_64
-		# the baseline emits no YMM/ZMM register, so one in the binary is
-		# a wider level than it ships at -- the same refusal harbor.sh
-		# makes before scoring. `objdump` absent or another arch leaves
+		# the baseline level (SSE2 only) emits no VEX-encoded instruction
+		# at all, so any VEX mnemonic (`vmovaps`, `vzeroupper`, ...) or
+		# BMI/BMI2 mnemonic (`bzhi`, `mulx`, `rorx`, ...) in the binary
+		# is a wider level than it ships at -- the same pattern and refusal
+		# harbor.sh makes before scoring. `%ymm`/`%zmm` alone is not
+		# enough: an AVX build can keep values in `%xmm` with VEX encoding
+		# (128-bit lanes, AVX/FMA/BMI2 features still required to run it),
+		# and a YMM-only scan credited such a build to the baseline it
+		# faults on. Checked against real `-Dcpu=baseline` and
+		# `-Dcpu=haswell` ReleaseSmall disassemblies: the widened pattern
+		# matches nothing in the baseline binary and the VEX mnemonics
+		# throughout the haswell one. Baseline SSE2 mnemonics never start
+		# with `v` (its vector mnemonics are `movaps` &c.), and
+		# `tzcnt`/`lzcnt`/`popcnt` are spelled the same at both levels, so
+		# neither is matched. `objdump` absent or another arch leaves
 		# the mode check to stand alone, as there. A disassembly that
 		# failed to run is not that absence: piped into grep, its failure
 		# read as grep's no-match, so a broken objdump beside a wide
@@ -189,7 +201,7 @@ for agent in $agents; do
 		# the branch, and grep without -q reads the whole stream, so a
 		# match early in a long disassembly cannot SIGPIPE objdump into
 		# a spurious failure beside the match that reads as unscanned;
-		# the recorded status is read first, so a %ymm printed before
+		# the recorded status is read first, so a wide mnemonic printed before
 		# objdump failed reads unscanned, never proven wide.
 		host_arch=$(uname -m 2>/dev/null || echo x86_64)
 		case "$host_arch" in
@@ -200,7 +212,7 @@ for agent in $agents; do
 			microagent_binary=$(command -v microagent)
 			# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
 			# shellcheck disable=SC2312
-			( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$work_root/objdump-rc" ) | grep '%ymm\|%zmm' >/dev/null 2>&1
+			( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$work_root/objdump-rc" ) | grep '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm' >/dev/null 2>&1
 			grep_rc=$?
 			if [ "$grep_rc" -eq 0 ]; then
 				wide=1
@@ -216,12 +228,12 @@ for agent in $agents; do
 			# The scan's own status is held, not tested in the `if` alone:
 			# grep exits 1 on no match and 2 on an error, and only the
 			# first is a clean scan. Testing the grep in the branch read
-			# an error as "no YMM/ZMM found", so a wide binary measured
+			# an error as "no wide instruction found", so a wide binary measured
 			# beside shipped rows on the mode badge alone -- the same
 			# false clean scan the objdump status above was split out to
 			# refuse. An error refuses the same way.
 			if [ "$grep_rc" -gt 1 ]; then
-				printf '%s: grep could not scan %s for YMM/ZMM registers, so its CPU level was not checked and no shipped-level figure is recorded\n' "$0" "$microagent_binary" >&2
+				printf '%s: grep could not scan %s for wide-level instructions, so its CPU level was not checked and no shipped-level figure is recorded\n' "$0" "$microagent_binary" >&2
 				skipped=2
 				continue
 			fi
