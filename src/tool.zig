@@ -8842,6 +8842,26 @@ test "waitBounded answers the same on a threaded io as inline" {
     try std.testing.expectError(error.Timeout, waitBounded(std.testing.io, &spent_inline.child, spent_inline.pgid, net.durationMs(0).toDeadline(std.testing.io)));
 }
 
+test "waitBounded expiry on a threaded io answers the timeout inline does" {
+    // The spent-deadline branch above never forks a task: it returns before
+    // the group exists. A child that outlives a live deadline takes the
+    // other path -- the signalling task claims the race, kills the group,
+    // and only its `timed_out` verdict turns the kill's term into
+    // `error.Timeout`. Nothing compared that answer with the inline spent
+    // answer below an integration test, so a signaller that recorded the
+    // expiry but returned the killed term (or reported the later exit 9
+    // the child would have had) passed the threaded-vs-inline test above
+    // and was visible only as a `bash` call that ran past its timeout.
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    var expired = try ToolChild.spawn(threaded.io(), &.{ "/bin/sh", "-c", "sleep 30; exit 9" }, null);
+    defer expired.reap(threaded.io());
+    try std.testing.expectError(
+        error.Timeout,
+        waitBounded(threaded.io(), &expired.child, expired.pgid, net.durationMs(100).toDeadline(threaded.io())),
+    );
+}
+
 /// The tool result for one `bash` call, through the argument object the model
 /// sends rather than through the struct the tool reads.
 fn bashCall(arena: std.mem.Allocator, command: []const u8, timeout_ms: i64) ![]const u8 {
