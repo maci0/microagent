@@ -47,6 +47,10 @@ def hammer(port: int, requests: int) -> dict[int, int]:
     # body would pass a refusal-only count while the client under profile
     # measured a provider that never streamed anything.
     malformed = 0
+    # A thread that escapes `one()` without counting (a non-`OSError`
+    # transport error, say) must fail the run, not quietly shrink the
+    # counts: each of the `requests` threads is accounted for below.
+    escaped: list[str] = []
 
     # Built before any thread starts, so nothing between a thread starting
     # and its barrier wait can fail and leave the rest waiting forever: a
@@ -108,9 +112,27 @@ def hammer(port: int, requests: int) -> dict[int, int]:
             status = -1
         record(status)
 
-    threads = [threading.Thread(target=one, args=(req,)) for req in requests_list]
+    def guarded(req: urllib.request.Request) -> None:
+        try:
+            one(req)
+        # because: escapes from `one` are recorded here and judged in `check_hammer_accounted`
+        except BaseException as error:  # noqa: BLE001 - recorded, then judged in `hammer`
+            with counts_lock:
+                escaped.append(repr(error))
+
+    threads = [threading.Thread(target=guarded, args=(req,)) for req in requests_list]
     run_threads(threads, start)
+    check_hammer_accounted(counts, escaped, requests)
     return counts
+
+
+def check_hammer_accounted(counts: dict[int, int], escaped: list[str], requests: int) -> None:
+    """Every thread must be counted: none escaped, none quietly shrank the counts."""
+    if escaped:
+        raise AssertionError(f"escaped errors: {escaped}")
+    accounted = sum(count for key, count in counts.items() if key != "malformed")
+    if accounted != requests:
+        raise AssertionError(f"{accounted} answers counted for {requests} requests: {counts}")
 
 
 def run_threads(threads: list[threading.Thread], start: threading.Barrier) -> None:

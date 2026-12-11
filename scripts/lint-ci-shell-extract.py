@@ -40,6 +40,11 @@ except ImportError:
 # expression holding a brace inside a string is not covered.
 GITHUB_EXPR = re.compile(r"\$\{\{(?:'(?:[^']|'')*'|\"(?:\\.|[^\"\\])*\"|[^'\"])*?\}\}")
 
+# A heredoc operator `<<WORD` or `<<-WORD`, the word optionally quoted. The
+# delimiter is what ends the body, so an apostrophe inside the body must not
+# be read as opening a single quote that swallows the rest of the body.
+HEREDOC_OPERATOR = re.compile(r"<<(-)?[ \t]*(?:\\('[^'\n]*'|\"[^\"\n]*\"|[A-Za-z_][A-Za-z0-9_]*)|'([^'\n]*)'|\"([^\"\n]*)\"|([A-Za-z_][A-Za-z0-9_]*))")
+
 
 def substitute_expressions(value: str) -> str:
     """`value` with every `${{ ... }}` expression replaced by its stand-in.
@@ -68,8 +73,48 @@ def substitute_expressions(value: str) -> str:
     out: list[str] = []
     index = start = 0
     in_single = in_double = False
+    # Heredocs queued on the current line (`pending`) become the body at the
+    # next newline; bodies are then taken in order (`active`). A body is
+    # literal text to the shell, so quotes there flip nothing: an apostrophe
+    # in `don't` must not leave every later expression reading as
+    # single-quoted, which wrote a bare `github_expr` where a quoted
+    # expansion belongs (a constant `case` subject, SC2194) and failed a
+    # workflow that had not changed. Actions substitutes expressions in a
+    # body before the shell reads it, quoted delimiter or not, so a body
+    # still takes the plain-word stand-in, as literal text.
+    pending: list[tuple[str, bool]] = []
+    active: list[tuple[str, bool]] = []
+    arith = 0
     while index < len(value):
+        if active and (index == 0 or value[index - 1] == "\n"):
+            delimiter, dash = active[0]
+            end = value.find("\n", index)
+            line = value[index:] if end < 0 else value[index:end]
+            body = line.lstrip("\t") if dash else line
+            if body.rstrip("\r") == delimiter:
+                # The terminator line stays in the pending slice, verbatim.
+                active.pop(0)
+                index = len(value) if end < 0 else end
+                continue
+            # One body line: verbatim except expressions, which take the
+            # plain-word stand-in. Flush the pending slice first so the
+            # replacement lands in order.
+            if start < index:
+                out.append(value[start:index])
+            pos = index
+            for match in GITHUB_EXPR.finditer(value, index, len(value) if end < 0 else end):
+                out.append(value[pos : match.start()])
+                out.append("github_expr")
+                out.append("\\\n" * match.group().count("\n"))
+                pos = match.end()
+            out.append(value[pos:] if end < 0 else value[pos:end])
+            index = start = len(value) if end < 0 else end
+            continue
         if value[index] == "$":
+            if not in_single and value[index : index + 3] == "$((":
+                arith += 1
+                index += 3
+                continue
             match = GITHUB_EXPR.match(value, index)
             if match is not None:
                 if start < index:
@@ -83,6 +128,27 @@ def substitute_expressions(value: str) -> str:
                 index = start = match.end()
                 continue
         char = value[index]
+        if char == ")" and arith and not in_single and value[index : index + 2] == "))":
+            arith -= 1
+            index += 2
+            continue
+        if char == "\n" and not in_single and not in_double and pending:
+            active.extend(pending)
+            pending.clear()
+        if (
+            char == "<"
+            and not in_single
+            and not in_double
+            and not arith
+            and value[index + 1 : index + 2] == "<"
+            and value[index + 2 : index + 3] != "<"
+        ):
+            operator = HEREDOC_OPERATOR.match(value, index)
+            if operator is not None:
+                delimiter = next(group for group in operator.groups()[1:] if group is not None)
+                pending.append((delimiter, operator.group(1) is not None))
+                index = operator.end()
+                continue
         if char == "#" and not in_single and not in_double and (index == 0 or value[index - 1] in " \t\n;|&()"):
             end = value.find("\n", index)
             index = len(value) if end < 0 else end
