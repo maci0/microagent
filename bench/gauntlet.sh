@@ -87,11 +87,15 @@ stop_child() {
 }
 trap 'stop_child; exit 130' INT
 trap 'stop_child; exit 143' TERM
-# Run CMD.. in DIR through `run_limited`, backgrounded so the trap above can
-# interrupt the join, and joined here. The exit status is the child's.
+# Run CMD.. in DIR through `limit.py`, backgrounded so the trap above can
+# interrupt the join, and joined here. The exit status is the child's. The
+# supervisor is exec'd directly rather than through the `run_limited` shell
+# function: backgrounding a function forks a subshell, so `$!` would name
+# that subshell and `stop_child`'s INT would never reach `limit.py`, leaving
+# the review running until its bound fired.
 run_bounded() {
 	_bound_secs=$1; _bound_dir=$2; shift 2
-	run_limited "$_bound_secs" "$_bound_dir" "$@" &
+	python3 "${root:?benchmark checkout root is required}/bench/limit.py" "$_bound_secs" "$_bound_dir" "$@" &
 	child_pid=$!
 	wait "$child_pid"
 	_bound_rc=$?
