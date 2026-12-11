@@ -24,7 +24,15 @@
 #
 # Each row is a test whose body is that path and little else. The baseline row
 # is the same binary with no test selected, and every other row is reported net
-# of it, so what is left is the path rather than process start.
+# of it, so what is left is the path rather than process start. Cycles are
+# counted beside instructions in the same `perf stat` invocation and printed
+# beside them, because an instruction count alone hides the cost of the
+# instructions it counts: a candidate retiring fewer, slower instructions
+# reads as an improvement in the only column, and the band check below would
+# flag it `IMPROVED`. Cycles gate nothing -- they move with load and
+# frequency -- but they make that row visible. Where perf reports no usable
+# cycles count the columns print `-` and the run says they decide nothing,
+# rather than refusing a verdict instructions can still give.
 #
 # The level measured here is the level that ships. Release builds in the
 # Makefile name only `-Dtarget=` triples (x86_64/aarch64 linux-musl, macos)
@@ -48,6 +56,23 @@
 # Linux only, unlike the other bench scripts: the counter it reports is read
 # from `perf stat`, and macOS has no equivalent that counts instructions.
 set -u
+
+# Only the documented spellings may gate: an unknown argument (`--chek`,
+# `--check` with a typo after it) fell through every `--check` comparison
+# below and printed the table with exit 0, so a gate invoked under a name
+# nobody checked read as a pass over rows it never compared. Refused like
+# the other broken measurements: the same exit 2, before any row is built.
+case "${1:-}" in
+'' | --check) ;;
+*)
+	printf 'bench/instructions.sh: unknown argument %s (want no argument, or --check)\n' "$1" >&2
+	exit 2
+	;;
+esac
+if [ "$#" -gt 1 ]; then
+	printf 'bench/instructions.sh: unexpected extra argument %s (want no argument, or --check)\n' "$2" >&2
+	exit 2
+fi
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
@@ -188,9 +213,12 @@ measure() {
 	warm_low=
 	warm_high=
 	samples="$work/samples"
+	cycle_samples="$work/cycle-samples"
+	cycles_ok=1
 	: >"$samples"
+	: >"$cycle_samples"
 	while [ "$i" -lt "$runs" ]; do
-		if ! perf stat -e instructions "$bin" </dev/null >"$work/perf.log" 2>&1; then
+		if ! perf stat -e instructions,cycles "$bin" </dev/null >"$work/perf.log" 2>&1; then
 			printf 'bench/instructions.sh: perf failed for filter %s\n' "$filter" >&2
 			sed -n '1,20p' "$work/perf.log" >&2
 			return 3
@@ -266,7 +294,31 @@ measure() {
 				return 3
 			fi
 		fi
+		# Cycles beside instructions, same invocation: a scaled or absent
+		# cycles count prints `-` below and decides nothing (see the header).
+		cycles_counted=$(awk '
+			{
+				for (i = 1; i < NF; i++) {
+					if ($i !~ /^[0-9,]+$/ || $(i + 1) !~ /^cycles/) continue
+					cc = $i; gsub(/,/, "", cc); ce = ""
+					for (j = i + 2; j <= NF; j++) if ($j ~ /^[0-9]+([.][0-9]+)?%$/) ce = $j
+					print cc "|" ce; exit
+				}
+			}' "$work/perf.log")
+		cycle_sample=${cycles_counted%%|*}
+		cycle_enabled=${cycles_counted#*|}
+		case "$cycle_sample" in
+		'' | *[!0-9]*) cycles_ok=0; cycle_sample= ;;
+		esac
+		if [ -n "$cycle_enabled" ] && [ -n "$cycle_sample" ]; then
+			cn=${cycle_enabled%\%}; ci=${cn%%.*}; cf=0
+			case "$cn" in *.*) cf=${cn#*.} ;; esac
+			ct=${cf%"${cf#?}"}; case "$ct" in '' | *[!0-9]*) ct=0 ;; esac
+			[ -n "$ci" ] || ci=0
+			if ! { [ "$ci" -gt 99 ] || { [ "$ci" -eq 99 ] && [ "$ct" -ge 9 ]; }; } 2>/dev/null; then cycles_ok=0; cycle_sample=; fi
+		fi
 		printf '%s\n' "$sample" >>"$samples"
+		[ -n "$cycle_sample" ] && printf '%s\n' "$cycle_sample" >>"$cycle_samples"
 		# Tracked in run order, before the sort below: the first sample is the
 		# one that pays for the page faults on a binary that was just written
 		# (see the median below), so it is the warm samples after it that say
@@ -301,16 +353,24 @@ measure() {
 		if (NR % 2) print v[(NR + 1) / 2]
 		else print int(v[NR / 2] + (v[NR / 2 + 1] - v[NR / 2]) / 2)
 	}' "$samples")
-	printf '%s %s\n' "$median" "$warm_spread"
+	cycle_median=-
+	if [ "$cycles_ok" -eq 1 ] && [ -s "$cycle_samples" ] && [ "$(wc -l <"$cycle_samples")" -eq "$runs" ]; then
+		sort -n -o "$cycle_samples" "$cycle_samples"
+		cycle_median=$(awk '{ v[NR] = $1 } END { if (NR % 2) print v[(NR + 1) / 2]; else print int(v[NR / 2] + (v[NR / 2 + 1] - v[NR / 2]) / 2) }' "$cycle_samples")
+	fi
+	printf '%s %s %s\n' "$median" "$warm_spread" "$cycle_median"
 }
 
 # The baseline is meant to select no test: it is the same binary with nothing
 # run, which is what every other row is measured net of.
 baseline_row=$(measure zzzz_no_such_test baseline) || exit 2
 baseline=${baseline_row%% *}
-printf '%-36s %14s %14s\n' 'path (mcpu=baseline)' instructions instr_per_unit
-printf '%s\n' "--------------------------------------------------------------------------"
-printf '%-36s %14s %14s\n' baseline "$baseline" -
+baseline_cycles=${baseline_row##* }
+case "$baseline_cycles" in '' | *[!0-9]*) baseline_cycles=- ;; esac
+printf '%-36s %14s %14s %14s %14s\n' 'path (mcpu=baseline)' instructions instr_per_unit cycles cycles_per_unit
+printf '%s\n' "--------------------------------------------------------------------------------------------"
+printf '%-36s %14s %14s %14s %14s\n' baseline "$baseline" - "$baseline_cycles" -
+if [ "$baseline_cycles" = - ]; then printf '%s\n' "bench/instructions.sh: note: no usable cycles count beside instructions; cycles columns print - and decide nothing" >&2; fi
 
 # Every row this run measured, so the baseline can be checked the other way
 # round as well: a path recorded there that no row here measures is a guard
@@ -334,7 +394,7 @@ while IFS='|' read -r name filter units; do
 	[ -n "$name" ] || continue
 	value_row=$(measure "$filter") || exit 2
 	value=${value_row%% *}
-	spread=${value_row#* }
+	rest=${value_row#* }; spread=${rest%% *}; cycles=${rest##* }
 	# A row that retires fewer instructions than the binary that ran no test at
 	# all has measured less than process start, so the difference is noise
 	# rather than a count of work, and the column has no number to print for
@@ -347,6 +407,7 @@ while IFS='|' read -r name filter units; do
 	else
 		per=-
 	fi
+	if [ "$cycles" != - ] && [ "$baseline_cycles" != - ] && [ "$cycles" -ge "$baseline_cycles" ]; then cycles_per=$(((cycles - baseline_cycles) / units)); else cycles_per=-; fi
 	# The noise floor, measured rather than assumed: the spread of this row's
 	# own repeats, in the same per-unit figure as the band. When the machine
 	# moves a row by as much as the band allows, the median says nothing about
@@ -366,7 +427,7 @@ while IFS='|' read -r name filter units; do
 			exit 2
 		fi
 	fi
-	printf '%-36s %14s %14s\n' "$name" "$value" "$per"
+	printf '%-36s %14s %14s %14s %14s\n' "$name" "$value" "$per" "$cycles" "$cycles_per"
 	printf '%s\n' "$name" >>"$work/measured"
 
 	if [ "${1:-}" = --check ]; then
