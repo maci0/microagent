@@ -491,7 +491,7 @@ fn spellJsonString(arena: std.mem.Allocator, text: []const u8) []const u8 {
     // plain ASCII (the ordinary cwd/model) never grows, and toOwnedSlice
     // hands the buffer over instead of dupe-copying it and freeing the
     // original -- the old pair copied every spelling twice.
-    var aw = std.Io.Writer.Allocating.initCapacity(arena, text.len + 2) catch std.Io.Writer.Allocating.init(arena);
+    var aw = std.Io.Writer.Allocating.initCapacity(arena, text.len +| 2) catch std.Io.Writer.Allocating.init(arena);
     errdefer aw.deinit();
     chat.writeJsonString(&aw.writer, text) catch return "\"\"";
     return aw.toOwnedSlice() catch return "\"\"";
@@ -1431,8 +1431,8 @@ fn sessionRecordInto(
     var tool_bytes: usize = 0;
     for (record.tool_calls) |call| tool_bytes +|= @min(call.name.len, @as(usize, 40)) +| 48;
     scratch.clearRetainingCapacity();
-    try scratch.ensureTotalCapacity(allocator, session_record_scaffolding_bytes +
-        cwd_json.len + model_json.len + record.failure.len + streamStringBytes(record.response) + tool_bytes);
+    try scratch.ensureTotalCapacity(allocator, session_record_scaffolding_bytes +|
+        cwd_json.len +| model_json.len +| record.failure.len +| streamStringBytes(record.response) +| tool_bytes);
     var jb = chat.JsonBuf{ .allocating = std.Io.Writer.Allocating.fromArrayList(allocator, scratch) };
     defer scratch.* = jb.allocating.toArrayList();
     const w = jb.writer();
@@ -1547,7 +1547,7 @@ fn toolNameShownPrefix(name: []const u8) ?[]const u8 {
 /// for a turn that never got one.
 fn streamStringBytes(result: ?*const chat.ChatResult) usize {
     const r = result orelse return 0;
-    return r.finish_reason.len + r.served_model.len + r.fingerprint.len + r.stream_error.len;
+    return r.finish_reason.len +| r.served_model.len +| r.fingerprint.len +| r.stream_error.len;
 }
 
 test "the session directory is the variable, trimmed, and empty means off" {

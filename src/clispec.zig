@@ -292,7 +292,7 @@ pub fn setupJson(arena: std.mem.Allocator, changed: bool, path: []const u8, pret
     const body: Body = .{ .changed_bit = changed, .path_text = path };
     // Reserved once from the path length: the ladder this writer otherwise
     // walks doubles a few-hundred-byte line a handful of times per call.
-    var aw = std.Io.Writer.Allocating.initCapacity(arena, path.len + 64) catch std.Io.Writer.Allocating.init(arena);
+    var aw = std.Io.Writer.Allocating.initCapacity(arena, path.len +| 64) catch std.Io.Writer.Allocating.init(arena);
     var doc: Doc = .{ .w = &aw.writer, .pretty = pretty };
     try Body.body(&body, &doc);
     return aw.written();
@@ -334,7 +334,7 @@ fn updateStatusJson(arena: std.mem.Allocator, status: UpdateStatus, pretty: bool
         }
     };
     const body: Body = .{ .held = status };
-    var aw = std.Io.Writer.Allocating.initCapacity(arena, status.tag.len + status.page.len + status.running.len + status.relation.len + (status.path orelse @as([]const u8, "")).len + 128) catch std.Io.Writer.Allocating.init(arena);
+    var aw = std.Io.Writer.Allocating.initCapacity(arena, status.tag.len +| status.page.len +| status.running.len +| status.relation.len +| (status.path orelse @as([]const u8, "")).len +| 128) catch std.Io.Writer.Allocating.init(arena);
     var doc: Doc = .{ .w = &aw.writer, .pretty = pretty };
     try Body.body(&body, &doc);
     return aw.written();
