@@ -1,4 +1,5 @@
 #!/bin/sh
+set -e
 # The test file lives beside the code under repair, so a weakened or deleted
 # test would pass a wc.py that never learned --unique. Carry the pristine
 # test here and refuse any other: the verdict must come from the cases
@@ -22,9 +23,13 @@ rm -f test_wc.py
 cat > test_wc.py <<'PY'
 import subprocess
 
+ran = 0
+
 def run(args, text):
+    global ran
     out = subprocess.run(["python3", "wc.py", *args], input=text, capture_output=True, text=True)
     assert out.returncode == 0, out
+    ran += 1
     return out.stdout.strip()
 
 assert run([], "a b a") == "3"
@@ -33,6 +38,11 @@ assert run(["--unique"], "a b c") == "3"
 assert run(["--unique"], "a a a") == "1"
 assert run([], "") == "0"
 assert run(["--unique"], "") == "0"
+# An empty or truncated case list must refuse, not pass: with no count
+# check a write the shell truncated but reported success on runs zero
+# cases and still prints ok. `set -e` above refuses a write that
+# reports failure; this refuses one that reports nothing.
+assert ran == 6, f"ran {ran} of 6 cases"
 print("ok")
 PY
 exec python3 test_wc.py

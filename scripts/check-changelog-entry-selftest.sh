@@ -201,12 +201,16 @@ fi
 # (nonzero, naming the unreadable tree), never exit 0 in silence. chmod is
 # skipped where the OS ignores it for root, which is not this selftest to
 # hear about: there the copy stays readable and the case is a no-op pass.
+# Named rather than silent, so a green run on such a host does not read as
+# case 10 exercised: it decided nothing here, and says so on the same
+# lines the pass is read from.
 mkdir -p "$work/tree/src" "$work/tree/scripts"
 printf 'const x = 1;\n' >"$work/tree/src/main.zig"
 printf '# Changelog\n\n## [Unreleased]\n' >"$work/tree/CHANGELOG.md"
 cp "$gate" "$work/tree/scripts/check-changelog-entry.sh"
 chmod 000 "$work/tree" 2>/dev/null || true
 if [ -r "$work/tree/src/main.zig" ]; then
+	echo "check-changelog-entry-selftest: case 10 is skipped on this host (chmod 000 leaves the copy readable, as it does for root): it decides nothing here" >&2
 	chmod 755 "$work/tree" "$work/tree/src" "$work/tree/scripts" 2>/dev/null || true
 	rm -rf "$work/tree" || fail "the scratch tree could not be removed after case 10"
 else
