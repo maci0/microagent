@@ -3731,6 +3731,7 @@ fn waitBounded(
 
         fn signalAtDeadline(self: *@This()) void {
             var expired = true;
+            var poll_err_local: ?anyerror = null;
             while (!self.settled.load(.acquire)) {
                 const left = self.deadline.toDurationFromNow(self.io) orelse return;
                 if (left.raw.nanoseconds <= 0) break;
@@ -3755,7 +3756,7 @@ fn waitBounded(
                 // was killed with time left on the clock.
                 slice.sleep(self.io) catch |err| {
                     expired = false;
-                    self.poll_err = err;
+                    poll_err_local = err;
                     break;
                 };
             }
@@ -3767,6 +3768,11 @@ fn waitBounded(
             // closed its pipes may have backgrounded the work it was asked
             // to do, and that work is what the timeout was for.
             if (self.settled.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
+            // A poll error is published only by the task that won the claim,
+            // after the claim: publishing it before the claim let a signaller
+            // that lost the race to the child's own exit still replace a
+            // clean exit with a sleep error it never acted on.
+            if (poll_err_local) |err| self.poll_err = err;
             if (expired) self.timed_out.store(true, .release);
             signalGroup(self.pgid);
         }
