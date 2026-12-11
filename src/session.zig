@@ -986,7 +986,11 @@ pub const Record = struct {
 
 fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) void {
     const s = session.* orelse return;
-    session.*.?.turn += 1;
+    // Saturating, like the usage adds in `chat.Usage.add`: a bare `+= 1`
+    // traps a checked build at `maxInt(u64)` and wraps to turn 0 in a
+    // release build, reusing the first turn's join key. Saturation keeps
+    // the last turn's number for every later record instead.
+    session.*.?.turn +|= 1;
     const turn = session.*.?.turn;
     // `shown_dir` is `s.dir` escaped once at open, for the reason
     // `createSessionLog` gives: a hostile directory reaches a terminal as

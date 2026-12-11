@@ -211,6 +211,13 @@ def extract(directory: Path, prelude: str, head: int, filenames: list[str]) -> N
 def main() -> None:
     if len(sys.argv) < 4:
         sys.exit("usage: lint-ci-shell-extract.py <directory> <prelude> <head> [yaml ...]")
+    # Only the shell's own decimal spelling is a whole number here: `int()`
+    # also reads a padded, signed or grouped spelling (` 5`, `+5`, `1_0`) as
+    # a number, so a head that moved spellings upstream would shift every
+    # manifest line by a count nobody wrote. The caller passes
+    # `$((prelude_lines + 2))`, plain decimal digits, so refuse the rest.
+    if not sys.argv[3].isascii() or not sys.argv[3].isdigit():
+        sys.exit(f"lint-ci-shell-extract.py: head must be a whole number, got {sys.argv[3]!r}")
     try:
         head = int(sys.argv[3])
     except ValueError:
