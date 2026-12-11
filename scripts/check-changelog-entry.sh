@@ -73,6 +73,10 @@ $untracked"
 fi
 
 if [ -z "$changed" ]; then
+	# Named rather than silent: an empty diff is also what a base read wrong
+	# looks like, and a gate line that says what was skipped and why is the
+	# only sign in the log that the question was asked at all.
+	echo "check-changelog-entry: no file a release note describes differs from $base, so no [Unreleased] entry is owed"
 	exit 0
 fi
 
@@ -102,6 +106,10 @@ entry="$(awk '
 	/^## / { inside = 0 }
 	inside && /^- / { print "entry"; exit }
 ' CHANGELOG.md)"
+
+if [ -n "$entry" ]; then
+	echo "check-changelog-entry: the changed files carry an [Unreleased] entry"
+fi
 
 if [ -z "$entry" ]; then
 	echo "this tree changes files a release note describes, and CHANGELOG.md has no entry under [Unreleased]:" >&2

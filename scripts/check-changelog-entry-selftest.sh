@@ -70,11 +70,14 @@ run() {
 	out="$(sh "$work/scripts/check-changelog-entry.sh" 2>&1)" || status=$?
 }
 
-# 1. a checkout of the base changes nothing, so it passes with no entry.
+# 1. a checkout of the base changes nothing, so it passes with no entry, and
+# says so: a silent pass is indistinguishable from a base read wrong.
 run
-if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+if [ "$status" -ne 0 ]; then
 	fail "a tree that matches its base was refused (status $status): $out"
 fi
+printf '%s' "$out" | grep -q 'no file a release note describes differs' ||
+	fail "a tree that matches its base passed without naming what it skipped: $out"
 
 # 2. a source change with no entry is the case the gate exists for.
 printf 'const x = 2;\n' >"$work/src/main.zig"
@@ -87,20 +90,24 @@ printf '%s' "$out" | grep -q 'no entry under \[Unreleased\]' ||
 printf '%s' "$out" | grep -q 'src/main.zig' ||
 	fail "the refusal did not name the file that changed: $out"
 
-# 3. the same change with an entry passes.
+# 3. the same change with an entry passes, and names the entry it read.
 printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n- the value\n\n## [0.1.0]\n\n- the first\n' >"$work/CHANGELOG.md"
 run
-if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+if [ "$status" -ne 0 ]; then
 	fail "a source change that has an entry was refused (status $status): $out"
 fi
+printf '%s' "$out" | grep -q 'carry an \[Unreleased\] entry' ||
+	fail "a source change that has an entry passed without naming it: $out"
 
 # 4. prose alone is not a change a release note describes.
 git -C "$work" checkout -q -- src CHANGELOG.md
 printf 'the notes\n' >"$work/README.md"
 run
-if [ "$status" -ne 0 ] || [ -n "$out" ]; then
+if [ "$status" -ne 0 ]; then
 	fail "a change to prose alone was refused (status $status): $out"
 fi
+printf '%s' "$out" | grep -q 'no file a release note describes differs' ||
+	fail "a prose-only change passed without naming what it skipped: $out"
 
 # 5. the config template is a build input: build.zig embeds it into the binary
 # and the first run writes it out, so an edit to it reaches a consumer.

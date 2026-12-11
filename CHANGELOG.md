@@ -14,14 +14,6 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
-### Fixed
-
-- Sync the results file after `record_run_row` appends or repairs a row, and
-  its directory when the call created the file, so a row reported as recorded
-  survives a power loss; the Harbor adapter's `write_atomic` now syncs its
-  staging file before the rename and its directory after it, the order the
-  binary's own atomic writer uses.
-
 ### Added
 
 - `make lintenv` builds the pinned linter venv in gitignored `.scratch/lintenv`
@@ -62,10 +54,18 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- Sync the results file after `record_run_row` appends or repairs a row, and
+  its directory when the call created the file, so a row reported as recorded
+  survives a power loss; the Harbor adapter's `write_atomic` now syncs its
+  staging file before the rename and its directory after it, the order the
+  binary's own atomic writer uses.
 - The test run steps now depend on the directory `src/` and name every
   `src/*.zig` file present at graph time, so adding a module no listed file
   changed re-runs the import-graph test instead of reusing a cached pass
   that never read the new file.
+- `check-changelog-entry` now names the skip or the entry it read on every
+  pass, so a green gate line shows the question was asked rather than an
+  empty diff being mistaken for one.
 
 ## [0.41.0] - 2026-12-09
 
