@@ -176,8 +176,16 @@ pub fn isPathWritable(io: Io, arena: std.mem.Allocator, path: []const u8, writab
     if (writable_roots.len == 0) return true;
     if (std.mem.trim(u8, path, " \t\r\n").len == 0) return false;
     const absolute = if (std.fs.path.isAbsolute(path)) path else blk: {
-        const here = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch return false;
-        break :blk std.fs.path.join(arena, &.{ here, path }) catch return false;
+        // A stack buffer instead of `realPathFileAlloc`: the same realpath
+        // walk, without an arena allocation for bytes that are read once
+        // by `resolveEveryComponent` and discarded. `join` still
+        // allocates its result on the arena, which the walk needs to
+        // outlive the call. This is the pattern `credentialPath` in
+        // `tool.zig` spelled for the same per-tool-call check, missing
+        // here: every relative write paid the walk plus a copy.
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch return false;
+        break :blk std.fs.path.join(arena, &.{ cwd_buf[0..cwd_len], path }) catch return false;
     };
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
