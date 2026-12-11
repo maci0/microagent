@@ -156,10 +156,26 @@ for agent in $agents; do
 			# silence -- the empty scan bench/gauntlet.sh refuses.
 			level_unscanned=0
 			wide=0
+			# Bound through run_bounded, like every other long child here: a
+			# foreground pipeline is waited on directly, so the INT/TERM trap
+			# above is deferred behind the whole disassembly (measured: a
+			# TERM took 24.5s to stop a scan that would have run for its
+			# own length, and a hung objdump held the run open with no
+			# deadline at all) and the trap's stop_child never reaches it.
+			# A bounded join is interrupted by the trap instead, which
+			# forwards the signal to the supervisor. grep's own output is
+			# discarded, so only its exit status -- recovered from the
+			# supervisor's below -- decides. The 30s bound is far past a
+			# scan of the shipped binary; past it the supervisor's 124
+			# reads below as a scan that could not run.
 			# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
 			# shellcheck disable=SC2312
-			( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$work/objdump-rc" ) | grep '%ymm\|%zmm' >/dev/null 2>&1
-			grep_rc=$?
+			run_bounded 30 "$work" sh -c '( "$1" -d "$2" 2>/dev/null; echo "$?" >"$3" ) | grep "%ymm\|%zmm" >/dev/null 2>&1; echo "$?" >"$4"' sh objdump "$microagent_binary" "$work/objdump-rc" "$work/grep-rc"
+			scan_rc=$?
+			grep_rc=2
+			if [ "$scan_rc" -ne 124 ]; then
+				IFS= read -r grep_rc <"$work/grep-rc" 2>/dev/null || grep_rc=${grep_rc:-2}
+			fi
 			if [ "$grep_rc" -eq 0 ]; then
 				wide=1
 			elif [ "$grep_rc" -gt 1 ]; then

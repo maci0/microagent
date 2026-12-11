@@ -395,6 +395,69 @@ def check_overhead_version_signal() -> None:
                 process.wait()
 
 
+def check_overhead_scan_signal() -> None:
+    """A TERM during the objdump CPU-level scan stops the scan at once.
+
+    The scan ran as a foreground `objdump | grep` pipeline: the parent
+    shell waits on a pipeline directly, so the trap is deferred behind
+    the whole disassembly (24.5s against a 25s fake objdump here), the
+    trap's `stop_child` never reached the scan, and no bound existed
+    for a hung objdump at all. Bounded through `run_bounded` like the
+    other probes, the trap interrupts the join, forwards TERM to the
+    supervisor, and the scan is gone in about a second.
+    """
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        commands = directory / "bin"
+        commands.mkdir()
+        pid_file = directory / "child-pid"
+        executable(
+            commands / "microagent",
+            "import sys\n"
+            "if '--version' in sys.argv: print('microagent 0.0.0 (ReleaseSmall)')\n"
+            "else: print('pong')\n",
+        )
+        executable(
+            commands / "objdump",
+            "import os,time\n"
+            f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+            "time.sleep(25)\n"
+            "print(' 123: movdqa %xmm0, %xmm1')\n",
+        )
+        env = dict(
+            os.environ,
+            PATH=f"{commands}{os.pathsep}{os.environ['PATH']}",
+            BENCH_WORK=str(directory / "work"),
+        )
+        # because: the real overhead script over a synthetic hanging scan
+        process = subprocess.Popen(  # noqa: S603
+            ["/bin/sh", str(ROOT / "bench/overhead.sh"), "microagent"],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not pid_file.exists():
+                expect(time.monotonic() < deadline, "overhead never started its objdump scan")
+                expect(process.poll() is None, "overhead exited before its objdump scan")
+                time.sleep(0.02)
+            sent = time.monotonic()
+            process.send_signal(15)  # SIGTERM, to the waiting shell only
+            _, errors = process.communicate(timeout=15)
+            expect(process.returncode == 143, (process.returncode, errors))
+            took = time.monotonic() - sent
+            expect(took < 10, f"TERM took {took:.1f}s to stop the scan: {errors}")
+            child = pid_file.read_text().strip()
+            expect(not child or not Path(f"/proc/{child}").exists(), f"the objdump child {child} survived the TERM")
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
 def check_bench_mode_refused() -> None:
     """bench/run.sh refuses a non-ReleaseSmall microagent, as overhead/gauntlet do.
 
@@ -1000,6 +1063,7 @@ def check() -> None:
         expect(result.returncode == 1 and "fail(7)" in result.stdout, result)
 
         check_overhead_version_signal()
+        check_overhead_scan_signal()
         check_instructions(directory, env)
 
         record, ceilings = check_harbor_main(directory, commands, env)
