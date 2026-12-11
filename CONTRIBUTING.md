@@ -49,11 +49,11 @@ names the floor, read from `ruff.toml`'s `target-version`. `make preflight`
 reports missing tools and installation commands. It also notes missing `rg` and
 `ast-grep`: tests using them skip rather than fail, so install both to cover those paths.
 
-Install the pinned Python tools with:
+Install the pinned Python tools with `make lintenv` (needs `uv`, at the
+version `make required-uv-version` names):
 
 ```sh
-uv venv .scratch/lintenv --python 3.12
-uv pip install --python .scratch/lintenv/bin/python --require-hashes -r lint-requirements.txt
+make lintenv
 export PATH="$PWD/.scratch/lintenv/bin:$PATH"
 ```
 

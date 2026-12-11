@@ -17,7 +17,7 @@ export TZ := UTC
 
 .PHONY: test-cli
 
-.PHONY: default help preflight version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight lintenv version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -161,9 +161,9 @@ preflight:
 	    shellcheck) \
 	      echo "$$tool is not on PATH: a system package, 'apt-get install -y shellcheck', or 'brew install shellcheck'" >&2 ;; \
 	    ruff) \
-	      echo "$$tool is not on PATH: 'uv tool install ruff@$(RUFF_VERSION)'" >&2 ;; \
+	      echo "$$tool is not on PATH: 'make lintenv' builds the pinned venv, then export PATH=\"\$$PWD/.scratch/lintenv/bin:\$$PATH\"" >&2 ;; \
 	    yamllint) \
-	      echo "$$tool is not on PATH: 'uv tool install yamllint==$(YAMLLINT_VERSION)'" >&2 ;; \
+	      echo "$$tool is not on PATH: 'make lintenv' builds the pinned venv, then export PATH=\"\$$PWD/.scratch/lintenv/bin:\$$PATH\"" >&2 ;; \
 	    git) \
 	      echo "$$tool is not on PATH: every linter's file list is read from it with 'git ls-files', so a clone without it lints nothing" >&2 ;; \
 	    python3) \
@@ -173,7 +173,7 @@ preflight:
 	  esac; \
 	done; \
 	if command -v python3 >/dev/null 2>&1 && ! python3 -c 'import yaml' >/dev/null 2>&1; then \
-	  echo "python3 cannot import PyYAML: install lint-requirements.txt into a venv on PATH (see CONTRIBUTING.md)" >&2; \
+	  echo "python3 cannot import PyYAML: 'make lintenv' builds the pinned venv, then export PATH=\"\$$PWD/.scratch/lintenv/bin:\$$PATH\" (see CONTRIBUTING.md)" >&2; \
 	  bad=1; \
 	fi; \
 	for tool in $(PREFLIGHT_SKIPPED_TOOLS); do \
@@ -186,6 +186,25 @@ preflight:
 	  esac; \
 	done; \
 	test "$$bad" -eq 0
+
+# The pinned linter venv `make check` needs, at the path CONTRIBUTING.md names.
+# CI builds the same venv in setup-linters; this is the local spelling of that
+# step, so a fresh clone reaches a green `make check` with two commands
+# (`make lintenv`, then the export line it prints) instead of hand-running the
+# three from CONTRIBUTING. The venv goes in gitignored .scratch/, never a
+# global `uv tool install`, which would put a second, unpinned-by-hash ruff
+# and yamllint on PATH ahead of the gate's versions. Needs uv itself; when it
+# is missing the remedy names the pinned version CI installs. The Python floor
+# is PYTHON_FLOOR's source (ruff.toml's target-version), not a second literal:
+# lint-versions holds that line and the venv floor to the same value.
+LINTENV := .scratch/lintenv
+lintenv:
+	@command -v uv >/dev/null 2>&1 || { \
+	  echo "uv is not on PATH: 'make lintenv' needs it to build $(LINTENV); install uv $(UV_VERSION) (the version required-uv-version names and CI installs), e.g. 'curl -LsSf https://astral.sh/uv/$(UV_VERSION)/install.sh | sh'" >&2; \
+	  exit 1; }
+	uv venv $(LINTENV) --python $(PYTHON_FLOOR) --clear --allow-existing
+	uv pip install --python $(LINTENV)/bin/python --require-hashes -r lint-requirements.txt
+	@printf '%s\n' "lintenv ready: export PATH=\"\$$PWD/$(LINTENV)/bin:\$$PATH\"  # then 'make check'"
 
 # `make check` is what CI runs; run it before pushing.
 help:
@@ -200,6 +219,7 @@ help:
 	  'watch [FILTER=...]    the same tests again on every source change, until Ctrl-C' \
 	  'test-sanitize         optimized tests with Zig runtime safety checks' \
 	  'preflight             name every tool check and lint need that is not on PATH, and every one whose absence skips tests' \
+	  'lintenv               build the pinned linter venv in .scratch/lintenv (then export its bin on PATH)' \
 	  'fmt                   rewrite every tracked .zig, .zon and .py file in format style' \
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
 	  'fmt-check             zig fmt --check over the tracked .zig and .zon files, without rewriting; the .py format check is lint-python' \

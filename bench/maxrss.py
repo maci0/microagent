@@ -32,6 +32,7 @@ import os
 import shutil
 import signal
 import sys
+import threading
 import time
 from contextlib import suppress
 from functools import cache
@@ -195,8 +196,6 @@ def peak_rss_kb(argv: list[str]) -> int:
     # Handlers install only on the main thread, the one place signal.signal
     # works; a caller measuring from a worker thread keeps the plain path and
     # its own signal handling, as it had before.
-    import threading
-
     previous: dict[int, object] = {}
     try:
         # Inside the try, not before it: a signal arriving between the two

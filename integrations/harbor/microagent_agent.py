@@ -644,7 +644,7 @@ def last_usage(stdout: str) -> dict[str, int]:
     while end > 0:
         start = stdout.rfind("\n", 0, end)
         raw = stdout[start + 1 : end] if start >= 0 else stdout[:end]
-        end = start if start >= 0 else 0
+        end = max(start, 0)
         line = raw.strip()
         if line.startswith('{"type":"usage"'):
             try:

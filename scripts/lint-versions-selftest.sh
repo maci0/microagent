@@ -147,7 +147,11 @@ expect() {
   # the tree as it stood, lint-versions accepts it, and the case below would
   # report the gate passing a tree it should refuse when in fact nothing was
   # asked. The file has to differ from its backup before the verdict is read.
-  if cmp -s "$(backup_of "$file")" "$file"; then
+  # Asked outside the `if` so `set -e` is not suspended for the function call
+  # inside the command substitution, which is what left backup_of's failure
+  # unreadable as anything but a comparison that matched.
+  backup_path="$(backup_of "$file")"
+  if cmp -s "$backup_path" "$file"; then
     echo "$label: $file was not changed by its perturbation, so nothing was asked of the gate" >&2
     bad=1
     restore

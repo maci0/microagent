@@ -127,8 +127,6 @@ for file in "$@"; do
   # qualified citations were read as bare ones and never checked at all, which
   # is how a control came to cite a line a hundred lines above its own body.
   status=0
-  # because: the backticks are literal Markdown code spans, not command substitution
-  # shellcheck disable=SC2016
   # A wrapped pair is read by flattening the line breaks first. Without that the
   # adjacency the pattern asks for was never met by a citation in a long table row
   # that breaks between `sym`, and the path naming its line: ten of the threat
@@ -144,6 +142,8 @@ for file in "$@"; do
     printf '%s: cannot be read, so its citations cannot be checked\n' "$file" >&2
     exit 1
   }
+  # because: the backticks are literal Markdown code spans, not command substitution
+  # shellcheck disable=SC2016
   { tr '\n' ' ' < "$file" || true; } |
     grep -oE '`[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*`, `src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`|`src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`' \
     > "$tmp.refs" || status=$?
