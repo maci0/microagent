@@ -350,15 +350,9 @@ pub fn parseMode(value: []const u8) ?[]const u8 {
     return null;
 }
 
-/// `mode` is the session's current mode.
-pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
-    try writeModesJson(&aw.writer, mode);
-    return aw.toOwnedSlice();
-}
-
-fn writeModesJson(w: *std.Io.Writer, mode: []const u8) !void {
+/// The `modes` a session advertises; `mode` is its current mode, and a mode
+/// outside `parseMode`'s list falls back to `auto`.
+pub fn writeModesJson(w: *std.Io.Writer, mode: []const u8) !void {
     const current = parseMode(mode) orelse "auto";
     try w.writeAll("{\"currentModeId\":\"");
     try w.writeAll(current);
@@ -373,14 +367,7 @@ fn writeModesJson(w: *std.Io.Writer, mode: []const u8) !void {
 /// `models` is every id the session may switch to, empty for `model` alone.
 /// `mode` is that session's current mode, so a client that set it and then
 /// reads `configOptions` sees the value it set rather than the default.
-pub fn configOptionsJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
-    try writeConfigOptionsJson(&aw.writer, model, models, mode);
-    return aw.toOwnedSlice();
-}
-
-fn writeConfigOptionsJson(w: *std.Io.Writer, model: []const u8, models: []const []const u8, mode: []const u8) !void {
+pub fn writeConfigOptionsJson(w: *std.Io.Writer, model: []const u8, models: []const []const u8, mode: []const u8) !void {
     const current = parseMode(mode) orelse "auto";
     // `auto` and `code` are the modes `session/set_mode` accepts. Omitting
     // either leaves a client that reads only `configOptions` disagreeing
@@ -403,10 +390,6 @@ fn writeConfigOptionsJson(w: *std.Io.Writer, model: []const u8, models: []const 
 }
 
 pub fn configOptionsResultJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
-    // One writer, not an intermediate slice embedded in a second: this is
-    // the value a `session/set_config_option` frame builds, so the options
-    // bytes are written once into the one allocation instead of twice more
-    // into temporaries. Same shape `sessionStateJson` already follows.
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
@@ -417,11 +400,6 @@ pub fn configOptionsResultJson(allocator: std.mem.Allocator, model: []const u8, 
 }
 
 pub fn sessionStateJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
-    // One writer, not two intermediate slices embedded in a third: this is
-    // the value `session/resume`, `session/load` and `acpNewSessionResult`
-    // build per session frame, so the modes and options bytes are written
-    // once into the one allocation instead of twice more into temporaries
-    // the caller then frees with its arena.
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;
@@ -1607,13 +1585,19 @@ test "ACP initialize advertises version, capabilities and the binary's own versi
 test "ACP config options name the same modes the session advertises" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const bytes = try configOptionsJson(arena.allocator(), "model-x", &.{}, "auto");
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    defer aw.deinit();
+    try writeConfigOptionsJson(&aw.writer, "model-x", &.{}, "auto");
+    const bytes = aw.written();
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"currentValue\":\"auto\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"value\":\"auto\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"value\":\"code\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"currentValue\":\"model-x\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"value\":\"model-x\"") != null);
-    const code = try configOptionsJson(arena.allocator(), "model-x", &.{}, "code");
+    var aw2: std.Io.Writer.Allocating = .init(arena.allocator());
+    defer aw2.deinit();
+    try writeConfigOptionsJson(&aw2.writer, "model-x", &.{}, "code");
+    const code = aw2.written();
     try std.testing.expect(std.mem.indexOf(u8, code, "\"currentValue\":\"code\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, code, "\"currentValue\":\"auto\"") == null);
     try std.testing.expectEqualStrings("code", parseMode("code").?);
@@ -1621,14 +1605,20 @@ test "ACP config options name the same modes the session advertises" {
     try std.testing.expect(parseMode("other") == null);
     const state = try sessionStateJson(arena.allocator(), "model-x", &.{}, "code");
     try std.testing.expect(std.mem.indexOf(u8, state, "\"currentModeId\":\"code\"") != null);
-    const fallback = try modesJson(arena.allocator(), "other");
+    var aw3: std.Io.Writer.Allocating = .init(arena.allocator());
+    defer aw3.deinit();
+    try writeModesJson(&aw3.writer, "other");
+    const fallback = aw3.written();
     try std.testing.expect(std.mem.indexOf(u8, fallback, "\"currentModeId\":\"auto\"") != null);
 }
 
 test "ACP model option lists every configured model with the current one selected" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const bytes = try configOptionsJson(arena.allocator(), "b", &.{ "a", "b", "c" }, "auto");
+    var aw: std.Io.Writer.Allocating = .init(arena.allocator());
+    defer aw.deinit();
+    try writeConfigOptionsJson(&aw.writer, "b", &.{ "a", "b", "c" }, "auto");
+    const bytes = aw.written();
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{});
     const model = parsed.array.items[1].object;
     try std.testing.expectEqualStrings("model", model.get("id").?.string);
