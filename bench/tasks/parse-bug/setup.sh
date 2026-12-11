@@ -9,10 +9,10 @@ def parse_duration(text):
         if ch.isdigit():
             number = number * 10 + int(ch)
         elif ch == "h":
-            total += number * 3600
+            total += number * 60
             number = 0
         elif ch == "m":
-            total += number * 60
+            total += number
             number = 0
         elif ch == "s":
             total += number

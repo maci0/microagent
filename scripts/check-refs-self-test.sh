@@ -183,6 +183,8 @@ grep -q "\`optionalCeiling\`, \`src/main.zig:$ceiling_at\`" "$tmp/shared.md" ||
 grep -q "\`displayUrl\`, \`src/main.zig:$url_at\`" "$tmp/shared.md" ||
   fail "the repair stamped both citations sharing a line with one symbol's line, so the pairs trade places between runs: $moved"
 run "$tmp/shared.md"
+test "$status" -eq 0 ||
+  fail "a converged repair exited $status, not 0: $out"
 printf '%s' "$out" | grep -q "$tmp/shared.md: cites" &&
   fail "a converged repair still reads as a finding, so FIX=1 has to be run twice: $out"
 
