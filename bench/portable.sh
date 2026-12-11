@@ -44,9 +44,23 @@ stop_child() {
 	# would sit out the grace below, while TERM is not ignored that way and
 	# reaches it at once. The grace is for a child that catches the forwarded
 	# signal and needs a moment to stop its own work.
+	#
+	# INT needs a short grace, not the full one: a POSIX shell must start a
+	# background command with SIGINT and SIGQUIT ignored, and that ignored
+	# disposition survives exec (and setsid), so a backgrounded child that
+	# never reset it cannot hear the forwarded INT at all -- it would sit
+	# out the whole grace before the KILL below, holding the trap (and any
+	# terminal Ctrl-C) open for it. Poll briefly for a child that does hear
+	# INT and exits (a `limit.py` supervisor resets the disposition and
+	# forwards it), then KILL at once: a child still there after the poll
+	# is not going to hear INT. TERM keeps the long grace: it is never
+	# ignored that way, so a child still alive then is catching it and
+	# cleaning up, which is what the grace is for.
 	kill -"$1" "$child_pid" 2>/dev/null || true
+	grace=30
+	[ "$1" != INT ] || grace=3
 	n=0
-	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
+	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt "$grace" ]; do sleep 1; n=$((n + 1)); done
 	kill -KILL "$child_pid" 2>/dev/null || true
 	wait "$child_pid" 2>/dev/null || true
 	child_pid=
