@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 460 128" width="460" height="128" role="img" aria-label="microagent">
+  <title>microagent</title>
+  <defs>
+    <linearGradient id="chip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2b314a"/>
+      <stop offset="100%" stop-color="#131522"/>
+    </linearGradient>
+    <linearGradient id="chipRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#94a3b8" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#334155" stop-opacity="0.4"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0%" stop-color="#ffd56b"/>
+      <stop offset="50%" stop-color="#ffa82b"/>
+      <stop offset="100%" stop-color="#f26716"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#a5c4ff"/>
+      <stop offset="100%" stop-color="#5b84f0"/>
+    </linearGradient>
+  </defs>
+  <!-- Microchip pins -->
+  <g stroke="#64748b" stroke-width="4.5" stroke-linecap="round">
+    <line x1="36" y1="12" x2="36" y2="24"/><line x1="50" y1="12" x2="50" y2="24"/><line x1="64" y1="12" x2="64" y2="24"/><line x1="78" y1="12" x2="78" y2="24"/><line x1="92" y1="12" x2="92" y2="24"/>
+    <line x1="36" y1="104" x2="36" y2="116"/><line x1="50" y1="104" x2="50" y2="116"/><line x1="64" y1="104" x2="64" y2="116"/><line x1="78" y1="104" x2="78" y2="116"/><line x1="92" y1="104" x2="92" y2="116"/>
+    <line x1="12" y1="36" x2="24" y2="36"/><line x1="12" y1="50" x2="24" y2="50"/><line x1="12" y1="64" x2="24" y2="64"/><line x1="12" y1="78" x2="24" y2="78"/><line x1="12" y1="92" x2="24" y2="92"/>
+    <line x1="104" y1="36" x2="116" y2="36"/><line x1="104" y1="50" x2="116" y2="50"/><line x1="104" y1="64" x2="116" y2="64"/><line x1="104" y1="78" x2="116" y2="78"/><line x1="104" y1="92" x2="116" y2="92"/>
+  </g>
+  <!-- Microchip body -->
+  <rect x="22" y="22" width="84" height="84" rx="18" fill="url(#chip)" stroke="url(#chipRim)" stroke-width="2"/>
+  <rect x="29" y="29" width="70" height="70" rx="12" fill="none" stroke="#ffffff" stroke-opacity="0.08" stroke-width="1.2"/>
+  <!-- Lightning mu + prompt chevron inside chip -->
+  <path d="M40 43 V83 L36 93 L47 80 V71 C49 75 53 77 58 77 C64 77 68 73 69 68 V73 C69 76 71 77 74 77 H76 V70 H75 C74 70 73.5 69.5 73.5 68 V43 H65 V64 C65 69 61.5 71.5 57.5 71.5 C52.5 71.5 49.5 68.5 49.5 63.5 V43 Z" fill="url(#amber)"/>
+  <path d="M80 51 L92 63 L80 75" fill="none" stroke="url(#blue)" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <!-- Wordmark -->
+  <text x="136" y="82" font-family="system-ui, -apple-system, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="56" letter-spacing="-1.2">
+    <tspan font-weight="400" fill="#3b4252">micro</tspan><tspan font-weight="750" fill="#14151f">agent</tspan>
+  </text>
+</svg>
