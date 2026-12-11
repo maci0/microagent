@@ -312,7 +312,11 @@ def check_numeric_edges() -> None:
     negative or infinite hyperfine mean (`-1` -> `-1000.0` ms, `1e999` ->
     `inf`) and a backwards clock pair as a negative wall time, each beside
     real measurements; both now read as the unmeasured `-` / `no-clock`
-    spellings the scripts already use.
+    spellings the scripts already use. The startup conversion's Decimal
+    precision is sized to the mean's spelling: at a fixed 80 digits the
+    product was rounded before it was quantized, so a mean of
+    0.0001499... ms-scale seconds with a hundred 9s crossed the 0.15 ms
+    tie on that rounding and recorded 0.2 ms instead of 0.1 ms.
     """
     plain = dict(os.environ, PATH="/usr/bin:/bin")
     for timeout, reviews, refused in (
@@ -357,13 +361,17 @@ def check_numeric_edges() -> None:
         commands.mkdir()
         env = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}", BENCH_WORK=str(directory / "work"))
         executable(commands / "claude", "import sys\nprint('pong')\n")
-        for mean, measured, shape in (
-            ("0.001", True, '{"results":[{"mean":%s}]}'),
-            ("-1", False, '{"results":[{"mean":%s}]}'),
-            ("1e999", False, '{"results":[{"mean":%s}]}'),
+        for mean, measured, shape, startup in (
+            ("0.001", True, '{"results":[{"mean":%s}]}', "1.0"),
+            ("-1", False, '{"results":[{"mean":%s}]}', "-"),
+            ("1e999", False, '{"results":[{"mean":%s}]}', "-"),
+            # Just below the 0.15 ms tie at a hundred digits: the fixed
+            # precision this replaced rounded the product up onto the
+            # tie first and recorded 0.2 ms; the half-up 0.1 ms stands.
+            ("0.000149" + "9" * 100, True, '{"results":[{"mean":%s}]}', "0.1"),
             # A pretty-printed export can end the mean line: no comma or
             # brace follows it, so the line's end is the terminator.
-            ("0.001", True, '{\n  "mean": %s\n}'),
+            ("0.001", True, '{\n  "mean": %s\n}', "1.0"),
         ):
             executable(
                 commands / "hyperfine",
@@ -375,6 +383,7 @@ def check_numeric_edges() -> None:
             lines = result.stdout.splitlines()
             columns = lines[2].split() if len(lines) > 2 else []
             expect(bool(columns) and (columns[1] != "-") == measured, (mean, measured, result))
+            expect(columns[1] == startup, (mean, startup, result))
 
 
 def check_gauntlet_verify_failed(directory: Path, env: dict[str, str]) -> None:

@@ -181,7 +181,11 @@ if seconds.is_signed() or not seconds.is_finite() or seconds > Decimal(10) ** 15
     raise SystemExit
 try:
     with localcontext() as ctx:
-        ctx.prec = 80
+        # Sized to the spelling: a fixed precision rounds the product
+        # before the quantize below, so a mean spelled past it digits
+        # (0.0001499... with a hundred 9s) crossed the 0.15 ms tie on
+        # that rounding and recorded 0.2 ms for a true 0.149... ms.
+        ctx.prec = max(80, len(match.group(1)) + 10)
         ms = (seconds * 1000).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
 except Exception:
     print("-", end="")
