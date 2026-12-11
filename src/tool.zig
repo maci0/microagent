@@ -2028,7 +2028,7 @@ fn nextFoldedUnquoted(s: []const u8, i: *usize) ?u21 {
 /// Private because `toolBash` is where the answer is used; a caller that
 /// wanted the verdict rather than the refusal would have to re-implement the
 /// refusal line beside it.
-fn deniedInCommand(command: []const u8, deny_list: []const []const u8) ?[]const u8 {
+fn deniedInCommand(arena: std.mem.Allocator, command: []const u8, deny_list: []const []const u8) ?[]const u8 {
     if (deny_list.len == 0) return null;
     const trimmed_cmd = std.mem.trim(u8, command, " \t\r\n");
     if (trimmed_cmd.len == 0) return null;
@@ -2041,10 +2041,8 @@ fn deniedInCommand(command: []const u8, deny_list: []const []const u8) ?[]const 
     // words are slices of `command`, so the shared row costs no copy, and
     // the verdict is the same: entries are still tried in list order, and
     // the multi-word substring test still runs before the word run for its
-    // entry. A command with more words than the row holds falls back to the
-    // per-entry streaming walk over `command`, which is not a second copy
-    // of the logic but the same two branches below driven one word at a
-    // time; the row is what makes the common case one pass.
+    // entry. A command with more words than the row holds grows a whole
+    // row from `arena` instead; the row is what makes the common case one pass.
     const max_command_words = 256;
     var shared_words: [max_command_words][]const u8 = undefined;
     var shared_count: usize = 0;
@@ -2083,56 +2081,37 @@ fn deniedInCommand(command: []const u8, deny_list: []const []const u8) ?[]const 
         }
         if (entry_count == 0) continue;
 
+        const words: []const []const u8 = if (shared_overflows) blk: {
+            // The shared row stopped at its cap, so it holds a prefix only:
+            // grow a whole-command row past it rather than run a second walk.
+            var all: std.ArrayList([]const u8) = .empty;
+            var iter = std.mem.tokenizeAny(u8, command, deny_word_separators);
+            while (iter.next()) |word| all.append(arena, word) catch break :blk shared_words[0..shared_count];
+            break :blk all.items;
+        } else shared_words[0..shared_count];
+
         if (entry_count == 1) {
-            if (shared_overflows) {
-                var words = std.mem.tokenizeAny(u8, command, deny_word_separators);
-                while (words.next()) |word| {
-                    if (wordMatches(word, entry_tokens[0])) return raw_entry;
-                }
-            } else {
-                for (shared_words[0..shared_count]) |word| {
-                    if (wordMatches(word, entry_tokens[0])) return raw_entry;
-                }
+            for (words) |word| {
+                if (wordMatches(word, entry_tokens[0])) return raw_entry;
             }
         } else {
             if (std.ascii.findIgnoreCase(command, entry) != null) return raw_entry;
             if (truncated) continue;
 
-            if (shared_overflows) {
-                var words = std.mem.tokenizeAny(u8, command, deny_word_separators);
-                var match_idx: usize = 0;
-                while (words.next()) |word| {
-                    if (match_idx == 0) {
-                        if (wordMatches(word, entry_tokens[0])) {
-                            match_idx = 1;
-                        }
-                    } else {
-                        if (wordMatches(word, entry_tokens[match_idx])) {
-                            match_idx += 1;
-                            if (match_idx == entry_count) return raw_entry;
-                        } else if (wordMatches(word, entry_tokens[0])) {
-                            match_idx = 1;
-                        } else {
-                            match_idx = 0;
-                        }
+            var match_idx: usize = 0;
+            for (words) |word| {
+                if (match_idx == 0) {
+                    if (wordMatches(word, entry_tokens[0])) {
+                        match_idx = 1;
                     }
-                }
-            } else {
-                var match_idx: usize = 0;
-                for (shared_words[0..shared_count]) |word| {
-                    if (match_idx == 0) {
-                        if (wordMatches(word, entry_tokens[0])) {
-                            match_idx = 1;
-                        }
+                } else {
+                    if (wordMatches(word, entry_tokens[match_idx])) {
+                        match_idx += 1;
+                        if (match_idx == entry_count) return raw_entry;
+                    } else if (wordMatches(word, entry_tokens[0])) {
+                        match_idx = 1;
                     } else {
-                        if (wordMatches(word, entry_tokens[match_idx])) {
-                            match_idx += 1;
-                            if (match_idx == entry_count) return raw_entry;
-                        } else if (wordMatches(word, entry_tokens[0])) {
-                            match_idx = 1;
-                        } else {
-                            match_idx = 0;
-                        }
+                        match_idx = 0;
                     }
                 }
             }
@@ -2149,7 +2128,7 @@ fn toolBash(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_
     // re-sent to the provider on every later turn. So the same name check runs
     // over the command's own words.
     if (credentialInCommand(arena, command)) |path| return credentialRefusal(arena, .bash, path, false, environ_map);
-    if (deniedInCommand(command, deny_commands)) |denied| {
+    if (deniedInCommand(arena, command, deny_commands)) |denied| {
         return arena.print("refused: command contains '{s}', which is denied by configuration", .{denied});
     }
     const timeout_ms: u64 = bashTimeoutMs(requestedTimeoutMs(args.get("timeout_ms")), ceiling_ms);
@@ -9259,7 +9238,7 @@ test "bash refuses a command matching the configured command filter" {
         "systemctl reboot",
     };
     for (refused) |cmd| {
-        try std.testing.expect(deniedInCommand(cmd, &deny_list) != null);
+        try std.testing.expect(deniedInCommand(arena, cmd, &deny_list) != null);
         const args = try arena.print("{{\"command\":\"{s}\"}}", .{cmd});
         const out = try dispatchWith(arena, "bash", args, &deny_list, &.{});
         try std.testing.expect(std.mem.startsWith(u8, out, "refused:"));
@@ -9277,7 +9256,7 @@ test "bash refuses a command matching the configured command filter" {
         "echo hi",
     };
     for (allowed) |cmd| {
-        try std.testing.expectEqual(@as(?[]const u8, null), deniedInCommand(cmd, &deny_list));
+        try std.testing.expectEqual(@as(?[]const u8, null), deniedInCommand(arena, cmd, &deny_list));
     }
 
     // The same word check, driven through the tool the way a run drives it. A
@@ -9302,13 +9281,13 @@ test "a deny entry longer than the token buffer is matched whole or not at all" 
     const deny_list = [_][]const u8{"alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa"};
 
     // The full entry, spelled out: the verbatim branch finds it.
-    try std.testing.expect(deniedInCommand(long_entry, &deny_list) != null);
+    try std.testing.expect(deniedInCommand(std.testing.allocator, long_entry, &deny_list) != null);
     // The first sixteen words and a different seventeenth: not the entry.
-    try std.testing.expectEqual(@as(?[]const u8, null), deniedInCommand("alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar romeo", &deny_list));
+    try std.testing.expectEqual(@as(?[]const u8, null), deniedInCommand(std.testing.allocator, "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar romeo", &deny_list));
     // An entry that fits the buffer is still matched on its sliding tokens, so
     // the truncation above is not the sliding match being dropped entirely.
     const short_list = [_][]const u8{"alpha bravo charlie"};
-    try std.testing.expect(deniedInCommand("echo alpha bravo charlie done", &short_list) != null);
+    try std.testing.expect(deniedInCommand(std.testing.allocator, "echo alpha bravo charlie done", &short_list) != null);
 }
 
 // The deny list is what an operator writes to keep a command from running, and
@@ -9370,13 +9349,13 @@ test "a quote inside a denied word does not put it past the check" {
         "echo hi; s'u''d''o' whoami",
     };
     for (refused) |command| {
-        try std.testing.expectEqualStrings("sudo", deniedInCommand(command, &list).?);
+        try std.testing.expectEqualStrings("sudo", deniedInCommand(std.testing.allocator, command, &list).?);
     }
 
     // The other direction: stripping the quotes must not make a word into an
     // entry it was never equal to.
-    try std.testing.expect(deniedInCommand("sudoku solve", &list) == null);
-    try std.testing.expect(deniedInCommand("ls -la", &list) == null);
+    try std.testing.expect(deniedInCommand(std.testing.allocator, "sudoku solve", &list) == null);
+    try std.testing.expect(deniedInCommand(std.testing.allocator, "ls -la", &list) == null);
 }
 
 test "a denied word spelled with a folded character does not put it past the check" {
@@ -9386,9 +9365,9 @@ test "a denied word spelled with a folded character does not put it past the che
     // credential rule already refuses. The shell still runs the word the
     // entry names, so the two checks have to read one word alike.
     const list = [_][]const u8{ "make", "sadd" };
-    try std.testing.expectEqualStrings("make", deniedInCommand("ma\u{212a}e all", &list).?);
-    try std.testing.expectEqualStrings("sadd", deniedInCommand("\u{017f}add all", &list).?);
-    try std.testing.expect(deniedInCommand("ma\u{212a}ex all", &list) == null);
+    try std.testing.expectEqualStrings("make", deniedInCommand(std.testing.allocator, "ma\u{212a}e all", &list).?);
+    try std.testing.expectEqualStrings("sadd", deniedInCommand(std.testing.allocator, "\u{017f}add all", &list).?);
+    try std.testing.expect(deniedInCommand(std.testing.allocator, "ma\u{212a}ex all", &list) == null);
 }
 
 test "a fuzzed deny entry refuses the command it spells, in any shape around it" {
@@ -9407,7 +9386,7 @@ fn fuzzDenyList(_: void, smith: *std.testing.Smith) !void {
     const command = fields.next() orelse "";
 
     var deny_list = [_][]const u8{entry};
-    const verdict = deniedInCommand(command, &deny_list);
+    const verdict = deniedInCommand(std.testing.allocator, command, &deny_list);
 
     // A refusal names the entry it came from, so the operator is told which
     // line of their config stopped the call: anything else is a slice of a
@@ -9424,7 +9403,7 @@ fn fuzzDenyList(_: void, smith: *std.testing.Smith) !void {
     var entry_tokens = std.mem.tokenizeAny(u8, std.mem.trim(u8, entry, " \t\r\n"), deny_word_separators);
     while (entry_tokens.next()) |_| entry_words += 1;
     if (entry_words != 0) {
-        try std.testing.expect(deniedInCommand(entry, &deny_list) != null);
+        try std.testing.expect(deniedInCommand(std.testing.allocator, entry, &deny_list) != null);
     }
 
     // Casing is not a way in: the match is case-insensitive on both branches,
@@ -9440,7 +9419,7 @@ fn fuzzDenyList(_: void, smith: *std.testing.Smith) !void {
     const uppered = upper_buf[0..take];
     const lowered = lower_buf[0..take];
     if (take == command.len) {
-        try std.testing.expectEqual(deniedInCommand(lowered, &deny_list) != null, deniedInCommand(uppered, &deny_list) != null);
+        try std.testing.expectEqual(deniedInCommand(std.testing.allocator, lowered, &deny_list) != null, deniedInCommand(std.testing.allocator, uppered, &deny_list) != null);
     }
 
     // A command that is only separators and whitespace runs nothing, so no
@@ -9460,8 +9439,8 @@ fn fuzzDenyList(_: void, smith: *std.testing.Smith) !void {
         const wrapped = try std.testing.allocator.print("sh -c '{s}'\necho hi && {s} ; true", .{ command, command });
         defer std.testing.allocator.free(wrapped);
         var halves = std.mem.splitScalar(u8, wrapped, '\n');
-        try std.testing.expect(deniedInCommand(halves.next().?, &deny_list) != null);
-        try std.testing.expect(deniedInCommand(halves.next().?, &deny_list) != null);
+        try std.testing.expect(deniedInCommand(std.testing.allocator, halves.next().?, &deny_list) != null);
+        try std.testing.expect(deniedInCommand(std.testing.allocator, halves.next().?, &deny_list) != null);
     }
 
     // The credential check is the same split over the same separators, so what
