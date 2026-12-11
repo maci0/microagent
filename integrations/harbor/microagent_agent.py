@@ -26,7 +26,9 @@ import ipaddress
 import json
 import os
 import platform
+import re
 import shlex
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -110,8 +112,27 @@ def binary_path() -> Path:
     return Path(__file__).resolve().parent / BINARY_NAME
 
 
+# The shipped CPU level on x86_64 is Zig's baseline (SSE2 only): release
+# builds name `-Dtarget=` with no `-Dcpu=`, so `build.zig`'s
+# `standardTargetOptions` defaults them to baseline, and baseline emits no
+# VEX-encoded instruction at all. Any VEX mnemonic (`vmovaps`,
+# `vzeroupper`, ...), BMI/BMI2 mnemonic (`bzhi`, `mulx`, ...) or YMM/ZMM
+# register in the disassembly is therefore a wider level than the one
+# whose figures a trial reads as. This is the pattern `bench/run.sh`,
+# `bench/harbor.sh` and `bench/gauntlet.sh` scan with before scoring; the
+# adapter checked only the mode badge, which names no CPU level, so a
+# `-Dcpu=native` ReleaseSmall binary badged identically, scored on its
+# wider lanes, and faulted only where the trial container's CPU lacked
+# the feature.
+_WIDE_RE = re.compile(
+    r"[ \t]vzeroupper\b|[ \t]v[a-z][a-z0-9]*[ \t]"
+    r"|[ \t](?:bzhi|mulx|rorx|sarx|shlx|shrx|pdep|pext|bextr|adcx|adox)[ \t]"
+    r"|%(?:ymm|zmm)\b"
+)
+
+
 def check_shipped_mode(source: Path, version_line: str) -> None:
-    """Refuse a scored run in a mode nothing ships.
+    """Refuse a scored run in a mode (or level) nothing ships.
 
     The binary's `--version` line ends with its build mode in parentheses
     (`microagent 0.41.0 (ReleaseSmall)`). Only that exact suffix passes: a
@@ -120,11 +141,78 @@ def check_shipped_mode(source: Path, version_line: str) -> None:
     scored in another mode reads as the shipped mode's score. Checked on
     the host, before any upload, where the reason is printed at the command
     line rather than in a container log nobody is watching.
+
+    The badge names no CPU level, so an x86_64 source that is a real
+    binary is disassembled here as the bench scripts disassemble theirs:
+    a wide instruction past the shipped baseline refuses, and a scan
+    that cannot run (no `objdump`, a failed disassembly, an unreadable
+    source) refuses too rather than passing on the badge alone. A
+    non-binary stand-in (a text script the tests point
+    `MICROAGENT_BINARY` at) never claimed a level, so a failed scan
+    over it stands alone and the badge decides, as `bench/harbor.sh`
+    spells it; a completed scan over one that finds a wide mnemonic
+    still refuses. Another arch has no YMM/ZMM spelling to scan for, so
+    the badge stands alone there.
     """
     if not version_line.rstrip().endswith(" (ReleaseSmall)"):
         raise RuntimeError(
             f"microagent binary at {source} built {version_line.strip()!r}, not ReleaseSmall; "
             "rebuild with `make musl` (zig build -Doptimize=ReleaseSmall) for a shipped-mode figure"
+        )
+    if HOST_ARCH != "x86_64":
+        return
+    try:
+        magic = source.read_bytes()[:4]
+    except OSError:
+        magic = b""
+    is_binary = magic[:4] in (
+        b"\x7fELF",
+        b"\xcf\xfa\xed\xfe",
+        b"\xce\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+    )
+    objdump = shutil.which("objdump")
+    if objdump is None:
+        if is_binary:
+            raise RuntimeError(
+                f"microagent binary at {source} built {version_line.strip()!r} with no CPU level checked: "
+                "no objdump on PATH, so its shipped baseline level was not verified; "
+                "install objdump or rebuild with `make musl` "
+                "(zig build -Doptimize=ReleaseSmall -Dcpu=baseline) for a shipped-level figure"
+            )
+        return
+    try:
+        scan = subprocess.run(
+            [objdump, "-d", str(source)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if is_binary:
+            raise RuntimeError(
+                f"microagent binary at {source} built {version_line.strip()!r} with no CPU level checked: "
+                f"objdump could not disassemble it ({exc}); "
+                "rebuild with `make musl` (zig build -Doptimize=ReleaseSmall -Dcpu=baseline) "
+                "for a shipped-level figure"
+            ) from exc
+        return
+    if scan.returncode != 0:
+        if is_binary:
+            raise RuntimeError(
+                f"microagent binary at {source} built {version_line.strip()!r} with no CPU level checked: "
+                f"objdump exited {scan.returncode} disassembling it; "
+                "rebuild with `make musl` (zig build -Doptimize=ReleaseSmall -Dcpu=baseline) "
+                "for a shipped-level figure"
+            )
+        return
+    if _WIDE_RE.search(scan.stdout):
+        raise RuntimeError(
+            f"microagent binary at {source} built {version_line.strip()!r} with YMM/ZMM registers "
+            "past the baseline CPU level; rebuild with `make musl` "
+            "(zig build -Doptimize=ReleaseSmall -Dcpu=baseline) for a shipped-level figure"
         )
 
 

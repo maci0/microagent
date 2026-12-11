@@ -777,24 +777,43 @@ if [ "${1:-}" = --check ]; then
 		printf 'bench/instructions.sh: bench/instructions.baseline records %s more than once, and the lookup below judges only the first line: delete the duplicate line(s) so every recorded path is gated at the value it names\n' "$dup_names" >&2
 		exit 2
 	}
-	# Name the level the band compares across, because the record and the
-	# candidate here are not built by the same compiler until the record is
-	# re-recorded: the baseline header names the Zig that recorded it, a
+	# Refuse to judge across toolchains or levels, because the record and
+	# the candidate here are not built by the same compiler until the record
+	# is re-recorded: the baseline header names the Zig that recorded it, a
 	# newer compiler's codegen retires a different count for the same source,
-	# and a band verdict printed without that difference reads as a verdict
-	# at one level. Noted rather than refused: the band is the gate either
-	# way (docs/performance.md keeps the recorded snapshot gated while the
-	# tree builds on a newer Zig), so this only keeps the comparison honest
-	# at the place it is decided. A reading either side fails to give --
-	# a header with no Zig named, a compiler with no version line -- names
-	# nothing and the verdict stands as it did.
+	# and a band verdict printed across that difference reads as a verdict
+	# at one level when it is two. Unlike the mode (ReleaseFast, pinned on
+	# every build below) or a missing row, nothing the print-only table
+	# path says here can keep a cross-level verdict honest, so the gate
+	# refuses rather than noting: a note beside a passing band is read as
+	# the verdict it decorates. The recorded level is part of the same
+	# refusal: a header naming a level other than the shipped baseline
+	# records counts no candidate built here (every build pins
+	# `-mcpu=baseline`, the shipped level) can be compared against, so
+	# naming one is a stale record, not a note. A reading either side
+	# fails to give -- a header with no Zig named, a compiler with no
+	# version line -- names nothing and the verdict stands as it did.
 	# because: head may close the pipe early, so sed's exit is the pipeline's masked half and only the first Zig line is read
 	# shellcheck disable=SC2312
 	recorded_zig=$(sed -n 's/.*Zig \([0-9][0-9.]*\).*/\1/p' "$root/bench/instructions.baseline" | head -n 1)
 	candidate_zig=$("$zig" version 2>/dev/null) || candidate_zig=
 	candidate_zig=${candidate_zig%%-*}
 	if [ -n "$recorded_zig" ] && [ -n "$candidate_zig" ] && [ "$recorded_zig" != "$candidate_zig" ]; then
-		printf 'bench/instructions.sh: note: bench/instructions.baseline was recorded with Zig %s and this run builds with Zig %s, so each row is compared across toolchains (the counts are only comparable within one toolchain; re-record the baseline to compare at one level)\n' "$recorded_zig" "$candidate_zig" >&2
+		printf 'bench/instructions.sh: bench/instructions.baseline was recorded with Zig %s and this run builds with Zig %s, so rows would be compared across toolchains (the counts are only comparable within one toolchain; re-record the baseline with this compiler)\n' "$recorded_zig" "$candidate_zig" >&2
+		exit 2
+	fi
+	# The header names the CPU level beside the toolchain (`ReleaseFast,
+	# mcpu=baseline`): a record taken at any other level counts instructions
+	# a shipped binary never retires and faults on where it does retire
+	# them, so it gates nothing this script builds. Only the level the
+	# builds below pin is comparable; a header naming none is the old
+	# record's silence and stands until it is re-recorded with one.
+	# because: head may close the pipe early, so sed's exit is the pipeline's masked half and only the first mcpu line is read
+	# shellcheck disable=SC2312
+	recorded_mcpu=$(sed -n 's/.*mcpu=\([^ ,.]*\).*/\1/p' "$root/bench/instructions.baseline" | head -n 1)
+	if [ -n "$recorded_mcpu" ] && [ "$recorded_mcpu" != baseline ]; then
+		printf 'bench/instructions.sh: bench/instructions.baseline was recorded at -mcpu=%s, not the shipped baseline level this script builds at, so its counts compare against no candidate here; re-record it at mcpu=baseline\n' "$recorded_mcpu" >&2
+		exit 2
 	fi
 fi
 
