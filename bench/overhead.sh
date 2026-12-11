@@ -51,7 +51,12 @@ child_pid=
 stop_child() {
 	trap '' INT TERM
 	[ -n "$child_pid" ] || return 0
-	kill -INT "$child_pid" 2>/dev/null || true
+	# Forward the signal that arrived rather than always INT: a background
+	# child starts with INT ignored, and whatever keeps that disposition
+	# would sit out the grace below, while TERM is not ignored that way and
+	# reaches it at once. The grace is for a child that catches the forwarded
+	# signal and needs a moment to stop its own work.
+	kill -"$1" "$child_pid" 2>/dev/null || true
 	n=0
 	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
 	kill -KILL "$child_pid" 2>/dev/null || true
@@ -59,8 +64,8 @@ stop_child() {
 	child_pid=
 }
 trap '[ -n "$work" ] && rm -rf "$work"' EXIT
-trap 'stop_child; exit 130' INT
-trap 'stop_child; exit 143' TERM
+trap 'stop_child INT; exit 130' INT
+trap 'stop_child TERM; exit 143' TERM
 # Run CMD.. in DIR through `limit.py`, backgrounded so the trap above can
 # interrupt the join, and joined here. The exit status is the child's.
 # Output redirections stay at the call site, on this function. The supervisor
