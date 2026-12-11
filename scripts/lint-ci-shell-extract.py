@@ -56,36 +56,50 @@ def substitute_expressions(value: str) -> str:
     apostrophe in a comment does not leave the rest of the body reading as
     single-quoted.
     """
+    # Plain runs between the specials below are copied as slices, on the
+    # `start`..`index` span, rather than appended a character at a time: a
+    # `run:` body is mostly ordinary shell, and one list entry per character
+    # is one allocation per character of the whole workflow set. The slice
+    # boundaries are exactly the spots the old per-character loop rewrote:
+    # an expression, which is replaced. Everything else — quote flips, a
+    # backslash escaping the next character (which must not flip a quote or
+    # open a comment), a comment running to end of line — is still stepped
+    # through, and stays inside the pending slice untouched.
     out: list[str] = []
-    index = 0
+    index = start = 0
     in_single = in_double = False
     while index < len(value):
-        match = GITHUB_EXPR.match(value, index)
-        if match is not None:
-            # Inside double quotes the stand-in is the expansion alone:
-            # `"$github_expr"` written there unquotes it (SC2027). Outside
-            # them it is quoted, so a bare `TARGET=${{ ... }}` is not the
-            # unquoted expansion SC2086 reports.
-            out.append("github_expr" if in_single else "$github_expr" if in_double else '"$github_expr"')
-            out.append("\\\n" * match.group().count("\n"))
-            index = match.end()
-            continue
+        if value[index] == "$":
+            match = GITHUB_EXPR.match(value, index)
+            if match is not None:
+                if start < index:
+                    out.append(value[start:index])
+                # Inside double quotes the stand-in is the expansion alone:
+                # `"$github_expr"` written there unquotes it (SC2027). Outside
+                # them it is quoted, so a bare `TARGET=${{ ... }}` is not the
+                # unquoted expansion SC2086 reports.
+                out.append("github_expr" if in_single else "$github_expr" if in_double else '"$github_expr"')
+                out.append("\\\n" * match.group().count("\n"))
+                index = start = match.end()
+                continue
         char = value[index]
         if char == "#" and not in_single and not in_double and (index == 0 or value[index - 1] in " \t\n;|&()"):
             end = value.find("\n", index)
-            out.append(value[index:] if end < 0 else value[index:end])
             index = len(value) if end < 0 else end
             continue
-        out.append(char)
-        if char == "\\" and not in_single and index + 1 < len(value):
-            out.append(value[index + 1])
-            index += 2
+        if char == "\\" and not in_single:
+            # The escaped character cannot flip a quote or open a comment, so
+            # it stays in the pending slice; running past the end is a step
+            # of one, as before.
+            index += 2 if index + 1 < len(value) else 1
             continue
         if char == "'" and not in_double:
             in_single = not in_single
         elif char == '"' and not in_single:
             in_double = not in_double
         index += 1
+    if start < len(value):
+        out.append(value[start:])
     return "".join(out)
 
 

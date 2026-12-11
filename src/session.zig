@@ -104,6 +104,13 @@ pub const Session = struct {
     /// update with the record for the turn that produced it; two turns can
     /// land in the same millisecond, where `ts` alone cannot tell them apart.
     turn: u64 = 0,
+    /// Whether the directory entry naming this log has been synced. A log
+    /// created this run is a new name, so its first record syncs the
+    /// directory; later records append to a name already durable, and
+    /// re-syncing it per record is an open plus fsync that buys nothing.
+    /// A store a test builds by hand carries no sync yet, so its first
+    /// record syncs like a created log's does.
+    dir_synced: bool = false,
 };
 
 /// How many names `createSessionLog` tries before it gives the run no log. The
@@ -1003,12 +1010,19 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // A log created this run is a new name, and a name lives in the directory:
     // a power loss after the file sync and before the directory reaches disk
     // loses the whole log, the record the monitor already counted included.
-    // The same failure costs the same as the file sync, a note and a kept log,
-    // because the bytes are on disk and the next record syncs the directory
-    // again. A directory that cannot be synced at all is not an error.
-    net.syncDir(std.Io.Dir.cwd(), s.dir) catch |err| {
-        net.note(io, arena, "microagent: the session log under {s} could not be recorded in its directory ({s}); records in it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
-    };
+    // Once that entry is durable later records only extend the file, so the
+    // directory is synced on the first record alone; re-syncing it per record
+    // is an open plus fsync per turn for no durability. A failed sync leaves
+    // the flag clear, so the next record retries it like the file sync's
+    // failure retries on the next append. A directory that cannot be synced
+    // at all is not an error.
+    if (!session.*.?.dir_synced) {
+        net.syncDir(std.Io.Dir.cwd(), s.dir) catch |err| {
+            net.note(io, arena, "microagent: the session log under {s} could not be recorded in its directory ({s}); records in it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
+            return;
+        };
+        session.*.?.dir_synced = true;
+    }
 }
 
 /// The parts of a session record that do not vary with the strings in it: the

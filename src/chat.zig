@@ -607,7 +607,11 @@ pub fn utf8SequenceLen(s: []const u8, i: usize) usize {
     const want = std.unicode.utf8ByteSequenceLength(s[i]) catch return 0;
     const end = i + want;
     if (end > s.len) return 0;
-    if (!std.unicode.utf8ValidateSlice(s[i..end])) return 0;
+    // One decode replaces a whole-slice validation per character: the decoders
+    // reject the same overlong, surrogate and over-ceiling encodings
+    // `utf8ValidateSlice` does (checked exhaustively over short sequences),
+    // and this is the call every non-ASCII byte of a turn pays.
+    _ = std.unicode.utf8Decode(s[i..end]) catch return 0;
     return want;
 }
 
