@@ -3760,12 +3760,17 @@ fn runCapped(
     environ_map: ?*const std.process.Environ.Map,
     partial: ?*Partial,
 ) !Captured {
-    // `ToolChild.spawn` opened the gate before the fork; this call closes it
-    // once the group is in the table (or the table is full and the child is
-    // reaped below), so a handler spinning in `isClosing` either finds the
-    // slot on its walk or `spawn`'s own `errdefer` already dropped the gate.
-    defer spawn_gate.end();
+    // `ToolChild.spawn` opened the gate before the fork and clears it on its
+    // own failure paths, so this defer is registered only after a spawn that
+    // succeeded: one registered before the `try` released the gate a second
+    // time for a failed spawn, wrapping the counter to maxInt and leaving
+    // the interrupt handler spinning in `isClosing` for ever. Registered
+    // here it still closes the gate once the group is in the table (or the
+    // table is full and the child is reaped below), so a handler spinning
+    // in `isClosing` finds the slot on its walk. It runs after the retire
+    // below: defers run in reverse order, and the retire is registered last.
     var spawned = try ToolChild.spawn(io, argv, environ_map);
+    defer spawn_gate.end();
     // The group is published while the call runs, so an interrupt reaches it,
     // and retired on the way out, so a later signal does not hit a dead group.
     // A full table is the one case that cannot be published, and the child is
@@ -8303,6 +8308,21 @@ test "children claimed on several threads each hold a slot of the interrupt tabl
     // The table is back to the empty state the test found it in, or the
     // assertions above are asserting against whatever a failing run left here.
     for (&child_groups) |*slot| try std.testing.expectEqual(@as(std.posix.pid_t, 0), slot.load(.monotonic));
+}
+
+test "a failed spawn leaves the spawn gate at zero" {
+    // `ToolChild.spawn` opens the gate and clears it on its own error paths.
+    // `runCapped` also clears it, on the assumption the gate is still held
+    // after a successful spawn. A failed spawn therefore released the gate
+    // twice for one acquisition: the counter wrapped to maxInt, and the
+    // interrupt handler's wait for it to reach zero never ended.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expect(spawn_gate.isClosing() == false);
+    try std.testing.expectError(error.FileNotFound, runCapped(std.testing.io, arena, &.{"microagent-no-such-program"}, 1024, net.durationMs(1000), null, null));
+    try std.testing.expect(spawn_gate.isClosing() == false);
+    try std.testing.expectEqual(@as(u32, 0), spawn_gate.closing.load(.seq_cst));
 }
 
 test "a tool call reports the exit status of the command it ran" {
