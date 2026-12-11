@@ -424,8 +424,13 @@ pub const Telemetry = struct {
         // negative histogram value -- sum/min below zero, in the first bucket
         // because `-5 <= 0.01` -- which no collector can read as a duration.
         // `@max(0, ...)` also folds a NaN gap to 0, and `observe` refuses any
-        // non-finite value that remains.
-        const seconds = @max(0, @as(f64, @floatFromInt(ended - started)) / std.time.ns_per_s);
+        // non-finite value that remains. The subtraction is widened first,
+        // like `session.elapsedMs`: stamps at opposite ends of `i96` would
+        // overflow it (a checked build traps, a release build wraps to a
+        // bogus sign), and a gap neither clock reading a run can produce
+        // is no duration either -- `observe` drops the non-finite result.
+        const gap_ns: i128 = @as(i128, ended) - @as(i128, started);
+        const seconds = @max(0, @as(f64, @floatFromInt(gap_ns)) / std.time.ns_per_s);
         t.observe(.duration, "", model, provider, failure orelse "", seconds);
         if (result) |r| {
             if (r.prompt_reported) t.observe(.tokens, "input", model, provider, "", @floatFromInt(r.prompt_tokens));
@@ -510,6 +515,18 @@ pub const Telemetry = struct {
             t.dropped += 1;
             return;
         }
+        // A token count past 2^53 has no exact `f64` spelling: a provider
+        // reporting 9007199254740993 (2^53+1) would land in the histogram
+        // as 9007199254740992, and `u64` max as 18446744073709552000, so
+        // sum/min/max on the wire would name counts nobody sent. The span
+        // attributes keep the exact integer; the histogram drops such an
+        // observation and counts it, like a non-finite one. Durations are
+        // f64-native and a real run's gap is far under this, so no
+        // duration is refused here.
+        if (metric == .tokens and v_in > 9007199254740992.0) {
+            t.dropped += 1;
+            return;
+        }
         const v = if (v_in == 0) @as(f64, 0) else v_in; // fold -0.0 to 0
         const p = for (t.points.items) |*p| {
             if (p.metric == metric and std.mem.eql(u8, p.token_type, token_type) and std.mem.eql(u8, p.model, model) and
@@ -540,9 +557,14 @@ pub const Telemetry = struct {
         const bucket = for (bounds, 0..) |b, i| {
             if (v <= b) break i;
         } else bounds.len;
+        // A sum of finite observations can still overflow `f64` (two near
+        // `f64` max): `writeMetrics` would print `inf`, which is not a
+        // JSON number, for sum. Saturating at `f64` max keeps the wire
+        // valid and points at the overflow bucket the value already took;
+        // the count and bucket still record the observation.
         p.counts[bucket] += 1;
         p.count += 1;
-        p.sum += v;
+        p.sum = @min(std.math.floatMax(f64), p.sum + v);
         p.min = @min(p.min, v);
         p.max = @max(p.max, v);
     }
@@ -783,6 +805,34 @@ test "a non-finite or negative observation is dropped, never persisted" {
     try std.testing.expectEqual(@as(u64, 1), t.points.items[0].count);
     try std.testing.expectEqual(@as(f64, 0), t.points.items[0].sum);
     try std.testing.expectEqual(@as(f64, 0), t.points.items[0].min);
+}
+
+test "a token count past exact f64 range is dropped, and a huge sum saturates" {
+    var t: Telemetry = .{ .gpa = std.testing.allocator, .io = std.testing.io, .cfg = undefined, .client = undefined, .started_ns = 0 };
+    defer {
+        for (t.points.items) |p| {
+            t.gpa.free(p.model);
+            t.gpa.free(p.provider);
+        }
+        t.points.deinit(t.gpa);
+    }
+    // The next f64 past 2^53 and u64 max spelled as f64: neither is a
+    // count any provider sent (2^53+1 itself has no f64 spelling -- it
+    // rounds to 2^53 before `observe` ever sees it, which is why the
+    // guard is on the value that arrives).
+    t.observe(.tokens, "input", "model", "provider", "", std.math.nextAfter(f64, @as(f64, 9007199254740992.0), std.math.inf(f64)));
+    t.observe(.tokens, "input", "model", "provider", "", @floatFromInt(std.math.maxInt(u64)));
+    try std.testing.expectEqual(@as(usize, 0), t.points.items.len);
+    try std.testing.expectEqual(@as(usize, 2), t.dropped);
+    // Exactly 2^53 is representable and kept.
+    t.observe(.tokens, "input", "model", "provider", "", 9007199254740992.0);
+    try std.testing.expectEqual(@as(usize, 1), t.points.items.len);
+    try std.testing.expectEqual(@as(f64, 9007199254740992), t.points.items[0].sum);
+    // Two near-max durations would sum to inf, which is not a JSON number.
+    t.observe(.duration, "", "model", "provider", "", std.math.floatMax(f64));
+    t.observe(.duration, "", "model", "provider", "", std.math.floatMax(f64));
+    try std.testing.expectEqual(@as(usize, 2), t.points.items.len);
+    try std.testing.expectEqual(std.math.floatMax(f64), t.points.items[1].sum);
 }
 
 test "providers are named by a known host, and any other host as itself" {

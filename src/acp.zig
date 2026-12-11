@@ -545,8 +545,17 @@ fn writeId(w: *std.Io.Writer, id: std.json.Value) !void {
     switch (id) {
         .string => |s| try chat.writeJsonString(w, s),
         .integer => |n| try w.print("{d}", .{n}),
+        // The exact digits a `.number_string` id was sent with, past `i64`:
+        // printing them back keeps a reply matched to its request instead
+        // of rounding through a float or answering null.
+        .number_string => |s| try w.writeAll(s),
+        // A finite float id prints as its decimal value (`1.5`, `100` for
+        // `1e2`), which a client reads back as the same number. A
+        // non-finite one -- only a hand-built value, never a parsed frame --
+        // has no JSON spelling, so it takes the null fallback below.
+        .float => |f| if (std.math.isFinite(f)) try w.print("{d}", .{f}) else try w.writeAll("null"),
         .null => try w.writeAll("null"),
-        // The parser only admits these three, but a caller building an id by
+        // The parser admits no other shape, but a caller building an id by
         // hand gets the same fallback rather than invalid JSON.
         else => try w.writeAll("null"),
     }
@@ -705,6 +714,21 @@ test "JSON-RPC requests preserve IDs and reject invalid envelopes" {
     const null_id = try parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"initialize\",\"params\":{}}");
     try std.testing.expect(null_id.id != null);
     try std.testing.expect(!null_id.isNotification());
+    // A number id in any spelling JSON allows: a float one is a request
+    // expecting a reply matched to its number, and an integer past `i64`
+    // a `number_string` whose digits the reply must carry back exactly.
+    const float_id = try parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"initialize\",\"params\":{}}");
+    try std.testing.expect(!float_id.isNotification());
+    const big_id = try parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":18446744073709551615,\"method\":\"initialize\",\"params\":{}}");
+    try std.testing.expect(!big_id.isNotification());
+    {
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try writeResult(&aw.writer, float_id.id.?, "{}");
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), "\"id\":1.5") != null);
+        var bw: std.Io.Writer.Allocating = .init(a);
+        try writeResult(&bw.writer, big_id.id.?, "{}");
+        try std.testing.expect(std.mem.indexOf(u8, bw.written(), "\"id\":18446744073709551615") != null);
+    }
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"1.0\",\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":false}"));
@@ -779,7 +803,7 @@ fn fuzzRequest(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expect(method == .string and std.mem.indexOfScalar(u8, method.string, 0) == null);
     try std.testing.expectEqualStrings(method.string, parsed.method);
     if (object.get("id")) |id| switch (id) {
-        .string, .integer, .null => try std.testing.expect(parsed.id != null),
+        .string, .integer, .float, .number_string, .null => try std.testing.expect(parsed.id != null),
         else => return error.TestUnexpectedResult,
     } else try std.testing.expect(parsed.id == null);
     if (object.get("params")) |params| switch (params) {
@@ -1712,7 +1736,12 @@ pub fn parseRequest(allocator: std.mem.Allocator, frame_in: []const u8) !Request
     if (method != .string or std.mem.indexOfScalar(u8, method.string, 0) != null) return error.InvalidRequest;
     const id = object.get("id");
     if (id) |v| switch (v) {
-        .string, .integer, .null => {},
+        // A JSON number id is not only the integer spelling: `1.5` and
+        // `1e2` parse as `.float`, and an integer past `i64` as
+        // `.number_string`. All three are the number ids JSON-RPC allows,
+        // and `writeId` echoes each back so the reply matches the request;
+        // refusing them answered a valid request with an unmatched null id.
+        .string, .integer, .float, .number_string, .null => {},
         else => return error.InvalidRequest,
     };
     const params = object.get("params");
