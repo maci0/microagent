@@ -56,10 +56,20 @@ test "setup takes its config from no flag, or only from a named file" {
     try std.testing.expectError(error.InvalidArguments, configArg(&.{ "--confi", "a.toml" }));
 }
 
-var key_terminal: ?std.posix.termios = null;
+/// The terminal settings `answer` saves while a secret is hidden, read by
+/// `cancelKeyInput` when SIGINT/SIGTERM arrives. The ready flag is atomic and
+/// is stored only after the copy is complete, so the handler never reads a
+/// torn `termios` if the signal lands between the copy and the handler
+/// install below: it sees either not-ready (nothing to restore yet -- ECHO is
+/// untouched at that point) or the whole saved value. Copying a whole struct
+/// through an atomic is not offered, so the plain slot is published by the
+/// release/acquire pair on `key_terminal_ready`, the same way `select`
+/// publishes `json_mode` in clispec.zig.
+var key_terminal: std.posix.termios = undefined;
+var key_terminal_ready: std.atomic.Value(bool) = .init(false);
 
 fn cancelKeyInput(_: std.posix.SIG) callconv(.c) void {
-    if (key_terminal) |saved| std.posix.tcsetattr(std.Io.File.stdin().handle, .NOW, saved) catch {};
+    if (key_terminal_ready.load(.acquire)) std.posix.tcsetattr(std.Io.File.stdin().handle, .NOW, key_terminal) catch {};
     std.process.exit(130);
 }
 
@@ -80,6 +90,7 @@ const Wizard = struct {
         var old_term: std.posix.Sigaction = undefined;
         if (terminal) |saved| {
             key_terminal = saved;
+            key_terminal_ready.store(true, .release);
             const action: std.posix.Sigaction = .{ .handler = .{ .handler = cancelKeyInput }, .mask = std.posix.sigemptyset(), .flags = 0 };
             std.posix.sigaction(.INT, &action, &old_int);
             std.posix.sigaction(.TERM, &action, &old_term);
@@ -88,7 +99,7 @@ const Wizard = struct {
             std.posix.tcsetattr(std.Io.File.stdin().handle, .NOW, saved) catch {};
             std.posix.sigaction(.INT, &old_int, null);
             std.posix.sigaction(.TERM, &old_term, null);
-            key_terminal = null;
+            key_terminal_ready.store(false, .release);
             net.writeErr(self.io, "\n");
         };
         if (terminal) |saved| {
@@ -227,24 +238,44 @@ const setup_lock_suffix = ".setup-lock";
 /// never the save, so failure is named on stderr and reported as `false`
 /// rather than propagated. `writeFileAtomic` carries an existing
 /// destination's mode over, so a loose pre-existing `.bak` is tightened
-/// before the write and a fresh one after it, the way the config itself is
+/// before the write and a fresh one is created owner-only first (and
+/// tightened again after the write), the way the config itself is
 /// tightened in `run`.
 fn keepRollbackCopy(io: std.Io, arena: std.mem.Allocator, path: []const u8, original: []const u8) !bool {
     const bak = try arena.print("{s}.bak", .{path});
     var kept = true;
-    std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => {
+    // `writeFileAtomic` carries the destination's mode over, so a `bak` left by
+    // an older save, a hand copy, or a umask-default create carries its old,
+    // looser mode (0644 observed) onto bytes holding the previous api_key.
+    // Tighten before the write, as the config itself is tightened in `run`, and
+    // fail the copy (not the save) when the tighten fails: a readable rollback
+    // is not kept as a way back. A first `bak` has no mode to tighten, and
+    // the tighten after the write would leave the renamed copy readable
+    // (0644) until it runs -- another local process can open it in that
+    // window -- so create it owner-only first instead: the writer then
+    // carries 0600 onto the first copy from the start, and this whole
+    // section runs under the save lock in `run`, so no second setup races
+    // the create.
+    {
+        var placeholder = std.Io.Dir.cwd().createFile(io, bak, .{ .read = true, .truncate = false, .permissions = .fromMode(0o600) }) catch |err| blk: {
             net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
             kept = false;
-        },
+            break :blk null;
+        };
+        if (placeholder) |*file| file.close(io);
+    }
+    if (kept) std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| {
+        net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+        kept = false;
     };
     if (kept) net.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
         net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
         kept = false;
     };
-    // A first `bak` did not exist to tighten: the atomic writer created it
-    // with the default mode, so tighten it now too.
+    // The pre-create above already tightens a first `bak` before the
+    // writer can publish it; tighten again after the write, so a copy
+    // whose writer carried a looser mode over is still refused a readable
+    // rollback rather than kept as one.
     if (kept) std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| {
         net.note(io, arena, "microagent: the previous config beside {s} could not be kept private ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
         kept = false;
