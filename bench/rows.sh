@@ -76,7 +76,30 @@ import fcntl, json, os, sys, time
 path, row_text, *fields = sys.argv[1:]
 row = json.loads(row_text)
 run = row.get("run")
-key = tuple(row.get(name) for name in fields)
+
+
+def canon(value):
+    # The dedup key spells a value with its JSON type attached, because
+    # Python equality alone merges distinct JSON numbers and booleans:
+    # 1, 1.0 and true compare equal here, so a repeat spelled agent=true
+    # was skipped as the row already recorded under agent=1, and a first
+    # row under one spelling silently dropped a different measurement
+    # under another. The dumps spelling keeps them apart (1, 1.0, true,
+    # and a quoted 1 are four keys), while a value respelled at the same
+    # number (1e999 and Infinity both parse to the same float) stays one
+    # key. Negative zero is folded to positive zero first: -0.0 and 0.0
+    # are the same measurement, and dumps would otherwise spell the keys
+    # apart and append the repeat as a second sample. NaN needs no
+    # handling: the parser hands back one shared NaN, dumps spells it the
+    # same way on both sides, and the comparison below is on spellings,
+    # never on the float itself.
+    if isinstance(value, float) and value == 0:
+        value = 0.0
+    return json.dumps(value, sort_keys=True, ensure_ascii=False)
+
+
+run_key = canon(run)
+key = tuple(canon(row.get(name)) for name in fields)
 
 # A line that is not a JSON object is skipped rather than raised on. The file is
 # append-only and a run can die between the newline and the row, so a crashed
@@ -184,7 +207,7 @@ with open(path, "a+b") as handle:
             handle.seek(cut)
             try:
                 whole = json.loads(handle.read())
-            except (json.JSONDecodeError, UnicodeDecodeError):
+            except (ValueError, RecursionError):
                 whole = None
             if isinstance(whole, dict):
                 handle.seek(0, os.SEEK_END)
@@ -254,15 +277,15 @@ with open(path, "a+b") as handle:
             continue
         try:
             row_ = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
         # Compared as found rather than collected: a matching row ends the
         # scan, and rows after it cost nothing, where collecting first read
         # the whole file however early the row of this run sat in it.
         if (
             isinstance(row_, dict)
-            and row_.get("run") == run
-            and tuple(row_.get(name) for name in fields) == key
+            and canon(row_.get("run")) == run_key
+            and tuple(canon(row_.get(name)) for name in fields) == key
         ):
             # A repair above already synced its write before this exit, so the
             # row found here is durable either way: the flush and sync that

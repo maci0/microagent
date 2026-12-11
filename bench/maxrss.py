@@ -140,10 +140,25 @@ def _status_marks(pid: int) -> tuple[int, int]:
     hwm: int | None = None
     with Path(f"/proc/{pid}/status").open(encoding="utf-8") as status:
         for line in status:
-            if line.startswith("Tgid:"):
-                tgid = int(line.split()[1])
-            elif line.startswith("VmHWM:"):
-                hwm = int(line.split()[1])
+            parts = line.split()
+            if not parts:
+                continue
+            # The value is the second field and its unit the third, where
+            # the line carries one: a mark line with no value, or in a unit
+            # other than the kB the caller reports, is no mark at all, so
+            # it stays absent and is refused below rather than read as a
+            # number in the wrong unit or crashing the read with an
+            # index error past the refusal the measurement exists to give.
+            if parts[0] == "Tgid:" and tgid is None and len(parts) >= 2:
+                try:
+                    tgid = int(parts[1])
+                except ValueError:
+                    tgid = None
+            elif parts[0] == "VmHWM:" and len(parts) >= 3 and parts[2] == "kB":
+                try:
+                    hwm = int(parts[1])
+                except ValueError:
+                    hwm = None
                 break
     if tgid is None:
         raise RuntimeError(f"no Tgid for traced process {pid}")
