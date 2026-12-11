@@ -171,7 +171,9 @@ facts=$(awk '
 # loop it feeds (SC2312): a missing or unreadable action fails here under
 # `set -e` instead of reading as an empty fact set the comparisons below
 # then refuse for the wrong reason.
-while IFS="$(printf '\t')" read -r _fact _value; do
+# The separator is a literal tab in the source below, named once, so reading
+# the facts back forks no `printf` per run as `IFS="$(printf '\t')"` did.
+while IFS='	' read -r _fact _value; do
   case "$_fact" in
     venv) venv_target_raw="${venv_target_raw:+$venv_target_raw
 }$_value" ;;

@@ -3615,13 +3615,21 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
             else => return refusedAt(arena, n, list.len, "error: an edit must be an object"),
         };
         const path = chat.str(entry.get("path")) orelse return refusedAt(arena, n, list.len, "error: missing path");
-        const key = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
         // A file already in this batch was refused or admitted under its first
         // spelling, and every later spelling of the same resolved file answers
         // the three checks below the same way, so they run once per file rather
         // than once per edit: a clean path paid a realpath and a symlink walk
-        // on every edit of a 64-edit batch over one file.
-        const seen: ?*PendingFile = for (files.items) |*f| {
+        // on every edit of a 64-edit batch over one file. The resolved key is
+        // therefore asked of the files already in the batch first, by the
+        // spelling each carries: an exact spelling match is that file, so its
+        // key is reused and no realpath runs; only a spelling no pending file
+        // carries pays one, and the resolved-key match below still catches a
+        // second spelling of a file already here.
+        const exact: ?*PendingFile = for (files.items) |*f| {
+            if (std.mem.eql(u8, f.path, path)) break f;
+        } else null;
+        const key = if (exact) |f| f.key else std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
+        const seen: ?*PendingFile = exact orelse for (files.items) |*f| {
             if (std.mem.eql(u8, f.key, key)) break f;
         } else null;
         if (seen == null) {

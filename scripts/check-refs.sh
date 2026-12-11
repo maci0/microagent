@@ -52,7 +52,7 @@ tmp="$(mktemp)"
 # work it had already done. The answers are cached per file for the run.
 defs_dir="$tmp.defs"
 mkdir "$defs_dir"
-trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten" "$tmp.resolved" "$tmp.defiles" "${stage:-}"' EXIT
+trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten" "$tmp.resolved" "$tmp.defiles" "$tmp.defiles.paths" "${stage:-}"' EXIT
 unfixed=0
 stage=
 
@@ -194,19 +194,43 @@ for file in "$@"; do
   # the source itself, as they did.
   : > "$tmp.defiles"
   if [ -s "$tmp.refs" ]; then
-    while IFS= read -r _refline; do
-      case "$_refline" in
-        *','*'`src/'*)
-          _rest="${_refline#*'`src/'}"
-          _path="src/${_rest%%[:\`]*}"
-          [ -f "$_path" ] || continue
-          defs "$_path"
-          printf '%s\t%s\n' "$_path" "$defs_file" >> "$tmp.defiles"
-          ;;
-      esac
-    done < "$tmp.refs"
-    sort -u "$tmp.defiles" > "$tmp.defiles.sorted"
-    mv "$tmp.defiles.sorted" "$tmp.defiles"
+    # One awk pass prints the distinct cited sources that are in the tree,
+    # so building their definition caches costs one sort in place of a
+    # shell loop that re-read every citation (a paired citation re-read was
+    # one read plus a `[ -f ]` test per citation, ~900 of them on the
+    # threat model) and then sorted the same lines it had just appended.
+    # The pass reads the refs, never the sources: the `[ -f ]` test it
+    # replaces is dropped because defs() covers a missing source the same
+    # way the awk build below covers it -- an empty cache read as either
+    # an undefined symbol or an absent file, both findings the reader
+    # loop reports -- and the loop below tests `[ ! -f "$path" ]` before
+    # it asks, so a cited source that is not there is named there and
+    # never reaches a cache. awk's `seen` keeps each source printed once,
+    # so no sort follows it.
+    awk '
+      {
+        rest = $0
+        comma = index(rest, ",")
+        if (!comma) next
+        rest = substr(rest, comma + 1)
+        bt = index(rest, "`")
+        if (!bt) next
+        rest = substr(rest, bt + 1)
+        sub(/`$/, "", rest)
+        colon = index(rest, ":")
+        path = substr(rest, 1, colon - 1)
+        if (path in seen) next
+        seen[path] = 1
+        print path
+      }
+    ' "$tmp.refs" > "$tmp.defiles.paths"
+    : > "$tmp.defiles"
+    while IFS= read -r _path; do
+      [ -n "$_path" ] || continue
+      [ -f "$_path" ] || continue
+      defs "$_path"
+      printf '%s\t%s\n' "$_path" "$defs_file" >> "$tmp.defiles"
+    done < "$tmp.defiles.paths"
     awk -v refs="$tmp.refs" -v stage="$tmp.defiles" '
       BEGIN {
         while ((getline row < stage) > 0) {
