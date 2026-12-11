@@ -138,5 +138,54 @@ class TaskNames(unittest.TestCase):
         expect("stats block that is not an object" in result.stderr, result.stderr)
 
 
+class Mean(unittest.TestCase):
+    def test_tie_rounds_up_not_to_even(self) -> None:
+        # `format(Fraction(1, 16), ".3f")` is `0.062`: half to even on an
+        # exact tie, where the wall-time line above takes half up.
+        result = summarize_job(
+            {},
+            ['{"task_name":"a","verifier_result":{"rewards":{"reward":0.0625}}}'],
+        )
+        expect(result.returncode == 0, result.stderr)
+        expect("mean reward over 1 scored: 0.063" in result.stdout, result.stdout)
+
+    def test_tiny_negative_mean_is_zero_not_negative_zero(self) -> None:
+        result = summarize_job(
+            {},
+            ['{"task_name":"a","verifier_result":{"rewards":{"reward":-0.00001}}}'],
+        )
+        expect(result.returncode == 0, result.stderr)
+        expect("mean reward over 1 scored: 0.000" in result.stdout, result.stdout)
+        expect("-0.000" not in result.stdout, result.stdout)
+
+    def test_expected_count_reads_through_leading_zeros(self) -> None:
+        # `000...01` spells one trial: bounding the spelling rather than the
+        # value refused it while `1` passed the same one-trial job.
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            job.mkdir()
+            (job / "result.json").write_text('{"stats":{}}', encoding="utf-8")
+            trial = job / "trial0"
+            trial.mkdir()
+            (trial / "result.json").write_text(
+                '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}', encoding="utf-8"
+            )
+            result = subprocess.run(  # noqa: S603
+                [sys.executable, str(HERE / "summarize.py"), str(job), "00000000000000000001"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            expect(result.returncode == 0, result.stderr)
+            expect("mean reward over 1 scored: 1.000" in result.stdout, result.stdout)
+            refused = subprocess.run(  # noqa: S603
+                [sys.executable, str(HERE / "summarize.py"), str(job), "000"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            expect(refused.returncode == 2, refused.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
