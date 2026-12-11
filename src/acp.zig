@@ -777,6 +777,15 @@ test "JSON-RPC requests preserve IDs and reject invalid envelopes" {
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"1.0\",\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":false}"));
+    // A duplicated top-level `id` is refused, never answered with one of
+    // the two ids: the byte walk `rawFloatId` names the first id spelling
+    // while the parsed value would name another, so answering either
+    // could carry an id the request being answered never sent. The parse
+    // refuses the duplicate (`DuplicateField`, answered as a parse error
+    // by the caller); pin it so a parser change to last-wins cannot
+    // silently turn the reply id into whichever spelling came first.
+    try std.testing.expectError(error.DuplicateField, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":1e-400,\"id\":2.5,\"method\":\"initialize\",\"params\":{}}"));
+    try std.testing.expectError(error.DuplicateField, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"id\":\"b\",\"method\":\"initialize\",\"params\":{}}"));
 }
 
 // A client frame is the one input on this connection that arrives from a

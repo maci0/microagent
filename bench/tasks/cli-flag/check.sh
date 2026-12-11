@@ -18,7 +18,11 @@ set -e
 # and by answering 2 whenever the flag is present, so the second input
 # has all-distinct words and the third has one word repeated. A fix
 # that counts distinct words passes all three; either shortcut fails
-# at least one.
+# at least one. The last four cases are held out of setup.sh: the agent
+# works in the tree setup.sh wrote and may read its test there, so a
+# lookup table keyed on the visible inputs would pass every case above
+# while never counting distinct words on any other input. Distinct-
+# word counting passes the held-out cases; the table fails them.
 set -e
 rm -f test_wc.py
 cat > test_wc.py <<'PY'
@@ -39,11 +43,26 @@ assert run(["--unique"], "a b c") == "3"
 assert run(["--unique"], "a a a") == "1"
 assert run([], "") == "0"
 assert run(["--unique"], "") == "0"
+# Held out of setup.sh (see the header): none of these inputs appears
+# there, so an answer table keyed on the visible cases cannot pass.
+assert run(["--unique"], "red blue red green blue") == "3"
+assert run(["--unique"], "solo") == "1"
+assert run([], "one two three four") == "4"
+assert run(["--unique"], "x x y x z y") == "3"
 # An empty or truncated case list must refuse, not pass: with no count
 # check a write the shell truncated but reported success on runs zero
 # cases and still prints ok. `set -e` above refuses a write that
 # reports failure; this refuses one that reports nothing.
-assert ran == 6, f"ran {ran} of 6 cases"
-print("ok")
+assert ran == 10, f"ran {ran} of 10 cases"
+print("cli-flag: ok")
 PY
-exec python3 test_wc.py
+# bench/run.sh reads only this script's exit code, so the verdict line
+# must be enforced here, not merely printed: capture the test's output
+# and refuse unless it is exactly the one verdict line. Output from
+# wc.py goes to the test's capture, not this script's stdout, so a
+# wc.py echoing a verdict line cannot forge this check's output; a
+# truncated write that prints nothing (or prints the line and then
+# dies) refuses here instead of passing on a bare exit 0.
+out=$(python3 test_wc.py) || { printf '%s\n' "$out" >&2; exit 1; }
+printf '%s\n' "$out" >&2
+[ "$out" = "cli-flag: ok" ]

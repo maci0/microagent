@@ -479,11 +479,17 @@ pub const Telemetry = struct {
             // a count nobody sent. Refuse in the integer domain here, where
             // the encoding is still exact; the span attributes above keep it.
             if (r.prompt_reported) blk: {
-                if (r.prompt_tokens > 9007199254740992) break :blk;
+                if (r.prompt_tokens > 9007199254740992) {
+                    t.dropped += 1;
+                    break :blk;
+                }
                 t.observe(.tokens, "input", model, provider, "", @floatFromInt(r.prompt_tokens));
             }
             if (r.completion_reported) blk: {
-                if (r.completion_tokens > 9007199254740992) break :blk;
+                if (r.completion_tokens > 9007199254740992) {
+                    t.dropped += 1;
+                    break :blk;
+                }
                 t.observe(.tokens, "output", model, provider, "", @floatFromInt(r.completion_tokens));
             }
         }
@@ -960,6 +966,10 @@ test "a reported token count past 2^53 never reaches the histogram as its rounde
     t.chatRequest(0, "model", uri, &over, null);
     try std.testing.expectEqual(@as(usize, 1), t.points.items.len);
     try std.testing.expectEqual(Metric.duration, t.points.items[0].metric);
+    // Both refusals are counted, like every other drop: an uncounted
+    // refusal leaves `dropped` naming no loss, so the wire carries a
+    // histogram that silently omits the two counts it refused.
+    try std.testing.expectEqual(@as(usize, 2), t.dropped);
     // Exactly 2^53 is representable and kept.
     var exact: chat.ChatResult = .{ .prompt_tokens = 9007199254740992, .prompt_reported = true };
     defer exact.deinit(std.testing.allocator);

@@ -1212,6 +1212,9 @@ def check_provider_headers(binary: Path, root: Path, url: str) -> None:
     path.write_text('headers = { Authorization = "Bearer stolen" }\n')
     result = invoke(binary, root, url, ["reserved header"], "", MICROAGENT_CONFIG=str(path))
     expect("headers" in result.stderr, result)
+    # Non-empty first: `all` over an empty list is True, so a refused-table
+    # run that never reached the provider would pass on zero requests.
+    expect(len(Provider.post_headers) == 1, Provider.post_headers)
     expect(all(h.get("authorization") == "Bearer test" for h in Provider.post_headers), Provider.post_headers)
 
 
@@ -1243,6 +1246,12 @@ class AcpClient:
         # expected here during a prompt; an error is not, and a case asserts on
         # this list rather than letting `call` drop one in silence.
         self.notifications: list[dict[str, Any]] = []
+        # Error frames swept past by any `call`, kept across calls: the list
+        # above is reset per call, so an error swept by an early call was
+        # gone by `close` unless a case happened to assert on it mid-check.
+        # `close` refuses these: a case that never reads the list must not
+        # pass over an error frame `call` dropped in silence.
+        self.swept_errors: list[dict[str, Any]] = []
 
     def line(self, method: str) -> bytes:
         while b"\n" not in self.pending:
@@ -1275,6 +1284,8 @@ class AcpClient:
             reply = self.next_frame(method)
             if reply.get("id") == self.next_id:
                 return reply
+            if "error" in reply:
+                self.swept_errors.append(reply)
             self.notifications.append(reply)
 
     def close(self) -> None:
@@ -1289,6 +1300,7 @@ class AcpClient:
         already in `notifications` are refused the same way by the cases that
         assert on that list; this refuses the ones no case ever read.
         """
+        expect(not self.swept_errors, f"acp sent error frame(s) no case read: {self.swept_errors!r}")
         self.stdin.close()
         returncode = self.proc.wait(timeout=10)
         self.stdout.close()

@@ -113,7 +113,8 @@ awk -F'\t' '
     return where[name];
   }
   /^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/ { if (!marked) print origin() ": " $0; if (unscoped($0)) print origin() ": " $0 " names no check of its own, and a reason does not make a blanket one narrow"; marked = 0; next }
-  /^[[:space:]]*#/ { if (why($0)) marked = 1; next }
+  /shellcheck[= ]disable=/ { print origin() ": " $0 " disables a check outside the own-line, because-marked form this gate reads; the silent form decides nothing"; marked = 0; next }
+  /^[[:space:]]*#/ { if (why($0)) marked = 1; else marked = 0; next }
   { marked = 0 }
 ' "$tmp/manifest" "$tmp"/*.sh > "$tmp/reasons"
 if [ -s "$tmp/reasons" ]; then
