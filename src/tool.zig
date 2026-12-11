@@ -1436,6 +1436,17 @@ fn bashTimeoutMs(requested: ?u64, ceiling_ms: ?u64) u64 {
 /// starting. The documented default is what a request that names no usable
 /// timeout gets.
 fn requestedTimeoutMs(v: ?std.json.Value) ?u64 {
+    // A positive sub-millisecond float (`0.9`) truncates to 0 in `countArg`'s
+    // `lossyCast`, which read below as "no timeout asked for" and took the
+    // 120 s default for a deadline the model plainly bounded. One millisecond
+    // is the smallest deadline a command can run under, so it is that rather
+    // than the default. Zero itself keeps the default: models send it for
+    // "unlimited", as the test below pins. NaN compares false against both
+    // bounds here and falls through to `countArg`, which answers null for it.
+    if (v) |value| switch (value) {
+        .float => |f| if (f > 0 and f < 1) return 1,
+        else => {},
+    };
     const n = countArg(v) orelse return null;
     return if (n > 0) n else null;
 }
@@ -5506,6 +5517,14 @@ test "a bash timeout that is no number is the default, not no time at all" {
     try std.testing.expectEqual(@as(u64, 60_000), bashTimeoutMs(requestedTimeoutMs(.{ .float = 60_000.5 }), null));
     try std.testing.expectEqual(@as(u64, 60_000), bashTimeoutMs(requestedTimeoutMs(.{ .number_string = "60000" }), null));
     try std.testing.expectEqual(@as(u64, 60_000), bashTimeoutMs(requestedTimeoutMs(.{ .string = "60000" }), null));
+    // A positive fraction of a millisecond truncates to zero in `countArg`,
+    // and read as no timeout asked for it took the default: `0.9` bounded a
+    // command at 120 s. The smallest runnable deadline is the answer, and
+    // NaN and a negative fraction still take the default above.
+    try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .float = 0.9 }), null));
+    try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .float = 0.5 }), null));
+    try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .float = std.math.nan(f64) }), null));
+    try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .float = -0.5 }), null));
 }
 
 test "a glob that cannot reach a credential is not refused for its length alone" {
