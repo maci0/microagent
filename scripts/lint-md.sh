@@ -51,12 +51,20 @@ awk '
     s = line
     n = 0
     while (substr(s, 1, 1) == " " && n < 4) { s = substr(s, 2); n++ }
-    if (n == 4) { stripped = ""; run = 0; return }
+    if (n == 4) { stripped = ""; run = 0; core = ""; return }
     stripped = s
     run = 0
-    if (s == "") return
+    if (s == "") { core = ""; return }
     c = substr(s, 1, 1)
     for (i = 1; substr(s, i, 1) == c; i++) run++
+    # A closing fence may carry trailing spaces or tabs and nothing else
+    # (CommonMark), so the run is compared against the line with that
+    # trailing whitespace removed rather than the whole line: requiring the
+    # run to be the whole line read a closing line padded with a space as
+    # never closing the block, and the rest of the file was reported as
+    # code while a renderer shows it as prose.
+    core = s
+    sub(/[ \t]+$/, "", core)
   }
   # The fence state belongs to one file. Left to run from the file before, an
   # unclosed fence in one file is cancelled by the first fence in the next, and
@@ -76,7 +84,7 @@ awk '
         # block is content. Closing on it read the rest of the block as
         # prose and the real closing line as a new opening, so everything
         # after it went unchecked inside a fence the gate thought was open.
-        if (substr(stripped, 1, 1) == fence_char && run == length(stripped) && run >= fence_n) { infence = 0; is_fence = 1 }
+        if (substr(stripped, 1, 1) == fence_char && run == length(core) && run >= fence_n) { infence = 0; is_fence = 1 }
       } else {
         fence_char = substr(stripped, 1, 1); fence_n = run; infence = 1; is_fence = 1
       }

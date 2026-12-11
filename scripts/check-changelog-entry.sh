@@ -102,17 +102,25 @@ entry="$(awk '
 		s = line
 		n = 0
 		while (substr(s, 1, 1) == " " && n < 4) { s = substr(s, 2); n++ }
-		if (n == 4) { stripped = ""; run = 0; return }
+		if (n == 4) { stripped = ""; run = 0; core = ""; return }
 		stripped = s
 		run = 0
-		if (s == "") return
+		if (s == "") { core = ""; return }
 		c = substr(s, 1, 1)
 		for (i = 1; substr(s, i, 1) == c; i++) run++
+		# A closing fence may carry trailing spaces or tabs and nothing
+		# else (CommonMark), compared here against the line with that
+		# trailing whitespace removed: requiring the run to be the whole
+		# line read a padded closing line as never closing, so the entry
+		# bullet after it was hidden inside a fence a renderer has closed
+		# and this gate refused a tree carrying an entry.
+		core = s
+		sub(/[ \t]+$/, "", core)
 	}
 	{
 		fence_scan($0)
 		if (in_fence) {
-			if (substr(stripped, 1, 3) == fence_char fence_char fence_char && run == length(stripped) && run >= fence_n) in_fence = 0
+			if (substr(stripped, 1, 3) == fence_char fence_char fence_char && run == length(core) && run >= fence_n) in_fence = 0
 			next
 		}
 		if (substr(stripped, 1, 3) == "```" || substr(stripped, 1, 3) == "~~~") {

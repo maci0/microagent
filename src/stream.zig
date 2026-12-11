@@ -151,20 +151,22 @@ fn argumentsAreAnObject(gpa: std.mem.Allocator, args: []const u8) bool {
     return std.json.validate(gpa, trimmed) catch false;
 }
 
-/// Whether the bytes a slot already holds end a whole object, read off the
-/// last byte alone. A fragment only resets a slot when what the slot holds is
-/// already whole, so this is the only question the per-fragment path asks, and
-/// it costs one byte rather than a JSON validation of the whole fragment on
-/// every frame that re-announces an id. `keepRunnableCalls` still validates
-/// each call's arguments whole before anything is dispatched.
+/// Whether the bytes a slot already holds end a whole object. A fragment
+/// only resets a slot when what the slot holds is already whole, so this is
+/// the only question the per-fragment path asks, and walking only the
+/// trailing whitespace run costs a JSON validation of the whole fragment on
+/// none of the frames that re-announce an id. `keepRunnableCalls` still
+/// validates each call's arguments whole before anything is dispatched.
 fn heldIsWholeObject(held: []const u8) bool {
-    // The last byte decides this alone needs no trim scan: a held buffer whose
-    // last byte is not `}` cannot end a whole object after trimming trailing
-    // space, and the common held case is a whole object ending in `}`.
-    if (held.len == 0 or held[held.len - 1] != '}') return false;
-    // Ending in `}` already settles the trimmed tail: the trim above could
-    // only trim trailing space, and there is none past a final `}`.
-    return held[0] == '{';
+    // A held buffer ending in whitespace after `}` is still a whole object:
+    // a provider that pads its arguments with a trailing space records that
+    // whole object, and a repeated delivery of it must reset the slot rather
+    // than glue a second copy onto the first and lose the call. The walk
+    // below stops at the first non-space byte from the end, which for the
+    // common case (a whole object ending in `}`) is the last byte.
+    var last: usize = held.len;
+    while (last > 0 and (held[last - 1] == ' ' or held[last - 1] == '\t' or held[last - 1] == '\r' or held[last - 1] == '\n')) last -= 1;
+    return last != 0 and held[last - 1] == '}' and held[0] == '{';
 }
 
 /// The frame shapes `applyFrame` reads, declared so the common frame parses
@@ -1718,8 +1720,30 @@ test "a slot the stream announced twice keeps the arguments the provider sent" {
     try std.testing.expectEqualStrings("{\"path\":\"a.zig\"}", calls.items[0].args.items);
 }
 
+// A provider that pads the argument object it sends with trailing
+// whitespace still ends a whole object, so a replay of that padded
+// delivery resets the slot like any other: reading only the very last
+// byte glued the second copy onto the padded first and dropped the call.
+test "a replay of whitespace-padded arguments still resets the slot" {
+    const gpa = std.testing.allocator;
+    var run_state = std.heap.ArenaAllocator.init(gpa);
+    defer run_state.deinit();
+    const arena = run_state.allocator();
+
+    var result: chat_mod.ChatResult = .{};
+    var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
+    defer chat_mod.deinitCalls(arena, &calls);
+
+    try applyCallDelta(arena, .{ .integer = 0 }, "call_1", "read", "{\"path\":\"a.zig\"} ", &result, &calls);
+    try applyCallDelta(arena, .{ .integer = 0 }, "call_1", "read", "{\"path\":\"a.zig\"} ", &result, &calls);
+
+    const dropped = keepRunnableCalls(arena, &calls);
+    try std.testing.expectEqual(@as(usize, 0), dropped.unusable());
+    try std.testing.expectEqualStrings("{\"path\":\"a.zig\"} ", calls.items[0].args.items);
+}
+
 // A call streamed one argument at a time is the ordinary shape and is not a
-// replay: no fragment re-announces the id, so the pieces still concatenate.
+// replay: no fragment re-announces the id, so the pieces concatenate into one object.
 test "a call streamed in fragments still reads as one argument object" {
     const gpa = std.testing.allocator;
     var run_state = std.heap.ArenaAllocator.init(gpa);
