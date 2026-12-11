@@ -87,7 +87,20 @@ def check() -> None:
         marker = directory / "descendant.pid"
         for mode, expected in (("normal", 0), ("term", 124), ("ignore", 124)):
             try:
+                started = time.monotonic()
                 result = invoke(directory, ["1", temp, sys.executable, str(leader), mode])
+                # The 1-second deadline decides these cases, so the run must
+                # end near it: a runner that honored the deadline but then
+                # burned seconds in cleanup would pass every exit code here
+                # while inflating every benchmark wall time it bounds. The
+                # invoke timeout (9s) is only the hang backstop, not this.
+                # "term" dies on the deadline signal, so its run ends near
+                # 1s; "ignore" spends the runner's 5-second flush grace by
+                # design, so its bound is the deadline plus that grace.
+                if mode == "term":
+                    expect(time.monotonic() - started < 5, "the 1-second deadline was not enforced promptly")
+                elif mode == "ignore":
+                    expect(time.monotonic() - started < 8, "the flush grace after the deadline ran unbounded")
                 expect(marker.exists(), result.stderr)
                 expect(result.returncode == expected, result.stderr)
                 # The descendant holds stdout open while paused. communicate

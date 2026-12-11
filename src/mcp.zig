@@ -1259,7 +1259,7 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
     }
     if (total == 0) return "(the MCP server returned no text)";
     if (total > cap) {
-        const kept = chat.clamp(buf.items, cap - chat.truncation_note_room);
+        const kept = chat.clamp(buf.items, cap -| chat.truncation_note_room);
         return chat.truncationNote(arena, kept, cap, total);
     }
     return buf.items;
@@ -1296,7 +1296,7 @@ fn cappedJson(arena: std.mem.Allocator, value: std.json.Value, cap: usize) ![]co
             try std.json.Stringify.value(value, .{}, &count.writer);
             const total: usize = @intCast(count.fullCount());
             const text = writer.buffered();
-            const kept = chat.clamp(text, cap - chat.truncation_note_room);
+            const kept = chat.clamp(text, cap -| chat.truncation_note_room);
             return chat.truncationNote(arena, kept, cap, total);
         },
     };
@@ -3871,6 +3871,28 @@ test "a text result cut at the cap keeps whole characters" {
     const cut_emoji = try resultText(arena, "srv", try std.json.parseFromSliceLeaky(std.json.Value, emoji_arena, emoji, .{}));
     try std.testing.expect(cut_emoji.len <= chat.max_tool_output);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut_emoji));
+}
+
+// A cap below the truncation note's room cannot be reached through
+// resultText (its cap is the tool-output ceiling) or describeError (1024),
+// but cappedJson is the one place the subtraction lives: with an ordinary
+// subtraction a small cap panics in Debug and wraps in Release, so the cut
+// needs the saturating form, and this is the test that would have caught the
+// plain one.
+test "a structured value under a cap smaller than the note's room is cut without wrapping" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"", .{});
+    const cut = try cappedJson(arena, value, 16);
+    // Not checkTruncationNote: that helper pins resultText's own cap. Here
+    // the note's figures are parsed directly so both numbers are pinned.
+    const marker = "... [tool output truncated at 16 of ";
+    const at = std.mem.indexOf(u8, cut, marker) orelse return error.TestUnexpectedResult;
+    const total = std.fmt.parseInt(u64, cut[at + marker.len ..][0..2], 10) catch return error.TestUnexpectedResult;
+    try std.testing.expect(total > 16);
+    try std.testing.expect(std.mem.endsWith(u8, cut, "bytes]"));
 }
 
 // A server's structured result is server output the model reads, so it is

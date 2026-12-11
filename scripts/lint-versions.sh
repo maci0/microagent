@@ -163,6 +163,13 @@ for prose in README.md CONTRIBUTING.md; do
   test -f "$prose" || { echo "no $prose, so the Zig version it names cannot be checked" >&2; exit 1; }
   zig_lines="$(grep -i 'zig' "$prose" || true)"
   zig_versions="$(printf '%s\n' "$zig_lines" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+  # A Zig line naming no version, or no Zig line at all, names no version to
+  # check: the stale test below then reads empty and passes, so a contributor
+  # is told nothing to install while the gate stays green. Require the pin
+  # itself on a Zig line, as the prose-floor checks require their line.
+  printf '%s\n' "$zig_versions" | grep -qx "$ZIG_VERSION" || {
+    echo "$prose names no Zig $ZIG_VERSION on any Zig line: a contributor following it is told no version to install, and the stale-version check has nothing to read" >&2;
+    echo "a bump to .minimum_zig_version has to bump the Zig version named here with it" >&2; bad=1; }
   stale="$(printf '%s\n' "$zig_versions" | grep -vx "$ZIG_VERSION" | sort -u || true)"
   test -z "$stale" || {
     echo "$prose names Zig $stale, not $ZIG_VERSION, the version build.zig.zon declares and setup-zig installs: a contributor following it builds with a compiler no release was built with, and nothing else in the gate reads the line" >&2;

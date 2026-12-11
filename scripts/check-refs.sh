@@ -140,8 +140,12 @@ for file in "$@"; do
   # pipeline under `set -e`, so a missing file aborts the script before the
   # `|| status` can record it, and the gate's own fixture checks that a missing
   # input is refused rather than read as an empty citation list.
+  test -r "$file" || {
+    printf '%s: cannot be read, so its citations cannot be checked\n' "$file" >&2
+    exit 1
+  }
   { tr '\n' ' ' < "$file" || true; } |
-    grep -oE '`[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?`, `src/[a-z_]+\.zig:[0-9]+(-[0-9]+)?`|`src/[a-z_]+\.zig:[0-9]+(-[0-9]+)?`' \
+    grep -oE '`[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*`, `src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`|`src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`' \
     > "$tmp.refs" || status=$?
   [ -f "$file" ] || {
     printf '%s: is not in the tree\n' "$file" >&2
