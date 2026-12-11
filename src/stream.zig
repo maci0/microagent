@@ -2504,3 +2504,70 @@ fn frameWithUsage(arena: std.mem.Allocator, prompt: u64, completion: u64, total:
     });
     return buf.items();
 }
+
+// The declared parse and the generic parse are two forms of one frame: the
+// first is taken when the whole payload matches the declared frame, the
+// second when it does not, and a provider never says which one a frame took.
+// Every field either form folds must therefore land the same way, or the
+// same response folds differently by which spellings a gateway happened to
+// use. Each pair below is one frame written twice: once in the declared
+// shape, once with a second choice whose delta is not a delta, which the
+// declared parse refuses whole and the generic walk never reads past the
+// first choice. Feeding the pair must leave the same result, call for call
+// and token for token, and neither may count as unparsable. A change to one
+// form that the other does not share fails here instead of in a run whose
+// provider spoke the other spelling.
+test "the declared and generic parses fold one frame the same way" {
+    const gpa = std.testing.allocator;
+    // A shape the declared frame cannot hold, past a first choice both read.
+    const refuse = ",{\"delta\":{\"content\":5}}";
+    const Case = struct { declared: []const u8, generic: []const u8 };
+    const cases = [_]Case{
+        .{ .declared = "{\"model\":\"m1\",\"system_fingerprint\":\"fp1\",\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22,\"total_tokens\":33,\"completion_tokens_details\":{\"reasoning_tokens\":44},\"prompt_tokens_details\":{\"cached_tokens\":55}},\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"reasoning_content\":\"why\",\"content\":\"hello\"}}]}", .generic = "{\"model\":\"m1\",\"system_fingerprint\":\"fp1\",\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22,\"total_tokens\":33,\"completion_tokens_details\":{\"reasoning_tokens\":44},\"prompt_tokens_details\":{\"cached_tokens\":55}},\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{\"reasoning_content\":\"why\",\"content\":\"hello\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"usage\":{\"prompt_tokens\":900,\"cache_read_input_tokens\":768},\"choices\":[{\"delta\":{}}]}", .generic = "{\"usage\":{\"prompt_tokens\":900,\"cache_read_input_tokens\":768},\"choices\":[{\"delta\":{}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}},{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":1}\"}},{\"id\":\"c\",\"function\":{\"name\":\"bash\",\"arguments\":\"x\"}},{\"index\":\"2\",\"id\":\"d\",\"function\":{\"name\":\"git\",\"arguments\":\"y\"}}]}}]}", .generic = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}},{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":1}\"}},{\"id\":\"c\",\"function\":{\"name\":\"bash\",\"arguments\":\"x\"}},{\"index\":\"2\",\"id\":\"d\",\"function\":{\"name\":\"git\",\"arguments\":\"y\"}}]}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":true,\"id\":\"t\",\"function\":{\"arguments\":\"aa\"}},{\"index\":1.9,\"id\":\"f\",\"function\":{\"arguments\":\"bb\"}},{\"index\":-1,\"id\":\"n\",\"function\":{\"arguments\":\"cc\"}},{\"index\":1e30,\"id\":\"h\",\"function\":{\"arguments\":\"dd\"}}]}}]}", .generic = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":true,\"id\":\"t\",\"function\":{\"arguments\":\"aa\"}},{\"index\":1.9,\"id\":\"f\",\"function\":{\"arguments\":\"bb\"}},{\"index\":-1,\"id\":\"n\",\"function\":{\"arguments\":\"cc\"}},{\"index\":1e30,\"id\":\"h\",\"function\":{\"arguments\":\"dd\"}}]}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"error\":{\"code\":\"E1\",\"message\":\"boom\"},\"choices\":[{\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"error\":{\"code\":\"E1\",\"message\":\"boom\"},\"choices\":[{\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"error\":\"plain failure\",\"choices\":[{\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"error\":\"plain failure\",\"choices\":[{\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"error\":5,\"choices\":[{\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"error\":5,\"choices\":[{\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"error\":{\"code\":\"onlycode\"},\"choices\":[{\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"error\":{\"code\":\"onlycode\"},\"choices\":[{\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"finish_reason\":7,\"delta\":{\"content\":\"x\"}}]}", .generic = "{\"choices\":[{\"finish_reason\":7,\"delta\":{\"content\":\"x\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"finish_reason\":\"length\"}]}", .generic = "{\"choices\":[{\"finish_reason\":\"length\"}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":null,\"finish_reason\":\"stop\"}]}", .generic = "{\"choices\":[{\"delta\":null,\"finish_reason\":\"stop\"}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}", .generic = "{\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"prompt_cache_hit_tokens\":0},\"choices\":[{\"delta\":{\"content\":\"caf\\u00e9 \\ud83d\\ude80\"}}]}", .generic = "{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"prompt_cache_hit_tokens\":0},\"choices\":[{\"delta\":{\"content\":\"caf\\u00e9 \\ud83d\\ude80\"}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":{\"tool_calls\":[]}},{\"delta\":{\"content\":\"second-choice\"}}]}", .generic = "{\"choices\":[{\"delta\":{\"tool_calls\":[]}}" ++ refuse ++ "]}" },
+    };
+    for (cases) |case| {
+        var a = FrameSink.init(gpa);
+        defer a.deinit();
+        try a.feed(case.declared);
+        var b = FrameSink.init(gpa);
+        defer b.deinit();
+        try b.feed(case.generic);
+        try std.testing.expectEqual(@as(usize, 0), a.unparsable);
+        try std.testing.expectEqual(@as(usize, 0), b.unparsable);
+        try std.testing.expectEqualStrings(a.result.content.items, b.result.content.items);
+        try std.testing.expectEqualStrings(a.result.reasoning_content.items, b.result.reasoning_content.items);
+        try std.testing.expectEqualStrings(a.out_buf.items, b.out_buf.items);
+        try std.testing.expectEqualStrings(a.result.served_model, b.result.served_model);
+        try std.testing.expectEqualStrings(a.result.fingerprint, b.result.fingerprint);
+        try std.testing.expectEqualStrings(a.result.finish_reason, b.result.finish_reason);
+        try std.testing.expectEqualStrings(a.result.stream_error, b.result.stream_error);
+        try std.testing.expectEqual(a.result.prompt_tokens, b.result.prompt_tokens);
+        try std.testing.expectEqual(a.result.completion_tokens, b.result.completion_tokens);
+        try std.testing.expectEqual(a.result.total_tokens, b.result.total_tokens);
+        try std.testing.expectEqual(a.result.total_from_provider, b.result.total_from_provider);
+        try std.testing.expectEqual(a.result.reasoning_tokens, b.result.reasoning_tokens);
+        try std.testing.expectEqual(a.result.cached_tokens, b.result.cached_tokens);
+        try std.testing.expectEqual(a.result.streamed, b.result.streamed);
+        try std.testing.expectEqual(a.result.dropped, b.result.dropped);
+        try std.testing.expectEqual(a.calls.items.len, b.calls.items.len);
+        for (a.calls.items, b.calls.items) |ca, cb| {
+            try std.testing.expectEqualStrings(ca.id, cb.id);
+            try std.testing.expectEqualStrings(ca.name, cb.name);
+            try std.testing.expectEqualStrings(ca.args.items, cb.args.items);
+            try std.testing.expectEqual(ca.received, cb.received);
+        }
+    }
+}

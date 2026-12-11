@@ -78,8 +78,26 @@ fi
 
 # A bullet is the entry. A heading with nothing under it is the shape
 # `check-unreleased` already accepts, and it is exactly the tree this refuses:
-# the section was edited and still describes no change.
+# the section was edited and still describes no change. A fenced block is not
+# the section: a template showing the heading or a bullet inside ``` fences
+# describes no change, so fences are tracked (any run of 3+ backticks or
+# tildes opens one, and only a run of the same character at least as long
+# closes it) and their lines are never read as a heading or an entry.
 entry="$(awk '
+	function fence_len(line,   n) {
+		n = 0
+		while (substr(line, n + 1, 1) == substr(line, 1, 1)) n++
+		return n
+	}
+	{
+		if (in_fence) {
+			if (substr($0, 1, 3) == fence_char fence_char fence_char && fence_len($0) >= fence_n) in_fence = 0
+			next
+		}
+		if (substr($0, 1, 3) == "```" || substr($0, 1, 3) == "~~~") {
+			fence_char = substr($0, 1, 1); fence_n = fence_len($0); in_fence = 1; next
+		}
+	}
 	index($0, "## [Unreleased]") == 1 { inside = 1; next }
 	/^## / { inside = 0 }
 	inside && /^- / { print "entry"; exit }
