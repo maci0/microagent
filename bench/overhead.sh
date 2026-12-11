@@ -67,7 +67,26 @@ for agent in $agents; do
 	# A wrong-mode figure fails the run, not only the stderr line: a caller
 	# gating on the exit read a Debug startup time as shipped anyway.
 	if [ "$agent" = microagent ]; then
-		mode_line=$(run_bounded 30 "$work" "$agent" --version 2>/dev/null || true)
+		# Redirected to a file, not captured: a substitution runs run_bounded in a
+		# subshell whose wait the parent's trap cannot interrupt (the signal waits
+		# behind the `--version` for its full 30 s bound and the child is never
+		# forwarded the stop), exactly the deferred-trap case the maxrss probe below
+		# already avoids by reading its file back.
+		run_bounded 30 "$work" "$agent" --version >"$work/version" 2>/dev/null || true
+		# Read by the shell itself, as the peak below: the file's last line without
+		# a forked cat beside the probe. An empty/unread file leaves mode_line empty,
+		# which the badge check below refuses as an unproven mode.
+		mode_line=
+		{
+			IFS= read -r mode_line || mode_line=${mode_line:-}
+			# A second line is no longer the one version line either: keep the
+			# trailing space trick below defeating a badge on the last line, which
+			# reading only the first line would instead silently discard.
+			if [ -n "$mode_line" ]; then
+				IFS= read -r _extra_line && mode_line="$mode_line "
+			fi
+		} <"$work/version"
+		rm -f "$work/version"
 		# One line only: `*" (ReleaseSmall)"` over the whole capture matches
 		# a banner whose last line ends in the badge while its version line
 		# does not, so a garbled or multi-line --version read as shipped.
