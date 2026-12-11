@@ -253,9 +253,14 @@ fn applyFinishReason(gpa: std.mem.Allocator, result: *chat_mod.ChatResult, value
 /// read out of the frame's own arena, and the caller prints them through the
 /// same escaping as any other provider text.
 fn noteStreamError(gpa: std.mem.Allocator, result: *chat_mod.ChatResult, value: ?std.json.Value) !void {
+    // The first report is the one kept, so a frame past it folds nothing:
+    // testing that before the absent/null spellings keeps the common frame
+    // (no error yet, no error field) to one field test. Same three returns,
+    // reordered; the reads below run only where one of them let the frame
+    // through.
+    if (result.stream_error.len != 0) return;
     const v = value orelse return;
     if (v == .null) return;
-    if (result.stream_error.len != 0) return;
     var code: ?[]const u8 = null;
     var message: ?[]const u8 = null;
     if (v == .object) {
@@ -506,6 +511,13 @@ fn usageAbsent(v: ?std.json.Value) bool {
 /// `applyCallDelta`; a fractional one is refused and counted unparsable
 /// below, leaving the count an earlier frame billed standing.
 fn usageCount(v: ?std.json.Value, unparsable: *usize) ?u64 {
+    // Absent and JSON null answer null in both readers below, verbatim:
+    // `maybeNum` returns null for a missing optional and for `.null`
+    // (`countArg`'s null arm), and the float arm does not run on either.
+    // Spelling that here keeps the parse-and-count for the common frame —
+    // a stream sends usage on few frames — from paying two reader calls
+    // per absent counter to learn it.
+    if (usageAbsent(v)) return null;
     if (v) |value| switch (value) {
         .float => |f| if (!(f >= 0 and @floor(f) == f)) {
             unparsable.* += 1;
