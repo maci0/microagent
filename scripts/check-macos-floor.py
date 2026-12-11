@@ -138,7 +138,7 @@ def _build_version_floor(fd: object, size: int, ncmds: int, sizeofcmds: int) -> 
     return found
 
 
-def stamped_floor(path: Path) -> tuple[int, int, int]:
+def stamped_floor(path: Path) -> tuple[tuple[int, int, int], int]:
     # Only the header and the load commands are read, at their offsets: the
     # asset body is never pulled in to answer a question about its header, so
     # the cost is the commands' size rather than the whole binary's. The file
@@ -166,27 +166,19 @@ def stamped_floor(path: Path) -> tuple[int, int, int]:
         except OSError as err:
             raise RefusedError(f"cannot be read: {err}") from err
         if found is not None:
-            return found
+            return found, struct.unpack_from("<I", header, 24)[0]
     raise RefusedError("has no LC_BUILD_VERSION load command, so no minimum macOS version is stamped")
 
 
 def check(path: Path, floor: str) -> None:
     want = floor_tuple(floor)
-    got = stamped_floor(path)
+    got, flags = stamped_floor(path)
     if got != want:
         raise RefusedError(f"stamps macOS {_dotted(got)} as its minimum, not the {floor} floor it was built for")
-    # The floor is agreed; the PIE flag in the same 32-byte header is read
-    # back now so a non-PIE Mach-O is refused here, on the only check every
-    # macOS asset already passes through, rather than installed a second
-    # gate beside check-hardening (which reads ELF headers only).
-    try:
-        with path.open("rb") as handle:
-            header = handle.read(32)
-    except OSError as err:
-        raise RefusedError(f"cannot be read: {err}") from err
-    if len(header) < 32:
-        raise RefusedError("is truncated inside its Mach-O header")
-    flags = struct.unpack_from("<I", header, 24)[0]
+    # The PIE flag rides in the same 32-byte header the floor read already
+    # holds, so it is checked from that read rather than a second open of
+    # the asset: one open and one header read answer both questions on the
+    # only check every macOS asset already passes through.
     if not flags & MH_PIE:
         raise RefusedError("is not a position-independent executable (MH_PIE clear in its Mach-O flags)")
 
