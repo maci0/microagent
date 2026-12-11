@@ -561,9 +561,12 @@ class Microagent(BaseAgent):
                 "-Doptimize=ReleaseSmall` and copies it here), "
                 "or set MICROAGENT_BINARY"
             )
-        # The mode is checked on the host, before the upload: inside the
-        # container only its --version line is logged, and a Debug binary
-        # that runs there would be scored as the shipped mode's figure.
+        # The mode is checked on the host, before the upload, and again on
+        # the container's own --version line below: a binary that runs on
+        # the host in ReleaseSmall is the file uploaded, but only the
+        # container line proves the file that scored ran in that mode;
+        # logging it without checking scored a Debug binary that merely
+        # ran there as the shipped mode's figure.
         try:
             host_version = await asyncio.to_thread(
                 subprocess.run,
@@ -623,6 +626,12 @@ class Microagent(BaseAgent):
             raise RuntimeError(f"microagent did not run in the container: {result.stdout or ''}{result.stderr or ''}")
         version_line = (result.stdout or "").strip().splitlines()
         self.logger.info("microagent ready: %s", version_line[0] if version_line else "")
+        # Checked, not only logged: the first line is the container binary's
+        # own --version (the CA probe's count, when present, follows it),
+        # so a Debug or garbled line refuses here exactly as the host line
+        # refuses above, before any trial runs against a build whose
+        # figures must not read as ReleaseSmall.
+        check_shipped_mode(Path(REMOTE_PATH), version_line[0] if version_line else "")
         if bundle is not None:
             # The probe ran after `&& --version`, so its line follows the
             # version line in stdout. A missing bundle is not the same as no
