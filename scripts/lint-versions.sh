@@ -122,7 +122,67 @@ done
 # by the same `sed` shape as the two manifests, so a reworded line is reported
 # rather than skipped.
 venv_action=".github/actions/setup-linters/action.yml"
-venv_target_raw="$(sed -n 's/.*uv venv --python[= ]["'"'"']*\([0-9][0-9.]*\).*/\1/p' "$venv_action")"
+# The action is read once, for every fact below it answers: which
+# interpreter its venv is built for, which step the uv install reads its
+# version from, whether it asks the Makefile for the uv and ShellCheck
+# versions, which step ids it declares, and the ShellCheck release URL's
+# version. Each fact was its own sed scan of the same file -- six scans
+# of one small file per run -- and the scans share nothing but the path,
+# so one awk pass prints them all as `key<TAB>value` lines, one line per
+# match as the seds printed them, and the assignments below append under
+# the same key with the newline a second match carries, which is what
+# single_line blanks. The patterns are the seds' own, spelled in awk:
+# the version: line's `}}` and the URL's slashes need no escaping here.
+venv_target_raw=
+uv_step_raw=
+uv_asked=
+uv_ids=
+sc_asked=
+sc_url_raw=
+while IFS="$(printf '\t')" read -r _fact _value; do
+  case "$_fact" in
+    venv) venv_target_raw="${venv_target_raw:+$venv_target_raw
+}$_value" ;;
+    uvstep) uv_step_raw="${uv_step_raw:+$uv_step_raw
+}$_value" ;;
+    uvasked) uv_asked="${uv_asked:+$uv_asked
+}$_value" ;;
+    uvids) uv_ids="${uv_ids:+$uv_ids
+}$_value" ;;
+    scasked) sc_asked="${sc_asked:+$sc_asked
+}$_value" ;;
+    scurl) sc_url_raw="${sc_url_raw:+$sc_url_raw
+}$_value" ;;
+  esac
+done <<EOF
+$(awk '
+  /uv venv --python[= ]["'"'"']*[0-9][0-9.]*/ {
+    line = $0
+    sub(/.*uv venv --python[= ]["'"'"']*/, "", line)
+    sub(/[^0-9.].*$/, "", line)
+    printf "venv\t%s\n", line
+  }
+  /^[ \t]*version:[ \t]*["'"'"']*.*steps\.[A-Za-z0-9_-]*\.outputs\.version }}["'"'"']*[ \t]*$/ {
+    line = $0
+    sub(/.*steps\./, "", line)
+    sub(/\.outputs\.version.*$/, "", line)
+    printf "uvstep\t%s\n", line
+  }
+  /make --no-print-directory required-uv-version/ { printf "uvasked\trequired-uv-version\n" }
+  /^[ \t]*id: [A-Za-z0-9_-]*$/ {
+    line = $0
+    sub(/^[ \t]*id: /, "", line)
+    printf "uvids\t%s\n", line
+  }
+  /make --no-print-directory required-shellcheck-version/ { printf "scasked\trequired-shellcheck-version\n" }
+  /shellcheck\/releases\/download\/v[^\/]*\// {
+    line = $0
+    sub(/.*shellcheck\/releases\/download\/v/, "", line)
+    sub(/\/.*$/, "", line)
+    printf "scurl\t%s\n", line
+  }
+' "$venv_action")
+EOF
 venv_target="$(single_line "$venv_target_raw")"
 venv_py="$(python_py "$venv_target")"
 { [ -n "$ruff_target" ] && [ -n "$venv_target" ] && [ "$ruff_target" = "$venv_py" ]; } || {
@@ -157,15 +217,10 @@ harbor_venv_py="$(python_py "$harbor_venv_target")"
 # check is that the action still asks: a `version:` carrying a literal, a step
 # that stopped running `make`, or a `version:` naming an id no step declares is
 # a second place the pin moves without the file that names it.
-uv_step_raw="$(sed -n 's/^[[:space:]]*version:[[:space:]]*["'"'"']*.*steps\.\([A-Za-z0-9_-]*\)\.outputs\.version }}["'"'"']*[[:space:]]*$/\1/p' "$venv_action")"
 uv_step="$(single_line "$uv_step_raw")"
-uv_asked="$(sed -n 's/.*make --no-print-directory required-uv-version.*/required-uv-version/p' "$venv_action")"
-uv_ids="$(sed -n 's/^[[:space:]]*id: \([A-Za-z0-9_-]*\)$/\1/p' "$venv_action")"
 { [ "$uv_asked" = required-uv-version ] && [ -n "$uv_step" ] && printf '%s\n' "$uv_ids" | grep -qx -- "$uv_step"; } || {
   echo "$venv_action installs no uv version the Makefile names: UV_VERSION is what 'make --no-print-directory required-uv-version' prints, and the step that installs uv reads no such output, its version: naming step '${uv_step:-none}', so setup-uv installs whichever release is newest and the program that resolves the hashed locks changes without a diff" >&2;
   echo "the step that installs uv has to read 'make --no-print-directory required-uv-version' into an output and pass that output as its version:" >&2; bad=1; }
-sc_asked="$(sed -n 's/.*make --no-print-directory required-shellcheck-version.*/required-shellcheck-version/p' "$venv_action")"
-sc_url_raw="$(sed -n 's|.*shellcheck/releases/download/v\([^/]*\)/.*|\1|p' "$venv_action")"
 sc_url="$(single_line "$sc_url_raw")"
 # because: '${version}' is literal text in the action's URL, not a variable to expand here
 # shellcheck disable=SC2016
@@ -184,8 +239,11 @@ sc_url="$(single_line "$sc_url_raw")"
 # file is some other tool's pin.
 for prose in README.md CONTRIBUTING.md; do
   test -f "$prose" || { echo "no $prose, so the Zig version it names cannot be checked" >&2; exit 1; }
-  zig_lines="$(grep -i 'zig' "$prose" || true)"
-  zig_versions="$(printf '%s\n' "$zig_lines" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' || true)"
+  # One pass for the versions the Zig lines name: grep -i into grep -oE
+  # forked twice per prose file to print what one awk prints -- every
+  # version-shaped string on a line naming Zig, in file order, one per
+  # line as the greps printed them.
+  zig_versions="$(awk 'tolower($0) ~ /zig/ { line = $0; while (match(line, /[0-9]+\.[0-9]+\.[0-9]+/)) { print substr(line, RSTART, RLENGTH); line = substr(line, RSTART + RLENGTH) } }' "$prose" || true)"
   # A Zig line naming no version, or no Zig line at all, names no version to
   # check: the stale test below then reads empty and passes, so a contributor
   # is told nothing to install while the gate stays green. Require the pin

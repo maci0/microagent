@@ -52,7 +52,7 @@ tmp="$(mktemp)"
 # work it had already done. The answers are cached per file for the run.
 defs_dir="$tmp.defs"
 mkdir "$defs_dir"
-trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten" "${stage:-}"' EXIT
+trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten" "$tmp.resolved" "$tmp.defiles" "${stage:-}"' EXIT
 unfixed=0
 stage=
 
@@ -63,53 +63,32 @@ stage=
 # struct is the same declaration written inside one, and nothing else in the
 # tree spells a name that way. So a line is a definition when it matches one of
 # those and the name is a word on it.
-# Answers for the most recently asked-about source stay in variables, so a
-# repeat ask costs nothing; every source's answers stay in its cache file
-# under $defs_dir for the whole run, and asking about another source
-# repoints at its cache file rather than rebuilding it. Sources never
-# change mid-run (this script writes citations, not sources), so a cache
-# file read once stays true for the run.
+# Every source's answers stay in its cache file under $defs_dir for the
+# whole run, built once by defs() below. Sources never change mid-run
+# (this script writes citations, not sources), so a cache file read once
+# stays true for the run.
 # Citations interleave sources -- the threat model walks one source, then
-# another, then the first again -- so holding only the last source's
-# answer forked a printf|tr pair to name the cache file and an awk over
-# that file for nearly every citation: 395 such switches and 853 lookups
-# in one gated run, each re-deriving an answer the run had already
-# printed. The lookups no longer fork at all: a definitions file holds one
-# short line per definition in one source, and the shell reads it with its
-# own loop where the forked awk read it before. The cache name is the
-# source path under $defs_dir by concatenation, so naming it is not a
-# fork either; the directory it needs is made once, when the file is.
+# another, then the first again -- and a paired citation used to rescan
+# its source's whole cache file in the shell to find one name: 405 source
+# switches and 864 lookups in one gated run, each scan walking up to a
+# couple of thousand short lines to re-derive an answer the cache already
+# held. Instead the citations of one checked file are resolved in one
+# awk pass (see the per-file resolution below): the pass loads every
+# cited source's cache into a hash keyed by path and name and prints, per
+# citation in the order read, the line that name is defined on (empty for
+# a bare or undefined one), and the loop below consumes that answer per
+# citation from fd 3. First definition only, as the cache holds it: a
+# second same-named definition (a test local, a second method) is a
+# different symbol the name alone cannot intend, and joining both lines
+# made a correct first-definition citation read as matching neither.
 defs_for=
 defs_file=
 lines_for=
 lines=
-got_for=
-got_file=
-got=
-
-lookup() {
-  if [ "$1" = "$got_for" ] && [ "$defs_file" = "$got_file" ]; then
-    return
-  fi
-  got_for="$1"
-  got_file="$defs_file"
-  # The first definition only: a second same-named definition (a test local,
-  # a second method) is a different symbol the name alone cannot intend,
-  # and joining both lines made a correct first-definition citation read
-  # as matching neither. The `break` keeps the scan from printing the rest.
-  got=
-  _sym="$1"
-  while IFS= read -r _line || [ -n "$_line" ]; do
-    if [ "${_line%% *}" = "$_sym" ]; then
-      got="${_line#* }"
-      break
-    fi
-  done < "$defs_file"
-}
 
 # The line count of $1 in $lines, counted once per source per run: bare and
-# ranged citations ask for it, and they interleave sources the way the
-# lookups above do, so counting it with a forked awk on every switch was
+# ranged citations ask for it, and they interleave sources the way
+# citations do, so counting it with a forked awk on every switch was
 # 472 forks in the same run. The count is written beside the definitions
 # cache and read back with the shell's own read, so later switches fork
 # nothing.
@@ -133,9 +112,9 @@ defs() {
   # names it, and the list is what the whole run is asked for. The file is
   # read as it stands at the first citation that names it, which is where a
   # rewrite above (there is none: this script writes citations, not sources)
-  # would have been a stale answer. Sets $defs_file for $1 instead
-  # of printing the whole list: the caller reads the cache file directly,
-  # so a citation pays one shell scan of the cache, not a forked helper.
+  # would have been a stale answer. Sets $defs_file for $1: the per-file
+  # resolution pass below reads the cache files, so a citation pays no
+  # scan of its own.
   if [ "$1" = "$defs_for" ]; then
     return
   fi
@@ -195,7 +174,94 @@ for file in "$@"; do
     exit 1
   }
   [ "$status" -le 1 ] || exit 1
+  # Resolve every paired citation in this file in one pass before the
+  # loop below checks any of them. The pass loads the cached definitions
+  # of the sources this file cites -- built here by defs(), once per
+  # source per run as they were when the loop asked one at a time -- and
+  # prints one line per citation in read order: the definition line for
+  # its symbol, empty for a bare citation (no symbol beside it) and for
+  # a symbol its source does not define. The loop consumes those answers
+  # from fd 3 in citation order, so a citation pays one read instead of
+  # a rescan of its source's cache. The pass reads the refs file first
+  # and the caches after it, keyed by the path each citation named; a
+  # citation naming a source that is not in the tree has no cache and
+  # resolves empty, and the loop reports it before it asks. The cache
+  # lines are `name line` over a space, and the staging list carries one
+  # `path<TAB>cachefile` pair per cited source, so the key the hash is
+  # loaded under is the path the citation named, never a filename the
+  # pass had to guess from. A source cited only by bare citations needs
+  # no cache and builds none: its line count and body checks below read
+  # the source itself, as they did.
+  : > "$tmp.defiles"
+  if [ -s "$tmp.refs" ]; then
+    while IFS= read -r _refline; do
+      case "$_refline" in
+        *','*'`src/'*)
+          _rest="${_refline#*'`src/'}"
+          _path="src/${_rest%%[:\`]*}"
+          [ -f "$_path" ] || continue
+          defs "$_path"
+          printf '%s\t%s\n' "$_path" "$defs_file" >> "$tmp.defiles"
+          ;;
+      esac
+    done < "$tmp.refs"
+    sort -u "$tmp.defiles" > "$tmp.defiles.sorted"
+    mv "$tmp.defiles.sorted" "$tmp.defiles"
+    awk -v refs="$tmp.refs" -v stage="$tmp.defiles" '
+      BEGIN {
+        while ((getline row < stage) > 0) {
+          tab = index(row, "\t")
+          src[substr(row, 1, tab - 1)] = substr(row, tab + 1)
+        }
+        close(stage)
+      }
+      FILENAME == refs {
+        if ($0 == "") { print ""; next }
+        # The name is the text between the first two backticks, when a
+        # comma follows it; without the comma the citation is bare and
+        # resolves empty, as the loop below reads it.
+        rest = substr($0, 2)
+        end = index(rest, "`")
+        cand = substr(rest, 1, end - 1)
+        after = substr(rest, end + 1)
+        sub(/^[ \t]+/, "", after)
+        if (substr(after, 1, 1) != ",") { print ""; next }
+        bt = index(after, "`") + 1
+        loc = substr(after, bt)
+        sub(/`$/, "", loc)
+        colon = index(loc, ":")
+        path = substr(loc, 1, colon - 1)
+        sym = cand
+        while ((dot = index(sym, ".")) > 0) sym = substr(sym, dot + 1)
+        cache = src[path]
+        if (cache == "") { print ""; next }
+        # The cache is loaded lazily on its first citation naming this
+        # path, straight from the staged file: getline reads it in this
+        # pass, so no second staging of its lines is needed.
+        if (!(path in loaded)) {
+          loaded[path] = 1
+          while ((getline row < cache) > 0) {
+            sp = index(row, " ")
+            got = substr(row, sp + 1)
+            defs_seen[path SUBSEP substr(row, 1, sp - 1)] = got
+          }
+          close(cache)
+        }
+        key = path SUBSEP sym
+        print (key in defs_seen ? defs_seen[key] : "")
+        next
+      }
+    ' "$tmp.refs" > "$tmp.resolved"
+  else
+    : > "$tmp.resolved"
+  fi
+  exec 3< "$tmp.resolved"
   while read -r ref; do
+    # The resolution for this citation, in read order: read even for an
+    # empty ref, which the loop skips, so the two streams stay paired.
+    # `IFS=` keeps a leading empty answer empty; a bare citation's
+    # answer is empty by construction and never asked below.
+    IFS= read -r got <&3 || got=
     [ -n "$ref" ] || continue
     # because: the single quotes are the point, they carry the literal backtick
     # and bracket of the citation rather than a value from the environment
@@ -247,8 +313,6 @@ for file in "$@"; do
     fi
 
     if [ -n "$sym" ]; then
-      defs "$path"
-      lookup "$sym"
       if [ -z "$got" ]; then
         printf '%s: cites %s, which %s does not define\n' "$file" "$sym" "$path" >> "$tmp"
         unfixed=1
@@ -415,6 +479,7 @@ for file in "$@"; do
       fi
     fi
   done < "$tmp.refs"
+  exec 3<&-
   rm -f "$tmp.refs"
 done
 
