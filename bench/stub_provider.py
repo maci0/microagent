@@ -33,15 +33,17 @@ DEFAULT_FRAMES = 5000
 _failure_lock = threading.Lock()
 
 
-def _word_frames(count: int) -> tuple[bytes, ...]:
+def _word_stream(count: int) -> bytes:
     # Every frame is the same bytes on every request, so shelled once here the
-    # per-request loop below writes them instead of rebuilding each frame's
+    # per-request path writes them instead of rebuilding each frame's
     # JSON and chunk header 5000 times over (once per request, not once per frame).
+    # Joined into one bytes: wbufsize is 0, so each wfile.write below was a
+    # syscall, and 5000 frames meant 5000 syscalls to serve a fixed body.
     shelled = []
     for i in range(count):
         payload = b"data: " + json.dumps({"choices": [{"delta": {"content": f"word{i} "}}]}).encode() + b"\n\n"
         shelled.append(b"%x\r\n" % len(payload) + payload + b"\r\n")
-    return tuple(shelled)
+    return b"".join(shelled)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -50,7 +52,7 @@ class Handler(BaseHTTPRequestHandler):
     failures_left = 0
     # because: the frames every request answers are pure functions of their index,
     # so the shelled bytes are built once per count rather than per request
-    _frames_cache: tuple[int, tuple[bytes, ...]] = (-1, ())
+    _frames_cache: tuple[int, bytes] = (-1, b"")
 
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers.get("content-length", "0")))
@@ -79,11 +81,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         with _failure_lock:
             if Handler._frames_cache[0] != self.frames:
-                Handler._frames_cache = (self.frames, _word_frames(self.frames))
+                Handler._frames_cache = (self.frames, _word_stream(self.frames))
             frames = Handler._frames_cache[1]
-        for frame in frames:
-            self.wfile.write(frame)
-        self.chunk(
+        # One write for the whole body: the word frames, the stop frame, and
+        # [DONE] are all fixed once the count is, so they are shelled together
+        # rather than written frame by frame.
+        stop = self._chunk(
             {
                 "choices": [{"delta": {}, "finish_reason": "stop"}],
                 "usage": {
@@ -93,15 +96,14 @@ class Handler(BaseHTTPRequestHandler):
                 },
             }
         )
-        self.write_chunk(b"data: [DONE]\n\n")
-        self.wfile.write(b"0\r\n\r\n")
+        done = b"data: [DONE]\n\n"
+        self.wfile.write(frames + stop + b"%x\r\n" % len(done) + done + b"\r\n0\r\n\r\n")
         self.wfile.flush()
 
-    def chunk(self, frame: dict[str, object]) -> None:
-        self.write_chunk(b"data: " + json.dumps(frame).encode() + b"\n\n")
-
-    def write_chunk(self, payload: bytes) -> None:
-        self.wfile.write(b"%x\r\n" % len(payload) + payload + b"\r\n")
+    @staticmethod
+    def _chunk(frame: dict[str, object]) -> bytes:
+        payload = b"data: " + json.dumps(frame).encode() + b"\n\n"
+        return b"%x\r\n" % len(payload) + payload + b"\r\n"
 
     # because: the name is the one BaseHTTPRequestHandler.log_message declares
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002

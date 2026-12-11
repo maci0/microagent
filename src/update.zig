@@ -646,20 +646,43 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
         return;
     }
     {
-        const bytes = dir.readFileAlloc(io, target, std.heap.page_allocator, .limited(max_asset_bytes)) catch |err| {
+        // Streamed through a fixed buffer rather than read whole: the file
+        // is up to max_asset_bytes, and holding it all to write it back out
+        // is a second full copy of the binary in memory for a fallback the
+        // hard link above already avoids on filesystems that allow it. Positional
+        // reads at explicit offsets keep the count honest: a short read is
+        // bytes copied so far, and one past the cap refuses the copy exactly
+        // where readFileAlloc refused the read.
+        var src = dir.openFile(io, target, .{}) catch |err| {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;
         };
-        defer std.heap.page_allocator.free(bytes);
+        defer src.close(io);
         var af = dir.createFileAtomic(io, prev, .{ .replace = true, .make_path = false, .permissions = exec_mode }) catch |err| {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;
         };
         defer af.deinit(io);
-        af.file.writeStreamingAll(io, bytes) catch |err| {
-            say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
-            return;
-        };
+        var copied: usize = 0;
+        var chunk: [64 * 1024]u8 = undefined;
+        stream_prev: while (true) {
+            const want = @min(chunk.len, max_asset_bytes -| copied);
+            if (want == 0) {
+                say(io, "microagent update: the previous binary could not be kept beside {s} (StreamTooLong); no rollback copy", .{target});
+                return;
+            }
+            const n = src.readPositionalAll(io, chunk[0..want], copied) catch |err| {
+                say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+                return;
+            };
+            if (n == 0) break :stream_prev;
+            af.file.writeStreamingAll(io, chunk[0..n]) catch |err| {
+                say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+                return;
+            };
+            copied += n;
+            if (n < want) break :stream_prev;
+        }
         af.file.sync(io) catch |err| {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;

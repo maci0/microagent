@@ -79,11 +79,13 @@ grep -o 'SC[0-9][0-9]*' "$tmp/report" | sort -u > "$tmp/raised" || true
 
 stale=0
 for file in "$@"; do
+  # The raised set is loaded once per file, not re-read per directive code:
+  # fires() opened and scanned $tmp/raised for every code on every directive
+  # line, so the awk pass cost directives x raised lines in file re-reads.
   awk -v raised="$tmp/raised" '
-    function fires(code,   line, found) {
-      while ((getline line < raised) > 0) if (line == code) { found = 1; break }
+    BEGIN {
+      while ((getline line < raised) > 0) seen[line] = 1
       close(raised)
-      return found
     }
     /^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/ {
       line = $0
@@ -91,7 +93,7 @@ for file in "$@"; do
       gsub(/[[:space:]]/, "", line)
       n = split(line, codes, ",")
       for (i = 1; i <= n; i++)
-        if (codes[i] != "" && !fires(codes[i])) {
+        if (codes[i] != "" && !(codes[i] in seen)) {
           printf "%s:%d: %s silences nothing: shellcheck raises no %s anywhere over this tree, so the directive hides no finding and covers one only if it comes back\n", FILENAME, FNR, codes[i], codes[i]
           stale = 1
         }

@@ -62,31 +62,57 @@ def floor_tuple(text: str) -> tuple[int, int, int]:
     return (numbers[0], numbers[1], numbers[2])
 
 
-def stamped_floor(path: Path) -> tuple[int, int, int]:
-    try:
-        data = path.read_bytes()
-    except OSError as err:
-        raise RefusedError(f"cannot be read: {err}") from err
-    if len(data) < 32:
-        raise RefusedError("is truncated inside its Mach-O header")
-    if data[:4] != bytes((0xCF, 0xFA, 0xED, 0xFE)):
-        raise RefusedError("is not a 64-bit little-endian Mach-O, so its stamped floor cannot be checked here")
-    ncmds = struct.unpack_from("<I", data, 16)[0]
+def _build_version_floor(fd: object, size: int, ncmds: int) -> tuple[int, int, int] | None:
     offset = 32
     for _ in range(ncmds):
-        if offset + 8 > len(data):
+        if offset + 8 > size:
             raise RefusedError("is truncated inside its load commands")
-        cmd, cmdsize = struct.unpack_from("<II", data, offset)
-        if cmdsize < 8 or offset + cmdsize > len(data):
+        fd.seek(offset)
+        head = fd.read(8)
+        if len(head) < 8:
+            raise RefusedError("is truncated inside its load commands")
+        cmd, cmdsize = struct.unpack_from("<II", head)
+        if cmdsize < 8 or offset + cmdsize > size:
             raise RefusedError("is truncated inside its load commands")
         if cmd == LC_BUILD_VERSION:
             if cmdsize < 24:
                 raise RefusedError("has a truncated LC_BUILD_VERSION load command")
-            platform, minos = struct.unpack_from("<II", data, offset + 8)
+            rest = fd.read(16)
+            if len(rest) < 16:
+                raise RefusedError("has a truncated LC_BUILD_VERSION load command")
+            platform, minos = struct.unpack_from("<II", rest)
             if platform != PLATFORM_MACOS:
                 raise RefusedError(f"stamps platform {platform}, not macOS, so its floor is not a macOS floor")
             return version_tuple(minos)
         offset += cmdsize
+    return None
+
+
+def stamped_floor(path: Path) -> tuple[int, int, int]:
+    # Only the header and the load commands are read, at their offsets: the
+    # asset body is never pulled in to answer a question about its header, so
+    # the cost is the commands' size rather than the whole binary's. The file
+    # size from fstat stands in for len(data) in the old whole-file checks, so
+    # every truncation refusal keeps its offset and its word.
+    try:
+        fd = path.open("rb")
+    except OSError as err:
+        raise RefusedError(f"cannot be read: {err}") from err
+    with fd:
+        try:
+            size = fd.seek(0, 2)
+            fd.seek(0)
+            header = fd.read(32)
+        except OSError as err:
+            raise RefusedError(f"cannot be read: {err}") from err
+        if len(header) < 32:
+            raise RefusedError("is truncated inside its Mach-O header")
+        if header[:4] != bytes((0xCF, 0xFA, 0xED, 0xFE)):
+            raise RefusedError("is not a 64-bit little-endian Mach-O, so its stamped floor cannot be checked here")
+        ncmds = struct.unpack_from("<I", header, 16)[0]
+        found = _build_version_floor(fd, size, ncmds)
+        if found is not None:
+            return found
     raise RefusedError("has no LC_BUILD_VERSION load command, so no minimum macOS version is stamped")
 
 
