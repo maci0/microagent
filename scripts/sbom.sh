@@ -111,6 +111,23 @@ assets="$(printf '%s\n' $assets | sort)"
 first="$(printf '%s\n' "$assets" | head -n 1)"
 tag="${first#microagent-}"
 tag="${tag%%-*}"
+# One release, one tag: the document is named and versioned from the first
+# asset alone, so a dist/ holding two tags (a hand-run `make sbom` over last
+# release's leftovers beside this one's) wrote one release's document around
+# the other release's files, digests included, and every reader took it for
+# the tag on its name. `make release-assets` empties dist/, so a tag never
+# produces this; refuse the mixture rather than describing both releases as
+# either one.
+# because: assets is a space-separated list and each name is one word
+# shellcheck disable=SC2086
+for name in $assets; do
+	other="${name#microagent-}"
+	other="${other%%-*}"
+	test "$other" = "$tag" || {
+		echo "$name is not a $tag asset, so this dist/ holds more than one release and one inventory cannot describe both" >&2
+		exit 1
+	}
+done
 # build.zig.zon carries no v and a tag does, so the version the package and
 # the download location name is the tag's second field. The file itself is
 # named after the tag, because the name a release publishes is the one the
@@ -201,6 +218,18 @@ pins_listed="$(
 )"
 pins="$(printf '%s\n' "$pins_listed" | sort -u -t'|' -k1,1)"
 test -n "$pins" || { echo "no manifest names a package, so the inventory would claim the tree pins nothing" >&2; exit 1; }
+# A pin is written into the inventory verbatim as a package name, a version
+# and an SPDXID, so a pin outside the name set the manifests are read with
+# (a quote in a version, say) would be written as an escape no scanner reads
+# back, or as invalid JSON beside the assets it describes. Refused here,
+# before the document block opens its output: the manifests uv writes carry
+# none, and one that does is a manifest this inventory cannot carry.
+while IFS='|' read -r pin _; do
+	case "${pin%%==*}" in *[!A-Za-z0-9._-]*) echo "${pin%%==*} is not a package name this inventory can carry verbatim" >&2; exit 1 ;; esac
+	case "${pin#*==}" in *[!A-Za-z0-9._-]* | '') echo "${pin#*==} is not a version this inventory can carry verbatim for ${pin%%==*}" >&2; exit 1 ;; esac
+done <<EOF
+$pins
+EOF
 # The count is taken here rather than in the closing report, where a pipeline
 # inside a command substitution hides whether either half of it failed.
 pin_count="$(printf '%s\n' "$pins" | wc -l)"
@@ -329,6 +358,13 @@ trap 'rm -f "$staging"' EXIT
 				role="Pinned in $manifest, which records no parent for it, and in no published asset."
 				;;
 		esac
+		# The role quotes the manifest's own `via` words, which are text a
+		# comment in the manifest controls: a quote or a backslash among them
+		# ended the string early and left an inventory that is not JSON, beside
+		# the sidecars `make checksums` writes from the same bytes. Escaped
+		# here rather than refused, because the words are description, not
+		# identity: the pin above is refused a spelling no scanner reads back.
+		role="$(printf '%s' "$role" | sed 's/\\/\\\\/g; s/"/\\"/g')"
 		printf ',\n'
 		printf '    {\n'
 		printf '      "SPDXID": "SPDXRef-Package-%s-%s",\n' "$name" "$pin_version"

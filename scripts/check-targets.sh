@@ -87,7 +87,10 @@ test -n "$adapter_shape" || {
 	echo "$adapter declares no BINARY_NAME f-string, so the name it uploads cannot be read" >&2
 	exit 1
 }
-adapter_shape="$(printf '%s\n' "$adapter_shape" | sed 's/{HOST_ARCH}/%s/')"
+# Every occurrence, not the first: the placeholder is spelled once today, and
+# a second one left standing made its shape read as a rename that never
+# happened, failing a tree whose two spellings agree.
+adapter_shape="$(printf '%s\n' "$adapter_shape" | sed 's/{HOST_ARCH}/%s/g')"
 test "$musl_shape" = "$adapter_shape" || {
 	echo "the Harbor adapter uploads '$adapter_shape', and 'make musl' writes '$musl_shape':" >&2
 	echo "one of the two was renamed and the other was not, so the adapter cannot find the binary beside it" >&2

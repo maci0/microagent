@@ -9,7 +9,25 @@ from unittest.mock import patch
 import maxrss
 
 
-def check() -> None:
+def expect_refused(command: list[str], message: str) -> None:
+    try:
+        maxrss.peak_rss_kb(command)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError(message)
+
+
+def expect_no_child_left(message: str) -> None:
+    try:
+        os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
+        pass
+    else:
+        raise AssertionError(message)
+
+
+def check_sizes() -> None:
     # `> 0` alone passes a VmHWM read of the wrong line or a stale value
     # (e.g. always 1, or the tracer's own interpreter): order a 32 MiB
     # allocation against an empty run, which only the child's own HWM can do.
@@ -29,17 +47,16 @@ def check() -> None:
     # stays in the same small band rather than the shell's-plus-interpreter's.
     if execed > big:
         raise AssertionError(f"exec /bin/true measured {execed} KiB, above a 32MiB allocation ({big})")
+
+
+def check() -> None:
+    check_sizes()
     for command in (
         ["/bin/false"],
         ["/bin/sh", "-c", "kill -TERM $$"],
         ["/bin/sh", "-c", "ulimit -c 0; kill -TRAP $$"],
     ):
-        try:
-            maxrss.peak_rss_kb(command)
-        except RuntimeError:
-            pass
-        else:
-            raise AssertionError("a failed child was reported as a valid measurement")
+        expect_refused(command, "a failed child was reported as a valid measurement")
     with patch.object(maxrss, "hwm_kb", side_effect=OSError("unreadable /proc")):
         try:
             maxrss.peak_rss_kb(["/bin/true"])
@@ -47,12 +64,7 @@ def check() -> None:
             pass
         else:
             raise AssertionError("an unreadable high-water mark was accepted")
-    try:
-        os.waitpid(-1, os.WNOHANG)
-    except ChildProcessError:
-        pass
-    else:
-        raise AssertionError("a traced child was left behind")
+    expect_no_child_left("a traced child was left behind")
 
 
 def check_tracing_failure() -> None:

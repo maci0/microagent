@@ -3,10 +3,11 @@
 
     summarize.py JOB [TASKS]
 
-`TASKS` is how many trials the job was asked for, and a job holding fewer is
-refused rather than averaged: `bench/harbor.sh` passes the number of tasks in
-its sample, so a sample that shrank (a task id the dataset no longer carries, a
-job that stopped early) is named instead of scored.
+`TASKS` is how many trials the job was asked for, and a job holding a
+different number is refused rather than averaged: `bench/harbor.sh` passes
+the number of tasks in its sample, so a sample that shrank (a task id the
+dataset no longer carries, a job that stopped early) or grew (a rerun merged
+into the same job directory) is named instead of scored.
 
 Reads only files harbor already wrote; no network, no Docker.
 """
@@ -54,88 +55,143 @@ def seconds_between(started: str | None, finished: str | None) -> str:
     return f"{seconds:.0f}s"
 
 
-def main() -> int:
-    if len(sys.argv) not in (2, 3):
-        print(__doc__.strip(), file=sys.stderr)
-        return 2
-    job = Path(sys.argv[1])
-    expected = None
-    if len(sys.argv) == 3:
-        # ASCII digits only, as `checked_int` in the adapter spells it, and
-        # length-bounded before `int()`: `isdecimal()` also takes non-ASCII
-        # digits, and `int()` on a string past Python's digit limit raises
-        # ValueError instead of refusing the argument with exit 2.
-        asked = sys.argv[2]
-        expected = (
-            int(asked)
-            if asked.isascii() and asked.isdigit() and len(asked) <= 18 and int(asked) >= 1
-            else None
+def read_result(path: Path) -> dict | None:
+    """One harbor result file as an object, or None with the refusal printed.
+
+    UTF-8 named rather than left to the locale: harbor writes the same files
+    on every host, and one that summarizes them under LANG=C or a legacy code
+    page has to read the same bytes the machine that ran them did. An
+    unreadable or non-object result is refused with the file named rather
+    than a traceback: the caller (`bench/harbor.sh`) exits on the status
+    either way, and the line says which file a stopped job left half-written
+    instead of whether Python or the file was at fault.
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(
+            f"summarize.py: {path} could not be read as a result, so there is no run to summarize",
+            file=sys.stderr,
         )
-        if expected is None:
-            print("summarize.py: the expected trial count must be a positive decimal integer", file=sys.stderr)
-            return 2
-    # UTF-8 named rather than left to the locale: harbor writes the same files
-    # on every host, and one that summarizes them under LANG=C or a legacy code
-    # page has to read the same bytes the machine that ran them did.
-    result = json.loads((job / "result.json").read_text(encoding="utf-8"))
-    stats = result.get("stats", {})
-    # A trial is a directory harbor wrote a result into. The set is read once,
-    # before anything is printed, because the two refusals below decide whether
-    # there is a run to summarize at all and a mean printed above them would be
-    # a score over a sample nobody can see the size of.
-    trials = [trial for trial in sorted(job.iterdir()) if (trial / "result.json").is_file()]
+        return None
+    if not isinstance(data, dict):
+        print(f"summarize.py: {path} is not a result object, so there is no run to summarize", file=sys.stderr)
+        return None
+    return data
+
+
+def as_dict(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def trial_row(trial: Path) -> tuple[object, str, str, object] | None:
+    """One trial's printed row and reward, or None when its result refused."""
+    data = read_result(trial / "result.json")
+    if data is None:
+        return None
+    reward = as_dict(as_dict(data.get("verifier_result")).get("rewards")).get("reward")
+    agent = as_dict(data.get("agent_result"))
+    tokens = f"{agent.get('n_input_tokens', 0)}/{agent.get('n_output_tokens', 0)}"
+    started = data.get("started_at") if isinstance(data.get("started_at"), str) else None
+    finished = data.get("finished_at") if isinstance(data.get("finished_at"), str) else None
+    return reward, tokens, seconds_between(started, finished), data.get("task_name") or trial.name
+
+
+def refuse(message: str) -> int:
+    print(message, file=sys.stderr)
+    return 1
+
+
+def load_job(job: Path) -> tuple[dict, list[Path]] | None:
+    """The job's stats and trial directories, or None with the refusal printed."""
+    result = read_result(job / "result.json")
+    if result is None:
+        return None
+    # A trial is a directory harbor wrote a result into.
+    try:
+        trials = [trial for trial in sorted(job.iterdir()) if (trial / "result.json").is_file()]
+    except OSError:
+        refuse(f"summarize.py: {job} could not be listed, so there is no run to summarize")
+        return None
+    return as_dict(result.get("stats")), trials
+
+
+def summarize(job: Path, expected: int | None) -> int:
+    # Every result file is read and every refusal below is decided before
+    # anything is printed, because a header or a per-trial line printed above
+    # a refusal is a partial summary a reader can quote as a run's score.
+    loaded = load_job(job)
+    if loaded is None:
+        return 1
+    stats, trials = loaded
     # A job with no trial result is a run that recorded nothing: an empty mean
     # over it is not a score of zero, it is an absence of one.
     if not trials:
-        print(f"summarize.py: {job.name} holds no trial result, so there is no run to summarize", file=sys.stderr)
-        return 1
-    # Fewer trials than tasks is the same absence at a smaller size: the mean
-    # below is over the trials that landed, which reads as a score for the
-    # sample when the sample did not run. The caller counts the tasks it asked
-    # for (bench/harbor.sh builds one `-i` per task) and passes that count, so a
-    # dataset that renamed a task id, or a job that stopped after the first few
-    # trials, is named here rather than averaged.
-    if expected is not None and len(trials) < expected:
-        print(
+        return refuse(f"summarize.py: {job.name} holds no trial result, so there is no run to summarize")
+    # A trial count that differs from the tasks asked for is not the sample
+    # either way: fewer reads as a score for the trials that landed when the
+    # sample did not run, and more (a rerun merged into this job directory)
+    # reads as a score for a sample nobody chose. The caller counts the tasks
+    # it asked for (bench/harbor.sh builds one `-i` per task) and passes that
+    # count, so a dataset that renamed a task id, a job that stopped after
+    # the first few trials, and two jobs sharing one directory are all named
+    # here rather than averaged.
+    if expected is not None and len(trials) != expected:
+        return refuse(
             f"summarize.py: {job.name} holds {len(trials)} trial results and {expected} tasks were asked "
-            "for: a mean over the ones that landed is a score for those trials, not for the sample",
-            file=sys.stderr,
+            "for: a mean over trials that are not the sample asked for is not a score for that sample"
         )
-        return 1
-    print(f"{job.name}: {stats.get('n_completed_trials', 0)} trials, {stats.get('n_errored_trials', 0)} errored")
-    print(f"in={stats.get('n_input_tokens')} out={stats.get('n_output_tokens')} tokens")
-
+    rows = []
     scored = []
     for trial in trials:
-        data = json.loads((trial / "result.json").read_text(encoding="utf-8"))
-        verifier = data.get("verifier_result") or {}
-        reward = (verifier.get("rewards") or {}).get("reward")
-        agent = data.get("agent_result") or {}
-        tokens = f"{agent.get('n_input_tokens', 0)}/{agent.get('n_output_tokens', 0)}"
-        wall = seconds_between(data.get("started_at"), data.get("finished_at"))
-        print(f"  {reward!s:>5}  in/out {tokens:>14}  {wall:>7}  {data.get('task_name') or trial.name}")
+        row = trial_row(trial)
+        if row is None:
+            return 1
+        rows.append(row)
         # Only a finite real number is a score. `json.loads` accepts the
         # non-standard `NaN`/`Infinity` literals Python spells, a `bool` is an
         # `int` here, and a string reward crashed the mean below: each of
         # those read as a scored trial and poisoned (or crashed) the average
         # the sample is quoted by, so all three are unscored trials instead.
-        if isinstance(reward, (int, float)) and not isinstance(reward, bool) and math.isfinite(reward):
-            scored.append(reward)
+        if isinstance(row[0], (int, float)) and not isinstance(row[0], bool) and math.isfinite(row[0]):
+            scored.append(row[0])
     # A mean over the scored trials only, when some trials carry no reward,
     # is a score over a subset the reader cannot size from the mean line
     # alone: an errored trial with no verifier result drops out of the
-    # denominator and the sample reads better than it ran. Refused rather
-    # than averaged, the same refusal as a short sample above.
-    if scored and len(scored) < len(trials):
-        print(
+    # denominator and the sample reads better than it ran. With no scored
+    # trial at all there is no mean to print, but the run is still not a
+    # summary to pass: every trial errored before a verifier ran, and a
+    # status of success over that is the absence of a score saying it ran.
+    # Refused rather than averaged, the same refusal as a wrong-sized sample.
+    if len(scored) < len(trials):
+        return refuse(
             f"summarize.py: {job.name} holds {len(trials)} trial results but only {len(scored)} carry a "
-            "reward: a mean over the scored ones is a score for those trials, not for the sample",
-            file=sys.stderr,
+            "reward: a mean over the scored ones is a score for those trials, not for the sample"
         )
-        return 1
-    if scored:
-        print(f"mean reward over {len(scored)} scored: {sum(scored) / len(scored):.3f}")
+    print(f"{job.name}: {stats.get('n_completed_trials', 0)} trials, {stats.get('n_errored_trials', 0)} errored")
+    print(f"in={stats.get('n_input_tokens')} out={stats.get('n_output_tokens')} tokens")
+    for reward, tokens, wall, task_name in rows:
+        print(f"  {reward!s:>5}  in/out {tokens:>14}  {wall:>7}  {task_name}")
+    print(f"mean reward over {len(scored)} scored: {sum(scored) / len(scored):.3f}")
     return 0
+
+
+def main() -> int:
+    if len(sys.argv) not in (2, 3):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    if len(sys.argv) == 2:
+        return summarize(Path(sys.argv[1]), None)
+    # ASCII digits only, as `checked_int` in the adapter spells it, and
+    # length-bounded before `int()`: `isdecimal()` also takes non-ASCII
+    # digits, and `int()` on a string past Python's digit limit raises
+    # ValueError instead of refusing the argument with exit 2.
+    asked = sys.argv[2]
+    expected = int(asked) if asked.isascii() and asked.isdigit() and len(asked) <= 18 and int(asked) >= 1 else None
+    if expected is None:
+        print("summarize.py: the expected trial count must be a positive decimal integer", file=sys.stderr)
+        return 2
+    return summarize(Path(sys.argv[1]), expected)
 
 
 if __name__ == "__main__":
