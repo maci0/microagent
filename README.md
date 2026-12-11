@@ -1,8 +1,9 @@
-<p align="center">
-  <img src="docs/logo.svg" width="128" height="128" alt="microagent logo: a mu glyph after a shell prompt">
-</p>
-
-<h1 align="center">microagent</h1>
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/logo-dark.png">
+    <img src="docs/logo-light.png" width="420" alt="microagent">
+  </picture>
+</h1>
 
 <p align="center">
   A coding agent that runs in under 1 MB of memory: one static binary, built to run unattended in review loops and benchmarks.
