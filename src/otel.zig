@@ -36,6 +36,20 @@ comptime {
     std.debug.assert(token_bounds.len == duration_bounds.len);
 }
 
+/// The explicit-bounds JSON for `writeMetrics`, spelled once rather than
+/// formatted per data point: the loop prints the same 14 numbers for every
+/// point of a metric, so the joined spelling is a frame-invariant here.
+fn boundsJson(bounds: []const f64) []const u8 {
+    const joined = std.fmt.comptimePrint("{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d},{d}", .{
+        bounds[0], bounds[1], bounds[2], bounds[3],  bounds[4],  bounds[5],  bounds[6],
+        bounds[7], bounds[8], bounds[9], bounds[10], bounds[11], bounds[12], bounds[13],
+    });
+    return joined;
+}
+
+const token_bounds_json = boundsJson(&token_bounds);
+const duration_bounds_json = boundsJson(&duration_bounds);
+
 const endpoint_var = "OTEL_EXPORTER_OTLP_ENDPOINT";
 pub const headers_var = "OTEL_EXPORTER_OTLP_HEADERS";
 const protocol_var = "OTEL_EXPORTER_OTLP_PROTOCOL";
@@ -544,8 +558,7 @@ pub const Telemetry = struct {
                 try w.print("],\"startTimeUnixNano\":\"{d}\",\"timeUnixNano\":\"{d}\",\"count\":\"{d}\",\"sum\":{d},\"min\":{d},\"max\":{d},\"bucketCounts\":[", .{ t.started_ns, at, p.count, p.sum, p.min, p.max });
                 for (p.counts, 0..) |c, i| try w.print("{s}\"{d}\"", .{ if (i == 0) "" else ",", c });
                 try w.writeAll("],\"explicitBounds\":[");
-                const bounds: []const f64 = if (metric == .tokens) &token_bounds else &duration_bounds;
-                for (bounds, 0..) |b, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", b });
+                try w.writeAll(if (metric == .tokens) token_bounds_json else duration_bounds_json);
                 try w.writeAll("]}");
             }
             if (!first_point) try w.writeAll("]}}");
@@ -722,6 +735,11 @@ test "a traceparent is taken only when the W3C spec says it is valid" {
         "00-0af7651916cd43dd8448eb211c80319c-b7ad6b716920333g-01",
         "00_0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
     }) |bad| try std.testing.expect(traceparent(bad) == null);
+}
+
+test "the hoisted explicit bounds spell exactly what the per-point loop printed" {
+    try std.testing.expectEqualStrings("1,4,16,64,256,1024,4096,16384,65536,262144,1048576,4194304,16777216,67108864", token_bounds_json);
+    try std.testing.expectEqualStrings("0.01,0.02,0.04,0.08,0.16,0.32,0.64,1.28,2.56,5.12,10.24,20.48,40.96,81.92", duration_bounds_json);
 }
 
 test "providers are named by a known host, and any other host as itself" {

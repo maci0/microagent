@@ -117,11 +117,21 @@ for filename in sys.argv[1:]:
     # mapping for the same owner on every file. The dicts are the same
     # objects the passes already read, so the output is unchanged.
     owner_fields = [fields(owner) for owner in owners]
-    refs = [f.get("uses") for f in owner_fields]
+    # Steps and their field dicts once per owner, not rebuilt by steps_of and
+    # fields(step) in each of the three passes below: same nodes, same dicts,
+    # so every diagnostic keeps its bytes.
+    owner_steps = []
     for f in owner_fields:
         steps = f.get("steps")
-        if isinstance(steps, yaml.SequenceNode):
-            refs.extend(fields(step).get("uses") for step in steps.value)
+        owner_steps.append([fields(step) for step in steps.value] if isinstance(steps, yaml.SequenceNode) else [])
+
+    def steps_of(f):
+        steps = f.get("steps")
+        return steps.value if isinstance(steps, yaml.SequenceNode) else []
+
+    refs = [f.get("uses") for f in owner_fields]
+    for step_fields_list in owner_steps:
+        refs.extend(step_fields.get("uses") for step_fields in step_fields_list)
     for node in refs:
         if node is None:
             continue
@@ -145,10 +155,9 @@ for filename in sys.argv[1:]:
     # Both run in the calling job with its token, so a checkout or an
     # interpolation in either reaches the same `.git/config` and the same
     # shell. The `shell:` rule is composite-only, because a job step has the
-    # runner's bash default and a composite step has none.
-    def steps_of(f):
-        steps = f.get("steps")
-        return steps.value if isinstance(steps, yaml.SequenceNode) else []
+    # runner's bash default and a composite step has none. `owner_steps`
+    # above is that shared list of field dicts; steps_of stays for the
+    # composite pass, which reads the runs mapping directly.
 
     def refuse(message):
         global bad
@@ -159,9 +168,9 @@ for filename in sys.argv[1:]:
     # composite action alike. Substitution happens before the shell parses,
     # so the quoting around the expression is not a defence the checker can
     # credit; the defence is the `env:` block, read quoted by the script.
-    for f in owner_fields:
-        for step in steps_of(f):
-            body = fields(step).get("run")
+    for step_fields_list in owner_steps:
+        for step_fields in step_fields_list:
+            body = step_fields.get("run")
             if isinstance(body, yaml.ScalarNode) and UNTRUSTED.search(body.value):
                 refuse(
                     f"{body.start_mark.line + 1}: a run: body interpolates an attacker-writable context, "
