@@ -325,6 +325,9 @@ pub const Telemetry = struct {
     /// Spans and observations lost to a full buffer since the last export.
     dropped: usize = 0,
     ticker: Io.Group = .init,
+    /// Set under `mutex` by the first `endRoot` caller (the periodic tick on
+    /// a signal, or `finish` at exit), so a second caller records no root.
+    root_recorded: bool = false,
 
     /// Starts the root span and the periodic export. `t` must not move until `finish`.
     pub fn start(t: *Telemetry, gpa: std.mem.Allocator, io: Io, cfg: Config, ca_bundle: []const u8, arena: std.mem.Allocator) void {
@@ -343,9 +346,23 @@ pub const Telemetry = struct {
     /// 130 when a SIGINT or SIGTERM arrived, as the signal handler would have.
     pub fn finish(t: *Telemetry) void {
         net.interrupt_exit_deferred.store(false, .seq_cst);
+        // Join the ticker before any state below is touched: `cancel` only
+        // requests cancellation, and the tick task may still be in `flush`
+        // (exportAll swapping `spans`, posting on `client`) while this
+        // thread frees those buffers. `await` on the cancelable io reports
+        // the cancellation again, so retry until the task has joined or
+        // finished on its own, as the MCP handshake join in mcp.zig does.
+        // Only `ticker`'s task is ever cancelled.
         t.ticker.cancel(t.io);
+        var joined = false;
+        while (!joined) {
+            t.ticker.await(t.io) catch |err| {
+                if (err != error.Canceled) joined = true;
+                continue;
+            };
+            joined = true;
+        }
         t.endRoot();
-        // Only `ticker`'s task is ever cancelled, and it has been joined.
         t.flush() catch {};
         t.client.deinit();
         t.span_scratch.deinit(t.gpa);
@@ -367,23 +384,25 @@ pub const Telemetry = struct {
 
     /// Records the root span, failed with the signal's name after a SIGINT or SIGTERM.
     fn endRoot(t: *Telemetry) void {
-        // Snapshot under the lock, then release it before `record`: a
+        // Claim the root under the lock, then release it before `record`: a
         // concurrent `fail` may still be waiting, and holding `mutex`
         // across `record` (which locks it again for the append) would
-        // self-deadlock on a non-reentrant mutex. The snapshot is
-        // re-checked nowhere: `fail` after this read loses the root
+        // self-deadlock on a non-reentrant mutex. The claim and the
+        // snapshot are one step, so the tick on a signal and `finish` at
+        // exit cannot both record the root: whichever claims first records
+        // it, the other returns. A `fail` after the snapshot loses the root
         // error, which is the first-failure-wins rule at the root's own
         // recording moment.
-        const failure = switch (net.interrupt_signal.load(.seq_cst)) {
-            0 => blk: {
-                var snapshot: ?[]const u8 = undefined;
-                t.mutex.lockUncancelable(t.io);
-                snapshot = t.root_error;
-                t.mutex.unlock(t.io);
-                break :blk snapshot;
-            },
-            @backingInt(std.posix.SIG.INT) => "SIGINT",
-            else => "SIGTERM",
+        const failure = blk: {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            if (t.root_recorded) return;
+            t.root_recorded = true;
+            switch (net.interrupt_signal.load(.seq_cst)) {
+                0 => break :blk t.root_error,
+                @backingInt(std.posix.SIG.INT) => break :blk @as(?[]const u8, "SIGINT"),
+                else => break :blk @as(?[]const u8, "SIGTERM"),
+            }
         };
         const parent = if (t.cfg.parent) |p| p.span_id else null;
         t.record(t.root_id, parent, "invoke_agent microagent", .internal, t.started_ns, &.{
@@ -939,6 +958,31 @@ test "a backwards clock step drops the duration instead of booking 0s" {
     t.chatRequest(far_future, "model", uri, &result, null);
     try std.testing.expectEqual(@as(usize, 0), t.points.items.len);
     try std.testing.expectEqual(@as(usize, 1), t.dropped);
+}
+
+test "the root span is recorded once, by whichever caller reaches it first" {
+    const alloc = std.testing.allocator;
+    var t: Telemetry = .{ .gpa = alloc, .io = std.testing.io, .cfg = .{
+        .traces_url = "",
+        .metrics_url = "",
+        .headers = &.{},
+        .interval_ms = 0,
+        .resource = "",
+        .parent = null,
+        .traces = true,
+        .metrics = false,
+    }, .client = undefined, .started_ns = 0, .root_id = .{ 1, 1, 1, 1, 1, 1, 1, 1 } };
+    defer t.spans.deinit(alloc);
+    defer t.span_scratch.deinit(alloc);
+    // The tick on a signal and `finish` at exit both reach `endRoot`; called
+    // one after the other here they are the two orderings of that race, and
+    // recording the root twice is the interleaving the claim under `mutex`
+    // refuses. One root, with the first failure standing.
+    t.fail("StreamError");
+    t.endRoot();
+    t.endRoot();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, t.spans.items, "invoke_agent microagent"));
+    try std.testing.expect(std.mem.indexOf(u8, t.spans.items, "StreamError") != null);
 }
 
 test "providers are named by a known host, and any other host as itself" {
