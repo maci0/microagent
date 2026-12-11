@@ -903,8 +903,11 @@ fn fractionalStringCount(v: ?std.json.Value) ?struct { whole: u64, positive_frac
     for (whole_text) |w| {
         if (!std.ascii.isDigit(w)) return null;
     }
+    // The fraction digit check and any-non-zero scan are one pass (verbatim below).
+    var positive_fraction = false;
     for (fraction_text) |f| {
         if (!std.ascii.isDigit(f)) return null;
+        if (f != '0') positive_fraction = true;
     }
     var whole_digits = whole_text;
     while (whole_digits.len > 0 and whole_digits[0] == '0') whole_digits = whole_digits[1..];
@@ -913,10 +916,7 @@ fn fractionalStringCount(v: ?std.json.Value) ?struct { whole: u64, positive_frac
     // A whole part of exactly `u64` max with a non-zero fraction spells a
     // value past the ceiling the float arm saturates at; the count it
     // truncates to is still the maximum, which `whole` already holds.
-    var positive_fraction = false;
-    for (fraction_text) |f| {
-        if (f != '0') positive_fraction = true;
-    }
+    // (`positive_fraction` was set in the digit-check pass above.)
     return .{ .whole = whole, .positive_fraction = positive_fraction };
 }
 

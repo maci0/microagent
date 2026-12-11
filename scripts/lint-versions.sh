@@ -56,9 +56,13 @@ single_line() {
     *) printf '%s' "$1" ;;
   esac
 }
-ruff_pin_raw="$(sed -n 's/^ruff==\([^ ;\\]*\).*/\1/p' lint-requirements.txt)"
+# One scan of the lock for both pins: the two seds above each walked the
+# whole file to print one line, so one pass prints both, tagged, and the
+# tag split below reads the same values the two scans printed.
+pins="$(sed -n 's/^ruff==\([^ ;\\]*\).*/ruff \1/p; s/^yamllint==\([^ ;\\]*\).*/yamllint \1/p' lint-requirements.txt)"
+ruff_pin_raw="$(printf '%s\n' "$pins" | sed -n 's/^ruff //p')"
 ruff_pin="$(single_line "$ruff_pin_raw")"
-yamllint_pin_raw="$(sed -n 's/^yamllint==\([^ ;\\]*\).*/\1/p' lint-requirements.txt)"
+yamllint_pin_raw="$(printf '%s\n' "$pins" | sed -n 's/^yamllint //p')"
 yamllint_pin="$(single_line "$yamllint_pin_raw")"
 { [ "$ruff_pin" = "$RUFF_VERSION" ] && [ "$yamllint_pin" = "$YAMLLINT_VERSION" ]; } || {
   echo "lint-requirements.txt pins ruff==$ruff_pin and yamllint==$yamllint_pin, not $RUFF_VERSION and $YAMLLINT_VERSION: CI installs that file, so a bump here has to bump the Makefile too, and the file is recompiled from lint-requirements.in with: uv pip compile --generate-hashes --python-version 3.12 --universal -o lint-requirements.txt lint-requirements.in" >&2; bad=1; }
@@ -70,9 +74,10 @@ yamllint_pin="$(single_line "$yamllint_pin_raw")"
 for source in lint-requirements.in lint-requirements.txt; do
   test -f "$source" || { echo "no $source, so the linter pins cannot be checked" >&2; exit 1; }
 done
-ruff_source_raw="$(sed -n 's/^ruff==\([^ ;\\]*\).*/\1/p' lint-requirements.in)"
+source_pins="$(sed -n 's/^ruff==\([^ ;\\]*\).*/ruff \1/p; s/^yamllint==\([^ ;\\]*\).*/yamllint \1/p' lint-requirements.in)"
+ruff_source_raw="$(printf '%s\n' "$source_pins" | sed -n 's/^ruff //p')"
 ruff_source="$(single_line "$ruff_source_raw")"
-yamllint_source_raw="$(sed -n 's/^yamllint==\([^ ;\\]*\).*/\1/p' lint-requirements.in)"
+yamllint_source_raw="$(printf '%s\n' "$source_pins" | sed -n 's/^yamllint //p')"
 yamllint_source="$(single_line "$yamllint_source_raw")"
 { [ -n "$ruff_source" ] && [ -n "$yamllint_source" ] && [ "$ruff_source" = "$ruff_pin" ] && [ "$yamllint_source" = "$yamllint_pin" ] && [ "$ruff_source" = "$RUFF_VERSION" ] && [ "$yamllint_source" = "$YAMLLINT_VERSION" ]; } || {
   echo "lint-requirements.in names ruff==$ruff_source and yamllint==$yamllint_source, where lint-requirements.txt names ruff==$ruff_pin and yamllint==$yamllint_pin, and the gate runs $RUFF_VERSION and $YAMLLINT_VERSION: the manifest uv compiles from has to name the versions CI installs, or the next recompile lands a linter bump no run gated" >&2;
