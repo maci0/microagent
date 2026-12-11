@@ -604,26 +604,25 @@ pub const utf8_max_sequence_bytes = 4;
 /// not one: a bad lead byte, a truncated tail, or an overlong or surrogate
 /// encoding all read as a replacement rather than being copied through.
 pub fn utf8SequenceLen(s: []const u8, i: usize) usize {
-    const want = std.unicode.utf8ByteSequenceLength(s[i]) catch return 0;
-    const end = i + want;
-    if (end > s.len) return 0;
-    // One decode replaces a whole-slice validation per character: the decoders
-    // reject the same overlong, surrogate and over-ceiling encodings
-    // `utf8ValidateSlice` does (checked exhaustively over short sequences),
-    // and this is the call every non-ASCII byte of a turn pays.
-    _ = std.unicode.utf8Decode(s[i..end]) catch return 0;
-    return want;
+    const decoded = utf8DecodeAt(s, i) orelse return 0;
+    return decoded.len;
 }
 
-/// The code point at `i`, or 0 where the bytes there are not one character.
-/// Same validity rule as `utf8SequenceLen`, but hands back the decoded value
-/// too, so a caller that needs both pays one decode per character instead of
-/// decoding again to read the code point it already validated.
-fn utf8DecodeAt(s: []const u8, i: usize) u21 {
-    const want = std.unicode.utf8ByteSequenceLength(s[i]) catch return 0;
+/// The length and code point of the sequence starting at `i`, or null where
+/// the bytes are not one, on the same terms `utf8SequenceLen` gives. One
+/// decode serves both answers: a loop that needs the code point as well as
+/// the length used to decode here to measure the sequence and then decode
+/// the same bytes again for the character, which is the call every
+/// non-ASCII byte of a turn pays twice.
+fn utf8DecodeAt(s: []const u8, i: usize) ?struct { len: usize, cp: u21 } {
+    const want = std.unicode.utf8ByteSequenceLength(s[i]) catch return null;
     const end = i + want;
-    if (end > s.len) return 0;
-    return std.unicode.utf8Decode(s[i..end]) catch 0;
+    if (end > s.len) return null;
+    // One decode replaces a whole-slice validation per character: the decoders
+    // reject the same overlong, surrogate and over-ceiling encodings
+    // `utf8ValidateSlice` does (checked exhaustively over short sequences).
+    const cp = std.unicode.utf8Decode(s[i..end]) catch return null;
+    return .{ .len = want, .cp = cp };
 }
 
 /// How many bytes at the end of `s` are the start of a sequence `s` cuts in
@@ -1032,8 +1031,8 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
     // A CR/LF pair is one grapheme (GB3): a cut between them keeps neither,
     // or the kept prefix ends on a bare carriage return.
     while (end > 0) {
-        const cp = utf8DecodeAt(s, end);
-        if (cp == 0) break;
+        const decoded = utf8DecodeAt(s, end) orelse break;
+        const cp = decoded.cp;
         if (cp == '\n' and s[end - 1] == '\r') {
             end -= 1;
             continue;
@@ -1052,10 +1051,10 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
         // The last code point of the kept prefix.
         var start = end - 1;
         while (start > 0 and s[start] & 0xc0 == 0x80) start -= 1;
-        const cp = utf8DecodeAt(s, start);
-        if (cp == 0) break; // not the whole last code point
-        const len = std.unicode.utf8ByteSequenceLength(@intCast(s[start])) catch unreachable;
+        const decoded = utf8DecodeAt(s, start) orelse break;
+        const len = decoded.len;
         if (start + len != end) break; // not the whole last code point
+        const cp = decoded.cp;
         if (!isClusterContinuation(cp)) break;
         // A regional indicator keeps a pair: two at the end of the kept
         // prefix are one flag, so only an odd trailing run loses its last
@@ -1068,10 +1067,10 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
             while (back > 0) {
                 var prev = back - 1;
                 while (prev > 0 and s[prev] & 0xc0 == 0x80) prev -= 1;
-                const pcp = utf8DecodeAt(s, prev);
-                if (pcp == 0) break;
-                const plen = std.unicode.utf8ByteSequenceLength(@intCast(s[prev])) catch unreachable;
+                const decoded_prev = utf8DecodeAt(s, prev) orelse break;
+                const plen = decoded_prev.len;
                 if (prev + plen != back) break;
+                const pcp = decoded_prev.cp;
                 if (pcp < 0x1f1e6 or pcp > 0x1f1ff) break;
                 run += 1;
                 back = prev;
@@ -1232,14 +1231,13 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             i += 1;
             continue;
         }
-        const cp = utf8DecodeAt(s, i);
-        if (cp == 0) {
+        const decoded = utf8DecodeAt(s, i) orelse {
             if (out.items.len + 3 > max) break;
             out.appendSlice(arena, "\u{fffd}") catch break;
             i += 1;
             continue;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
+        };
+        const len = decoded.len;
         // A C1 control is a valid two-byte sequence, so it arrives here rather
         // than on the invalid-byte path above, and it is written as the escape
         // of the code point rather than of the two bytes UTF-8 spells it with.
@@ -1257,6 +1255,7 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
         // quotes. They are written as the code point they are, which is what
         // makes the difference visible: the reader sees the override that was
         // there rather than the file name it reversed.
+        const cp = decoded.cp;
         if (isInvisibleFormat(cp)) {
             if (out.items.len + codepointEscapeBytes(cp) > max) break;
             appendCodepointEscape(&out, arena, cp) catch break;
@@ -1326,16 +1325,16 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             i += 1;
             continue;
         }
-        const cp = utf8DecodeAt(s, i);
-        if (cp == 0) {
+        const decoded = utf8DecodeAt(s, i) orelse {
             needs = i;
             break;
-        }
-        const len = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
+        };
+        const len = decoded.len;
         if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             needs = i;
             break;
         }
+        const cp = decoded.cp;
         if (isInvisibleFormat(cp)) {
             needs = i;
             break;
@@ -1371,32 +1370,32 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             i += 1;
             continue;
         }
-        const cp2 = utf8DecodeAt(s, i);
-        if (cp2 == 0) {
+        const decoded = utf8DecodeAt(s, i) orelse {
             try out.appendSlice(arena, "\u{fffd}");
             i += 1;
             continue;
-        }
-        const len2 = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
-        if (len2 == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+        };
+        const len = decoded.len;
+        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             try out.appendSlice(arena, &.{ '\\', 'x', hex_digits[s[i + 1] >> 4], hex_digits[s[i + 1] & 0x0f] });
-            i += len2;
+            i += len;
             continue;
         }
-        if (isInvisibleFormat(cp2)) {
-            try appendCodepointEscape(&out, arena, cp2);
-            i += len2;
+        const cp = decoded.cp;
+        if (isInvisibleFormat(cp)) {
+            try appendCodepointEscape(&out, arena, cp);
+            i += len;
             continue;
         }
         // Copy a run of ordinary multi-byte text whole, validating each
         // character once, rather than one append per character.
-        var run_end = i + len2;
+        var run_end = i + len;
         while (run_end < s.len) {
             const rc = s[run_end];
             if (rc < 0x80) break;
-            const rcp = utf8DecodeAt(s, run_end);
-            if (rcp == 0) break;
-            const rlen = std.unicode.utf8ByteSequenceLength(@intCast(s[run_end])) catch unreachable;
+            const rdecoded = utf8DecodeAt(s, run_end) orelse break;
+            const rcp = rdecoded.cp;
+            const rlen = rdecoded.len;
             if (rlen == 2 and rc == 0xc2 and s[run_end + 1] <= 0x9f) break;
             if (isInvisibleFormat(rcp)) break;
             run_end += rlen;
@@ -1451,24 +1450,24 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
             i += 1;
             continue;
         }
-        const cp3 = utf8DecodeAt(s, i);
-        if (cp3 == 0) {
+        const decoded = utf8DecodeAt(s, i) orelse {
             needs = i;
             break;
-        }
-        const len3 = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
+        };
+        const len = decoded.len;
         // A C1 control is a valid two-byte sequence, so the byte test above
         // cannot see it, and the lead byte alone does not say C1: C2 80..9F
         // is the range, and C2 A0..BF is U+00A0..U+00BF, which is text.
-        if (len3 == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             needs = i;
             break;
         }
-        if (isInvisibleFormat(cp3)) {
+        const cp = decoded.cp;
+        if (isInvisibleFormat(cp)) {
             needs = i;
             break;
         }
-        i += len3;
+        i += len;
     }
     const start = needs orelse return s;
     const out = arena.alloc(u8, s.len) catch return s[0..0];
@@ -1481,20 +1480,19 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
             i += 1;
             continue;
         }
-        const cp4 = utf8DecodeAt(s, i);
-        if (cp4 == 0) {
+        const decoded = utf8DecodeAt(s, i) orelse {
             out[i] = '.';
             i += 1;
             continue;
-        }
-        const len4 = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
+        };
+        const len = decoded.len;
         // A C1 control is a valid two-byte sequence, so the test above cannot
         // see it, and the lead byte alone does not say C1: C2 80..9F is the
         // range, and C2 A0..BF is U+00A0..U+00BF, which is text.
-        if (len4 == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             out[i] = '.';
             out[i + 1] = '.';
-            i += len4;
+            i += len;
             continue;
         }
         // The invisible and bidi characters are valid sequences that a byte
@@ -1503,12 +1501,13 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
         // `deploy/\u{202e}gnp.exe` reads as `deploy/exe.png`. A dot per byte is
         // what this function already writes for a byte it cannot render, and
         // one dot per byte is what keeps the fields lined up.
-        if (isInvisibleFormat(cp4)) {
-            @memset(out[i .. i + len4], '.');
+        const cp = decoded.cp;
+        if (isInvisibleFormat(cp)) {
+            @memset(out[i .. i + len], '.');
         } else {
-            @memcpy(out[i .. i + len4], s[i .. i + len4]);
+            @memcpy(out[i .. i + len], s[i .. i + len]);
         }
-        i += len4;
+        i += len;
     }
     return out;
 }
