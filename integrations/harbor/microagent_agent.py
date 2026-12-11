@@ -26,6 +26,8 @@ import json
 import os
 import platform
 import shlex
+import tempfile
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -375,6 +377,27 @@ def normalize_model(model_name: str | None) -> str:
     return model_name
 
 
+def write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
+    """`text` at `path`, via a unique sibling staging file renamed into place.
+
+    Never an in-place O_TRUNC write: two concurrent writers each keep their
+    own offset, so a later truncate cannot splice one writer's tail onto
+    the other's head, and a reader (the upload awaited after the config
+    write in `setup`) never sees a torn file. The rename is atomic.
+    Sync, so it is called from sync code only; `write_log` shares it.
+    """
+    fd, staging = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), mode)
+            handle.write(text)
+        Path(staging).replace(path)
+    except BaseException:
+        with suppress(OSError):
+            Path(staging).unlink()
+        raise
+
+
 class Microagent(BaseAgent):
     """microagent as a harbor agent: uploaded, run once, output kept."""
 
@@ -409,7 +432,7 @@ class Microagent(BaseAgent):
             )
         await environment.upload_file(source_path=source, target_path=REMOTE_PATH)
         config = self.logs_dir / "microagent-config.toml"
-        config.write_text(BENCH_CONFIG, encoding="utf-8")
+        write_atomic(config, BENCH_CONFIG)
         await environment.upload_file(source_path=config, target_path=REMOTE_CONFIG_PATH)
         bundle = host_ca_bundle()
         self._ca_uploaded = False
@@ -517,13 +540,7 @@ class Microagent(BaseAgent):
         """
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                # A log a previous run left keeps the mode it was created with,
-                # and O_TRUNC does not change it, so the mode is set on the open
-                # descriptor rather than left to the create.
-                os.fchmod(handle.fileno(), 0o600)
-                handle.write(text)
+            write_atomic(path, text)
         except OSError as error:
             self.logger.warning("could not write %s (%s)", path, error)
 
