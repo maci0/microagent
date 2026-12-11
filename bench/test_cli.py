@@ -1526,7 +1526,7 @@ def check_otel_export(binary: Path, root: Path, url: str, endpoint: str) -> None
         otlp_attrs(chat["attributes"])
         == {
             "gen_ai.operation.name": "chat",
-            "gen_ai.provider.name": "openai",
+            "gen_ai.provider.name": "127.0.0.1",
             "gen_ai.request.model": "deepseek/deepseek-v4-flash",
             "server.address": "127.0.0.1",
             "server.port": url.split(":")[2].split("/", maxsplit=1)[0],

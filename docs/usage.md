@@ -1263,7 +1263,8 @@ argument or tool result is put in an attribute.
   `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` only when the provider reported them,
   and `error.type` with status ERROR on failure. HTTP retries belong to the request's span; the retry
   after a context-length refusal is a span of its own. The provider name is `openai`, `deepseek`,
-  `openrouter` or `opencode` by host, else `openai`, the API every endpoint here speaks.
+  `openrouter` or `opencode` for those hosts, else the host itself, so a self-hosted server groups
+  as itself.
 - `execute_tool {tool}`: one span per tool call, status ERROR when it failed.
 - `gen_ai.client.token.usage` (`{token}`) and `gen_ai.client.operation.duration` (`s`): cumulative
   histograms with the conventions' bucket boundaries, by operation, provider, model, and token type
