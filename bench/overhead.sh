@@ -437,22 +437,53 @@ function add1(x,   i, d, c) {
 		lo = "abcdefghijklmnopqrstuvwxyz"
 		up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	}{
-		line = $0
-		if ((index(line, "pong") && !found)) {
-			s = line
-			while ((at = index(s, "pong"))) {
-				before = at > 1 ? substr(s, at - 1, 1) : " "
-				after = substr(s, at + 4, 1)
-				# An empty neighbour is end-of-line, a boundary: index(x, "")
-				# is 1, so it must not read as a letter here.
-				if ((before == "" || (index(lo, before) == 0 && index(up, before) == 0 && !(before >= "0" && before <= "9"))) && (after == "" || (index(lo, after) == 0 && index(up, after) == 0 && !(after >= "0" && after <= "9")))) { found = 1; break }
-				s = substr(s, at + 4)
+		if (!found) {
+			# Split once, in C, over every "pong" in the line: the
+			# pieces between occurrences are the neighbours the
+			# boundary check reads (piece k ends where occurrence
+			# k begins, piece k+1 starts where it ends), and one
+			# split replaces the per-occurrence index+substr scan,
+			# which copied the rest of the line on every substring
+			# it rejected -- quadratic on one long line carrying
+			# many rejected substrings (a verbose transcript
+			# is read whole here). An empty piece after an
+			# occurrence is the next occurrence itself (its
+			# first byte is the letter the check must see) unless
+			# it is the last piece, which is end-of-line;
+			# an empty piece before one reads as the boundary the
+			# rejected-substring advance used to spell, so
+			# "pongpong" keeps the answer it had. An empty
+			# neighbour is end-of-line, a boundary: index(x, "")
+			# is 1, so it must not read as a letter here.
+			n = split($0, piece, "pong")
+			for (k = 1; k < n && !found; k++) {
+				before = piece[k] != "" ? substr(piece[k], length(piece[k]), 1) : ""
+				after = piece[k + 1] != "" ? substr(piece[k + 1], 1, 1) : k + 1 == n ? "" : "p"
+				if ((before == "" || (index(lo, before) == 0 && index(up, before) == 0 && !(before >= "0" && before <= "9"))) && (after == "" || (index(lo, after) == 0 && index(up, after) == 0 && !(after >= "0" && after <= "9")))) found = 1
 			}
 		}
-		v = ""; s = $0; u = ($0 ~ /^\{"type":"usage"/)
-		while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) }
+		v = ""; u = ($0 ~ /^\{"type":"usage"/)
+		# Split on the quote byte instead of rescanning for the
+		# key: a field exactly "total_tokens" (never field 1,
+		# which no quote precedes) whose next field opens with
+		# :digits is a `"total_tokens":NNN` spelling, its digits
+		# the value, last one winning as the loop this replaces
+		# left it. One C split pass replaces a match+substr copy
+		# of the line remainder per spelling on the line, which
+		# was quadratic on a long line carrying many of them.
+		nf = split($0, f, "\"")
+		for (i = 2; i < nf; i++) if (f[i] == "total_tokens" && match(f[i + 1], /^:[0-9]+/)) v = substr(f[i + 1], 2, RLENGTH - 1)
 		if (v != "") { if (u) uv = v; av = v }
-	} END { print (uv != "" ? uv : av); print found + 0 }' "$work/out" 2>/dev/null) || parsed=''
+	} END {
+		# The bound below is checked on the spelling, leading
+		# zeros aside, so strip them here in the same pass:
+		# all-zero spells 0; no spelling at all stays empty.
+		t = uv != "" ? uv : av
+		u = t
+		sub(/^0+/, "", t)
+		print t == "" ? u == "" ? "" : "0" : t
+		print found + 0
+	}' "$work/out" 2>/dev/null) || parsed=''
 	{
 		IFS= read -r tokens || tokens=''
 		IFS= read -r pong_found || pong_found=''
@@ -470,8 +501,11 @@ EOF_PARSED
 		tokens=-
 		;;
 	*)
+		# Leading zeros already stripped by the awk pass above:
+		# spelled here, one zero at a time, the strip copied
+		# the whole remaining spelling per zero -- quadratic
+		# on a padded total, and the digits are a transcript's.
 		tokens_digits=$tokens
-		while [ "${tokens_digits#0}" != "$tokens_digits" ] && [ -n "${tokens_digits#0}" ]; do tokens_digits=${tokens_digits#0}; done
 		case ${#tokens_digits} in
 		16)
 			# Integer `-gt`, not string `>`: the latter is
