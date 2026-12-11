@@ -268,6 +268,16 @@ test -n "$verification_code" || {
 }
 
 out="$dist/microagent-$tag.spdx.json"
+# The staging name is per-invocation, not the fixed "$out.tmp": two concurrent
+# `make sbom` runs over the same dist/ (parallel release jobs, a hand run
+# beside CI) would otherwise open the same staging file, interleave their
+# documents into one corrupt file, and race the rename -- the loser renames
+# (or fails to stat) a name the winner already took, publishing the winner's
+# bytes under its own name or failing after writing them. mktemp beside the
+# destination keeps the rename on one filesystem, and the trap removes the
+# staging file on every exit path the rename did not consume.
+staging="$(mktemp "$out.tmp.XXXXXX")"
+trap 'rm -f "$staging"' EXIT
 {
 	printf '{\n'
 	printf '  "spdxVersion": "SPDX-2.3",\n'
@@ -426,7 +436,8 @@ EOF
 # the same truncated bytes, so a release would publish an inventory that is not
 # JSON. A rename is atomic, so the name holds the previous document or the new
 # one and never half of either.
-} > "$out.tmp"
-mv "$out.tmp" "$out"
+} > "$staging"
+mv "$staging" "$out"
+trap - EXIT
 
 echo "wrote $out: $asset_count assets, $pin_count declared pins"

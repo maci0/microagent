@@ -302,11 +302,17 @@ pub fn loadCaBundle(
     client.now = now;
 }
 
-/// One write to stderr at a time, so two notes writing at once do not
-/// interleave byte by byte. The mutex is uncancelable: a note is short, and
-/// dropping it on cancelation would only lose the line the cancelation
-/// already made urgent.
+/// One write to a shared sink at a time, so two writers writing at once do
+/// not interleave byte by byte. The mutexes are uncancelable: a note is
+/// short, and dropping it on cancelation would only lose the line the
+/// cancelation already made urgent. Stdout gets the same guard stderr has:
+/// `writeStreamingAll` loops until every byte is out, so two concurrent
+/// stdout writers (the ACP frame loop and a prompt streaming through the
+/// same `writeOut`) can split each other's frames at every partial write,
+/// and a caller parsing stdout then reads JSON it cannot parse. The two
+/// mutexes are never held together here, so no lock order is introduced.
 var stderr_mutex: Io.Mutex = .init;
+var stdout_mutex: Io.Mutex = .init;
 
 /// Bytes on stderr, which is where gauntlet shows harness notes. A closed
 /// stream costs the run nothing: the reader left, it is not a fault.
@@ -323,7 +329,17 @@ pub fn writeErr(io: Io, bytes: []const u8) void {
 /// means the answer this run was asked for never arrives, which is a run that
 /// failed rather than one that finished. Text nobody is waiting on (the help
 /// text, `--version`) may drop it; the model's own words may not.
+///
+/// Serialized like `writeErr`, for the same reason: concurrent `writeOut`
+/// calls (the ACP connection lock already serializes its own frames, but a
+/// second writer through this function races it) would interleave at each
+/// partial `writeStreamingAll` step and corrupt the caller's stream.
 pub fn writeOut(io: Io, bytes: []const u8) !void {
+    // Uncancelable, as `writeErr` is: a cancelled lock wait would drop
+    // stdout bytes the caller was promised, and report it as a write
+    // failure it never made.
+    stdout_mutex.lockUncancelable(io);
+    defer stdout_mutex.unlock(io);
     try Io.File.stdout().writeStreamingAll(io, bytes);
 }
 
