@@ -13356,14 +13356,17 @@ const AcpMailbox = struct {
                 if (std.mem.eql(u8, id, session_id)) flag.store(true, .release);
             } else flag.store(true, .release);
         } else if (self.prompt_pending) {
-            if (self.prompt_pending_id) |id| {
-                if (!std.mem.eql(u8, id, session_id)) return;
-            }
-            // The cancel names the pending prompt's session; keep that id
-            // (duplicated, because `session_id` slices this frame's arena,
-            // which the reader resets before the prompt runs) so
-            // `takePending` can refuse it if the prompt that starts next
-            // is another session's.
+            // Held under the cancel's own session id, not gated on the
+            // pending prompt's: the reader notes every prompt it reads, so
+            // with two prompts queued ahead of the loop the pending id
+            // names the second while the cancel naming the first is
+            // dropped here, and the first then runs in full against an
+            // explicit cancel. The first queued prompt is still the next
+            // to start, so `takePending` consumes this and id-checks it
+            // against that prompt: a cancel for a prompt that never runs
+            // is refused there rather than spilling to another session's.
+            // The id is duplicated, because `session_id` slices this
+            // frame's arena, which the reader resets before the prompt runs.
             if (self.pending_cancel_id) |old| self.gpa.free(old);
             self.pending_cancel_id = self.gpa.dupe(u8, session_id) catch null;
             self.pending_cancel = true;
@@ -13490,7 +13493,11 @@ test "the ACP mailbox delivers every frame once, in order, across two threads" {
 // `takePending` (a malformed prompt frame, a session closed in between):
 // the pending flag carries the session id it arrived for, and
 // `takePending` for another session drops it instead of applying it. A
-// cancel for a session other than the pending prompt's is not held at all.
+// cancel for a session other than the pending prompt's is held under its
+// own id and refused by that prompt's `takePending` the same way, so a
+// cancel for the first of two queued prompts survives the second prompt's
+// note instead of being dropped against the pending id it no longer
+// names.
 test "a pending ACP cancel names its session and does not spill to the next prompt" {
     const gpa = std.testing.allocator;
     var mailbox: AcpMailbox = .{ .io = std.testing.io, .gpa = gpa };
@@ -13503,8 +13510,9 @@ test "a pending ACP cancel names its session and does not spill to the next prom
     // Consumed: a second take for the same prompt does not replay it.
     try std.testing.expect(!mailbox.takePending("sess_a"));
 
-    // Cancel for A arrives while B's prompt is pending: not held for B,
-    // and not held for A either (it named a prompt that was not pending).
+    // Cancel for A arrives while B's prompt is pending: held under A's id
+    // and refused (and consumed) by B's `takePending`, so it cancels
+    // nothing.
     mailbox.notePrompt("sess_b");
     mailbox.noteCancel("sess_a");
     try std.testing.expect(!mailbox.takePending("sess_b"));
@@ -13521,6 +13529,18 @@ test "a pending ACP cancel names its session and does not spill to the next prom
     // A cancel with no prompt pending is not held for the next prompt.
     mailbox.noteCancel("sess_a");
     try std.testing.expect(!mailbox.takePending("sess_a"));
+
+    // Two prompts queued ahead of the loop (the reader reads stdin while
+    // the loop is busy, so both frames are noted before either prompt
+    // starts): a cancel for the first of them is held for it even though
+    // the second prompt's note overwrote the pending id, because the
+    // first prompt is still the next one to start and `takePending`
+    // id-checks the held cancel against it.
+    mailbox.notePrompt("sess_a");
+    mailbox.notePrompt("sess_b");
+    mailbox.noteCancel("sess_a");
+    try std.testing.expect(mailbox.takePending("sess_a"));
+    try std.testing.expect(!mailbox.takePending("sess_b"));
 }
 
 // The frame-count cap and the byte cap are two bands on the same queue: a
