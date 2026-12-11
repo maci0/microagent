@@ -175,6 +175,16 @@ commit="$(git log -1 --format=%H)" || {
 test -n "$commit" || { echo "this tree has no commit, so there is nothing for the inventory to name" >&2; exit 1; }
 copyright="$(sed -n '/^Copyright /{p;q;}' LICENSE)"
 test -n "$copyright" || { echo "LICENSE names no copyright line, so the inventory would carry NOASSERTION where the grant is" >&2; exit 1; }
+# The line is written verbatim into the package's copyrightText JSON string
+# below, so a quote or backslash in it (a holder spelled `A "B" <a@b>`) would
+# end that string early and the release would publish an inventory that is
+# not JSON beside sidecars `make checksums` writes from the same bytes --
+# the truncated-document shape the staging rename below exists to refuse,
+# reached without any truncation. Escaped here, beside the word the role
+# loop escapes the same two bytes for, at the one reading of the line.
+case "$copyright" in
+*\\* | *\"*) copyright="$(printf '%s' "$copyright" | sed 's/\\/\\\\/g; s/"/\\"/g')" ;;
+esac
 # The grant, as the SPDX identifier the document records, read out of LICENSE
 # rather than written here: an inventory that claims MIT over a relicensed tree
 # is a document a scanner and a reader both believe, and the reader is the one

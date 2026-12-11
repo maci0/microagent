@@ -71,6 +71,20 @@ class WallTime(unittest.TestCase):
             "out-of-range stamp is no time",
         )
 
+    def test_naive_stamp_reads_as_utc_not_local(self) -> None:
+        # A stamp with no offset is harbor's UTC spelling: read as local time
+        # it would shift by the summarizer host's zone, so the same file
+        # summarizes to a different wall time on a non-UTC host and two
+        # builds are compared on durations neither machine measured.
+        expect(
+            summarize.seconds_between("2026-01-01T00:00:00", "2026-01-01T00:00:10") == "10s",
+            "naive stamps subtract as UTC against offset stamps",
+        )
+        expect(
+            summarize.seconds_between("2026-01-01T00:00:00", "2026-01-01T01:00:00+01:00") == "0s",
+            "naive start is the same instant as +00:00",
+        )
+
     def test_finish_before_start_is_no_time(self) -> None:
         expect(
             summarize.seconds_between("2026-01-01T00:00:01Z", "2026-01-01T00:00:00.5Z") == "-",

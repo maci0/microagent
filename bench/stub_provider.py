@@ -207,7 +207,19 @@ class Handler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_BODY_BYTES:
             self._send_json_error(400, {"error": "invalid content-length"})
             return
-        self.rfile.read(length)
+        # Read exactly the stated body: `rfile.read` stops short at EOF, and
+        # serving (or spending a `--fail-first` refusal) on a body the client
+        # never finished would answer a request that was never made in full,
+        # while the unread tail on this kept-alive connection would be read
+        # as the next request's head. A short body is the client's verdict,
+        # not a request to answer, so close as a disconnect is handled below.
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(remaining)
+            if not chunk:
+                self.close_connection = True
+                return
+            remaining -= len(chunk)
         # Spend a failure under the lock and carry the answer out of it, so the
         # check and the decrement are one step: a request is refused exactly
         # while a failure is still owed, no matter how many arrive at once.
