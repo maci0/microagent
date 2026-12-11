@@ -164,17 +164,14 @@ def load_job(job: Path) -> tuple[dict, list[Path]] | None:
             dirs = [Path(entry.path) for entry in entries if entry.is_dir()]
         # One is_file pass over the trials: the second partition below is
         # its complement, so a trial's result.json is statted once per
-        # partition it used to be checked in twice. The sorted order each
-        # reader gets is the same.
+        # partition it used to be checked in twice. One sort of the pairs
+        # serves both partitions (each keeps that order as a subsequence),
+        # where sorting each partition paid the key extraction and the
+        # O(n log n) pass twice over the same entries.
         has_result = [(trial, (trial / "result.json").is_file()) for trial in dirs]
-        trials = sorted(
-            (trial for trial, found in has_result if found),
-            key=lambda trial: trial.name,
-        )
-        unresulted = sorted(
-            (trial for trial, found in has_result if not found),
-            key=lambda trial: trial.name,
-        )
+        has_result.sort(key=lambda pair: pair[0].name)
+        trials = [trial for trial, found in has_result if found]
+        unresulted = [trial for trial, found in has_result if not found]
     except OSError:
         refuse(f"summarize.py: {job} could not be listed, so there is no run to summarize")
         return None

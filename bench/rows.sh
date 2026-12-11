@@ -310,18 +310,33 @@ with open(path, "a+b") as handle:
         # not spell this run as a run value, at any separator spacing, is
         # another run, and a line that does is parsed and compared below.
         # A gated-out line carrying a unicode or solidus escape is parsed
-        # anyway: those are the spellings the gate cannot enumerate (a
-        # hex escape in either case, an escaped solidus, an escaped key),
-        # and such lines are rare beside rows the in-tree writers spell
-        # plainly, so the parse costs a line a long file holds few of and
-        # buys the comparison for every spelling a writer can emit.
-        if (
-            run_forms is not None
-            and not carries_run(line)
-            and chr(92) + "u" not in line
-            and chr(92) + "/" not in line
-        ):
-            continue
+        # anyway only where the escape could spell this run or its key:
+        # an escape elsewhere in the line (a task name with a slash, say)
+        # cannot hide this run, and parsing every such line made each
+        # recorded row re-parse every escaped line of a long results
+        # file. The gated-out parse is therefore kept for lines whose
+        # escapes could be the key or the value spelling (a hex escape
+        # in either case, an escaped solidus, an escaped key), which a
+        # writer can emit for any field, and skipped where no escape
+        # sits beside the key: there the plain gate already decided.
+        if run_forms is not None and not carries_run(line):
+            if chr(92) + "u" not in line and chr(92) + "/" not in line:
+                continue
+            at = line.find(key_at)
+            if at == -1:
+                # No plain key spells here, so an escaped key is the
+                # only spelling that could hide this run: parse it.
+                pass
+            else:
+                # A plain key with no escape between it and the value
+                # was already gated out above; escapes later in the
+                # line cannot change that answer.
+                tail = line[at + len(key_at):]
+                colon = tail.find(":")
+                if colon == -1:
+                    continue
+                if chr(92) not in tail[:colon + 1] and chr(92) not in tail[colon + 1:colon + 65]:
+                    continue
         try:
             row_ = json.loads(line)
         except (ValueError, RecursionError):

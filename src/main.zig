@@ -12636,7 +12636,11 @@ fn acpCompletedResult(conn: *AcpConn, frame_hash: u64) ?[]const u8 {
 /// redelivery runs again, rather than the completed work being failed
 /// over a cache it does not need. A notification (null id) stores nothing.
 fn acpRememberCompleted(conn: *AcpConn, frame_hash: u64, id: ?std.json.Value, result_json: []const u8) bool {
-    if (id == null) return false;
+    // A zero hash is the uncomputed sentinel the frame loop leaves on
+    // frames it never hashed (notifications, non-dedupable methods):
+    // nothing was looked up under it, so nothing is stored under it,
+    // where a stored zero would collide every such frame into one entry.
+    if (frame_hash == 0 or id == null) return false;
     if (result_json.len > max_acp_cached_result_bytes) return false;
     const stored = conn.gpa.dupe(u8, result_json) catch return false;
     conn.completed.append(conn.gpa, .{
@@ -13852,9 +13856,14 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         // dispatch. A request still in flight is not in the cache -- prompts
         // run to completion before the next frame is read -- and a failed
         // one was never stored, so both run as they did.
-        const frame_hash = acpFrameHash(frame);
+        // The hash covers the whole frame, so it is paid only where a
+        // redelivery can replay: a dedupable method carrying an id.
+        // Every other frame (initialize, cancel, list, notifications)
+        // hashed its full bytes here and never looked the hash up.
         const dedupable = std.mem.eql(u8, request.method, "session/new") or std.mem.eql(u8, request.method, "session/prompt");
+        var frame_hash: u64 = 0;
         if (dedupable and request.id != null) {
+            frame_hash = acpFrameHash(frame);
             if (acpCompletedResult(&conn, frame_hash)) |cached| {
                 acpResult(&conn, request.id, cached) catch {};
                 continue;
