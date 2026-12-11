@@ -1956,6 +1956,35 @@ fn deniedInCommand(command: []const u8, deny_list: []const []const u8) ?[]const 
     const trimmed_cmd = std.mem.trim(u8, command, " \t\r\n");
     if (trimmed_cmd.len == 0) return null;
 
+    // One tokenisation of the command, shared by every entry: an entry used
+    // to re-tokenise the whole command (and re-trim and re-tokenise the
+    // entry's own words) once per entry, so a deny list of N entries and a
+    // command of W words paid N tokenisations and, in the multi-word slider
+    // below, wordMatches against the sliding window per entry per word. The
+    // words are slices of `command`, so the shared row costs no copy, and
+    // the verdict is the same: entries are still tried in list order, and
+    // the multi-word substring test still runs before the word run for its
+    // entry. A command with more words than the row holds falls back to the
+    // per-entry streaming walk over `command`, which is not a second copy
+    // of the logic but the same two branches below driven one word at a
+    // time; the row is what makes the common case one pass.
+    const max_command_words = 256;
+    var shared_words: [max_command_words][]const u8 = undefined;
+    var shared_count: usize = 0;
+    var shared_overflows = false;
+    {
+        var words = std.mem.tokenizeAny(u8, command, deny_word_separators);
+        while (words.next()) |word| {
+            if (shared_count < shared_words.len) {
+                shared_words[shared_count] = word;
+                shared_count += 1;
+            } else {
+                shared_overflows = true;
+                break;
+            }
+        }
+    }
+
     for (deny_list) |raw_entry| {
         const entry = std.mem.trim(u8, raw_entry, " \t\r\n");
         if (entry.len == 0) continue;
@@ -1978,29 +2007,55 @@ fn deniedInCommand(command: []const u8, deny_list: []const []const u8) ?[]const 
         if (entry_count == 0) continue;
 
         if (entry_count == 1) {
-            var words = std.mem.tokenizeAny(u8, command, deny_word_separators);
-            while (words.next()) |word| {
-                if (wordMatches(word, entry_tokens[0])) return raw_entry;
+            if (shared_overflows) {
+                var words = std.mem.tokenizeAny(u8, command, deny_word_separators);
+                while (words.next()) |word| {
+                    if (wordMatches(word, entry_tokens[0])) return raw_entry;
+                }
+            } else {
+                for (shared_words[0..shared_count]) |word| {
+                    if (wordMatches(word, entry_tokens[0])) return raw_entry;
+                }
             }
         } else {
             if (std.ascii.findIgnoreCase(command, entry) != null) return raw_entry;
             if (truncated) continue;
 
-            var words = std.mem.tokenizeAny(u8, command, deny_word_separators);
-            var match_idx: usize = 0;
-            while (words.next()) |word| {
-                if (match_idx == 0) {
-                    if (wordMatches(word, entry_tokens[0])) {
-                        match_idx = 1;
-                    }
-                } else {
-                    if (wordMatches(word, entry_tokens[match_idx])) {
-                        match_idx += 1;
-                        if (match_idx == entry_count) return raw_entry;
-                    } else if (wordMatches(word, entry_tokens[0])) {
-                        match_idx = 1;
+            if (shared_overflows) {
+                var words = std.mem.tokenizeAny(u8, command, deny_word_separators);
+                var match_idx: usize = 0;
+                while (words.next()) |word| {
+                    if (match_idx == 0) {
+                        if (wordMatches(word, entry_tokens[0])) {
+                            match_idx = 1;
+                        }
                     } else {
-                        match_idx = 0;
+                        if (wordMatches(word, entry_tokens[match_idx])) {
+                            match_idx += 1;
+                            if (match_idx == entry_count) return raw_entry;
+                        } else if (wordMatches(word, entry_tokens[0])) {
+                            match_idx = 1;
+                        } else {
+                            match_idx = 0;
+                        }
+                    }
+                }
+            } else {
+                var match_idx: usize = 0;
+                for (shared_words[0..shared_count]) |word| {
+                    if (match_idx == 0) {
+                        if (wordMatches(word, entry_tokens[0])) {
+                            match_idx = 1;
+                        }
+                    } else {
+                        if (wordMatches(word, entry_tokens[match_idx])) {
+                            match_idx += 1;
+                            if (match_idx == entry_count) return raw_entry;
+                        } else if (wordMatches(word, entry_tokens[0])) {
+                            match_idx = 1;
+                        } else {
+                            match_idx = 0;
+                        }
                     }
                 }
             }
@@ -2228,6 +2283,26 @@ fn isCredentialName(name: []const u8) bool {
         if (eqlIgnoreCase(name, c)) return true;
     }
     for (credential_extensions) |ext| {
+        // Last-byte prefilter: every extension ends in a distinct byte and
+        // the fold of a literal byte is itself, so a name whose last folded
+        // byte is not `ext`'s last byte cannot end with `ext` either. The
+        // full endsWithIgnoreCase walk (one folded pass over the whole
+        // component, per extension, per component — the tool.zig hot path
+        // for every read/write/search/git path) is paid only for the
+        // extension whose last byte the name actually carries. The name's
+        // last byte is its last folded code point's last byte only when
+        // that code point is ASCII; a trailing Kelvin sign folds to `k`
+        // (`.Ke\u{212a}` ends in `.key` folded) and its last byte is not
+        // `y`, so a non-ASCII tail cannot be prefiltered on bytes alone
+        // and takes the walk. `ext` is ASCII, so its last byte is its
+        // folded last byte.
+        if (name.len == 0 or name.len < ext.len) continue;
+        const last = name[name.len - 1];
+        if (last >= 0x80) {
+            if (endsWithIgnoreCase(name, ext)) return true;
+            continue;
+        }
+        if (std.ascii.toLower(last) != ext[ext.len - 1]) continue;
         if (endsWithIgnoreCase(name, ext)) return true;
     }
     // `.env`, `.env.local`, `.envrc` and `production.env` are the spellings the

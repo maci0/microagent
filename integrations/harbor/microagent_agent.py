@@ -530,40 +530,24 @@ class Microagent(BaseAgent):
         await environment.upload_file(source_path=config, target_path=REMOTE_CONFIG_PATH)
         bundle = host_ca_bundle()
         self._ca_uploaded = False
+        # One container exec: the CA-bundle check and the binary chmod/--version
+        # used to be two sequential `environment.exec` round trips (each a
+        # docker exec + container process spawn) per trial, although the
+        # chmod/version could only run once the bundle verdict was known in
+        # the no-bundle branch. The bundle check is folded into that same
+        # shell command, after the version line, and reported here from its
+        # output: `test -s` then `wc -c` prints the byte count on success.
+        # The failure the bundle leg met is carried separately so a missing
+        # bundle still logs its warning and the run continues on the
+        # container's own trust store, exactly as the two-exec form did.
+        ca_check = ""
         if bundle is not None:
             # A verified copy rather than a link: docker cp would land the host
             # symlink itself, and the container would have a dangling path where
             # a PEM should be. The upload lands under /usr/local/bin, which a
             # minimal image has, so no directory has to be created first.
             await environment.upload_file(source_path=bundle, target_path=REMOTE_CA_PATH)
-            check = await environment.exec(
-                command=f"test -s {REMOTE_CA_PATH} && wc -c < {REMOTE_CA_PATH}",
-                timeout_sec=60,
-            )
-            self._ca_uploaded = check.return_code == 0
-            if self._ca_uploaded:
-                self.logger.info(
-                    "ca bundle %s -> %s (%s bytes reported)",
-                    bundle,
-                    REMOTE_CA_PATH,
-                    (check.stdout or "").strip(),
-                )
-            else:
-                # A bundle that was named and did not land is not the same as no
-                # bundle: the run continues on the container's own trust store,
-                # and a bare image has none, so the first request dies as
-                # TlsInitializationFailed with nothing in the log to connect it
-                # to this. The message says what was dropped and why, and is a
-                # warning because the one branch that could be made loud by
-                # raising would cost the trial the work the tree already holds.
-                self.logger.warning(
-                    "ca bundle %s did not land at %s (%s); the container keeps its own "
-                    "trust store, and a bare image has none. Set MICROAGENT_CA_BUNDLE to "
-                    "a PEM this host can read.",
-                    bundle,
-                    REMOTE_CA_PATH,
-                    (check.stderr or "").strip() or f"exit {check.return_code}",
-                )
+            ca_check = f"test -s {REMOTE_CA_PATH} && wc -c < {REMOTE_CA_PATH}"
         else:
             # Named, because the failure it leads to is a TLS error inside a
             # container nobody can reach the filesystem of: a host whose trust
@@ -576,13 +560,42 @@ class Microagent(BaseAgent):
                 "and a bare image has none. Set MICROAGENT_CA_BUNDLE to the PEM to upload.",
                 ", ".join(HOST_CA_CANDIDATES),
             )
+        bundle_probe = f" && {{ {ca_check} || echo CA_BUNDLE_MISSING; }}" if ca_check else ""
         result = await environment.exec(
-            command=f"chmod +x {REMOTE_PATH} && {REMOTE_PATH} --version",
+            command=f"chmod +x {REMOTE_PATH} && {REMOTE_PATH} --version{bundle_probe}",
             timeout_sec=120,
         )
         if result.return_code != 0:
             raise RuntimeError(f"microagent did not run in the container: {result.stdout or ''}{result.stderr or ''}")
-        self.logger.info("microagent ready: %s", (result.stdout or "").strip())
+        self.logger.info("microagent ready: %s", (result.stdout or "").strip().splitlines()[0] if (result.stdout or "").strip() else "")
+        if bundle is not None:
+            # The probe ran after `&& --version`, so its line follows the
+            # version line in stdout. A missing bundle is not the same as no
+            # bundle: the run continues on the container's own trust store,
+            # and a bare image has none, so the first request dies as
+            # TlsInitializationFailed with nothing in the log to connect it
+            # to this. The message says what was dropped and why, and is a
+            # warning because the one branch that could be made loud by
+            # raising would cost the trial the work the tree already holds.
+            lines = (result.stdout or "").strip().splitlines()
+            probe_line = lines[-1].strip() if lines else ""
+            if probe_line == "CA_BUNDLE_MISSING":
+                self.logger.warning(
+                    "ca bundle %s did not land at %s (%s); the container keeps its own "
+                    "trust store, and a bare image has none. Set MICROAGENT_CA_BUNDLE to "
+                    "a PEM this host can read.",
+                    bundle,
+                    REMOTE_CA_PATH,
+                    (result.stderr or "").strip() or f"exit {result.return_code}",
+                )
+            else:
+                self._ca_uploaded = True
+                self.logger.info(
+                    "ca bundle %s -> %s (%s bytes reported)",
+                    bundle,
+                    REMOTE_CA_PATH,
+                    probe_line,
+                )
 
     def add_optional_env(self, env: dict[str, str]) -> None:
         """The knobs the operator set, added to the container's environment.
