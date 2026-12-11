@@ -300,6 +300,12 @@ fn signalGroup(pgid: std.posix.pid_t) void {
 /// must not clear the other's cover.
 const max_child_groups: usize = 64;
 var child_groups: [max_child_groups]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
+/// Upper bound on the interrupt handler's wait for in-flight spawns to
+/// publish or fail. Generous against the bounded CAS loop plus one thread
+/// spawn it waits out on another thread; against the publisher thread
+/// itself no bound suffices, which is why the handler walks and gets out
+/// of the way instead of spinning for ever (see `onInterrupt`).
+const interrupt_gate_spins: u32 = 100_000;
 
 const spawn_gate = struct {
     var closing: std.atomic.Value(u32) = .init(0);
@@ -340,7 +346,14 @@ const spawn_gate = struct {
 pub fn publishChildGroup(pgid: std.posix.pid_t) bool {
     std.debug.assert(pgid > 0);
     for (&child_groups) |*slot| {
-        if (slot.cmpxchgStrong(0, pgid, .monotonic, .monotonic) == null) {
+        // seq_cst, not monotonic: this CAS is one half of the store-buffering
+        // pair the interrupt handler below orders against. Its succeeding
+        // seq_cst load of `interrupted` must sit in the same total order as
+        // the handler's walk loads, or a weak-memory machine can let the
+        // handler walk past this slot while this load still reads false --
+        // the group then survives behind the exiting parent. Contended
+        // claims pay for the fence only on the winning CAS path's order.
+        if (slot.cmpxchgStrong(0, pgid, .seq_cst, .seq_cst) == null) {
             // A handler that walked while this group was still unpublished
             // (the raw-spawn MCP path takes no gate) has set `interrupted`
             // and is re-walking only for gated spawns. Signal this group
@@ -398,14 +411,27 @@ fn onInterrupt(sig: std.posix.SIG) callconv(.c) void {
     // handler's own mask (sigaction with an empty mask blocks the delivered
     // signal for the handler's duration), so the walk runs once.
     spawn_gate.markInterrupted();
-    while (spawn_gate.isClosing()) {
-        // Yield, not only a pause hint: on a single-core host the publisher
-        // is another thread, and a handler that only spins never lets it run
-        // to the publish that drops the gate.
+    // Bounded spin: a signal delivered to the publisher thread itself
+    // suspends the only thread that can drop `closing` (`end` runs on the
+    // interrupted frame), so an unbounded wait deadlocks the handler
+    // against itself. Yield, not only a pause hint: on a single-core host
+    // the publisher is another thread, and a handler that only spins never
+    // lets it run to the publish that drops the gate. When the bound
+    // expires the walk below still runs; the suspended publisher resumes
+    // into `wasInterrupted` after this handler returns (deferred exit) or
+    // the process exits (non-deferred), and either way it cannot fork a
+    // child nobody signals -- the check it resumes into refuses the spawn,
+    // and `publishChildGroup`'s own post-CAS signal covers a group that
+    // raced the walk.
+    var spins: u32 = 0;
+    while (spawn_gate.isClosing() and spins < interrupt_gate_spins) : (spins += 1) {
         std.Thread.yield() catch std.atomic.spinLoopHint();
     }
     for (&child_groups) |*slot| {
-        const group = slot.load(.monotonic);
+        // seq_cst, the other half of the pair above: the walk must observe
+        // every CAS the `isClosing` spin has already let complete, in the
+        // same order the publisher's `wasInterrupted` load reads.
+        const group = slot.load(.seq_cst);
         if (group > 0) signalGroup(group);
     }
     if (first and net.interrupt_exit_deferred.load(.seq_cst)) return;
@@ -8416,6 +8442,29 @@ test "children claimed on several threads each hold a slot of the interrupt tabl
     // The table is back to the empty state the test found it in, or the
     // assertions above are asserting against whatever a failing run left here.
     for (&child_groups) |*slot| try std.testing.expectEqual(@as(std.posix.pid_t, 0), slot.load(.monotonic));
+}
+
+test "the interrupt handler returns when the signal lands on the gate-holding thread" {
+    // A signal delivered to the thread inside the spawn window runs the
+    // handler on the very frame that must drop the gate afterwards: an
+    // unbounded wait for `isClosing` to clear deadlocks the handler
+    // against the suspended publisher. Deferred exit is set so the
+    // handler returns instead of exiting the test process; on return the
+    // publisher resumes into `wasInterrupted` and refuses to fork, which
+    // is the coverage the walk gives up by not waiting.
+    const prev_signal = net.interrupt_signal.load(.seq_cst);
+    const prev_deferred = net.interrupt_exit_deferred.load(.seq_cst);
+    defer {
+        net.interrupt_signal.store(prev_signal, .seq_cst);
+        net.interrupt_exit_deferred.store(prev_deferred, .seq_cst);
+        spawn_gate.interrupted.store(false, .seq_cst);
+    }
+    net.interrupt_signal.store(0, .seq_cst);
+    net.interrupt_exit_deferred.store(true, .seq_cst);
+    spawn_gate.begin();
+    defer spawn_gate.end();
+    onInterrupt(.INT);
+    try std.testing.expect(spawn_gate.wasInterrupted());
 }
 
 test "a failed spawn leaves the spawn gate at zero" {
