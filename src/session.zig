@@ -3102,3 +3102,100 @@ test "a jumped-forward clock prunes at most the age cap in one pass" {
     try std.testing.expectEqual(@as(usize, max_age_prune_per_pass), pruneSessions(io, arena, dir_path, jumped_now));
     try std.testing.expectEqual(@as(usize, 30 - 2 * max_age_prune_per_pass), try countSessionLogs(io, dir_path));
 }
+
+// The concurrent-records test above proves every turn appears exactly once,
+// but reads only `turn` off each line: a record whose counters, stamp or
+// strings were swapped between writers keeps its turn and passes it. This
+// repeats the concurrent writes over a pinned store -- one stamp for every
+// record, so the inline bytes are spellable in advance -- and compares every
+// threaded line byte for byte with the inline record for its turn, so a line
+// that differs from the one-thread result in any byte fails. The overlap
+// gate is the same one that test makes: without two writers in flight at
+// once the comparison would be the one-thread code against itself, and the
+// exact-output contract `openAt` states (a store it can spell out in
+// advance, from its name to its last record) is what makes byte equality
+// the right compare, not a tolerance.
+test "threaded session records equal the inline records byte for byte" {
+    const cpu_count = runnableCpus();
+    if (cpu_count < 2) {
+        std.debug.print("\nskipped: one CPU, so the concurrent writers have no second thread to run on here\n", .{});
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    var f = try StoreFixture.init(alloc);
+    defer f.deinit();
+    const io = f.io();
+    var locked: chat.LockedArena = .{ .io = io, .inner = f.arena() };
+    const arena = locked.allocator();
+    const store = try storeRelative(arena, io, f.tmp);
+    var no_env: std.process.Environ.Map = .init(alloc);
+    defer no_env.deinit();
+    const pinned: i128 = 1_700_000_000_123_456_789;
+    var session: ?Session = openAt(io, arena, &no_env, store, "test/model", pinned) orelse return error.TestUnexpectedResult;
+    const expected_name = try arena.print("{d}.jsonl", .{@as(u128, @intCast(pinned))});
+    const cwd_json = session.?.cwd_json;
+    const model_json = session.?.model_json;
+    const total: usize = 201;
+    var in_flight: std.atomic.Value(u32) = .init(0);
+    var max_in_flight: std.atomic.Value(u32) = .init(0);
+    const Writers = struct {
+        fn enter(io_: Io, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
+            const now = active.fetchAdd(1, .acq_rel) + 1;
+            var seen = high.load(.acquire);
+            while (now > seen) {
+                if (high.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
+                    seen = prev;
+                    continue;
+                }
+                break;
+            }
+            var waited_ns: i64 = 0;
+            while (active.load(.acquire) < 2 and waited_ns < 250 * std.time.ns_per_ms) {
+                io_.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch return;
+                waited_ns += std.time.ns_per_ms;
+            }
+        }
+        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, count: usize, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
+            var result: chat.ChatResult = .{ .completion_tokens = 1 };
+            enter(io_, active, high);
+            defer _ = active.fetchSub(1, .acq_rel);
+            var i: usize = 0;
+            while (i < count) : (i += 1) writeRecord(io_, arena_, slot, 1, &result);
+        }
+    };
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total / 2, &in_flight, &max_in_flight });
+    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total - total / 2, &in_flight, &max_in_flight });
+    try tasks.await(io);
+    try std.testing.expect(max_in_flight.load(.acquire) >= 2);
+    close(io, &session);
+    var one_result: chat.ChatResult = .{ .completion_tokens = 1 };
+    const ts_ms = recordStampMs(pinned);
+    var expected: std.ArrayList([]const u8) = .empty;
+    defer expected.deinit(arena);
+    var want_turn: u64 = 1;
+    while (want_turn <= total) : (want_turn += 1) {
+        const line = try sessionRecord(arena, ts_ms, want_turn, cwd_json, model_json, .{ .elapsed_ms = 1, .response = &one_result, .http_status = one_result.http_status, .attempts = one_result.attempts, .tool_calls = one_result.tool_records.items });
+        try expected.append(arena, try arena.dupe(u8, line));
+    }
+    for (expected.items, 0..) |line, at| {
+        for (expected.items[at + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, line, other));
+    }
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ store, expected_name }), alloc, .unlimited);
+    defer alloc.free(bytes);
+    try std.testing.expectEqual(total, std.mem.count(u8, bytes, "\n"));
+    var seen: [total + 1]bool = @splat(false);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |entry| {
+        if (entry.len == 0) continue;
+        const with_newline = try arena.print("{s}\n", .{entry});
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, entry, .{}) catch return error.TestUnexpectedResult;
+        const got_turn = parsed.value.object.get("turn").?.integer;
+        try std.testing.expect(got_turn >= 1 and got_turn <= total);
+        try std.testing.expect(!seen[@intCast(got_turn)]);
+        seen[@intCast(got_turn)] = true;
+        try std.testing.expectEqualSlices(u8, expected.items[@intCast(got_turn - 1)], with_newline);
+    }
+    for (seen[1..]) |was_seen| try std.testing.expect(was_seen);
+}
