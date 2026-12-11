@@ -452,7 +452,20 @@ def check_numeric_edges() -> None:
     needle = 'wall=$(echo "$end $start" | awk \''
     expect(needle in source, "the wall conversion this check runs is not in overhead.sh")
     program = source.split(needle, 1)[1].split("')", 1)[0]
-    for readings, want in (("5000000000 0", "5.0"), ("0 5000000000", "no-clock"), ("0 0", "0.0")):
+    # Past 2**53 the readings must still order by their digits: compared as
+    # awk doubles, 9007199254740992 < 9007199254740993 is false (both read as
+    # the same double), so a backwards pair printed a 10000000.0 s wall --
+    # at 10**19 ns a 100000000000.0 s wall -- beside real measurements
+    # instead of no-clock, and the run exited 0 over it.
+    for readings, want in (
+        ("5000000000 0", "5.0"),
+        ("0 5000000000", "no-clock"),
+        ("0 0", "0.0"),
+        ("9007199254740992 9007199254740993", "no-clock"),
+        ("9007199254740993 9007199254740992", "0.0"),
+        ("10000000000000000000 10000000000000000001", "no-clock"),
+        ("10000000000000000001 10000000000000000000", "0.0"),
+    ):
         # because: this repository's own wall conversion, over synthetic clock readings
         result = subprocess.run(  # noqa: S603
             [shutil.which("awk") or "awk", program],

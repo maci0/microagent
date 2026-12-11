@@ -341,7 +341,7 @@ print(ms, end="")
 	# subtracted.
 	wall=$(echo "$end $start" | awk '
 function strip0(x) { sub(/^0+/, "", x); return x == "" ? "0" : x }
-function cmpstr(a, b,   na, nb) { na = length(a); nb = length(b); if (na != nb) return na < nb ? -1 : 1; return a < b ? -1 : (a > b ? 1 : 0) }
+function cmpstr(a, b,   na, nb) { a = a ""; b = b ""; na = length(a); nb = length(b); if (na != nb) return na < nb ? -1 : 1; return a < b ? -1 : (a > b ? 1 : 0) }
 function sub_digits(a, b,   i, borrow, da, db, r, out) {
 	out = ""; borrow = 0
 	for (i = 1; i <= length(a); i++) {
