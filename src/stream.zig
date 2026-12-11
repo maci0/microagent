@@ -770,8 +770,13 @@ fn appendStreamed(
     // of an empty slice still ensures capacity, and a spent cap makes every
     // later fragment empty for the rest of the turn.
     if (kept.len == 0) return;
-    try result.content.appendSlice(gpa, kept);
-    try out_buf.appendSlice(gpa, kept);
+    // Both buffers hold the same text, but each still paid its own capacity
+    // check and copy per fragment. Reserve both before either write, so
+    // the per-fragment path is one growth decision and two memcpys.
+    try result.content.ensureUnusedCapacity(gpa, kept.len);
+    try out_buf.ensureUnusedCapacity(gpa, kept.len);
+    result.content.appendSliceAssumeCapacity(kept);
+    out_buf.appendSliceAssumeCapacity(kept);
 }
 
 fn appendReasoning(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.ChatResult) !void {
@@ -780,7 +785,8 @@ fn appendReasoning(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.C
     // later reasoning fragment empty.
     const kept = clampToResponseCap(result, text);
     if (kept.len == 0) return;
-    try result.reasoning_content.appendSlice(gpa, kept);
+    try result.reasoning_content.ensureUnusedCapacity(gpa, kept.len);
+    result.reasoning_content.appendSliceAssumeCapacity(kept);
 }
 
 test "reasoning_content is retained silently on both parse paths under the shared byte cap" {
@@ -885,10 +891,13 @@ fn applyCallDelta(
     // The slots up to the index are reserved in one growth and filled in
     // one memset's worth of assignments: appending one slot at a time
     // paid a capacity check and a possible realloc per empty slot a
-    // sparse index asked for, on the per-frame path.
+    // sparse index asked for, on the per-frame path. `@memset` fills the
+    // reserved span in one pass instead of a loop-carried append per slot.
     if (calls.items.len <= idx) {
         try calls.ensureTotalCapacity(gpa, idx + 1);
-        while (calls.items.len <= idx) calls.appendAssumeCapacity(.{ .id = "", .name = "", .received = false });
+        const new_len = idx + 1;
+        @memset(calls.items.ptr[calls.items.len..new_len], .{ .id = "", .name = "", .received = false });
+        calls.items.len = new_len;
     }
     const call = &calls.items[idx];
     call.received = true;
@@ -938,7 +947,10 @@ fn applyCallDelta(
         {
             call.args.clearRetainingCapacity();
         }
-        if (piece.len != 0) try call.args.appendSlice(gpa, piece);
+        if (piece.len != 0) {
+            try call.args.ensureUnusedCapacity(gpa, piece.len);
+            call.args.appendSliceAssumeCapacity(piece);
+        }
     }
 }
 

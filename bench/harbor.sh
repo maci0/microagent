@@ -362,30 +362,35 @@ if [ -z "${HARBOR_JOBS:-}" ]; then
 	# length checked on the spelling, never in a float) or whose end is
 	# below its start makes the whole list unparseable: `bad` prints, the
 	# guard below empties the cap, and the default stands.
-	affinity_lines=$(printf '%s\n' "$affinity_list" | tr ',' '\n') && affinity_jobs=$(printf '%s\n' "$affinity_lines" | awk '
+	# No second printf/tr spawn to split the list: the list reaches awk as
+	# one record and awk splits it on commas itself, so the startup spawns
+	# one process fewer than the printf | tr | awk pipeline it was.
+	affinity_jobs=$(printf '%s\n' "$affinity_list" | awk '
 		BEGIN { n = 0; bad = 0 }
-		/^[0-9]+-[0-9]+$/ {
-			split($0, r, "-")
-			# A reversed or over-long range (`5-3`, a spelling past the
-			# shell integer the compare below uses) is not a count the
-			# parser can trust: refuse the whole list rather than let
-			# `r[2] - r[1] + 1` go negative or wrap in a double and cap
-			# the jobs by a number no core count spelled. Reject an
-			# over-long endpoint on its spelling: more than 9 digits is
-			# past any mask taskset names here, and comparing shorter
-			# spellings as numbers (`r[2] + 0 < r[1] + 0`) is exact
-			# (see above).
-			if (length(r[1]) > 9 || length(r[2]) > 9) bad = 1
-			else if (r[2] + 0 < r[1] + 0) bad = 1
-			else n += r[2] - r[1] + 1
-			next
+		{
+			count = split($0, parts, ",")
+			for (i = 1; i <= count; i++) {
+				entry = parts[i]
+				# A reversed or over-long range (`5-3`, a spelling past the
+				# shell integer the compare below uses) is not a count the
+				# parser can trust: refuse the whole list rather than let
+				# `r[2] - r[1] + 1` go negative or wrap in a double and cap
+				# the jobs by a number no core count spelled. Reject an
+				# over-long endpoint on its spelling: more than 9 digits is
+				# past any mask taskset names here, and comparing shorter
+				# spellings as numbers (`r[2] + 0 < r[1] + 0`) is exact
+				# (see above).
+				if (entry ~ /^[0-9]+-[0-9]+$/) {
+					split(entry, r, "-")
+					if (length(r[1]) > 9 || length(r[2]) > 9) bad = 1
+					else if (r[2] + 0 < r[1] + 0) bad = 1
+					else n += r[2] - r[1] + 1
+				} else if (entry ~ /^[0-9]+$/) {
+					if (length(entry) > 9) bad = 1
+					else n += 1
+				} else if (entry != "") bad = 1
+			}
 		}
-		/^[0-9]+$/ {
-			if (length($0) > 9) bad = 1
-			else n += 1
-			next
-		}
-		{ if ($0 != "") bad = 1 }
 		END { print bad ? "bad" : n }') || affinity_jobs=
 	case "$affinity_jobs" in
 	''|*[!0-9]*|0) affinity_jobs= ;;

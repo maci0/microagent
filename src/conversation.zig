@@ -291,6 +291,13 @@ pub fn compactMessagesAt(
         net.note(io, arena, "microagent: the {d} byte conversation could not be read back for compaction ({s}); it is sent as it stands\n", .{
             msgs.items.len, @errorName(err),
         });
+        // A buffer this program wrote does not change between turns except
+        // by appending, so a parse that failed once fails every later turn
+        // until it grows by a soft limit. Floor the next attempt one soft
+        // limit out, as the nothing-elidable arm below does, instead of
+        // re-parsing the whole growing conversation each turn to learn
+        // the same failure (quadratic in the run).
+        floor.* = msgs.items.len +| soft_limit;
         return;
     };
     msgs.items.len -= 1;
@@ -298,6 +305,7 @@ pub fn compactMessagesAt(
         .array => |a| a,
         else => {
             net.note(io, arena, "microagent: the conversation is not a message array; it is sent as it stands\n", .{});
+            floor.* = msgs.items.len +| soft_limit;
             return;
         },
     };
@@ -350,6 +358,7 @@ pub fn compactMessagesAt(
     // the rest of the run.
     if (!std.mem.endsWith(u8, written, "]")) {
         net.note(io, arena, "microagent: the compacted conversation is not a message array; it is sent as it stands\n", .{});
+        floor.* = msgs.items.len +| soft_limit;
         return;
     }
     const rewritten = written[0 .. written.len - 1];
