@@ -27,7 +27,7 @@
 # `timeout` at all ran the probe unbounded -- a program that hangs on
 # `--version` then hung the gate (which reads as infrastructure flake to
 # retry, not as a refusal) beside the suite it was guarding. The probe is
-# instead run in the background under this shell, polled against a
+# instead run in the background under this shell with a watchdog
 # deadline, and killed past it: the same five seconds, from the shell
 # running the gate, with no second named program in the verdict. A
 # background probe that exits on its own is reaped by the `wait` that
@@ -62,8 +62,8 @@ for tool in rg ast-grep; do
   # reads as ENOENT) and answers for a program the tests -- which spawn the
   # first match -- never reach.
   # The bound is this shell's, not `timeout`'s (see the header): probe in
-  # the background, poll once a tenth of a second against a five-second
-  # deadline, and kill the probe past it. Only the probe process itself is
+  # the background, reaped by `wait` the moment it exits, with a watchdog
+  # that kills it past the five-second deadline. Only the probe process itself is
   # killed: a child it spawned and left running holds no pipe this gate
   # reads, and the probe's own exit is the verdict either way. A probe
   # that cannot spawn at all exits at once with the shell's 127, which
@@ -72,36 +72,31 @@ for tool in rg ast-grep; do
   probe_rc=""
   "$found" --version >/dev/null 2>&1 &
   probe=$!
-  waited=0
-  while kill -0 "$probe" 2>/dev/null; do
-    if test "$waited" -ge 50; then
-      # KILL, not TERM: a probe that ignores TERM (or a shim whose exec'd
-      # child inherits SIG_IGN) survives `kill` and the `wait` below then
-      # blocks for its life, so the five-second bound refused nothing and
-      # the gate hung reading as flake. KILL cannot be ignored; the wait
-      # then reaps it at once and the verdict below is this probe's.
-      kill -KILL "$probe" 2>/dev/null || true
-      break
-    fi
-    # Count tenths, not polls: a host whose sleep refuses the fraction
-    # falls back to a whole second, ten tenths, so counting that poll as
-    # one stretch the five-second bound to fifty and a hung probe held
-    # the gate for a minute the header says it cannot.
-    if sleep 0.1 2>/dev/null; then
-      waited=$((waited + 1))
-    else
-      sleep 1
-      waited=$((waited + 10))
-    fi
-  done
+  # Wait for the probe itself rather than polling it: a background
+  # watchdog kills it past the same five-second bound, so a probe that
+  # exits at once is reaped at once with no polling interval before
+  # the verdict, and a hung probe costs one watchdog sleep instead of
+  # fifty poll sleeps before it is killed at five seconds. The
+  # watchdog is killed and reaped below whether the probe answered or
+  # timed out, and its output goes nowhere so a kill racing its sleep
+  # cannot hold this gate's own output open.
+  # KILL, not TERM: a probe that ignores TERM (or a shim whose exec'd
+  # child inherits SIG_IGN) survives `kill` and the `wait` below then
+  # blocks for its life, so the five-second bound refused nothing and
+  # the gate hung reading as flake. KILL cannot be ignored; the wait
+  # then reaps it at once and the verdict below is this probe's.
+  ( sleep 5; kill -KILL "$probe" 2>/dev/null ) >/dev/null 2>&1 &
+  watchdog=$!
   # Guarded: under `set -e` a bare `wait` of a killed or failed probe
-  # (143 past the deadline, 127 when it cannot spawn) would exit here
+  # (137 past the deadline, 127 when it cannot spawn) would exit here
   # with the probe's status before the refusal below could print.
   wait "$probe" 2>/dev/null || probe_rc=$?
+  kill "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || true
   case "$probe_rc" in
   '') probe_rc=0 ;;
   esac
-  test "$probe_rc" -eq 0 && test "$waited" -lt 50 && continue
+  test "$probe_rc" -eq 0 && continue
   bad=1
   case "$tool" in
   rg)

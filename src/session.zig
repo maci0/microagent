@@ -1325,8 +1325,14 @@ fn sessionRecord(
     // Sized from the strings the record carries, so it is allocated once
     // rather than doubling up to a few hundred bytes on a ladder of copies.
     // Escape expansion can still push it past this, which the ladder handles.
+    // Tool calls are sized in too: their names are cut to 40 bytes by
+    // `safeText` below, so each call's reservation is its name (capped)
+    // plus its fixed scaffolding -- a record with many calls otherwise
+    // outgrew the reservation on the first call and reallocated mid-write.
+    var tool_bytes: usize = 0;
+    for (record.tool_calls) |call| tool_bytes +|= @min(call.name.len, @as(usize, 40)) +| 48;
     var jb = chat.JsonBuf.initCapacity(allocator, session_record_scaffolding_bytes +
-        cwd_json.len + model_json.len + record.failure.len + streamStringBytes(record.response));
+        cwd_json.len + model_json.len + record.failure.len + streamStringBytes(record.response) + tool_bytes);
     const w = jb.writer();
     try w.print("{{\"ts\":{d},\"turn\":{d},\"cwd\":", .{ ts_ms, jsonCount(turn) });
     try w.writeAll(cwd_json);
@@ -1390,7 +1396,17 @@ fn sessionRecord(
         for (record.tool_calls, 0..) |call, idx| {
             if (idx != 0) try w.writeAll(",");
             try w.writeAll("{\"name\":");
-            try chat.writeJsonString(w, chat.safeText(allocator, call.name, 40));
+            // A plain printable-ASCII name needs no escaping pass at all:
+            // `safeText` would return its first 40 bytes unchanged (the
+            // identity on that byte set, cut one-for-one by the budget),
+            // so write those bytes directly instead of copying the name
+            // into the run arena once per call per turn. Any other name
+            // takes the `safeText` path exactly as before.
+            if (toolNameShownPlain(call.name)) {
+                try chat.writeJsonString(w, call.name[0..@min(call.name.len, 40)]);
+            } else {
+                try chat.writeJsonString(w, chat.safeText(allocator, call.name, 40));
+            }
             try w.print(",\"outcome\":\"{s}\",\"elapsed_ms\":{d}}}", .{ switch (call.outcome) {
                 .ok => "ok",
                 .failed => "failed",
@@ -1408,6 +1424,17 @@ fn sessionRecord(
 /// not an integer to a reader at all.
 fn jsonCount(value: u64) i64 {
     return std.math.cast(i64, value) orelse std.math.maxInt(i64);
+}
+
+/// Whether the first 40 bytes of `name` are printable ASCII, the byte set
+/// `chat.safeText` copies unchanged: with the 40-byte budget it spells,
+/// every such byte costs one budget byte and passes through as itself, so
+/// the shown prefix is the first 40 bytes of the name itself with no escape pass.
+fn toolNameShownPlain(name: []const u8) bool {
+    for (name[0..@min(name.len, 40)]) |c| {
+        if (c < 0x20 or c >= 0x7f) return false;
+    }
+    return true;
 }
 
 /// The bytes the four stream strings add to the reservation above, or zero
@@ -1483,6 +1510,17 @@ test "session record carries one response's counters, cwd and model time" {
             "\"completion_tokens\":18,\"reasoning_tokens\":0,\"total_tokens\":928},\"tool_calls\":[{\"name\":\"bash\",\"outcome\":\"failed\",\"elapsed_ms\":42},{\"name\":\"search\",\"outcome\":\"ok\",\"elapsed_ms\":7}]}\n",
         line,
     );
+}
+
+test "a tool name past the shown budget is cut to forty plain bytes" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const line = try sessionRecord(arena, 1, 1, spellJsonString(arena, "/tmp"), spellJsonString(arena, "m"), .{ .elapsed_ms = 1, .tool_calls = &.{
+        .{ .name = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", .outcome = .ok, .elapsed_ms = 3 },
+    } });
+    try std.testing.expect(std.mem.indexOf(u8, line, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMN") != null);
+    try std.testing.expect(std.mem.indexOf(u8, line, "OPQRSTUVWXYZ") == null);
 }
 
 // A turn the provider never answered is a line of the same shape, because a
