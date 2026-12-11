@@ -78,8 +78,16 @@ for tool in rg ast-grep; do
       kill "$probe" 2>/dev/null || true
       break
     fi
-    sleep 0.1 2>/dev/null || sleep 1
-    waited=$((waited + 1))
+    # Count tenths, not polls: a host whose sleep refuses the fraction
+    # falls back to a whole second, ten tenths, so counting that poll as
+    # one stretch the five-second bound to fifty and a hung probe held
+    # the gate for a minute the header says it cannot.
+    if sleep 0.1 2>/dev/null; then
+      waited=$((waited + 1))
+    else
+      sleep 1
+      waited=$((waited + 10))
+    fi
   done
   wait "$probe" 2>/dev/null
   probe_rc=$?

@@ -1319,7 +1319,7 @@ fn sessionRecord(
     var jb = chat.JsonBuf.initCapacity(allocator, session_record_scaffolding_bytes +
         cwd_json.len + model_json.len + record.failure.len + streamStringBytes(record.response));
     const w = jb.writer();
-    try w.print("{{\"ts\":{d},\"turn\":{d},\"cwd\":", .{ ts_ms, turn });
+    try w.print("{{\"ts\":{d},\"turn\":{d},\"cwd\":", .{ ts_ms, jsonCount(turn) });
     try w.writeAll(cwd_json);
     try w.writeAll(",\"model\":");
     try w.writeAll(model_json);
@@ -1363,8 +1363,17 @@ fn sessionRecord(
         .reasoning = r.reasoning_tokens,
         .total = r.total_tokens,
     } else .{};
+    // The counters are held as `u64` but read back as JSON numbers, and no
+    // JSON reader here holds a `u64`: Zig's parser keeps a value past
+    // `i64`'s largest as a `number_string`, so a counter at that size
+    // (a provider frame spelling `1e30` tokens saturates the fold to
+    // `u64`'s largest) reads back as text where every other record
+    // carries an integer, and a reader assuming an integer drops or
+    // misreads the turn. Clamping at write, like `elapsedMs` saturates
+    // its gap, keeps the largest spellable count rather than the
+    // unspellable one. `turn` and `elapsed_ms` have the same width.
     try w.print(",\"elapsed_ms\":{d},\"http_status\":{d},\"attempts\":{d},\"usage\":{{" ++ chat.usage_fields, .{
-        record.elapsed_ms, record.http_status, record.attempts, usage.prompt, usage.cached, usage.completion, usage.reasoning, usage.total,
+        jsonCount(record.elapsed_ms), record.http_status, record.attempts, jsonCount(usage.prompt), jsonCount(usage.cached), jsonCount(usage.completion), jsonCount(usage.reasoning), jsonCount(usage.total),
     });
     try w.writeAll("}");
     if (record.tool_calls.len != 0) {
@@ -1377,12 +1386,19 @@ fn sessionRecord(
                 .ok => "ok",
                 .failed => "failed",
                 .not_run => "not_run",
-            }, call.elapsed_ms });
+            }, jsonCount(call.elapsed_ms) });
         }
         try w.writeAll("]");
     }
     try w.writeAll("}\n");
     return jb.items();
+}
+
+/// A `u64` counter as the largest `i64` a JSON reader can spell, for the
+/// reason at the usage print in `sessionRecord`: past that the value is
+/// not an integer to a reader at all.
+fn jsonCount(value: u64) i64 {
+    return std.math.cast(i64, value) orelse std.math.maxInt(i64);
 }
 
 /// The bytes the four stream strings add to the reservation above, or zero
@@ -2903,8 +2919,8 @@ fn fuzzSessionRecord(_: void, smith: *std.testing.Smith) !void {
     var nums: [24]u8 = undefined;
     const got_nums = smith.slice(&nums);
     const ts_ms: i64 = if (got_nums >= 8) std.mem.readInt(i64, nums[0..8], .little) else 0;
-    const elapsed_ms: u64 = if (got_nums >= 16) std.math.cast(u64, @as(i64, @bitCast(std.mem.readInt(u64, nums[8..16], .little)))) orelse 0 else 0;
-    const total: u64 = if (got_nums >= 24) std.math.cast(u64, @as(i64, @bitCast(std.mem.readInt(u64, nums[16..24], .little)))) orelse 0 else 0;
+    const elapsed_ms: u64 = if (got_nums >= 16) std.mem.readInt(u64, nums[8..16], .little) else 0;
+    const total: u64 = if (got_nums >= 24) std.mem.readInt(u64, nums[16..24], .little) else 0;
 
     const result: chat.ChatResult = .{
         .prompt_tokens = 1,
@@ -2949,8 +2965,11 @@ fn fuzzSessionRecord(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqual(@as(i64, 2), usage.get("cached_tokens").?.integer);
     try std.testing.expectEqual(@as(i64, 3), usage.get("completion_tokens").?.integer);
     try std.testing.expectEqual(@as(i64, 4), usage.get("reasoning_tokens").?.integer);
-    try std.testing.expectEqual(total, @as(u64, @intCast(usage.get("total_tokens").?.integer)));
-    try std.testing.expectEqual(elapsed_ms, @as(u64, @intCast(obj.get("elapsed_ms").?.integer)));
+    // A counter past what a JSON reader spells as an `i64` is written at
+    // that largest spellable count (`jsonCount`), so the value read back
+    // is the clamp, and still an integer rather than a `number_string`.
+    try std.testing.expectEqual(jsonCount(total), usage.get("total_tokens").?.integer);
+    try std.testing.expectEqual(jsonCount(elapsed_ms), obj.get("elapsed_ms").?.integer);
     try std.testing.expectEqual(ts_ms, obj.get("ts").?.integer);
 }
 
