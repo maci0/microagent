@@ -26,6 +26,7 @@
 //! acp       <- mcp, chat    the ACP v1 frames a client sends and the updates an agent sends back;
 //!                           the loop answering a prompt stays in `main`
 //! stream    <- chat         folding one provider frame into the response
+//! otel      <- net, chat    OpenTelemetry export: env config, spans, metrics, the OTLP posts
 //! conversation <- skill, net, chat  the system prompt, the message array and its compaction
 //! clispec   <- net, chat    the CLI Spec document, -o, and the JSON error envelope
 //! update    <- clispec, net, chat    verified self-update
@@ -76,6 +77,7 @@ const config_mod = @import("config.zig");
 const conversation_mod = @import("conversation.zig");
 const mcp_mod = @import("mcp.zig");
 const net = @import("net.zig");
+const otel_mod = @import("otel.zig");
 const session_mod = @import("session.zig");
 const setup_mod = @import("setup.zig");
 const sandbox_mod = @import("sandbox.zig");
@@ -422,6 +424,8 @@ const Options = struct {
     /// The pool is behind a pointer because `Options` is copied per turn:
     /// the cursor must survive those copies or every turn replays jitter[0].
     jitter: ?*Jitter = null,
+    /// The run's exporter, when OTEL_EXPORTER_OTLP_ENDPOINT names one.
+    otel: ?*otel_mod.Telemetry = null,
     /// What the command line asked for. `--help` and `--version` stop the
     /// parse where they appear, before any option value is needed.
     action: Action = .run,
@@ -777,6 +781,12 @@ fn runMain(init: std.process.Init) !u8 {
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
     net.loadCaBundle(&client, io, gpa, opts.ca_bundle, init.arena.allocator());
+    var telemetry: otel_mod.Telemetry = undefined;
+    if (try telemetryConfig(io, arena, init.environ_map)) |cfg| {
+        telemetry.start(gpa, io, cfg, opts.ca_bundle, arena);
+        opts.otel = &telemetry;
+    }
+    defer if (opts.otel) |t| t.finish();
 
     // The conversation is kept as the literal JSON array the API wants, so a
     // message is appended once, in the wire format, with no model in between.
@@ -881,6 +891,7 @@ fn runMain(init: std.process.Init) !u8 {
                 @errorName(err),
             });
             net.writeErr(io, msg);
+            if (opts.otel) |t| t.root_error = @errorName(err);
             if (clispec.jsonMode()) clispec.writeError(io, "failure", "the run failed", "");
             return 1;
         };
@@ -1534,6 +1545,15 @@ const help_text =
     \\                         system keeps per-user scratch space; a Linux
     \\                         host exporting it elsewhere gets the same root,
     \\                         and one exporting it at /tmp gains nothing.
+    \\
+    \\OTEL_EXPORTER_OTLP_ENDPOINT
+    \\                         export traces and metrics as OTLP/HTTP JSON to
+    \\                         this base url; unset exports nothing. Also read:
+    \\                         OTEL_EXPORTER_OTLP_HEADERS,
+    \\                         OTEL_EXPORTER_OTLP_PROTOCOL (http/json only),
+    \\                         OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES,
+    \\                         OTEL_METRIC_EXPORT_INTERVAL, OTEL_SDK_DISABLED,
+    \\                         and TRACEPARENT and TRACESTATE as the parent
     \\
     \\A variable set to an empty string is not a value: MICROAGENT_MODEL,
     \\MICROAGENT_BASE_URL, MICROAGENT_REASONING_EFFORT, MICROAGENT_TEMPERATURE,
@@ -2741,7 +2761,7 @@ const env_vars = [_][]const u8{
     "TERM",
     "TMPDIR",
     "HOME",
-};
+} ++ otel_mod.vars ++ otel_mod.context_vars;
 
 /// The variables whose empty value is not a value: a wrapper that populates
 /// the environment from a file exports a name with nothing behind it, and
@@ -2771,12 +2791,12 @@ const empty_is_unset_vars = [_][]const u8{
 };
 
 /// Every variable this program reads a credential out of, and which a tool
-/// subprocess therefore never sees. The provider key plus the GitHub
-/// token `microagent update` presents to the releases API: all of them are
-/// credentials this binary sends in an `Authorization` header, so all of them
+/// subprocess therefore never sees. The provider key, the OTLP export
+/// headers, and the GitHub token `microagent update` presents to the releases
+/// API: all of them are credentials this binary sends in a header, so all of them
 /// belong to the same scrub, and a name read by one subcommand is a secret to
 /// the other.
-const secret_env_vars = [_][]const u8{ key_var, "GITHUB_TOKEN" };
+const secret_env_vars = [_][]const u8{ key_var, "GITHUB_TOKEN", otel_mod.headers_var };
 
 /// Printed by a terminal run and by `acp` alike when `[sandbox] enabled = true`
 /// and the kernel refused the confinement.
@@ -2808,6 +2828,22 @@ fn scrubSecrets(env: *std.process.Environ.Map, remote: []const mcp_mod.Entry) vo
     // The variables that hold a remote server's key are credentials this
     // binary sends over the wire, so a tool subprocess does not inherit them.
     for (remote) |entry| _ = env.swapRemove(entry.api_key_env);
+}
+
+/// The exporter's configuration, or null when export is off; exit 2 naming the
+/// variable when it cannot be used. With export on, TRACEPARENT and TRACESTATE
+/// leave the tool environment: tool calls are not propagated, so a child would
+/// otherwise name the caller's span as its parent.
+fn telemetryConfig(io: Io, arena: std.mem.Allocator, env: *std.process.Environ.Map) !?otel_mod.Config {
+    var problem: []const u8 = "";
+    const cfg = otel_mod.fromEnv(arena, env, &problem) catch |err| switch (err) {
+        error.Invalid => return configError(io, "{s}", .{problem}),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    if (cfg != null) for (otel_mod.context_vars) |name| {
+        _ = env.swapRemove(name);
+    };
+    return cfg;
 }
 
 /// What the config file said for this run, and the path it was read from, the
@@ -4649,7 +4685,7 @@ fn runTurn(
     var retried_context = false;
     var result = while (true) {
         const request_prefix = if (request_opts.max_tokens == opts.max_tokens) prefix else try bodyPrefix(arena, request_opts);
-        break streamChat(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items) catch |err| {
+        break streamChatTraced(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items) catch |err| {
             if (err == error.ContextLengthExceeded and !retried_context) {
                 const before = msgs.items.len;
                 const limit = before -| 1;
@@ -4702,7 +4738,7 @@ fn runTurn(
     // a ceiling fed zeros never fires (`msgs` here is still the request as
     // sent, before `finishTurn` appends this turn to it).
     spent.* +|= chat_mod.Usage.billedTokens(&result, msgs.items.len);
-    try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink, opts.session_pinned_ns != null);
+    try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink, opts.session_pinned_ns != null, opts.otel);
     for (result.tool_records.items) |rec| if (rec.outcome == .failed) {
         failed_tools.* +|= 1;
     };
@@ -5546,6 +5582,29 @@ fn streamChatRetrying(
     }
 }
 
+/// `streamChat` as one `chat` span: retries inside it are part of the span, and
+/// the context-length retry in `runTurn` is a span of its own.
+fn streamChatTraced(
+    client: *std.http.Client,
+    io: Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    opts: Options,
+    ep: Endpoint,
+    prefix: []const u8,
+    budget: Budget,
+    msgs: []const u8,
+) !chat_mod.ChatResult {
+    const t = opts.otel orelse return streamChat(client, io, gpa, arena, opts, ep, prefix, budget, msgs);
+    const started = otel_mod.Telemetry.now(io);
+    const result = streamChat(client, io, gpa, arena, opts, ep, prefix, budget, msgs) catch |err| {
+        t.chatRequest(started, opts.model, ep.uri, null, @errorName(err));
+        return err;
+    };
+    t.chatRequest(started, opts.model, ep.uri, &result, null);
+    return result;
+}
+
 /// Race the whole exchange against the budget, including DNS, TLS, headers and
 /// blocked reads. Cancellation joins the exchange before its arena is reused.
 fn streamChat(
@@ -6355,6 +6414,7 @@ fn finishTurn(
     writable_roots: []const []const u8,
     acp_sink: ?*acp_mod.Sink,
     pinned: bool,
+    telemetry: ?*otel_mod.Telemetry,
 ) !void {
     try msgs.appendSlice(gpa, ",");
     try msgs.appendSlice(gpa, try assistantMessage(arena, result));
@@ -6408,6 +6468,7 @@ fn finishTurn(
             // never advertised the name, so a call to it here is the model
             // asking for a tool the schema did not offer.
             const started_ns = Io.Timestamp.now(io, tool_clock).nanoseconds;
+            const span_started = if (telemetry != null) otel_mod.Telemetry.now(io) else 0;
             if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, .in_progress, "");
             const answer = dispatchCall(io, arena, skills, mcp, disabled, call, budget.toolCeilingMs(io), tool_env, deny_commands, writable_roots) catch |err| blk2: {
                 // A tool that fails outright (rather than reporting its own
@@ -6417,12 +6478,14 @@ fn finishTurn(
                 const failed_ms: u64 = if (pinned) 0 else session_mod.elapsedMs(io, tool_clock, started_ns);
                 result.tool_records.append(arena, .{ .name = call.name, .outcome = .failed, .elapsed_ms = failed_ms }) catch |record_err| noteRecordDropped(io, arena, record_err, &record_dropped_said);
                 noteToolOutcome(io, arena, call.name, .failed, failed_ms);
+                if (telemetry) |t| t.toolCall(span_started, call.name, @errorName(err));
                 break :blk2 spelled;
             };
             const outcome_ms: u64 = if (pinned) 0 else session_mod.elapsedMs(io, tool_clock, started_ns);
             const outcome: ToolOutcome = if (chat_mod.resultFailed(answer)) .failed else .ok;
             result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = outcome_ms }) catch |err| noteRecordDropped(io, arena, err, &record_dropped_said);
             noteToolOutcome(io, arena, call.name, outcome, outcome_ms);
+            if (telemetry) |t| t.toolCall(span_started, call.name, if (outcome == .failed) "tool_error" else null);
             if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (chat_mod.resultFailed(answer)) .failed else .completed, answer);
             break :blk answer;
         };
@@ -6654,6 +6717,7 @@ test {
     _ = config_mod;
     _ = mcp_mod;
     _ = net;
+    _ = otel_mod;
     _ = sandbox_mod;
     _ = setup_mod;
     _ = skill_mod;
@@ -11249,11 +11313,12 @@ test "the import graph is a DAG with no edge from a module to one above it" {
         .{ .name = "config", .imports = &.{ "mcp", "chat" } },
         .{ .name = "acp", .imports = &.{ "mcp", "chat" } },
         .{ .name = "stream", .imports = &.{"chat"} },
+        .{ .name = "otel", .imports = &.{ "chat", "net" } },
         .{ .name = "conversation", .imports = &.{ "skill", "net", "chat" } },
         .{ .name = "clispec", .imports = &.{ "net", "chat" } },
         .{ .name = "update", .imports = &.{ "clispec", "net", "chat" } },
         .{ .name = "setup", .imports = &.{ "config", "mcp", "net", "chat" } },
-        .{ .name = "main", .imports = &.{ "acp", "chat", "clispec", "config", "conversation", "mcp", "net", "session", "setup", "sandbox", "skill", "stream", "tool", "update" } },
+        .{ .name = "main", .imports = &.{ "acp", "chat", "clispec", "config", "conversation", "mcp", "net", "otel", "session", "setup", "sandbox", "skill", "stream", "tool", "update" } },
     };
     var src_dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
     defer src_dir.close(io);
@@ -12819,6 +12884,12 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
     net.loadCaBundle(&client, io, gpa, opts.ca_bundle, arena);
+    var telemetry: otel_mod.Telemetry = undefined;
+    if (try telemetryConfig(io, arena, init.environ_map)) |cfg| {
+        telemetry.start(gpa, io, cfg, opts.ca_bundle, arena);
+        opts.otel = &telemetry;
+    }
+    defer if (opts.otel) |t| t.finish();
 
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;

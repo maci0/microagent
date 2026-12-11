@@ -414,8 +414,14 @@ test "the declared and generic parses count usage the same way" {
 /// count the run then reports is the one the provider really sent, and the
 /// frames whose counters it could not read are named on stderr.
 fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) void {
-    if (chat_mod.maybeNum(u.prompt, unparsable)) |v| result.prompt_tokens = v;
-    if (chat_mod.maybeNum(u.completion, unparsable)) |v| result.completion_tokens = v;
+    if (chat_mod.maybeNum(u.prompt, unparsable)) |v| {
+        result.prompt_tokens = v;
+        result.prompt_reported = true;
+    }
+    if (chat_mod.maybeNum(u.completion, unparsable)) |v| {
+        result.completion_tokens = v;
+        result.completion_reported = true;
+    }
     if (chat_mod.maybeNum(u.total, unparsable)) |v| {
         // A zero is not a total the provider stands behind: it is the field
         // left where it started, and the sum below is what stands in for it.
@@ -1095,9 +1101,12 @@ test "usage counters land on the result" {
     var sink = FrameSink.init(std.testing.allocator);
     defer sink.deinit();
 
+    try sink.feed("{\"choices\":[{\"delta\":{\"content\":\"a\"}}]}");
+    try std.testing.expect(!sink.result.prompt_reported and !sink.result.completion_reported);
     try sink.feed(
         "{\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":22,\"total_tokens\":33,\"completion_tokens_details\":{\"reasoning_tokens\":7}}}",
     );
+    try std.testing.expect(sink.result.prompt_reported and sink.result.completion_reported);
     try std.testing.expectEqual(@as(u64, 11), sink.result.prompt_tokens);
     try std.testing.expectEqual(@as(u64, 22), sink.result.completion_tokens);
     try std.testing.expectEqual(@as(u64, 33), sink.result.total_tokens);
