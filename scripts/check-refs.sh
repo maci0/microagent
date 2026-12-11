@@ -101,7 +101,7 @@ defs() {
   defs_file="$defs_dir/$(printf '%s' "$1" | tr '/.' '__')"
   if [ ! -f "$defs_file" ]; then
     awk '
-      match($0, /^[ \t]*(pub )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
+      match($0, /^[ \t]*(pub )?(inline )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
         rest = substr($0, RSTART, RLENGTH)
         if (match(rest, /[A-Za-z_][A-Za-z0-9_]*[ \t]*$/)) {
           name = substr(rest, RSTART, RLENGTH)
@@ -278,7 +278,14 @@ for file in "$@"; do
     # is that single line is in range by construction: got is a line of
     # $path (the definitions were read from it), so the range walk below
     # can only pass. Spans naming a range, and bare citations, keep it.
-    if [ -n "$sym" ] && [ "$span" = "$want" ]; then
+    # A qualified pair (`Servers.call`) is the exception: the name after the
+    # dot was checked against the first definition of that name in the file,
+    # and a later line defining the same name again (a test local, a second
+    # method) or a same-named field passes on the first definition's line
+    # alone. Only an unqualified name whose definition this line is skips
+    # the walk; a qualified name still has its range checked, and a line
+    # that is not the first definition was already refused above.
+    if [ -n "$sym" ] && [ "$span" = "$want" ] && [ "$written" = "$sym" ]; then
       continue
     fi
     if [ "$path" != "$lines_for" ]; then

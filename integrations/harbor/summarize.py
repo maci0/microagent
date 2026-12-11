@@ -117,6 +117,28 @@ def load_job(job: Path) -> tuple[dict, list[Path]] | None:
     return as_dict(result.get("stats")), trials
 
 
+def sample_refusal(job: Path, trials: list[Path], scored: list[object], rows: list) -> str | None:
+    """The sample fault that stops a mean, or None when the sample is whole.
+
+    An unscored trial and a duplicated task are the same fault from the
+    reader's side: the mean would be over trials that are not the sample
+    asked for. Kept in one helper so `summarize` stays a single sequence of
+    refusals rather than growing a return per fault it learns to name.
+    """
+    if len(scored) < len(trials):
+        return (
+            f"summarize.py: {job.name} holds {len(trials)} trial results but only {len(scored)} carry a "
+            "reward: a mean over the scored ones is a score for those trials, not for the sample"
+        )
+    if len({row[3] for row in rows}) != len(rows):
+        duplicate = next(row[3] for row in rows if [r[3] for r in rows].count(row[3]) > 1)
+        return (
+            f"summarize.py: {job.name} holds two trials for task {duplicate!s}: "
+            "a mean over a duplicated task is a score for that task counted twice"
+        )
+    return None
+
+
 def summarize(job: Path, expected: int | None) -> int:
     # Every result file is read and every refusal below is decided before
     # anything is printed, because a header or a per-trial line printed above
@@ -171,11 +193,13 @@ def summarize(job: Path, expected: int | None) -> int:
     # summary to pass: every trial errored before a verifier ran, and a
     # status of success over that is the absence of a score saying it ran.
     # Refused rather than averaged, the same refusal as a wrong-sized sample.
-    if len(scored) < len(trials):
-        return refuse(
-            f"summarize.py: {job.name} holds {len(trials)} trial results but only {len(scored)} carry a "
-            "reward: a mean over the scored ones is a score for those trials, not for the sample"
-        )
+    # The count cannot tell a duplicated task from two distinct ones either:
+    # a fresh run merged into this job directory, or a dataset naming one
+    # task twice, holds the right number of trials with one task scored
+    # twice and another not at all, and the mean still reads as the sample.
+    refusal = sample_refusal(job, trials, scored, rows)
+    if refusal is not None:
+        return refuse(refusal)
     print(f"{job.name}: {stats.get('n_completed_trials', 0)} trials, {stats.get('n_errored_trials', 0)} errored")
     print(f"in={stats.get('n_input_tokens')} out={stats.get('n_output_tokens')} tokens")
     for reward, tokens, wall, task_name in rows:
