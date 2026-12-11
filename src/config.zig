@@ -839,6 +839,17 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             config.model_limits_problem = entry.model;
         if (entry.context_window) |window| {
             if (window < 2 or (entry.max_tokens orelse 0) >= window) config.model_limits_problem = entry.model;
+            // The ratio bound in `modelLimitKey` only proves a whole
+            // trigger token at the largest window accepted here; paired
+            // with this entry's own window a small ratio still floors to
+            // a zero trigger (`window = 2` at 0.4, `100000` at 2.4e-10),
+            // and a zero trigger compacts on any nonzero estimate. The
+            // check is the consumer's own scaled arithmetic on this
+            // window, widened so the product cannot wrap.
+            if (entry.compaction_ratio) |ratio| {
+                const scaled: u64 = @intFromFloat(@round(ratio * 1e15));
+                if ((@as(u128, window) * scaled) < 1_000_000_000_000_000) config.model_limits_problem = entry.model;
+            }
         }
     }
     return config;
@@ -2095,6 +2106,16 @@ test "model limits use quoted model ids and positive integer ceilings" {
         "max_tokens = 1\nmax_tokens = 2",
         "max_tokens = 16\ncontext_window = 16",
         "context_window = 1",
+        // A ratio the per-key bound accepts (a whole trigger token at
+        // some window) paired with this entry's own small window still
+        // floors to a zero trigger there: 2 * 0.4 and 100000 * 2.4e-10
+        // both floor to 0, and a zero trigger compacts on any nonzero
+        // estimate. Order in the table does not matter: the check runs
+        // on the finished entry.
+        "context_window = 2\ncompaction_ratio = 0.4",
+        "compaction_ratio = 0.4\ncontext_window = 2",
+        "context_window = 100000\ncompaction_ratio = 2.4e-10",
+        "context_window = 100\ncompaction_ratio = 0.0021",
         "compaction_ratio = 0",
         "compaction_ratio = 1.1",
         "compaction_ratio = nan",
@@ -2135,6 +2156,10 @@ test "model limits use quoted model ids and positive integer ceilings" {
         .{ .body = "compaction_ratio = 10e-1", .ratio = 1.0 },
         .{ .body = "compaction_ratio = 25e-2", .ratio = 0.25 },
         .{ .body = "compaction_ratio = 2.4e-10", .ratio = 2.4e-10 },
+        // Boundary of the paired check: the smallest scaled ratio at
+        // the largest window names exactly one trigger token there.
+        .{ .body = "context_window = 4294967295\ncompaction_ratio = 2.33e-10", .ratio = 2.33e-10 },
+        .{ .body = "context_window = 2\ncompaction_ratio = 0.5", .ratio = 0.5 },
     }) |case| {
         const text = try std.mem.concat(arena, u8, &.{ "[model_limits.\"a\"]\n", case.body });
         const cfg = parse(arena, text);

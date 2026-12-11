@@ -537,7 +537,11 @@ EOF_COUNTS
 			# a count past a signed long still decides by spelling,
 			# and the sum is refused the same way when either part's
 			# digits alone pass the bound, as the ceiling sums above
-			# refuse theirs. `got` prints `-` on refusal.
+			# refuse theirs. `got` prints `!` on refusal, never the `-`
+			# `want` prints when its own spelling is refused: two `-`
+			# spellings comparing equal read a past-bound `want` as a
+			# matched sum, and a failed interpreter (the `|| gotwant='-'`
+			# below, both reads defaulting to `-`) the same way.
 			gotwant=$(python3 -c '
 import sys
 def norm(s):
@@ -547,9 +551,9 @@ def norm(s):
     return int(d)
 a, b, want = norm(sys.argv[1]), norm(sys.argv[2]), norm(sys.argv[3])
 if a is None or b is None or want is None or a + b > 9223372036854775807:
-    print("-"); print(want if want is not None else "-"); sys.exit(0)
+    print("!"); print(want if want is not None else "-"); sys.exit(0)
 print(a + b); print(want)
-' "$passed" "$failed" "$reviews_run" 2>/dev/null) || gotwant='-'
+' "$passed" "$failed" "$reviews_run" 2>/dev/null) || gotwant='!'
 			{
 				IFS= read -r got || got='-'
 				IFS= read -r want || want='-'
