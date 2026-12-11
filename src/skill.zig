@@ -1378,7 +1378,7 @@ test "a listing cut at the cap names only the eligible remainder, within the cap
     var rstate = std.heap.ArenaAllocator.init(gpa);
     defer rstate.deinit();
     const arena = rstate.allocator();
-    const count = 40;
+    const count = 60;
     const items = try scratch.alloc(Skill, count);
     for (items, 0..) |*it, i| {
         it.* = .{
@@ -1387,8 +1387,8 @@ test "a listing cut at the cap names only the eligible remainder, within the cap
             .path = "/p",
         };
     }
-    items[35] = .{ .name = "", .description = "nameless", .path = "/p" };
-    items[36] = .{ .name = "", .description = "nameless", .path = "/p" };
+    items[55] = .{ .name = "", .description = "nameless", .path = "/p" };
+    items[56] = .{ .name = "", .description = "nameless", .path = "/p" };
     const block = try (Skills{ .items = items }).prompt(arena);
     try std.testing.expect(block.len <= max_prompt_bytes);
     try std.testing.expect(block.len > max_prompt_bytes / 2);
