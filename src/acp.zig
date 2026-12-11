@@ -116,6 +116,7 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
             var env_list: std.ArrayList([2][]const u8) = .empty;
             if (item.object.get("env")) |env_value| {
                 if (env_value != .array) return error.InvalidParams;
+                try env_list.ensureTotalCapacity(allocator, env_value.array.items.len);
                 for (env_value.array.items) |pair| {
                     const key = try stringField(pair, "name");
                     const value = try stringField(pair, "value");
@@ -147,6 +148,7 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
             var headers: std.ArrayList([2][]const u8) = .empty;
             if (item.object.get("headers")) |header_value| {
                 if (header_value != .array) return error.InvalidParams;
+                try headers.ensureTotalCapacity(allocator, header_value.array.items.len);
                 for (header_value.array.items) |pair| {
                     const key = try stringField(pair, "name");
                     const value = try stringField(pair, "value");
@@ -209,6 +211,10 @@ pub fn parseNewSession(allocator: std.mem.Allocator, params: std.json.Value) !Ne
     const list = params.object.get("mcpServers");
     if (list) |l| if (l != .array) return error.InvalidParams;
     const items = if (list) |l| l.array.items else &[_]std.json.Value{};
+    // Both views hold one entry per server sent; reserving their final
+    // sizes here makes the parse one allocation each, not one per doubling.
+    try servers.ensureTotalCapacity(allocator, items.len);
+    try full.ensureTotalCapacity(allocator, items.len);
     for (items) |item| {
         const server = try parseMcpServer(allocator, item);
         try servers.append(allocator, server.entry);
@@ -218,6 +224,7 @@ pub fn parseNewSession(allocator: std.mem.Allocator, params: std.json.Value) !Ne
     var dirs: std.ArrayList([]const u8) = .empty;
     if (params.object.get("additionalDirectories")) |dirs_value| {
         if (dirs_value != .array) return error.InvalidParams;
+        try dirs.ensureTotalCapacity(allocator, dirs_value.array.items.len);
         for (dirs_value.array.items) |item| {
             if (item != .string or !absolutePath(item.string)) return error.InvalidParams;
             try dirs.append(allocator, item.string);

@@ -132,8 +132,15 @@ class Provider(BaseHTTPRequestHandler):
         time, so a handler thread arriving later cannot change which request
         this decision was about.
         """
-        refused = {"": False, "top": "cache_control" in body, "any": "cache_control" in json.dumps(body)}
-        if refused[Provider.refuse_cache] or count <= Provider.context_rejections:
+        # Only the mode in force is asked about: building every entry would
+        # serialize `body` on each ordinary request, where no refusal is on.
+        mode = Provider.refuse_cache
+        refused = (
+            "cache_control" in json.dumps(body)
+            if mode == "any"
+            else mode == "top" and "cache_control" in body
+        )
+        if refused or count <= Provider.context_rejections:
             return 400
         if count <= Provider.rate_limited:
             return 429
@@ -1177,8 +1184,10 @@ class AcpClient:
         self.stdout: IO[bytes] = self.proc.stdout
         self.stdout_fd = self.proc.stdout.fileno()
         # Raw reads into this buffer, because `select` cannot see a line a
-        # buffered reader already pulled off the pipe.
-        self.pending = b""
+        # buffered reader already pulled off the pipe. A bytearray, not
+        # bytes: a frame arriving in many reads would otherwise copy the
+        # whole pending prefix on every read.
+        self.pending = bytearray()
         self.next_id = 0
         # Frames the last `call` read that did not answer it. A notification is
         # expected here during a prompt; an error is not, and a case asserts on
@@ -1192,7 +1201,9 @@ class AcpClient:
             chunk = os.read(self.stdout_fd, 65536)
             expect(bool(chunk), f"acp exited before answering {method}")
             self.pending += chunk
-        line, self.pending = self.pending.split(b"\n", 1)
+        end = self.pending.index(b"\n")
+        line = bytes(self.pending[:end])
+        del self.pending[: end + 1]
         return line
 
     def write(self, frame: dict[str, Any] | str) -> None:

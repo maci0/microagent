@@ -207,7 +207,11 @@ fn fail(arena: std.mem.Allocator, problem: *[]const u8, comptime fmt: []const u8
 /// a value may be a secret.
 fn pairs(arena: std.mem.Allocator, env: *const std.process.Environ.Map, name: []const u8, problem: *[]const u8) ![]const [2][]const u8 {
     var out: std.ArrayList([2][]const u8) = .empty;
-    var it = std.mem.splitScalar(u8, value(env, name) orelse return &.{}, ',');
+    const raw = value(env, name) orelse return &.{};
+    var it = std.mem.splitScalar(u8, raw, ',');
+    // One allocation for the pair list, sized by the commas it holds,
+    // rather than one per doubling while it fills.
+    try out.ensureTotalCapacity(arena, std.mem.countScalar(u8, raw, ',') + 1);
     var n: usize = 0;
     while (it.next()) |item| {
         n += 1;
