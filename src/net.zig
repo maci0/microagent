@@ -1423,14 +1423,24 @@ const max_ipv4_octet: u16 = 255;
 /// `127.256.0.1` is not an address at all, so a resolver is what answers it.
 fn isIpv4Loopback(host: []const u8) bool {
     if (!std.mem.startsWith(u8, host, "127.")) return false;
-    var octets: usize = 0;
-    var it = std.mem.splitScalar(u8, host, '.');
+    // The first octet is the prefix just matched, so the walk starts on the
+    // remaining three: `splitScalar` over the whole host re-scanned "127" as
+    // a fourth part to re-validate and re-parse what the prefix test already
+    // proved, on every lookup. Counting from one keeps the same total.
+    var octets: usize = 1;
+    var it = std.mem.splitScalar(u8, host[4..], '.');
     while (it.next()) |part| {
         if (part.len == 0 or part.len > 3) return false;
-        for (part) |c| if (!std.ascii.isDigit(c)) return false;
-        // Parsed wide enough that the comparison is the range check, rather
-        // than a parse that has already refused what it cannot hold.
-        const octet = std.fmt.parseInt(u16, part, 10) catch return false;
+        // Digits accumulate into the octet in the same pass that checks
+        // them: a part of at most three digits reaches at most 999, which
+        // fits the `u16` the range check below compares against, so the
+        // second parse of the same bytes the digit check just walked --
+        // `parseInt`, which re-validates the spelling -- is not owed.
+        var octet: u16 = 0;
+        for (part) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+            octet = octet * 10 + (c - '0');
+        }
         if (octet > max_ipv4_octet) return false;
         octets += 1;
     }

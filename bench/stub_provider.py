@@ -73,12 +73,25 @@ def _word_stream(count: int) -> bytes:
     # the list held every frame (and the joined copy) at once at the join,
     # where the bytearray holds the single growing body -- measured ~1.3x
     # faster builds and about half the peak on the 250k-frame cap.
+    # Invariants of the loop, hoisted verbatim: the frame prefix and suffix
+    # are the same bytes on every element, and a payload's length is the
+    # fixed prefix+suffix width plus the index's digit count, so the chunk
+    # header takes one of at most six values (a count at the cap has at
+    # most six digits) and is prebuilt per digit width instead of formatting
+    # `len(payload)` per frame. The bytes written are the same ones the
+    # payload form wrote, in the same order.
+    prefix = b'data: {"choices": [{"delta": {"content": "word'
+    suffix = b' "}}]}\n\n\r\n'
+    fixed = len(prefix) + len(suffix) - 2  # payload excludes the trailing CRLF
+    headers = [b"%x\r\n" % (fixed + digits) for digits in range(1, len(str(count)) + 1)]
     body = bytearray()
+    extend = body.extend
     for i in range(count):
-        payload = b'data: {"choices": [{"delta": {"content": "word' + str(i).encode() + b' "}}]}\n\n'
-        body += b"%x\r\n" % len(payload)
-        body += payload
-        body += b"\r\n"
+        index = str(i).encode()
+        extend(headers[len(index) - 1])
+        extend(prefix)
+        extend(index)
+        extend(suffix)
     return bytes(body)
 
 
@@ -174,11 +187,12 @@ class Handler(BaseHTTPRequestHandler):
         # digit limit, however long the header is.
         length = 0
         valid_length = len(length_header) > 0
+        ordinal_zero = ord("0")
         for char in length_header:
             if not "0" <= char <= "9":
                 valid_length = False
                 break
-            length = length * 10 + (ord(char) - ord("0"))
+            length = length * 10 + (ord(char) - ordinal_zero)
             if length > MAX_BODY_BYTES:
                 break
         if not valid_length:
