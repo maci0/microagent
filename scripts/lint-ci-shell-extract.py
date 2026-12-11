@@ -220,6 +220,44 @@ def fields(node: object) -> dict[str, object]:
     return {key.value: value for key, value in node.value}
 
 
+def refuse_bad_owner(filename: str, owner: object) -> None:
+    """Refuse one job/`runs` owner whose steps/step shape the runner rejects."""
+    if owner is None:
+        return
+    if not isinstance(owner, yaml.MappingNode):
+        sys.exit(f"{filename}:{owner.start_mark.line + 1}: job and runs must be YAML mappings")
+    steps = fields(owner).get("steps")
+    if steps is not None and not isinstance(steps, yaml.SequenceNode):
+        sys.exit(f"{filename}:{steps.start_mark.line + 1}: steps must be a YAML sequence")
+    if isinstance(steps, yaml.SequenceNode):
+        for step in steps.value:
+            if not isinstance(step, yaml.MappingNode):
+                sys.exit(f"{filename}:{step.start_mark.line + 1}: step must be a YAML mapping")
+
+
+def refuse_bad_shapes(filename: str, root: dict[str, object]) -> None:
+    """Refuse present-but-wrong jobs/runs/steps/step shapes by name.
+
+    `fields` reads a non-mapping shape as an empty one, so a workflow whose
+    `jobs`/`runs`/`steps` stopped being the mapping/sequence the runner
+    requires extracted zero bodies and lint-ci-shell.sh reported a green
+    run over work no step carried -- the vacuous pass this gate exists to
+    refuse when a shape changes under it. A document with no jobs or runs
+    at all is left alone: the caller's non-empty-manifest check over the
+    whole file list is what refuses a tree with no shell in it.
+    """
+    if not root:
+        return
+    jobs = root.get("jobs")
+    if jobs is not None and not isinstance(jobs, yaml.MappingNode):
+        sys.exit(f"{filename}:{jobs.start_mark.line + 1}: jobs must be a YAML mapping")
+    runs = root.get("runs")
+    if runs is not None and not isinstance(runs, yaml.MappingNode):
+        sys.exit(f"{filename}:{runs.start_mark.line + 1}: runs must be a YAML mapping")
+    for owner in [*fields(jobs).values(), runs]:
+        refuse_bad_owner(filename, owner)
+
+
 def extract(directory: Path, prelude: str, head: int, filenames: list[str]) -> None:
     with (directory / "manifest").open("w", encoding="utf-8") as manifest:
         for index, filename in enumerate(filenames, 1):
@@ -227,6 +265,7 @@ def extract(directory: Path, prelude: str, head: int, filenames: list[str]) -> N
                 root = fields(yaml.compose(Path(filename).read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
             except (OSError, UnicodeError, yaml.YAMLError) as error:
                 sys.exit(f"{filename}: {error}")
+            refuse_bad_shapes(filename, root)
             owners = [*fields(root.get("jobs")).values(), root.get("runs")]
             count = 0
             for owner in owners:

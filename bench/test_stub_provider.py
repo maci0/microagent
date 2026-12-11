@@ -69,7 +69,12 @@ def hammer(port: int, requests: int) -> dict[int, int]:
     def record(status: int) -> None:
         with counts_lock:
             counts[status] = counts.get(status, 0) + 1
-            counts["malformed"] = malformed
+            # Monotonic: a later well-formed record must never overwrite a
+            # higher malformed count an earlier thread already proved, and
+            # the snapshot is taken under the same lock the increment uses,
+            # so the stored value is the count so far, never a stale lower one
+            # a racing record happened to read first.
+            counts["malformed"] = max(counts.get("malformed", 0), malformed)
 
     def one(req: urllib.request.Request) -> None:
         nonlocal malformed
@@ -123,6 +128,7 @@ def hammer(port: int, requests: int) -> dict[int, int]:
                 # is nowhere in the counts: `escaped` alone already fails
                 # the check, and the count stays honest too.
                 counts[-2] = counts.get(-2, 0) + 1
+                counts["malformed"] = max(counts.get("malformed", 0), malformed)
 
     threads = [threading.Thread(target=guarded, args=(req,)) for req in requests_list]
     run_threads(threads, start)

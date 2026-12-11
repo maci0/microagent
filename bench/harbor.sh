@@ -36,8 +36,24 @@ export LC_ALL TZ
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 bench=${1:-tb2}
-shift 2>/dev/null || true
-harnesses=${*:-"microagent opencode"}
+if [ "$#" -gt 1 ]; then
+	shift
+	# A blank harness word (`sh bench/harbor.sh tb2 " "`, or an empty
+	# argument from a caller expanding an unset variable) reads as no
+	# harness here and as the default pair in `${*:-...}`'s usual
+	# spelling, so the run measured both harnesses while its invoker
+	# believed it had named one -- or none, and a gate reading its exit
+	# status credited a run a caller filtered to nothing. Word-splitting
+	# has already dropped the blank words by the time they are counted,
+	# which is how the empty run slipped past: refuse an argument list
+	# holding no harness name at all.
+	case "$*" in
+	*[![:space:]]*) harnesses=$* ;;
+	*) echo "no harness named: bench/harbor.sh $bench takes microagent, opencode, kimi or a list of them" >&2; exit 2 ;;
+	esac
+else
+	harnesses="microagent opencode"
+fi
 # A job directory holds every container log and agent transcript the run
 # produced, and the scores in docs/benchmark.md are read out of it, so it is not
 # scratch: it lands beside the home directory the adapter's venv goes in, on
