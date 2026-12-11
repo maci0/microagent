@@ -120,10 +120,10 @@ for agent in $agents; do
 	# negative spellings the pattern still admits, and `seconds != seconds`
 	# or an infinite product is inf, which %.1f spells `inf` beside real
 	# ones. Either leaves the column `-` and fails the run below.
-	if [ "$hf_rc" -ne 0 ] || ! startup=$(awk 'match($0, /"mean"[[:space:]]*:[[:space:]]*-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?[[:space:],}]/) {
+	if [ "$hf_rc" -ne 0 ] || ! startup=$(awk 'match($0, /"mean"[[:space:]]*:[[:space:]]*-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?([[:space:],}]|$)/) {
 			seconds = substr($0, RSTART, RLENGTH)
 			sub(/^[^:]*:[[:space:]]*/, "", seconds)
-			sub(/[[:space:],}]$/, "", seconds)
+			sub(/([[:space:],}]|$)/, "", seconds)
 			ms = seconds * 1000
 			if (seconds < 0 || ms != ms || ms >= 1.7976931348623157e308 * 2) exit 1
 			printf "%.1f", ms

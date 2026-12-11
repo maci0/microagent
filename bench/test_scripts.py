@@ -189,6 +189,11 @@ def check_numeric_edges() -> None:
         ("4611686018427387904s", "4", True),
         ("0s", "1", True),
         ("90x", "1", True),
+        # Past int()'s 4300-digit conversion limit, zeros and all, and a
+        # reviews cap past it: both refuse on their spelling rather than
+        # raising out of int() with a traceback beside the refusal.
+        ("0" * 5000 + "8m", "1", False),
+        ("8m", "0" * 5000 + "3", False),
     ):
         result = run(ROOT / "bench/gauntlet.sh", env=plain, GAUNTLET_TIMEOUT=timeout, GAUNTLET_MAX_REVIEWS=reviews)
         expect(result.returncode == 2, (timeout, reviews, result))
@@ -217,12 +222,19 @@ def check_numeric_edges() -> None:
         commands.mkdir()
         env = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}", BENCH_WORK=str(directory / "work"))
         executable(commands / "claude", "import sys\nprint('pong')\n")
-        for mean, measured in (("0.001", True), ("-1", False), ("1e999", False)):
+        for mean, measured, shape in (
+            ("0.001", True, '{"results":[{"mean":%s}]}'),
+            ("-1", False, '{"results":[{"mean":%s}]}'),
+            ("1e999", False, '{"results":[{"mean":%s}]}'),
+            # A pretty-printed export can end the mean line: no comma or
+            # brace follows it, so the line's end is the terminator.
+            ("0.001", True, '{\n  "mean": %s\n}'),
+        ):
             executable(
                 commands / "hyperfine",
                 "import pathlib,sys\n"
                 "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
-                f'destination.write_text(\'{{"results":[{{"mean":{mean}}}]}}\')\n',
+                f"destination.write_text({(shape % mean)!r})\n",
             )
             result = run(ROOT / "bench/overhead.sh", "claude", env=env)
             lines = result.stdout.splitlines()
@@ -1316,7 +1328,7 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
     body = (
         "import os,shutil\n"
         "if os.environ.get('GIT_FAIL'): shutil.rmtree('.git')\n"
-        "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 12,345')\n"
+        "print('  Passed: 1,024')\nprint('  Failed: 2,048')\nprint('Tokens: 12,345')\n"
         "print('{\"total_tokens\":123}')\n"
     )
     # kimi, not row-agent: portable.sh's harness_argv knows it, so run.sh
@@ -1342,6 +1354,10 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
             expect(row["run"] == variant and row["agent"] == agent, row)
             if fail:
                 expect(row.get("lines") == "n/a" if name == "run.sh" else row["changed_files"] is None, row)
+            elif name == "gauntlet.sh":
+                # Comma-grouped counts are counts: 1,024 passed reviews read
+                # back as 1024, not absent, as tokens already did.
+                expect(row["passed"] == 1024 and row["failed"] == 2048 and row["tokens"] == 12345, row)
         check_rows_rewritten_once(bench / name, bench / results, env, variant, agent)
     for name, results, agent in (
         ("run.sh", "results.jsonl", "kimi"),

@@ -63,7 +63,15 @@ while True:
     if not match:
         break
     mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
-    total = total + int(match.group(1)) * mult
+    # Leading zeros aside, a part past the bound in digits alone overflows
+    # it whatever the multiplier, so refuse it on the spelling rather than
+    # calling int() on a digit string past its conversion limit (4300
+    # digits): a timeout of 5000 zeros and an 8 raises ValueError there
+    # instead of the clean refusal below.
+    digits = match.group(1).lstrip("0") or "0"
+    if len(digits) > 19:
+        sys.exit(1)
+    total = total + int(digits) * mult
     if total > limit:
         sys.exit(1)
     rest = rest[match.end():]
@@ -92,7 +100,13 @@ while [ "${reviews_cap#0}" != "$reviews_cap" ] && [ -n "${reviews_cap#0}" ]; do 
 [ "$reviews_cap" != 0 ] || reviews_cap=1
 max_run_bound_s=$(python3 -c '
 import sys
-reviews = int(sys.argv[1])
+# A reviews cap past the int conversion limit (4300 digits) raises there
+# rather than refusing cleanly, so a cap whose digits alone pass the bound
+# is refused on its spelling first, leading zeros aside.
+reviews_digits = sys.argv[1].lstrip("0") or "0"
+if len(reviews_digits) > 19:
+    sys.exit(1)
+reviews = int(reviews_digits)
 total = int(sys.argv[2]) * reviews + 600
 if total > 9223372036854775807:
     sys.exit(1)
@@ -287,7 +301,7 @@ for agent in $agents; do
 	# END block prints the three last-seen values in order, with the same
 	# comma-strip on tokens; an absent field is an empty line, which the
 	# case checks below read as `-` exactly as before.
-	counts=$(awk '/^  Passed:/ { p = $2 } /^  Failed:/ { f = $2 } /^Tokens:/ { t = $2 } END { gsub(/,/, "", t); print p; print f; print t }' "$dir/.gauntlet.log") || counts=''
+	counts=$(awk '/^  Passed:/ { p = $2 } /^  Failed:/ { f = $2 } /^Tokens:/ { t = $2 } END { gsub(/,/, "", p); gsub(/,/, "", f); gsub(/,/, "", t); print p; print f; print t }' "$dir/.gauntlet.log") || counts=''
 	{
 		IFS= read -r passed || passed=''
 		IFS= read -r failed || failed=''

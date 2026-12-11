@@ -1641,7 +1641,7 @@ pub fn parseRequest(allocator: std.mem.Allocator, frame_in: []const u8) !Request
     var scanner = std.json.Scanner.initCompleteInput(allocator, frame);
     defer scanner.deinit();
     while (try scanner.next() != .end_of_document) {
-        if (scanner.stackHeight() > 256) return error.FrameTooDeep;
+        if (scanner.stackHeight() > max_frame_depth) return error.FrameTooDeep;
     }
     const value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, frame, .{});
     if (value != .object) return error.InvalidRequest;
