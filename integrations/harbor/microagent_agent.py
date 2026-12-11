@@ -21,6 +21,7 @@ the container process only, never baked into the image.
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import json
 import os
@@ -414,7 +415,8 @@ def write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
     own offset, so a later truncate cannot splice one writer's tail onto
     the other's head, and a reader (the upload awaited after the config
     write in `setup`) never sees a torn file. The rename is atomic.
-    Sync, so it is called from sync code only; `write_log` shares it.
+    Blocking (write + fsync), so async callers run it via
+    `asyncio.to_thread`; `write_log` does that for its own writes.
 
     The staging file is synced before the rename and its directory after
     it, the order `net.writeFileAtomic` uses in the Zig writer this mirrors:
@@ -447,6 +449,11 @@ def write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
         with suppress(OSError):
             Path(staging).unlink()
         raise
+
+
+def _write_log_sync(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, text)
 
 
 class Microagent(BaseAgent):
@@ -483,7 +490,9 @@ class Microagent(BaseAgent):
             )
         await environment.upload_file(source_path=source, target_path=REMOTE_PATH)
         config = self.logs_dir / "microagent-config.toml"
-        write_atomic(config, BENCH_CONFIG)
+        # Off the event loop: Harbor runs trials concurrently (`-n`), and a
+        # synchronous fsync here would stall every other trial's task.
+        await asyncio.to_thread(write_atomic, config, BENCH_CONFIG)
         await environment.upload_file(source_path=config, target_path=REMOTE_CONFIG_PATH)
         bundle = host_ca_bundle()
         self._ca_uploaded = False
@@ -566,7 +575,7 @@ class Microagent(BaseAgent):
         if stall := stall_timeout():
             env["MICROAGENT_STALL_TIMEOUT"] = stall
 
-    def write_log(self, path: Path, text: str) -> None:
+    async def write_log(self, path: Path, text: str) -> None:
         """One of the run's own logs, written without letting the write end a run.
 
         The transcript is a record of what happened, and the tree it describes is
@@ -589,9 +598,11 @@ class Microagent(BaseAgent):
         readable by every account on a shared benchmark machine, and harbor
         collects logs per trial for whoever reads the job directory afterwards.
         """
+        # Both the mkdir and the write+fsync block; run them in a worker
+        # thread so a full transcript does not stall the event loop shared
+        # by the other concurrent trials.
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            write_atomic(path, text)
+            await asyncio.to_thread(_write_log_sync, path, text)
         except OSError as error:
             self.logger.warning("could not write %s (%s)", path, error)
 
@@ -673,7 +684,7 @@ class Microagent(BaseAgent):
             if "timed out" not in str(error).lower():
                 raise
             self.logger.warning("microagent hit the %ss agent timeout; scoring the tree as it stands", agent_timeout)
-            self.write_log(self.logs_dir / "microagent-timeout.txt", str(error))
+            await self.write_log(self.logs_dir / "microagent-timeout.txt", str(error))
             # The timeout still spent tokens, so they are reported rather
             # than left unset: harbor records no tokens for a context that
             # never got them, and the job summary then reads a run that
@@ -690,8 +701,8 @@ class Microagent(BaseAgent):
         # UTF-8 named rather than left to the locale: a host running under
         # LANG=C or a legacy code page raises on a non-ASCII byte, and the run's
         # own transcript is the one log that must always land.
-        self.write_log(started, result.stdout or "")
-        self.write_log(self.logs_dir / "microagent-stderr.txt", result.stderr or "")
+        await self.write_log(started, result.stdout or "")
+        await self.write_log(self.logs_dir / "microagent-stderr.txt", result.stderr or "")
 
         usage = last_usage(result.stdout or "")
         context.n_input_tokens = usage.get("prompt_tokens")
