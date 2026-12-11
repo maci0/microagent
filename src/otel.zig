@@ -419,7 +419,13 @@ pub const Telemetry = struct {
         if (!t.cfg.metrics) return;
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
-        const seconds = @as(f64, @floatFromInt(ended - started)) / std.time.ns_per_s;
+        // The real clock can step backwards (NTP, a manual set): a negative
+        // gap is no duration. Clamp it to zero rather than persisting a
+        // negative histogram value -- sum/min below zero, in the first bucket
+        // because `-5 <= 0.01` -- which no collector can read as a duration.
+        // `@max(0, ...)` also folds a NaN gap to 0, and `observe` refuses any
+        // non-finite value that remains.
+        const seconds = @max(0, @as(f64, @floatFromInt(ended - started)) / std.time.ns_per_s);
         t.observe(.duration, "", model, provider, failure orelse "", seconds);
         if (result) |r| {
             if (r.prompt_reported) t.observe(.tokens, "input", model, provider, "", @floatFromInt(r.prompt_tokens));
@@ -492,7 +498,19 @@ pub const Telemetry = struct {
     }
 
     /// Adds one observation; the caller holds `mutex`.
-    fn observe(t: *Telemetry, metric: Metric, token_type: []const u8, model: []const u8, provider: []const u8, error_type: []const u8, v: f64) void {
+    fn observe(t: *Telemetry, metric: Metric, token_type: []const u8, model: []const u8, provider: []const u8, error_type: []const u8, v_in: f64) void {
+        // A NaN or infinite observation poisons the point forever: every
+        // comparison against NaN is false (so it lands in the overflow
+        // bucket), `sum += NaN` stays NaN, and `writeMetrics` would print
+        // `nan`/`inf` -- not JSON numbers -- as sum/min/max. A negative is
+        // likewise no measurement of tokens or seconds. Drop and count it
+        // before a point is created, so no count-0 point reaches the wire
+        // with `min=inf, max=-inf` either.
+        if (!std.math.isFinite(v_in) or v_in < 0) {
+            t.dropped += 1;
+            return;
+        }
+        const v = if (v_in == 0) @as(f64, 0) else v_in; // fold -0.0 to 0
         const p = for (t.points.items) |*p| {
             if (p.metric == metric and std.mem.eql(u8, p.token_type, token_type) and std.mem.eql(u8, p.model, model) and
                 std.mem.eql(u8, p.provider, provider) and std.mem.eql(u8, p.error_type, error_type)) break p;
@@ -581,7 +599,7 @@ pub const Telemetry = struct {
                 try t.flush();
                 std.process.exit(130);
             }
-            waited += interrupt_poll_ms;
+            waited +|= interrupt_poll_ms;
             if (waited < t.cfg.interval_ms) continue;
             waited = 0;
             try t.flush();
@@ -744,6 +762,27 @@ test "a traceparent is taken only when the W3C spec says it is valid" {
 test "the hoisted explicit bounds spell exactly what the per-point loop printed" {
     try std.testing.expectEqualStrings("1,4,16,64,256,1024,4096,16384,65536,262144,1048576,4194304,16777216,67108864", token_bounds_json);
     try std.testing.expectEqualStrings("0.01,0.02,0.04,0.08,0.16,0.32,0.64,1.28,2.56,5.12,10.24,20.48,40.96,81.92", duration_bounds_json);
+}
+
+test "a non-finite or negative observation is dropped, never persisted" {
+    var t: Telemetry = .{ .gpa = std.testing.allocator, .io = std.testing.io, .cfg = undefined, .client = undefined, .started_ns = 0 };
+    defer {
+        for (t.points.items) |p| {
+            t.gpa.free(p.model);
+            t.gpa.free(p.provider);
+        }
+        t.points.deinit(t.gpa);
+    }
+    for ([_]f64{ std.math.nan(f64), std.math.inf(f64), -std.math.inf(f64), -1, -0.5 }) |bad| {
+        t.observe(.duration, "", "model", "provider", "", bad);
+    }
+    try std.testing.expectEqual(@as(usize, 0), t.points.items.len);
+    try std.testing.expectEqual(@as(usize, 5), t.dropped);
+    t.observe(.duration, "", "model", "provider", "", -0.0);
+    try std.testing.expectEqual(@as(usize, 1), t.points.items.len);
+    try std.testing.expectEqual(@as(u64, 1), t.points.items[0].count);
+    try std.testing.expectEqual(@as(f64, 0), t.points.items[0].sum);
+    try std.testing.expectEqual(@as(f64, 0), t.points.items[0].min);
 }
 
 test "providers are named by a known host, and any other host as itself" {

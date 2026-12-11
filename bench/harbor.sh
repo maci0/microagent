@@ -340,6 +340,17 @@ if [ -z "${HARBOR_JOBS:-}" ]; then
 	# command's, and `taskset` missing must leave the cap unset, not read
 	# as a count of zero.
 	affinity_full=$(taskset -pc $$ 2>/dev/null) && affinity_list=$(printf '%s\n' "$affinity_full" | sed -n 's/.*: //p') || affinity_list=
+	# The range is checked as strings before any arithmetic: awks read
+	# endpoints as doubles, so `0-9007199254740993` counted 9007199254740992
+	# (one short, past 2^53) and a reversed `5-3` counted -1 -- both then
+	# flowed into the `[ "$affinity_jobs" -lt "$jobs" ]` shell comparison
+	# below, where the negative or wrapped count either capped jobs at a
+	# nonsense value or, wrapped past the shell integer, was skipped and
+	# the default 4 ran uncapped on a mask nobody counted. A range whose
+	# end spells more CPUs than this script will ever launch (each bound
+	# length checked on the spelling, never in a float) or whose end is
+	# below its start makes the whole list unparseable: `bad` prints, the
+	# guard below empties the cap, and the default stands.
 	affinity_lines=$(printf '%s\n' "$affinity_list" | tr ',' '\n') && affinity_jobs=$(printf '%s\n' "$affinity_lines" | awk '
 		BEGIN { n = 0; bad = 0 }
 		/^[0-9]+-[0-9]+$/ {
@@ -348,14 +359,23 @@ if [ -z "${HARBOR_JOBS:-}" ]; then
 			# shell integer the compare below uses) is not a count the
 			# parser can trust: refuse the whole list rather than let
 			# `r[2] - r[1] + 1` go negative or wrap in a double and cap
-			# the jobs by a number no core count spelled.
-			if (length(r[1]) > 9 || length(r[2]) > 9 || r[2] < r[1]) bad = 1
+			# the jobs by a number no core count spelled. Reject an
+			# over-long endpoint on its spelling: more than 9 digits is
+			# past any mask taskset names here, and comparing shorter
+			# spellings as numbers (`r[2] + 0 < r[1] + 0`) is exact
+			# (see above).
+			if (length(r[1]) > 9 || length(r[2]) > 9) bad = 1
+			else if (r[2] + 0 < r[1] + 0) bad = 1
 			else n += r[2] - r[1] + 1
 			next
 		}
-		/^[0-9]+$/ { if (length($0) > 9) bad = 1; else n += 1; next }
-		{ bad = 1 }
-		END { if (bad) print ""; else print n }') || affinity_jobs=
+		/^[0-9]+$/ {
+			if (length($0) > 9) bad = 1
+			else n += 1
+			next
+		}
+		{ if ($0 != "") bad = 1 }
+		END { print bad ? "bad" : n }') || affinity_jobs=
 	case "$affinity_jobs" in
 	''|*[!0-9]*|0) affinity_jobs= ;;
 	esac

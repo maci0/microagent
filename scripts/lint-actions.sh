@@ -244,8 +244,17 @@ for filename in sys.argv[1:]:
             timeout_node = job["timeout-minutes"]
             timeout_text = text_of(timeout_node)
             # An expression's value is the runner's to judge at run time; a
-            # literal spelling is judged here.
-            if not timeout_text.startswith("${{") and not (timeout_text.isascii() and timeout_text.isdigit() and timeout_text.lstrip("0")):
+            # literal spelling is judged here. The runner enforces a job
+            # timeout of at most 360 minutes (its six-hour ceiling): a
+            # spelling past that -- `99999999999999999999999999` reads in
+            # review as a hang protection while the runner rejects it or
+            # overflows it into no ceiling -- is refused on its digits,
+            # stripped of leading zeros and length-checked before any
+            # int() conversion, so a 5000-digit spelling is judged by
+            # length rather than by a conversion Python itself refuses.
+            stripped_timeout = timeout_text.lstrip("0") if timeout_text.isascii() and timeout_text.isdigit() else ""
+            timeout_ok = bool(stripped_timeout) and len(stripped_timeout) <= 3 and int(stripped_timeout) <= 360
+            if not timeout_text.startswith("${{") and not timeout_ok:
                 workflow_message(timeout_node, f"job {label} declares timeout-minutes: {timeout_text!r}, which is not a positive whole number of minutes, so it enforces no ceiling a hanging step cannot pass")
         job_permissions = job.get("permissions")
         if isinstance(job_permissions, yaml.ScalarNode) and text_of(job_permissions).lower() in ("write-all", "", "null", "~"):
