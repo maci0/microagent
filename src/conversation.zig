@@ -52,6 +52,11 @@ fn isElisionMarker(text: []const u8) bool {
     if (!std.mem.startsWith(u8, text, head)) return false;
     const rest = text[head.len..];
     const tail = " bytes]";
+    // A marker is tens of bytes, so a longer text starting with the head
+    // cannot be one: refuse it on length here rather than scanning the whole
+    // result for the tail, which is the scan this check exists to avoid on
+    // the oldest-first pass over every large result.
+    if (rest.len > "9999999999999999999 bytes]".len) return false;
     const at = std.mem.indexOf(u8, rest, tail) orelse return false;
     if (at + tail.len != rest.len) return false;
     for (rest[0..at]) |c| if (!std.ascii.isDigit(c)) return false;

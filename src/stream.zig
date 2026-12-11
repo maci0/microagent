@@ -440,6 +440,15 @@ test "the declared and generic parses count usage the same way" {
 /// in `unparsable` and left where it was, rather than folded in as a zero: the
 /// count the run then reports is the one the provider really sent, and the
 /// frames whose counters it could not read are named on stderr.
+/// Whether a usage counter's spelling carries no count at all: absent, or
+/// JSON null, which is how the declared shapes spell an omitted counter
+/// inside its optional. Any other value — a number, or a string spelling
+/// one — is present, and `maybeNum` reads it below exactly as before.
+fn usageAbsent(v: ?std.json.Value) bool {
+    const value = v orelse return true;
+    return value == .null;
+}
+
 fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) void {
     if (chat_mod.maybeNum(u.prompt, unparsable)) |v| {
         result.prompt_tokens = v;
@@ -462,6 +471,22 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
         }
     }
     if (chat_mod.maybeNum(u.reasoning, unparsable)) |v| result.reasoning_tokens = v;
+    // With no cached spelling carrying a count, the only writes left below
+    // are `cached_tokens` (from a spelling that is absent) and the summed
+    // total (already settled once a provider total stands, per the guarded
+    // sum at the end of this function). So a frame past that point with none
+    // of the three spellings present folds nothing further, whatever its
+    // parts say. Each spelling is still ranked and read within a frame that
+    // carries one, exactly as below.
+    // The absent test covers both spellings: the generic path's missing
+    // optional, and the declared shapes' JSON null inside one. A spelling
+    // carrying a count (number, or a string that spells one) is not absent
+    // and still folds below.
+    if (result.total_from_provider and usageAbsent(u.cached) and usageAbsent(u.cache_hit) and usageAbsent(u.cache_read)) {
+        // No cached spelling to fold and no sum to recompute: the counters
+        // above are the whole of this frame.
+        return;
+    }
     // The three spellings are ranked within the frame, not against the folded
     // total, so a frame carrying none of them leaves what the earlier frames
     // billed. A zero is the field left where it started rather than a count
@@ -635,7 +660,16 @@ fn applyCallDelta(
     if (id) |value| {
         if ((value.len != 0 or !argument_delta) and !std.mem.eql(u8, call.id, value)) {
             if (value.len != 0 and call.id.len != 0) {
-                try chat_mod.keepChanged(gpa, &call.name, "");
+                // `keepChanged` to "" is a release, not a copy: the empty
+                // next value gives `ownString` the shared empty slice and
+                // frees the field it held, which is the same release a
+                // direct free-and-empty does, with no second comparison of
+                // the name against "" on the way (`keepChanged` compared it
+                // already). Stated so the next reader does not "fix" it back
+                // into a copy that leaks a dupe of "" per new call.
+                const stale_name = call.name;
+                call.name = &.{};
+                if (stale_name.len != 0) gpa.free(stale_name);
                 call.args.clearRetainingCapacity();
             }
             try chat_mod.keepChanged(gpa, &call.id, value);
