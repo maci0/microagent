@@ -23,6 +23,7 @@ import sys
 from pathlib import Path
 
 LC_BUILD_VERSION = 0x32
+LC_VERSION_MIN_MACOSX = 0x24
 PLATFORM_MACOS = 1
 
 
@@ -78,6 +79,7 @@ def _build_version_floor(fd: object, size: int, ncmds: int, sizeofcmds: int) -> 
     if len(region) < region_len:
         raise RefusedError("is truncated inside its load commands")
     offset = 0
+    found: tuple[int, int, int] | None = None
     for _ in range(ncmds):
         if offset + 8 > region_len:
             raise RefusedError("is truncated inside its load commands")
@@ -90,9 +92,33 @@ def _build_version_floor(fd: object, size: int, ncmds: int, sizeofcmds: int) -> 
             platform, minos = struct.unpack_from("<II", region, offset + 8)
             if platform != PLATFORM_MACOS:
                 raise RefusedError(f"stamps platform {platform}, not macOS, so its floor is not a macOS floor")
-            return version_tuple(minos)
+            stamped = version_tuple(minos)
+            if found is not None and stamped != found:
+                dotted = ".".join(str(part) for part in stamped)
+                raise RefusedError(f"stamps macOS {dotted} in a later LC_BUILD_VERSION, not the stamped floor it was built for")
+            found = stamped
+            # A second LC_BUILD_VERSION would name a different floor for
+            # the same loader: walk on, so a later stamp cannot hide
+            # behind the first, and the first stamp is not the verdict
+            # until every stamp has agreed to be macOS.
+            offset += cmdsize
+            continue
+        if cmd == LC_VERSION_MIN_MACOSX:
+            # The pre-BUILD_VERSION stamp carries its own floor and stays
+            # in force beside a BUILD_VERSION one: walk on past it rather
+            # than return at the first BUILD_VERSION, so an asset whose
+            # old stamp is above the floor is refused for that stamp and
+            # not passed on the newer one's word alone.
+            if cmdsize < 16:
+                raise RefusedError("has a truncated LC_VERSION_MIN_MACOSX load command")
+            minos = struct.unpack_from("<I", region, offset + 8)[0]
+            legacy = version_tuple(minos)
+            if found is not None and legacy != found:
+                dotted = ".".join(str(part) for part in legacy)
+                raise RefusedError(f"stamps macOS {dotted} in LC_VERSION_MIN_MACOSX, not the stamped floor it was built for")
+            found = legacy
         offset += cmdsize
-    return None
+    return found
 
 
 def stamped_floor(path: Path) -> tuple[int, int, int]:

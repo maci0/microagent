@@ -115,6 +115,10 @@ test "memmoveWords copies overlapping ranges in both directions" {
             const got2 = memmoveWords(buf2[gap..].ptr, buf2[0..].ptr, len);
             try std.testing.expectEqual(@as(?[*]u8, buf2[gap..].ptr), got2);
             try std.testing.expectEqualSlices(u8, src[0..len], buf2[gap..][0..len]);
+            // Bytes outside the destination range survive: a backward copy
+            // that ran one lane too far would still prefix-match above.
+            try std.testing.expectEqualSlices(u8, src[0..gap], buf2[0..gap]);
+            try std.testing.expectEqualSlices(u8, src[gap + len ..], buf2[gap + len ..]);
         }
     }
 }

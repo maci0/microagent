@@ -92,13 +92,29 @@ done
 # The checks the tree raises with nothing silenced. The status is dropped on
 # purpose: the question is which checks fire, not whether the tree is clean,
 # and the gate itself is what decides that over the undirectived originals.
+# Two outcomes are not that question and are refused rather than judged over
+# an empty raised set: a run that checked no copy (every input missed by the
+# '*.sh' find, as a body handed over under another name is, which would flag
+# every live directive) and a checker that errored (status past 1, or output
+# on stderr, which the report redirect used to swallow into an empty verdict
+# over a tree never checked). Shellcheck exits 1 on findings, which is the
+# ordinary pass here; 0 is a clean stripped tree, also ordinary.
 find "$tmp" -type f -name '*.sh' > "$tmp/copies"
 sort -o "$tmp/copies" "$tmp/copies"
+[ -s "$tmp/copies" ] || { echo "lint-shell-stale: no '.sh' copy was made of the inputs, so the checker would judge an empty tree" >&2; exit 1; }
 # because: the options arrive as one Makefile variable and shellcheck takes
 # them as separate words, so the split is the point, and the copied paths have
-# to arrive as separate words for the same reason
-# shellcheck disable=SC2086,SC2046
-shellcheck $SHELLCHECK_OPTS $dialect -f gcc $(cat "$tmp/copies") > "$tmp/report" 2>/dev/null || true
+# to arrive as separate words for the same reason. The list is read into a
+# variable on its own line so no command substitution rides on the checked
+# invocation, whose masked return SC2312 would otherwise name.
+# shellcheck disable=SC2086
+status=0
+copies=$(cat "$tmp/copies")
+# because: the options and the list arrive as separate words, so the split is the point
+# shellcheck disable=SC2086
+if shellcheck $SHELLCHECK_OPTS $dialect -f gcc $copies > "$tmp/report" 2> "$tmp/report.err"; then status=0; else status=$?; fi
+[ "$status" -le 1 ] || { cat "$tmp/report.err" >&2; echo "lint-shell-stale: shellcheck exited $status over the stripped copies, so which checks fire was never asked" >&2; exit 1; }
+[ ! -s "$tmp/report.err" ] || { cat "$tmp/report.err" >&2; echo "lint-shell-stale: shellcheck wrote to stderr over the stripped copies, so which checks fire was never cleanly asked" >&2; exit 1; }
 : > "$tmp/raised"
 grep -o 'SC[0-9][0-9]*' "$tmp/report" | sort -u > "$tmp/raised" || true
 
