@@ -606,7 +606,14 @@ fn applyCallDelta(
         result.over_cap_fragments +|= 1;
         return;
     }
-    while (calls.items.len <= idx) try calls.append(gpa, .{ .id = "", .name = "", .received = false });
+    // The slots up to the index are reserved in one growth and filled in
+    // one memset's worth of assignments: appending one slot at a time
+    // paid a capacity check and a possible realloc per empty slot a
+    // sparse index asked for, on the per-frame path.
+    if (calls.items.len <= idx) {
+        try calls.ensureTotalCapacity(gpa, idx + 1);
+        while (calls.items.len <= idx) calls.appendAssumeCapacity(.{ .id = "", .name = "", .received = false });
+    }
     const call = &calls.items[idx];
     call.received = true;
     // Blank metadata accompanying an argument delta is a placeholder.

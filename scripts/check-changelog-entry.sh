@@ -88,33 +88,35 @@ fi
 # tildes opens one, and only a run of the same character alone, at least as
 # long, closes it) and their lines are never read as a heading or an entry.
 entry="$(awk '
-	function fence_len(line,   n) {
-		n = 0
-		while (substr(line, n + 1, 1) == substr(line, 1, 1)) n++
-		return n
-	}
 	# The line past a fence indent of at most three spaces, the same indent
 	# lint-md.sh reads a fence at. A fence indented one to three spaces is a
 	# fence to a renderer, so a template bullet under one describes no
 	# change; reading it only at column one counted that bullet as the
 	# entry and passed a tree with none, and its indented closing line
 	# never closed the phantom block a column-one reading opened for the
-	# lines after it.
-	function fence_sub(line,   s, n) {
+	# lines after it. The stripped line and its leading run come back in
+	# the one walk below and the caller keeps the run in a variable it
+	# asks once, where fence_sub copied the line per leading space and
+	# fence_len walked it again, twice on a closing line.
+	function fence_scan(line,   s, n, i, c) {
 		s = line
 		n = 0
 		while (substr(s, 1, 1) == " " && n < 4) { s = substr(s, 2); n++ }
-		if (n == 4) return ""
-		return s
+		if (n == 4) { stripped = ""; run = 0; return }
+		stripped = s
+		run = 0
+		if (s == "") return
+		c = substr(s, 1, 1)
+		for (i = 1; substr(s, i, 1) == c; i++) run++
 	}
 	{
-		stripped = fence_sub($0)
+		fence_scan($0)
 		if (in_fence) {
-			if (substr(stripped, 1, 3) == fence_char fence_char fence_char && fence_len(stripped) == length(stripped) && fence_len(stripped) >= fence_n) in_fence = 0
+			if (substr(stripped, 1, 3) == fence_char fence_char fence_char && run == length(stripped) && run >= fence_n) in_fence = 0
 			next
 		}
 		if (substr(stripped, 1, 3) == "```" || substr(stripped, 1, 3) == "~~~") {
-			fence_char = substr(stripped, 1, 1); fence_n = fence_len(stripped); in_fence = 1; next
+			fence_char = substr(stripped, 1, 1); fence_n = run; in_fence = 1; next
 		}
 	}
 	index($0, "## [Unreleased]") == 1 { inside = 1; next }

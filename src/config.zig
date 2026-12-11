@@ -1396,13 +1396,15 @@ fn unescape(arena: std.mem.Allocator, body: []const u8) ?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
     while (i < body.len) {
-        const c = body[i];
-        if (c != '\\') {
-            out.append(arena, c) catch return null;
-            i += 1;
-            continue;
-        }
-        i += 1;
+        // The plain run up to the next escape is copied as one slice: one
+        // append per byte paid a capacity check a byte, on what is
+        // usually the whole body with one escape in it.
+        const at = std.mem.indexOfScalarPos(u8, body, i, '\\') orelse {
+            out.appendSlice(arena, body[i..]) catch return null;
+            break;
+        };
+        if (at > i) out.appendSlice(arena, body[i..at]) catch return null;
+        i = at + 1;
         if (i >= body.len) return null;
         const escape = body[i];
         i += 1;
@@ -1660,30 +1662,36 @@ fn stripComments(arena: std.mem.Allocator, raw: []const u8) ?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     var quote: u8 = 0;
     var i: usize = 0;
+    // `start` is where the current verbatim run began: a run is appended
+    // as one slice when it ends, where one append per byte paid a
+    // capacity check a byte over a multi-line value that is mostly
+    // quotes and plain text.
+    var start: usize = 0;
     while (i < raw.len) : (i += 1) {
         const c = raw[i];
         if (quote != 0) {
             if (quote == '"' and c == '\\') {
-                out.append(arena, c) catch return null;
                 i += 1;
-                if (i < raw.len) out.append(arena, raw[i]) catch return null;
                 continue;
             }
             if (c == quote) quote = 0;
-            out.append(arena, c) catch return null;
             continue;
         }
         if (c == '"' or c == '\'') {
             quote = c;
-            out.append(arena, c) catch return null;
             continue;
         }
         if (c == '#') {
+            out.appendSlice(arena, raw[start..i]) catch return null;
             while (i < raw.len and raw[i] != '\n') i += 1;
+            // The newline the comment sat on is dropped with the comment,
+            // as before: the run restarts past it. At the end of the text
+            // there is no newline to drop, and the run restarts at the end.
+            start = if (i < raw.len) i + 1 else raw.len;
             continue;
         }
-        out.append(arena, c) catch return null;
     }
+    out.appendSlice(arena, raw[start..]) catch return null;
     return out.items;
 }
 

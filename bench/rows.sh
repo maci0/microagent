@@ -207,6 +207,7 @@ with open(path, "a+b") as handle:
     # Quotes are chr(34) because no apostrophe may appear in this program
     # (see the lock above).
     run_forms = None
+    key_at = chr(34) + "run" + chr(34)
     if isinstance(run, str):
         quote = chr(34)
         run_forms = tuple(dict.fromkeys((
@@ -221,9 +222,9 @@ with open(path, "a+b") as handle:
         # is tried, so the word inside another field value costs a parse
         # below rather than hiding the row after it. A false answer skips
         # the parse; a true one only sends the line to the comparison,
-        # which decides on the parsed row.
-        quote = chr(34)
-        key_at = quote + "run" + quote
+        # which decides on the parsed row. The key spelling is built once
+        # above with the run forms, where building it per line was a
+        # concat per line of a long results file.
         start = 0
         while True:
             at = line.find(key_at, start)

@@ -41,26 +41,22 @@ trap 'rm -f "$tmp"' EXIT
 awk '
   function say(what) { printf "%s:%d: %s\n", FILENAME, FNR, what }
   function unbalanced(name) { printf "%s: a fence that is never closed, so the rest of the file renders as code\n", name }
-  function fence_run(line,   s, n) {
-    s = fence_sub(line)
-    n = 0
-    while (substr(s, n + 1, 1) == substr(s, 1, 1)) n++
-    return n
-  }
-  # The line past a fence indent, or empty when the indent is past what a
-  # fence may carry, so a four-space indented code block fence line is
-  # content, not a fence.
-  function fence_sub(line,   s, n) {
+  # The leading run of one repeated character, counted on the line past
+  # its fence indent in the same walk: fence_sub copied the line once per
+  # leading space and fence_run copied it again and walked it a second
+  # time on every fence line, and the closing-fence test below asked for
+  # that run twice. One pass returns both the stripped line and its run,
+  # and the caller keeps the run in a variable it asks once.
+  function fence_scan(line,   s, n, i, c) {
     s = line
     n = 0
     while (substr(s, 1, 1) == " " && n < 4) { s = substr(s, 2); n++ }
-    if (n == 4) return ""
-    return s
-  }
-  function linesub(line,   s) {
-    s = line
-    sub(/^[[:space:]]*/, "", s)
-    return s
+    if (n == 4) { stripped = ""; run = 0; return }
+    stripped = s
+    run = 0
+    if (s == "") return
+    c = substr(s, 1, 1)
+    for (i = 1; substr(s, i, 1) == c; i++) run++
   }
   # The fence state belongs to one file. Left to run from the file before, an
   # unclosed fence in one file is cancelled by the first fence in the next, and
@@ -71,7 +67,7 @@ awk '
   FNR == 1 { if (NR > 1 && infence) unbalanced(name); name = FILENAME; infence = 0; blanks = 0 }
   {
     if (/\r$/) say("a CRLF line ending; .gitattributes writes LF, and git hands a script one that dies on set -u")
-    stripped = fence_sub($0)
+    fence_scan($0)
     is_fence = 0
     if (substr(stripped, 1, 3) == "```" || substr(stripped, 1, 3) == "~~~") {
       if (infence) {
@@ -80,9 +76,9 @@ awk '
         # block is content. Closing on it read the rest of the block as
         # prose and the real closing line as a new opening, so everything
         # after it went unchecked inside a fence the gate thought was open.
-        if (substr(stripped, 1, 1) == fence_char && fence_run(stripped) == length(stripped) && fence_run(stripped) >= fence_n) { infence = 0; is_fence = 1 }
+        if (substr(stripped, 1, 1) == fence_char && run == length(stripped) && run >= fence_n) { infence = 0; is_fence = 1 }
       } else {
-        fence_char = substr(stripped, 1, 1); fence_n = fence_run(stripped); infence = 1; is_fence = 1
+        fence_char = substr(stripped, 1, 1); fence_n = run; infence = 1; is_fence = 1
       }
     }
     if (is_fence) blanks = 0
