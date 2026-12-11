@@ -335,17 +335,34 @@ pub const Telemetry = struct {
         io.random(&t.root_id);
         if (cfg.parent) |p| t.trace_id = p.trace_id else io.random(&t.trace_id);
         net.loadCaBundle(&t.client, io, gpa, ca_bundle, arena);
+        // Deferred before the ticker starts, not after it: the handler reads
+        // this flag right after claiming the signal, so a signal landing
+        // between the spawn and the store exits in the handler while the
+        // tick is already polling to flush-and-exit itself -- two exits
+        // racing, and the handler's skips every `defer` this run holds.
+        net.interrupt_exit_deferred.store(true, .seq_cst);
         t.ticker.concurrent(io, tick, .{t}) catch |err| {
+            // No tick will ever poll to flush-and-exit, so the deferral this
+            // function just published would leave a first signal returning
+            // into a run nothing exits: clear it back on the way out.
+            net.interrupt_exit_deferred.store(false, .seq_cst);
             net.note(io, arena, "microagent: otel: no periodic export ({s}); everything is exported at exit, except on SIGINT or SIGTERM\n", .{@errorName(err)});
             return;
         };
-        net.interrupt_exit_deferred.store(true, .seq_cst);
     }
 
     /// Ends the root span and flushes, bounded by `export_timeout_ms`. Exits
     /// 130 when a SIGINT or SIGTERM arrived, as the signal handler would have.
     pub fn finish(t: *Telemetry) void {
-        net.interrupt_exit_deferred.store(false, .seq_cst);
+        // `interrupt_exit_deferred` stays set until the flush and the frees
+        // below are done, and is cleared only beside the signal check at the
+        // end: the handler claims the signal first and reads the flag second
+        // (both seq_cst), so a signal arriving while this join/flush/free
+        // runs sees the flag still set and returns, leaving the exit to the
+        // check below -- after every buffer is freed and this function's
+        // caller can still run its own defers (the MCP shutdown above all).
+        // Clearing it first let that signal read false and exit in the
+        // handler mid-free, skipping those defers and orphaning the servers.
         // Join the ticker before any state below is touched: `cancel` only
         // requests cancellation, and the tick task may still be in `flush`
         // (exportAll swapping `spans`, posting on `client`) while this
@@ -372,6 +389,7 @@ pub const Telemetry = struct {
             t.gpa.free(p.provider);
         }
         t.points.deinit(t.gpa);
+        net.interrupt_exit_deferred.store(false, .seq_cst);
         if (net.interrupt_signal.load(.seq_cst) != 0) std.process.exit(130);
     }
 

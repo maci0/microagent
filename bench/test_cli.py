@@ -1891,10 +1891,19 @@ def check_otel_signal(binary: Path, root: Path, url: str, endpoint: str) -> None
     )
     try:
         deadline = 100
-        while not Provider.seen and deadline:
+        # Read under the lock, like every append: handler threads append on
+        # their own threads, so a lock-free truthiness read here races the
+        # append it is waiting for.
+        while deadline:
+            with Provider.lock:
+                reached = bool(Provider.seen)
+            if reached:
+                break
             time.sleep(0.05)
             deadline -= 1
-        expect(Provider.seen, "the request never reached the provider")
+        with Provider.lock:
+            reached = bool(Provider.seen)
+        expect(reached, "the request never reached the provider")
         proc.send_signal(signal.SIGTERM)
         _, stderr = proc.communicate(timeout=10)
     finally:
