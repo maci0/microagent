@@ -545,6 +545,14 @@ fn allPrintable(word: u64) bool {
     return ((below_space | word | del) & lane_highs) == 0;
 }
 
+/// Whether the word at `i` in `s` is printable ASCII, read whole. This
+/// spells `allPrintable(readInt(...s[i..][0..word_bytes]))` once, so a
+/// per-byte loop's word step names one test rather than repeating the
+/// slice and the read at every caller.
+fn wordAllPrintable(s: []const u8, i: usize) bool {
+    return allPrintable(std.mem.readInt(u64, s[i..][0..word_bytes], .little));
+}
+
 /// Writes `s` as a JSON string. Text reaching here came from outside the
 /// process: a tool result, a file's bytes, a working directory, an argv entry.
 /// Bytes above ASCII are copied when they form a UTF-8 sequence and become
@@ -1405,6 +1413,10 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
         const c = s[i];
         if ((c >= 0x20 and c < 0x7f) or c == '\n' or c == '\t' or c == '\r') {
             var end = i + 1;
+            while (end + word_bytes <= s.len) {
+                if (!wordAllPrintable(s, end)) break;
+                end += word_bytes;
+            }
             while (end < s.len) : (end += 1) {
                 const d = s[end];
                 if (d == '\n' or d == '\t' or d == '\r') continue;
@@ -1582,6 +1594,20 @@ test "streamed answer text is made terminal-safe without touching plain text" {
     try std.testing.expect(std.mem.indexOf(u8, shown, "\\x85") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "\\u202e") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "\u{fffd}d") != null);
+
+    // A hostile head followed by a long printable run: the escaping pass's
+    // run branch steps a word at a time over that run, so pin the whole
+    // output byte for byte on a run longer than a word, with escapes and
+    // invalid bytes after it. A word step that swallowed a special byte, or
+    // stopped a word early, changes these bytes.
+    const long_run = "0123456789abcdef0123456789ABCDEF\x07\xffend";
+    const long_shown = try terminalSafeAnswer(arena, "\x1b" ++ long_run);
+    try std.testing.expectEqualStrings("\\x1b" ++ long_run[0 .. long_run.len - 5] ++ "\\x07\u{fffd}end", long_shown);
+    // A \n, \t or \r inside the long run after the hostile head: the word
+    // step refuses any word holding one, and the byte step keeps it.
+    const control_run = "0123456789abcdef\n\t0123456789\rXYZ\x7f!";
+    const control_shown = try terminalSafeAnswer(arena, "\x1b" ++ control_run);
+    try std.testing.expectEqualStrings("\\x1b" ++ control_run[0 .. control_run.len - 2] ++ "\\x7f!", control_shown);
 }
 
 test "a tool argument cannot repaint the operator's terminal" {

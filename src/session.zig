@@ -87,6 +87,16 @@ pub const Session = struct {
     /// existed, escaping a value that never changes to reach only the
     /// failure notes a turn almost never takes.
     shown_dir: []const u8 = "",
+    /// `cwd` and `model` spelled as JSON strings, built once when the store
+    /// opens. They are fixed for the run that holds the store and every
+    /// record carries both, so re-escaping them per record repeats the same
+    /// byte-by-byte work every turn for the same bytes. A store a test
+    /// builds by hand carries no spelled copy, so `write` spells them once
+    /// and keeps them for the next record, the way `shown_dir` is kept. The
+    /// bare strings are kept beside them, so a caller that assigns new
+    /// fields still gets the new spelling on the next record.
+    cwd_json: []const u8 = "",
+    model_json: []const u8 = "",
     /// Nanoseconds the reading this store was opened from is pinned to, or
     /// null for a run that reads the wall clock at each write instead.
     ///
@@ -312,7 +322,7 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{shown});
         return null;
     };
-    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .pinned_ns = now_ns };
+    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .pinned_ns = now_ns };
 }
 
 /// The `cwd` a record carries, which is the resolved working directory with
@@ -339,6 +349,30 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
 /// when the home is a whole path prefix of the directory, and a directory
 /// equal to the home is the marker rather than a `.` a reader would have to
 /// recognize.
+/// `text` spelled as a JSON string in the arena, or its empty spelling when
+/// the arena cannot spell it. A store opened through `openAt` spells its
+/// `cwd` and `model` once here so a record only copies the spelling, and a
+/// store built by hand does the same on its first record. The empty spelling
+/// is what `writeJsonString` writes for empty text, so a fallback that
+/// cannot spell still contributes the two quotes a record needs.
+fn spellJsonString(arena: std.mem.Allocator, text: []const u8) []const u8 {
+    var jb = chat.JsonBuf.init(arena);
+    defer jb.deinit();
+    chat.writeJsonString(jb.writer(), text) catch return "\"\"";
+    return arena.dupe(u8, jb.items()) catch "\"\"";
+}
+
+/// Whether `spelling` is `text` with nothing to escape between its quotes:
+/// every byte identical and neither quote escaped. A spelling holding an
+/// escape (`\"`, `\\`, `\n`, …) never matches here, so a field needing
+/// escapes is re-spelled on each record rather than trusted from a stale
+/// copy. That is the safe direction: the check costs a compare and never
+/// lets a wrong spelling through.
+fn spelledAs(spelling: []const u8, text: []const u8) bool {
+    if (spelling.len < 2 or spelling[0] != '"' or spelling[spelling.len - 1] != '"') return false;
+    return std.mem.eql(u8, spelling[1 .. spelling.len - 1], text);
+}
+
 fn recordCwd(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, resolved: []const u8) []const u8 {
     const home = net.homeDir(env) orelse return resolved;
     const root = homeSpelling(io, arena, net.trimEnvValue(home));
@@ -1034,6 +1068,15 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // escaped here once and kept for the next record.
     if (session.*.?.shown_dir.len == 0) session.*.?.shown_dir = chat.safeTextAll(arena, s.dir);
     const shown = session.*.?.shown_dir;
+    // `cwd_json` and `model_json` are the spellings open built, kept beside
+    // the bare strings they spell. A store built by hand has none, and a
+    // caller that reassigns `cwd` or `model` has outgrown the kept spelling:
+    // both are spelled here once and kept, and a spelling that no longer
+    // spells its field is re-spelled, so a record never carries a stale
+    // directory or model. Comparing the field with its spelling is shorter
+    // than re-escaping it, and the escape is the cost being kept.
+    if (!spelledAs(session.*.?.cwd_json, s.cwd)) session.*.?.cwd_json = spellJsonString(arena, s.cwd);
+    if (!spelledAs(session.*.?.model_json, s.model)) session.*.?.model_json = spellJsonString(arena, s.model);
     // Read at the write, so a log opened from the wall clock says when each
     // response landed rather than when the file was created: a monitor
     // following a run while it is going deltas these against each other to
@@ -1048,7 +1091,7 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // name a replay reproduces and a timeline it cannot. `open` does not pin,
     // so a production run is on the clock exactly as before.
     const ts_ms = recordStampMs(s.pinned_ns orelse Io.Clock.real.now(io).nanoseconds);
-    const line = sessionRecord(arena, ts_ms, turn, s.cwd, s.model, record) catch |err| {
+    const line = sessionRecord(arena, ts_ms, turn, session.*.?.cwd_json, session.*.?.model_json, record) catch |err| {
         net.note(io, arena, "microagent: a session record for {s} could not be built ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
         close(io, session);
         return;
@@ -1121,20 +1164,20 @@ fn sessionRecord(
     allocator: std.mem.Allocator,
     ts_ms: i64,
     turn: u64,
-    cwd: []const u8,
-    model: []const u8,
+    cwd_json: []const u8,
+    model_json: []const u8,
     record: Record,
 ) ![]u8 {
     // Sized from the strings the record carries, so it is allocated once
     // rather than doubling up to a few hundred bytes on a ladder of copies.
     // Escape expansion can still push it past this, which the ladder handles.
     var jb = chat.JsonBuf.initCapacity(allocator, session_record_scaffolding_bytes +
-        cwd.len + model.len + record.failure.len + streamStringBytes(record.response));
+        cwd_json.len + model_json.len + record.failure.len + streamStringBytes(record.response));
     const w = jb.writer();
     try w.print("{{\"ts\":{d},\"turn\":{d},\"cwd\":", .{ ts_ms, turn });
-    try chat.writeJsonString(w, cwd);
+    try w.writeAll(cwd_json);
     try w.writeAll(",\"model\":");
-    try chat.writeJsonString(w, model);
+    try w.writeAll(model_json);
     // A turn with no response is a call that never answered, so the four fields
     // a stream fills are the empty strings and the reason sits beside them.
     const result = record.response;
@@ -1258,7 +1301,7 @@ test "session record carries one response's counters, cwd and model time" {
 
     result.http_status = 200;
     result.attempts = 2;
-    const line = try sessionRecord(arena, 1759000000000, 3, "/home/me/proj", "deepseek/deepseek-v4-flash", .{ .elapsed_ms = 1234, .response = &result, .http_status = 200, .attempts = 2, .tool_calls = &.{
+    const line = try sessionRecord(arena, 1759000000000, 3, spellJsonString(arena, "/home/me/proj"), spellJsonString(arena, "deepseek/deepseek-v4-flash"), .{ .elapsed_ms = 1234, .response = &result, .http_status = 200, .attempts = 2, .tool_calls = &.{
         .{ .name = "bash", .outcome = .failed, .elapsed_ms = 42 },
         .{ .name = "search", .outcome = .ok, .elapsed_ms = 7 },
     } });
@@ -1283,7 +1326,7 @@ test "a turn that never got a response is a record with the reason and no counte
     defer state.deinit();
     const arena = state.allocator();
 
-    const line = try sessionRecord(arena, 1759000000000, 1, "/home/me/proj", "deepseek/deepseek-v4-flash", .{
+    const line = try sessionRecord(arena, 1759000000000, 1, spellJsonString(arena, "/home/me/proj"), spellJsonString(arena, "deepseek/deepseek-v4-flash"), .{
         .elapsed_ms = 900,
         .failure = "ConnectionRefused",
     });
@@ -1299,7 +1342,7 @@ test "a turn that never got a response is a record with the reason and no counte
     // The reason is this program's own vocabulary, but a caller that names its
     // own error is one `writeFailure` call away, and a newline in it would split
     // the record into two the monitor will not join back together.
-    const split = try sessionRecord(arena, 2, 2, "/tmp", "m", .{ .elapsed_ms = 1, .failure = "a\"b\\c\nd" });
+    const split = try sessionRecord(arena, 2, 2, spellJsonString(arena, "/tmp"), spellJsonString(arena, "m"), .{ .elapsed_ms = 1, .failure = "a\"b\\c\nd" });
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, split, "\n"));
 
     // And a line a monitor already parses: the whole record is one JSON object,
@@ -1314,7 +1357,7 @@ test "session record escapes a directory that needs it" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     var result: chat.ChatResult = .{ .completion_tokens = 4 };
-    const line = try sessionRecord(state.allocator(), 1, 1, "/tmp/a\"b\\c", "m", .{ .elapsed_ms = 5, .response = &result });
+    const line = try sessionRecord(state.allocator(), 1, 1, spellJsonString(state.allocator(), "/tmp/a\"b\\c"), spellJsonString(state.allocator(), "m"), .{ .elapsed_ms = 5, .response = &result });
     try std.testing.expectEqualStrings(
         "{\"ts\":1,\"turn\":1,\"cwd\":\"/tmp/a\\\"b\\\\c\",\"model\":\"m\"," ++
             "\"finish_reason\":\"\"," ++
@@ -2557,7 +2600,7 @@ fn fuzzSessionRecord(_: void, smith: *std.testing.Smith) !void {
         .stream_error = stream_error,
     };
 
-    const line = try sessionRecord(arena, ts_ms, 1, cwd, model, .{ .elapsed_ms = elapsed_ms, .response = &result });
+    const line = try sessionRecord(arena, ts_ms, 1, spellJsonString(arena, cwd), spellJsonString(arena, model), .{ .elapsed_ms = elapsed_ms, .response = &result });
 
     // One record, one line. The store is JSONL and a monitor reads it while the
     // run is still going, so a newline inside any of the strings splits the
