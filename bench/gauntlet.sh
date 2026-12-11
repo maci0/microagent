@@ -207,6 +207,18 @@ for agent in $agents; do
 	# shipped ReleaseSmall row's. overhead.sh warns and fails the row; here the
 	# same: refuse before the clone, record a null row, fail the run. Only
 	# microagent's line is read; another harness's version text is its own.
+	#
+	# The badge names no CPU level, so on x86_64 the resolved binary is
+	# also scanned for YMM/ZMM registers the shipped baseline level
+	# (build.zig's default cpu_model) cannot emit, as harbor.sh does for
+	# its uploaded binary: a `-Dcpu=native` ReleaseSmall build badges
+	# identically, faults on a baseline CPU, and its wider lanes would be
+	# credited to the shipped level. The scan is x86_64-only (`uname -m`
+	# naming the host; objdump absent or an unreadable binary leaves the
+	# mode check to stand alone, harbor.sh's terms), and it resolves the
+	# binary `command -v` found, so a script stand-in the tests put on
+	# PATH -- a text file objdump cannot read -- is not refused for a
+	# level it never claimed.
 	if [ "$harness" = microagent ]; then
 		mode_line=$("$harness" --version 2>/dev/null || true)
 		case "$mode_line" in
@@ -220,6 +232,28 @@ for agent in $agents; do
 			continue
 			;;
 		esac
+		host_arch=$(uname -m 2>/dev/null || echo x86_64)
+		case "$host_arch" in
+		amd64) host_arch=x86_64 ;;
+		esac
+		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
+			microagent_binary=$(command -v "$harness" 2>/dev/null || true)
+			scan=''
+			if [ -n "$microagent_binary" ] && [ -x "$microagent_binary" ]; then
+				if objdump -d "$microagent_binary" >"$work_root/.ymm-scan" 2>/dev/null; then scan=$(grep -c '%ymm\|%zmm' "$work_root/.ymm-scan" || true); fi
+				rm -f "$work_root/.ymm-scan"
+			fi
+			case "$scan" in
+			'' | 0) ;;
+			*)
+				printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
+				printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
+				any_failed=1
+				record_row "$agent" null null null null null null null || exit 2
+				continue
+				;;
+			esac
+		fi
 	fi
 
 	# Agent specs can carry a model ("microagent:stealth/space-bunny-alpha"),
