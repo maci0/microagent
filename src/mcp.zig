@@ -400,6 +400,16 @@ pub const Server = struct {
         timeout: Io.Timeout,
     ) !std.json.Value {
         defer self.retireIfDead(io);
+        // Ids start at 1 and climb; 0 is never assigned, so a frame carrying
+        // id 0 cannot be mistaken for an answer. At the u64 ceiling the next
+        // increment would trap in a checked build or wrap to 0 in a fast one
+        // and collide with that never-assigned id, so the server is dead
+        // instead: honest exhaustion, not a reused id.
+        if (self.next_id == 0 or self.next_id == std.math.maxInt(u64)) {
+            self.last_error = "request id exhausted";
+            self.dead = true;
+            return error.IdExhausted;
+        }
         const id = self.next_id;
         self.next_id += 1;
         switch (self.transport) {
@@ -532,6 +542,10 @@ pub const Server = struct {
             else => return null,
         };
         const answer = object.get("id") orelse return null;
+        // A float id (1.0, 1e2) never matches: JSON-RPC ids we send are
+        // integers, and accepting a float would route through f64, which
+        // cannot represent ids past 2^53 exactly and would silently alias
+        // distinct ids onto one answer.
         const answer_id: u64 = switch (answer) {
             .integer => |n| std.math.cast(u64, n) orelse return null,
             else => return null,
@@ -762,7 +776,7 @@ pub const Server = struct {
                 error.ReadFailed => return error.ReadFailed,
             };
             pending.items.len += n;
-            total += n;
+            total +|= n;
             if (total > max_frame_bytes) return error.ResponseTooLarge;
             if (!is_sse) continue;
 
@@ -3224,6 +3238,30 @@ test "a lazy MCP handshake shares the tool call deadline and a dead server is no
     try std.testing.expect(std.mem.indexOf(u8, slow_answer, "Timeout") != null);
     // initialize and tools/list may be attempted; tools/call must not start.
     try std.testing.expect(slow.items[0].next_id <= 3);
+}
+
+test "request ids are not reused at the u64 ceiling, and float ids never match" {
+    const io = std.testing.io;
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    var spawned: std.ArrayList(Server) = .empty;
+    spawnOne(io, arena, &env, .{ .name = "silent", .command = "/bin/sh", .args = &.{ "-c", "sleep 2" } }, &spawned);
+    defer for (spawned.items) |*server| server.reap(io);
+    try std.testing.expectEqual(@as(usize, 1), spawned.items.len);
+    const server = &spawned.items[0];
+    server.next_id = std.math.maxInt(u64);
+    try std.testing.expectError(error.IdExhausted, server.request(io, arena, "tools/call", "{}", net.durationMs(100)));
+    try std.testing.expect(server.dead);
+    try std.testing.expectEqual(std.math.maxInt(u64), server.next_id);
+    var answer_server: Server = .{ .name = "fuzz", .run_arena = arena, .transport = undefined, .tools = &.{} };
+    const float_id = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":1.0,\"result\":{}}", .{});
+    try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(float_id, 1));
+    const big_float = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":9007199254740993.0,\"result\":{}}", .{});
+    try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(big_float, 9007199254740992));
+    const int_id = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":1,\"result\":{}}", .{});
+    try std.testing.expect((try answer_server.answerIn(int_id, 1)) != null);
 }
 
 // A handshake that fails after `initialize` was answered is the one path that
