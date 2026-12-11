@@ -60,6 +60,14 @@ def _body_line(value: str, out: list[str], start: int, index: int, active: list[
         # The terminator line stays in the pending slice, verbatim.
         active.pop(0)
         return (value_len if end < 0 else end), start
+    if end == index:
+        # An empty body line: the slice holds nothing to rewrite, but
+        # returning `end` as the next index would hand the caller the same
+        # line-start again -- `value[index - 1]` is still the previous
+        # newline -- and its body loop would spin on this line forever,
+        # so the gate hangs rather than reporting. Step past the newline,
+        # leaving it in the pending slice for the next flush.
+        return end + 1, start
     # One body line: verbatim except expressions, which take the
     # plain-word stand-in. Flush the pending slice first so the
     # replacement lands in order.
