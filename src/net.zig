@@ -1433,10 +1433,6 @@ pub fn hasUsableHost(url: []const u8) bool {
 }
 
 /// Whether a host names this machine and no other.
-///
-/// The subdomain check is a label boundary, not a byte suffix: a byte above
-/// ASCII is not a letter DNS folds, and `Å.localhost` is a different name from
-/// `x.localhost`. A byte suffix would read the first as the second.
 pub fn isLoopbackHost(host: []const u8) bool {
     if (std.ascii.eqlIgnoreCase(host, "localhost")) return true;
     if (asciiLabelSuffix(host, "localhost")) return true;

@@ -460,7 +460,6 @@ fn recordCwd(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.M
     const root = homeSpelling(io, arena, net.trimEnvValue(home));
     if (root.len == 0 or !std.fs.path.isAbsolute(root)) return resolved;
     if (std.mem.eql(u8, resolved, root)) return home_marker;
-    // Check the prefix before slicing: shorter and unrelated paths are outside the home.
     if (!std.mem.startsWith(u8, resolved, root)) return resolved;
     const tail = resolved[root.len..];
     if (tail[0] != std.fs.path.sep) return resolved;

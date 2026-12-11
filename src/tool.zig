@@ -225,7 +225,6 @@ test "failed tool and MCP spawns close pipes and reap children" {
     defer state.deinit();
     const arena = state.allocator();
     const io = std.testing.io;
-    // Warm the cached /dev/null descriptor before measuring failed calls.
     _ = try runCapped(io, arena, &.{ "/bin/sh", "-c", "exit 0" }, 1024, net.durationMs(5000), null, null);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

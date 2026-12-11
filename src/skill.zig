@@ -468,7 +468,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
         // the top each time, so the description lookup re-walked every line
         // the name lookup had already read (and re-found the name line).
         const fields = fieldsIn(split.block);
-        const name = skillNameIn(scratch, entry.name, fields.name) catch |err| switch (err) {
+        const name = skillNameIn(entry.name, fields.name) catch |err| switch (err) {
             error.InvalidName => {
                 net.note(io, arena, "microagent: skill {s} is skipped: a name may hold only letters, digits, dot, dash and underscore\n", .{chat.safeTextAll(arena, entry.name)});
                 continue;
@@ -649,11 +649,11 @@ fn sortByName(items: []Skill) void {
 /// that a run that could not copy the name says so: an optional return reads
 /// both as one thing, and the caller would report a name it could not hold as
 /// a name it could not spell.
-fn skillName(arena: std.mem.Allocator, dir_name: []const u8, text: []const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
-    return skillNameIn(arena, dir_name, field(text, "name"));
+fn skillName(dir_name: []const u8, text: []const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
+    return skillNameIn(dir_name, field(text, "name"));
 }
 
-fn skillNameIn(_: std.mem.Allocator, dir_name: []const u8, named_field: ?[]const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
+fn skillNameIn(dir_name: []const u8, named_field: ?[]const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
     const named = named_field orelse dir_name;
     const raw = if (named.len == 0) dir_name else named;
     if (raw.len == 0 or raw.len > max_name_bytes) return error.InvalidName;
@@ -929,7 +929,7 @@ fn fuzzSkillFile(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(split.body.len <= text.len);
     }
 
-    const name = skillName(arena, "fuzz", text) catch |err| switch (err) {
+    const name = skillName("fuzz", text) catch |err| switch (err) {
         error.InvalidName => null,
         error.OutOfMemory => return err,
     };
@@ -966,17 +966,12 @@ fn fuzzSkillFile(_: void, smith: *std.testing.Smith) !void {
 }
 
 test "a skill name comes from the frontmatter, else the directory, and must be a name" {
-    const gpa = std.testing.allocator;
-    var state = std.heap.ArenaAllocator.init(gpa);
-    defer state.deinit();
-    const arena = state.allocator();
-
-    try std.testing.expectEqualStrings("pdf", try skillName(arena, "dir", "---\nname: pdf\n---\n"));
-    try std.testing.expectEqualStrings("dir", try skillName(arena, "dir", "---\nname: \"\"\n---\n"));
-    try std.testing.expectEqualStrings("dir", try skillName(arena, "dir", "no frontmatter\n"));
-    try std.testing.expectError(error.InvalidName, skillName(arena, "dir", "---\nname: two words\n---\n"));
-    try std.testing.expectError(error.InvalidName, skillName(arena, "dir", "---\nname: " ++ chat.repeat(100, "x").* ++ "\n---\n"));
-    try std.testing.expectError(error.InvalidName, skillName(arena, "", "no frontmatter\n"));
+    try std.testing.expectEqualStrings("pdf", try skillName("dir", "---\nname: pdf\n---\n"));
+    try std.testing.expectEqualStrings("dir", try skillName("dir", "---\nname: \"\"\n---\n"));
+    try std.testing.expectEqualStrings("dir", try skillName("dir", "no frontmatter\n"));
+    try std.testing.expectError(error.InvalidName, skillName("dir", "---\nname: two words\n---\n"));
+    try std.testing.expectError(error.InvalidName, skillName("dir", "---\nname: " ++ chat.repeat(100, "x").* ++ "\n---\n"));
+    try std.testing.expectError(error.InvalidName, skillName("", "no frontmatter\n"));
 }
 
 test "the description falls back to the body's first line" {

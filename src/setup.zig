@@ -272,8 +272,6 @@ const Wizard = struct {
 /// new inode uncontended, but its reread then compares against the bytes
 /// the first save published and refuses, which is the same refusal the
 /// contended path gives -- no save built on replaced bytes lands either way.
-const setup_lock_suffix = ".setup-lock";
-
 /// Keep one owner-only copy of the config a save replaces, beside it as
 /// `<path>.bak`. Best-effort: a copy that cannot be kept costs the way back,
 /// never the save, so failure is named on stderr and reported as `false`
@@ -341,19 +339,19 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     try wizard.questions(default_model, cfg);
     const result = config.parse(arena, wizard.text);
     if (result.problem != null or result.tool_problem != null or wizard.text.len > max_bytes) return error.InvalidConfig;
-    // The final reread-and-save section, under the lock named at
-    // `setup_lock_suffix`: without it two setups answering the same
-    // questions read the same file, reread the same file, and rename over
-    // each other, the second save silently replacing the first and both
+    // The final reread-and-save section, under the lock on the config
+    // itself above: without it two setups answering the same questions
+    // read the same file, reread the same file, and rename over each
+    // other, the second save silently replacing the first and both
     // `<path>.bak` copies holding the bytes neither save replaced.
     // Non-blocking, so a second setup refuses at once instead of waiting
     // on a lock whose holder is saving for the same seconds it is: the
     // operator re-runs it against the config the first save left, which is
     // the answer the reread below gives for a save that already landed.
-    // Locked on the config itself (see `setup_lock_suffix`): opening it
-    // follows any spelling -- symlink, relative, hard link -- to the one
-    // inode every setup of this file contends on, where a `<path>.setup-lock`
-    // sibling would give each spelling its own uncontended lock file.
+    // Opening the config follows any spelling -- symlink, relative, hard
+    // link -- to the one inode every setup of this file contends on, where
+    // a `<path>.setup-lock` sibling would give each spelling its own
+    // uncontended lock file.
     var setup_lock = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch |err| switch (err) {
         error.FileNotFound => return error.ConfigChangedDuringSetup,
         else => |e| return e,
