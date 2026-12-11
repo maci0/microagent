@@ -2416,6 +2416,81 @@ test "concurrent jobs run exactly once and match the inline result byte for byte
     }
 }
 
+test "a refused concurrent handshake runs inline exactly once, byte for byte" {
+    // `connect` forks each remote handshake with `remote.concurrent(...)
+    // catch handshakeInto(...)`: when the pool refuses a job mid-batch --
+    // its concurrent limit reached, or no thread to run it on -- that job
+    // runs inline on this thread while the accepted ones are already in
+    // flight. The mixed batch owes the same answer as the all-threaded
+    // batch above: every job exactly once (a refused job is not queued, so
+    // the catch is its only run; an accepted job must not also run inline),
+    // pre-filled slots fully overwritten, and bytes identical to the
+    // one-thread form read back in submission order. A limit of two makes
+    // the refusal deterministic: the third job on can only be refused
+    // while the first two hold their slots behind the gate, so the batch
+    // provably mixes both shapes rather than falling back wholesale, which
+    // would compare the one-thread code with itself.
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .concurrent_limit = .limited(2) });
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Job = struct {
+        fn run(io_: Io, gate_: *Io.Event, m: u8, runs_: *std.atomic.Value(u32), out: []u8) void {
+            gate_.wait(io_) catch return;
+            _ = runs_.fetchAdd(1, .acq_rel);
+            for (out, 0..) |*byte, at| byte.* = m +% @as(u8, @intCast(at % 251));
+        }
+    };
+    const count = 5;
+    // Two gates: `gate` holds the accepted jobs behind the limit, while
+    // `open_gate` is already set for the inline fallback -- a refused job
+    // runs on this thread in the catch, so waiting on the shut gate there
+    // would park the submitter before it could ever open it (the real
+    // handshake has no such gate; it runs to completion inline).
+    var gate: Io.Event = .unset;
+    var open_gate: Io.Event = .unset;
+    open_gate.set(io);
+    const runs = try gpa.alloc(std.atomic.Value(u32), count);
+    defer gpa.free(runs);
+    for (runs) |*counter| counter.* = .init(0);
+    const mixed_out = try gpa.alloc([64]u8, count);
+    defer gpa.free(mixed_out);
+    for (mixed_out) |*slot| @memset(slot, 0xaa);
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    var refused: usize = 0;
+    for (mixed_out, runs, 0..) |*out, *counter, index| {
+        group.concurrent(io, Job.run, .{ io, &gate, @as(u8, @intCast(index + 1)), counter, out }) catch {
+            refused += 1;
+            Job.run(io, &open_gate, @as(u8, @intCast(index + 1)), counter, out);
+        };
+    }
+    // The gate is still shut, so no accepted job can have freed its slot:
+    // every refusal past the limit is a job `connect` would run inline.
+    try std.testing.expectEqual(@as(usize, count - 2), refused);
+    gate.set(io);
+    try group.await(io);
+    for (runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+
+    // Inline reference: the same job body on this thread, no pool. Slots
+    // were pre-filled with 0xaa, so a slot no job wrote -- an accepted job
+    // lost, a refused job neither queued nor run inline -- shows as bytes
+    // that differ from this reference rather than passing over stale data.
+    var set_gate: Io.Event = .unset;
+    set_gate.set(io);
+    const inline_out = try gpa.alloc([64]u8, count);
+    defer gpa.free(inline_out);
+    for (inline_out) |*slot| @memset(slot, 0xaa);
+    const inline_runs = try gpa.alloc(std.atomic.Value(u32), count);
+    defer gpa.free(inline_runs);
+    for (inline_runs) |*counter| counter.* = .init(0);
+    for (inline_out, inline_runs, 0..) |*out, *counter, index| {
+        Job.run(io, &set_gate, @as(u8, @intCast(index + 1)), counter, out);
+    }
+    for (mixed_out, inline_out) |*got_slot, *want_slot| try std.testing.expectEqualSlices(u8, want_slot, got_slot);
+}
+
 test "concurrent handshakes each keep their own tool table on the shared run arena" {
     // The rest of this file connects through `std.testing.io`, which has no
     // threads, so `Group.concurrent` refuses and every remote handshake runs
