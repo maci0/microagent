@@ -234,7 +234,9 @@ pub fn compactMessagesAt(
 ) !void {
     if (msgs.items.len <= soft_limit) return;
     if (msgs.items.len <= floor.*) return;
-    std.debug.assert(target <= soft_limit);
+    // Clamped rather than asserted only: a target past the limit asks to
+    // land past where compaction already stops, which is the limit itself.
+    const clamped_target = @min(target, soft_limit);
 
     var arena_state = std.heap.ArenaAllocator.init(scratch);
     defer arena_state.deinit();
@@ -273,7 +275,10 @@ pub fn compactMessagesAt(
     };
 
     var size = msgs.items.len;
-    const wanted = msgs.items.len - target;
+    // Saturating: `target` past the buffer length would wrap a plain
+    // subtraction to a usize near maxInt in release, and the passes below
+    // would elide without the intended stop. Nothing to take out is zero.
+    const wanted = msgs.items.len -| clamped_target;
     size -= try elideToolResults(arena, array, min_elided_bytes, wanted);
     if (size > soft_limit) {
         // The pass above stopped short of the target, which it only does when
@@ -502,6 +507,30 @@ test "a result a marker cannot shrink is left as it stands" {
     try std.testing.expectEqual(@as(usize, 0), size);
     const kept = parsed.value.array.items[2].object.get("content").?.string;
     try std.testing.expectEqualStrings(content, kept);
+}
+
+// A target past the buffer length is nothing to take out, not a wrapped
+// `wanted` near maxInt: a plain `len - target` wrapped in a release build
+// and elided without the stop the target was meant to give. A target past
+// the soft limit is likewise the limit itself.
+test "a compaction target above the buffer length elides nothing" {
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(std.testing.allocator);
+    const content = chat_mod.repeat(8192, "x");
+    try msgs.appendSlice(std.testing.allocator, "[{\"role\":\"user\",\"content\":\"look\"},");
+    try msgs.appendSlice(std.testing.allocator, "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_0\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},");
+    try msgs.appendSlice(std.testing.allocator, "{\"role\":\"tool\",\"tool_call_id\":\"call_0\",\"content\":\"" ++ content ++ "\"}]");
+
+    const before = try std.testing.allocator.dupe(u8, msgs.items);
+    defer std.testing.allocator.free(before);
+    var floor: usize = 0;
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    // soft_limit below the buffer so compaction runs; target past both,
+    // which the clamped target turns into the limit and the saturating
+    // subtraction into nothing to take out.
+    try compactMessagesAt(std.testing.io, std.testing.allocator, &msgs, scratch_state.allocator(), &floor, 1000, 100000);
+    try std.testing.expectEqualStrings(before, msgs.items);
 }
 
 // The second pass asks for results down to `min_marker_bytes`, and every marker

@@ -188,7 +188,7 @@ for agent in $agents; do
 		# reads a negative wall time as absent, so writing `-` here keeps
 		# the printed table and the row saying the same thing instead of
 		# printing a negative duration the row disowns.
-		wall=$(awk -v e="$end" -v s="$start" 'BEGIN { d = e - s; printf "%s", d < 0 ? "-" : sprintf("%.1f", d / 1000000000) }')
+		wall=$(awk -v e="$end" -v s="$start" 'BEGIN { if (e < s) { printf "%s", "-"; exit } d = e - s; r = d % 1000000000 + 50000000; printf "%d.%d", int(d / 1000000000) + int(r / 1000000000), int(r % 1000000000 / 100000000) }')
 
 		# `git add -A` first, because a bare `git diff` compares the worktree
 		# with the index and an untracked file is in neither, so a task whose
