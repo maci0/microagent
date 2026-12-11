@@ -345,6 +345,14 @@ def expect(condition: object, detail: object) -> None:
         raise AssertionError(detail)
 
 
+# Set when `check_setup_terminal` could not open a pseudo-terminal and so
+# exercised no terminal at all. The closing line reads it, so a run that
+# passed over a host with no terminal does not claim the terminal checks
+# passed -- it names the one case that decided nothing, as the skip itself
+# already does at the point it happens.
+TERMINAL_SKIPPED: list[bool] = []
+
+
 # The parts of a tool's outcome line and a run's summary line that come off a
 # clock: how long the call took and how long the run took. Measurements rather
 # than behavior, so the replay check holds them to a placeholder and compares
@@ -617,6 +625,7 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
                 f"no pseudo-terminal on this host ({err}): the setup terminal check is skipped (decides nothing here)",
                 file=sys.stderr,
             )
+            TERMINAL_SKIPPED.append(True)
             return
         try:
             # because: the explicitly supplied local binary is the program under test
@@ -1245,11 +1254,23 @@ class AcpClient:
             self.notifications.append(reply)
 
     def close(self) -> None:
-        """End of input is a clean exit: 0, no signal and no leak report."""
+        """End of input is a clean exit: 0, no signal and no leak report.
+
+        Whatever is still buffered on stdout at end of input is read out and
+        refused if it names an error or a second reply: the frames a `call`
+        already consumed are gone from `pending`, so a late frame -- an error
+        answered after the reply the case decided on, or a reply to a request
+        nobody matched -- would otherwise be closed over in silence and the
+        case passes on a wire that sent more than it was asked about. Frames
+        already in `notifications` are refused the same way by the cases that
+        assert on that list; this refuses the ones no case ever read.
+        """
         self.stdin.close()
         returncode = self.proc.wait(timeout=10)
         self.stdout.close()
         expect(returncode == 0, f"acp exited {returncode} at end of input")
+        leftover = bytes(self.pending).strip()
+        expect(not leftover, f"acp sent a frame no case read before exiting: {leftover!r}")
 
 
 def model_option(result: dict[str, Any]) -> dict[str, Any]:
@@ -2117,7 +2138,19 @@ if __name__ == "__main__":
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
-            if sys.argv[2:] == ["--retry-check"]:
+            if sys.argv[2:]:
+                # Only the documented modes may gate: an unknown mode (a typo'd
+                # `--retry-chek`) falling through to the full suite reads as
+                # the retry gate having run and passed, when it ran neither
+                # mode it named -- and a mode with extra arguments is the same
+                # wrong verdict in the other direction. Refuse it here, before
+                # any check decides anything.
+                if sys.argv[2:] != ["--retry-check"]:
+                    print(
+                        f"test_cli.py: unknown argument(s) {' '.join(sys.argv[2:])} (want no argument, or --retry-check)",
+                        file=sys.stderr,
+                    )
+                    raise SystemExit(2)
                 check_rate_limit(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
                 check_response_head_retry(binary, Path(temp))
                 check_request_write_retry(binary, Path(temp))
@@ -2158,7 +2191,14 @@ if __name__ == "__main__":
         finally:
             server.shutdown()
             thread.join()
-    print(
-        "CLI checks passed: REPL, ceilings, usage, sessions, tool outcomes, "
-        "input, deadlines, exit statuses and citations"
-    )
+    if TERMINAL_SKIPPED:
+        print(
+            "CLI checks passed except the setup terminal check, skipped for lack of a "
+            "pseudo-terminal on this host (decides nothing there): REPL, ceilings, usage, "
+            "sessions, tool outcomes, input, deadlines, exit statuses and citations"
+        )
+    else:
+        print(
+            "CLI checks passed: REPL, ceilings, usage, sessions, tool outcomes, "
+            "input, deadlines, exit statuses and citations"
+        )

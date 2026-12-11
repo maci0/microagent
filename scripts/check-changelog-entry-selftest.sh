@@ -203,13 +203,18 @@ fi
 # hear about: there the copy stays readable and the case is a no-op pass.
 # Named rather than silent, so a green run on such a host does not read as
 # case 10 exercised: it decided nothing here, and says so on the same
-# lines the pass is read from.
+# lines the pass is read from. The closing line carries the same naming, so
+# a pass line that says only "$cases gate runs passed" cannot be read as
+# ten cases decided when this one decided nothing -- the count alone was
+# that claim, in nine runs' worth of units.
 mkdir -p "$work/tree/src" "$work/tree/scripts"
 printf 'const x = 1;\n' >"$work/tree/src/main.zig"
 printf '# Changelog\n\n## [Unreleased]\n' >"$work/tree/CHANGELOG.md"
 cp "$gate" "$work/tree/scripts/check-changelog-entry.sh"
 chmod 000 "$work/tree" 2>/dev/null || true
+case10_skipped=0
 if [ -r "$work/tree/src/main.zig" ]; then
+	case10_skipped=1
 	echo "check-changelog-entry-selftest: case 10 is skipped on this host (chmod 000 leaves the copy readable, as it does for root): it decides nothing here" >&2
 	chmod 755 "$work/tree" "$work/tree/src" "$work/tree/scripts" 2>/dev/null || true
 	rm -rf "$work/tree" || fail "the scratch tree could not be removed after case 10"
@@ -220,8 +225,18 @@ else
 	if [ "$gate_status" -eq 0 ]; then
 		fail "a gate run over a tree it cannot read exited 0: $gate_out"
 	fi
+	# The refusal is the shell's, not the gate's: the copy root is 000, so
+	# `sh` cannot open the script at all and the gate never starts. Any
+	# nonzero refusal naming the unreadable path is the case deciding; a
+	# refusal naming nothing else is a run that stopped before asking.
+	printf '%s' "$gate_out" | grep -q 'Permission denied' ||
+		fail "a gate run over a tree it cannot read refused without naming the unreadable path: $gate_out"
 	rm -rf "$work/tree" || fail "the scratch tree could not be removed after case 10"
 fi
 test ! -e "$work/tree" || fail "the scratch tree survived its removal after case 10"
 
-echo "check-changelog-entry-selftest: $cases gate runs passed"
+if [ "$case10_skipped" -eq 1 ]; then
+	echo "check-changelog-entry-selftest: $cases gate runs passed, case 10 skipped on this host (decides nothing here)"
+else
+	echo "check-changelog-entry-selftest: $cases gate runs passed"
+fi
