@@ -97,12 +97,34 @@ test "$musl_shape" = "$adapter_shape" || {
 	exit 1
 }
 
+# The keys are the machine spellings the adapter folds, and amd64/arm64 are
+# the two of them (`uname -m` on Darwin and some Linux images, the spellings
+# the Makefile's MUSL_ARCH_amd64/MUSL_ARCH_arm64 and the Harbor README name):
+# a key renamed to the spelling it maps to (amd64 -> x86_64) left every value
+# published, so the loop below passed, while a host answering amd64 fell
+# through the adapter's .get fallback to a binary name make musl never writes.
+# Adding a machine spelling is a line here and in the adapter together; losing
+# one is refused here rather than discovered on that host.
 # Every alias the adapter resolves has to name an architecture the release
 # publishes a musl asset for, since that is the file `make musl` produces and
 # the one it uploads.
 sed -n 's/^_ARCH_ALIASES = {\(.*\)}$/\1/p' "$adapter" >"$work/aliases_line"
 tr ',' '\n' <"$work/aliases_line" >"$work/aliases_pairs"
 sed -n 's/^[[:space:]]*"[^"]*":[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' "$work/aliases_pairs" >"$work/aliases"
+sed -n 's/^[[:space:]]*"\([^"]*\)":[[:space:]]*"[^"]*"[[:space:]]*$/\1/p' "$work/aliases_pairs" >"$work/alias_keys"
+for key in amd64 arm64; do
+	case "
+$(cat "$work/alias_keys")
+" in
+	*"
+$key
+"*) ;;
+	*)
+		echo "the Harbor adapter does not fold '$key' onto a published architecture, so a host answering '$key' looks for a binary make musl never writes" >&2
+		exit 1
+		;;
+	esac
+done
 aliases="$(cat "$work/aliases")"
 test -n "$aliases" || {
 	echo "$adapter declares no architecture alias, so the name it resolves cannot be checked" >&2

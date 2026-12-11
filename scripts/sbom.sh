@@ -111,6 +111,38 @@ assets="$(printf '%s\n' $assets | sort)"
 first="$(printf '%s\n' "$assets" | head -n 1)"
 tag="${first#microagent-}"
 tag="${tag%%-*}"
+# The tag names the document and the version below, so it has to be the
+# spelling a release carries (vX.Y.Z, the check-release form) and the asset
+# has to carry something after it: an asset named microagent-vfoo-<target>, or
+# a bare microagent-v0.2.0 with no target or LICENSE after the tag, read as
+# tag vfoo / v0.2.0 here and wrote an inventory for a release no tag named --
+# version foo in the first case, a document describing a file that is no
+# published asset in the second. `make release-assets` writes only
+# microagent-<tag>-<target> and microagent-<tag>-LICENSE, and check-release
+# refuses a TAG that does not name build.zig.zon's version, so neither shape
+# is a release this tree publishes. Refuse them here rather than naming the
+# document after them, the way ZIG_VERSION above is refused a spelling no
+# scanner can read.
+case "$tag" in
+v*[!0-9.]* | v | *..* | *.)
+	echo "'$first' does not name a versioned asset (microagent-vX.Y.Z-<target>), so the inventory would be named for a release no tag carries" >&2
+	exit 1
+	;;
+esac
+case "$tag" in
+v[0-9]*)
+	;;
+*)
+	echo "'$first' does not name a versioned asset (microagent-vX.Y.Z-<target>), so the inventory would be named for a release no tag carries" >&2
+	exit 1
+	;;
+esac
+case "$first" in
+"microagent-$tag" | "microagent-$tag-")
+	echo "'$first' carries no asset after its tag, so there is no published file for the inventory to describe" >&2
+	exit 1
+	;;
+esac
 # One release, one tag: the document is named and versioned from the first
 # asset alone, so a dist/ holding two tags (a hand-run `make sbom` over last
 # release's leftovers beside this one's) wrote one release's document around

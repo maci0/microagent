@@ -38,6 +38,8 @@ def measured() -> None:
     if big <= small + 8 * 1024:
         raise AssertionError(f"a 32MiB child was measured like an empty one: big={big} small={small}")
     check_exec(big)
+    check_threaded(big)
+    check_descendant(big)
     check_failed_children()
     check_unreadable_hwm()
 
@@ -51,6 +53,56 @@ def check_exec(big: int) -> None:
     # stays in the same small band rather than the shell's-plus-interpreter's.
     if execed > big:
         raise AssertionError(f"exec /bin/true measured {execed} KiB, above a 32MiB allocation ({big})")
+
+
+def check_threaded(big: int) -> None:
+    # Threads share their group's VmHWM, so summing per thread charged one
+    # resident set once per thread: a 4-thread run read several times a
+    # single-threaded one's peak, worst exactly where work moved onto
+    # threads. The documented figure is one peak per thread group (the
+    # maximum over its threads' stops), so a threaded child allocating what
+    # `big` allocated in one thread stays in that band, not multiplied.
+    threaded = maxrss.peak_rss_kb(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import threading, time\n"
+                "blob = bytearray(32 * 1024 * 1024); blob[0] = 1; blob[-1] = 1\n"
+                "threads = [threading.Thread(target=time.sleep, args=(0.2,)) for _ in range(4)]\n"
+                "[t.start() for t in threads]; [t.join() for t in threads]; print(len(blob))"
+            ),
+        ]
+    )
+    if threaded <= 0 or threaded > big + 8 * 1024:
+        raise AssertionError(
+            f"a 4-thread child was measured above its single-thread peak: threaded={threaded} big={big}"
+        )
+
+
+def check_descendant(big: int) -> None:
+    # The figure sums one peak per thread group over the whole tree, so work
+    # handed to a child is charged: a root that spawns a 32 MiB child reads
+    # above the child's own peak by the root group's mark, and a sum that
+    # dropped descendants read as the small root alone, letting a candidate
+    # move its allocation into a child and pass an overhead gate on the
+    # wrapper's small number.
+    descendant = maxrss.peak_rss_kb(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import subprocess, sys\n"
+                "subprocess.run([sys.executable, '-c', "
+                "'blob = bytearray(32 * 1024 * 1024); blob[0] = 1; blob[-1] = 1; print(len(blob))'], check=True)\n"
+                "print('done')"
+            ),
+        ]
+    )
+    if descendant <= big:
+        raise AssertionError(
+            f"a child allocating 32MiB was not charged to its root: descendant={descendant} big={big}"
+        )
 
 
 def check() -> None:
