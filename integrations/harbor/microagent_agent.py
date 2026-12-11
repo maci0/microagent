@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 # x86_64 and aarch64 already; the two aliases are what Darwin and some Linux
 # images use for the same two.
 _ARCH_ALIASES = {"amd64": "x86_64", "arm64": "aarch64"}
-HOST_ARCH = _ARCH_ALIASES.get(platform.machine().lower(), platform.machine().lower())
+HOST_ARCH = _ARCH_ALIASES.get(_machine := platform.machine().lower(), _machine)
 BINARY_NAME = f"microagent-{HOST_ARCH}-linux-musl"
 REMOTE_PATH = "/usr/local/bin/microagent"
 # Bare images (ubuntu, distroless) ship no CA store, and microagent's TLS then

@@ -43,8 +43,9 @@ def _is_plain_duration_spelling(value: str) -> bool:
     body = value.removeprefix("-")
     whole, dot, fraction = body.partition(".")
     whole_digits = whole.lstrip("0") or "0"
-    oversized = len(whole_digits) > len(_MAX_EXACT_SPELLING) or (
-        len(whole_digits) == len(_MAX_EXACT_SPELLING) and whole_digits > _MAX_EXACT_SPELLING
+    whole_len = len(whole_digits)
+    oversized = whole_len > len(_MAX_EXACT_SPELLING) or (
+        whole_len == len(_MAX_EXACT_SPELLING) and whole_digits > _MAX_EXACT_SPELLING
     )
     # A whole part longer than 309 digits overflows a double whatever the
     # fraction holds, so the parse in `seconds` would only spell `inf` to
