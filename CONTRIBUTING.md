@@ -47,7 +47,9 @@ macOS ships Apple's 3.9 as `python3`, so the CLI check there stops on an import
 rather than on a test. `make python-floor` asks the interpreter that question and
 names the floor, read from `ruff.toml`'s `target-version`. `make preflight`
 reports missing tools and installation commands. It also notes missing `rg` and
-`ast-grep`: tests using them skip rather than fail, so install both to cover those paths.
+`ast-grep`: tests using them skip rather than fail, so install both to cover
+those paths. `make check` refuses a run without them (`make check-delegated-tools`),
+so a green gate always covered the search and ast delegation paths.
 
 Install the pinned Python tools with `make lintenv` (needs `uv`, at the
 version `make required-uv-version` names):
@@ -169,8 +171,10 @@ not a live provider account.
 The build and Makefile set `LC_ALL=C` and `TZ=UTC` for tests and their children.
 This also prevents unavailable host locales from adding shell warnings to stderr.
 Tests requiring `rg` or `ast-grep` return `error.SkipZigTest` when unavailable;
-a green run then does not cover those tools. A macOS-only session test is covered
-by the macOS runners.
+a green run then does not cover those tools, which is why `make test` counts
+each skip and its reason (`scripts/run-test.sh`) and `make check` refuses a
+run without both tools (`make check-delegated-tools`). A macOS-only session
+test is covered by the macOS runners.
 
 ### Locks and generated artifacts
 

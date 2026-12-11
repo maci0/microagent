@@ -78,6 +78,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- Test runs now count their skips out loud (`scripts/run-test.sh` repeats
+  each `skipped:` reason and prints the total on every `make test`,
+  `make test-sanitize` and `watch` run), and `make check` refuses a run
+  whose `rg` or `ast-grep` is absent (`make check-delegated-tools`, also a
+  CI step before the suite), so a green gate no longer passes over the
+  search and ast delegation tests that skipped for want of a tool. The
+  reproducibility check's dirty-tree probe now uses `--no-renames`, so a
+  renamed build input is named rather than missed.
 - A `clispec` test built through the bare name instead of through the `chat`
   module it already imports, so `make` stopped at compile time until the
   test runner happened to reach it; release builds no longer fail on it.

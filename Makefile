@@ -28,7 +28,7 @@ export SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%at 2>/dev/null)
 
 .PHONY: test-cli
 
-.PHONY: default help preflight lintenv version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight lintenv version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets check-delegated-tools zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -252,6 +252,7 @@ help:
 	  'lint-lock             check each manifest pins exactly, and each lock carries those pins, a hash each, and nothing else' \
 	  'check-sbom            run the release inventory over stand-in assets and check what a scanner reads' \
 	  'check-targets         the published targets are the asset names update asks for, and the Harbor adapter names the same binary' \
+	  'check-delegated-tools refuse a gate run whose rg or ast-grep is absent, so its delegation tests cannot skip to a pass' \
 	  'zig-version           refuse a zig older than build.zig.zon requires, and name a newer one' \
 	  'zig-release-version  refuse a zig other than the one the release assets are built with' \
 	  'bench AGENTS=...      three coding tasks through each harness, on the ReleaseSmall (shipped) build' \
@@ -409,9 +410,9 @@ REFUSE_UNKNOWN_FILTER = if [ -n "$(FILTER)" ]; then \
 test:
 	@$(REFUSE_UNKNOWN_FILTER); \
 	if [ -n "$(FILTER)" ]; then \
-	  $(ZIG) build test -Dtest-filter="$(FILTER)" --summary all; \
+	  sh scripts/run-test.sh $(ZIG) build test -Dtest-filter="$(FILTER)" --summary all; \
 	else \
-	  $(MAKE) --no-print-directory python-floor && $(ZIG) build test --summary all && $(MAKE) test-cli; \
+	  $(MAKE) --no-print-directory python-floor && sh scripts/run-test.sh $(ZIG) build test --summary all && $(MAKE) test-cli; \
 	fi
 
 # The Python floor the bench scripts need, read out of ruff.toml rather than
@@ -448,13 +449,13 @@ test-cli: build python-floor
 # FILTER narrows it to the test being edited, as it does for `test`.
 watch:
 	@$(REFUSE_UNKNOWN_FILTER); \
-	$(ZIG) build test --watch $(if $(FILTER),-Dtest-filter="$(FILTER)") --summary all
+	sh scripts/run-test.sh $(ZIG) build test --watch $(if $(FILTER),-Dtest-filter="$(FILTER)") --summary all
 
 # The same tests in ReleaseSafe, including the copy module: optimizations and
 # Zig runtime safety checks together. The command keeps its original name;
 # C sanitization alone adds no coverage to a program with no C sources.
 test-sanitize:
-	$(ZIG) build test-sanitize --summary all
+	sh scripts/run-test.sh $(ZIG) build test-sanitize --summary all
 
 # Every list below is `TRACKED`: the files git has plus the ones it has never
 # been told about, minus everything .gitignore excludes. Both halves matter.
@@ -582,7 +583,7 @@ check-zig:
 # repeating the targets, so a linter added here reaches a push and a tag.
 # .github/dependabot.yml is the other thing to keep in step, since it decides
 # what opens a bump for these.
-lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets lint-shell lint-ci lint-python lint-yaml lint-toml lint-md check-refs
+lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets check-delegated-tools lint-shell lint-ci lint-python lint-yaml lint-toml lint-md check-refs
 
 # The gate's own checks live in scripts/, not in recipes here, so shellcheck
 # reads them: a recipe is shell nothing lints, and these are the code that
@@ -816,6 +817,7 @@ lint-shell:
 	  }; \
 	done; \
 	SHELLCHECK_OPTS='$(SHELLCHECK_OPTS)' sh scripts/lint-shell-stale-selftest.sh; \
+	SHELLCHECK_OPTS='$(SHELLCHECK_OPTS)' sh scripts/run-test-selftest.sh; \
 	SHELLCHECK_OPTS='$(SHELLCHECK_OPTS)' sh scripts/lint-shell-stale.sh $$files; \
 	$(TRACKED_NULL) '*.sh' | xargs -0 shellcheck $(SHELLCHECK_OPTS)
 
@@ -922,6 +924,7 @@ check:
 	  fi; \
 	}; \
 	run_timed preflight $(MAKE) preflight; \
+	run_timed check-delegated-tools $(MAKE) check-delegated-tools; \
 	run_timed zig-version $(MAKE) zig-version; \
 	run_timed python-floor $(MAKE) python-floor; \
 	run_timed check-unreleased $(MAKE) check-unreleased; \
@@ -1150,6 +1153,15 @@ check-man: build
 check-targets:
 	sh scripts/check-targets.sh src/update.zig $(HARBOR_DIR)/microagent_agent.py \
 	  '$(subst $(MUSL_ARCH),%s,$(notdir $(MUSL_BINARY)))' $(RELEASE_TARGETS)
+
+# The programs search and ast delegate to, absent which their tests skip to
+# a pass. The gate lives in scripts/ for the reason lint-versions names: a
+# recipe is shell nothing lints. `make check` runs it whole and ci.yml names
+# it before its test steps, so a runner image missing either tool fails
+# there rather than passing the suite without it; `make test` alone still
+# runs and counts its skips through scripts/run-test.sh.
+check-delegated-tools:
+	sh scripts/check-delegated-tools.sh
 
 # The shape of one changelog entry: the Keep a Changelog sections
 # CONTRIBUTING.md requires, one of each at most, in their order. SECTION names
@@ -1949,7 +1961,7 @@ check-reproducible: zig-release-version
 	    exit 1; \
 	  fi; \
 	  if [ "$$target" = "$(firstword $(RELEASE_TARGETS))" ]; then \
-	    dirty="$$(git diff --name-only HEAD --; git ls-files --others --exclude-standard -- $(BUILD_INPUT_PATHS))"; \
+	    dirty="$$(git diff --name-only --no-renames HEAD --; git ls-files --others --exclude-standard -- $(BUILD_INPUT_PATHS))"; \
 	    if [ -n "$$dirty" ]; then \
 	      echo "skipping the build-directory comparison: this working tree is not what git holds" >&2; \
 	      printf '%s\n' "$$dirty" >&2; \

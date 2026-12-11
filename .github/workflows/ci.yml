@@ -135,6 +135,15 @@ jobs:
       - name: the usage reference quotes this build's help
         run: make check-help
 
+      # `search` and `ast` delegate to rg and ast-grep through PATH, and the
+      # tests that drive them skip to a pass when the program is absent. A
+      # runner image missing either tool would therefore read green over
+      # tests that ran nothing. This step refuses that reading here, before
+      # the suite: `make test` alone still runs and counts its skips out
+      # loud through scripts/run-test.sh.
+      - name: the delegated search tools are on PATH
+        run: make check-delegated-tools
+
       # `make test`, not the `zig build test` it runs, for the reason the lint
       # job below calls `make lint`: the recipe is the one place the command is
       # written down, and it is the only place the build gets the LC_ALL and TZ
