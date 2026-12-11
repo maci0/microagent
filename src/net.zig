@@ -81,44 +81,49 @@ const unicode_spaces = [_][]const u8{
 /// buys is a key copied out of a page, and a directory whose name really ends
 /// in U+00A0 is the rarer of the two by far.
 pub fn trimEnvValue(value: []const u8) []const u8 {
-    var s = value;
     // Ends only: advance from the front and retreat from the back, checking
     // both sets at each end, but probe the Unicode set only at an end whose
     // byte is not ASCII: every entry there is multi-byte, so an ASCII end byte
     // matches none of them. The previous form rescanned the whole value with
     // `std.mem.trim` after every space removed: O(k * n) scans, 18 probes each.
-    while (s.len > 0) {
-        if (std.mem.indexOfScalar(u8, env_surrounding, s[0]) != null) {
-            s = s[1..];
+    // The interior is never rescanned: each end is walked inward once,
+    // front set and back set together, because one pass over either set
+    // alone lets the other hide behind it (`" \u{3000} "`). What remains
+    // between the two cursors is the trimmed value verbatim.
+    var lo: usize = 0;
+    var hi: usize = value.len;
+    while (lo < hi) {
+        if (std.mem.indexOfScalar(u8, env_surrounding, value[lo]) != null) {
+            lo += 1;
             continue;
         }
-        if (s.len > 1 and std.mem.indexOfScalar(u8, env_surrounding, s[s.len - 1]) != null) {
-            s = s[0 .. s.len - 1];
+        if (hi > lo + 1 and std.mem.indexOfScalar(u8, env_surrounding, value[hi - 1]) != null) {
+            hi -= 1;
             continue;
         }
         var advanced = false;
-        if (s[0] >= 0x80) {
+        if (value[lo] >= 0x80) {
             for (unicode_spaces) |space| {
-                if (std.mem.startsWith(u8, s, space)) {
-                    s = s[space.len..];
+                if (hi - lo >= space.len and std.mem.startsWith(u8, value[lo..hi], space)) {
+                    lo += space.len;
                     advanced = true;
                     break;
                 }
             }
         }
         if (advanced) continue;
-        if (s[s.len - 1] >= 0x80) {
+        if (value[hi - 1] >= 0x80) {
             for (unicode_spaces) |space| {
-                if (s.len >= space.len and std.mem.endsWith(u8, s, space)) {
-                    s = s[0 .. s.len - space.len];
+                if (hi - lo >= space.len and std.mem.endsWith(u8, value[lo..hi], space)) {
+                    hi -= space.len;
                     advanced = true;
                     break;
                 }
             }
         }
-        if (!advanced) return s;
+        if (!advanced) break;
     }
-    return s;
+    return value[lo..hi];
 }
 
 test "every variable is trimmed of the whitespace a copy carries, and only at its ends" {
@@ -228,17 +233,15 @@ pub const user_agent = "microagent/" ++ @import("build_options").version;
 /// caller did not ask for. A credential is the value that matters, and there
 /// are now three places a run reads one: the provider key, and a remote MCP
 /// server's `api_key_env` name and its value.
-const header_control_bytes = blk: {
-    var b: [0x21]u8 = undefined;
-    for (b[0..0x20], 0..) |*x, c| x.* = @intCast(c);
-    b[0x20] = 0x7f;
-    break :blk b;
-};
-
 /// Whether a value carries a byte that cannot go in a header: every C0
-/// control and DEL.
+/// control and DEL. The test is the range itself, one compare pair per
+/// byte, rather than a scan over a 33-byte table per byte: the set is
+/// contiguous, so the table's per-byte walk bought nothing.
 pub fn hasHeaderControlBytes(value: []const u8) bool {
-    return std.mem.indexOfAny(u8, value, &header_control_bytes) != null;
+    for (value) |b| {
+        if (b < 0x20 or b == 0x7f) return true;
+    }
+    return false;
 }
 
 test "every HTTP surface names the program rather than the toolchain" {

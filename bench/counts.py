@@ -29,6 +29,14 @@ def counted(value: str) -> int | None:
     # `isascii()`+`isdigit()` already spell plain ASCII digits (and exclude
     # empty), so no second per-char scan; the bound's spelling is a module
     # fact, computed once rather than per call.
+    # A spelling of at most 16 digits cannot reach `int()`'s conversion
+    # limit, so it is read and bound-checked as a number without the
+    # strip below: the strip is a second scan of every ordinary count to
+    # reach the bound the number itself reaches in one compare. Past 16
+    # the strip is what separates padding from length.
+    if len(value) <= 16:
+        count = int(value)
+        return count if count <= MAX_EXACT else None
     digits = value.lstrip("0") or "0"
     if len(digits) > 16 or (len(digits) == 16 and digits > _MAX_EXACT_SPELLING):
         return None
