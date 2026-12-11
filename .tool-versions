@@ -1,0 +1,10 @@
+# Pinned toolchain for local and mise/asdf builds. The release assets are
+# built with exactly this Zig (build.zig refuses any other for optimized
+# builds, and `make required-zig-version` reads it from build.zig.zon's
+# minimum_zig_version); the lint venv is built with this Python (the floor
+# in ruff.toml's target-version, enforced by `make python-floor`). Keep both
+# in step with those sources: `make lint-versions` checks the Makefile's
+# linter pins agree, and a mise/asdf run of this file is a second spelling
+# of the Zig and Python versions that must not drift from them.
+zig 0.17.1
+python 3.12

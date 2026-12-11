@@ -25,6 +25,11 @@ from pathlib import Path
 LC_BUILD_VERSION = 0x32
 LC_VERSION_MIN_MACOSX = 0x24
 PLATFORM_MACOS = 1
+# Position-independent executable. The Makefile's hardening note records
+# that the macOS assets are PIE regardless (Mach-O MH_PIE) while Linux is
+# linked fixed-address, a documented trade; nothing read the flag back, so
+# a link change dropping it shipped quietly. Read beside the floor stamp.
+MH_PIE = 0x200000
 
 
 class RefusedError(Exception):
@@ -170,6 +175,20 @@ def check(path: Path, floor: str) -> None:
     got = stamped_floor(path)
     if got != want:
         raise RefusedError(f"stamps macOS {_dotted(got)} as its minimum, not the {floor} floor it was built for")
+    # The floor is agreed; the PIE flag in the same 32-byte header is read
+    # back now so a non-PIE Mach-O is refused here, on the only check every
+    # macOS asset already passes through, rather than installed a second
+    # gate beside check-hardening (which reads ELF headers only).
+    try:
+        with path.open("rb") as handle:
+            header = handle.read(32)
+    except OSError as err:
+        raise RefusedError(f"cannot be read: {err}") from err
+    if len(header) < 32:
+        raise RefusedError("is truncated inside its Mach-O header")
+    flags = struct.unpack_from("<I", header, 24)[0]
+    if not flags & MH_PIE:
+        raise RefusedError("is not a position-independent executable (MH_PIE clear in its Mach-O flags)")
 
 
 def main(argv: list[str]) -> int:

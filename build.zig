@@ -321,9 +321,15 @@ fn fixedSpawnLibrary(b: *std.Build) std.Build.LazyPath {
     // std. Copying the whole lib dir beside them put 19,515 files (187 MB,
     // 133 MB of it `libc/` headers no target here reads) into every cold
     // cache; `include_extensions` keeps the 887 `.zig`/`zig.h` files.
+    // The macOS cross build opens two non-sources from the zig lib dir: the
+    // target reader parses `libc/darwin/SDKSettings.json` before linking,
+    // and the linker reads `libc/darwin/libSystem.tbd` for the libSystem
+    // symbols a Mach-O references, so filtering either out made every
+    // `-macos` target fail (first `FileNotFound`, then undefined symbols)
+    // off a copied lib while Linux built clean.
     _ = files.addCopyDirectory(b.graph.cwdRelativePath(lib_dir), "", .{
         .exclude_extensions = &.{"Threaded.zig"},
-        .include_extensions = &.{ ".zig", "zig.h" },
+        .include_extensions = &.{ ".zig", "zig.h", "SDKSettings.json", "libSystem.tbd" },
     });
     _ = files.add("std/Io/Threaded.zig", patched);
     return files.getDirectory();

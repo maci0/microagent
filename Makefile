@@ -264,7 +264,7 @@ help:
 	  'release-assets TAG=vX.Y.Z  the same, named as release.yml publishes them' \
 	  'release-targets       the published target triples, one per line' \
 	  'check-assets TAG=...  the assets in dist/ are the ones the tag will publish' \
-	  'check-hardening       the linked ELF assets carry RELRO and a non-executable stack' \
+	  'check-hardening       the linked ELF assets carry RELRO and a non-executable stack, and the Mach-O assets MH_PIE (via check-macos-floor)' \
 	  'check-asset-run [TARGET=...]  the published asset for this host, cross-built and started' \
 	  'check-binary [OPT=...]  the binary this tree builds, started (what check runs)' \
 	  'check-changelog [VERSION=...]  the changelog entry a tag would publish, its shape, and the 0.y policy on it' \
@@ -326,6 +326,7 @@ release-targets:
 
 build:
 	$(ZIG) build -Doptimize=$(OPT)
+	@if [ -n "$(SOURCE_DATE_EPOCH)" ] && [ -f "$(BIN)" ]; then python3 -c 'import os,sys; epoch=int(sys.argv[1]); os.utime(sys.argv[2], (epoch, epoch))' "$(SOURCE_DATE_EPOCH)" "$(BIN)" || exit 1; fi
 
 # The architecture the musl binary is built for, from the host's own. Harbor
 # runs the task container on the host's architecture, so an Apple silicon or
@@ -396,6 +397,7 @@ musl: zig-release-version
 	$(ZIG) build -Dtarget=$(MUSL_ARCH)-linux-musl -Doptimize=ReleaseSmall --prefix $(CROSS_PREFIX)/$(MUSL_ARCH)-linux-musl
 	cp $(CROSS_PREFIX)/$(MUSL_ARCH)-linux-musl/bin/microagent $(MUSL_BINARY).tmp
 	mv $(MUSL_BINARY).tmp $(MUSL_BINARY)
+	@if [ -n "$(SOURCE_DATE_EPOCH)" ]; then python3 -c 'import os,sys; epoch=int(sys.argv[1]); os.utime(sys.argv[2], (epoch, epoch))' "$(SOURCE_DATE_EPOCH)" "$(MUSL_BINARY)" || exit 1; fi
 
 # A filter that matches no declared test would report success without running one, so it is checked
 # against the test names first. Spelled once, because `test` and `watch` take the same filter and a
@@ -1054,7 +1056,7 @@ install: zig-release-version build
 	install -m644 LICENSE $(DESTDIR)$(LICENSEDIR)/LICENSE
 	@if [ -n "$(DESTDIR)" ]; then \
 	  test -n "$(SOURCE_DATE_EPOCH)" || { echo "a DESTDIR staging install stamps file mtimes from SOURCE_DATE_EPOCH, and this tree has no commit to default it from: set SOURCE_DATE_EPOCH" >&2; exit 1; }; \
-	  python3 -c 'import os,sys; epoch=int(sys.argv[1]); [os.utime(p, (epoch, epoch)) for p in sys.argv[2:]]' "$(SOURCE_DATE_EPOCH)" "$(DESTDIR)$(BINDIR)/microagent" "$(DESTDIR)$(MANDIR)/man1/microagent.1" "$(DESTDIR)$(LICENSEDIR)/LICENSE" || exit 1; \
+	  python3 -c 'import os,sys; epoch=int(sys.argv[1]); [os.utime(p, (epoch, epoch)) for p in sys.argv[2:]]' "$(SOURCE_DATE_EPOCH)" "$(DESTDIR)$(BINDIR)/microagent" "$(DESTDIR)$(MANDIR)/man1/microagent.1" "$(DESTDIR)$(LICENSEDIR)/LICENSE" "$(DESTDIR)$(LICENSEDIR)" "$(DESTDIR)$(MANDIR)/man1" "$(DESTDIR)$(BINDIR)" "$(DESTDIR)$(MANDIR)" "$(DESTDIR)$(LICENSEDIR)/.." "$(DESTDIR)$(MANDIR)/.." "$(DESTDIR)$(BINDIR)/.." || exit 1; \
 	fi
 
 # The man page and `--help` are two renderings of one interface, and the one
@@ -1584,7 +1586,8 @@ check-assets:
 # (GNU_RELRO covering .got, so the GOT is read-only after relocation) and a
 # non-executable stack (GNU_STACK without X). PIE is deliberately not asked:
 # build.zig links exe.pie = false on Linux for resident memory, documenting the
-# trade, and the macOS assets are PIE regardless (Mach-O MH_PIE). A stack canary
+# trade, and the macOS assets are PIE regardless (Mach-O MH_PIE, read back by
+# check-macos-floor.py in `check-assets` beside the floor stamp). A stack canary
 # is not asked either: enabling it is a build error without a libc. The check
 # reads the ELF program headers rather than trusting a toolchain default, so a
 # future link change that drops one fails `check-assets`, which runs this
@@ -1692,7 +1695,8 @@ release-assets: zig-release-version
 		install -m644 LICENSE "dist/$(ASSET_PREFIX)LICENSE"; \
 	fi
 	@test -n "$(SOURCE_DATE_EPOCH)" || { echo "release-assets stamps dist/ mtimes from SOURCE_DATE_EPOCH, and this tree has no commit to default it from: set SOURCE_DATE_EPOCH" >&2; exit 1; }
-	@python3 -c 'import glob,os,sys; epoch=int(sys.argv[1]); [os.utime(p, (epoch, epoch)) for p in glob.glob(sys.argv[2])]' "$(SOURCE_DATE_EPOCH)" "dist/$(ASSET_PREFIX)*"
+	@python3 -c 'import glob,os,sys; epoch=int(sys.argv[1]); [os.utime(p, (epoch, epoch)) for p in sorted(glob.glob(sys.argv[2]))]' "$(SOURCE_DATE_EPOCH)" "dist/$(ASSET_PREFIX)*"
+	@python3 -c 'import os,sys; epoch=int(sys.argv[1]); os.utime(sys.argv[2], (epoch, epoch))' "$(SOURCE_DATE_EPOCH)" dist
 
 # What the release ships, as an SPDX inventory: the assets with the digest of
 # each, and every third-party pin this tree declares with the manifest that
@@ -1751,9 +1755,17 @@ sbom:
 # sidecar is written to a `.tmp` and renamed, the way `musl` stages its binary:
 # a sidecar truncated by an interrupted run is a file `update` hashes the asset
 # against and fails on, and the leftovers of that run are skipped rather than
-# checksummed as if they were an asset.
+# checksummed as if they were an asset. Each sidecar's mtime is then stamped
+# from SOURCE_DATE_EPOCH, as `release-assets` stamps the assets and `sbom`
+# stamps the inventory: unstamped, a `dist/` whose binaries are a function of
+# the source still carries sidecars stamped with the minute they were written,
+# and a packager tarring `dist/` records that minute. The directory's own
+# mtime is stamped last, after every file beside it, for the same reason: a
+# rename into `dist/` moves the directory's mtime to now even when every file
+# in it is stamped.
 checksums:
 	@test -d dist || { echo "no dist/, run 'make release-assets TAG=v0.2.0' first" >&2; exit 2; }
+	@test -n "$(SOURCE_DATE_EPOCH)" || { echo "checksums stamps sidecar mtimes from SOURCE_DATE_EPOCH, and this tree has no commit to default it from: set SOURCE_DATE_EPOCH" >&2; exit 1; }
 	@cd dist && set -eu && \
 	sum=$$($(SHA256_CMD)); \
 	test -n "$$sum" || { \
@@ -1773,12 +1785,14 @@ checksums:
 		  exit 1; \
 		}; \
 		mv "$$asset.sha256.tmp" "$$asset.sha256"; \
+		python3 -c 'import os,sys; epoch=int(sys.argv[1]); os.utime(sys.argv[2], (epoch, epoch))' "$(SOURCE_DATE_EPOCH)" "$$asset.sha256" || exit 1; \
 		written=$$((written + 1)); \
 	done; \
 	test "$$written" -gt 0 || { \
 		echo "no tagged assets in dist/, so no sidecar was written: run 'make release-assets TAG=v0.2.0' first" >&2; \
 		exit 2; \
 	}; \
+	python3 -c 'import os,sys; epoch=int(sys.argv[1]); os.utime(sys.argv[2], (epoch, epoch))' "$(SOURCE_DATE_EPOCH)" . || exit 1; \
 	echo "wrote $$written sidecars in dist/"
 
 # The digest of one file, hex only, through the same SHA256_CMD `checksums`

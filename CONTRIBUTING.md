@@ -19,7 +19,11 @@ The root holds the build and version (`build.zig`, `build.zig.zon`),
 
 Use Zig 0.17.1 or newer, the minimum declared in [build.zig.zon](build.zig.zon), for
 Debug and test builds. Optimized builds (`make`, `zig build -Doptimize=...`) accept
-only that exact version: `build.zig` refuses any other.
+only that exact version: `build.zig` refuses any other. [.tool-versions](.tool-versions)
+pins that exact Zig and the Python 3.12 the lint venv is built with, for a
+mise/asdf-managed checkout; it records the same two versions rather than
+declaring new ones, and `build.zig.zon` and `ruff.toml` remain the sources
+they are read from.
 The Zig build needs no third-party package installation, service or copied config.
 `make zig-version` rejects older compilers and reports newer ones without rejecting them;
 that is a version check, not a guarantee of compatibility with future Zig releases.
