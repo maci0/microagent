@@ -21,7 +21,15 @@ run_limited() {
 # `run`. A harness measured through a command line it rejects is a wrong
 # number, not a slow one.
 #
-#   harness_argv AGENT -> the words that precede the prompt
+# An agent with no entry here is refused rather than guessed as `NAME -p`:
+# the callers read on their own line and treat a failure as `argv-error` /
+# "no known invocation", and a guess that every other CLI's author already
+# broke for three of them would run the one name nobody checked through a
+# line it may refuse, recording usage errors as a slow or failing harness.
+# Adding a harness is adding its line here, verified against that CLI.
+#
+#   harness_argv AGENT -> the words that precede the prompt, or no output
+#                         and a non-zero status for an agent not listed
 harness_argv() {
 	case "$1" in
 	microagent) printf '%s' "microagent --print" ;;
@@ -30,6 +38,11 @@ harness_argv() {
 	codex) printf '%s' "codex exec --skip-git-repo-check" ;;
 	crush) printf '%s' "crush run" ;;
 	opencode) printf '%s' "opencode run" ;;
-	*) printf '%s' "$1 -p" ;;
+	gemini) printf '%s' "gemini -p" ;;
+	cursor-agent) printf '%s' "cursor-agent -p" ;;
+	*)
+		printf '%s\n' "bench/portable.sh: no known invocation for agent '$1'" >&2
+		return 1
+		;;
 	esac
 }

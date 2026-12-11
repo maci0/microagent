@@ -35,9 +35,10 @@ except ImportError:
 # the extraction is to check the shell around it, and the replacement keeps one
 # `\`+newline per line the expression spanned so a folded expression does not
 # move the line a finding is reported on.
-# ponytail: the inner quote forms cover the two YAML scalar styles; an
+# ponytail: the inner quote forms cover both GitHub string styles, single-
+# quoted (with `''` doubling) and double-quoted (with `\"` escapes); an
 # expression holding a brace inside a string is not covered.
-GITHUB_EXPR = re.compile(r"\$\{\{(?:'[^']*'|[^'}])*\}\}")
+GITHUB_EXPR = re.compile(r"\$\{\{(?:'(?:[^']|'')*'|\"(?:\\.|[^\"\\])*\"|[^'\"])*?\}\}")
 
 
 def substitute_expressions(value: str) -> str:
