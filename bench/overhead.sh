@@ -103,7 +103,16 @@ for agent in $agents; do
 		mode_line=$(run_bounded 30 "$work" "$agent" --version 2>/dev/null || true)
 		case "$mode_line" in
 		*"(Debug)"*|*"ReleaseFast"*|*"ReleaseSafe"*)
+			# A warning that still measured and exited 0 let a Debug/ReleaseFast
+			# figure stand beside shipped ReleaseSmall rows as if it were one
+			# (section 3: base and candidate on different levels). Fail this
+			# row: no startup, peak or wall number from a non-shipped build
+			# is credited, and the named-run refusal below reports it.
 			printf '%s: %s built %s, not ReleaseSmall; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$agent" "$mode_line" >&2
+			printf '%-14s %10s %10s %10s %10s\n' "$agent" - - - -
+			failed=1
+			rm -rf "$work"
+			continue
 			;;
 		esac
 	fi

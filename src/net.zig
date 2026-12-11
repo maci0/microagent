@@ -3270,3 +3270,41 @@ test "the clock read for a Retry-After date is an i64 at both ends" {
     try std.testing.expectEqual(@as(?u64, 0), retryAfterMs(past, now));
     try std.testing.expectEqual(@as(?u64, max_retry_after_ms), retryAfterMs(future, now));
 }
+
+// `withDeadline` runs its operation on a worker task raced against the
+// clock. The threaded result must equal the inline result exactly (every
+// byte, and the same error), a timeout must report Timeout and still join
+// (nothing writes into the caller's buffer after return), and an operation
+// error must propagate unchanged rather than read as a timeout.
+const DeadlineProbe = struct {
+    fn fill(io: Io, out: []u8, byte: u8) !void {
+        _ = io;
+        for (out, 0..) |*cell, i| cell.* = byte +% @as(u8, @intCast(i % 251));
+    }
+    fn fail(io: Io, out: []u8) !void {
+        _ = io;
+        _ = out;
+        return error.TestUnexpectedResult;
+    }
+    fn sleepLong(io: Io, out: []u8) !void {
+        try Io.Timeout.sleep(durationMs(60_000), io);
+        out[0] = 'x';
+    }
+};
+
+test "a raced operation equals its inline result, and a timeout joins before returning" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var raced_buf: [64]u8 = @splat(0xAA);
+    var inline_buf: [64]u8 = @splat(0xAA);
+    try DeadlineProbe.fill(io, &inline_buf, 7);
+    try withDeadline(io, durationMs(10_000), DeadlineProbe.fill, .{ io, &raced_buf, @as(u8, 7) });
+    try std.testing.expectEqualSlices(u8, &inline_buf, &raced_buf);
+    var err_buf: [8]u8 = @splat(0xAA);
+    try std.testing.expectError(error.TestUnexpectedResult, withDeadline(io, durationMs(10_000), DeadlineProbe.fail, .{ io, &err_buf }));
+    try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA }, &err_buf);
+    var slow_buf: [8]u8 = @splat(0xBB);
+    try std.testing.expectError(error.Timeout, withDeadline(io, durationMs(1), DeadlineProbe.sleepLong, .{ io, &slow_buf }));
+    try std.testing.expectEqualSlices(u8, &.{ 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB }, &slow_buf);
+}

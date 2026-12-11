@@ -230,6 +230,23 @@ for agent in $agents; do
 		skipped=2
 		continue
 	fi
+	# A microagent built in another mode measures reviews in that mode: its
+	# --version names the mode, and a wall/tokens row without it reads as the
+	# shipped ReleaseSmall row's. overhead.sh warns and fails the row; here the
+	# same: refuse before the clone, record a null row, fail the run. Only
+	# microagent's line is read; another harness's version text is its own.
+	if [ "$harness" = microagent ]; then
+		mode_line=$("$harness" --version 2>/dev/null || true)
+		case "$mode_line" in
+		*"(Debug)"*|*"ReleaseFast"*|*"ReleaseSafe"*)
+			printf '%s: %s built %s, not ReleaseSmall; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$harness" "$mode_line" >&2
+			printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
+			any_failed=1
+			record_row "$agent" null null null null null null null || exit 2
+			continue
+			;;
+		esac
+	fi
 
 	# Agent specs can carry a model ("microagent:stealth/space-bunny-alpha"),
 	# which is not a legal directory name.
