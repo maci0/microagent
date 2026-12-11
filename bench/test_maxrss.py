@@ -79,6 +79,15 @@ def check_threaded(big: int) -> None:
         raise AssertionError(
             f"a 4-thread child was measured above its single-thread peak: threaded={threaded} big={big}"
         )
+    # The other direction: the threaded child allocates the same 32 MiB on
+    # its main thread before any worker starts, so a reading far below the
+    # single-thread peak measured some other process or line, not this
+    # child's group -- and a group figure that low would let a threaded
+    # candidate's real peak pass a gate beside a small invented number.
+    if threaded < big - 8 * 1024:
+        raise AssertionError(
+            f"a 4-thread child was measured below its single-thread peak: threaded={threaded} big={big}"
+        )
 
 
 def check_descendant(big: int) -> None:

@@ -22,6 +22,15 @@ set -eu
 
 test "${1:-}" != "" || { echo "usage: lint-md.sh <file.md> [file.md ...]" >&2; exit 1; }
 
+# A name that is not a regular file is refused with this script's own
+# message: awk and tail each die on it with a bare "cannot open" or
+# "read error" and no lint finding, so a renamed or deleted Markdown
+# file reads as a tool failure rather than a refusal, and a directory
+# named beside real files aborts the pass before the rest are checked.
+for file in "$@"; do
+  test -f "$file" || { echo "lint-md.sh: $file: not a regular file" >&2; exit 1; }
+done
+
 tmp="$(mktemp)"
 trap 'rm -f "$tmp"' EXIT
 

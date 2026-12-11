@@ -1855,6 +1855,15 @@ test "concurrent records on one session keep every turn exactly once" {
     var f = try StoreFixture.init(alloc);
     defer f.deinit();
     const io = f.io();
+    // The turn asserts below pass just as well if both writer jobs ran
+    // inline, one after the other, on this thread: nothing then contends
+    // for `write_mutex`, and the test would prove the one-thread code
+    // against itself. Skip on a one-CPU host, where no second thread
+    // exists to contend.
+    if ((std.Thread.getCpuCount() catch 1) < 2) {
+        std.debug.print("\nskipped: one CPU, so no concurrent writers to prove here\n", .{});
+        return error.SkipZigTest;
+    }
     var locked: chat.LockedArena = .{ .io = io, .inner = f.arena() };
     const arena = locked.allocator();
     const store = try storeRelative(arena, io, f.tmp);
@@ -1864,18 +1873,42 @@ test "concurrent records on one session keep every turn exactly once" {
     var session: ?Session = openAt(io, arena, &no_env, store, "test/model", pinned) orelse return error.TestUnexpectedResult;
     const expected_name = try arena.print("{d}.jsonl", .{@as(u128, @intCast(pinned))});
     const total: usize = 200;
+    // Each writer records itself in flight and holds until the second
+    // writer is also in flight (bounded, as the threaded tests in
+    // `clispec` hold theirs): without the hold, the first job can finish
+    // its whole loop before the second worker is spawned. The high-water
+    // mark is asserted below, so a pool that fell back to one thread at a
+    // time fails here rather than passing as concurrent proof.
+    var in_flight: std.atomic.Value(u32) = .init(0);
+    var max_in_flight: std.atomic.Value(u32) = .init(0);
     const Writers = struct {
-        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, count: usize) void {
+        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, count: usize, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
+            const now = active.fetchAdd(1, .acq_rel) + 1;
+            var seen = high.load(.acquire);
+            while (now > seen) {
+                if (high.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
+                    seen = prev;
+                    continue;
+                }
+                break;
+            }
+            var waited_ns: i64 = 0;
+            while (active.load(.acquire) < 2 and waited_ns < 250 * std.time.ns_per_ms) {
+                io_.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch break;
+                waited_ns += std.time.ns_per_ms;
+            }
             var result: chat.ChatResult = .{ .completion_tokens = 1 };
             var i: usize = 0;
             while (i < count) : (i += 1) writeRecord(io_, arena_, slot, 1, &result);
+            _ = active.fetchSub(1, .acq_rel);
         }
     };
     var tasks: std.Io.Group = .init;
     defer tasks.cancel(io);
-    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total / 2 });
-    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total - total / 2 });
+    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total / 2, &in_flight, &max_in_flight });
+    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total - total / 2, &in_flight, &max_in_flight });
     try tasks.await(io);
+    try std.testing.expect(max_in_flight.load(.acquire) >= 2);
     close(io, &session);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ store, expected_name }), alloc, .unlimited);
     defer alloc.free(bytes);
