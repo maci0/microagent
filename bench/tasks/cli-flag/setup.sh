@@ -15,9 +15,16 @@ PY
 cat > test_wc.py <<'PY'
 import subprocess
 
-out = subprocess.run(["python3", "wc.py"], input="a b a", capture_output=True, text=True)
-assert out.stdout.strip() == "3", out
-out = subprocess.run(["python3", "wc.py", "--unique"], input="a b a", capture_output=True, text=True)
-assert out.stdout.strip() == "2", out
+def run(args, text):
+    out = subprocess.run(["python3", "wc.py", *args], input=text, capture_output=True, text=True)
+    assert out.returncode == 0, out
+    return out.stdout.strip()
+
+assert run([], "a b a") == "3"
+assert run(["--unique"], "a b a") == "2"
+assert run(["--unique"], "a b c") == "3"
+assert run(["--unique"], "a a a") == "1"
+assert run([], "") == "0"
+assert run(["--unique"], "") == "0"
 print("ok")
 PY

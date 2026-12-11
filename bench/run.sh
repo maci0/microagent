@@ -170,12 +170,25 @@ for agent in $agents; do
 		# tree that passes the check the task never posed was recorded as
 		# a measured pass with a wall time and a token count. Written as
 		# an error row and skipped, exactly as a failed setup is, because
-		# the run measured a tree the task never defined.
+		# the run measured a tree the task never defined. An empty or
+		# whitespace-only prompt.txt is the same absence spelled so a
+		# `cat` that succeeds: the agent would run on nothing and the
+		# check would read a tree nobody was asked to change, so it is
+		# refused the same way rather than measured.
 		if ! prompt=$(cat "$task_dir/prompt.txt"); then
 			printf '%-10s %-14s %8s %10s %8s  %s\n' "$agent" "$task" - - - prompt-error
 			record_row "$agent" "$task" null null "n/a" "prompt-error" || exit 2
 			continue
 		fi
+		case "$prompt" in
+		*[![:space:]]*)
+			;;
+		*)
+			printf '%-10s %-14s %8s %10s %8s  %s\n' "$agent" "$task" - - - prompt-error
+			record_row "$agent" "$task" null null "n/a" "prompt-error" || exit 2
+			continue
+			;;
+		esac
 		# Exported rather than prefixed to the call: a `VAR=x func` prefix
 		# persists after the function in a POSIX shell.
 		PROMPT=$prompt
@@ -255,6 +268,19 @@ for agent in $agents; do
 		# tokens.
 		if [ "$tokens" = - ]; then tokens_json=null; else tokens_json=$tokens; fi
 
+		# A check the task does not define decides nothing, and `sh` over
+		# it must not be allowed to answer for the agent: a missing
+		# check.sh read as fail(check=2) charged to the harness, and an
+		# empty one -- and, on dash, a directory, which `sh` reads as an
+		# empty script exiting 0 -- read as a measured pass over a tree
+		# nobody checked. Refused as a check-error row before it runs,
+		# exactly as a missing prompt is, because the verdict would
+		# otherwise come from a file that is not there.
+		if [ ! -f "$task_dir/check.sh" ] || [ ! -s "$task_dir/check.sh" ]; then
+			printf '%-10s %-14s %8s %10s %8s  %s\n' "$agent" "$task" "$wall" "$tokens" "$lines" check-error
+			record_row "$agent" "$task" "$wall" "$tokens_json" "$lines" "check-error" || exit 2
+			continue
+		fi
 		# The row is about the check, so it reports the check's own exit code.
 		# The harness's rc answers a different question, and a row reading
 		# "fail(rc=0)" said a harness exited 0 having produced a tree that does

@@ -136,5 +136,29 @@ plant_mixed() {
 }
 expect "a live and a dead name on one directive" "$work/case.sh" plant_mixed
 
+# The same stale file first and the live file second. The gate runs over
+# every file it is handed, so a refusal decided by the last file alone
+# would accept this ordering while still refusing the cases above, and
+# would miss a stale directive in every file but the last of a real
+# tree. Planting in both orders is what makes "over every file" a
+# checked claim rather than the argument order the cases happen to use.
+expect_stale_first() {
+  rm -f "$work/case.sh"
+  plant_stale
+  if [ ! -s "$work/case.sh" ]; then
+    echo "a stale directive planted first: the planted case file was never written, so the refusal below would say nothing" >&2
+    exit 1
+  fi
+  run_stale "$work/case.sh" "$work/live.sh"
+  if [ "$refused" = yes ]; then
+    echo "a stale directive planted first: refused, as it should"
+  else
+    echo "a stale directive planted first: lint-shell-stale accepted a tree it should have refused" >&2
+    echo "  $work/case.sh carries the edit, and the gate did not notice it" >&2
+    bad=1
+  fi
+}
+expect_stale_first
+
 test "$bad" -eq 0
 echo "lint-shell-stale refuses every stale directive it is asked to refuse, and accepts the live ones"
