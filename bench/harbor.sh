@@ -345,6 +345,25 @@ run_tail() {
 	child_pid=$!
 	wait "$child_pid"
 	run_status=$?
+	# Rejoin after an interruption, as `run_bounded` does: a trapped signal
+	# interrupts `wait` and returns >128 at once, so taking that for the
+	# child's status, clearing `child_pid` and removing `job_log` would
+	# orphan the child (still writing to the now-deleted log) and lose its
+	# real status. Harbor's own traps exit through `stop_child`, which
+	# clears `child_pid` when it reaps the child; a trap that returns leaves
+	# it set, and the poll below waits for the child itself to finish --
+	# the shell reaps a finished child, so `kill -0` then fails -- before
+	# the one reap that takes its real status.
+	case "$run_status" in
+	129|130|131|132|133|134|135|136|137|138|139|140|141|142|143|144|145|146|147|148|149|150|151|152|153|154|155|156|157|158|159|160|161|162|163|164|165)
+		if [ -n "$child_pid" ]; then
+			while kill -0 "$child_pid" 2>/dev/null; do sleep 0.05; done
+			wait "$child_pid" 2>/dev/null
+			run_status=$?
+			[ "$run_status" -eq 127 ] && run_status=143
+		fi
+		;;
+	esac
 	child_pid=
 	tail -n "$line_count" "$job_log"
 	rm -f "$job_log"
