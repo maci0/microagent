@@ -65,6 +65,10 @@ fn isElisionMarker(text: []const u8) bool {
     const at = std.mem.indexOf(u8, rest, tail) orelse return false;
     if (at + tail.len != rest.len) return false;
     for (rest[0..at]) |c| if (!std.ascii.isDigit(c)) return false;
+    // A marker this file wrote formats the count with `{d}`, which never
+    // pads: a padded spelling in tool output is that output's own text,
+    // not an elision, and recognising it would skip the result forever.
+    if (at > 1 and rest[0] == '0') return false;
     return at > 0;
 }
 
@@ -600,6 +604,16 @@ test "the marker naming the largest length is recognised as already elided" {
     const widest = comptime std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)});
     const marker = "[earlier tool output elided: " ++ widest ++ " bytes]";
     try std.testing.expect(isElisionMarker(marker));
+}
+
+// A marker this file wrote spells its count with no leading zero: the
+// formatted `{d}` of a length never pads. A padded spelling in tool
+// output therefore names no elision this file made, and recognising it
+// as one would skip that result on every pass, however far past the
+// limit the conversation had grown.
+test "a padded marker spelling is not recognised as already elided" {
+    try std.testing.expect(!isElisionMarker("[earlier tool output elided: 0008192 bytes]"));
+    try std.testing.expect(isElisionMarker("[earlier tool output elided: 0 bytes]"));
 }
 
 // The digit-count shortcut for the marker's length has to agree with the

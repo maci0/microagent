@@ -511,6 +511,39 @@ test "a fractional usage count is absent, not truncated" {
     try std.testing.expectEqual(@as(u64, 5), quoted.prompt_tokens);
     try std.testing.expectEqual(@as(u64, 22), quoted.completion_tokens);
     try std.testing.expectEqual(@as(u64, 27), quoted.total_tokens);
+
+    // A leading-point quoted spelling is the same number bare: ".0" is
+    // the zero bare `0.0` folds as, not a fractional count refused beside
+    // it, and ".9" is refused exactly as bare `0.9` is.
+    var dotted: chat_mod.ChatResult = .{};
+    defer dotted.deinit(gpa);
+    var dcalls: std.ArrayList(chat_mod.ToolCall) = .empty;
+    defer chat_mod.deinitCalls(gpa, &dcalls);
+    var dout: std.ArrayList(u8) = .empty;
+    defer dout.deinit(gpa);
+    var d_unparsable: usize = 0;
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":\"22\",\"total_tokens\":\"33\"},\"choices\":[]}", &dotted, &dcalls, &dout, &d_unparsable);
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\".0\"},\"choices\":[]}", &dotted, &dcalls, &dout, &d_unparsable);
+    try std.testing.expectEqual(@as(usize, 0), dotted.prompt_tokens);
+    try std.testing.expectEqual(@as(usize, 0), d_unparsable);
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\".9\"},\"choices\":[]}", &dotted, &dcalls, &dout, &d_unparsable);
+    try std.testing.expectEqual(@as(usize, 0), dotted.prompt_tokens);
+    try std.testing.expectEqual(@as(usize, 1), d_unparsable);
+
+    // An integral quoted spelling past `u64` names no count the reader
+    // can hold, exactly as the bare integer arm refuses one past its
+    // ceiling: it is refused and counted once, not saturated to the
+    // ceiling a bare maximal float is saturated to.
+    var huge: chat_mod.ChatResult = .{};
+    defer huge.deinit(gpa);
+    var hcalls: std.ArrayList(chat_mod.ToolCall) = .empty;
+    defer chat_mod.deinitCalls(gpa, &hcalls);
+    var hout: std.ArrayList(u8) = .empty;
+    defer hout.deinit(gpa);
+    var h_unparsable: usize = 0;
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\"18446744073709551616.0\"},\"choices\":[]}", &huge, &hcalls, &hout, &h_unparsable);
+    try std.testing.expectEqual(@as(u64, 0), huge.prompt_tokens);
+    try std.testing.expectEqual(@as(usize, 1), h_unparsable);
 }
 
 /// Folds one frame's usage block into the run's counters. Cached prompt tokens
@@ -553,8 +586,13 @@ fn usageCount(v: ?std.json.Value, unparsable: *usize) ?u64 {
     // per absent counter to learn it.
     if (usageAbsent(v)) return null;
     if (v) |value| switch (value) {
-        .float => |f| if (!(f >= 0 and @floor(f) == f)) {
-            unparsable.* += 1;
+        // Finite as well as integral and non-negative: `@floor(inf) ==
+        // inf` holds, so the integral test alone passes Infinity on to
+        // the saturating reader, where it folds as a count at the `u64`
+        // ceiling for a frame that carried none. NaN already fails the
+        // `f >= 0` test; infinity needs the finiteness test.
+        .float => |f| if (!(f >= 0 and std.math.isFinite(f) and @floor(f) == f)) {
+            unparsable.* +|= 1;
             return null;
         },
         // The quoted spelling names no more a whole count than the value
@@ -567,11 +605,11 @@ fn usageCount(v: ?std.json.Value, unparsable: *usize) ?u64 {
             const trimmed = std.mem.trim(u8, s, " \t\r\n");
             if (quotedDecimal(trimmed)) |dec| {
                 if (!dec.integral) {
-                    unparsable.* += 1;
+                    unparsable.* +|= 1;
                     return null;
                 }
                 return std.fmt.parseInt(u64, dec.whole, 10) catch {
-                    unparsable.* += 1;
+                    unparsable.* +|= 1;
                     return null;
                 };
             }
@@ -582,25 +620,27 @@ fn usageCount(v: ?std.json.Value, unparsable: *usize) ?u64 {
 }
 
 /// A plain decimal spelling `digits.digits` (whole part may be empty):
-/// whether it is integral (fraction all zero, whole part present) and
-/// the whole-part digits. Anything else (sign, exponent, no point) is
-/// left to `maybeNum`/`countArg`.
+/// whether it is integral (fraction all zero) and the whole-part digits,
+/// with an empty whole part spelling zero, as bare `0.0` does. Anything
+/// else (sign, exponent, no point) is left to `maybeNum`/`countArg`.
 fn quotedDecimal(s: []const u8) ?struct { whole: []const u8, integral: bool } {
     const dot = std.mem.indexOfScalar(u8, s, '.') orelse return null;
     const whole = s[0..dot];
     const frac = s[dot + 1 ..];
     if (frac.len == 0) return null;
     for (whole) |c| if (!std.ascii.isDigit(c)) return null;
-    var integral: bool = whole.len != 0;
+    // An empty whole part is zero, not a missing part: ".0" is integral
+    // exactly as bare `0.0` is, and ".9" is fractional exactly as `0.9`.
+    var integral: bool = true;
     for (frac) |c| {
         if (!std.ascii.isDigit(c)) return null;
         if (c != '0') integral = false;
     }
-    // "-0.9" etc.: a leading '-' makes whole fail the digit scan or the
-    // empty-whole integral test above refuses a fractional spelling only
-    // when whole is empty; "-1.0" whole="-1" fails digit scan -> null ->
-    // maybeNum refuses as unparsable anyway, same outcome.
-    return .{ .whole = whole, .integral = integral };
+    // "-0.9" etc.: a leading '-' makes whole fail the digit scan, so a
+    // signed spelling returns null here; "-1.0" whole="-1" fails the
+    // digit scan -> null -> maybeNum refuses as unparsable anyway, same
+    // outcome.
+    return .{ .whole = if (whole.len == 0) "0" else whole, .integral = integral };
 }
 
 fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) void {
@@ -802,7 +842,10 @@ fn applyCallDelta(
     // answer. A fraction that is not finite-floored to an integer is not an
     // index a provider meant.
     const fractional = switch (index) {
-        .float => |f| !(f >= 0 and @floor(f) == f),
+        // Finite as well as integral: `@floor(inf) == inf` holds, so
+        // Infinity would otherwise pass as an integral index and saturate
+        // through the reader rather than naming no slot.
+        .float => |f| !(f >= 0 and std.math.isFinite(f) and @floor(f) == f),
         // Same rule for the quoted spelling: `"1.0"` is slot 1 as `1.0`
         // bare is, `"1.9"`/`"0.9"` name no slot (numIndex would refuse
         // them via parseInt anyway, integral `"1.0"` needs the whole part).
@@ -2080,6 +2123,19 @@ test "a tool call past the parallel-call ceiling is counted and reported" {
     result.over_cap_fragments = 0;
     try applyCallDelta(arena, .{ .string = "0.0" }, null, null, null, &result, &calls);
     try std.testing.expectEqual(@as(usize, 0), result.over_cap_fragments);
+    // A leading-point quoted spelling is the same number bare: ".0" is
+    // slot 0 as bare `0.0` is, ".9" names no slot as bare `0.9` does.
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .string = ".9" }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .string = ".0" }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 0), result.over_cap_fragments);
+    // Infinity is no integral index: `@floor(inf) == inf` holds, so the
+    // integral test alone would pass it on to the saturating reader.
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .float = std.math.inf(f64) }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
     // A missing index is slot zero, the single-call stream that omits it.
     result.over_cap_fragments = 0;
     try applyCallDelta(arena, .{ .null = {} }, null, null, null, &result, &calls);
