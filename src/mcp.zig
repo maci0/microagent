@@ -1519,6 +1519,25 @@ fn describeError(arena: std.mem.Allocator, value: std.json.Value) ![]const u8 {
     const message = chat.str(object.get("message")) orelse "no message";
     if (object.get("code")) |code| switch (code) {
         .integer => |n| return arena.print("{s} (code {d})", .{ chat.safeText(arena, message, max_mcp_description_bytes), n }),
+        // A code spelled as a float by a server whose JSON writer emits
+        // every number through an f64 (`-32602.0`) is still the integer it
+        // spells when it is integral and in i64 range; a fractional or
+        // out-of-range float would alias through the cast, so it adds no
+        // code. Digits past i64's range parse as `.number_string` and are
+        // printed as spelled, never through a float.
+        .float => |f| {
+            // `@floatFromInt(maxInt(i64))` rounds up to 2^63, so the upper
+            // bound is strict: 2^63 itself does not fit an i64.
+            if (f == @trunc(f) and f >= -9223372036854775808.0 and f < 9223372036854775808.0) {
+                return arena.print("{s} (code {d})", .{ chat.safeText(arena, message, max_mcp_description_bytes), @as(i64, @intFromFloat(f)) });
+            }
+        },
+        // Only a spelling an i64/u64 could carry is printed; a longer digit
+        // string from a hostile frame adds no code rather than a second
+        // unbounded text beside the capped message.
+        .number_string => |digits| {
+            if (digits.len <= 20) return arena.print("{s} (code {s})", .{ chat.safeText(arena, message, max_mcp_description_bytes), digits });
+        },
         else => {},
     };
     return chat.safeText(arena, message, max_mcp_description_bytes);
@@ -3887,6 +3906,18 @@ test "request ids are not reused at the u64 ceiling, and float ids never match" 
     try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(past_u64, std.math.maxInt(u64)));
     const negative_past_i64 = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":-9223372036854775809,\"result\":{}}", .{});
     try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(negative_past_i64, 9223372036854775808));
+}
+
+test "error codes spelled as floats or big digits are shown as spelled" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const as_float = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"code\":-32602.0,\"message\":\"bad args\"}", .{});
+    try std.testing.expectEqualStrings("bad args (code -32602)", try describeError(arena, as_float));
+    const big = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"code\":9223372036854775808,\"message\":\"big\"}", .{});
+    try std.testing.expectEqualStrings("big (code 9223372036854775808)", try describeError(arena, big));
+    const frac = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"code\":1.5,\"message\":\"frac\"}", .{});
+    try std.testing.expectEqualStrings("frac", try describeError(arena, frac));
 }
 
 // A handshake that fails after `initialize` was answered is the one path that
