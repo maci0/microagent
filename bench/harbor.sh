@@ -487,7 +487,19 @@ for harness in $harnesses; do
 		# is caught by the completed scan and a native one is caught
 		# here rather than credited to baseline. Another arch has no
 		# YMM/ZMM spelling to scan for, so the mode check stands alone.
-		host_arch=$(uname -m 2>/dev/null || echo x86_64)
+		host_arch=$(uname -m 2>/dev/null) || host_arch=
+		# An unnameable arch is not x86_64: defaulting to it would demand
+		# the x86_64 register scan (and the x86_64-musl binary path) on a
+		# host whose level was never named, reading a wider build as
+		# shipped or refusing a baseline one for a scan that cannot run.
+		# Without a named arch no shipped-level figure is recorded, so
+		# refuse here rather than guess the arch the verdict names.
+		case "$host_arch" in
+		'' | *[!A-Za-z0-9_.-]*)
+			printf '%s: host arch could not be read, so the shipped binary path and CPU level were not checked and no shipped-level figure is recorded\n' "$0" >&2
+			exit 2
+			;;
+		esac
 		case "$host_arch" in
 		amd64) host_arch=x86_64 ;;
 		arm64) host_arch=aarch64 ;;
@@ -549,10 +561,21 @@ for harness in $harnesses; do
 				# never scanned. `objdump` absent refuses outright
 				# below: no scan ran at all, for any binary.
 				scan_is_binary=0
-				magic=$(head -c 4 "$microagent_binary" 2>/dev/null | od -An -tx1 2>/dev/null || true)
+				# because: the pipeline status is od's, so a failed magic read cannot pass as no match
+				# shellcheck disable=SC2312
+				magic=$(head -c 4 "$microagent_binary" 2>/dev/null | od -An -tx1 2>/dev/null) || magic=
 				case "$magic" in
 				*'7f 45 4c 46' | *'cf fa ed fe'* | *'ce fa ed fe'* | *'ca fe ba be'* | *'be ba fe ca'*)
 					scan_is_binary=1
+					;;
+				'')
+					# An unreadable binary was never shown to be a text
+					# stand-in: forgiving its failed scan below would
+					# credit a real binary objdump could not read as
+					# baseline. Refuse here, naming the unread read,
+					# rather than let empty magic stand for script.
+					printf '%s: could not read %s to check whether it is a shipped binary, so its CPU level was not checked and no shipped-level figure is recorded; rebuild with make musl or zig build -Doptimize=ReleaseSmall -Dcpu=baseline\n' "$0" "$microagent_binary" >&2
+					exit 2
 					;;
 				esac
 				if ! command -v objdump >/dev/null 2>&1; then

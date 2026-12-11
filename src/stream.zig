@@ -35,7 +35,13 @@ pub fn truncatedNotice(
         "microagent: the completion stream from {s} ended without [DONE] after {d} byte(s) of " ++
             "content and {d} tool call(s); the turn is not complete",
         .{ url, content_len, calls_len },
-    ) catch "microagent: the completion stream ended without [DONE]; the turn is not complete";
+    ) catch |err| blk: {
+        // The fallback still names the truncation, but without its counts:
+        // say on stderr that the detailed notice was not written, so the
+        // short line cannot be read as the measured one.
+        std.debug.print("microagent: the truncated-stream notice with its byte and tool-call counts could not be written ({s}); the short notice below decides the turn is incomplete but carries no counts\n", .{@errorName(err)});
+        break :blk "microagent: the completion stream ended without [DONE]; the turn is not complete";
+    };
 }
 
 /// What the filter below took out of one response, so the caller can say which
@@ -58,16 +64,29 @@ pub fn droppedCallNotice(arena: std.mem.Allocator, url: []const u8, dropped: Dro
     const count = dropped.unusable();
     if (count == 0 and over_cap_fragments == 0) return null;
     const suffix = "they are not dispatched, and the model is asked again without them";
+    // The detailed notice above each short fallback names its counts; when
+    // the arena cannot write it, the fallback still decides the calls are
+    // not dispatched, but names that loss on stderr so the short line
+    // cannot be read as the measured one.
     if (count == 0) return arena.print("microagent: the completion stream from {s} carried {d} tool-call fragment(s) past the {d}-call limit; " ++ suffix, .{
         url, over_cap_fragments, max_tool_calls,
-    }) catch "microagent: some tool calls were past the parallel-call limit; they are not dispatched";
+    }) catch |err| blk: {
+        std.debug.print("microagent: the over-cap tool-call notice with its fragment count could not be written ({s}); the short notice below decides those calls are not dispatched but carries no counts\n", .{@errorName(err)});
+        break :blk "microagent: some tool calls were past the parallel-call limit; they are not dispatched";
+    };
     const reasons = "microagent: {d} tool call(s) rejected (missing id: {d}, missing name: {d}, invalid arguments: {d}) from {s}";
     if (over_cap_fragments == 0) return arena.print(reasons ++ "; " ++ suffix, .{
         count, dropped.missing_id, dropped.missing_name, dropped.invalid_arguments, url,
-    }) catch "microagent: some tool calls could not be dispatched; the model is asked again without them";
+    }) catch |err| blk: {
+        std.debug.print("microagent: the rejected tool-call notice with its per-reason counts could not be written ({s}); the short notice below decides those calls are not dispatched but carries no counts\n", .{@errorName(err)});
+        break :blk "microagent: some tool calls could not be dispatched; the model is asked again without them";
+    };
     return arena.print(reasons ++ "; {d} additional tool-call fragment(s) were past the {d}-call limit; " ++ suffix, .{
         count, dropped.missing_id, dropped.missing_name, dropped.invalid_arguments, url, over_cap_fragments, max_tool_calls,
-    }) catch "microagent: some tool calls could not be dispatched; the model is asked again without them";
+    }) catch |err| blk: {
+        std.debug.print("microagent: the rejected tool-call notice with its per-reason counts could not be written ({s}); the short notice below decides those calls are not dispatched but carries no counts\n", .{@errorName(err)});
+        break :blk "microagent: some tool calls could not be dispatched; the model is asked again without them";
+    };
 }
 
 /// Skip slots that exist only because a provider used a later index. Reject
