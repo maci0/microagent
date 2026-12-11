@@ -752,8 +752,10 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     // walk, and nothing after it is deletable.
     std.mem.sort(Found, found.items, {}, struct {
         fn lessThan(_: void, a: Found, b: Found) bool {
-            if (a.key.olderThan(b.key)) return true;
-            if (b.key.olderThan(a.key)) return false;
+            // One comparison answers both directions: `olderThan` twice
+            // re-reads both keys on every equal-stamp pair the sort touches.
+            if (a.key.stamp != b.key.stamp) return a.key.stamp < b.key.stamp;
+            if (a.key.attempt != b.key.attempt) return a.key.attempt < b.key.attempt;
             return std.mem.order(u8, a.path, b.path) == .lt;
         }
     }.lessThan);

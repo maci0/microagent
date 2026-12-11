@@ -1182,11 +1182,26 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
     // an MCP description read from a scratch arena outlives that arena, and
     // returning the input slice aliased memory its owner had dropped.
     if (s.len <= max) {
+        // Clean means printable ASCII (`0x20..0x7f`): any byte below `0x20` or
+        // at or above `0x7f` fails it, which is exactly the word test below
+        // plus DEL. A word passes only when no byte is below space, none is
+        // high, and none is DEL, so bytes are checked a word at a time once
+        // the first proved printable, as in `writeJsonString`.
         var clean = true;
-        for (s) |c| {
+        var at: usize = 0;
+        while (at < s.len) {
+            const c = s[at];
             if (c < 0x20 or c >= 0x7f) {
                 clean = false;
                 break;
+            }
+            at += 1;
+            while (at + word_bytes <= s.len) {
+                const word = std.mem.readInt(u64, s[at..][0..word_bytes], .little);
+                const below_space = (word -% lane_ones * 0x20) & ~word;
+                const del = ((word ^ lane_ones * 0x7f) -% lane_ones) & ~word;
+                if (((below_space | word | del) & lane_highs) != 0) break;
+                at += word_bytes;
             }
         }
         if (clean) return arena.dupe(u8, s) catch return s;
@@ -1313,6 +1328,24 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     var i: usize = 0;
     while (i < s.len) {
         const c = s[i];
+        if (c >= 0x20 and c < 0x7f) {
+            // Ordinary answer text is long ASCII runs: step a word at a time
+            // while every byte is printable, the way `writeJsonString` does,
+            // instead of one branch chain per byte. `allLiteral` also refuses
+            // `"` and `\`, which are safe here, so its tests are spelled
+            // without them, and DEL is refused too: a word holding a quote,
+            // a backslash, or DEL is still safe for a quote but the byte loop
+            // below is what decides DEL, so the word test must refuse it.
+            i += 1;
+            while (i + word_bytes <= s.len) {
+                const word = std.mem.readInt(u64, s[i..][0..word_bytes], .little);
+                const below_space = (word -% lane_ones * 0x20) & ~word;
+                const del = ((word ^ lane_ones * 0x7f) -% lane_ones) & ~word;
+                if (((below_space | word | del) & lane_highs) != 0) break;
+                i += word_bytes;
+            }
+            continue;
+        }
         if (c == '\n' or c == '\t' or c == '\r') {
             i += 1;
             continue;
@@ -1320,10 +1353,6 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
         if (c < 0x20 or c == 0x7f) {
             needs = i;
             break;
-        }
-        if (c < 0x80) {
-            i += 1;
-            continue;
         }
         const decoded = utf8DecodeAt(s, i) orelse {
             needs = i;
