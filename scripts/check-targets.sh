@@ -67,7 +67,12 @@ if ! names="$(grep -h 'assetName(arena, "v' "$update_zig")"; then
 fi
 printf '%s\n' "$names" >"$work/names"
 sed -n 's/.*"microagent-v[0-9][0-9.]*-\([^"]*\)".*/\1/p' "$work/names" >"$work/asked_names"
-sort "$work/asked_names" >"$work/asked"
+# Deduped before the compare, as the published list is refused on a repeat
+# above: a test line asserting an asset twice (a second test block naming
+# the same four) asks for the same four names, and the compare below read
+# the repeats as extra asked-for targets nothing publishes, failing a tree
+# whose spellings agree.
+sort -u "$work/asked_names" >"$work/asked"
 test -s "$work/asked" || {
 	echo "the asset tests in $update_zig name no 'microagent-vX.Y.Z-<target>' asset, so there is nothing to compare" >&2
 	exit 1

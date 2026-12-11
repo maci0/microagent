@@ -76,6 +76,19 @@ import fcntl, json, os, sys, time
 path, row_text, *fields = sys.argv[1:]
 row = json.loads(row_text)
 run = row.get("run")
+# A row with no run (or no identity fields at all) has no dedup identity:
+# canon(None) matched any earlier run-less row on the same fields, so a
+# second distinct measurement was silently dropped as a repeat, and a
+# call naming no fields matched the first row of its run whatever it
+# measured. Both are refused before the file is touched, as an
+# unlockable file is below: no row recorded is a visible failure, a
+# silently skipped measurement is a sample count nobody can recompute.
+if not isinstance(row, dict) or "run" not in row or run is None or run == "" or not fields:
+    print(
+        "bench/rows.sh: this row names no run (or no identity fields), so it cannot be told from another measurement and is refused (exit 2)",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
 
 
 def canon(value):
