@@ -1249,21 +1249,33 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
 /// reported as such instead, because a tool result that is half an object reads
 /// to the model as the whole of one.
 ///
-/// Count without allocating, then write into a fixed buffer so the run keeps
-/// only the prefix even when the scratch value is much larger than the cap.
+/// Written into a fixed buffer of `cap` so the run keeps only the prefix even
+/// when the scratch value is much larger than the cap; the full length is
+/// counted only on the path that overflowed, where the note needs it.
 fn cappedJson(arena: std.mem.Allocator, value: std.json.Value, cap: usize) ![]const u8 {
-    var count: Io.Writer.Discarding = .init(&.{});
-    try std.json.Stringify.value(value, .{}, &count.writer);
-    const total: usize = @intCast(count.fullCount());
-    const buffer = try arena.alloc(u8, @min(total, cap));
+    // Serialized once, into the capped buffer, rather than counted by a
+    // discarding pass and written again into a second one: the count and
+    // the write walked the same tree twice over text the cap then cut, on
+    // every structured result and every non-object error. A fixed writer
+    // reports its overflow as the cut, so the total still has to be known
+    // only when the value did not fit, and then the discarding pass runs
+    // once over a value already known to be over the cap. When it fits --
+    // the ordinary structured result -- there is one walk, not two.
+    const buffer = try arena.alloc(u8, cap);
     var writer: Io.Writer = .fixed(buffer);
-    std.json.Stringify.value(value, .{}, &writer) catch |err| {
-        if (total <= cap) return err;
+    std.json.Stringify.value(value, .{}, &writer) catch |err| switch (err) {
+        // A fixed writer reports a full buffer as WriteFailed, which is the
+        // one error this function treats as the cut rather than a failure.
+        error.WriteFailed => {
+            var count: Io.Writer.Discarding = .init(&.{});
+            try std.json.Stringify.value(value, .{}, &count.writer);
+            const total: usize = @intCast(count.fullCount());
+            const text = writer.buffered();
+            const kept = chat.clamp(text, cap - chat.truncation_note_room);
+            return chat.truncationNote(arena, kept, cap, total);
+        },
     };
-    const text = writer.buffered();
-    if (total <= cap) return text;
-    const kept = chat.clamp(text, cap - chat.truncation_note_room);
-    return chat.truncationNote(arena, kept, cap, total);
+    return writer.buffered();
 }
 
 /// A JSON-RPC error value as a line: its message, with the code when there is
@@ -2379,10 +2391,18 @@ fn readTools(io: Io, scratch: std.mem.Allocator, server: *Server, timeout: Io.Ti
         const listed = try server.request(io, page, "tools/list", params.written(), timeout);
         if (listed != .object or (listed.object.get("tools") orelse return error.InvalidToolCatalog) != .array)
             return error.InvalidToolCatalog;
+        // The catalog allowance is a running total against one ceiling, so
+        // the per-page length is what the check needs and a discarding pass
+        // is the only way to get it without building the page's text: the
+        // frame that arrived is already bounded by the response allowance
+        // in `request`, and this pass is over the parsed tree the page was
+        // built from. It is counted once here and kept, rather than counted
+        // again by the caller.
         var count: Io.Writer.Discarding = .init(&.{});
         try std.json.Stringify.value(listed, .{}, &count.writer);
-        if (count.fullCount() > max_frame_bytes - used) return error.ToolCatalogTooLarge;
-        used += count.fullCount();
+        const page_bytes: u64 = count.fullCount();
+        if (page_bytes > max_frame_bytes - used) return error.ToolCatalogTooLarge;
+        used += @intCast(page_bytes);
         const tools = buildTools(io, server.run_arena, page, server, listed) orelse return error.InvalidToolCatalog;
         for (tools) |tool| {
             if ((try names.getOrPut(tool.name)).found_existing) continue;

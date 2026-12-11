@@ -61,10 +61,29 @@ unfixed=0
 # mid-run (this script writes citations, not sources), so the last file's
 # definition list and line count stay valid; asking about another file
 # rebuilds neither from scratch, only repoints at its cache file.
+# The lookup answer for the most recent (sym, defs_file) is kept likewise:
+# the threat model cites the same symbol many times, and each repeat forked
+# an awk over the definitions file to re-derive an answer already printed
+# in this run. The last answer covers the repeats this gate actually makes
+# -- a control and the prose around it naming one function in successive
+# rows. A different symbol or file re-asks; nothing is assumed beyond the
+# last ask. One awk over the cache, not a cat of it plus a second awk.
 defs_for=
 defs_file=
 lines_for=
 lines=
+got_for=
+got_file=
+got=
+
+lookup() {
+  if [ "$1" = "$got_for" ] && [ "$defs_file" = "$got_file" ]; then
+    return
+  fi
+  got_for="$1"
+  got_file="$defs_file"
+  got="$(awk -v s="$1" '$1 == s { print $2 }' "$defs_file")"
+}
 
 defs() {
   # Read once per file per run: the same source answers every citation that
@@ -134,19 +153,31 @@ for file in "$@"; do
     # because: the single quotes are the point, they carry the literal backtick
     # and bracket of the citation rather than a value from the environment
     # shellcheck disable=SC2016
-    if printf '%s' "$ref" | grep -q '`, `'; then
-      # The name as the prose wrote it, qualifier and all: that is the text a
-      # rewrite has to match, so it is kept whole here rather than dropped for
-      # the lookup.
-      written="$(printf '%s' "$ref" | sed 's/^`\([^`]*\)`, `.*/\1/')"
-      # The module qualifier is prose; the source defines the name after the dot.
-      sym="${written##*.}"
-      loc="$(printf '%s' "$ref" | sed 's/^.*`, `\([^`]*\)`$/\1/')"
-    else
-      written=""
-      sym=""
-      loc="$(printf '%s' "$ref" | sed 's/^.*`\([^`]*\)`$/\1/')"
-    fi
+    # The pair is read with shell pattern stripping rather than a grep and
+    # two seds per citation: the refs file holds one citation per line, and
+    # 873 citations forked four helpers each to split text the reader above
+    # already matched. `written` is the text between the backticks before
+    # the comma, `loc` the path:span between the backticks after it, and a
+    # bare citation has no comma so it takes the else branch as before.
+    bt='`'
+    # because: the backticks are literal Markdown, not command substitution
+    # shellcheck disable=SC2016
+    case "$ref" in
+      *'`, `'* )
+        written="${ref#"$bt"}"
+        written="${written%%"$bt"*}"
+        # The module qualifier is prose; the source defines the name after the dot.
+        sym="${written##*.}"
+        loc="${ref##*"$bt", "$bt"}"
+        loc="${loc%"$bt"}"
+        ;;
+      *)
+        written=""
+        sym=""
+        loc="${ref#"$bt"}"
+        loc="${loc%"$bt"}"
+        ;;
+    esac
     path="${loc%%:*}"
     span="${loc#"$path":}"
     want="${span%%-*}"
@@ -159,7 +190,7 @@ for file in "$@"; do
 
     if [ -n "$sym" ]; then
       defs "$path"
-      got="$(awk -v s="$sym" '$1 == s { print $2 }' "$defs_file")"
+      lookup "$sym"
       if [ -z "$got" ]; then
         printf '%s: cites %s, which %s does not define\n' "$file" "$sym" "$path" >> "$tmp"
         unfixed=1
@@ -250,9 +281,15 @@ for file in "$@"; do
       lines_for="$path"
       lines="$(awk 'END { print NR }' "$path")"
     fi
-    # Numeric coercion also rejects enormous references without shell integer overflow.
-    if ! awk -v first="$want" -v last="${span##*-}" -v lines="$lines" \
-      'BEGIN { exit !((first + 0) >= 1 && (last + 0) >= (first + 0) && (last + 0) <= (lines + 0)) }'; then
+    # The bounds check is arithmetic the shell already has: `want` and the
+    # end of `span` are digits the reader above matched, so the only
+    # coercion left is the enormous-reference refusal, which a length
+    # comparison gives without shell integer overflow -- a line count is at
+    # most seven digits in this tree, and a span wider than that is past
+    # every file it could name. Forking an awk per bare or ranged citation
+    # to add three numbers the shell holds was pure fork cost.
+    end_span="${span##*-}"
+    if [ "${#want}" -gt 7 ] || [ "${#end_span}" -gt 7 ] || [ "$want" -lt 1 ] || [ "$end_span" -lt "$want" ] || [ "$end_span" -gt "$lines" ]; then
       printf '%s: cites %s:%s and the file has %s lines\n' "$file" "$path" "$span" "$lines" >> "$tmp"
       unfixed=1
       continue
