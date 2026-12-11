@@ -20,31 +20,7 @@ from __future__ import annotations
 import json
 import sys
 
-
-def counted(value: str) -> int | None:
-    """The count a shell field holds, or None when it holds no count.
-
-    `-` is a field the run had no number for: the review loop printed no
-    `Passed:` line, the log was truncated, or git's numstat failed. Writing 0
-    for any of them is a review that passed nothing, which is a result rather
-    than an absence of one.
-
-    A negative or fractional spelling is no count either, for the same
-    reason `bench/row.py` reads one that way: `wall_s` here is whole
-    seconds, so `12.5` reaching `int()` raised and cost the row, and `-5`
-    landing as a negative wall time would sit beside real durations in the
-    file readers compare. Absent is the reading that does neither.
-    """
-    if value in ("null", "-") or not value.isascii() or not value.isdigit():
-        return None
-    # Only the shell's own spelling is a count. `int()` also reads `+5`, a
-    # padded or grouped or non-ASCII spelling (` 5`, `1_0`, full-width
-    # digits) as a number, so a field that moved spellings upstream would
-    # land in the file as a measured count beside the counts the shells
-    # spelled in plain decimal digits.
-    if not value or any(c < "0" or c > "9" for c in value):
-        return None
-    return int(value)
+from counts import counted
 
 
 def main() -> None:

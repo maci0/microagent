@@ -38,6 +38,17 @@ pub fn repeat(comptime count: usize, comptime value: []const u8) *const [count *
     return &S.out;
 }
 
+/// Sorts `items` by a string field `key` names, ascending. `std.mem.sort`
+/// takes a comparator rather than a key, so each caller spelled the same
+/// four-line anonymous struct; this is that struct once.
+pub fn sortByKey(comptime T: type, comptime key: []const u8, items: []T) void {
+    std.mem.sort(T, items, {}, struct {
+        fn lessThan(_: void, a: T, b: T) bool {
+            return std.mem.lessThan(u8, @field(a, key), @field(b, key));
+        }
+    }.lessThan);
+}
+
 /// `args` grows in place as the provider streams the arguments in fragments.
 /// It is a buffer, not a string that is re-spelled per fragment: a large
 /// `write` arrives as thousands of deltas, and copying what has accumulated so

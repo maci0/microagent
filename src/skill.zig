@@ -328,11 +328,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             break;
         };
     }
-    std.mem.sort(listed_entry, entries.items, {}, struct {
-        fn lessThan(_: void, a: listed_entry, b: listed_entry) bool {
-            return std.mem.lessThan(u8, a.name, b.name);
-        }
-    }.lessThan);
+    chat.sortByKey(listed_entry, "name", entries.items);
     for (entries.items) |listed_entry_item| {
         const entry = listed_entry_item;
         if (found.items.len >= max_skills) {
@@ -494,11 +490,7 @@ fn readHead(
 /// Sorted by name, so the listing a provider sees is the same for the same
 /// directory contents: the iteration order the filesystem reports is not.
 fn sortByName(items: []Skill) void {
-    std.mem.sort(Skill, items, {}, struct {
-        fn lessThan(_: void, a: Skill, b: Skill) bool {
-            return std.mem.lessThan(u8, a.name, b.name);
-        }
-    }.lessThan);
+    chat.sortByKey(Skill, "name", items);
 }
 
 /// A skill's name: the frontmatter's, else the directory's, as long as it is a

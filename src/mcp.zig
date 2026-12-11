@@ -1538,12 +1538,6 @@ fn presetForServer(server: *const Server) ?Preset {
     return presetForHost(host);
 }
 
-/// `terseFor` for a connected server: only a remote one has a host to match.
-fn terseForServer(server: *const Server, tool: []const u8) ?Terse {
-    const preset = presetForServer(server) orelse return null;
-    return terseForPreset(preset, tool);
-}
-
 test "the compact preset tools are valid schemas for exactly the tools they name" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -2434,11 +2428,7 @@ fn readTools(io: Io, scratch: std.mem.Allocator, server: *Server, timeout: Io.Ti
             try found.append(server.run_arena, tool);
         }
         const next = listed.object.get("nextCursor") orelse {
-            std.mem.sort(Tool, found.items, {}, struct {
-                fn lessThan(_: void, a: Tool, b: Tool) bool {
-                    return std.mem.order(u8, a.exposed, b.exposed) == .lt;
-                }
-            }.lessThan);
+            chat.sortByKey(Tool, "exposed", found.items);
             return found.items;
         };
         const cursor = chat.str(next) orelse return error.InvalidToolCursor;

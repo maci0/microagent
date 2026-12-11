@@ -54,6 +54,8 @@ def check_row_counts() -> None:
         ("row.py", ("run", "agent", "task", "1.5", "12.5", "+1/-0", "ok"), ("tokens",)),
         ("review_row.py", ("run", "agent", "1", "0", "2", "-5", "10", "ok", "0"), ("wall_s",)),
         ("review_row.py", ("run", "agent", "1", "0", "2", "12.5", "10", "ok", "0"), ("wall_s",)),
+        ("row.py", ("run", "agent", "task", "1", "9007199254740993", "+1/-0", "ok"), ("tokens",)),
+        ("review_row.py", ("run", "agent", "1", "0", "2", "1", "9007199254740993", "ok", "0"), ("tokens",)),
     )
     for name, args, null_fields in cases:
         # because: this repository's own row scripts/builders, over synthetic counts/fields
@@ -1041,6 +1043,7 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
         "limit.py",
         "row.py",
         "review_row.py",
+        "counts.py",
     ):
         (bench / name).write_bytes((ROOT / "bench" / name).read_bytes())
     (task / "setup.sh").write_text("printf '%s\\n' fixture > answer.txt\n")

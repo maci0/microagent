@@ -18,39 +18,7 @@ import json
 import math
 import sys
 
-
-def counted(value: str) -> int | None:
-    """The count a shell field holds, or None when it holds no count.
-
-    `null` is what the shell passes for a field it never measured, and `-`
-    is the spelling `bench/run.sh` uses for a harness that reported no
-    tokens, normalized to `null` on the common path but able to reach here
-    when a substitution failed. Both read as absent rather than 0: writing
-    0 would be a harness charged for no tokens rather than a harness that
-    reported none.
-
-    A negative or fractional spelling is no count either: a token total is
-    a count of things, and a clock that read backwards or a field that
-    moved units upstream would otherwise land as `-5` tokens in the file
-    every reader averages, or raise out of `int()` and cost the whole row.
-    Absent, like the spellings above, is the reading that charge neither.
-
-    The spelling is plain ASCII digits, the only form the shell producer
-    emits: `int()` alone also reads `1_000`, a leading `+` or spaces, and
-    non-ASCII decimal digits, none of which a count field ever held, so
-    each reads as absent rather than as a number nobody reported. A count
-    past 2**53 - 1 is absent for the same reason at the other end: it is
-    the largest integer a JSON reader holding numbers as doubles (jq, awk,
-    a browser) spells back exactly, so `9007199254740993` tokens would
-    land in the file as that and be read back as `9007199254740992` -- a
-    count no instrument reported, beside real ones.
-    """
-    if value in ("null", "-"):
-        return None
-    if not (value.isascii() and value.isdecimal()):
-        return None
-    parsed = int(value)
-    return parsed if parsed <= 9007199254740991 else None
+from counts import counted
 
 
 def seconds(value: str) -> float | None:

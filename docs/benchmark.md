@@ -204,7 +204,7 @@ and affect the cacheable prefix.
 
 A remote server on one of the four preset hosts is offered the eight compact descriptions and
 schemas in `terse_tools` (`src/mcp.zig`): a keyless one straight from that table, a keyed one in
-place of what its `tools/list` reports for the same names (`terseForServer`). When each connects is
+place of what its `tools/list` reports for the same names. When each connects is
 in [Tool set](usage.md#tool-set). What they add to the body depends on configuration: each
 tool is offered under `mcp__<server>__<tool>`, so its entry's length depends on the server names the
 config gives them.

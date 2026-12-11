@@ -12663,6 +12663,22 @@ fn acpSessionParams(conn: *AcpConn, request: acp_mod.Request) ?AcpSessionParams 
     return .{ .params = params, .sid = sid };
 }
 
+/// The session a session method names, with its params, or null after
+/// answering `Invalid params` or the unknown-session error. Five methods
+/// open with that lookup and the same two answers, so it is read once here;
+/// `session/close` and `session/delete` keep `acpSessionParams` alone,
+/// because ending a session this connection never held is no error there.
+const AcpNamedSession = struct { params: std.json.Value, session: *AcpSession };
+
+fn acpNamedSession(conn: *AcpConn, request: acp_mod.Request) ?AcpNamedSession {
+    const named = acpSessionParams(conn, request) orelse return null;
+    const session = conn.sessions.get(named.sid) orelse {
+        acpUnknownSession(conn, request.id, named.sid);
+        return null;
+    };
+    return .{ .params = named.params, .session = session };
+}
+
 /// Frames read from stdin, handed to the protocol loop. A dedicated reader
 /// thread is what lets `session/cancel` arrive while a prompt is running: the
 /// main thread is inside the provider request, so it cannot be the one
@@ -13375,13 +13391,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                 }
             }
             if (replay_key) |rk| gpa.free(rk);
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             const prompt = acp_mod.parsePrompt(fa, params) catch |err| {
                 acpErrorFor(&conn, request, err);
                 continue;
@@ -13481,13 +13493,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/resume")) {
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             // A resume names the same working directory again; a different
             // one would make the history belong to a tree the tools no longer
             // see.
@@ -13506,13 +13514,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/load")) {
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             // As with `session/resume`, a load names the session's working
             // directory again; a different one would replay history from a
             // tree its tools no longer run in.
@@ -13535,13 +13539,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/set_config_option")) {
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             const config_id = acp_mod.stringField(params, "configId") catch {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
@@ -13584,13 +13584,9 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         }
 
         if (std.mem.eql(u8, request.method, "session/set_mode")) {
-            const named = acpSessionParams(&conn, request) orelse continue;
+            const named = acpNamedSession(&conn, request) orelse continue;
             const params = named.params;
-            const sid = named.sid;
-            const session = conn.sessions.get(sid) orelse {
-                acpUnknownSession(&conn, request.id, sid);
-                continue;
-            };
+            const session = named.session;
             const mode_value = acp_mod.stringField(params, "modeId") catch {
                 acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                 continue;
@@ -13626,11 +13622,7 @@ fn acpListSessions(arena: std.mem.Allocator, conn: *AcpConn, cwd: []const u8) ![
         if (cwd.len != 0 and !std.mem.eql(u8, session.cwd, cwd)) continue;
         try matching.append(arena, session);
     }
-    std.mem.sort(*AcpSession, matching.items, {}, struct {
-        fn lessThan(_: void, a: *AcpSession, b: *AcpSession) bool {
-            return std.mem.lessThan(u8, a.id, b.id);
-        }
-    }.lessThan);
+    chat_mod.sortByKey(*AcpSession, "id", matching.items);
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
     try w.writeAll("{\"sessions\":[");
@@ -13926,11 +13918,7 @@ fn sessionServers(arena: std.mem.Allocator, config: []const mcp_mod.Entry, clien
     }
     const config_kept = out.items.len;
     try out.appendSlice(arena, client);
-    std.mem.sort(mcp_mod.Entry, out.items[config_kept..], {}, struct {
-        fn lessThan(_: void, a: mcp_mod.Entry, b: mcp_mod.Entry) bool {
-            return std.mem.order(u8, a.name, b.name) == .lt;
-        }
-    }.lessThan);
+    chat_mod.sortByKey(mcp_mod.Entry, "name", out.items[config_kept..]);
     return out.items;
 }
 
