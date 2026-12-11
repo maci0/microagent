@@ -492,27 +492,37 @@ def write_atomic(path: Path, text: str, mode: int = 0o600, aborted: threading.Ev
 # itself locked; an entry is dropped when its last holder releases, so the
 # map does not grow with every path a long job ever wrote. Bounded by the
 # number of paths with a write in flight, never by history.
-_LOG_WRITE_LOCKS: dict[Path, list[threading.Lock]] = {}
+_LOG_WRITE_LOCKS: dict[Path, threading.Lock] = {}
+_LOG_WRITE_REFS: dict[Path, int] = {}
 _LOG_WRITE_LOCKS_GUARD = threading.Lock()
 
 
 @contextmanager
 def _log_write_gate(path: Path) -> Iterator[threading.Lock]:
     key = path.resolve() if path.is_absolute() else path
+    # One shared lock per path, claimed under the guard and held until the
+    # refcount drops to zero. A fresh lock per writer (the shape this
+    # replaced) excluded nobody: each writer acquired its own lock, so two
+    # same-path writers staged and renamed concurrently and a cancelled
+    # thread could land its stale text after the newer write. The refcount
+    # is taken before acquiring, so an entry is never deleted (and its lock
+    # never replaced) while a writer is queued on it.
     with _LOG_WRITE_LOCKS_GUARD:
-        slot = _LOG_WRITE_LOCKS.setdefault(key, [])
-        lock = threading.Lock()
-        slot.append(lock)
+        lock = _LOG_WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _LOG_WRITE_LOCKS[key] = lock
+            _LOG_WRITE_REFS[key] = 0
+        _LOG_WRITE_REFS[key] += 1
     lock.acquire()
-    # Registered before acquiring, so a later writer to this path queues
-    # behind this lock rather than renaming ahead of it.
     try:
         yield lock
     finally:
         lock.release()
         with _LOG_WRITE_LOCKS_GUARD:
-            slot.remove(lock)
-            if not slot:
+            _LOG_WRITE_REFS[key] -= 1
+            if _LOG_WRITE_REFS[key] == 0:
+                del _LOG_WRITE_REFS[key]
                 del _LOG_WRITE_LOCKS[key]
 
 
