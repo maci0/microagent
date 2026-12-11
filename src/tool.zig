@@ -650,7 +650,16 @@ fn fuzzCaptureResult(_: void, smith: *std.testing.Smith) !void {
         // A reason past the cap is written whole or cut by the caller in front
         // of it, and which of those it is belongs to `toolResult` rather than
         // here, so a reason is held to being present only while it fits.
-        if (r.len < chat.max_tool_output) try std.testing.expect(std.mem.indexOf(u8, result, r) != null);
+        if (r.len < chat.max_tool_output) {
+            try std.testing.expect(std.mem.indexOf(u8, result, r) != null);
+        } else {
+            // The oversized reason is written whole and the caller (`toolResult`)
+            // cuts it: pinning that here catches a reason silently dropped or
+            // truncated inside `captureResult`, which the cap check alone
+            // would pass (a dropped reason only makes the result shorter).
+            // It is the last line, so it is the suffix, whole.
+            try std.testing.expect(std.mem.endsWith(u8, result, r));
+        }
     }
 
     // What the child printed is what the result opens with. A note is written

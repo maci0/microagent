@@ -1387,10 +1387,15 @@ test "a store opened from the wall clock is stamped from the wall clock" {
     var split = std.mem.splitScalar(u8, line, '\n');
     const entry_line = split.next() orelse return error.TestUnexpectedResult;
     const parsed = std.json.parseFromSlice(std.json.Value, arena, entry_line, .{}) catch return error.TestUnexpectedResult;
-    // At or after the reading taken before the store was opened: the pinned
-    // path is the one that makes this exact, and this is the side that keeps
-    // saying otherwise.
-    try std.testing.expect(parsed.value.object.get("ts").?.integer >= before_ms);
+    // At or after the reading taken before the store was opened, and not
+    // after a reading taken now: the lower bound alone passes a `ts` of
+    // maxInt(i64) (a pinned/garbage stamp, or a far-future constant), which
+    // is exactly the sibling pinned-clock test would catch for its path.
+    // The upper bound is the test's own clock, so a loaded host still
+    // passes while a wrong-epoch stamp does not.
+    const ts = parsed.value.object.get("ts").?.integer;
+    try std.testing.expect(ts >= before_ms);
+    try std.testing.expect(ts <= recordStampMs(Io.Clock.real.now(io).nanoseconds));
 }
 
 /// The directory a store is named in, spelled the way a run is given one:

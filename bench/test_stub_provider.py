@@ -41,8 +41,15 @@ def hammer(port: int, requests: int) -> dict[int, int]:
     counts: dict[int, int] = {}
     counts_lock = threading.Lock()
     start = threading.Barrier(requests)
+    # Every successful answer is counted with its decoded shape: the docstring
+    # above and `stub_provider` promise N content deltas then a stop frame
+    # with usage, and a handler that returned 200 with an empty or garbled
+    # body would pass a refusal-only count while the client under profile
+    # measured a provider that never streamed anything.
+    malformed = 0
 
     def one() -> None:
+        nonlocal malformed
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
             data=BODY,
@@ -61,7 +68,18 @@ def hammer(port: int, requests: int) -> dict[int, int]:
                 # read from a request body or a header
                 with urllib.request.urlopen(req) as response:  # noqa: S310
                     status = response.status
-                    response.read()
+                    body = response.read()
+                shapes_ok = (
+                    body.count(b"data: ") == Handler.frames + 2  # word frames + stop + [DONE]
+                    and b"word0 " in body
+                    and f"word{Handler.frames - 1} ".encode() in body
+                    and b'"finish_reason": "stop"' in body
+                    and b"data: [DONE]" in body
+                    and b'"total_tokens": 12' in body  # frames(2) + prompt(10)
+                )
+                if not shapes_ok:
+                    with counts_lock:
+                        malformed += 1
                 break
             except urllib.error.HTTPError as err:
                 status = err.code
@@ -73,6 +91,7 @@ def hammer(port: int, requests: int) -> dict[int, int]:
             status = -1
         with counts_lock:
             counts[status] = counts.get(status, 0) + 1
+            counts["malformed"] = malformed
 
     threads = [threading.Thread(target=one) for _ in range(requests)]
     for thread in threads:
@@ -95,12 +114,20 @@ def main() -> int:
         server.server_close()
 
     refused = counts.get(503, 0)
+    ok = counts.get(200, 0)
+    malformed = counts.get("malformed", 0)
     # The flag promises 3; a lost update shows up as 1 or 2 under contention.
-    print(f"statuses: {dict(sorted(counts.items()))}")
+    print(f"statuses: {dict(sorted(counts.items(), key=lambda kv: str(kv[0])))}")
     if refused != 3:
         print(f"FAIL: {refused} refusals, expected exactly 3")
         return 1
-    print("ok: exactly the 3 owed failures were refused")
+    if ok != 21:
+        print(f"FAIL: {ok} successes, expected 21 (24 requests - 3 refusals)")
+        return 1
+    if malformed != 0:
+        print(f"FAIL: {malformed} successful answers with wrong stream shape")
+        return 1
+    print("ok: exactly the 3 owed failures were refused, 21 well-formed streams served")
     return 0
 
 

@@ -10,10 +10,25 @@ import maxrss
 
 
 def check() -> None:
-    if maxrss.peak_rss_kb(["/bin/true"]) <= 0:
+    # `> 0` alone passes a VmHWM read of the wrong line or a stale value
+    # (e.g. always 1, or the tracer's own interpreter): order a 32 MiB
+    # allocation against an empty run, which only the child's own HWM can do.
+    small = maxrss.peak_rss_kb(["/bin/true"])
+    if small <= 0:
         raise AssertionError("a successful child was not measured")
-    if maxrss.peak_rss_kb(["/bin/sh", "-c", "exec /bin/true"]) <= 0:
+    big = maxrss.peak_rss_kb(
+        [sys.executable, "-c", "blob = bytearray(32 * 1024 * 1024); blob[0] = 1; blob[-1] = 1; print(len(blob))"]
+    )
+    if big <= small + 8 * 1024:
+        raise AssertionError(f"a 32MiB child was measured like an empty one: big={big} small={small}")
+    execed = maxrss.peak_rss_kb(["/bin/sh", "-c", "exec /bin/true"])
+    if execed <= 0:
         raise AssertionError("an exec in the measured command was not measured")
+    # An exec under the tracer must not invent a second measurement: the
+    # exec'd true is the same tiny program as the direct one, so its peak
+    # stays in the same small band rather than the shell's-plus-interpreter's.
+    if execed > big:
+        raise AssertionError(f"exec /bin/true measured {execed} KiB, above a 32MiB allocation ({big})")
     for command in (
         ["/bin/false"],
         ["/bin/sh", "-c", "kill -TERM $$"],

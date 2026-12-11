@@ -770,6 +770,17 @@ def check_failed_turn_record(binary: Path, root: Path, url: str) -> None:
     # The same shape an answered turn carries, so a reader does not have to know
     # which of the two a line is before it can read it.
     expect(rows[0]["finish_reason"] == "" and rows[0]["served_model"] == "", rows)
+    # The rest of the failed-turn shape `session.zig` writes (see its own
+    # record test): every counter zero, not just the total a monitor sums,
+    # and the remaining string fields empty rather than absent. Checking
+    # only `total_tokens` passes a record that bills prompt tokens while
+    # reporting a zero total.
+    usage = rows[0]["usage"]
+    expect(
+        usage["prompt_tokens"] == 0 and usage["completion_tokens"] == 0 and usage["total_tokens"] == 0,
+        rows,
+    )
+    expect(rows[0]["fingerprint"] == "" and rows[0]["stream_error"] == "", rows)
     expect(isinstance(rows[0]["elapsed_ms"], int) and rows[0]["elapsed_ms"] >= 0, rows)
 
 
