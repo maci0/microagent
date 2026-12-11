@@ -631,10 +631,17 @@ pub const Server = struct {
             // and clamps to zero here, which is the expiry the check below
             // reads; only the overflow end saturates.
             const left_ns = @divTrunc(left.raw.nanoseconds, std.time.ns_per_ms);
-            const left_ms: u64 = if (left_ns < 0) 0 else std.math.cast(u64, left_ns) orelse std.math.maxInt(u64);
+            // Round a positive remainder up: truncating 999_999ns to 0ms
+            // would read a live deadline as expired and refuse to send at
+            // all. One extra millisecond at most is the race's own clock.
+            const left_ms: u64 = if (left_ns < 0) 0 else blk: {
+                const ms = std.math.cast(u64, left_ns) orelse std.math.maxInt(u64);
+                const has_sub_ms = @rem(left.raw.nanoseconds, std.time.ns_per_ms) != 0;
+                break :blk if (has_sub_ms) ms +| 1 else ms;
+            };
             timeout_ms = @min(timeout_ms, left_ms);
-            // A caller clock with under a millisecond left resolves to a whole
-            // zero, which `race` reads as an expiry. Nothing has been sent, so
+            // A caller clock already spent resolves to a whole zero, which
+            // `race` reads as an expiry. Nothing has been sent, so
             // the server has not gone quiet: answering `error.Timeout` here
             // keeps the caller's own deadline from marking a server that
             // answered every other call dead for the rest of the run.
@@ -5461,6 +5468,19 @@ test "a remote call under a far-future deadline is sent, not read as expired" {
         .clock = .awake,
     } };
     try std.testing.expectEqualStrings("pong", try Servers.call(io, arena, resolved, "{}", far_deadline));
+    try std.testing.expect(!resolved.server.dead);
+
+    // A deadline under a millisecond away is live, not spent: truncating
+    // its remainder to whole milliseconds read it as expired and refused
+    // to send, so `post` rounds the left count up instead. Proving the
+    // round-up from here would be a race (the fake may or may not beat a
+    // one-millisecond race), so what is pinned is the part `post`
+    // decides itself: a spent clock reads Timeout without marking the
+    // synchronous server gone quiet, which the round-up keeps.
+    _ = try Servers.call(io, arena, resolved, "{}", .{ .deadline = .{
+        .raw = .{ .nanoseconds = Io.Timestamp.now(io, .awake).nanoseconds - std.time.ns_per_s },
+        .clock = .awake,
+    } });
     try std.testing.expect(!resolved.server.dead);
 }
 

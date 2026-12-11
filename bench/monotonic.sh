@@ -45,7 +45,11 @@ monotonic_ns() {
 		# the fraction is below one second and its nanoseconds stay exact
 		# to the double's resolution of a sub-second value. Rounding the
 		# fraction half-up, rather than truncating it, keeps the split
-		# reading no farther from the double than the multiply was.
+		# reading no farther from the double than the multiply was. The two
+		# parts are printed apart and joined as digits, carry included:
+		# `$sec * 1000000000` in one multiply overflows a signed 64-bit IV
+		# past ~292 years of uptime and prints garbage there, while the
+		# split spelling stays exact in the decimal digits a shell reads.
 		#
 		# A perl that is installed but does not answer refuses here: falling
 		# through to /proc/uptime would let the second reading of a pair
@@ -55,7 +59,7 @@ monotonic_ns() {
 		# duration of neither clock. Refusing is the no-clock row the
 		# callers already write.
 		value=$(perl -MTime::HiRes -e \
-			'my $s = Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); my $sec = int($s); printf "%d\n", $sec * 1000000000 + int(($s - $sec) * 1000000000 + 0.5)' 2>/dev/null) || value=
+			'my $s = Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); my $sec = int($s); my $frac = int(($s - $sec) * 1000000000 + 0.5); if ($frac >= 1000000000) { $frac -= 1000000000; $sec += 1; } printf "%d%09d\n", $sec, $frac' 2>/dev/null) || value=
 		case "$value" in
 		'' | *[!0-9]*)
 			printf '%s\n' 'bench/monotonic.sh: perl is installed but its CLOCK_MONOTONIC reading failed, so no duration measured here can be trusted; refusing rather than subtracting a different clock' >&2
