@@ -83,10 +83,10 @@ const unicode_spaces = [_][]const u8{
 pub fn trimEnvValue(value: []const u8) []const u8 {
     var s = value;
     // Ends only: advance from the front and retreat from the back, checking
-    // both sets at each end. The previous form rescanned the whole value with
-    // `std.mem.trim` after every single Unicode space removed, so a value
-    // padded with k spaces cost O(k * n) in mem.trim scans (n = whole value)
-    // plus 18 startsWith/endsWith probes per space.
+    // both sets at each end, but probe the Unicode set only at an end whose
+    // byte is not ASCII: every entry there is multi-byte, so an ASCII end byte
+    // matches none of them. The previous form rescanned the whole value with
+    // `std.mem.trim` after every space removed: O(k * n) scans, 18 probes each.
     while (s.len > 0) {
         if (std.mem.indexOfScalar(u8, env_surrounding, s[0]) != null) {
             s = s[1..];
@@ -98,7 +98,7 @@ pub fn trimEnvValue(value: []const u8) []const u8 {
         }
         var advanced = false;
         for (unicode_spaces) |space| {
-            if (std.mem.startsWith(u8, s, space)) {
+            if (s[0] >= 0x80 and std.mem.startsWith(u8, s, space)) {
                 s = s[space.len..];
                 advanced = true;
                 break;
@@ -106,7 +106,7 @@ pub fn trimEnvValue(value: []const u8) []const u8 {
         }
         if (advanced) continue;
         for (unicode_spaces) |space| {
-            if (s.len >= space.len and std.mem.endsWith(u8, s, space)) {
+            if (s[s.len - 1] >= 0x80 and s.len >= space.len and std.mem.endsWith(u8, s, space)) {
                 s = s[0 .. s.len - space.len];
                 advanced = true;
                 break;
