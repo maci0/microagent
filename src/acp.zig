@@ -2315,7 +2315,10 @@ fn fuzzSplicedPromptParams(_: void, smith: *std.testing.Smith) !void {
 
     // Nothing accepted is dropped and nothing is invented: the flattening
     // carries at least the text and URIs it was given, and it is a flattening
-    // of the blocks rather than a copy of the params object.
+    // of the blocks rather than a copy of the params object. An accepted
+    // prompt with no blocks carries nothing, so the floor only binds when a
+    // block was actually checked above.
+    try std.testing.expect(blocks.len == 0 or given > 0 or prompt.text.len != 0);
     try std.testing.expect(prompt.text.len >= given);
     try std.testing.expect(prompt.text.len <= paramsTextBound(arena, params));
 

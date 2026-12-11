@@ -834,7 +834,9 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 3, result)
             waits = RETRY_WAITS_3.findall(result.stderr)
             expect([attempt for _, attempt in waits] == ["2", "3"], result.stderr)
-            expect(all(1000 <= int(wait) <= 1500 for wait, _ in waits), result.stderr)
+            # Length first: `all` over an empty `waits` is True, so a run that
+            # never logged a wait would pass the range check on zero units.
+            expect(len(waits) == 2 and all(1000 <= int(wait) <= 1500 for wait, _ in waits), result.stderr)
             expect("will not be sent again" in result.stderr, result)
 
             result = invoke(binary, root, url, ["--budget", "1", "skip unaffordable retry"], "")
@@ -849,8 +851,8 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             expect(result.returncode == 0 and len(Provider.seen) == 4, result)
             waits = RETRY_WAITS_4.findall(result.stderr)
             expect([attempt for _, attempt in waits] == ["2", "3", "4"], result.stderr)
-            expect(all(n <= int(wait) <= n + n // 2 for (wait, _), n in zip(waits, (20, 20, 40), strict=True)), result)
-            expect(all(req == Provider.seen[0] for req in Provider.seen), Provider.seen)
+            expect(len(waits) == 3 and all(n <= int(wait) <= n + n // 2 for (wait, _), n in zip(waits, (20, 20, 40), strict=True)), result)
+            expect(len(Provider.seen) == 4 and all(req == Provider.seen[0] for req in Provider.seen), Provider.seen)
 
             path.write_text("rate_limit_attempts = 3\nrate_limit_backoff_ms = 20\n")
             result = invoke(binary, root, url, ["share the retry cap"], "", **env)
@@ -1044,7 +1046,7 @@ def check_rate_limit(binary: Path, root: Path, url: str) -> None:
         Provider.seen.clear()
     Provider.rate_limited = 100
     result = invoke(binary, root, url, ["--budget", "6", "hello"], "")
-    expect(result.returncode != 0 and len(Provider.seen) in (1, 2), (result.stderr, len(Provider.seen)))
+    expect(result.returncode != 0 and 1 <= len(Provider.seen) <= 2, (result.stderr, len(Provider.seen)))
     expect("wait before another attempt would pass the run's budget" in result.stderr, result.stderr)
     # With no header the configured step sets the wait: fib(1) of 1 ms is 1 ms.
     path = root / "rate-limit.toml"
@@ -1092,7 +1094,9 @@ def check_opencode(binary: Path, root: Path, url: str) -> None:
             result = invoke(binary, root, url.removesuffix("/v1") + suffix, ["-m", "kimi-k2.6", "use a tool"], "")
             expect(result.returncode == 0 and len(Provider.seen) == 2, result.stderr)
             expect(Provider.paths == [suffix + "/chat/completions"] * 2, Provider.paths)
-            expect(all(body["model"] == "kimi-k2.6" and body["stream"] for body in Provider.seen), Provider.seen)
+            # The count above already bounds this `all`, but state it here too:
+            # the check must not pass on zero requests if that count above moves.
+            expect(len(Provider.seen) == 2 and all(body["model"] == "kimi-k2.6" and body["stream"] for body in Provider.seen), Provider.seen)
             assistant, tool = Provider.seen[-1]["messages"][-2:]
             expect(
                 assistant["reasoning_content"] == reasoning and assistant["tool_calls"][0]["id"] == "call", assistant
@@ -1214,7 +1218,7 @@ def check_provider_headers(binary: Path, root: Path, url: str) -> None:
     expect(sent.get("user-agent") == "opencode/2.4.1", sent)
     path.write_text('impersonate = "opencode"\nheaders = { X-Session-Affinity = "custom-affinity" }\n')
     result = invoke(binary, root, url, ["session affinity override"], "", MICROAGENT_CONFIG=str(path))
-    expect(result.returncode == 0 and Provider.post_headers[0].get("x-session-affinity") == "custom-affinity", result)
+    expect(result.returncode == 0 and len(Provider.post_headers) == 1 and Provider.post_headers[0].get("x-session-affinity") == "custom-affinity", result)
     path.write_text('headers = { Authorization = "Bearer stolen" }\n')
     result = invoke(binary, root, url, ["reserved header"], "", MICROAGENT_CONFIG=str(path))
     expect("headers" in result.stderr, result)
@@ -1387,7 +1391,7 @@ def check_long_context(binary: Path, root: Path, url: str) -> None:
     Provider.reset()
     Provider.context_rejections = 1
     result = invoke(binary, root, url, ["--max-tokens", "64", "keep this prompt"], "")
-    expect(result.returncode == 0 and [req["max_tokens"] for req in Provider.seen] == [64, 32], result.stderr)
+    expect(result.returncode == 0 and len(Provider.seen) == 2 and [req["max_tokens"] for req in Provider.seen] == [64, 32], result.stderr)
     expect(Provider.seen[0]["messages"] == Provider.seen[1]["messages"], "retry altered the input")
     Provider.context_rejections = 3
     result = invoke(binary, root, url, ["--max-tokens", "64", "keep this prompt"], "")
@@ -1434,7 +1438,7 @@ def check_claude_cache(binary: Path, root: Path, url: str) -> None:
         Provider.tool_call_args = json.dumps({"command": "exit 0"})
         result = invoke(binary, root, url, args, "")
         expect(result.returncode == 3 and len(Provider.seen) == len(notes) + 2, (result.stderr, Provider.seen))
-        expect(all(f"retrying without the {note}" in result.stderr for note in notes), result.stderr)
+        expect(len(notes) > 0 and all(f"retrying without the {note}" in result.stderr for note in notes), result.stderr)
         *_, resent, next_turn = Provider.seen
         for body in (resent, next_turn):
             system_cached = isinstance(body["messages"][0]["content"], list)
@@ -1461,16 +1465,16 @@ def check_acp_models(binary: Path, root: Path, url: str) -> None:
         session = new["sessionId"]
         prompt = [{"type": "text", "text": "which model"}]
         client.call("session/prompt", {"sessionId": session, "prompt": prompt})
-        expect(Provider.seen[0]["model"] == "b" and Provider.seen[0]["max_tokens"] == 8192, Provider.seen)
+        expect(len(Provider.seen) == 1 and Provider.seen[0]["model"] == "b" and Provider.seen[0]["max_tokens"] == 8192, Provider.seen)
         switched = client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "a"})
         expect(model_option(switched["result"])["currentValue"] == "a", switched)
         refused = client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "c"})
         expect(refused.get("error", {}).get("code") == -32602, refused)
         client.call("session/prompt", {"sessionId": session, "prompt": prompt})
-        expect(Provider.seen[1]["model"] == "a" and Provider.seen[1]["max_tokens"] == 65536, Provider.seen)
+        expect(len(Provider.seen) == 2 and Provider.seen[1]["model"] == "a" and Provider.seen[1]["max_tokens"] == 65536, Provider.seen)
         client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "b"})
         client.call("session/prompt", {"sessionId": session, "prompt": prompt})
-        expect(Provider.seen[2]["max_tokens"] == 8192, Provider.seen)
+        expect(len(Provider.seen) == 3 and Provider.seen[2]["max_tokens"] == 8192, Provider.seen)
     finally:
         client.close()
 
@@ -1518,8 +1522,8 @@ def check_acp_discover_models(binary: Path, root: Path, url: str) -> None:
         text = "example " * (64 * 1024)
         reply = client.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
         expect(reply["result"]["stopReason"] == "end_turn", reply)
-        expect(Provider.seen[-1]["max_completion_tokens"] == 321, "ACP ignored the selected model's output cap")
-        expect(Provider.seen[-1]["messages"][-1]["content"] == text, "ACP changed the prompt")
+        expect(len(Provider.seen) >= 1 and Provider.seen[-1]["max_completion_tokens"] == 321, "ACP ignored the selected model's output cap")
+        expect(len(Provider.seen) >= 1 and Provider.seen[-1]["messages"][-1]["content"] == text, "ACP changed the prompt")
     finally:
         client.close()
     expect(len(Provider.get_headers) == 1, Provider.get_headers)
@@ -1730,6 +1734,7 @@ def check_otel_export(binary: Path, root: Path, url: str, endpoint: str) -> None
     )
     Provider.tool_call_args = ""
     expect(result.returncode == 3 and "otel" not in result.stderr, result.stderr)
+    expect(len(Provider.seen) >= 1, Provider.seen)
     # Neither the export credential nor the caller's span reaches a tool.
     tool_output = Provider.seen[-1]["messages"][-1]["content"]
     expect("OTEL_EXPORTER_OTLP_ENDPOINT=" in tool_output, tool_output)

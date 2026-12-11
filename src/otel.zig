@@ -490,8 +490,12 @@ pub const Telemetry = struct {
         // neither clock reading a run can produce is no duration either
         // -- `observe` drops the non-finite result. A gap still past
         // f64's exact range converts non-finite and drops the same way.
+        // The same refusal in the integer domain for the merely huge: a
+        // gap past 2^53 ns rounds on conversion, so the histogram would
+        // book a duration no clock read, exactly as a token count past
+        // 2^53 below -- refuse it here, where the count is still exact.
         const gap_ns: i128 = @as(i128, ended) - @as(i128, started);
-        if (gap_ns < 0) {
+        if (gap_ns < 0 or gap_ns > 9007199254740992) {
             t.dropped += 1;
         } else {
             const seconds = @as(f64, @floatFromInt(gap_ns)) / std.time.ns_per_s;
@@ -995,7 +999,10 @@ test "a reported token count past 2^53 never reaches the histogram as its rounde
     // The duration point always lands; no token point may appear.
     var over: chat.ChatResult = .{ .prompt_tokens = 9007199254740993, .prompt_reported = true, .completion_tokens = std.math.maxInt(u64), .completion_reported = true };
     defer over.deinit(std.testing.allocator);
-    t.chatRequest(0, "model", uri, &over, null);
+    // Start at the real clock, not 0: a 0 start makes the duration gap a
+    // whole epoch of nanoseconds, which the integer-domain guard in
+    // `chatRequest` now drops -- and this case is about token counts.
+    t.chatRequest(Telemetry.now(t.io), "model", uri, &over, null);
     try std.testing.expectEqual(@as(usize, 1), t.points.items.len);
     try std.testing.expectEqual(Metric.duration, t.points.items[0].metric);
     // Both refusals are counted, like every other drop: an uncounted
@@ -1005,7 +1012,7 @@ test "a reported token count past 2^53 never reaches the histogram as its rounde
     // Exactly 2^53 is representable and kept.
     var exact: chat.ChatResult = .{ .prompt_tokens = 9007199254740992, .prompt_reported = true };
     defer exact.deinit(std.testing.allocator);
-    t.chatRequest(0, "model", uri, &exact, null);
+    t.chatRequest(Telemetry.now(t.io), "model", uri, &exact, null);
     var found = false;
     for (t.points.items) |p| {
         if (p.metric == .tokens and std.mem.eql(u8, p.token_type, "input")) {
@@ -1039,6 +1046,15 @@ test "a backwards clock step drops the duration instead of booking 0s" {
     t.chatRequest(far_future, "model", uri, &result, null);
     try std.testing.expectEqual(@as(usize, 0), t.points.items.len);
     try std.testing.expectEqual(@as(usize, 1), t.dropped);
+
+    // The forward twin: a stamp at the far past end makes a gap past
+    // f64's exact range whatever the host clock reads. Booking it would
+    // record a rounded duration no run took; dropping it counts the
+    // loss the same way, in the integer domain.
+    const far_past: i96 = -(@as(i96, 1) << 94);
+    t.chatRequest(far_past, "model", uri, &result, null);
+    try std.testing.expectEqual(@as(usize, 0), t.points.items.len);
+    try std.testing.expectEqual(@as(usize, 2), t.dropped);
 }
 
 test "writeSpan spells the trace id start spelled, for every span" {

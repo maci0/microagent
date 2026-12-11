@@ -95,6 +95,17 @@ python3 "$(dirname "$0")/lint-ci-shell-extract.py" "$tmp" "$prelude" "$((prelude
 # gate would pass on having checked nothing.
 test -s "$tmp/manifest" || { echo "no run: body was extracted, so the workflows carry no shell to check" >&2; exit 1; }
 
+# An extracted body holding only the prelude checked nothing either: an
+# empty `run:` still produced a manifest row and a file shellcheck read as
+# clean over the checker's own declarations. Refuse it by name, as a body
+# that never reached the work.
+for body_file in "$tmp"/*.sh; do
+  if ! awk -v skip="$((prelude_lines + 1))" 'NR > skip && NF { found = 1 } END { exit(found ? 0 : 1) }' "$body_file"; then
+    echo "$body_file: no run: body was extracted, so there is no shell to check" >&2
+    exit 1
+  fi
+done
+
 # The reason rule, over the extracted bodies rather than the scripts.
 awk -F'\t' '
   FNR == NR { where[$1] = $2; shift_of[$1] = $3; next }
