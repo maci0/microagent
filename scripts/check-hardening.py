@@ -116,8 +116,11 @@ def program_headers(path: Path) -> Iterator[tuple[int, int]]:
             unpack_entry = struct.Struct("<II").unpack_from
             while remaining:
                 take = min(remaining, per_block)
-                block = handle.read(take * phentsize)
-                if len(block) < take * phentsize:
+                # One product per block, for the read and the short-read
+                # check alike, rather than the same multiplication twice.
+                want = take * phentsize
+                block = handle.read(want)
+                if len(block) < want:
                     raise RefusedError("is truncated inside its program headers")
                 for at in range(0, len(block), phentsize):
                     yield unpack_entry(block, at)

@@ -1135,14 +1135,17 @@ def assert_checks_wired(ran: list[str]) -> None:
     # One Counter pass, not a rescan per distinct name: ran.count(name)
     # per distinct check is O(len(ran) * distinct).
     counts = collections.Counter(ran)
+    # The distinct names are the Counter's own keys: rebuilding the set
+    # at each comparison below rescanned the whole run three more times.
+    ran_set = set(counts)
     expect(
         all(count == 1 or name in repeated for name, count in counts.items()),
         f"a check ran more than once: ran={sorted(ran)}",
     )
-    expect(set(ran) <= defined, f"checks ran but are not defined: ran={sorted(set(ran) - defined)}")
+    expect(ran_set <= defined, f"checks ran but are not defined: ran={sorted(ran_set - defined)}")
     if sys.argv[1:] == ["--workflows"]:
         expect(
-            set(ran)
+            ran_set
             == {
                 "check_workflows",
                 "check_cache_key_inputs",
@@ -1152,6 +1155,7 @@ def assert_checks_wired(ran: list[str]) -> None:
                 "check_overhead_grep_failed",
                 "check_gauntlet_elapsed_rounding",
                 "check_overhead_no_answer",
+                "check_overhead_tokens_bound",
                 "check_overhead_vex_xmm",
                 "check_overhead_unknown_invocation",
                 "check_bench_mode_refused",
@@ -1164,8 +1168,8 @@ def assert_checks_wired(ran: list[str]) -> None:
         # only under `--workflows`: the full gate above never reaches them,
         # so they are the two defined-but-not-in-this-mode names, not drift.
         expect(
-            set(ran) == defined - {"check_workflows", "check_cache_key_inputs"},
-            f"checks defined but not wired (or wired but gone): defined={sorted(defined)} ran={sorted(set(ran))}",
+            ran_set == defined - {"check_workflows", "check_cache_key_inputs"},
+            f"checks defined but not wired (or wired but gone): defined={sorted(defined)} ran={sorted(ran_set)}",
         )
 
 

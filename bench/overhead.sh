@@ -378,7 +378,14 @@ print(ms, end="")
 		case ${#peak} in
 		0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16)
 			peak_digits=$peak
-			while [ "${peak_digits#0}" != "$peak_digits" ] && [ -n "${peak_digits#0}" ]; do peak_digits=${peak_digits#0}; done
+			# One strip per zero, held in a variable: spelling the
+			# expansion in the test twice copied the remaining
+			# digits twice more per zero than the assignment did.
+			peak_next=${peak_digits#0}
+			while [ -n "$peak_next" ] && [ "$peak_next" != "$peak_digits" ]; do
+				peak_digits=$peak_next
+				peak_next=${peak_digits#0}
+			done
 			;;
 		*)
 			# because: the long spelling is one awk pass over the digits already in hand, not a cat of it into a second scan
@@ -487,11 +494,12 @@ print(ms, end="")
 	wall=$(echo "$end $start" | awk '
 function strip0(x) { sub(/^0+/, "", x); return x == "" ? "0" : x }
 function cmpstr(a, b,   na, nb) { a = a ""; b = b ""; na = length(a); nb = length(b); if (na != nb) return na < nb ? -1 : 1; return a < b ? -1 : (a > b ? 1 : 0) }
-function sub_digits(a, b,   i, borrow, da, db, r, out) {
+function sub_digits(a, b,   i, borrow, da, db, r, out, na, nb) {
 	out = ""; borrow = 0
-	for (i = 1; i <= length(a); i++) {
-		da = substr(a, length(a) - i + 1, 1) + 0
-		db = i <= length(b) ? substr(b, length(b) - i + 1, 1) + 0 : 0
+	na = length(a); nb = length(b)
+	for (i = 1; i <= na; i++) {
+		da = substr(a, na - i + 1, 1) + 0
+		db = i <= nb ? substr(b, nb - i + 1, 1) + 0 : 0
 		r = da - borrow - db
 		if (r < 0) { r += 10; borrow = 1 } else borrow = 0
 		out = r out
@@ -563,7 +571,11 @@ function add1(x,   i, d, c) {
 		lo = "abcdefghijklmnopqrstuvwxyz"
 		up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	}{
-		if (!found) {
+		# Cheap reject first: a line with no "pong" splits into one
+		# whole-line piece whose only neighbour is itself, so the
+		# split and its copy buy nothing there; index() reads the
+		# same bytes without building the array.
+		if (!found && index($0, "pong")) {
 			# Split once, in C, over every "pong" in the line: the
 			# pieces between occurrences are the neighbours the
 			# boundary check reads (piece k ends where occurrence
@@ -596,15 +608,22 @@ function add1(x,   i, d, c) {
 		# the value, last one winning as the loop this replaces
 		# left it. One C split pass replaces a match+substr copy
 		# of the line remainder per spelling on the line, which
-		# was quadratic on a long line carrying many of them.
-		nf = split($0, f, "\"")
+		# was quadratic on a long line carrying many of them. A
+		# line carrying no `"total_tokens"` spelling splits into
+		# quote-delimited pieces the loop below only ever compares
+		# against that one field, so index() rejects it whole
+		# before the copies of the split; every line it accepts runs
+		# the same split and loop as before.
 		# The digits must end the number: a `.` or `e` after them
 		# is a float or exponent spelling (`1.5`, `1e3`), whose
 		# integer part alone read here as a measured count of 1.
 		# counts.counted accepts only a plain integer spelling,
 		# so only an integer terminator (end, `,`, `}`, `]`, blank)
 		# lets the digits count.
-		for (i = 2; i < nf; i++) if (f[i] == "total_tokens" && match(f[i + 1], /^:[0-9]+/)) { nxt = substr(f[i + 1], RLENGTH + 1, 1); if (nxt == "" || nxt == "," || nxt == "}" || nxt == "]" || nxt == " " || nxt == "\t") v = substr(f[i + 1], 2, RLENGTH - 1) }
+		if (index($0, "\"total_tokens\"")) {
+			nf = split($0, f, "\"")
+			for (i = 2; i < nf; i++) if (f[i] == "total_tokens" && match(f[i + 1], /^:[0-9]+/)) { nxt = substr(f[i + 1], RLENGTH + 1, 1); if (nxt == "" || nxt == "," || nxt == "}" || nxt == "]" || nxt == " " || nxt == "\t") v = substr(f[i + 1], 2, RLENGTH - 1) }
+		}
 		if (v != "") { if (u) uv = v; av = v }
 	} END {
 		# The bound below is checked on the spelling, leading
