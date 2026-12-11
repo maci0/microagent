@@ -429,6 +429,51 @@ test "the declared and generic parses count usage the same way" {
     }
 }
 
+// A fractional float counter names no whole count: truncating it would bill
+// `5.9` as five and fold `0.9` as a real zero over an earlier frame, so both
+// parse paths refuse it (counted unparsable, earlier count standing) while an
+// integral float (`5.0`) keeps the reader's answer.
+test "a fractional usage count is absent, not truncated" {
+    const gpa = std.testing.allocator;
+    var state = std.heap.ArenaAllocator.init(gpa);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    for ([_][]const u8{
+        "{\"usage\":{\"prompt_tokens\":5.9,\"completion_tokens\":22,\"total_tokens\":100.9},\"choices\":[]}",
+        "{\"usage\":{\"prompt_tokens\":5.9,\"completion_tokens\":22,\"total_tokens\":100.9},\"choices\":\"none\"}",
+    }) |payload| {
+        var result: chat_mod.ChatResult = .{};
+        defer result.deinit(gpa);
+        var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
+        defer chat_mod.deinitCalls(gpa, &calls);
+        var out_buf: std.ArrayList(u8) = .empty;
+        defer out_buf.deinit(gpa);
+        var unparsable: usize = 0;
+        try applyFrame(arena, arena, payload, &result, &calls, &out_buf, &unparsable);
+        // Both fractional counters refused; the integral one stands and the
+        // summed total is the completion part alone.
+        try std.testing.expectEqual(@as(usize, 2), unparsable);
+        try std.testing.expectEqual(@as(u64, 0), result.prompt_tokens);
+        try std.testing.expectEqual(@as(u64, 22), result.completion_tokens);
+        try std.testing.expectEqual(@as(u64, 22), result.total_tokens);
+        try std.testing.expect(!result.total_from_provider);
+    }
+
+    // An integral float is a count, on either path.
+    var result: chat_mod.ChatResult = .{};
+    defer result.deinit(gpa);
+    var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
+    defer chat_mod.deinitCalls(gpa, &calls);
+    var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(gpa);
+    var unparsable: usize = 0;
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":5.0,\"completion_tokens\":22.0,\"total_tokens\":27.0},\"choices\":[]}", &result, &calls, &out_buf, &unparsable);
+    try std.testing.expectEqual(@as(usize, 0), unparsable);
+    try std.testing.expectEqual(@as(u64, 5), result.prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 27), result.total_tokens);
+}
+
 /// Folds one frame's usage block into the run's counters. Cached prompt tokens
 /// arrive in the three spellings providers actually send: the OpenAI and
 /// OpenRouter one, DeepSeek's native one, and Anthropic's.
@@ -453,16 +498,34 @@ fn usageAbsent(v: ?std.json.Value) bool {
     return value == .null;
 }
 
+/// A usage counter spelled as a fractional float names no whole count:
+/// `maybeNum` truncates it (`5.9` to 5, `0.9` to 0), so a total a frame
+/// spelled `100.9` would fold under a spend ceiling of 100 and a part
+/// spelled `0.9` would fold as a real zero over an earlier frame's count.
+/// Integral floats keep the reader's answer, as an integral index does in
+/// `applyCallDelta`; a fractional one is refused and counted unparsable
+/// below, leaving the count an earlier frame billed standing.
+fn usageCount(v: ?std.json.Value, unparsable: *usize) ?u64 {
+    if (v) |value| switch (value) {
+        .float => |f| if (!(f >= 0 and @floor(f) == f)) {
+            unparsable.* += 1;
+            return null;
+        },
+        else => {},
+    };
+    return chat_mod.maybeNum(v, unparsable);
+}
+
 fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) void {
-    if (chat_mod.maybeNum(u.prompt, unparsable)) |v| {
+    if (usageCount(u.prompt, unparsable)) |v| {
         result.prompt_tokens = v;
         result.prompt_reported = true;
     }
-    if (chat_mod.maybeNum(u.completion, unparsable)) |v| {
+    if (usageCount(u.completion, unparsable)) |v| {
         result.completion_tokens = v;
         result.completion_reported = true;
     }
-    if (chat_mod.maybeNum(u.total, unparsable)) |v| {
+    if (usageCount(u.total, unparsable)) |v| {
         // A zero is not a total the provider stands behind: it is the field
         // left where it started, and the sum below is what stands in for it.
         // A stream that spells a real total and closes with the counter at its
@@ -474,7 +537,7 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
             result.total_from_provider = true;
         }
     }
-    if (chat_mod.maybeNum(u.reasoning, unparsable)) |v| result.reasoning_tokens = v;
+    if (usageCount(u.reasoning, unparsable)) |v| result.reasoning_tokens = v;
     // With no cached spelling carrying a count, the only writes left below
     // are `cached_tokens` (from a spelling that is absent) and the summed
     // total (already settled once a provider total stands, per the guarded
@@ -515,16 +578,16 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
     // count. A spelling past that rank is not read at all, so an unparsable
     // spelling there does not count in `unparsable`: within one frame the
     // three names are one counter, and the ranked name is the one read.
-    if (chat_mod.maybeNum(u.cached, unparsable)) |v| {
+    if (usageCount(u.cached, unparsable)) |v| {
         if (v != 0) frame_cached = v;
     }
     if (frame_cached == null) {
-        if (chat_mod.maybeNum(u.cache_hit, unparsable)) |v| {
+        if (usageCount(u.cache_hit, unparsable)) |v| {
             if (v != 0) frame_cached = v;
         }
     }
     if (frame_cached == null) {
-        if (chat_mod.maybeNum(u.cache_read, unparsable)) |v| {
+        if (usageCount(u.cache_read, unparsable)) |v| {
             if (v != 0) frame_cached = v;
         }
     }
