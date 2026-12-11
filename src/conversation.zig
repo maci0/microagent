@@ -153,6 +153,7 @@ fn elideToolResults(
     threshold: usize,
     target: usize,
 ) !usize {
+    const widest_marker = comptime elision_marker.len - 3 + std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)}).len;
     var size: usize = 0;
     for (array.items) |*message| {
         if (size >= target) break;
@@ -185,7 +186,6 @@ fn elideToolResults(
         // every marker it could name, so it is replaced on length alone
         // and the division loop below runs only where it decides the
         // answer — the 38/39-byte boundary the tests pin.
-        const widest_marker = elision_marker.len - 3 + comptime std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)}).len;
         if (text.len > widest_marker) {
             const marker = try arena.print(elision_marker, .{text.len});
             size += text.len - marker.len;

@@ -486,7 +486,8 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
     // optional, and the declared shapes' JSON null inside one. A spelling
     // carrying a count (number, or a string that spells one) is not absent
     // and still folds below.
-    if (result.total_from_provider and usageAbsent(u.cached) and usageAbsent(u.cache_hit) and usageAbsent(u.cache_read)) {
+    const cached_absent = usageAbsent(u.cached) and usageAbsent(u.cache_hit) and usageAbsent(u.cache_read);
+    if (result.total_from_provider and cached_absent) {
         // No cached spelling to fold and no sum to recompute: the counters
         // above are the whole of this frame.
         return;
@@ -497,7 +498,7 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
     // exactly when no provider total stands, which is the case the
     // guard above did not return on. Fold that sum here and stop,
     // rather than ranking three reads that cannot answer.
-    if (usageAbsent(u.cached) and usageAbsent(u.cache_hit) and usageAbsent(u.cache_read)) {
+    if (cached_absent) {
         if (!result.total_from_provider)
             result.total_tokens = result.prompt_tokens +| result.completion_tokens;
         return;
