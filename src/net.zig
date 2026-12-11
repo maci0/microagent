@@ -805,12 +805,14 @@ pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const
     const target = try resolveSymlinkTarget(io, dir, path, &link_buf, &cur_buf, &next_buf);
     // Only the permission bits: the stat also carries the file type, and a
     // create mode is a permission set.
-    const permissions: Io.File.Permissions = if (dir.statFile(io, target, .{})) |stat|
-        .fromMode(stat.permissions.toMode() & permission_bits)
-    else |err| switch (err) {
-        error.FileNotFound => .default_file,
+    const before_stat = dir.statFile(io, target, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
         else => |e| return e,
     };
+    const permissions: Io.File.Permissions = if (before_stat) |stat|
+        .fromMode(stat.permissions.toMode() & permission_bits)
+    else
+        .default_file;
     var af = try dir.createFileAtomic(io, target, .{
         .replace = true,
         .make_path = true,
@@ -824,6 +826,31 @@ pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const
     // report and the model can act on, rather than a file that is half a
     // source file.
     try af.file.sync(io);
+    // Re-validate the destination immediately before the rename. The resolve
+    // and stat above ran before the write and sync, so a concurrent writer
+    // (another run, an editor, a build) landing in between would otherwise be
+    // silently clobbered, or a swapped symlink would redirect these bytes to
+    // a file this write never named. The rename itself is still the atomic
+    // publish; this check only narrows the window to the rename, it does not
+    // close it (closing it needs a no-replace rename plus a directory lock,
+    // which `createFileAtomic`/`replace` do not offer). Fail closed: abort
+    // rather than publish over a destination that changed under us.
+    {
+        var link2: [std.fs.max_path_bytes]u8 = undefined;
+        var cur2: [2 * std.fs.max_path_bytes]u8 = undefined;
+        var next2: [2 * std.fs.max_path_bytes]u8 = undefined;
+        const again = try resolveSymlinkTarget(io, dir, path, &link2, &cur2, &next2);
+        if (!std.mem.eql(u8, again, target)) return error.PathAlreadyExists;
+        const now_stat = dir.statFile(io, again, .{}) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => |e| return e,
+        };
+        if (before_stat) |before| {
+            const now = now_stat orelse return error.PathAlreadyExists;
+            if (now.inode != before.inode or now.mtime.nanoseconds != before.mtime.nanoseconds or now.size != before.size)
+                return error.PathAlreadyExists;
+        } else if (now_stat != null) return error.PathAlreadyExists;
+    }
     try af.replace(io);
     // The rename published the name; the name lives in the parent directory,
     // which the file sync above does not cover. Without this, a power loss

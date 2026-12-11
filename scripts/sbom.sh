@@ -83,7 +83,7 @@ for path in "$dist"/microagent-v*; do
 	# there, and a document that changes each time it is regenerated describes
 	# nothing.
 	case "$name" in
-	*.sha256 | *.tmp | *.spdx.json) continue ;;
+	*.sha256 | *.spdx.json | *.spdx.json.tmp.*) continue ;;
 	esac
 	test -f "$path" || continue
 	# A name outside this set is a path a JSON string would have to escape, and
@@ -325,7 +325,9 @@ out="$dist/microagent-$tag.spdx.json"
 # (or fails to stat) a name the winner already took, publishing the winner's
 # bytes under its own name or failing after writing them. mktemp beside the
 # destination keeps the rename on one filesystem, and the trap removes the
-# staging file on every exit path the rename did not consume.
+# staging file on every exit path the rename did not consume. The asset loop
+# above skips this shape, so a concurrent run (or one started over a killed
+# run's leftover) does not read the staging file as a published asset.
 staging="$(mktemp "$out.tmp.XXXXXX")"
 trap 'rm -f "$staging"' EXIT
 {
@@ -489,8 +491,8 @@ EOF
 # `make release-assets` stages an asset and `make checksums` stages a sidecar.
 # The block above can stop halfway: an asset whose digest cannot be read exits
 # from inside it, and a redirect into the final name leaves half a document
-# there. Both asset loops above already skip `*.spdx.json` and `*.tmp`, and
-# `make checksums` skips `*.tmp` as well, so a leftover is never sidecarred and
+# there. Both asset loops above already skip `*.spdx.json` and the staging
+# shape `*.spdx.json.tmp.*` below, and `make checksums` skips `*.tmp` as well
 # never hashed into the package, but nothing downstream can tell a truncated
 # document from a complete one: `check-checksums` reads every `dist/microagent-*`
 # back, hashes whatever is there and compares it with the sidecar written from
