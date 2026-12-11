@@ -6,7 +6,7 @@ def parse_duration(text):
     total = 0
     number = 0
     for ch in text:
-        if ch.isdigit():
+        if "0" <= ch <= "9":
             number = number * 10 + int(ch)
         elif ch == "h":
             total += number * 60
