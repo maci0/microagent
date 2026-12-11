@@ -60,9 +60,33 @@ trap 'rm -rf "$tmp"' EXIT
 # resolved by path, and a set flattened into one directory would check each file
 # as though it were the only one. Every directive in this tree is a whole line,
 # and one trailing a command the line still needs is not a directive at all.
+# Stripped in a single awk pass over every input rather than a `sed` fork (and
+# its `mkdir` fork) per file: the strip is the same whole-line delete either
+# way. The parent dirs the copies land in are made first, one `mkdir` per
+# distinct dirname (named by shell expansion, no `dirname` fork, and skipped
+# when already made), and a copy a file stripped to nothing still exists empty
+# afterwards, as the per-file `sed` left it.
+made=
 for file in "$@"; do
-  mkdir -p "$tmp/$(dirname "$file")"
-  sed '/^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/d' "$file" > "$tmp/$file"
+  dir=${file%/*}
+  case $dir in
+    "$file" | "") dir=. ;;
+  esac
+  case " $made " in
+    *" $dir "*) ;;
+    *)
+      [ "$dir" = . ] || mkdir -p "$tmp/$dir"
+      made="$made $dir"
+      ;;
+  esac
+done
+awk -v tmp="$tmp" '
+  !/^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/ {
+    print > (tmp "/" FILENAME)
+  }
+' "$@"
+for file in "$@"; do
+  [ -f "$tmp/$file" ] || : > "$tmp/$file"
 done
 
 # The checks the tree raises with nothing silenced. The status is dropped on
