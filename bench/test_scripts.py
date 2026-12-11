@@ -262,9 +262,8 @@ def check_gauntlet_verify_failed(directory: Path, env: dict[str, str]) -> None:
     fixture = directory / "verify-failed"
     bench = fixture / "bench"
     bench.mkdir(parents=True)
-    for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py"):
+    for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py", "gauntlet.sh"):
         (bench / name).write_bytes((ROOT / "bench" / name).read_bytes())
-    (bench / "gauntlet.sh").write_bytes((ROOT / "bench/gauntlet.sh").read_bytes())
     commit_fixture(fixture, "Git is required for the gauntlet verify fixture")
     commands = directory / "bin"
     executable(commands / "gauntlet", "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 1')\n")
@@ -370,32 +369,9 @@ def check_gauntlet_no_clock(directory: Path, env: dict[str, str]) -> None:
     fixture = directory / "no-clock"
     bench = fixture / "bench"
     bench.mkdir(parents=True)
-    for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py"):
+    for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py", "gauntlet.sh"):
         (bench / name).write_bytes((ROOT / "bench" / name).read_bytes())
-    (bench / "gauntlet.sh").write_bytes((ROOT / "bench/gauntlet.sh").read_bytes())
-    git = shutil.which("git")
-    expect(git is not None, "Git is required for the gauntlet no-clock fixture")
-    # because: initialize only this private temporary checkout for the real benchmark clone
-    subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
-    # because: stage the synthetic checkout, without touching this project's index
-    subprocess.run([git, "-C", str(fixture), "add", "-A"], check=True)  # noqa: S603
-    # because: record the fixture commit that gauntlet.sh checks out
-    # because: record the fixture commit that gauntlet.sh checks out
-    subprocess.run(  # noqa: S603
-        [
-            git,
-            "-C",
-            str(fixture),
-            "-c",
-            "user.email=fixture@example.test",
-            "-c",
-            "user.name=fixture",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        check=True,
-    )
+    commit_fixture(fixture, "Git is required for the gauntlet no-clock fixture")
     commands = directory / "bin"
     executable(commands / "gauntlet", "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 1')\n")
     executable(commands / "verify-agent", "pass\n")
@@ -425,31 +401,9 @@ def check_gauntlet_incomplete(directory: Path, env: dict[str, str]) -> None:
     fixture = directory / "incomplete"
     bench = fixture / "bench"
     bench.mkdir(parents=True)
-    for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py"):
+    for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py", "gauntlet.sh"):
         (bench / name).write_bytes((ROOT / "bench" / name).read_bytes())
-    (bench / "gauntlet.sh").write_bytes((ROOT / "bench/gauntlet.sh").read_bytes())
-    git = shutil.which("git")
-    expect(git is not None, "Git is required for the gauntlet incomplete fixture")
-    # because: initialize only this private temporary checkout for the real benchmark clone
-    subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
-    # because: stage the synthetic checkout, without touching this project's index
-    subprocess.run([git, "-C", str(fixture), "add", "-A"], check=True)  # noqa: S603
-    # because: record the fixture commit that gauntlet.sh checks out
-    subprocess.run(  # noqa: S603
-        [
-            git,
-            "-C",
-            str(fixture),
-            "-c",
-            "user.email=fixture@example.test",
-            "-c",
-            "user.name=fixture",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        check=True,
-    )
+    commit_fixture(fixture, "Git is required for the gauntlet incomplete fixture")
     commands = directory / "bin"
     executable(commands / "verify-agent", "pass\n")
     base_env = dict(env, GAUNTLET_WORK=str(directory / "incomplete-work"), GAUNTLET_RUN_ID="incomplete-run")

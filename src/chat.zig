@@ -49,6 +49,51 @@ pub fn sortByKey(comptime T: type, comptime key: []const u8, items: []T) void {
     }.lessThan);
 }
 
+/// An allocator that serializes every operation under a mutex, for an inner
+/// allocator shared by worker tasks: an arena grown from two workers at once
+/// races its current-node pointer, and the second growth can hand bytes the
+/// first worker is writing to the other. It lives on this leaf because both
+/// callers already import it, so neither imports a module above itself to
+/// reach it. The caller keeps the adapter alive until every task that used
+/// it has joined; kept bytes are then re-pointed at the inner allocator.
+pub const LockedArena = struct {
+    io: Io,
+    inner: std.mem.Allocator,
+    mutex: Io.Mutex = .init,
+
+    pub fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inner.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inner.rawResize(memory, alignment, len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inner.rawRemap(memory, alignment, len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.inner.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 /// `args` grows in place as the provider streams the arguments in fragments.
 /// It is a buffer, not a string that is re-spelled per fragment: a large
 /// `write` arrives as thousands of deltas, and copying what has accumulated so
