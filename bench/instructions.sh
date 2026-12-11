@@ -819,6 +819,16 @@ fi
 
 regressed=0
 improved=0
+# The two bigint comparison programs are built once here, not rebuilt per
+# row: their text is fixed (every row-varying value arrives by `-v`), so
+# the per-row `cat` plus append below was a fork and a file rewrite per
+# row for a program that never changes.
+spread_program="$work/spread.awk"
+cat "$work/bigint.awk" >"$spread_program" || exit 2
+printf '%s\n' 'END { print (cmpstr(mulstr(spread, "100"), mulstr(mulstr(per, tol), units)) > 0) }' >>"$spread_program" || exit 2
+direction_program="$work/direction.awk"
+cat "$work/bigint.awk" >"$direction_program" || exit 2
+printf '%s\n' 'END { lo = mulstr(per, "100"); if (cmpstr(lo, mulstr(want, addstr("100", tol))) > 0) print "regressed"; else if (cmpstr(tol, "100") <= 0 && cmpstr(lo, mulstr(want, subdec("100", tol))) < 0) print "improved" }' >>"$direction_program" || exit 2
 while IFS='|' read -r name filter units; do
 	[ -n "$name" ] || continue
 	value_row=$(measure "$filter") || exit 2
@@ -861,9 +871,6 @@ while IFS='|' read -r name filter units; do
 		# plainly covers read as wider than it, and an awk double cannot
 		# spell the products past 2^53 exactly. The spelling form decides
 		# each of those at its exact value.
-		spread_program="$work/spread.awk"
-		cat "$work/bigint.awk" >"$spread_program" || exit 2
-		printf '%s\n' 'END { print (cmpstr(mulstr(spread, "100"), mulstr(mulstr(per, tol), units)) > 0) }' >>"$spread_program" || exit 2
 		spread_wide=$(awk -f "$spread_program" -v spread="$spread" -v per="$per" -v tol="$tolerance" -v units="$units" /dev/null) || exit 2
 		if [ "$spread_wide" = 1 ]; then
 			printf 'bench/instructions.sh: row %s repeats by %s instructions over %s units, which is a wider spread than the +/-%s%% band it is judged in (%s per unit): the machine moved the number, so this run has no verdict to give\n' \
@@ -907,9 +914,6 @@ while IFS='|' read -r name filter units; do
 		# spelled -9.2e18 and read every row improved). Spellings past
 		# either arithmetic's bound -- a recorded baseline, a tolerance
 		# at the signed ceiling -- are decided at their exact values.
-		direction_program="$work/direction.awk"
-		cat "$work/bigint.awk" >"$direction_program" || exit 2
-		printf '%s\n' 'END { lo = mulstr(per, "100"); if (cmpstr(lo, mulstr(want, addstr("100", tol))) > 0) print "regressed"; else if (cmpstr(tol, "100") <= 0 && cmpstr(lo, mulstr(want, subdec("100", tol))) < 0) print "improved" }' >>"$direction_program" || exit 2
 		direction=$(awk -f "$direction_program" -v per="$per" -v want="$want" -v tol="$tolerance" /dev/null) || exit 2
 		if [ "$direction" = regressed ]; then
 			printf '  REGRESSION: %s is %s per unit, baseline %s (band +/-%s%%): fix the code that retired more\n' \

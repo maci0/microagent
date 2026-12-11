@@ -280,6 +280,7 @@ for file in "$@"; do
     : > "$tmp.resolved"
   fi
   : > "$tmp.fixes"
+  : > "$tmp.bare"
   exec 3< "$tmp.resolved"
   while read -r ref; do
     # The resolution for this citation, in read order: read even for an
@@ -425,17 +426,50 @@ for file in "$@"; do
     # function the line belongs to now. Pair the citation and the check covers
     # it from then on.
     if [ -z "$sym" ]; then
-      body="$(awk -v a="$want" -v b="$end_span" 'BEGIN { code = 0 } FNR >= a && FNR <= b { line = $0; sub(/^[ \t]+/, "", line); if (line != "" && line !~ /^\/\//) code = 1 } END { print code }' "$path")"
-      if [ "$body" != 1 ]; then
-        # because: the backticks are literal Markdown in the message, not a command substitution
-        # shellcheck disable=SC2016
-        printf '%s: cites %s:%s, a line with no code on it; name the symbol with it (`sym`, `%s:<line>`) so the pair is checked\n' \
-          "$file" "$path" "$span" "$path" >> "$tmp"
-        unfixed=1
-      fi
+      # Staged, not scanned here: one pass after this file's loop answers
+      # every bare citation, loading each cited source once, in place of
+      # an awk fork plus a full-file scan per citation (15 bare citations
+      # on the threat model, five of them into the 14959-line main.zig).
+      # The tuple is (path, span as written, want, end_span); the pass
+      # below appends the finding this branch used to append inline, and
+      # the findings are sorted at the end of the run, so deferring the
+      # append past the loop changes no output.
+      printf '%s\t%s\t%s\t%s\n' "$path" "$span" "$want" "$end_span" >> "$tmp.bare"
     fi
   done < "$tmp.refs"
   exec 3<&-
+  if [ -s "$tmp.bare" ]; then
+    awk -F '\t' '
+      function answer(path,   n, line, rest) {
+        if (!(path in loaded)) {
+          loaded[path] = 1
+          n = 0
+          while ((getline line < path) > 0) {
+            n += 1
+            rest = line
+            sub(/^[ \t]+/, "", rest)
+            iscode[path SUBSEP n] = (rest != "" && rest !~ /^\/\//)
+          }
+          close(path)
+        }
+      }
+      {
+        answer($1)
+        code = 0
+        for (ln = $3; ln <= $4; ln++) if (iscode[$1 SUBSEP ln]) { code = 1; break }
+        print $0 "\t" code
+      }' "$tmp.bare" > "$tmp.bare.out"
+    while IFS="$(printf '\t')" read -r _bpath _bspan _bwant _bend _bbody; do
+      [ -n "$_bpath" ] || continue
+      if [ "$_bbody" != 1 ]; then
+        # because: the backticks are literal Markdown in the message, not a command substitution
+        # shellcheck disable=SC2016
+        printf '%s: cites %s:%s, a line with no code on it; name the symbol with it (`sym`, `%s:<line>`) so the pair is checked\n' \
+          "$file" "$_bpath" "$_bspan" "$_bpath" >> "$tmp"
+        unfixed=1
+      fi
+    done < "$tmp.bare.out"
+  fi
   # One rewrite pass for every stale citation staged above, replacing a
   # full-file awk scan plus rename per citation. The tuples are
   # (written, path, span, got) and the pass matches each pair by literal

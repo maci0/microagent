@@ -162,7 +162,8 @@ def check_shipped_mode(source: Path, version_line: str) -> None:
     if HOST_ARCH != "x86_64":
         return
     try:
-        magic = source.read_bytes()[:4]
+        with source.open("rb") as handle:
+            magic = handle.read(4)
     except OSError:
         magic = b""
     is_binary = magic[:4] in (
