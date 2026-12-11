@@ -311,7 +311,10 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
             // the `%C3%A9` spelling that opens nothing. The URI as it was
             // sent is still spelled after it, so the two forms of one link
             // are both in front of the model.
-            const shown = if (std.mem.startsWith(u8, uri, "file:///"))
+            // A link with no escape decodes to itself: `percentDecode`
+            // returns its input unchanged then, so skip the call rather
+            // than scan a long path to learn that.
+            const shown = if (std.mem.startsWith(u8, uri, "file:///") and std.mem.indexOfScalar(u8, uri, '%') != null)
                 try chat.percentDecode(allocator, uri["file://".len..])
             else
                 uri;

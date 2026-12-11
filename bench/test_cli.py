@@ -123,6 +123,22 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     @staticmethod
+    def _has_cache_control(value: object) -> bool:
+        """Whether any dict at any depth in `value` carries the marker key.
+
+        A walk short-circuiting at the first hit, over the already-parsed
+        body: the dump it replaces serialized the whole conversation (the
+        largest payload the client sends) once per turn to answer this one
+        membership question, and matched the marker inside string values
+        too, so prose naming the key refused a request carrying no marker.
+        """
+        if isinstance(value, dict):
+            return "cache_control" in value or any(Provider._has_cache_control(v) for v in value.values())
+        if isinstance(value, list):
+            return any(Provider._has_cache_control(item) for item in value)
+        return False
+
+    @staticmethod
     def refusal_status(body: dict[str, Any], count: int) -> int:
         """The status refusing the request `body` recorded as request `count`,
         or 0 to answer it: 400 to the cache marker `refuse_cache` names, 429
@@ -139,11 +155,10 @@ class Provider(BaseHTTPRequestHandler):
             mode = Provider.refuse_cache
             context_rejections = Provider.context_rejections
             rate_limited, server_errors = Provider.rate_limited, Provider.server_errors
-        # Only the mode in force is asked about: dumping the whole body to
-        # test "any" on every request would serialize the largest payload
-        # the client sends (the full conversation) once per turn, where no
-        # refusal is on.
-        refused = "cache_control" in json.dumps(body) if mode == "any" else mode == "top" and "cache_control" in body
+        # Only the mode in force is asked about, and "any" walks the parsed
+        # body to the first marker instead of dumping the whole conversation
+        # to test for one key: see `_has_cache_control`.
+        refused = Provider._has_cache_control(body) if mode == "any" else mode == "top" and "cache_control" in body
         if refused or count <= context_rejections:
             return 400
         if count <= rate_limited:
@@ -1884,7 +1899,10 @@ def check_otel_signal(binary: Path, root: Path, url: str, endpoint: str) -> None
 
 def check_otel(binary: Path, root: Path, url: str) -> None:
     with ThreadingHTTPServer(("127.0.0.1", 0), Collector) as collector:
-        thread = Thread(target=collector.serve_forever, daemon=True)
+        # poll_interval 0.01, like every other server here: shutdown wakes
+        # within one poll, where the 0.5s default leaves the collector's
+        # thread join waiting out the remainder after its last export.
+        thread = Thread(target=collector.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             check_otel_export(binary, root, url, f"http://127.0.0.1:{collector.server_port}")

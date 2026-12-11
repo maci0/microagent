@@ -614,14 +614,20 @@ pub const Telemetry = struct {
         try w.print("{{\"resourceMetrics\":[{{\"resource\":{{\"attributes\":{s}}},\"scopeMetrics\":[{{\"scope\":{{\"name\":\"microagent\",\"version\":\"{s}\"}},\"metrics\":[", .{ t.cfg.resource, version });
         const at = now(t.io);
         var first_metric = true;
+        // The metric's name, unit and explicit bounds are the same for
+        // every point it carries, so each is resolved once per metric
+        // rather than per point below.
         for ([_]Metric{ .tokens, .duration }) |metric| {
+            const name, const unit, const bounds_json = if (metric == .tokens)
+                .{ "gen_ai.client.token.usage", "{token}", token_bounds_json }
+            else
+                .{ "gen_ai.client.operation.duration", "s", duration_bounds_json };
             var first_point = true;
             for (t.points.items) |p| {
                 if (p.metric != metric) continue;
                 if (first_point) {
                     if (!first_metric) try w.writeAll(",");
                     first_metric = false;
-                    const name, const unit = if (metric == .tokens) .{ "gen_ai.client.token.usage", "{token}" } else .{ "gen_ai.client.operation.duration", "s" };
                     // aggregationTemporality 2 is CUMULATIVE.
                     try w.print("{{\"name\":\"{s}\",\"unit\":\"{s}\",\"histogram\":{{\"aggregationTemporality\":2,\"dataPoints\":[", .{ name, unit });
                 } else try w.writeAll(",");
@@ -643,7 +649,7 @@ pub const Telemetry = struct {
                 try w.print("],\"startTimeUnixNano\":\"{d}\",\"timeUnixNano\":\"{d}\",\"count\":\"{d}\",\"sum\":{d},\"min\":{d},\"max\":{d},\"bucketCounts\":[", .{ t.started_ns, at, p.count, p.sum, p.min, p.max });
                 for (p.counts, 0..) |c, i| try w.print("{s}\"{d}\"", .{ if (i == 0) "" else ",", c });
                 try w.writeAll("],\"explicitBounds\":[");
-                try w.writeAll(if (metric == .tokens) token_bounds_json else duration_bounds_json);
+                try w.writeAll(bounds_json);
                 try w.writeAll("]}");
             }
             if (!first_point) try w.writeAll("]}}");
