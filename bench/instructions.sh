@@ -102,6 +102,31 @@ tolerance=${tolerance:-0}
 	echo 'bench/instructions.sh: RUNS must be a positive platform integer' >&2
 	exit 2
 }
+# The tolerance gets the same platform-integer bound `runs` gets from
+# `[ -gt ]` above, checked on the spelling: the band arithmetic below
+# feeds it to awk, whose double reads a 309-digit spelling as infinity,
+# so `100 + tol` and `100 - tol` became `inf`/`-inf` and the check passed
+# a row regressed any amount -- a gate silently widened past every
+# verdict. RUNS past the bound is already refused as an illegal number;
+# past the largest signed 64-bit spelling the tolerance is refused here
+# instead, with that spelling itself still admitted, as the maxsize
+# case the awk band arithmetic was written for.
+if [ "${#tolerance}" -gt 19 ]; then
+	echo 'bench/instructions.sh: TOLERANCE must be a platform integer' >&2
+	exit 2
+fi
+if [ "${#tolerance}" -eq 19 ] && [ "$tolerance" != "9223372036854775807" ]; then
+	# Past the largest signed 64-bit spelling now, except the spelling
+	# itself handled above: against one below it a larger 19-digit value
+	# answers true and one past the signed long answers with test's
+	# error status, either refusing, while a value at or below it
+	# answers false and is admitted.
+	[ "$tolerance" -gt 9223372036854775806 ] 2>/dev/null
+	if [ "$?" -ne 1 ]; then
+		echo 'bench/instructions.sh: TOLERANCE must be a platform integer' >&2
+		exit 2
+	fi
+fi
 
 command -v perf >/dev/null 2>&1 || {
 	# Say which platform rather than leaving a macOS contributor to install
@@ -434,7 +459,8 @@ while IFS='|' read -r name filter units; do
 		# it. Awk doubles lose exactness past 2^53 in the same way, but
 		# only far past any plausible count here, and only in the last
 		# digits -- never the sign, which is what the wrap flipped.
-		if [ "$(awk -v spread="$spread" -v per="$per" -v tol="$tolerance" -v units="$units" 'BEGIN { print (spread * 100 > per * tol * units) }')" = 1 ]; then
+		spread_wide=$(awk -v spread="$spread" -v per="$per" -v tol="$tolerance" -v units="$units" 'BEGIN { print (spread * 100 > per * tol * units) }') || exit 2
+		if [ "$spread_wide" = 1 ]; then
 			printf 'bench/instructions.sh: row %s repeats by %s instructions over %s units, which is a wider spread than the +/-%s%% band it is judged in (%s per unit): the machine moved the number, so this run has no verdict to give\n' \
 				"$name" "$spread" "$units" "$tolerance" "$per" >&2
 			exit 2
