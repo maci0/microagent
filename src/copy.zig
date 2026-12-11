@@ -26,7 +26,13 @@ pub fn memmoveWords(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[
     return copyWords(dest, src, len, if (@intFromPtr(d) <= @intFromPtr(s)) .forward else .backward);
 }
 
-fn copyWords(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize, direction: enum { forward, backward }) ?[*]u8 {
+// Neither pointer is `noalias` here, though `memcpyWords` promises it: this
+// helper is also `memmoveWords`'s, whose ranges may overlap, and a `noalias`
+// promise on an overlapping call licenses the compiler to move a lane's load
+// after an earlier lane's store -- the reordering that corrupts a backward
+// overlap. The non-overlapping promise stays on `memcpyWords` alone, where
+// the C contract makes it true.
+fn copyWords(dest: ?[*]u8, src: ?[*]const u8, len: usize, direction: enum { forward, backward }) ?[*]u8 {
     @setRuntimeSafety(false);
     if (len == 0) return dest;
     const d = dest.?;
