@@ -125,6 +125,22 @@ $key
 		;;
 	esac
 done
+# The fold's values matter as much as its keys, and membership in the
+# published list below cannot check them: both musl assets are published, so
+# swapping the two values (amd64 -> aarch64, arm64 -> x86_64) left every
+# resolved name published and this gate passed, while an amd64 host's
+# container was handed the aarch64 binary it refuses to run. The spelling
+# each key folds onto is the one the adapter's own table documents, so it is
+# pinned here pair by pair.
+for expected in 'amd64 x86_64' 'arm64 aarch64'; do
+	key="${expected%% *}"
+	want="${expected#* }"
+	got="$(sed -n "s/^[[:space:]]*\"$key\":[[:space:]]*\"\([^\"]*\)\"[[:space:]]*\$/\1/p" "$work/aliases_pairs")"
+	if [ "$got" != "$want" ]; then
+		echo "the Harbor adapter folds '$key' onto '$got', not '$want', so that host is handed a binary for the wrong architecture" >&2
+		exit 1
+	fi
+done
 aliases="$(cat "$work/aliases")"
 test -n "$aliases" || {
 	echo "$adapter declares no architecture alias, so the name it resolves cannot be checked" >&2

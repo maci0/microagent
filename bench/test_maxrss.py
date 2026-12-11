@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import signal
 import sys
 from unittest.mock import patch
 
@@ -103,6 +104,39 @@ def check_descendant(big: int) -> None:
         raise AssertionError(f"a child allocating 32MiB was not charged to its root: descendant={descendant} big={big}")
 
 
+def check_refusals() -> None:
+    # A planted fault the gate must refuse: a command that does not exist
+    # names no process to measure, so the reading is a refusal, never a
+    # number a reader could file beside measured peaks. The lock is the
+    # other half: a refusal raised before measurement must not leave the
+    # measure lock held for the next caller, or every later reading in
+    # this process inherits the failure.
+    missing = "microagent-no-such-command-maxrss-test"
+    try:
+        maxrss.peak_rss_kb([missing])
+    except SystemExit as refusal:
+        if missing not in str(refusal) or "not found" not in str(refusal):
+            raise AssertionError(refusal) from None
+    else:
+        raise AssertionError(f"{missing!r} measured a peak instead of refusing")
+
+    # The reading below is the lock's proof: a refusal that left the
+    # measure lock held would refuse it instead of measuring.
+    # The measurement installs its signal handlers on the calling process
+    # and restores the previous ones on the way out; a handler left behind
+    # would keep raising through the host's own tests after a reading.
+    def sentinel(_signum: int, _frame: object) -> None:
+        raise AssertionError("sentinel handler ran")
+
+    previous = signal.signal(signal.SIGINT, sentinel)
+    try:
+        maxrss.peak_rss_kb(["/bin/true"])
+        if signal.getsignal(signal.SIGINT) is not sentinel:
+            raise AssertionError("a reading left its signal handler installed")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
 def check() -> None:
     # Every check this file holds, not only `measured`'s: the tracing-failure
     # and libc checks below were called only from `__main__`, so a caller
@@ -112,6 +146,7 @@ def check() -> None:
     measured()
     check_tracing_failure()
     check_libc_without_ptrace()
+    check_refusals()
 
 
 def check_failed_children() -> None:

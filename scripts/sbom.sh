@@ -292,6 +292,33 @@ while IFS='|' read -r pin _; do
 done <<EOF
 $pins
 EOF
+# Two different pins can spell one SPDXID: the ID joins name and version
+# with a hyphen, and a hyphen spells inside both halves, so foo-bar==1 and
+# foo==bar-1 both read SPDXRef-Package-foo-bar-1. An inventory carrying two
+# packages under one ID describes neither, and no reader can tell which pin a
+# relationship naming that ID applies to. The pins were deduplicated by
+# spelling above, which cannot see this collision, so it is refused here,
+# before the document block opens its output, by the one sort that groups
+# equal IDs together in this shell, with no second pass over the pins.
+seen_ids="
+"
+duplicate_ids=""
+while IFS='|' read -r pin _; do
+	pin_id="SPDXRef-Package-${pin%%==*}-${pin#*==}"
+	case "$seen_ids" in
+	*"
+$pin_id
+"*) duplicate_ids="$pin_id" ;;
+	esac
+	seen_ids="$seen_ids$pin_id
+"
+done <<EOF
+$pins
+EOF
+test -z "$duplicate_ids" || {
+	echo "two pins spell one package ID ($duplicate_ids), so the inventory would carry two packages under one SPDXRef" >&2
+	exit 1
+}
 
 # The digest of one file, through the command the sidecars beside these assets
 # were written with. SHA256_CMD is that command, which the Makefile resolved
