@@ -210,6 +210,15 @@ def check_overhead_no_answer() -> None:
         # refusal's `-` row; a silent stand-in would read no-answer.
         expect(narrow.returncode == 1 and "no-answer" in narrow.stdout and "YMM/ZMM" not in narrow.stderr, narrow)
         (commands / "objdump").unlink()
+        # A scan that could not run (objdump exits 1 over an unreadable
+        # binary) decides nothing about the level: the row must say its
+        # level is unproven (`level-unscanned`) rather than passing the
+        # level check in silence, and a `%ymm` it printed before failing
+        # must not read as a proven wide level either.
+        executable(commands / "objdump", "import sys; print(' 123: vmovdqa %ymm0, %ymm1'); sys.exit(1)\n")
+        unscanned = run(ROOT / "bench/overhead.sh", "microagent", env=env)
+        expect("level-unscanned" in unscanned.stderr and "YMM/ZMM" not in unscanned.stderr, unscanned)
+        (commands / "objdump").unlink()
         # Names portable.sh's harness_argv knows, or overhead.sh skips the
         # agent as unmeasurable before the pong prompt is ever run. The
         # stand-in must badge itself ReleaseSmall or the mode guard refuses
@@ -224,6 +233,41 @@ def check_overhead_no_answer() -> None:
         expect(silent.returncode == 1 and "no-answer" in silent.stdout and "without answering" in silent.stderr, silent)
         answered = run(ROOT / "bench/overhead.sh", "claude", env=env)
         expect(answered.returncode == 0 and "no-answer" not in answered.stdout, answered)
+        # A substring is not the answer: `spongebob` and a banner that
+        # merely mentions pong both carry the word's letters without
+        # answering, so each must read `no-answer`, never a measured
+        # one-shot wall over a request nobody answered. A bare answer
+        # on its own line still measures (the `answered` control).
+        for body in ("print('spongebob')\n", "print('pongstar')\n"):
+            executable(commands / "claude", body)
+            missed = run(ROOT / "bench/overhead.sh", "claude", env=env)
+            expect(missed.returncode == 1 and "no-answer" in missed.stdout, missed)
+        # Tokens obey the bound counts.counted holds a shell field to:
+        # past 2**53-1 the spelling reads `-`, and a bare total the
+        # harness prints after its own usage line (a quoted log line)
+        # must not outvote that usage line, as bench/run.sh reads it.
+        executable(
+            commands / "claude",
+            "print('pong')\nprint('{\"total_tokens\":9007199254740993}')\n",
+        )
+        huge = run(ROOT / "bench/overhead.sh", "claude", env=env)
+        expect(huge.returncode == 0 and huge.stdout.splitlines()[2].split()[-1] == "-", huge)
+        # The bound itself still measures: 2**53-1 is the last spelling
+        # the JSON readers state exactly, and only the next one refuses.
+        executable(
+            commands / "claude",
+            "print('pong')\nprint('{\"total_tokens\":9007199254740991}')\n",
+        )
+        at_bound = run(ROOT / "bench/overhead.sh", "claude", env=env)
+        expect(at_bound.returncode == 0 and at_bound.stdout.splitlines()[2].split()[-1] == "9007199254740991", at_bound)
+        executable(
+            commands / "claude",
+            "print('pong')\n"
+            'print(\'{"type":"usage","usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}\')\n'
+            "print('{\"total_tokens\":999999}')\n",
+        )
+        quoted = run(ROOT / "bench/overhead.sh", "claude", env=env)
+        expect(quoted.returncode == 0 and quoted.stdout.splitlines()[2].split()[-1] == "11", quoted)
 
 
 def check_bench_mode_refused() -> None:
@@ -371,7 +415,15 @@ def check_numeric_edges() -> None:
             ("0.000149" + "9" * 100, True, '{"results":[{"mean":%s}]}', "0.1"),
             # A pretty-printed export can end the mean line: no comma or
             # brace follows it, so the line's end is the terminator.
-            ("0.001", True, '{\n  "mean": %s\n}', "1.0"),
+            ("0.001", True, '{\n  "results": [{"mean": %s}]\n}', "1.0"),
+            # The mean is read as JSON under `results[0].mean`, and the
+            # export must hold exactly that one result this script asks
+            # for: a bare top-level mean, an earlier field's mean, or a
+            # second result beside the first each refused `-` rather
+            # than printing another benchmark's startup as this one's.
+            ("0.001", False, '{\n  "mean": %s\n}', "-"),
+            ("0.001", True, '{"mean":999,"results":[{"mean":%s}]}', "1.0"),
+            ("0.001", False, '{"results":[{"mean":%s},{"mean":9}]}', "-"),
         ):
             executable(
                 commands / "hyperfine",
@@ -1229,6 +1281,11 @@ def check_hardening(directory: Path) -> None:
         ("pn-xnum-zero-count", elf_asset([(relro, 4), (stack, 6)], phnum=0xFFFF, sh_info=0), 1),
         ("pn-xnum-short-section", elf_asset([(relro, 4), (stack, 6)], phnum=0xFFFF, shentsize=32), 1),
         ("short-phentsize", elf_asset([(relro, 4), (stack, 6)], phentsize=8), 1),
+        # A wider stride misaligns every entry after the first: a benign
+        # 64-byte-stride read over this 56-stride table never sees the
+        # second entry, so an executable stack there read as absent.
+        ("wide-phentsize", elf_asset([(relro, 4), (stack, 6)], phentsize=64), 1),
+        ("wide-phentsize-exec", elf_asset([(relro, 4), (stack, 7)], phentsize=64), 1),
         ("elf32", elf_asset([(relro, 4), (stack, 6)], ei_class=1), 1),
         ("big-endian", elf_asset([(relro, 4), (stack, 6)], ei_data=2), 1),
         ("no-phoff", elf_asset([(relro, 4), (stack, 6)], phoff=0), 1),

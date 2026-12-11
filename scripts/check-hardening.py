@@ -88,10 +88,13 @@ def program_headers(path: Path) -> Iterator[tuple[int, int]]:
             # offsets the loader never uses: a header claiming 8-byte entries
             # passes here over a benign stack word planted inside the first
             # real entry while the real 56-stride table carries an executable
-            # stack the reader never sees. A larger stride only skips bytes
-            # between entries the loader also skips, so it stays readable; a
-            # smaller one is not this shape.
-            if phentsize < 56 or phoff == 0:
+            # stack the reader never sees. A larger stride reads a table
+            # this reader cannot know the loader walks at that stride
+            # either: 64-byte entries over a 56-stride table misalign
+            # every entry after the first, so a benign first stack reads
+            # and the real executable stack at the second entry is never
+            # seen. Only the exact ELF64 stride is this shape.
+            if phentsize != 56 or phoff == 0:
                 raise RefusedError("has no program-header table to check")
             if handle.seek(0, 2) < phoff + phentsize * phnum:
                 raise RefusedError("is truncated inside its program headers")

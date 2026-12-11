@@ -117,20 +117,41 @@ for agent in $agents; do
 			# first: the disassembly of a shipped binary is tens of
 			# megabytes written to the scratch disk and read back by a
 			# second process, for a scan that only ever asks whether one
-			# pattern occurs. bench/harbor.sh scans the same way. An
-			# objdump failure (an unreadable binary) leaves grep an
-			# empty stream, whose no-match reads the same as the file
-			# form's empty file did: the row is not failed over a scan
-			# that could not run.
-			# because: a masked objdump failure reads as grep's no-match, the refusal this scan is not allowed to make
+			# pattern occurs. bench/harbor.sh scans the same way.
+			# objdump's own failure (an unreadable binary) must not read
+			# as grep's no-match, though: a scan that could not run also
+			# decides nothing about the level, so its exit status is
+			# kept beside the stream (in $work/objdump-rc, a few bytes)
+			# and a failed scan passes its level unproven and says so
+			# (`level-unscanned`, below), while a scan that ran and
+			# found no wider register proves baseline. Absent objdump
+			# keeps the badge-only pass, as harbor's scan does. grep
+			# without -q reads the whole stream, so a match early in a
+			# long disassembly cannot SIGPIPE objdump into a spurious
+			# failure beside the match; the recorded status decides
+			# first, so a %ymm printed before objdump failed reads
+			# unscanned, never proven wide.
+			level_unscanned=0
+			wide=0
+			# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
 			# shellcheck disable=SC2312
-			if objdump -d "$microagent_binary" 2>/dev/null | grep -q '%ymm\|%zmm'; then
+			if ( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$work/objdump-rc" ) | grep '%ymm\|%zmm' >/dev/null 2>&1; then
+				wide=1
+			fi
+			objdump_rc=$(cat "$work/objdump-rc" 2>/dev/null || printf '1')
+			if [ "$objdump_rc" != 0 ]; then
+				level_unscanned=1
+			fi
+			if [ "$level_unscanned" -eq 0 ] && [ "$wide" -eq 1 ]; then
 				printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
 				printf '%-14s %10s %10s %10s %10s\n' "$agent" - - - -
 				failed=1
 				measured=1
 				rm -rf "$work"
 				continue
+			fi
+			if [ "$level_unscanned" -ne 0 ]; then
+				printf '%s: %s binary could not be scanned for its CPU level (objdump failed); its figure below is mode-proven but level-unscanned, not proven baseline\n' "$0" "$microagent_binary" >&2
 			fi
 		fi
 	fi
@@ -149,11 +170,11 @@ for agent in $agents; do
 	# any one of them without costing a slow-but-live startup its number.
 	hf_rc=0
 	run_bounded 60 "$work" hyperfine -w 3 -r 20 -N --export-json "$work/startup.json" "$agent --version" >/dev/null 2>&1 || hf_rc=$?
-	# The mean is a JSON number, so its spelling is one json allows -- an
-	# optional minus, digits with an optional fraction, an optional exponent
-	# -- not the bag of number-ish characters the looser pattern took: it
-	# matched `-1` (a negative startup), `1e999` (inf milliseconds) and `1.2.3`
-	# (1.2 seconds) and printed each as a measured startup. A negative or
+	# The mean is read as JSON, under its key in the one result this
+	# script asks hyperfine for: a first-`"mean"` text search took a
+	# mean an earlier field spelled, or the first of several results
+	# when the export held more than the one benchmark asked, and
+	# printed each as this harness's startup. A negative or
 	# non-finite mean is no measurement either, and `-0` is a negative
 	# spelling too. The conversion is done in Decimal, not in an awk
 	# double: a double spells every integer only to 2^53, so 0.00015 s
@@ -166,19 +187,23 @@ for agent in $agents; do
 		startup=-
 	else
 		startup=$(python3 -c '
-import re, sys
+import json, sys
 from decimal import Decimal, ROUND_HALF_UP, localcontext
 try:
-    text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
-except OSError:
+    data = json.loads(open(sys.argv[1], encoding="utf-8").read(), parse_float=Decimal, parse_int=Decimal)
+except Exception:
     print("-", end="")
     raise SystemExit
-match = re.search(r"""\"mean\"\s*:\s*(-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?)(?=[\s,}]|$)""", text)
-if not match:
+results = data.get("results") if isinstance(data, dict) else None
+if not isinstance(results, list) or len(results) != 1 or not isinstance(results[0], dict) or "mean" not in results[0]:
+    print("-", end="")
+    raise SystemExit
+mean = results[0]["mean"]
+if isinstance(mean, bool) or not isinstance(mean, (int, Decimal)):
     print("-", end="")
     raise SystemExit
 try:
-    seconds = Decimal(match.group(1))
+    seconds = mean if isinstance(mean, Decimal) else Decimal(mean)
 except Exception:
     print("-", end="")
     raise SystemExit
@@ -191,7 +216,7 @@ try:
         # before the quantize below, so a mean spelled past it digits
         # (0.0001499... with a hundred 9s) crossed the 0.15 ms tie on
         # that rounding and recorded 0.2 ms for a true 0.149... ms.
-        ctx.prec = max(80, len(match.group(1)) + 10)
+        ctx.prec = max(80, len(str(seconds)) + 10)
         ms = (seconds * 1000).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP)
 except Exception:
     print("-", end="")
@@ -367,7 +392,39 @@ function add1(x,   i, d, c) {
 	# pong check used to be a second `grep -q` pass over the same file, as
 	# bench/gauntlet.sh's counts were three passes before they were one.
 	# Only microagent prints a machine-readable cumulative total.
-	parsed=$(awk '{ if (index($0, "pong")) found = 1; s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v; print found + 0 }' "$work/out" 2>/dev/null) || parsed=''
+	# "Pong" is an answer only as a word of its own: a substring match
+	# credited `spongebob` and `pongstar` as the answer that prompt
+	# asks for, so a harness that did no such work timed as the
+	# fastest measured row. Word boundaries are spelled out, since
+	# awk's `\m`/`\<` are gawk extensions the other awks lack.
+	# Tokens obey the same bound counts.counted holds a shell field
+	# to: a spelling past 2**53-1 cannot be spelled back by the JSON
+	# readers of these rows, so it reads `-` (the unmeasured spelling)
+	# rather than a count two different totals would both read as.
+	# Only a usage line's total decides, as bench/run.sh reads it: a
+	# bare `"total_tokens"` the model prints after the usage line (a
+	# quoted log line) must not outvote the harness's own cumulative
+	# line, and a fallback bare match counts only when no usage line
+	# exists at all, for harnesses with no usage line to print.
+	parsed=$(awk '{
+		line = $0
+		lo = "abcdefghijklmnopqrstuvwxyz"
+		up = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+		if ((index(line, "pong") && !found)) {
+			s = line
+			while ((at = index(s, "pong"))) {
+				before = at > 1 ? substr(s, at - 1, 1) : " "
+				after = substr(s, at + 4, 1)
+				# An empty neighbour is end-of-line, a boundary: index(x, "")
+				# is 1, so it must not read as a letter here.
+				if ((before == "" || (index(lo, before) == 0 && index(up, before) == 0 && !(before >= "0" && before <= "9"))) && (after == "" || (index(lo, after) == 0 && index(up, after) == 0 && !(after >= "0" && after <= "9")))) { found = 1; break }
+				s = substr(s, at + 4)
+			}
+		}
+		v = ""; s = $0; u = ($0 ~ /^\{"type":"usage"/)
+		while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) }
+		if (v != "") { if (u) uv = v; av = v }
+	} END { print (uv != "" ? uv : av); print found + 0 }' "$work/out" 2>/dev/null) || parsed=''
 	{
 		IFS= read -r tokens || tokens=''
 		IFS= read -r pong_found || pong_found=''
@@ -375,6 +432,43 @@ function add1(x,   i, d, c) {
 $parsed
 EOF_PARSED
 	[ -z "$tokens" ] && tokens=-
+	# A tokens spelling past 2**53-1 (or with padding past 16 digits)
+	# reads as the unmeasured `-`, never a measured count: the JSON
+	# readers of these rows spell integers only to that bound, so two
+	# different totals past it would read back as one. Checked on the
+	# spelling, leading zeros aside, as bench/counts.py checks it.
+	case "$tokens" in
+	'' | - | *[!0-9]*)
+		tokens=-
+		;;
+	*)
+		tokens_digits=$(printf '%s' "$tokens" | awk '{ s = $0; sub(/^0+/, "", s); if (s == "") s = "0"; print s }')
+		case ${#tokens_digits} in
+		16)
+			# Integer `-gt`, not string `>`: the latter is
+			# locale-ordered and shellcheck-refused, and a pattern
+			# spelling of the bound refuses 9007199254740991 itself
+			# beside the spellings past it. The stripped spelling
+			# is digits only and at most 16 digits, inside the
+			# shell's signed arithmetic.
+			if [ "$tokens_digits" -gt 9007199254740991 ]; then
+				tokens=-
+			else
+				tokens=$tokens_digits
+			fi
+			;;
+		*[!0-9]*)
+			tokens=-
+			;;
+		0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15)
+			tokens=$tokens_digits
+			;;
+		*)
+			tokens=-
+			;;
+		esac
+		;;
+	esac
 	# The prompt asks for exactly "pong" and this row claims a one-shot wall
 	# time for answering it. A harness that exits 0 without the word did no
 	# such work -- a no-op or a stub that prints nothing reads here as the
