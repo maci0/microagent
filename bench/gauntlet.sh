@@ -244,7 +244,21 @@ for agent in $agents; do
 	# of 0) prints no count and is refused the same way, not read as
 	# the empty scan that passes below.
 	if [ "$harness" = microagent ]; then
-		mode_line=$("$harness" --version 2>/dev/null || true)
+		# Bounded and captured to a file, not a substitution: a substitution
+		# runs the probe in a subshell whose foreground child defers this
+		# script's trap until the probe exits, the probe had no bound at
+		# all, so a TERM to this script waited forever behind a `--version`
+		# that never returns instead of reaching the child -- the shape
+		# overhead.sh's probe already avoids by reading its file back.
+		run_bounded 30 "$work_root" "$harness" --version >"$work_root/.version-probe" 2>/dev/null || true
+		mode_line=
+		{
+			IFS= read -r mode_line || mode_line=${mode_line:-}
+			if [ -n "$mode_line" ]; then
+				IFS= read -r _extra_line && mode_line="$mode_line "
+			fi
+		} <"$work_root/.version-probe"
+		rm -f "$work_root/.version-probe"
 		# One line only, as overhead.sh: `*" (ReleaseSmall)"` over the whole
 		# capture matches a banner whose last line ends in the badge while
 		# its version line does not, so a garbled or multi-line --version

@@ -143,7 +143,11 @@ def hammer(port: int, requests: int) -> dict[int, int]:
                 counts[-2] = counts.get(-2, 0) + 1
                 counts["malformed"] = max(counts.get("malformed", 0), malformed)
 
-    threads = [threading.Thread(target=guarded, args=(req,)) for req in requests_list]
+    # Daemon, so the stuck-thread RuntimeError `run_threads` raises can
+    # actually end the process: a non-daemon thread would hold interpreter
+    # exit until it finished (its retry bound), delaying the named failure
+    # behind the threads it names. The success path joins every thread.
+    threads = [threading.Thread(target=guarded, args=(req,), daemon=True) for req in requests_list]
     run_threads(threads, start)
     check_hammer_accounted(counts, escaped, requests)
     return counts
