@@ -881,41 +881,42 @@ pub fn stripOutput(
     takes_value: *const fn ([]const u8) bool,
 ) !Stripped {
     var mode: OutputMode = .auto;
-    // Every run walks argv once, appending as it goes. The copy is handed
-    // back only when an output flag was actually dropped (or a failure was
-    // reported); a walk that dropped nothing returns the caller's list
-    // borrowed, without allocating. That keeps the no-`-o` fast path intact
-    // -- the common case for an ordinary task -- while classifying each
-    // argument once instead of probing the whole list and then re-walking
-    // it to copy. `dropped` is the only state the borrowed return needs:
-    // with no drop the appends are exactly argv's own entries in order, so
-    // discarding the copy changes nothing the caller can observe.
-    var out: std.ArrayList([]const u8) = .empty;
-    var dropped = false;
-    errdefer out.deinit(gpa);
+    // The walk classifies each argument once and copies nothing until the
+    // first output flag is actually dropped: `out` stays null through a
+    // drop-free walk, which returns `argv` borrowed and allocates only the
+    // classification the walk already did. That keeps the no-`-o` fast
+    // path -- the common case for an ordinary task, and the one every
+    // startup pays -- free of the alloc/free a speculative copy cost, while
+    // the walk that does drop still appends in place rather than
+    // re-walking to copy. On the first drop the copy is seeded with every
+    // kept entry before it (`argv[0..flag_at]`, the prefix before the
+    // output flag being dropped), and from there each kept entry appends
+    // as before.
+    var out: ?std.ArrayList([]const u8) = null;
+    errdefer if (out) |*list| list.deinit(gpa);
     if (argv.len == 0) return .{ .mode = mode, .argv = argv };
-    try out.append(gpa, argv[0]);
     var i: usize = 1;
     var ended = false;
     while (i < argv.len) {
         const arg = argv[i];
         if (!ended and std.mem.eql(u8, arg, "--")) {
             ended = true;
-            try out.append(gpa, arg);
+            if (out) |*list| try list.append(gpa, arg);
             i += 1;
             continue;
         }
         if (ended) {
-            try out.append(gpa, arg);
+            if (out) |*list| try list.append(gpa, arg);
             i += 1;
             continue;
         }
         if (outputSpec(arg)) |spec| {
+            const flag_at = i;
             const value = switch (spec) {
                 .joined => |joined| joined,
                 .separate => blk: {
                     if (i + 1 >= argv.len) {
-                        out.deinit(gpa);
+                        if (out) |*list| list.deinit(gpa);
                         return .{ .mode = mode, .argv = argv, .failure = "-o needs a format: auto, text, or json" };
                     }
                     i += 1;
@@ -923,35 +924,42 @@ pub fn stripOutput(
                 },
             };
             const parsed = parseMode(value) orelse {
-                out.deinit(gpa);
+                if (out) |*list| list.deinit(gpa);
                 if (!safeToken(value)) return .{ .mode = mode, .argv = argv, .failure = "unknown output format; -o takes auto, text, or json" };
                 const msg = gpa.print("unknown output format '{s}'; -o takes auto, text, or json", .{value}) catch
                     "unknown output format; -o takes auto, text, or json";
                 return .{ .mode = mode, .argv = argv, .failure = msg };
             };
             mode = parsed;
-            dropped = true;
+            if (out == null) {
+                var list: std.ArrayList([]const u8) = .empty;
+                errdefer list.deinit(gpa);
+                try list.appendSlice(gpa, argv[0..flag_at]);
+                out = list;
+            }
             i += 1;
             continue;
         }
         const flag = flagArg(arg);
         if (takes_value(flag.name) and !flag.joined) {
-            try out.append(gpa, arg);
-            i += 1;
-            if (i < argv.len) {
-                try out.append(gpa, argv[i]);
+            if (out) |*list| {
+                try list.append(gpa, arg);
                 i += 1;
+                if (i < argv.len) {
+                    try list.append(gpa, argv[i]);
+                    i += 1;
+                }
+            } else {
+                i += 1;
+                if (i < argv.len) i += 1;
             }
             continue;
         }
-        try out.append(gpa, arg);
+        if (out) |*list| try list.append(gpa, arg);
         i += 1;
     }
-    if (!dropped) {
-        out.deinit(gpa);
-        return .{ .mode = mode, .argv = argv };
-    }
-    return .{ .mode = mode, .argv = try out.toOwnedSlice(gpa) };
+    const list = &(out orelse return .{ .mode = mode, .argv = argv });
+    return .{ .mode = mode, .argv = try list.toOwnedSlice(gpa) };
 }
 
 test "schema is one document and a command path filters it" {
@@ -1123,6 +1131,20 @@ test "a fuzzed argv is stripped the way its entries spell it" {
 
 fn takesValue(name: []const u8) bool {
     return std.mem.eql(u8, name, "--model") or std.mem.eql(u8, name, "-p");
+}
+
+// The no-`-o` scan is the common startup path (every ordinary task), so it
+// must not allocate at all: a `FailingAllocator` at index 0 fails the first
+// allocation, and any allocation in the scan turns that into OOM here. The
+// scan also hands the caller's list back borrowed in that case.
+test "a scan that drops no output flag allocates nothing" {
+    const argv: []const []const u8 = &.{ "bin", "--model", "-o", "task" };
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 0 });
+    const stripped = try stripOutput(failing.allocator(), argv, takesValue);
+    try std.testing.expectEqual(OutputMode.auto, stripped.mode);
+    try std.testing.expect(stripped.failure == null);
+    try std.testing.expect(stripped.argv.ptr == argv.ptr);
+    try std.testing.expectEqualSlices([]const u8, argv, stripped.argv);
 }
 
 fn fuzzStripOutput(_: void, smith: *std.testing.Smith) !void {

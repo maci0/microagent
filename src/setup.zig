@@ -155,8 +155,7 @@ const Wizard = struct {
         if (wanted != enabled) try self.set("", key, if (wanted) null else "[]");
     }
 
-    fn questions(self: *Wizard, default_model: []const u8) !void {
-        const cfg = config.parse(self.arena, self.text);
+    fn questions(self: *Wizard, default_model: []const u8, cfg: config.Config) !void {
         try self.string("", "base_url", "Provider API base URL", cfg.base_url, true, false);
         try self.string("", "model", "Model", if (cfg.model.len == 0) default_model else cfg.model, false, false);
         if (self.interactive) net.writeErr(self.io, "API key is stored in this file; leave blank to keep it or use MICROAGENT_API_KEY.\n");
@@ -294,6 +293,10 @@ fn keepRollbackCopy(io: std.Io, arena: std.mem.Allocator, path: []const u8, orig
 
 pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model: []const u8, max_bytes: usize) !bool {
     const original = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes));
+    // Parsed once here and handed to the wizard, whose questions read the
+    // same value: parsing the same bytes a second time in `questions`
+    // re-read every line and re-allocated every list the first parse had
+    // already built, for a value that had not moved between the two.
     const cfg = config.parse(arena, original);
     if (cfg.problem != null or cfg.tool_problem != null) return error.InvalidConfig;
     const interactive = std.Io.File.stdin().isTty(io) catch false;
@@ -301,7 +304,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     var buffer: [4096]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(io, &buffer);
     var wizard: Wizard = .{ .io = io, .arena = arena, .reader = &input.interface, .interactive = interactive, .text = original };
-    try wizard.questions(default_model);
+    try wizard.questions(default_model, cfg);
     const result = config.parse(arena, wizard.text);
     if (result.problem != null or result.tool_problem != null or wizard.text.len > max_bytes) return error.InvalidConfig;
     // The final reread-and-save section, under the lock named at
