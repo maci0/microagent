@@ -3182,6 +3182,79 @@ test "every reader of a count reads a quoted number the same way" {
     try std.testing.expectEqual(@as(?u64, null), maybeNum(unquoted, null));
 }
 
+// `numIndex` is the slot reader `applyCallDelta` sizes `calls` from, and its
+// three answers are load-bearing in opposite directions: an absent or JSON
+// null index means slot zero (providers omit it on a single-call stream),
+// while a present-but-unusable index -- negative, fractional-negative, NaN,
+// a bool, or past `usize` -- saturates to `maxInt(usize)` so the caller's
+// `idx >= max_tool_calls` cap drops the fragment and counts it over-cap.
+// Folding the second case into zero would land a bogus fragment's arguments
+// on slot zero and glue them onto the first call; folding the first into
+// saturation would drop every index-less single call. `countArg` is pinned
+// above, but nothing pinned this dispatch itself, so swapping the two
+// answers would pass every test that reads counts.
+test "a call index that is absent means the first call; one that is unusable is over every cap" {
+    try std.testing.expectEqual(@as(usize, 0), numIndex(null));
+    try std.testing.expectEqual(@as(usize, 0), numIndex(.{ .null = {} }));
+    try std.testing.expectEqual(@as(usize, 0), numIndex(.{ .integer = 0 }));
+    try std.testing.expectEqual(@as(usize, 3), numIndex(.{ .integer = 3 }));
+    try std.testing.expectEqual(@as(usize, 2), numIndex(.{ .string = "2" }));
+    try std.testing.expectEqual(@as(usize, 5), numIndex(.{ .float = 5.9 }));
+    const over = [_]std.json.Value{
+        .{ .integer = -1 },
+        .{ .float = -1.0 },
+        .{ .float = -0.5 },
+        .{ .float = std.math.nan(f64) },
+        .{ .bool = true },
+        .{ .string = "many" },
+        .{ .string = "-1" },
+        .{ .number_string = "18446744073709551616" },
+    };
+    for (over) |value| try std.testing.expectEqual(std.math.maxInt(usize), numIndex(value));
+    // A huge but representable index stays huge: it is the cap in
+    // `applyCallDelta`, not this reader, that refuses it.
+    try std.testing.expectEqual(@as(usize, 1_000_000), numIndex(.{ .integer = 1_000_000 }));
+}
+
+// `keepChanged` owns the stream's repeated strings: an equal value keeps the
+// existing allocation (providers repeat `model` on every chunk, so copying
+// per frame is an allocation per chunk), a changed value copies before the
+// old one is freed, and a frame that carried nothing leaves the field. The
+// pointer assertions are the point: an implementation that copied on every
+// call would still pass every value-only check in the stream tests while
+// leaking the old allocation and paying the per-chunk copy, and one that
+// freed before copying would leave a dangling field on allocation failure.
+test "a repeated string keeps its copy; a changed one replaces it; an absent one leaves it" {
+    const gpa = std.testing.allocator;
+    var current: []u8 = &.{};
+    defer if (current.len != 0) gpa.free(current);
+    // Absent on an empty field: still empty, nothing allocated.
+    try keepChanged(gpa, &current, null);
+    try std.testing.expectEqual(@as(usize, 0), current.len);
+    // First value: copied, and the copy is ours.
+    try keepChanged(gpa, &current, "model-a");
+    try std.testing.expectEqualStrings("model-a", current);
+    const kept = current.ptr;
+    // Same value again: the same allocation is kept.
+    try keepChanged(gpa, &current, "model-a");
+    try std.testing.expectEqualStrings("model-a", current);
+    try std.testing.expectEqual(kept, current.ptr);
+    // Absent again: left alone, allocation and all.
+    try keepChanged(gpa, &current, null);
+    try std.testing.expectEqual(kept, current.ptr);
+    // A changed value replaces it.
+    try keepChanged(gpa, &current, "model-b");
+    try std.testing.expectEqualStrings("model-b", current);
+    // An empty next is a real replacement (a blanked name), not an absence:
+    // it releases the old copy, and `ownString` answers the shared empty
+    // slice so the field reads empty without holding an allocation the
+    // next change would leak.
+    try keepChanged(gpa, &current, "");
+    try std.testing.expectEqual(@as(usize, 0), current.len);
+    try keepChanged(gpa, &current, "model-c");
+    try std.testing.expectEqualStrings("model-c", current);
+}
+
 // A quoted count past the ceiling, or below zero, is no count: `std.json`
 // keeps a bare integer that does not fit an `i64` as a `number_string`, so this
 // arm is the only spelling that can carry one, and saturating it the way the

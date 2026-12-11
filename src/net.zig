@@ -1869,6 +1869,53 @@ test "a key is only sent over a scheme that keeps it off the wire" {
     }
 }
 
+// `urlCarriesKey` above says where the key may go; these two say whether the
+// url can be dialled at all. Without them a hostless `https:///v1`, a space
+// in the path, or a bracketed `[::1]` passes the scheme check and fails
+// every request mid-run (`UriMissingHost`/`InvalidHostName`) instead of the
+// config refusal its caller promises -- and nothing else in the suite names
+// either predicate on the bracketed-IP or hostless spellings, so widening
+// `hasIpLiteralHost` to always-false or `hasUsableHost` to always-true would
+// pass every test above while silently re-opening that mid-run failure.
+test "a url with no usable host, or a bracketed IP host, is refused before a request" {
+    const usable = [_][]const u8{
+        "https://api.example.com/v1",
+        "http://localhost:4318/v1",
+        "https://api.example.com:8443/v1?x=1",
+        "http://127.0.0.1:8080/v1",
+        "http://[::1]:8080/v1",
+    };
+    for (usable) |url| try std.testing.expect(hasUsableHost(url));
+    const unusable = [_][]const u8{
+        "https:///v1",
+        "https://",
+        "https://api.example.com/v1 with space",
+        "https://api .example.com/v1",
+        "not a url",
+        "",
+    };
+    for (unusable) |url| try std.testing.expect(!hasUsableHost(url));
+    const literal = [_][]const u8{
+        "http://[::1]:8080/v1",
+        "https://[2606:4700:4700::1111]/v1",
+        "http://[127.0.0.1]/v1",
+    };
+    for (literal) |url| {
+        try std.testing.expect(hasIpLiteralHost(url));
+        try std.testing.expect(hasUsableHost(url));
+    }
+    const named = [_][]const u8{
+        "https://api.example.com/v1",
+        "http://localhost:1234/v1",
+        "http://127.0.0.1:8080/v1",
+        "https:///v1",
+        "not a url",
+        "",
+        "http://[::1",
+    };
+    for (named) |url| try std.testing.expect(!hasIpLiteralHost(url));
+}
+
 // The statuses and the transport errors decide whether a turn is asked again,
 // and a set that grows by accident retries a request the server has already
 // answered and refuses. 404 is the one exclusion, and it is pinned here

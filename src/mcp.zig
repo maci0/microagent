@@ -4143,6 +4143,16 @@ test "a remote entry's url, key variable and key header are held to what they ca
     try std.testing.expect(!validUrl("ftp://mcp.example.com/mcp"));
     try std.testing.expect(!validUrl("not a url"));
     try std.testing.expect(!validUrl(""));
+    // The dial guards `validUrl` composes: a bracketed IP literal parses and
+    // is loopback, but the http client cannot dial it, and a hostless or
+    // spaced url fails mid-run rather than at this check. Without these the
+    // `hasIpLiteralHost`/`hasUsableHost` clauses in `validUrl` could be
+    // removed and every case above still pass, so a remote entry naming
+    // `http://[::1]/mcp` would be skipped a turn later, mid-tool-call.
+    try std.testing.expect(!validUrl("http://[::1]:8080/mcp"));
+    try std.testing.expect(!validUrl("https://[2606:4700:4700::1111]/mcp"));
+    try std.testing.expect(!validUrl("https:///mcp"));
+    try std.testing.expect(!validUrl("https://mcp.example.com/mcp with space"));
 
     try std.testing.expect(validEnvName("EXA_API_KEY"));
     try std.testing.expect(!validEnvName(""));
