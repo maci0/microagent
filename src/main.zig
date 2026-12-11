@@ -4503,17 +4503,23 @@ const CallHistory = struct {
         }
     }
 
-    /// Whether this turn carried a call the last one did not, which is the only
-    /// thing that separates progress from a loop.
+    /// Whether this turn carried a repeatable call the last one did not, which
+    /// is the only thing that separates progress from a loop. `repeatable`
+    /// aligns with `calls` and is the judgement the caller already made for
+    /// this turn (see `repeatedTurn`): re-deriving it here parsed an `ast`
+    /// call's arguments again for every lookup the turn needed.
     ///
     /// The key it looks for is built in the history's own arena and handed
     /// back, so a lookup the run makes on every turn of a thousand does not
     /// leave a turn's worth of keys behind on the run's heap. One is enough:
     /// the call names and the arguments are the call's own bytes, so the key is
     /// the same on every turn and the one built first is reused.
-    fn madeProgress(self: *CallHistory, calls: []const chat_mod.ToolCall) bool {
-        for (calls) |call| {
-            if (!isRepeatable(call.name, call.args.items)) continue;
+    fn madeProgress(self: *CallHistory, calls: []const chat_mod.ToolCall, repeatable: []const bool) bool {
+        for (calls, 0..) |call, i| {
+            // Past the caller's judgement buffer (past the stream's call cap)
+            // the judgement is made here, so a longer slice is still answered
+            // exactly; within it, the caller's judgement is reused verbatim.
+            if (!(if (i < repeatable.len) repeatable[i] else isRepeatable(call.name, call.args.items))) continue;
             const key = callKey(self.arena, call.name, call.args.items) catch continue;
             defer self.arena.free(key);
             if (!self.set.contains(key)) return true;
@@ -4550,24 +4556,25 @@ fn isRepeatable(call_name: []const u8, args: []const u8) bool {
 /// `stuck_repeat_turns` rounds of nothing would otherwise stop every run that
 /// makes its changes in one turn, which is most of them.
 fn repeatedTurn(calls: []const chat_mod.ToolCall, history: *CallHistory, rounds: *usize) bool {
-    if (hasRepeatableCall(calls)) {
-        if (history.madeProgress(calls)) {
+    // One judgement per call for the whole turn, on the stack: at most
+    // `max_tool_calls` calls reach here, so the buffer is fixed-size and the
+    // turn spends no allocation to avoid re-parsing an `ast` call's arguments
+    // in both `hasRepeatableCall` and `madeProgress` below.
+    var repeatable: [stream_mod.max_tool_calls]bool = undefined;
+    var n_repeatable: usize = 0;
+    for (calls, 0..) |call, i| {
+        const rep = isRepeatable(call.name, call.args.items);
+        if (i < repeatable.len) repeatable[i] = rep;
+        if (rep) n_repeatable += 1;
+    }
+    if (n_repeatable != 0) {
+        if (history.madeProgress(calls, repeatable[0..@min(calls.len, repeatable.len)])) {
             rounds.* = 0;
         } else {
             rounds.* += 1;
         }
     }
     return rounds.* >= stuck_repeat_turns;
-}
-
-/// Whether any of this turn's calls is one the repeat count can judge. A turn
-/// of nothing but writes, or of names this program refused, has nothing to
-/// compare and must not be counted.
-fn hasRepeatableCall(calls: []const chat_mod.ToolCall) bool {
-    for (calls) |call| {
-        if (isRepeatable(call.name, call.args.items)) return true;
-    }
-    return false;
 }
 
 /// Provider usage is a baseline for messages that stay byte-identical. Estimate
@@ -7502,17 +7509,17 @@ test "two calls are the same call only when the name and the arguments both matc
     var third = [_]chat_mod.ToolCall{try newCall(arena, "c2", "read", "{}")};
     var fourth = [_]chat_mod.ToolCall{try newCall(arena, "c3", "search", "{}")};
     try history.record(&third);
-    try std.testing.expect(history.madeProgress(&fourth));
+    try std.testing.expect(history.madeProgress(&fourth, &.{true}));
 
     // Identical name and identical arguments is the same call.
     try history.record(&third);
-    try std.testing.expect(!history.madeProgress(&third));
+    try std.testing.expect(!history.madeProgress(&third, &.{true}));
 
     // One argument different is a different call: a `read` of another path is
     // the model asking something new, and a loop detector that called it the
     // same question would stop every run that walks a file one edit at a time.
     var fifth = [_]chat_mod.ToolCall{try newCall(arena, "c4", "read", "{\"path\":\"b\"}")};
-    try std.testing.expect(history.madeProgress(&fifth));
+    try std.testing.expect(history.madeProgress(&fifth, &.{true}));
 }
 
 test "the spend ceiling is set from a flag or its variable, and the run trace names it" {
