@@ -156,21 +156,33 @@ backup_of() {
   done
   return 1
 }
-# Put every file back where the copy in $work holds it. Split from the cleanup
-# below because the cases between them still need $work: a case restores the
-# tree so the next one starts from what was found, and only the exit path
-# discards the copies. Each restore is staged beside its target and renamed
-# over it, so a reader (a concurrent lint-versions run) never sees a
-# half-copied pin, and a kill mid-restore leaves either the old bytes or the
-# restored ones whole. A file with no backup (cleanup already ran, or the
-# interrupt landed before the backup loop finished) is skipped rather than
-# copied from a missing source over the live file.
+# Put a file back where its copy in $work holds it, or every file when
+# called with no argument. Split from the cleanup below because the cases
+# between them still need $work: a case restores its own file so the next
+# one starts from what was found, and only the exit path puts every file
+# back before discarding the copies. Each restore is staged beside its
+# target and renamed over it, so a reader (a concurrent lint-versions run)
+# never sees a half-copied pin, and a kill mid-restore leaves either the
+# old bytes or the restored ones whole. Restoring only the file a case
+# perturbed is not a shortcut around that guarantee: `expect` perturbs
+# exactly that one file, so the other eight are already byte-identical to
+# their backups and re-copying them 14 times over was eight ninths of the
+# restore syscalls for no state change. A file with no backup (cleanup
+# already ran, or the interrupt landed before the backup loop finished) is
+# skipped rather than copied from a missing source over the live file.
+restore_one() {
+  backup="$(backup_of "$1")"
+  test -f "$backup" || return 0
+  staged="$1.restore.$$"
+  cp "$backup" "$staged" && mv -f "$staged" "$1"
+}
 restore() {
+  if [ "$#" -gt 0 ]; then
+    restore_one "$1"
+    return
+  fi
   for file in $files; do
-    backup="$(backup_of "$file")"
-    test -f "$backup" || continue
-    staged="$file.restore.$$"
-    cp "$backup" "$staged" && mv -f "$staged" "$file"
+    restore_one "$file"
   done
 }
 # The exit path, on an interrupt as well as a normal finish, so an interrupted
@@ -248,7 +260,7 @@ expect() {
   file="$2"
   expect_ran=$((expect_ran + 1))
   shift 2
-  "$@" || { echo "$label: the perturbation itself failed, so the tree was never moved and a refusal here would prove nothing" >&2; bad=1; restore; return; }
+  "$@" || { echo "$label: the perturbation itself failed, so the tree was never moved and a refusal here would prove nothing" >&2; bad=1; restore "$file"; return; }
   # A perturbation that edited nothing proves nothing either: a sed matching
   # no line (a floor since bumped past the literal this case spells) leaves
   # the tree as it stood, lint-versions accepts it, and the case below would
@@ -261,7 +273,7 @@ expect() {
   if cmp -s "$backup_path" "$file"; then
     echo "$label: $file was not changed by its perturbation, so nothing was asked of the gate" >&2
     bad=1
-    restore
+    restore "$file"
     return
   fi
   lint_versions
@@ -272,7 +284,7 @@ expect() {
     echo "  $file carries the edit, and the gate did not notice it" >&2
     bad=1
   fi
-  restore
+  restore "$file"
 }
 
 # Edit a file in place, POSIX sh and POSIX sed on either platform. `sed -i`
