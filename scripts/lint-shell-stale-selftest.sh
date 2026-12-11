@@ -163,6 +163,42 @@ expect_stale_first() {
   fi
 }
 expect_stale_first
+# A checker that errors over the stripped copies (an enable name this
+# checker does not have, exit past 1) never asked which checks fire, so
+# the raised set is empty rather than judged. Without that refusal the
+# cases above still pass -- the live file carries no directive to judge --
+# while a directive the tree does raise elsewhere could be flagged stale
+# over a tree never checked, or a clean tree accepted over one never read.
+# Planted by asking run_stale with a bogus enable appended, so the refusal
+# named is the checker's own failure, not a stale directive's.
+if SHELLCHECK_OPTS="$SHELLCHECK_OPTS --enable=no-such-check-planted-here" sh "$stale" "$work/live.sh" >/dev/null 2>"$work/bad-opts.err"; then
+  echo "a checker that errors over the stripped copies: lint-shell-stale accepted a tree whose raised set was never asked" >&2
+  bad=1
+elif ! grep -q 'which checks fire was never asked' "$work/bad-opts.err"; then
+  echo "a checker that errors over the stripped copies: lint-shell-stale refused, but not for the checker failing" >&2
+  cat "$work/bad-opts.err" >&2
+  bad=1
+else
+  echo "a checker that errors over the stripped copies: refused, as it should"
+fi
 
+# No `.sh` copy was made of the inputs (a body handed over under another
+# name), so the checker would judge an empty tree and flag every live
+# directive over it. Planted with a non-`.sh` input, which the script
+# copies yet never finds: deleting the empty-copies refusal makes the
+# checker error over no files instead, and the message is what tells
+# the two refusals apart.
+printf '%s\n' '#!/bin/sh' 'set -eu' 'printf "%s\n" hi' > "$work/case.txt"
+if SHELLCHECK_OPTS="$SHELLCHECK_OPTS" sh "$stale" "$work/case.txt" >/dev/null 2>"$work/no-copy.err"; then
+  echo "no '.sh' copy of the inputs: lint-shell-stale accepted a tree it never copied" >&2
+  bad=1
+elif ! grep -q "no '.sh' copy was made" "$work/no-copy.err"; then
+  echo "no '.sh' copy of the inputs: lint-shell-stale refused, but not for copying nothing" >&2
+  cat "$work/no-copy.err" >&2
+  bad=1
+else
+  echo "no '.sh' copy of the inputs: refused, as it should"
+fi
+rm -f "$work/case.txt"
 test "$bad" -eq 0
 echo "lint-shell-stale refuses every stale directive it is asked to refuse, and accepts the live ones"

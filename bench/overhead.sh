@@ -298,6 +298,54 @@ print(ms, end="")
 		peak=-
 		failed=1
 	fi
+	# A peak that is not a positive count is no measurement either, though
+	# maxrss exited 0 printing it: maxrss sums per-group VmHWM marks and
+	# refuses a zero total, so what it prints on success is a positive
+	# decimal count -- but only the count is checked here, not whether the
+	# printer was maxrss at all. A `garbage`, `-5`, `0`, or padded
+	# past-2**53-1 spelling read beside measured peaks and exited 0, the
+	# empty-startup shape in this column: a regression gate reading the
+	# column saw a number where none was taken, or a bound two different
+	# peaks would read back as one. Checked on the spelling, leading
+	# zeros aside, as counts.counted checks a tokens field and as the
+	# tokens column below checks its own; the column then carries the
+	# stripped spelling, so the printed peak is the count read.
+	case "$peak" in
+	'' | - | *[!0-9]*)
+		peak=-
+		failed=1
+		;;
+	*)
+		peak_digits=$peak
+		while [ "${peak_digits#0}" != "$peak_digits" ] && [ -n "${peak_digits#0}" ]; do peak_digits=${peak_digits#0}; done
+		case ${#peak_digits} in
+		16)
+			if [ "$peak_digits" -gt 9007199254740991 ]; then
+				peak=-
+				failed=1
+			else
+				peak=$peak_digits
+			fi
+			;;
+		*[!0-9]*)
+			peak=-
+			failed=1
+			;;
+		0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15)
+			if [ "$peak_digits" = 0 ]; then
+				peak=-
+				failed=1
+			else
+				peak=$peak_digits
+			fi
+			;;
+		*)
+			peak=-
+			failed=1
+			;;
+		esac
+		;;
+	esac
 
 	# The startup column above comes from hyperfine, which has the resolution
 	# for a sub-millisecond figure. This clock does not: two back-to-back

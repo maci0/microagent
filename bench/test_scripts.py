@@ -604,6 +604,57 @@ def check_gauntlet_verify_failed(directory: Path, env: dict[str, str]) -> None:
     expect(result.returncode == 0 and "FAILED" not in result.stdout, result)
 
 
+def check_overhead_peak_spellings(directory: Path, env: dict[str, str]) -> None:
+    """A successful maxrss peak that is not a positive exact count fails the run.
+
+    `garbage`, `-5`, `0`, and past 2**53-1 spellings read beside measured
+    peaks while exiting 0; the bound itself and a padded spelling measure.
+    """
+    commands = directory / "bin"
+    # A peak maxrss prints on a successful exit that is not a positive
+    # count in the exact bound overhead.sh holds for its other counts --
+    # `garbage`, `-5`, `0`, past 2**53-1 -- read beside measured peaks
+    # while the run exited 0, the empty-startup shape in this column. A
+    # stand-in python3 answers maxrss with each spelling and delegates
+    # every other call; the bound itself and a padded spelling measure,
+    # the latter stripped, as counts.counted reads a tokens field.
+    executable(commands / "claude", "import sys\nprint('pong')\n")
+    executable(
+        commands / "hyperfine",
+        "import pathlib,sys\n"
+        "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
+        'destination.write_text(\'{"results":[{"mean":0.001}]}\')\n',
+    )
+    real_python = sys.executable
+    for spelling, measured, shown in (
+        ("garbage", False, "-"),
+        ("-5", False, "-"),
+        ("0", False, "-"),
+        ("000", False, "-"),
+        ("+5", False, "-"),
+        ("1.5", False, "-"),
+        ("9007199254740993", False, "-"),
+        ("9007199254740991", True, "9007199254740991"),
+        ("000123", True, "123"),
+    ):
+        executable(
+            commands / "python3",
+            "import subprocess,sys\n"
+            "if any('maxrss' in a for a in sys.argv[1:]):\n"
+            f" print({spelling!r})\n"
+            " sys.exit(0)\n"
+            f"sys.exit(subprocess.run([{real_python!r}] + sys.argv[1:]).returncode)\n",
+        )
+        work_env = dict(env, BENCH_WORK=str(directory / "peak-spelling-work"))
+        result = run(ROOT / "bench/overhead.sh", "claude", env=work_env)
+        lines = result.stdout.splitlines()
+        columns = lines[2].split() if len(lines) > 2 else []
+        detail = (spelling, shown, measured, result)
+        expect(bool(columns) and columns[2] == shown and (result.returncode == 0) == measured, detail)
+    (commands / "python3").unlink()
+    executable(commands / "claude", "import sys\nif '--version' in sys.argv: sys.exit(7)\nprint('pong')\n")
+
+
 def check_overhead_peak_and_no_clock(directory: Path, env: dict[str, str]) -> None:
     """A `-` peak or a `no-clock` wall fails the run, not only the column.
 
@@ -620,6 +671,7 @@ def check_overhead_peak_and_no_clock(directory: Path, env: dict[str, str]) -> No
     spelling beside measured rows while exiting 0.
     """
     commands = directory / "bin"
+    check_overhead_peak_spellings(directory, env)
     executable(
         commands / "hyperfine",
         "import pathlib,sys\n"
