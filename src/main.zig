@@ -1971,8 +1971,12 @@ fn temperature(buf: []u8, from: []const u8, value: []const u8, out: *?f64) ?[]co
     // `-0` reaches here: it is in range, and it is also a spelling of zero no
     // provider has to read as the greedy decode the range promises. Stored as
     // positive zero, it is written `0`, and the two spellings of the one value
-    // cannot diverge on the wire.
-    out.* = n + 0;
+    // cannot diverge on the wire. A subnormal reaches here too (`1e-320`):
+    // in range and nearer zero than any temperature a provider distinguishes,
+    // `[d]` would spell it as a 322-digit decimal a JSON reader parses back
+    // to a different value, so the same collapse to zero keeps the wire
+    // spelling the value the range check accepted.
+    out.* = if (n < std.math.floatMin(f64)) min_temperature else n + 0;
     return null;
 }
 
@@ -4003,7 +4007,11 @@ const Budget = struct {
     /// when the budget covers it.
     fn canAffordWait(self: Budget, io: Io, want_ms: u64) bool {
         const left = self.remainingMs(io) orelse return true;
-        return want_ms < left;
+        // `<=`, not `<`: a wait exactly filling what is left is covered, and
+        // `<` refused it, ending a run whose budget the wait would have
+        // exactly spent. The sub-millisecond remainder `remainingMs`
+        // truncates is the only slack either way.
+        return want_ms <= left;
     }
 
     /// The same budget with `seconds` more to run. The final push is the one
@@ -9125,6 +9133,11 @@ test "a temperature is a number in range, or a message naming both" {
     try std.testing.expect(temperature(&buf, "--temperature", "-0", &out) == null);
     try std.testing.expectEqual(@as(?f64, 0), out);
     try std.testing.expect(!std.math.signbit(out.?));
+    // A subnormal is in range but below every temperature a provider
+    // distinguishes, and `[d]` spells `1e-320` as 322 digits: stored as the
+    // zero it collapses to, the wire carries the value that was accepted.
+    try std.testing.expect(temperature(&buf, "--temperature", "1e-320", &out) == null);
+    try std.testing.expectEqual(@as(?f64, 0), out);
 
     // The two a provider would answer 400 for, and `nan`, which no comparison
     // is true of and so fails the same range check the out-of-range values do.
@@ -9414,8 +9427,9 @@ test "a turn that outgrows the retained size gives the memory back" {
 // second billable refusal the header was there to prevent. So the decision is
 // the budget's.
 //
-// The two ends only, because std.testing.io's clock does not advance and a
-// deadline between them is arithmetic that needs a real one.
+// The ends, and the exact fit between them, because std.testing.io's clock
+// does not advance: a deadline built off one reading is still that reading
+// when the wait is asked of it, so the fit is exact arithmetic.
 test "a wait the budget cannot cover is not taken" {
     // No budget: every wait is affordable, which is the behaviour for a run
     // nobody put a ceiling on. This is the two-minute ask and the run's own
@@ -9423,6 +9437,15 @@ test "a wait the budget cannot cover is not taken" {
     const unbounded: Budget = .{};
     try std.testing.expect(unbounded.canAffordWait(std.testing.io, net.max_retry_after_ms));
     try std.testing.expect(unbounded.canAffordWait(std.testing.io, net.retryBackoffMs(2, max_backoff_ms)));
+
+    // Exactly covered: a wait filling what is left is affordable, where `<`
+    // refused it and ended a run the wait would have exactly spent. The
+    // second reading is taken after the deadline is built, so what is left
+    // is the truncated remainder the first check reads back.
+    const exact: Budget = .of(Io.Timestamp.now(std.testing.io, budget_clock).nanoseconds, 5);
+    const left_ms = exact.remainingMs(std.testing.io).?;
+    try std.testing.expect(exact.canAffordWait(std.testing.io, left_ms));
+    try std.testing.expect(!exact.canAffordWait(std.testing.io, left_ms + 1));
 
     // Spent: nothing is affordable, not even a millisecond, so no attempt is
     // made and the run ends with the reason already on stderr.
