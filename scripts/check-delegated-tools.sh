@@ -37,7 +37,7 @@
 # wrapper counts the skips out loud. What is refused is calling that run
 # full coverage. CI runs this before the test steps, so a runner missing a
 # tool fails the job there rather than passing the suite without it.
-set -u
+set -eu
 
 bad=0
 for tool in rg ast-grep; do
@@ -94,8 +94,13 @@ for tool in rg ast-grep; do
       waited=$((waited + 10))
     fi
   done
-  wait "$probe" 2>/dev/null
-  probe_rc=$?
+  # Guarded: under `set -e` a bare `wait` of a killed or failed probe
+  # (143 past the deadline, 127 when it cannot spawn) would exit here
+  # with the probe's status before the refusal below could print.
+  wait "$probe" 2>/dev/null || probe_rc=$?
+  case "$probe_rc" in
+  '') probe_rc=0 ;;
+  esac
   test "$probe_rc" -eq 0 && test "$waited" -lt 50 && continue
   bad=1
   case "$tool" in

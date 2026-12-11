@@ -21,7 +21,7 @@
 # the count and the causes sit together.
 #
 # Usage: run-test.sh <command...>
-set -u
+set -eu
 
 test "${1:-}" != "" || { echo "usage: run-test.sh <command...>" >&2; exit 2; }
 

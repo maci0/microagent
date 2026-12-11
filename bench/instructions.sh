@@ -270,17 +270,19 @@ export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$root/.zig-cache/global}"
 # older tree is otherwise measured as this tree's work. Two candidates
 # matching this tree are one build_options spelled twice; differing ones
 # are refused rather than guessed between.
-opts_candidates=$({
+opts_candidates_raw=$({
 	for cache_dir in "$root/.zig-cache/o" "$root/.zig-cache/c"; do
 		[ -d "$cache_dir" ] || continue
 		find "$cache_dir" -maxdepth 2 -name options.zig -type f -printf '%T@ %p\n' 2>/dev/null || true
 	done
-} | sort -rn)
+})
+opts_candidates=$(printf '%s\n' "$opts_candidates_raw" | sort -rn)
 # Fingerprint sources build.zig derives the options from. When they are
 # present (every real checkout) a candidate must match them; a stand-in
 # tree without them falls back to the newest candidate, as before.
 want_version=
-[ -f "$root/build.zig.zon" ] && want_version=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p' "$root/build.zig.zon" | head -n 1)
+want_version_raw=
+[ -f "$root/build.zig.zon" ] && want_version_raw=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p' "$root/build.zig.zon") && want_version=$(printf '%s\n' "$want_version_raw" | head -n 1)
 have_fingerprint=0
 if [ -n "$want_version" ] && [ -f "$root/config.example.toml" ]; then
 	have_fingerprint=1
@@ -295,7 +297,8 @@ while IFS=' ' read -r _mtime candidate; do
 		[ -n "$opts" ] || opts=$candidate
 		continue
 	fi
-	cand_version=$(sed -n 's/^pub const version: \[\]const u8 = "\([^"]*\)".*/\1/p' "$candidate" | head -n 1)
+	cand_version_raw=$(sed -n 's/^pub const version: \[\]const u8 = "\([^"]*\)".*/\1/p' "$candidate")
+	cand_version=$(printf '%s\n' "$cand_version_raw" | head -n 1)
 	[ "$cand_version" = "$want_version" ] || continue
 	# The template is embedded as one escaped string literal. Decode it with
 	# awk's own escapes (`\n`, `\"`, `\\` are the forms zig emits for this
@@ -758,7 +761,10 @@ while IFS='|' read -r name filter units; do
 		# plainly covers read as wider than it, and an awk double cannot
 		# spell the products past 2^53 exactly. The spelling form decides
 		# each of those at its exact value.
-		spread_wide=$( { cat "$work/bigint.awk"; printf '%s\n' 'END { print (cmpstr(mulstr(spread, "100"), mulstr(mulstr(per, tol), units)) > 0) }'; } | awk -f - -v spread="$spread" -v per="$per" -v tol="$tolerance" -v units="$units" /dev/null) || exit 2
+		spread_program="$work/spread.awk"
+		cat "$work/bigint.awk" >"$spread_program" || exit 2
+		printf '%s\n' 'END { print (cmpstr(mulstr(spread, "100"), mulstr(mulstr(per, tol), units)) > 0) }' >>"$spread_program" || exit 2
+		spread_wide=$(awk -f "$spread_program" -v spread="$spread" -v per="$per" -v tol="$tolerance" -v units="$units" /dev/null) || exit 2
 		if [ "$spread_wide" = 1 ]; then
 			printf 'bench/instructions.sh: row %s repeats by %s instructions over %s units, which is a wider spread than the +/-%s%% band it is judged in (%s per unit): the machine moved the number, so this run has no verdict to give\n' \
 				"$name" "$spread" "$units" "$tolerance" "$per" >&2
@@ -801,7 +807,10 @@ while IFS='|' read -r name filter units; do
 		# spelled -9.2e18 and read every row improved). Spellings past
 		# either arithmetic's bound -- a recorded baseline, a tolerance
 		# at the signed ceiling -- are decided at their exact values.
-		direction=$( { cat "$work/bigint.awk"; printf '%s\n' 'END { lo = mulstr(per, "100"); if (cmpstr(lo, mulstr(want, addstr("100", tol))) > 0) print "regressed"; else if (cmpstr(tol, "100") <= 0 && cmpstr(lo, mulstr(want, subdec("100", tol))) < 0) print "improved" }'; } | awk -f - -v per="$per" -v want="$want" -v tol="$tolerance" /dev/null) || exit 2
+		direction_program="$work/direction.awk"
+		cat "$work/bigint.awk" >"$direction_program" || exit 2
+		printf '%s\n' 'END { lo = mulstr(per, "100"); if (cmpstr(lo, mulstr(want, addstr("100", tol))) > 0) print "regressed"; else if (cmpstr(tol, "100") <= 0 && cmpstr(lo, mulstr(want, subdec("100", tol))) < 0) print "improved" }' >>"$direction_program" || exit 2
+		direction=$(awk -f "$direction_program" -v per="$per" -v want="$want" -v tol="$tolerance" /dev/null) || exit 2
 		if [ "$direction" = regressed ]; then
 			printf '  REGRESSION: %s is %s per unit, baseline %s (band +/-%s%%): fix the code that retired more\n' \
 				"$name" "$per" "$want" "$tolerance"
