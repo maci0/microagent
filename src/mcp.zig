@@ -1073,7 +1073,14 @@ pub const Servers = struct {
         // No tools is the empty entry list callers join: the walks below
         // would add nothing and allocate nothing, so returning early saves
         // them on every request of a run with no remote tool.
-        if (self.toolCount() == 0) return "";
+        //
+        // The sizing walk below already counts the tools as it sums their
+        // lengths, so it doubles as this check: a separate `toolCount()`
+        // pass here walked every server and tool once per turn only to be
+        // walked again at once for the size and a third time for the write.
+        // `size == 0` after the walk is exactly "no tools", because every
+        // tool adds at least `mcp_tool_entry_bytes` (> 0) even when all
+        // three of its strings are empty.
         var buf: std.ArrayList(u8) = .empty;
         // Every byte an entry needs is one of its own strings or a fixed number
         // of bytes of punctuation, so the whole is known before the first
@@ -1087,15 +1094,24 @@ pub const Servers = struct {
                 size += tool.exposed.len + tool.description.len + tool.schema.len + mcp_tool_entry_bytes;
             }
         }
+        if (size == 0) return "";
         try buf.ensureTotalCapacity(arena, size);
         // Written straight into `buf` rather than through a per-tool buffer
         // copied in afterwards: the entry's bytes were made twice on the
         // arena (once in the scratch, once in the whole) for every tool of
         // every server, and the scratch is dead the moment it is copied.
         var aw = std.Io.Writer.Allocating.fromArrayList(arena, &buf);
+        // The comma is written before every entry but the first, decided by
+        // position in the walk rather than by asking the writer what it
+        // holds: `aw.written()` recomputed the buffered length through the
+        // writer's state for every tool of every turn to learn what the
+        // loop counter already knows. Same bytes: the first entry is still
+        // comma-less and every later one still gets exactly one.
+        var first = true;
         for (self.items) |server| {
             for (server.tools) |tool| {
-                if (aw.written().len != 0) try aw.writer.writeByte(',');
+                if (!first) try aw.writer.writeByte(',');
+                first = false;
                 try aw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
                 try chat.writeJsonString(&aw.writer, tool.exposed);
                 try aw.writer.writeAll(",\"description\":");
