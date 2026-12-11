@@ -74,7 +74,14 @@ record_run_row() {
 import fcntl, json, os, sys, time
 
 path, row_text, *fields = sys.argv[1:]
-row = json.loads(row_text)
+try:
+    row = json.loads(row_text)
+except (ValueError, RecursionError):
+    print(
+        "bench/rows.sh: this row is not JSON, so it cannot be recorded as one measurement and is refused (exit 2)",
+        file=sys.stderr,
+    )
+    raise SystemExit(2) from None
 run = row.get("run")
 # A row with no run (or no identity fields at all) has no dedup identity:
 # canon(None) matched any earlier run-less row on the same fields, so a
@@ -86,6 +93,23 @@ run = row.get("run")
 if not isinstance(row, dict) or "run" not in row or run is None or run == "" or not fields:
     print(
         "bench/rows.sh: this row names no run (or no identity fields), so it cannot be told from another measurement and is refused (exit 2)",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+# A named identity field the row does not carry is the same fault one
+# field later: canon(None) for the missing task matched any earlier
+# task-less row of this run, so a second distinct measurement was
+# silently dropped as a repeat (exit 0, no row) while a later row
+# carrying the task appended beside it, and the group a reader takes
+# held a sample count nobody chose. A present null is a value a writer
+# spells deliberately, so only absence refuses, as absence of run does
+# above.
+missing = [name for name in fields if name not in row]
+if missing:
+    print(
+        "bench/rows.sh: this row names no "
+        + ", ".join(missing)
+        + ", so it cannot be told from another measurement and is refused (exit 2)",
         file=sys.stderr,
     )
     raise SystemExit(2)

@@ -110,6 +110,19 @@ def _run_result(interrupted: int, *, expired: bool, result: bytes) -> int:
     if not result:
         print("run_limited: supervisor exited without a command status", file=sys.stderr)
         return 1
+    # The status the supervisor answers with is a signed decimal it wrote
+    # itself; anything else in the pipe is a torn or foreign write, and
+    # `int()` on it raised out of `run` after the finally had already
+    # killed the group, so the caller saw a traceback where it reads an
+    # exit code. Garbage decides nothing: name it and refuse as the empty
+    # case does, never as an invented status a gate could read as the
+    # command's own. The spelling is checked before `int()` as in `main`:
+    # a status past `int()`'s digit limit raises there too, so the check
+    # stays on the bytes: ASCII digits with one leading minus.
+    body = result[1:] if result[:1] == b"-" else result
+    if not body or not body.isdigit() or not result.isascii():
+        print("run_limited: supervisor answered a status that is not a decimal exit code", file=sys.stderr)
+        return 1
     code = int(result)
     return code if code >= 0 else 128 - code
 
