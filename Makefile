@@ -273,7 +273,7 @@ help:
 	  'required-zig-version  the zig version build.zig.zon declares' \
 	  'required-shellcheck-version  the shellcheck version setup-linters installs' \
 	  'required-uv-version   the uv version setup-linters installs' \
-	  'clean                 remove zig-out, .zig-cache, dist and the Harbor musl binary'
+	  'clean                 remove zig-out, .zig-cache, dist, the cross-build prefix (.scratch/cross) and the Harbor musl binary'
 
 # The version build.zig.zon declares. ci.yml and release.yml both refuse a
 # release whose tag and whose binary disagree, and both read it through here so
