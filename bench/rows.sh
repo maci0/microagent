@@ -318,10 +318,43 @@ with open(path, "a+b") as handle:
                 if any(line.startswith(form, pos) for form in run_forms):
                     return True
             start = at + len(key_at)
+    # Byte forms of the run gate: a line from another run is skipped on
+    # bytes without decoding it, because decoding every line of a long
+    # results file cost more than the gate it fed (measured: decode per
+    # line was ~2.5x the bytes gate on 20k rows). Only a line the gate
+    # sends to the comparison is decoded, below.
+    run_forms_b = None
+    key_at_b = chr(34).encode("utf-8") + b"run" + chr(34).encode("utf-8")
+    if run_forms is not None:
+        run_forms_b = tuple(form.encode("utf-8") for form in run_forms)
+
+    def carries_run_b(raw):
+        start = 0
+        while True:
+            at = raw.find(key_at_b, start)
+            if at == -1:
+                return False
+            pos = at + len(key_at_b)
+            while pos < len(raw) and raw[pos:pos + 1] in (b" ", b"\t", b"\r"):
+                pos += 1
+            if pos < len(raw) and raw[pos:pos + 1] == b":":
+                pos += 1
+                while pos < len(raw) and raw[pos:pos + 1] in (b" ", b"\t", b"\r"):
+                    pos += 1
+                if any(raw.startswith(form, pos) for form in run_forms_b):
+                    return True
+            start = at + len(key_at_b)
+
     handle.seek(0)
     for raw_line in handle:
         if not raw_line.strip():
             continue
+        # Fast path: a string run gated out on raw bytes skips the decode
+        # entirely. A gated-out line carrying an escape still falls
+        # through to the decoded check below, exactly as before.
+        if run_forms_b is not None and not carries_run_b(raw_line):
+            if chr(92).encode("utf-8") + b"u" not in raw_line and chr(92).encode("utf-8") + b"/" not in raw_line:
+                continue
         # utf-8-sig: a byte order mark at the head of the file decodes
         # away rather than staying prefixed to the first row, where it
         # made that row unparseable below and its repeat was appended

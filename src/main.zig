@@ -3103,11 +3103,14 @@ fn parseModelIds(arena: std.mem.Allocator, body_in: []const u8, limits: ?*std.Ar
     // mark ahead of the body, and the parser refuses it there, so discovery
     // named every such provider's list invalid. The mark is not content.
     const body = chat_mod.stripBom(body_in);
-    var scanner = std.json.Scanner.initCompleteInput(arena, body);
-    defer scanner.deinit();
-    while (try scanner.next() != .end_of_document) {
-        if (scanner.stackHeight() > max_models_json_depth) return error.InvalidModelList;
-    }
+    // Depth-bounded before the parse, as before, but by a byte scan rather
+    // than a full scanner tokenization: the scanner pre-pass walked the
+    // whole body tokenizing every value only to measure nesting, then the
+    // parser tokenized it all again — two full passes over a provider body
+    // (up to 4 MiB) to read a few hundred ids. The byte scan tracks only
+    // string/escape state and bracket depth, and the parser remains the
+    // authority on validity for everything that passes it.
+    if (jsonDepthExceeds(body, max_models_json_depth)) return error.InvalidModelList;
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
     if (value != .object) return error.InvalidModelList;
     const data = value.object.get("data") orelse return error.InvalidModelList;
@@ -3141,6 +3144,40 @@ fn parseModelIds(arena: std.mem.Allocator, body_in: []const u8, limits: ?*std.Ar
         }
     }.lessThan);
     return ids.items;
+}
+
+/// Whether `body` nests containers deeper than `max`, by bracket depth
+/// outside strings. Brackets inside a string (escaped or not) do not
+/// count; a backslash escapes the next byte inside a string. Returns
+/// false for malformed JSON — the parser that follows refuses it — so
+/// this scan decides only the depth refusal, never validity. One pass,
+/// no allocation, no tokenization.
+fn jsonDepthExceeds(body: []const u8, max: usize) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var escaped = false;
+    for (body) |c| {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '{', '[' => {
+                depth += 1;
+                if (depth > max) return true;
+            },
+            '}', ']' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
 }
 
 fn modelTokenLimit(item: std.json.Value, key: []const u8) ?u32 {
@@ -5946,11 +5983,7 @@ fn readProviderError(io: Io, arena: std.mem.Allocator, timeout: u32, reader: *Io
 }
 
 fn isContextRejection(arena: std.mem.Allocator, body: []const u8) bool {
-    var scanner = std.json.Scanner.initCompleteInput(arena, body);
-    defer scanner.deinit();
-    while ((scanner.next() catch return false) != .end_of_document) {
-        if (scanner.stackHeight() > max_models_json_depth) return false;
-    }
+    if (jsonDepthExceeds(body, max_models_json_depth)) return false;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return false;
     if (value != .object) return false;
     const details = value.object.get("error") orelse return false;

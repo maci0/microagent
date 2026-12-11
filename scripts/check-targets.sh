@@ -117,9 +117,10 @@ sed -n 's/^_ARCH_ALIASES = {\(.*\)}$/\1/p' "$adapter" >"$work/aliases_line"
 tr ',' '\n' <"$work/aliases_line" >"$work/aliases_pairs"
 sed -n 's/^[[:space:]]*"[^"]*":[[:space:]]*"\([^"]*\)"[[:space:]]*$/\1/p' "$work/aliases_pairs" >"$work/aliases"
 sed -n 's/^[[:space:]]*"\([^"]*\)":[[:space:]]*"[^"]*"[[:space:]]*$/\1/p' "$work/aliases_pairs" >"$work/alias_keys"
+alias_keys="$(cat "$work/alias_keys")"
 for key in amd64 arm64; do
 	case "
-$(cat "$work/alias_keys")
+$alias_keys
 " in
 	*"
 $key

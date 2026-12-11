@@ -115,8 +115,10 @@ def trial_row(trial: Path) -> tuple[object, str, str, object] | None:
     reward = as_dict(as_dict(data.get("verifier_result")).get("rewards")).get("reward")
     agent = as_dict(data.get("agent_result"))
     tokens = f"{count_of(agent.get('n_input_tokens'))}/{count_of(agent.get('n_output_tokens'))}"
-    started = data.get("started_at") if isinstance(data.get("started_at"), str) else None
-    finished = data.get("finished_at") if isinstance(data.get("finished_at"), str) else None
+    started_raw = data.get("started_at")
+    started = started_raw if isinstance(started_raw, str) else None
+    finished_raw = data.get("finished_at")
+    finished = finished_raw if isinstance(finished_raw, str) else None
     # Only a string names the task: a list/dict `task_name` is unhashable and
     # crashed the duplicate count in `sample_refusal` with a traceback
     # instead of a refusal, and a number printed as a name nobody searched.
