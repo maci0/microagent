@@ -83,6 +83,16 @@ DESCENDANT_WAIT_S = 30.0
 
 libc = ctypes.CDLL(None, use_errno=True)
 
+# One measurement at a time per process. The reaps below are `waitpid(-1)`,
+# which returns whichever traced child any thread's wait reaches first: two
+# measurements running together hand one thread the other's stops, so its
+# root never reaches its exec stop while the other waits forever for stops
+# already consumed -- a deadlock, not a wrong number. Serializing here is
+# the whole fix for that interleaving; what the number costs is waiting for
+# the measurement ahead of it, which is microseconds-to-seconds beside a
+# bench that already waits for the command itself.
+_measure_lock = threading.Lock()
+
 
 @cache
 def _libc_ptrace() -> object:
@@ -172,31 +182,38 @@ def kill_traced(pids: set[int]) -> None:
     for pid in sorted(pids, reverse=True):
         with suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)
-    while True:
-        try:
-            pid, status = os.waitpid(-1, os.WNOHANG | WALL)
-        except ChildProcessError:
-            # Already reaped: a stop racing the kill above reaped it, and
-            # there is nothing left to wait for. Raising here escaped the
-            # cleanup in _peak_rss_kb and masked the failure being cleaned
-            # up after, leaving the caller to report a reap error for a
-            # child that is, in fact, gone.
-            return
-        if pid == 0:
+    while pids:
+        for pid in list(pids):
+            try:
+                seen, status = os.waitpid(pid, os.WNOHANG | WALL)
+            except ChildProcessError:
+                # Reaped elsewhere -- by a stop racing the kill above -- so
+                # there is nothing left for this pid. Raising here escaped
+                # the cleanup in _peak_rss_kb and masked the failure being
+                # cleaned up after, leaving the caller to report a reap
+                # error for a child that is, in fact, gone.
+                pids.discard(pid)
+                continue
+            if seen == 0:
+                continue
+            if os.WIFSTOPPED(status):
+                with suppress(OSError):
+                    ptrace(PTRACE_CONT, seen, signal.SIGKILL)
+            elif os.WIFEXITED(status) or os.WIFSIGNALED(status):
+                pids.discard(seen)
+        if pids:
             # A process stopped at its exit stop does not die on SIGKILL
             # until the tracer resumes it, so a wait that reports nothing
             # ready is answered by resuming every survivor with the kill
-            # signal, not by waiting again: the wait alone never ends.
+            # signal, not by waiting again: the wait alone never ends. The
+            # wait is per-pid now: `waitpid(-1)` reaped whichever child of
+            # this process reached it first, including children this
+            # measurement does not own, whose owners then waited on a pid
+            # already gone.
             for survivor in list(pids):
                 with suppress(OSError):
                     ptrace(PTRACE_CONT, survivor, signal.SIGKILL)
             time.sleep(0.001)
-            continue
-        if os.WIFSTOPPED(status):
-            with suppress(OSError):
-                ptrace(PTRACE_CONT, pid, signal.SIGKILL)
-        elif os.WIFEXITED(status) or os.WIFSIGNALED(status):
-            pids.discard(pid)
 
 
 def _raise(signum: int, _frame: object) -> NoReturn:
@@ -219,6 +236,10 @@ def peak_rss_kb(argv: list[str]) -> int:
     # works; a caller measuring from a worker thread keeps the plain path and
     # its own signal handling, as it had before.
     previous: dict[int, object] = {}
+    # Held under `_measure_lock` (see its definition): signal-handler
+    # install and restore below run inside the same serialization, so two
+    # measurements cannot interleave a restore over the other's handler.
+    _measure_lock.acquire()
     try:
         # Inside the try, not before it: a signal arriving between the two
         # installs raised through _raise with SIGTERM already pointing at it
@@ -237,6 +258,7 @@ def peak_rss_kb(argv: list[str]) -> int:
             # good. Restore is best-effort per signum for the same reason.
             with suppress(OSError):
                 signal.signal(signum, handler)
+        _measure_lock.release()
 
 
 def _continue_traced(pid: int, pending: set[int], deliver: int = 0, *, arm: bool = False) -> None:
@@ -322,29 +344,43 @@ def _trace_tree(root: int, argv0: str, state: _TraceState) -> tuple[int, dict[in
     live = state.live
     root_exit: int | None = None
     deadline: float | None = None
-    while True:
-        try:
-            seen, status = os.waitpid(-1, os.WNOHANG | WALL)
-        except ChildProcessError:
+    while live:
+        # One wait per owned pid, never `waitpid(-1)`: the any-child wait
+        # reaped whichever child of this process reached it first,
+        # including children this measurement does not own (a sibling
+        # measurement's root, a caller's own fork), and the owner then
+        # waited forever on stops already consumed. `_measure_lock` keeps
+        # two measurements from interleaving here at all; the per-pid wait
+        # keeps an unrelated child of the same process out of these reaps.
+        progressed = False
+        for seen in list(live):
+            try:
+                pid_got, status = os.waitpid(seen, os.WNOHANG | WALL)
+            except ChildProcessError:
+                live.discard(seen)
+                pending.discard(seen)
+                progressed = True
+                continue
+            if pid_got == 0:
+                continue
+            progressed = True
+            if os.WIFSTOPPED(status):
+                _on_stop(state, pid_got, status, argv0)
+            elif os.WIFEXITED(status) or os.WIFSIGNALED(status):
+                live.discard(pid_got)
+                pending.discard(pid_got)
+                if pid_got == root:
+                    root_exit = os.waitstatus_to_exitcode(status)
+                    deadline = time.monotonic() + DESCENDANT_WAIT_S
+            else:  # pragma: no cover - no other shape
+                _continue_traced(pid_got, pending)
+        if not live:
             break
-        if seen == 0:
+        if root_exit is not None and not live:
+            break
+        if not progressed:
             _refuse_unfinished(argv0, root_exit, live, deadline)
             time.sleep(0.001)
-            continue
-        if os.WIFSTOPPED(status):
-            _on_stop(state, seen, status, argv0)
-            continue
-        if os.WIFEXITED(status) or os.WIFSIGNALED(status):
-            live.discard(seen)
-            pending.discard(seen)
-            if seen == root:
-                root_exit = os.waitstatus_to_exitcode(status)
-                deadline = time.monotonic() + DESCENDANT_WAIT_S
-                continue
-            if root_exit is not None and not live:
-                break
-            continue
-        _continue_traced(seen, pending)  # pragma: no cover - no other shape
     if root_exit is None:
         raise RuntimeError(f"{argv0} did not reach its exec stop; tracing or exec failed")
     if live:
