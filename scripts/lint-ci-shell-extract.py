@@ -281,11 +281,16 @@ def substitute_expressions(value: str) -> str:
         if char == "\n" and not in_single and not in_double and pending:
             active.extend(pending)
             pending.clear()
-        queued = _pending_heredoc(value, index, in_single=in_single, in_double=in_double, arith=arith)
-        if queued is not None:
-            pending.append(queued[0])
-            index = queued[1]
-            continue
+        # `_pending_heredoc`'s own guard, spelled at the call site so the
+        # common ordinary character -- not `<`, or quoted, or in arithmetic
+        # -- never pays a call to be told no: the guard is the helper's first
+        # test verbatim, and the helper still decides every `<` that passes it.
+        if value[index] == "<" and not in_single and not in_double and not arith:
+            queued = _pending_heredoc(value, index, in_single=in_single, in_double=in_double, arith=arith)
+            if queued is not None:
+                pending.append(queued[0])
+                index = queued[1]
+                continue
         # Ordinary run: jump to the next character that could change how the
         # scan steps (see `_ordinary_run_end`) instead of stepping one
         # character at a time through the bulk of the body. Nothing inside

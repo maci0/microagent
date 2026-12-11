@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -270,12 +271,30 @@ def _decimal_count(text: str) -> int:
     # the Content-Length above and `check-macos-floor.py` give a
     # machine-read number. A digit string past `int()`'s own digit limit
     # is refused here as an argument error rather than a traceback there.
-    if not text or any(not "0" <= char <= "9" for char in text):
+    # One accumulating pass proves digits-only and yields the value, so a
+    # digit string is not scanned twice. A string past `int()`'s own digit
+    # limit (4300 digits by default) was refused here as an argument error
+    # rather than a traceback there, and stays refused: leading zeros are
+    # digits the limit counts too, so the same spelling length is refused.
+    if not text:
         raise argparse.ArgumentTypeError(f"invalid decimal count: {text!r}")
     try:
-        return int(text)
-    except ValueError as err:  # a digit string past int's own digit limit
-        raise argparse.ArgumentTypeError(f"invalid decimal count: {text!r}") from err
+        int_max_digits = sys.get_int_max_str_digits()
+    except AttributeError:  # no limit to mirror on this interpreter
+        int_max_digits = 0
+    if int_max_digits and len(text) > int_max_digits:
+        raise argparse.ArgumentTypeError(f"invalid decimal count: {text!r}")
+    value = 0
+    saturated = False
+    for char in text:
+        if not "0" <= char <= "9":
+            raise argparse.ArgumentTypeError(f"invalid decimal count: {text!r}")
+        if not saturated:
+            value = value * 10 + (ord(char) - ord("0"))
+            # Past every bound main refuses on, the exact value no longer
+            # reaches any decision; growing it further only costs digits.
+            saturated = value > MAX_FRAMES and value > 65535
+    return MAX_FRAMES + 1 if saturated else value
 
 
 def main() -> None:

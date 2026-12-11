@@ -1657,21 +1657,29 @@ fn retryAfterValueMs(raw: []const u8, now_seconds: i64) ?u64 {
     // sender, so `retry-after: +120` or `1_20` named a wait the grammar's
     // `120` also names, through a door the date form below then never gets
     // to refuse. Digits only here, before the parse.
-    const is_count = raw.len != 0 and blk: {
-        for (raw) |c| if (!std.ascii.isDigit(c)) break :blk false;
-        break :blk true;
+    // One pass both proves the digits-only spelling and accumulates the
+    // value: `parseInt` re-walked the same bytes to re-validate what the
+    // digit loop had just proved. A run past `u64` accumulates no value and
+    // falls through to the date form exactly as the failed parse did.
+    const seconds: ?u64 = if (raw.len == 0) null else blk: {
+        var value: u64 = 0;
+        for (raw) |c| {
+            if (!std.ascii.isDigit(c)) break :blk null;
+            const digit: u64 = c - '0';
+            if (value > (std.math.maxInt(u64) - digit) / 10) break :blk null;
+            value = value * 10 + digit;
+        }
+        break :blk value;
     };
-    if (is_count) {
-        if (std.fmt.parseInt(u64, raw, 10)) |seconds| {
-            // Saturating, so a count too large for milliseconds is the ceiling
-            // rather than an unreadable header. The count is unbounded in RFC 9110
-            // and a sender's is not always sane (`retry-after: 99999999999` is a
-            // gateway that divided milliseconds by the wrong constant); reading
-            // that as unreadable drops the caller onto the 1 s, 2 s, 4 s backoff, so
-            // it comes back while the server is still refusing, which is the
-            // failure the header exists to prevent.
-            return @min(seconds *| std.time.ms_per_s, max_retry_after_ms);
-        } else |_| {}
+    if (seconds) |secs| {
+        // Saturating, so a count too large for milliseconds is the ceiling
+        // rather than an unreadable header. The count is unbounded in RFC 9110
+        // and a sender's is not always sane (`retry-after: 99999999999` is a
+        // gateway that divided milliseconds by the wrong constant); reading
+        // that as unreadable drops the caller onto the 1 s, 2 s, 4 s backoff, so
+        // it comes back while the server is still refusing, which is the
+        // failure the header exists to prevent.
+        return @min(secs *| std.time.ms_per_s, max_retry_after_ms);
     }
     const target = httpDateEpochSeconds(raw) orelse return null;
     // A date already past is a wait of none, and a date so far ahead that the

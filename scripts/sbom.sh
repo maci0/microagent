@@ -184,9 +184,41 @@ test -n "$copyright" || { echo "LICENSE names no copyright line, so the inventor
 # loop escapes the same two bytes for, at the one reading of the line.
 # Tab and CR get the same spelling: a JSON string cannot carry them
 # literally either. Any other C0 byte is refused rather than published.
+# Control bytes are built once here: spelled inline in each pattern, every
+# `case` re-ran `printf` per alternative, per string tested.
+ctl_01="$(printf '\001')"
+ctl_02="$(printf '\002')"
+ctl_03="$(printf '\003')"
+ctl_04="$(printf '\004')"
+ctl_05="$(printf '\005')"
+ctl_06="$(printf '\006')"
+ctl_07="$(printf '\007')"
+ctl_08="$(printf '\010')"
+ctl_11="$(printf '\013')"
+ctl_12="$(printf '\014')"
+ctl_14="$(printf '\016')"
+ctl_15="$(printf '\017')"
+ctl_16="$(printf '\020')"
+ctl_17="$(printf '\021')"
+ctl_18="$(printf '\022')"
+ctl_19="$(printf '\023')"
+ctl_20="$(printf '\024')"
+ctl_21="$(printf '\025')"
+ctl_22="$(printf '\026')"
+ctl_23="$(printf '\027')"
+ctl_24="$(printf '\030')"
+ctl_25="$(printf '\031')"
+ctl_26="$(printf '\032')"
+ctl_27="$(printf '\033')"
+ctl_28="$(printf '\034')"
+ctl_29="$(printf '\035')"
+ctl_30="$(printf '\036')"
+ctl_31="$(printf '\037')"
+ctl_tab="$(printf '\t')"
+ctl_cr="$(printf '\r')"
 json_sanitize() {
 	case "$1" in
-	*"$(printf '\001')"* | *"$(printf '\002')"* | *"$(printf '\003')"* | *"$(printf '\004')"* | *"$(printf '\005')"* | *"$(printf '\006')"* | *"$(printf '\007')"* | *"$(printf '\010')"* | *"$(printf '\013')"* | *"$(printf '\014')"* | *"$(printf '\016')"* | *"$(printf '\017')"* | *"$(printf '\020')"* | *"$(printf '\021')"* | *"$(printf '\022')"* | *"$(printf '\023')"* | *"$(printf '\024')"* | *"$(printf '\025')"* | *"$(printf '\026')"* | *"$(printf '\027')"* | *"$(printf '\030')"* | *"$(printf '\031')"* | *"$(printf '\032')"* | *"$(printf '\033')"* | *"$(printf '\034')"* | *"$(printf '\035')"* | *"$(printf '\036')"* | *"$(printf '\037')"*)
+	*$ctl_01* | *$ctl_02* | *$ctl_03* | *$ctl_04* | *$ctl_05* | *$ctl_06* | *$ctl_07* | *$ctl_08* | *$ctl_11* | *$ctl_12* | *$ctl_14* | *$ctl_15* | *$ctl_16* | *$ctl_17* | *$ctl_18* | *$ctl_19* | *$ctl_20* | *$ctl_21* | *$ctl_22* | *$ctl_23* | *$ctl_24* | *$ctl_25* | *$ctl_26* | *$ctl_27* | *$ctl_28* | *$ctl_29* | *$ctl_30* | *$ctl_31*)
 		echo "a string this inventory writes into JSON carries a control byte no JSON string can carry, so the document would not be JSON" >&2
 		exit 1
 		;;
@@ -194,8 +226,8 @@ json_sanitize() {
 	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\r/\\r/g'
 }
 case "$copyright" in
-*\\* | *\"* | *"$(printf '\t')"* | *"$(printf '\r')"*) copyright="$(json_sanitize "$copyright")" ;;
-*"$(printf '\001')"* | *"$(printf '\002')"* | *"$(printf '\003')"* | *"$(printf '\004')"* | *"$(printf '\005')"* | *"$(printf '\006')"* | *"$(printf '\007')"* | *"$(printf '\010')"* | *"$(printf '\013')"* | *"$(printf '\014')"* | *"$(printf '\016')"* | *"$(printf '\017')"* | *"$(printf '\020')"* | *"$(printf '\021')"* | *"$(printf '\022')"* | *"$(printf '\023')"* | *"$(printf '\024')"* | *"$(printf '\025')"* | *"$(printf '\026')"* | *"$(printf '\027')"* | *"$(printf '\030')"* | *"$(printf '\031')"* | *"$(printf '\032')"* | *"$(printf '\033')"* | *"$(printf '\034')"* | *"$(printf '\035')"* | *"$(printf '\036')"* | *"$(printf '\037')"*)
+*\\* | *\"* | *"$ctl_tab"* | *"$ctl_cr"*) copyright="$(json_sanitize "$copyright")" ;;
+*$ctl_01* | *$ctl_02* | *$ctl_03* | *$ctl_04* | *$ctl_05* | *$ctl_06* | *$ctl_07* | *$ctl_08* | *$ctl_11* | *$ctl_12* | *$ctl_14* | *$ctl_15* | *$ctl_16* | *$ctl_17* | *$ctl_18* | *$ctl_19* | *$ctl_20* | *$ctl_21* | *$ctl_22* | *$ctl_23* | *$ctl_24* | *$ctl_25* | *$ctl_26* | *$ctl_27* | *$ctl_28* | *$ctl_29* | *$ctl_30* | *$ctl_31*)
 	json_sanitize "$copyright" >/dev/null
 	;;
 esac
@@ -518,8 +550,8 @@ trap 'rm -f "$staging"' EXIT
 		# Absent both bytes the sed spawn is a fork that cannot change the
 		# string; only a role carrying one pays it (~90 pins per run).
 		case "$role" in
-		*\\* | *\"* | *"$(printf '\t')"* | *"$(printf '\r')"*) role="$(json_sanitize "$role")" ;;
-		*"$(printf '\001')"* | *"$(printf '\002')"* | *"$(printf '\003')"* | *"$(printf '\004')"* | *"$(printf '\005')"* | *"$(printf '\006')"* | *"$(printf '\007')"* | *"$(printf '\010')"* | *"$(printf '\013')"* | *"$(printf '\014')"* | *"$(printf '\016')"* | *"$(printf '\017')"* | *"$(printf '\020')"* | *"$(printf '\021')"* | *"$(printf '\022')"* | *"$(printf '\023')"* | *"$(printf '\024')"* | *"$(printf '\025')"* | *"$(printf '\026')"* | *"$(printf '\027')"* | *"$(printf '\030')"* | *"$(printf '\031')"* | *"$(printf '\032')"* | *"$(printf '\033')"* | *"$(printf '\034')"* | *"$(printf '\035')"* | *"$(printf '\036')"* | *"$(printf '\037')"*)
+		*\\* | *\"* | *"$ctl_tab"* | *"$ctl_cr"*) role="$(json_sanitize "$role")" ;;
+		*$ctl_01* | *$ctl_02* | *$ctl_03* | *$ctl_04* | *$ctl_05* | *$ctl_06* | *$ctl_07* | *$ctl_08* | *$ctl_11* | *$ctl_12* | *$ctl_14* | *$ctl_15* | *$ctl_16* | *$ctl_17* | *$ctl_18* | *$ctl_19* | *$ctl_20* | *$ctl_21* | *$ctl_22* | *$ctl_23* | *$ctl_24* | *$ctl_25* | *$ctl_26* | *$ctl_27* | *$ctl_28* | *$ctl_29* | *$ctl_30* | *$ctl_31*)
 			json_sanitize "$role" >/dev/null
 			;;
 		esac
