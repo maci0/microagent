@@ -123,7 +123,14 @@ def _libc_ptrace() -> object:
 # were two syscalls and two walks to the same lines, measured at 27us
 # against 14us for one. One entry only, so the cache holds no per-process
 # state past the stop it served; a different pid simply reads again.
+# `_marks_lock` guards it: the public `tgid_kb`/`hwm_kb` may be called
+# from threads other than the one under `_measure_lock`, and without it
+# the check-then-read below can return another pid's marks (or raise
+# IndexError) when a second caller replaces the entry between the check
+# and the fetch. The lock is held only for the list access, never across
+# the `/proc` read, so a slow read does not serialize callers.
 _last_marks: list[tuple[int, int, int]] = []
+_marks_lock = threading.Lock()
 
 
 def _status_marks(pid: int) -> tuple[int, int]:
@@ -134,8 +141,10 @@ def _status_marks(pid: int) -> tuple[int, int]:
     away all but two, once per traced process at its exit stop. `Tgid`
     precedes `VmHWM` in the file, so stopping at the mark has both.
     """
-    if _last_marks and _last_marks[0][0] == pid:
-        return _last_marks[0][1], _last_marks[0][2]
+    with _marks_lock:
+        cached = _last_marks[0] if _last_marks else None
+    if cached is not None and cached[0] == pid:
+        return cached[1], cached[2]
     tgid: int | None = None
     hwm: int | None = None
     with Path(f"/proc/{pid}/status").open(encoding="utf-8") as status:
@@ -164,7 +173,8 @@ def _status_marks(pid: int) -> tuple[int, int]:
         raise RuntimeError(f"no Tgid for traced process {pid}")
     if hwm is None:
         raise RuntimeError(f"no VmHWM for traced process {pid}")
-    _last_marks[:] = [(pid, tgid, hwm)]
+    with _marks_lock:
+        _last_marks[:] = [(pid, tgid, hwm)]
     return tgid, hwm
 
 
@@ -362,7 +372,8 @@ def _on_stop(state: _TraceState, seen: int, status: int, argv0: str) -> None:
         # The one-deep cache served this stop: drop it here, so a pid the
         # kernel hands to the next process is read fresh rather than
         # answered with this process's marks.
-        _last_marks.clear()
+        with _marks_lock:
+            _last_marks.clear()
         _continue_traced(seen, pending)
     elif event in (PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK, PTRACE_EVENT_CLONE):
         child = event_pid(seen)
