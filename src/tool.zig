@@ -1090,19 +1090,27 @@ fn gitPathspecs(arena: std.mem.Allocator, argv: *std.ArrayList([]const u8), cmd:
 /// only reads it, and copying a cap's worth of git output per call bought
 /// nothing.
 fn firstLines(arena: std.mem.Allocator, text: []const u8, limit: usize) ![]const u8 {
+    // A limit of zero is one line, the clamp `lineCount` applies to a count
+    // the model sent: `lines == limit` never holds for a zero limit before
+    // every newline is counted, so the whole capture went back uncut and
+    // the note's `{d}` would have named a limit nobody was held to.
+    const keep = @max(limit, 1);
     var lines: usize = 0;
     var end: usize = text.len;
     var at: usize = 0;
     while (std.mem.indexOfScalarPos(u8, text, at, '\n')) |nl| {
         lines += 1;
-        if (lines == limit) {
+        if (lines == keep) {
             end = nl + 1;
             break;
         }
         at = nl + 1;
     }
+    // One line with no newline is that line only when it is the one kept,
+    // and the loop above never saw it: at a limit of one it is kept whole
+    // either way, so nothing to cut.
     if (end == text.len) return text;
-    return arena.print("{s}... [output truncated at {d} lines]", .{ text[0..end], limit });
+    return arena.print("{s}... [output truncated at {d} lines]", .{ text[0..end], keep });
 }
 
 /// The one way into the tools below: the name and the arguments are the
@@ -6104,6 +6112,10 @@ test "tool output truncation keeps whole lines" {
     // No newline at all means one line, which a limit of one keeps whole.
     try std.testing.expectEqualStrings("solo", try firstLines(arena, "solo", 1));
     try std.testing.expectEqualStrings("solo\n", try firstLines(arena, "solo\n", 1));
+    // A limit of zero is one line, as `lineCount` spells it: it cut nothing
+    // before, because no line count ever equalled zero.
+    try std.testing.expectEqualStrings("1\n... [output truncated at 1 lines]", try firstLines(arena, "1\n2\n3\n", 0));
+    try std.testing.expectEqualStrings("solo", try firstLines(arena, "solo", 0));
 }
 
 test "a clean one-stream result is the capture itself, and a note still reaches it" {

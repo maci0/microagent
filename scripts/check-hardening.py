@@ -46,7 +46,14 @@ def program_headers(path: Path) -> list[tuple[int, int]]:
         raise RefusedError("is not ELF64 little-endian, the shape both published Linux targets carry")
     phoff = struct.unpack_from("<Q", data, 32)[0]
     phentsize, phnum = struct.unpack_from("<HH", data, 54)
-    if phentsize < 8 or phoff == 0:
+    # An ELF64 program header is 56 bytes (p_type and p_flags are its first
+    # two words). Accepting a smaller stride reads entries at offsets the
+    # loader never uses: a header claiming 8-byte entries passes here over a
+    # benign stack word planted inside the first real entry while the real
+    # 56-stride table carries an executable stack the reader never sees.
+    # A larger stride only skips bytes between entries the loader also
+    # skips, so it stays readable; a smaller one is not this shape.
+    if phentsize < 56 or phoff == 0:
         raise RefusedError("has no program-header table to check")
     if len(data) < phoff + phentsize * phnum:
         raise RefusedError("is truncated inside its program headers")
