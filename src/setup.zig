@@ -164,12 +164,16 @@ const Wizard = struct {
 
         var disabled = cfg.disabled_tools;
         const tools = chat.tools();
+        // Kept in step with `disabled` below, so the check inside the
+        // loop reads a maintained count rather than recounting the set
+        // on every answer, and the closing test reads the same figure.
+        var disabled_count: isize = @intCast(disabled.count());
         for (tools) |builtin_tool| {
             const was_disabled = disabled.contains(builtin_tool);
             const label = try self.arena.print("Enable {s} tool?", .{@tagName(builtin_tool)});
             const enabled = enabled: while (true) {
                 const wanted = try self.yes(label, !was_disabled);
-                if (!wanted and !was_disabled and disabled.count() + 1 == tools.len) {
+                if (!wanted and !was_disabled and disabled_count + 1 == @as(isize, @intCast(tools.len))) {
                     net.writeErr(self.io, "At least one built-in tool must stay enabled.\n");
                     continue;
                 }
@@ -178,9 +182,10 @@ const Wizard = struct {
             if (enabled == was_disabled) {
                 try self.set(try self.arena.print("tools.{s}", .{@tagName(builtin_tool)}), "enabled", if (enabled) "true" else "false");
                 disabled.setPresent(builtin_tool, !enabled);
+                disabled_count += if (enabled) -@as(isize, @intFromBool(was_disabled)) else @as(isize, 1);
             }
         }
-        if (disabled.count() == tools.len) return error.AllToolsDisabled;
+        if (disabled_count == @as(isize, @intCast(tools.len))) return error.AllToolsDisabled;
         net.writeErr(self.io, "Remote tools send queries to their configured endpoints when called.\n");
         for (std.enums.values(mcp.Preset)) |preset| {
             const setting = cfg.presets.get(preset);

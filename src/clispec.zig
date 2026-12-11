@@ -84,8 +84,12 @@ const Doc = struct {
     fn indent(self: *Doc) !void {
         if (!self.pretty) return;
         try self.w.writeByte('\n');
-        var n: usize = 0;
-        while (n < self.depth) : (n += 1) try self.w.writeAll("  ");
+        // One write for the whole indent rather than one per level. The
+        // depth cannot reach `first`'s length (12) without indexing past
+        // it in `beginObj`/`beginArr` first, so twice the depth never
+        // exceeds the spaces held here.
+        const spaces = "                        ";
+        try self.w.writeAll(spaces[0 .. self.depth * 2]);
     }
 
     fn sep(self: *Doc) !void {
