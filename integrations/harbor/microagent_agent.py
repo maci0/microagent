@@ -262,11 +262,19 @@ def reasoning_effort() -> str | None:
 
 def is_loopback(host: str) -> bool:
     """Whether a host is the local machine, as the binary decides it
-    (`isLoopbackHost` in src/main.zig): a name of `localhost` or under it, or an
+    (`isLoopbackHost` in src/net.zig): a name of `localhost` or under it, or an
     address the ipaddress module calls a loopback one, so 127.0.0.0/8 and ::1
-    answer the same way here as they do there."""
-    if host == "localhost" or host.endswith(".localhost"):
+    answer the same way here as they do there.
+
+    The `*.localhost` leg mirrors the binary's label-boundary suffix check
+    (`asciiLabelSuffix`): DNS folds only ASCII letters, so a label holding a
+    byte above ASCII (`Å.localhost`) is a different name from `x.localhost`
+    and must not be read as loopback here either, or this adapter would pass
+    a plaintext url the binary then refuses inside the container."""
+    if host == "localhost":
         return True
+    if host.endswith(".localhost"):
+        return host[: -len(".localhost")].isascii()
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
@@ -376,12 +384,23 @@ def stall_timeout() -> str | None:
 
 def normalize_model(model_name: str | None) -> str:
     """harbor model names carry a provider prefix ('openrouter/x/y'); microagent
-    speaks to whatever base URL it is given, so the prefix is dropped."""
+    speaks to whatever base URL it is given, so the prefix is dropped.
+
+    A bare prefix (`openrouter/`) strips to an empty model, which the binary
+    would only refuse inside the container after an upload and a container
+    start, so it is refused here instead: no model was named. The prefix is
+    matched case-insensitively, as harbor writes provider names lowercased
+    but a hand-passed `-m OpenRouter/x` should not reach the provider as a
+    literal model id either."""
     if not model_name:
         return "deepseek/deepseek-v4-flash"
+    lowered = model_name.lower()
     for prefix in ("openrouter/", "openai/"):
-        if model_name.startswith(prefix):
-            return model_name[len(prefix) :]
+        if lowered.startswith(prefix):
+            stripped = model_name[len(prefix) :]
+            if not stripped:
+                raise RuntimeError(f"model name {model_name!r} names no model after its provider prefix")
+            return stripped
     return model_name
 
 
@@ -588,12 +607,18 @@ class Microagent(BaseAgent):
         # killed mid-turn, and one far below it is working time thrown away.
         # `working_budget` is the derivation `validate_env` checked, so the
         # budget refused at the command line is the one this run is given.
+        # Refused here too, not clamped: a timeout at or under the last-turn
+        # room leaves no working time to clamp to, and `max(1, ...)` would
+        # hand the binary a one-second budget inside a run nobody chose
+        # rather than naming the timeout that cannot hold one.
         agent_timeout = int_env("MICROAGENT_AGENT_TIMEOUT_SEC", DEFAULT_AGENT_TIMEOUT_SEC)
-        # The asked budget is read once and compared against the room here,
-        # which used to re-read the same variable in `working_budget` and again
-        # for the warning below.
+        if agent_timeout <= FINAL_TURN_ROOM_S:
+            raise RuntimeError(
+                f"MICROAGENT_AGENT_TIMEOUT_SEC={agent_timeout} leaves no working time after the "
+                f"{FINAL_TURN_ROOM_S}s last-turn room: raise the timeout above {FINAL_TURN_ROOM_S}s"
+            )
+        working = working_budget(agent_timeout)
         asked_for = asked_budget()
-        working = min(asked_for, max(1, agent_timeout - FINAL_TURN_ROOM_S))
         budget = str(working)
         # The cap is in this directory's README, but a benchmark is read from
         # the job log and a budget the operator set and did not get is a run
@@ -646,6 +671,18 @@ class Microagent(BaseAgent):
                 raise
             self.logger.warning("microagent hit the %ss agent timeout; scoring the tree as it stands", agent_timeout)
             self.write_log(self.logs_dir / "microagent-timeout.txt", str(error))
+            # The timeout still spent tokens, so they are reported rather
+            # than left unset: harbor records no tokens for a context that
+            # never got them, and the job summary then reads a run that
+            # burned its whole budget as a free one. The exception carries
+            # the partial stdout when the environment attaches it; without
+            # one there is nothing to read, and the absent counters stand
+            # as the record that none were recovered.
+            partial = getattr(error, "stdout", None) or ""
+            usage = last_usage(partial)
+            context.n_input_tokens = usage.get("prompt_tokens")
+            context.n_output_tokens = usage.get("completion_tokens")
+            context.metadata = {"agent": "microagent", "model": model, "return_code": "timeout"}
             return
         # UTF-8 named rather than left to the locale: a host running under
         # LANG=C or a legacy code page raises on a non-ASCII byte, and the run's
@@ -700,21 +737,30 @@ def last_usage(stdout: str) -> dict[str, int]:
             try:
                 usage = json.loads(line).get("usage")
             except json.JSONDecodeError:
-                return {}
+                # A torn final line, or model text that merely starts with
+                # the marker, ends nothing: stdout carries the model's own
+                # words too, so an earlier response's counters still stand.
+                # Only a usage record that parsed decides the walk.
+                continue
             # A JSON value narrowed here rather than at the call site: `usage` is
             # a count map the binary prints, but it is parsed, so it is a list or
             # a string as far as the type system knows, and the caller's
             # `.get` would raise on either. One check at the boundary beats two
-            # call sites guessing.
+            # call sites guessing. A record without a usage object is passed
+            # over for the same reason a malformed line is.
             if not isinstance(usage, dict):
-                return {}
+                continue
             # A count is a non-negative integer: `bool` is an `int` to
             # `isinstance`, so `true` read as one token, and a negative value
             # read as a count below nothing. Both are dropped, as a float
-            # already was, rather than handed to harbor as token totals.
-            return {
+            # already was, rather than handed to harbor as token totals. A
+            # usage object holding no count at all is as absent as no line:
+            # returning it empty would erase an earlier response's totals.
+            counters = {
                 key: value
                 for key, value in usage.items()
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0
             }
+            if counters:
+                return counters
     return {}

@@ -5,8 +5,8 @@
 
 Pins the wall-time rounding (exact microseconds, half-up, never binary
 float), the count readings (a bool/float/negative/missing token count is no
-count), and the task-name fallback (an unhashable name names its trial
-directory instead of crashing the duplicate count).
+count), and the task-name refusal (a trial naming no task is refused rather
+than read off its directory, which would pass it as a distinct task).
 """
 
 import importlib.util
@@ -102,7 +102,10 @@ class Counts(unittest.TestCase):
 
 
 class TaskNames(unittest.TestCase):
-    def test_unhashable_task_name_falls_back_to_the_trial_directory(self) -> None:
+    def test_unnameable_task_name_is_refused_not_read_off_the_directory(self) -> None:
+        # A nameless trial read off its directory name passes as a distinct
+        # task from every other trial, so a duplicate merged into the job
+        # would be scored as a sample of two. Refused instead.
         result = summarize_job(
             {},
             [
@@ -110,11 +113,29 @@ class TaskNames(unittest.TestCase):
                 '{"task_name":{"x":1},"verifier_result":{"rewards":{"reward":0}}}',
             ],
         )
-        expect(result.stderr == "", result.stderr)
-        expect(result.returncode == 0, result.stdout)
-        expect("trial0" in result.stdout, result.stdout)
-        expect("trial1" in result.stdout, result.stdout)
-        expect("mean reward over 2 scored: 0.500" in result.stdout, result.stdout)
+        expect(result.returncode == 1, result.stderr)
+        expect("names no task" in result.stderr, result.stderr)
+        expect(result.stdout == "", result.stdout)
+
+    def test_stats_count_must_describe_the_trials_present(self) -> None:
+        result = summarize_job(
+            {"n_completed_trials": 99, "n_errored_trials": 0},
+            [
+                '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}',
+                '{"task_name":"b","verifier_result":{"rewards":{"reward":0}}}',
+            ],
+        )
+        expect(result.returncode == 1, result.stderr)
+        expect("harbor recorded 99 completed trials" in result.stderr, result.stderr)
+        expect(result.stdout == "", result.stdout)
+
+    def test_non_object_stats_block_is_refused(self) -> None:
+        result = summarize_job(
+            [1, 2],
+            ['{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}'],
+        )
+        expect(result.returncode == 1, result.stderr)
+        expect("stats block that is not an object" in result.stderr, result.stderr)
 
 
 if __name__ == "__main__":

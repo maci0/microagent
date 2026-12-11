@@ -119,9 +119,15 @@ def trial_row(trial: Path) -> tuple[object, str, str, object] | None:
     # Only a string names the task: a list/dict `task_name` is unhashable and
     # crashed the duplicate count in `sample_refusal` with a traceback
     # instead of a refusal, and a number printed as a name nobody searched.
+    # A missing or empty name is refused rather than read off the directory:
+    # two nameless trials then read as two distinct tasks (their directory
+    # names differ), so a rerun of one task merged into this job would pass
+    # as a sample of two, and the directory is harbor's spelling, not the
+    # task the trial ran.
     task_name = data.get("task_name")
     if not isinstance(task_name, str) or not task_name:
-        task_name = trial.name
+        refuse(f"summarize.py: {trial} names no task, so its trial cannot be told from another trial of the same task")
+        return None
     return reward, tokens, seconds_between(started, finished), task_name
 
 
@@ -141,17 +147,59 @@ def load_job(job: Path) -> tuple[dict, list[Path]] | None:
     except OSError:
         refuse(f"summarize.py: {job} could not be listed, so there is no run to summarize")
         return None
+    # A stats block that is not an object is not an empty one: harbor writes
+    # an object, so anything else means the job file is truncated or is not
+    # a harbor job at all, and a header of zero trials over the trials that
+    # are present would read as a job that ran nothing.
+    if "stats" in result and not isinstance(result.get("stats"), dict):
+        refuse(f"summarize.py: {job} holds a stats block that is not an object, so its trial and token totals cannot be read")
+        return None
     return as_dict(result.get("stats")), trials
 
 
-def sample_refusal(job: Path, trials: list[Path], scored: list[object], rows: list) -> str | None:
+def sample_refusal(
+    job: Path, trials: list[Path], scored: list[object], rows: list, stats: dict
+) -> str | None:
     """The sample fault that stops a mean, or None when the sample is whole.
 
     An unscored trial and a duplicated task are the same fault from the
     reader's side: the mean would be over trials that are not the sample
     asked for. Kept in one helper so `summarize` stays a single sequence of
     refusals rather than growing a return per fault it learns to name.
+
+    The job's own `stats` are the third witness: harbor writes the completed
+    and errored counts for this job, so a count that disagrees with the
+    trials on disk means the directory holds a merged rerun, a truncated
+    job write, or trials from a job its stats never described, and a header
+    quoting harbor's numbers over another set of trials reads as that job's
+    score. Only a count harbor wrote (a plain non-negative int) can
+    disagree; an absent or malformed one is read as no claim, as `count_of`
+    below already reads it.
     """
+    completed = stats.get("n_completed_trials")
+    errored = stats.get("n_errored_trials")
+    if (
+        isinstance(completed, int)
+        and not isinstance(completed, bool)
+        and completed >= 0
+        and completed != len(trials)
+    ):
+        return (
+            f"summarize.py: {job.name} holds {len(trials)} trial results but harbor recorded "
+            f"{completed} completed trials: a mean over trials another record's count "
+            "does not describe is not that job's score"
+        )
+    if (
+        isinstance(errored, int)
+        and not isinstance(errored, bool)
+        and errored >= 0
+        and errored > len(trials)
+    ):
+        return (
+            f"summarize.py: {job.name} holds {len(trials)} trial results but harbor recorded "
+            f"{errored} errored trials: a mean over trials another record's count "
+            "does not describe is not that job's score"
+        )
     if len(scored) < len(trials):
         return (
             f"summarize.py: {job.name} holds {len(trials)} trial results but only {len(scored)} carry a "
@@ -228,7 +276,7 @@ def summarize(job: Path, expected: int | None) -> int:
     # a fresh run merged into this job directory, or a dataset naming one
     # task twice, holds the right number of trials with one task scored
     # twice and another not at all, and the mean still reads as the sample.
-    refusal = sample_refusal(job, trials, scored, rows)
+    refusal = sample_refusal(job, trials, scored, rows, stats)
     if refusal is not None:
         return refuse(refusal)
     print(

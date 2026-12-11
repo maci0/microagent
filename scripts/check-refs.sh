@@ -28,8 +28,13 @@
 set -eu
 
 fix=0
-if [ "${1:-}" = "-f" ]; then
+if [ "${1:-}" = "-f" ] || [ "${1:-}" = "--fix" ]; then
   fix=1
+  shift
+fi
+# A file literally named `-f` is read as the flag; `--` ends the flags, so a
+# citation list naming one still reaches the reader below.
+if [ "${1:-}" = "--" ]; then
   shift
 fi
 
@@ -88,6 +93,10 @@ lookup() {
   fi
   got_for="$1"
   got_file="$defs_file"
+  # The first definition only: a second same-named definition (a test local,
+  # a second method) is a different symbol the name alone cannot intend,
+  # and joining both lines made a correct first-definition citation read
+  # as matching neither. The `break` keeps the scan from printing the rest.
   got=
   _sym="$1"
   while IFS= read -r _line || [ -n "$_line" ]; do
@@ -179,7 +188,7 @@ for file in "$@"; do
   # because: the backticks are literal Markdown code spans, not command substitution
   # shellcheck disable=SC2016
   { tr '\n' ' ' < "$file" || true; } |
-    grep -oE '`[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*`, `src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`|`src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`' \
+    grep -oE '`[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*`[[:space:]]*,[[:space:]]*`src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`|`src/[A-Za-z0-9_/.-]+\.zig:[0-9]+(-[0-9]+)?`' \
     > "$tmp.refs" || status=$?
   [ -f "$file" ] || {
     printf '%s: is not in the tree\n' "$file" >&2
@@ -200,20 +209,31 @@ for file in "$@"; do
     bt='`'
     # because: the backticks are literal Markdown, not command substitution
     # shellcheck disable=SC2016
-    case "$ref" in
-      *'`, `'* )
-        written="${ref#"$bt"}"
-        written="${written%%"$bt"*}"
+    # Positional, not a separator spelling: the text between the first two
+    # backticks is the name (pair) or the location (bare), and what follows
+    # decides which. A bare citation is followed by nothing (the match ends
+    # at its closing backtick); a pair is followed by whitespace, a comma,
+    # whitespace and the location. Naming one separator spelling here is
+    # what let the double-space and wrapped shapes fall through to the bare
+    # reading, where any code line passed.
+    rest="${ref#"$bt"}"
+    cand="${rest%%"$bt"*}"
+    after="${rest#"$cand"}"
+    after="${after#"$bt"}"
+    leading="${after%%[![:space:]]*}"
+    after="${after#"$leading"}"
+    case "$after" in
+      ','* )
+        written="$cand"
         # The module qualifier is prose; the source defines the name after the dot.
         sym="${written##*.}"
-        loc="${ref##*"$bt", "$bt"}"
+        loc="${after#*"$bt"}"
         loc="${loc%"$bt"}"
         ;;
       *)
         written=""
         sym=""
-        loc="${ref#"$bt"}"
-        loc="${loc%"$bt"}"
+        loc="$cand"
         ;;
     esac
     path="${loc%%:*}"
@@ -281,6 +301,36 @@ for file in "$@"; do
                function ends_with(text, tail) {
                  return length(text) >= length(tail) && substr(text, length(text) - length(tail) + 1) == tail
                }
+               function fix_pair(text,   out, scan, pos, post, mid, tail, needle) {
+                 # Every separator spelling the reader accepts is rewritten
+                 # with the separator kept as written. The scan walks the
+                 # line left to right copying into `out`, so a name whose
+                 # separator does not lead to this span is kept verbatim and
+                 # never re-found, and pairs sharing a span keep trading
+                 # nothing. The canonical literal needs no special case: it
+                 # is one spelling of the separator this walk accepts.
+                 needle = "`" sym "`"
+                 tail = "`" path ":" span "`"
+                 out = ""
+                 scan = text
+                 while ((pos = index(scan, needle)) > 0) {
+                   out = out substr(scan, 1, pos - 1) needle
+                   post = substr(scan, pos + length(needle))
+                   mid = post
+                   sub(/^[ \t]*/, "", mid)
+                   if (substr(mid, 1, 1) == ",") {
+                     mid = substr(mid, 2)
+                     sub(/^[ \t]*/, "", mid)
+                     if (substr(mid, 1, length(tail)) == tail) {
+                       out = out substr(post, 1, length(post) - length(mid)) "`" path ":" got "`"
+                       scan = substr(mid, length(tail) + 1)
+                       continue
+                     }
+                   }
+                   scan = post
+                 }
+                 return out scan
+               }
                # A pair the Markdown broke after the name has a line ending
                # between the comma and the path, so a line ending with the name
                # and its comma is held over and joined onto the next line before
@@ -299,7 +349,7 @@ for file in "$@"; do
                  sub(/^[ 	]+/, "", rest)
                  line = (pending == "" ? $0 : pending " " rest)
                  pending = ""
-                 print replace(line, "`" sym "`, `" path ":" span "`", "`" sym "`, `" path ":" got "`")
+                 print fix_pair(line)
                }
                END { if (pending != "") print pending }' \
             "$file" > "$stage"
