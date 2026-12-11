@@ -450,7 +450,13 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
     if (cpu_count < 2) return error.SkipZigTest;
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
-    const arena = state.allocator();
+    // The concurrent calls below grow this arena from worker threads, so
+    // they take the mutex-wrapped allocator the compact tests above use:
+    // the bare arena's unsynchronized concurrent growth is the race
+    // `LockedArena` exists to refuse, and pre-growing the nodes inline
+    // only narrows that window to allocations past the inline bytes.
+    var locked: LockedArena = .{ .io = io, .inner = state.allocator() };
+    const arena = locked.allocator();
     const one_status = UpdateStatus{
         .tag = "v9",
         .page = "https://example.test/v9",
