@@ -395,6 +395,9 @@ MEASURED_RECORD = re.compile(r'"(ts|elapsed_ms)":\d+')
 # does not recompile the same pattern on every run it inspects.
 RETRY_WAITS_3 = re.compile(r"HttpConnectionClosing\), retrying in (\d+)ms \(attempt ([23])/3\)")
 RETRY_WAITS_4 = re.compile(r"retrying in (\d+)ms \(attempt ([234])/4\)")
+# The request-write retry line the write-retry case reads out of stderr,
+# compiled once for the same reason as the retry waits above.
+REQUEST_WRITE_RETRY = re.compile(r"sending the request body.*(ConnectionResetByPeer|SocketUnconnected).*attempt 2/2")
 
 
 def without_measurements(text: str) -> str:
@@ -881,13 +884,7 @@ def check_request_write_retry(binary: Path, root: Path) -> None:
             url = f"http://127.0.0.1:{server.server_port}/v1"
             result = invoke(binary, root, url, ["--prompt-file", "-"], task, MICROAGENT_CONFIG=str(path))
             expect(result.returncode == 0 and result.stdout.startswith("answer"), result.stderr)
-            expect(
-                re.search(
-                    r"sending the request body.*(ConnectionResetByPeer|SocketUnconnected).*attempt 2/2", result.stderr
-                )
-                is not None,
-                result.stderr,
-            )
+            expect(REQUEST_WRITE_RETRY.search(result.stderr) is not None, result.stderr)
             expect(len(Provider.seen) == 1 and Provider.seen[0]["messages"][-1]["content"] == task, result.stderr)
         finally:
             server.shutdown()
@@ -1728,8 +1725,9 @@ def check_otel_export(binary: Path, root: Path, url: str, endpoint: str) -> None
     tool_output = Provider.seen[-1]["messages"][-1]["content"]
     expect("OTEL_EXPORTER_OTLP_ENDPOINT=" in tool_output, tool_output)
     expect("x-token" not in tool_output and "TRACEPARENT" not in tool_output, tool_output)
-    posts = {path: (headers, body) for path, headers, body in Collector.snapshot()}
-    expect(sorted(posts) == ["/v1/metrics", "/v1/traces"] and len(Collector.snapshot()) == 2, Collector.snapshot())
+    snapshot = Collector.snapshot()
+    posts = {path: (headers, body) for path, headers, body in snapshot}
+    expect(sorted(posts) == ["/v1/metrics", "/v1/traces"] and len(snapshot) == 2, snapshot)
     for headers, _ in posts.values():
         expect(headers.get("x-token") == "a b" and headers.get("content-type") == "application/json", headers)
 
@@ -1811,7 +1809,8 @@ def check_otel_config(binary: Path, root: Path, url: str, endpoint: str) -> None
     with Collector.lock:
         Collector.posts.clear()
     result = invoke(binary, root, url, ["hi"], "", TRACEPARENT=f"00-{TRACE_ID}-{PARENT_SPAN_ID}-01")
-    expect(result.returncode == 0 and not Collector.snapshot(), (result.stderr, Collector.snapshot()))
+    no_endpoint_posts = Collector.snapshot()
+    expect(result.returncode == 0 and not no_endpoint_posts, (result.stderr, no_endpoint_posts))
 
     for name, value, says in (
         ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc", "only http/json is supported"),
