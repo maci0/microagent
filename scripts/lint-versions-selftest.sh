@@ -201,6 +201,13 @@ bad=0
 # print the same verdict as the full run, and the count is the only evidence
 # the cases named in that line ran at all.
 expect_ran=0
+# The three foreign-tool cases are counted beside expect_ran for the same
+# reason: they prove the gate refuses an installed shellcheck, ruff or
+# yamllint that is not the pin, and a dropped call to one of them would
+# otherwise leave bad=0 and expect_ran=14 behind a verdict line claiming
+# all three ran. Each increments this where it starts; a refusal it fails
+# to get sets bad=1 and the run already fails.
+foreign_ran=0
 # The pin the lock currently carries, read before anything is perturbed, for the
 # reason the case that uses it says. An empty read is refused rather than matched
 # against nothing: a sed matching no line edits nothing, lint-versions passes on
@@ -324,6 +331,7 @@ expect "the shellcheck download URL in setup-linters" "$linter_action" drop_shel
 # a checker CI never runs and nothing said so. A fake on PATH answering a
 # foreign version is what has to be refused here.
 drop_shellcheck_version() {
+  foreign_ran=$((foreign_ran + 1))
   printf '%s\n' '#!/bin/sh' 'printf "ShellCheck - shell script analysis tool\nversion: 0.0.1\n"' > "$work/shellcheck"
   chmod +x "$work/shellcheck"
   if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh -c 'cd "$1" && shift && exec sh "$@"' sh "$sandbox" "$repo/scripts/lint-versions.sh" "$manifest" > "$work/out" 2>&1; then
@@ -342,6 +350,7 @@ drop_shellcheck_version
 # CI never runs and nothing said so. Fakes on PATH answering foreign versions
 # are what have to be refused here.
 drop_ruff_version() {
+  foreign_ran=$((foreign_ran + 1))
   printf '%s\n' '#!/bin/sh' 'printf "ruff 0.0.1\n"' > "$work/ruff"
   chmod +x "$work/ruff"
   if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh -c 'cd "$1" && shift && exec sh "$@"' sh "$sandbox" "$repo/scripts/lint-versions.sh" "$manifest" > "$work/out" 2>&1; then
@@ -355,6 +364,7 @@ drop_ruff_version() {
 }
 drop_ruff_version
 drop_yamllint_version() {
+  foreign_ran=$((foreign_ran + 1))
   printf '%s\n' '#!/bin/sh' 'printf "yamllint 0.0.1\n"' > "$work/yamllint"
   chmod +x "$work/yamllint"
   if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh -c 'cd "$1" && shift && exec sh "$@"' sh "$sandbox" "$repo/scripts/lint-versions.sh" "$manifest" > "$work/out" 2>&1; then
@@ -412,4 +422,5 @@ expect "the Zig version in CONTRIBUTING.md" "$project_contributing" drop_contrib
 test "$bad" -eq 0
 # Refuse a shrinkage: the fourteen expect cases above plus the three foreign-tool cases (shellcheck, ruff, yamllint fed from PATH fakes) are the refusals this verdict claims, so a dropped case must fail the run rather than shorten it silently.
 test "$expect_ran" -eq 14 || { echo "lint-versions-selftest: ran $expect_ran expect cases, expected 14, so a case was dropped" >&2; exit 1; }
-echo "lint-versions refuses every tree it is asked to refuse ($expect_ran expect cases plus the shellcheck, ruff and yamllint foreign-version cases), and accepts the one it should"
+test "$foreign_ran" -eq 3 || { echo "lint-versions-selftest: ran $foreign_ran foreign-version cases, expected 3, so a case was dropped" >&2; exit 1; }
+echo "lint-versions refuses every tree it is asked to refuse ($expect_ran expect cases plus the $foreign_ran shellcheck, ruff and yamllint foreign-version cases), and accepts the one it should"

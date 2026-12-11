@@ -29,6 +29,14 @@ def main() -> None:
             "usage: review_row.py <run-id> <agent> <passed> <failed> <changed-files> <wall-s> <tokens> <verify> <rc>"
         )
     run_id, agent, passed, failed, changed, wall, tokens, verify, rc = sys.argv[1:]
+    # A row with no run id or no agent names no measurement: it would land in
+    # the file beside measured rows and a reader grouping by run or agent
+    # would silently drop it from every total, the same drop an unrecognized
+    # `verify` spelling would cause. The caller passes a real id (`run_id`
+    # is stamped before any agent runs) and an agent name from its own list,
+    # so an absent or blank one is a caller bug, not an absent count.
+    if not run_id.strip() or not agent.strip():
+        sys.exit("review_row.py: run id and agent must both be named")
     row = {
         "run": run_id,
         "agent": agent,

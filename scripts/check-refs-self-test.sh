@@ -59,6 +59,12 @@ if ! flock 9; then
 fi
 
 fail() { echo "check-refs-self-test: $1" >&2; exit 1; }
+# Counted cases, so the success line names only cases that ran: an
+# unconditional claim would print the same verdict after a case block was
+# dropped, and a gate that stopped checking a drift would read green on
+# fewer proofs than it claims. Each case increments this where it starts;
+# a failure exits through fail() above and never reaches the count.
+cases_ran=0
 # The status and the words are kept apart, and the cases below read both. The
 # message alone cannot tell a gate that reports a finding from a gate that
 # reports one and exits 0: that run is green in `make check-refs` while printing
@@ -79,6 +85,7 @@ if [ -z "$alpha_at" ] || [ -z "$beta_at" ]; then
   fail "could not find the symbols this test pins; a rename means these lines need updating"
 fi
 
+cases_ran=$((cases_ran + 1))
 # 1. a qualified symbol is read as a pair: a wrong line for it is a finding.
 #    The threat model writes `config.parse` and `net.urlCarriesKey`, which the
 #    gate used to take for a bare citation and never check.
@@ -91,6 +98,7 @@ test "$status" -eq 1 ||
 printf '%s' "$out" | grep -q 'cites parse at src/config.zig:1' ||
   fail "a qualified symbol was not read as a pair, so its line was never checked: $out"
 
+cases_ran=$((cases_ran + 1))
 # 2. the repair moves it onto the definition and keeps the qualifier the prose
 #    used, so the sentence still reads as it was written
 parse_at="$(line_of '^pub fn parse' src/config.zig)"
@@ -99,6 +107,7 @@ moved="$(cat "$tmp/qualified.md")"
 grep -q "\`config.parse\`, \`src/config.zig:$parse_at\`" "$tmp/qualified.md" ||
   fail "the repair did not move a qualified citation onto its definition: $moved"
 
+cases_ran=$((cases_ran + 1))
 # 3. a bare citation on a line with no code on it is a finding. The line here
 #    is a doc comment in the source, which is where a drifted bare citation
 #    lands: the control moved and the line stayed, pointing at prose.
@@ -112,6 +121,7 @@ test "$status" -eq 1 ||
 printf '%s' "$out" | grep -q 'no code on it' ||
   fail "a bare citation on a comment was accepted, which is how a drift hides: $out"
 
+cases_ran=$((cases_ran + 1))
 # 4. a bare citation on real code is not a finding, so the check above is not
 #    just refusing every bare citation
 cat > "$tmp/ok.md" <<EOF
@@ -123,6 +133,7 @@ test "$status" -eq 0 ||
 printf '%s' "$out" | grep -q 'no code on it' &&
   fail "a bare citation on real code was refused: $out"
 
+cases_ran=$((cases_ran + 1))
 # 5. a pair that is correct says nothing
 cat > "$tmp/good.md" <<EOF
 The control lives in \`safeText\`, \`src/chat.zig:$alpha_at\`, and nowhere else.
@@ -133,6 +144,7 @@ test "$status" -eq 0 ||
 printf '%s' "$out" | grep -q "$tmp/good.md: cites" &&
   fail "a correct pair was reported as a finding: $out"
 
+cases_ran=$((cases_ran + 1))
 # 6. the failure report names the finding it is reporting. It used to print one
 #    fixed citation whatever the run found, so a reader of a red gate was walked
 #    to a line that was not wrong and the gate read as disagreeing with itself.
@@ -147,6 +159,7 @@ printf '%s' "$out" | grep -q "cites safeText at src/chat.zig:1" ||
 printf '%s' "$out" | grep -q 'toolCallLine' &&
   fail "the report named a citation that was not a finding: $out"
 
+cases_ran=$((cases_ran + 1))
 # 7. a pair the Markdown wraps across a line break is still a pair. The pattern
 #    asked for the name and the path adjacent, so a citation broken between them
 #    was never read, never checked and never repaired: ten of the threat model's
@@ -165,6 +178,7 @@ moved="$(cat "$tmp/wrapped.md")"
 grep -q "\`src/chat.zig:$alpha_at\`" "$tmp/wrapped.md" ||
   fail "the repair did not move a wrapped pair onto its definition: $moved"
 
+cases_ran=$((cases_ran + 1))
 # 8. a line two citations share is repaired one symbol at a time, and the repair
 #    converges. The rewrite used to match the path span on its own, which is not
 #    unique in a document: the threat model cites `optionalCeiling` at one line
@@ -200,4 +214,9 @@ test "$status" -eq 0 ||
 printf '%s' "$out" | grep -q "$tmp/shared.md: cites" &&
   fail "a converged repair still reads as a finding, so FIX=1 has to be run twice: $out"
 
-echo "check-refs-self-test: 8 cases passed (1 qualified, 2 repair, 3 bare-comment, 4 bare-code, 5 clean-pair-silent, 6 named-report, 7 wrapped, 8 shared-line-converges)"
+# Refuse a shrinkage, as lint-versions-selftest.sh does for its cases: a
+# dropped case block must fail the run rather than shorten it silently
+# behind the same verdict line.
+test "$cases_ran" -eq 8 ||
+  fail "ran $cases_ran cases, expected 8, so a case was dropped"
+echo "check-refs-self-test: $cases_ran cases passed (1 qualified, 2 repair, 3 bare-comment, 4 bare-code, 5 clean-pair-silent, 6 named-report, 7 wrapped, 8 shared-line-converges)"
