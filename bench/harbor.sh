@@ -540,18 +540,30 @@ for harness in $harnesses; do
 			# keep double-width values in `%xmm` with VEX encoding
 			# (128-bit lanes, AVX/FMA/BMI2 features still required
 			# to run it), and a YMM-only scan credited such a build
-			# to the baseline it faults on. Checked against real
+			# to the baseline it faults on. Nor is VEX alone enough:
+			# an x86-64-v2 build (SSE4.1/SSSE3/POPCNT, no AVX)
+			# faults on a baseline CPU too, yet carries no VEX
+			# mnemonic and no YMM register, so a VEX-only scan
+			# credited it to baseline as surely as the YMM-only
+			# scan credited AVX. Checked against real
 				# review-loop: keep
-			# `-Dcpu=baseline` and `-Dcpu=haswell` ReleaseSmall
-			# disassemblies: the widened pattern matches nothing in
-			# the baseline binary and the VEX mnemonics throughout
-			# the haswell one. Baseline SSE2 mnemonics never start
-			# with `v` (its vector mnemonics are `movaps` &c.), and
-			# `tzcnt`/`lzcnt`/`popcnt` are spelled the same at both
-			# levels, so neither is matched. Refused with the
-			# mode's own words (`not ReleaseSmall` stays out of
-			# it: the mode is right, the level is not, and the
-			# rebuild line names both).
+			# `-Dcpu=baseline`, `-Dcpu=x86_64_v2` and `-Dcpu=haswell`
+			# ReleaseSmall disassemblies: the widened pattern
+			# matches nothing in the baseline binary, the SSE4.1
+			# mnemonics (`ptest`, `pshufb`, `pmovsxbw`, ...) and
+			# `popcnt` throughout the v2 one, and the VEX
+			# mnemonics throughout the haswell one. Baseline
+			# SSE2 mnemonics never start with `v` (its vector
+			# mnemonics are `movaps` &c.), and `tzcnt`/`lzcnt`
+			# share their bytes with `bsf`/`bsr` at baseline (a
+			# v2-or-later build may still emit the legacy
+			# spelling), so neither is matched; `popcnt` has no
+			# legacy spelling -- baseline emits a shift sequence
+			# instead -- so it is matched, as is `movbe`, whose
+			# baseline spelling would be separate load/store
+			# bytes. Refused with the mode's own words (`not
+			# ReleaseSmall` stays out of it: the mode is right,
+			# the level is not, and the rebuild line names both).
 			if [ "$host_arch" = x86_64 ]; then
 				# A text script stand-in (the tests' microagent, named
 				# by MICROAGENT_BINARY) is not ELF/Mach-O objdump can
@@ -599,7 +611,7 @@ for harness in $harnesses; do
 				scan_rc_file=$(mktemp "$jobs_dir/.harbor-objdump-rc-XXXXXX") || exit 2
 				# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
 				# shellcheck disable=SC2312
-				if ( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$scan_rc_file" ) | grep '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm' >/dev/null 2>&1; then
+				if ( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$scan_rc_file" ) | grep '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\|ptest\|pshufb\|pblendvb\|pblendw\|blendvps\|blendvpd\|blendps\|blendpd\|dpps\|dppd\|extractps\|insertps\|pinsrb\|pinsrd\|pinsrq\|pextrb\|pextrd\|pextrq\|pmovsxbw\|pmovsxbd\|pmovsxbq\|pmovsxwd\|pmovsxwq\|pmovsxdq\|pmovzxbw\|pmovzxbd\|pmovzxbq\|pmovzxwd\|pmovzxwq\|pmovzxdq\|pcmpgtq\|pmulld\|pmulhrsw\|phaddw\|phaddd\|phaddsw\|phsubw\|phsubd\|phsubsw\|psignb\|psignw\|psignd\|pmaddubsw\|phminposuw\|roundss\|roundsd\|roundps\|roundpd\|mpsadbw\|pcmpestra\|pcmpestri\|pcmpistri\|pcmpistrm\|pminuw\|pminud\|pmaxuw\|pmaxud\|pminsb\|pminsd\|pmaxsb\|pmaxsd\|pcmpeqq\|pmuldq\|movntdqa\|palignr\|crc32\|popcnt\|movbe\|aesenc\|aesdec\|aesenclast\|aesdeclast\|aesimc\|aeskeygenassist\|pclmulqdq\|pclmullqlqdq\|sha1rnds4\|sha1nexte\|sha1msg1\|sha1msg2\|sha256rnds2\|sha256msg1\|sha256msg2\)[[:space:]]\|%ymm\|%zmm' >/dev/null 2>&1; then
 					scan_wide=1
 				else
 					scan_wide=0
