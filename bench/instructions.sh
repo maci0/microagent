@@ -444,7 +444,7 @@ baseline_row=$(measure zzzz_no_such_test baseline) || exit 2
 baseline=${baseline_row%% *}
 baseline_cycles=${baseline_row##* }
 case "$baseline_cycles" in '' | *[!0-9]*) baseline_cycles=- ;; esac
-printf '%-36s %14s %14s %14s %14s\n' 'path (mcpu=baseline)' instructions instr_per_unit cycles cycles_per_unit
+printf '%-36s %14s %14s %14s %14s\n' 'path (ReleaseFast, mcpu=baseline)' instructions instr_per_unit cycles cycles_per_unit
 printf '%s\n' "--------------------------------------------------------------------------------------------"
 printf '%-36s %14s %14s %14s %14s\n' baseline "$baseline" - "$baseline_cycles" -
 # A row whose cycles count is scaled or absent prints `-` while a baseline

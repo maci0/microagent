@@ -75,6 +75,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   compile-time size checks, so the byte-packed form cannot widen back to a
   word-wide backing integer whose every access is a whole-width load, shift
   and truncate.
+- `make test-cli` now builds `ReleaseSmall`, the shipped mode, instead of
+  inheriting `OPT`, and also runs the Harbor adapter tests
+  (`integrations/harbor/test_summarize.py`,
+  `integrations/harbor/test_agent_concurrency.py`), which no gate ran
+  before. `bench/instructions.sh` now names `ReleaseFast` in its table
+  header beside the figures it gates on, since that is the mode its test
+  binaries are built in, not the shipped `ReleaseSmall`.
 
 ### Fixed
 

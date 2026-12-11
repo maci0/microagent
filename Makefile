@@ -440,12 +440,21 @@ python-floor:
 	  exit 1; }
 
 # Exercise the actual CLI over loopback, without a provider account.
+# Pin ReleaseSmall, the shipped mode, whatever OPT names, like `check-binary`
+# and `bench` do: this target drives the built binary, and an ambient
+# `OPT=Debug` would exercise a mode nothing ships while the gate's
+# `check-binary` step checks the shipped one. The Harbor adapter tests run
+# here too: no gate ran them before, so a break in the adapter that scores
+# benchmark trials was caught only by whoever ran them by hand.
+test-cli: override OPT := ReleaseSmall
 test-cli: build python-floor
 	python3 bench/test_cli.py $(BIN)
 	python3 bench/test_stub_provider.py
 	python3 bench/test_maxrss.py
 	python3 bench/test_limit.py
 	python3 bench/test_scripts.py
+	python3 integrations/harbor/test_summarize.py
+	python3 integrations/harbor/test_agent_concurrency.py
 
 # The suite again on every source change, until Ctrl-C: the build system's own edit loop, and the
 # command a contributor runs all day. It is not what `check` runs, so a green watch is not a push.
