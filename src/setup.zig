@@ -16,6 +16,25 @@ pub const usage =
     "  -V, --version  version\n" ++
     "  -o, --output   auto, text, or json; json prints one result (changed, path)\n";
 
+/// The template's stock `system_prompt_extra`, as the literal block it is
+/// spelled with in `config.example.toml`: the text between the opening
+/// triple quotes and their closing triple quotes, leading newline
+/// dropped, which is what the config reader takes for that spelling (a
+/// literal multiline string: no escapes to decode). Reading it directly
+/// keeps the wizard from parsing the whole embedded template -- every
+/// list it declares, allocated only to reach one string -- when the
+/// addendum is the one value asked of it; the test at the end of this
+/// file pins the two spellings equal. No block, no addendum.
+pub fn templateExtra() []const u8 {
+    const template = build_options.config_template;
+    const key = "system_prompt_extra = '''";
+    const at = std.mem.indexOf(u8, template, key) orelse return "";
+    const body = template[at + key.len ..];
+    const end = std.mem.indexOf(u8, body, "'''") orelse return "";
+    const text = body[0..end];
+    return if (std.mem.startsWith(u8, text, "\n")) text[1..] else text;
+}
+
 pub fn configArg(argv: []const []const u8) ![]const u8 {
     if (argv.len == 0) return "";
     if (argv.len == 2 and std.mem.eql(u8, argv[0], "--config") and argv[1].len != 0) return argv[1];
@@ -162,7 +181,7 @@ const Wizard = struct {
         try self.string("", "api_key", "API key", cfg.api_key, false, true);
         const style = cfg.system_prompt_extra.len != 0;
         if (try self.yes("Enable the system prompt addendum (template: terse prose, minimal code)?", style) != style) {
-            const extra = config.parse(self.arena, build_options.config_template).system_prompt_extra;
+            const extra = templateExtra();
             var quoted: std.Io.Writer.Allocating = .init(self.arena);
             try chat.writeJsonString(&quoted.writer, if (style) "" else extra);
             try self.set("", "system_prompt_extra", quoted.written());
@@ -429,4 +448,20 @@ test "a setup rollback copy for a readable config is kept owner-only" {
     try std.testing.expect(try keepRollbackCopy(io, arena, "fresh.toml", "api_key = \"sk-old\"\n"));
     try std.testing.expectEqual(@as(u16, 0o600), (try dir.statFile(io, "fresh.toml.bak", .{})).permissions.toMode() & 0o777);
     try std.testing.expectEqualStrings("api_key = \"sk-old\"\n", try dir.readFileAlloc(io, "fresh.toml.bak", arena, .limited(1024)));
+}
+
+test "the template addendum extraction equals the parsed template value" {
+    // `questions` reads the stock addendum out of the embedded template
+    // without parsing the whole file: parsing it allocated every list
+    // the file declares for one string slice. The extraction is the
+    // literal block the reader takes for `'''...'''` (leading newline
+    // dropped, no escapes), so the two agree byte for byte; a template
+    // that spells the value any other way reads as no block here and
+    // this test fails beside the questions call.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = config.parse(arena, build_options.config_template).system_prompt_extra;
+    try std.testing.expect(parsed.len != 0);
+    try std.testing.expectEqualStrings(parsed, templateExtra());
 }

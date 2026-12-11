@@ -52,18 +52,45 @@ def signal_group(pid: int, signum: int) -> None:
 
 
 def wait_status(fd: int, seconds: int, interrupted: object = None) -> bool:
+    # With a checker, the wait is woken by the signal through a self-pipe
+    # (`set_wakeup_fd` writes the signum there when the handler runs)
+    # instead of polling every 50 ms for the whole wait: a benchmark run
+    # waits minutes, and a 20 Hz wakeup in the process measuring it is
+    # overhead in the figure being reported. The checker is then asked
+    # once per wake, not per slice.
+    if interrupted is None:
+        return bool(select.select([fd], [], [], min(seconds, 86400))[0])
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    previous_fd = signal.set_wakeup_fd(wake_w)
     deadline = time.monotonic() + seconds
-    while (remaining := deadline - time.monotonic()) > 0:
-        # Keep each native select timeout within its timestamp range. Sliced
-        # when an interrupt checker is given, so a recorded signal is seen
-        # within a slice instead of only at the deadline.
-        slice_s = 0.05 if interrupted is not None else remaining
-        if select.select([fd], [], [], min(remaining, 86400, slice_s))[0]:
-            return True
+    try:
+        # Asked once before blocking too: a signal recorded before the
+        # pipe was installed queued no byte in it, so only this entry
+        # check sees it instead of the wait running to its deadline.
         # because: interrupted is a zero-argument checker by contract, typed object so callers may pass None
+        # because: `interrupted` is the zero-argument checker `run` passes
+        # because: it is typed `object`, so the parameter stays narrow here
         if interrupted is not None and interrupted():  # type: ignore[operator]
             return False
-    return False
+        while True:
+            if (remaining := deadline - time.monotonic()) <= 0:
+                return False
+            # Keep each native select timeout within its timestamp range.
+            if select.select([fd, wake_r], [], [], min(remaining, 86400))[0]:
+                if select.select([fd], [], [], 0)[0]:
+                    return True
+                os.read(wake_r, 4096)
+                # because: interrupted is a zero-argument checker by contract, typed object so callers may pass None
+                # because: `interrupted` is the zero-argument checker `run` passes
+                # because: it is typed `object`, so the parameter stays narrow here
+                if interrupted():  # type: ignore[operator]
+                    return False
+    finally:
+        signal.set_wakeup_fd(previous_fd)
+        os.close(wake_r)
+        os.close(wake_w)
 
 
 def _stop_for_interrupt(pid: int, status_fd: int, interrupted: int) -> None:
