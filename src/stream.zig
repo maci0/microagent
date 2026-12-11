@@ -47,7 +47,9 @@ const DroppedCalls = struct {
     duplicate: usize = 0,
 
     pub fn unusable(self: DroppedCalls) usize {
-        return self.missing_id + self.missing_name + self.invalid_arguments;
+        // Saturating: a count that wrapped would read as fewer dropped calls
+        // than the stream carried, and past the cap is still past it.
+        return self.missing_id +| self.missing_name +| self.invalid_arguments;
     }
 };
 
@@ -96,13 +98,13 @@ pub fn keepRunnableCalls(gpa: std.mem.Allocator, calls: *std.ArrayList(chat_mod.
     for (calls.items) |*call| {
         if (!call.received) continue;
         if (call.id.len == 0) {
-            dropped.missing_id += 1;
+            dropped.missing_id +|= 1;
         } else if (call.name.len == 0) {
-            dropped.missing_name += 1;
+            dropped.missing_name +|= 1;
         } else if (!argumentsAreAnObject(gpa, call.args.items)) {
-            dropped.invalid_arguments += 1;
+            dropped.invalid_arguments +|= 1;
         } else if (indexOfCallId(calls.items[0..kept], call.id) != null) {
-            dropped.duplicate += 1;
+            dropped.duplicate +|= 1;
         } else {
             calls.items[kept] = call.*;
             kept += 1;
@@ -496,12 +498,12 @@ fn clampToResponseCap(result: *chat_mod.ChatResult, text: []const u8) []const u8
     // Fitting whole in the room is `clamp` returning the fragment, spelled
     // out so it owes `clamp` no call.
     if (text.len <= room) {
-        result.streamed += text.len;
+        result.streamed +|= text.len;
         return text;
     }
     const kept = chat_mod.clamp(text, room);
     if (kept.len != text.len) result.dropped = true;
-    result.streamed += kept.len;
+    result.streamed +|= kept.len;
     return kept;
 }
 
@@ -595,7 +597,7 @@ fn applyCallDelta(
                 if (text.len != 0) result.dropped = true;
             } else _ = clampToResponseCap(result, text);
         }
-        result.over_cap_fragments += 1;
+        result.over_cap_fragments +|= 1;
         return;
     }
     while (calls.items.len <= idx) try calls.append(gpa, .{ .id = "", .name = "", .received = false });
@@ -675,12 +677,12 @@ pub fn applyFrame(
         // second one sends them the wrong way.
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            unparsable.* += 1;
+            unparsable.* +|= 1;
             return;
         },
     };
     if (root != .object) {
-        unparsable.* += 1;
+        unparsable.* +|= 1;
         return;
     }
 

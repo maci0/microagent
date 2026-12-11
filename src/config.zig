@@ -833,13 +833,12 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
     const value = std.mem.trim(u8, stripComment(line[eq + 1 ..]), " \t");
     if (std.mem.eql(u8, key, "compaction_ratio")) {
         if (limits.compaction_ratio != null) return false;
-        // TOML floats carry no `0x` prefix: `0x1p-1` is a hex float to the
-        // generic parser and would be read as 0.5 here, a spelling no TOML
-        // reader accepts. The range check already refuses the `inf` and
-        // `nan` spellings that parser also takes.
-        if (std.mem.startsWith(u8, value, "0x") or std.mem.startsWith(u8, value, "0X") or
-            std.mem.startsWith(u8, value, "+0x") or std.mem.startsWith(u8, value, "-0x") or
-            std.mem.startsWith(u8, value, "+0X") or std.mem.startsWith(u8, value, "-0X")) return false;
+        // A decimal ratio only, as `parseDecimalU32` spells an integer:
+        // `parseFloat` also takes a hex float (`0x1p-1`, `+0x1p-1`), an
+        // infinity and TOML underscores (`0.8_5`), and a leading zero (`01.0`)
+        // where token limits refuse one -- none is a ratio spelling this
+        // reader accepts, and the range check below is not a spelling check.
+        if (!validDecimalRatio(value)) return false;
         const ratio = std.fmt.parseFloat(f64, value) catch return false;
         if (!(ratio > 0 and ratio <= 1)) return false;
         limits.compaction_ratio = ratio;
@@ -856,6 +855,46 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
     if (number == 0) return false;
     target.* = number;
     return true;
+}
+
+/// Whether `text` spells a decimal ratio the way `parseDecimalU32` spells an
+/// integer: digits with at most one dot and an optional exponent, no sign, no
+/// underscores, no leading zero on a multi-digit integer part, and a nonzero
+/// mantissa digit so `0.0` and `0e5` stay refused by meaning, not by spelling.
+/// The range check on the parsed value is the authority on the value; this
+/// only keeps `parseFloat`'s other spellings (hex, infinity, underscores)
+/// from being read as a decimal ratio.
+fn validDecimalRatio(text: []const u8) bool {
+    if (text.len == 0) return false;
+    var i: usize = 0;
+    var int_digits: usize = 0;
+    var leading_zero = false;
+    while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {
+        if (int_digits == 0 and text[i] == '0') leading_zero = true;
+        int_digits += 1;
+    }
+    if (int_digits == 0) return false;
+    // The caller checks the value is in (0, 1], so a bare integer part is 0 or 1.
+    if (int_digits > 1) return false;
+    if (leading_zero and int_digits != 1) return false;
+    var mantissa_nonzero = text[0] != '0';
+    if (i < text.len and text[i] == '.') {
+        i += 1;
+        var frac_digits: usize = 0;
+        while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) {
+            if (text[i] != '0') mantissa_nonzero = true;
+            frac_digits += 1;
+        }
+        if (frac_digits == 0) return false;
+    }
+    if (i < text.len and (text[i] == 'e' or text[i] == 'E')) {
+        i += 1;
+        if (i < text.len and (text[i] == '+' or text[i] == '-')) i += 1;
+        var exp_digits: usize = 0;
+        while (i < text.len and std.ascii.isDigit(text[i])) : (i += 1) exp_digits += 1;
+        if (exp_digits == 0) return false;
+    }
+    return i == text.len and mantissa_nonzero;
 }
 
 /// A key at the top of the file, outside any table: `system_prompt_extra`,
@@ -1908,6 +1947,12 @@ test "model limits use quoted model ids and positive integer ceilings" {
         "compaction_ratio = nan",
         "compaction_ratio = 0x1p-1",
         "compaction_ratio = -0x1p-1",
+        "compaction_ratio = +0x1p-1",
+        "compaction_ratio = 01.0",
+        "compaction_ratio = 0.8_5",
+        "compaction_ratio = .5",
+        "compaction_ratio = +0.5",
+        "compaction_ratio = 0.5e",
         "compaction_ratio = 0.8\ncompaction_ratio = 0.9",
         "unknown = 25",
         "max_tokens = 1\n[model_limits.'a']\nmax_tokens = 2",
