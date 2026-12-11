@@ -24,16 +24,16 @@ MAX_BODY_BYTES = 16 * 1024 * 1024
 
 # ThreadingHTTPServer serves every request on its own thread, so the two
 # pieces of shared mutable state here guard their read-modify-writes with
-# this lock: the failure counter, and the frames cache build below. CPython's
+# this lock: the failure counter, and the body cache build below. CPython's
 # GIL happens not to switch inside the counter's sequence, so no run was
 # observed going short there; the lock is here because the flag promises the
 # first K requests are refused and that promise should hold by construction
 # rather than by accident of a language implementation. The cache needs it
 # for a different reason: two threads racing to build the same frames are
 # merely wasteful, but a thread that reads the cache count, switches, and
-# then reads the frames after another thread replaced them can serve frames
+# then reads the body after another thread replaced it can serve bytes
 # for the wrong count. Readers take the whole cached tuple in one load (see
-# `_frames_for`), so the per-request hit path takes no lock at all.
+# `_body_for`), so the per-request hit path takes no lock at all.
 _failure_lock = threading.Lock()
 
 
@@ -55,49 +55,48 @@ def _stop_tail(count: int) -> bytes:
     # request, so shelled once here rather than rebuilt (dict + json.dumps)
     # in do_POST per request alongside the already-cached word frames.
     done = b"data: [DONE]\n\n"
-    payload = b"data: " + json.dumps(
-        {
-            "choices": [{"delta": {}, "finish_reason": "stop"}],
-            "usage": {
-                "prompt_tokens": 10,
-                "completion_tokens": count,
-                "total_tokens": count + 10,
-            },
-        }
-    ).encode() + b"\n\n"
+    payload = (
+        b"data: "
+        + json.dumps(
+            {
+                "choices": [{"delta": {}, "finish_reason": "stop"}],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": count,
+                    "total_tokens": count + 10,
+                },
+            }
+        ).encode()
+        + b"\n\n"
+    )
     return b"%x\r\n" % len(payload) + payload + b"\r\n" + b"%x\r\n" % len(done) + done + b"\r\n0\r\n\r\n"
 
 
-def _frames_for(count: int) -> bytes:
-    # Hot callers read the cache without the lock, so the count and the frames
+def _body_for(count: int) -> bytes:
+    # Hot callers read the cache without the lock, so the count and the body
     # travel in one tuple and a published entry is never mutated. A miss builds
     # under the lock and rechecks, since two threads can both miss; readers
     # take the whole tuple in one load, so a thread that switches mid-lookup
     # still serves the count it read. The lock is uncontended after the first
-    # build, so a per-request lookup never waits on it.
-    cached = Handler._frames_cache
+    # build, so a per-request lookup never waits on it. Frames and tail share
+    # one key, so the joined body is built once here rather than by joining
+    # the two cached halves on every request.
+    # because: _body_cache is Handler's own cache, written by this helper for
+    # the class that owns it; there is no public alias for it to use instead
+    cached = Handler._body_cache  # noqa: SLF001
     if cached[0] == count:
         return cached[1]
     with _failure_lock:
-        cached = Handler._frames_cache
+        # because: _body_cache is Handler's own cache, written by this helper for
+        # the class that owns it; there is no public alias for it to use instead
+        cached = Handler._body_cache  # noqa: SLF001
         if cached[0] == count:
             return cached[1]
-        frames = _word_stream(count)
-        Handler._frames_cache = (count, frames)
-        return frames
-
-
-def _tail_for(count: int) -> bytes:
-    cached = Handler._tail_cache
-    if cached[0] == count:
-        return cached[1]
-    with _failure_lock:
-        cached = Handler._tail_cache
-        if cached[0] == count:
-            return cached[1]
-        tail = _stop_tail(count)
-        Handler._tail_cache = (count, tail)
-        return tail
+        body = _word_stream(count) + _stop_tail(count)
+        # because: _body_cache is Handler's own cache, written by this helper for
+        # the class that owns it; there is no public alias for it to use instead
+        Handler._body_cache = (count, body)  # noqa: SLF001
+        return body
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -106,8 +105,7 @@ class Handler(BaseHTTPRequestHandler):
     failures_left = 0
     # because: the frames every request answers are pure functions of their index,
     # so the shelled bytes are built once per count rather than per request
-    _frames_cache: tuple[int, bytes] = (-1, b"")
-    _tail_cache: tuple[int, bytes] = (-1, b"")
+    _body_cache: tuple[int, bytes] = (-1, b"")
 
     def do_POST(self) -> None:
         length_header = self.headers.get("content-length", "0")
@@ -150,13 +148,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
         # One write for the whole body: the word frames, the stop frame, and
-        # [DONE] are all fixed once the count is, so they are shelled together
-        # rather than written frame by frame. The count is read once into a
-        # local: Handler.frames is class state read here on a request thread,
-        # so two reads can straddle a reassignment and pair one count's frames
-        # with another's stop tail.
+        # [DONE] are all fixed once the count is, so the shelled body is
+        # written whole rather than frame by frame. The count is read once
+        # into a local: Handler.frames is class state read here on a request
+        # thread, so two reads can straddle a reassignment and pair one
+        # count's frames with another's stop tail.
         frames = self.frames
-        self.wfile.write(_frames_for(frames) + _tail_for(frames))
+        self.wfile.write(_body_for(frames))
         self.wfile.flush()
 
     # because: the name is the one BaseHTTPRequestHandler.log_message declares
