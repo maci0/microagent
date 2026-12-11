@@ -89,6 +89,12 @@ var key_terminal_ready: std.atomic.Value(bool) = .init(false);
 
 fn cancelKeyInput(_: std.posix.SIG) callconv(.c) void {
     if (key_terminal_ready.load(.acquire)) std.posix.tcsetattr(std.Io.File.stdin().handle, .NOW, key_terminal) catch {};
+    // `answer` blocks SIGINT/SIGTERM in this handler's mask, so a second
+    // signal stays pending rather than re-entering this body while the
+    // first is still restoring the terminal. On the shipped targets
+    // `std.process.exit` is already a bare syscall exit here (no libc
+    // on Linux, where it is `exit_group`; `_exit` on macOS), so this
+    // call takes no lock the interrupted thread could hold.
     std.process.exit(130);
 }
 
@@ -110,7 +116,16 @@ const Wizard = struct {
         if (terminal) |saved| {
             key_terminal = saved;
             key_terminal_ready.store(true, .release);
-            const action: std.posix.Sigaction = .{ .handler = .{ .handler = cancelKeyInput }, .mask = std.posix.sigemptyset(), .flags = 0 };
+            // Block both signals this handler serves for its duration:
+            // with an empty mask a TERM arriving during the INT handler
+            // (or a second INT) re-enters `cancelKeyInput` on the same
+            // thread and restores/exits concurrently with the first
+            // entry. Blocked, the second signal stays pending and is
+            // discarded when the handler exits.
+            var mask = std.posix.sigemptyset();
+            std.posix.sigaddset(&mask, .INT);
+            std.posix.sigaddset(&mask, .TERM);
+            const action: std.posix.Sigaction = .{ .handler = .{ .handler = cancelKeyInput }, .mask = mask, .flags = 0 };
             std.posix.sigaction(.INT, &action, &old_int);
             std.posix.sigaction(.TERM, &action, &old_term);
         }
