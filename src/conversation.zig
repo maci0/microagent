@@ -55,8 +55,13 @@ fn isElisionMarker(text: []const u8) bool {
     // A marker is tens of bytes, so a longer text starting with the head
     // cannot be one: refuse it on length here rather than scanning the whole
     // result for the tail, which is the scan this check exists to avoid on
-    // the oldest-first pass over every large result.
-    if (rest.len > "9999999999999999999 bytes]".len) return false;
+    // the oldest-first pass over every large result. The bound is the
+    // widest count a marker can spell, the decimal digits of the largest
+    // `usize` plus the tail: a 19-digit bound rejected the marker naming
+    // a 20-digit length outright, so a second pass would have treated an
+    // already-elided result as fresh text and rewritten its marker.
+    const widest = comptime std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)});
+    if (rest.len > widest.len + tail.len) return false;
     const at = std.mem.indexOf(u8, rest, tail) orelse return false;
     if (at + tail.len != rest.len) return false;
     for (rest[0..at]) |c| if (!std.ascii.isDigit(c)) return false;
@@ -572,6 +577,15 @@ test "a second compaction pass leaves the first pass's markers as they are" {
         try elideToolResults(arena, array, min_marker_bytes, std.math.maxInt(usize)),
     );
     try std.testing.expectEqualStrings(marker, array.items[2].object.get("content").?.string);
+}
+
+// The widest marker the length bound admits is the one naming the largest
+// `usize`: a 19-digit bound refused it, so a second pass elided it again
+// instead of recognising it as already elided.
+test "the marker naming the largest length is recognised as already elided" {
+    const widest = comptime std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)});
+    const marker = "[earlier tool output elided: " ++ widest ++ " bytes]";
+    try std.testing.expect(isElisionMarker(marker));
 }
 
 // The digit-count shortcut for the marker's length has to agree with the

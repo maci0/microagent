@@ -228,7 +228,34 @@ for agent in $agents; do
 		# reads a negative wall time as absent, so writing `-` here keeps
 		# the printed table and the row saying the same thing instead of
 		# printing a negative duration the row disowns.
-		wall=$(awk -v e="$end" -v s="$start" 'BEGIN { if (e < s) { printf "%s", "-"; exit } d = e - s; r = d % 1000000000 + 50000000; printf "%d.%d", int(d / 1000000000) + int(r / 1000000000), int(r % 1000000000 / 100000000) }')
+		#
+		# Subtracted in python3's integers, not awk's doubles: an awk
+		# number is a double, which spells every integer only to 2^53, so
+		# past about 104 days of uptime each reading was rounded before
+		# the subtraction and a 49,999,999 ns run read 0.1 s instead of
+		# 0.0. `portable.sh` already refuses a tree without python3, so
+		# this adds no dependency. The rounding is the one the awk wrote:
+		# half-up to tenths of a second, with the carry into whole
+		# seconds when the tenths round up to ten.
+		wall=$(python3 -c '
+import sys
+e, s = sys.argv[1], sys.argv[2]
+if not (e.isascii() and e.isdigit() and s.isascii() and s.isdigit()):
+    print("-", end="")
+    raise SystemExit
+sys.set_int_max_str_digits(1000000)
+e, s = int(e), int(s)
+if e < s:
+    print("-", end="")
+    raise SystemExit
+d = e - s
+sec, rem = divmod(d, 1000000000)
+tenth = (rem + 50000000) // 100000000
+if tenth == 10:
+    sec += 1
+    tenth = 0
+print(f"{sec}.{tenth}", end="")
+' "$end" "$start")
 
 		# `git add -A` first, because a bare `git diff` compares the worktree
 		# with the index and an untracked file is in neither, so a task whose
