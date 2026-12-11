@@ -47,8 +47,9 @@ tmp="$(mktemp)"
 # work it had already done. The answers are cached per file for the run.
 defs_dir="$tmp.defs"
 mkdir "$defs_dir"
-trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten"' EXIT
+trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten" "${stage:-}"' EXIT
 unfixed=0
+stage=
 
 # Where each function and constant is defined, per file: the line whose last
 # word is the name, and which is a declaration rather than a call. A Zig
@@ -232,6 +233,12 @@ for file in "$@"; do
           # than as a regexp, so the `.` in a qualified `config.parse` is the
           # character it is rather than a wildcard that also matches the name of
           # some other symbol.
+          # Staged beside the file it replaces: `mv` from the run's $tmp is a
+          # copy across filesystems whenever $tmp is not on the file's own,
+          # and a reader during that copy sees a half-written file. Beside
+          # the target the rename is atomic, so a concurrent reader sees the
+          # old citations or the new ones, never a torn file between them.
+          stage="$(mktemp "$(dirname -- "$file")/.check-refs.XXXXXX")"
           awk -v sym="$written" -v path="$path" -v span="$span" -v got="$got" \
               'function replace(text, pattern, value,   pos) {
                  while ((pos = index(text, pattern)) > 0)
@@ -262,8 +269,9 @@ for file in "$@"; do
                  print replace(line, "`" sym "`, `" path ":" span "`", "`" sym "`, `" path ":" got "`")
                }
                END { if (pending != "") print pending }' \
-            "$file" > "$tmp.rewritten"
-          mv "$tmp.rewritten" "$file"
+            "$file" > "$stage"
+          mv "$stage" "$file"
+          stage=
           printf '%s: moved %s from %s:%s to %s:%s\n' "$file" "$sym" "$path" "$want" "$path" "$got" >> "$tmp"
         else
           printf '%s: cites %s at %s:%s, where it is defined on line %s\n' \

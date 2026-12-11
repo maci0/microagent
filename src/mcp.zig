@@ -1950,6 +1950,34 @@ const HandshakeAllocator = struct {
     }
 };
 
+/// The client's trust store, populated before any handshake runs in
+/// parallel. `std.http.Client` fills an empty one on the first TLS request:
+/// it checks `now` under a shared lock, rescans outside any lock, then sets
+/// `now` and swaps the bundle under the exclusive lock — and the connection
+/// that follows reads `now` holding no lock at all. Two handshakes racing
+/// that first fill can therefore read a torn multi-word timestamp while the
+/// other writes it, and both pay a full system-store rescan. Filling it
+/// here, on this thread, leaves every parallel request on the locked fast
+/// path. A store that cannot be scanned stays empty, and each request then
+/// fails the way it would have without the pre-warm.
+fn ensureCaBundle(io: Io, client: *std.http.Client) void {
+    if (std.http.Client.disable_tls) return;
+    client.ca_bundle_lock.lockSharedUncancelable(io);
+    const filled = client.now != null;
+    client.ca_bundle_lock.unlockShared(io);
+    if (filled) return;
+    var bundle: std.crypto.Certificate.Bundle = .empty;
+    defer bundle.deinit(client.allocator);
+    const now = Io.Clock.real.now(io);
+    bundle.rescan(client.allocator, io, now) catch return;
+    client.ca_bundle_lock.lockUncancelable(io);
+    defer client.ca_bundle_lock.unlock(io);
+    if (client.now == null) {
+        client.now = now;
+        std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
+    }
+}
+
 /// Connects to every server the config declared, in the order the tables
 /// appeared. An entry that cannot run, or that fails its handshake, is said on
 /// stderr and skipped, because a server the operator wrote down and this run
@@ -2005,6 +2033,15 @@ pub fn connect(
         return .{ .items = &.{} };
     };
     @memset(ready, false);
+    // One thread fills the shared client's trust store before the parallel
+    // handshakes below race its first TLS request (see `ensureCaBundle`).
+    // Skipped when no remote server will actually be spoken to now.
+    for (spawned.items) |*server| {
+        if (server.transport == .http and !server.lazy) {
+            ensureCaBundle(io, client);
+            break;
+        }
+    }
     var remote: Io.Group = .init;
     defer remote.cancel(io);
     for (spawned.items, ready) |*server, *ok| {
@@ -2053,6 +2090,28 @@ pub fn connect(
         };
     }
     return .{ .items = connected.items };
+}
+
+test "ensureCaBundle fills an empty client trust store once, before parallel handshakes" {
+    // The parallel handshakes share one http client. Its first TLS request
+    // would fill the store from several workers at once — rescanning outside
+    // the lock, then publishing `now` under it while another worker's
+    // connection reads that timestamp holding no lock — so `connect` fills
+    // it on one thread first. This pins the fill itself: a fresh client has
+    // no store, and after the call it has one, with `now` set, which is the
+    // state every later request reads under the shared lock.
+    const io = std.testing.io;
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = io };
+    defer client.deinit();
+    if (std.http.Client.disable_tls) return;
+    try std.testing.expect(client.now == null);
+    ensureCaBundle(io, &client);
+    try std.testing.expect(client.now != null);
+    try std.testing.expect(client.ca_bundle.map.count() > 0);
+    // A second call is the fast path: the store it filled stands.
+    const filled_at = client.now.?;
+    ensureCaBundle(io, &client);
+    try std.testing.expectEqual(filled_at.nanoseconds, client.now.?.nanoseconds);
 }
 
 /// `handshake`, with the answer stored where a task can leave it.
