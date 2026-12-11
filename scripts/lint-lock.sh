@@ -159,9 +159,16 @@ lock_scan="$(printf '%s\n' "$lock_norm" | awk -v pins="$pins" -v manifest="$mani
       # answered it: the pin was found, its hash was valid, and
       # reachability read the shared name as seen. Refused as unread
       # rather than absorbed into either list, whose messages name a
-      # package the duplicate may not spell.
-      if (name in entry_seen) print "unread=" $1
-      entry_seen[name] = 1
+      # package the duplicate may not spell. Keyed on the normalized name
+      # the rest of this pass reads entry names by, not on the raw
+      # spelling: `ruff` and `ruff[extra]` are one package to norm(), so
+      # keying the raw spellings read them as two entries no duplicate
+      # was ever charged to each other for, and both passed every other
+      # question under the shared name -- a second same-name entry
+      # beside the first, under an extras spelling, passed this gate
+      # while the identical unbracketed duplicate above refused.
+      if (norm(name) in entry_seen) print "unread=" $1
+      entry_seen[norm(name)] = 1
       cur = norm(name); names[cur] = 1; seq[++nseq] = cur; multi = 0
       if (split($1, actual, "==") == 2) {
         an = norm(actual[1])

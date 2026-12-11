@@ -66,11 +66,15 @@ untracked="$(git ls-files --others --exclude-standard -- $paths)"
 # the diff and the ls-files (or between the ls-files and the awk) was
 # invisible to the first and judged by an entry written for the tree
 # before it, so the gate passed a tree owing an entry (reproduced with a
-# git shim holding ls-files while a file landed). The last read proves
-# the first two still hold at the verdict, and refuses a tree that moved
-# under the check rather than describing both halves of two trees: the
-# next run reads the settled tree. Same shape lint-lock.sh guards its
-# manifest/lock pair with.
+# git shim holding ls-files while a file landed). The re-reads prove the
+# first two still hold at the verdict, and refuse a tree that moved under
+# the check rather than describing both halves of two trees: the next run
+# reads the settled tree. Same shape lint-lock.sh guards its manifest/lock
+# pair with, and placed where lint-lock.sh places its own: after the
+# reads that decide, immediately before the verdict lines. Placed only
+# here, before them, a file landing between this check and the empty-exit
+# or the awk below was invisible to both re-reads and judged by an entry
+# written for the tree before it -- the same torn pair, one read later.
 # because: the pathspec list has to arrive as several words, one per path
 # shellcheck disable=SC2086
 committed_now="$(git diff --name-only --no-renames "$base" -- $paths)"
@@ -95,7 +99,20 @@ fi
 if [ -z "$changed" ]; then
 	# Named rather than silent: an empty diff is also what a base read wrong
 	# looks like, and a gate line that says what was skipped and why is the
-	# only sign in the log that the question was asked at all.
+	# only sign in the log that the question was asked at all. The re-read
+	# below proves no file landed between the lists above and this exit:
+	# without it the empty answer was printed for the tree the lists read,
+	# over a tree that had already grown the file that owes the entry.
+	# because: the pathspec list has to arrive as several words, one per path
+	# shellcheck disable=SC2086
+	committed_now="$(git diff --name-only --no-renames "$base" -- $paths)"
+	# because: the pathspec list has to arrive as several words, one per path
+	# shellcheck disable=SC2086
+	untracked_now="$(git ls-files --others --exclude-standard -- $paths)"
+	if [ "$committed_now" != "$committed" ] || [ "$untracked_now" != "$untracked" ]; then
+		echo "check-changelog-entry: the tree changed while this check ran, so no single tree was checked; run it again" >&2
+		exit 1
+	fi
 	echo "check-changelog-entry: no file a release note describes differs from $base, so no [Unreleased] entry is owed"
 	exit 0
 fi
@@ -115,7 +132,18 @@ if [ ! -r CHANGELOG.md ]; then
 	exit 1
 fi
 
-entry="$(awk '
+# The changelog is read into a snapshot and the awk runs over that snapshot,
+# for the same reason the lists above are re-read after it: an entry bullet
+# landing (or leaving) between the lists and the awk above was judged
+# against a tree the lists never read, and a bullet leaving between the
+# awk and the verdict lines below refused a tree carrying one. The
+# snapshot is the one read; the re-read after the awk compares, it does
+# not answer. Command substitution strips trailing newlines, which the
+# awk cannot see: it reads lines, and the printf below puts the last
+# line's ending back whether the file carried one or not.
+changelog_text="$(cat CHANGELOG.md)"
+
+entry="$(printf '%s\n' "$changelog_text" | awk '
 	# The line past a fence indent of at most three spaces, the same indent
 	# lint-md.sh reads a fence at. A fence indented one to three spaces is a
 	# fence to a renderer, so a template bullet under one describes no
@@ -173,7 +201,24 @@ entry="$(awk '
 	# indented, which is a failing verdict on a tree that did the work:
 	# the gate stops crediting an entry nobody wrote anew.
 	inside && /^ {0,3}[-*][ \t]/ { print "entry"; exit }
-' CHANGELOG.md)"
+')"
+
+# A pair of lists and a changelog rewritten while the awk above ran is a
+# tree these verdicts do not describe: refuse it rather than pass or fail
+# a snapshot the tree no longer holds, which is the torn read the
+# snapshot above exists to close, from the other side. The re-read is a
+# comparison, not a second answer: nothing below reads either again.
+# because: the pathspec list has to arrive as several words, one per path
+# shellcheck disable=SC2086
+committed_now="$(git diff --name-only --no-renames "$base" -- $paths)"
+# because: the pathspec list has to arrive as several words, one per path
+# shellcheck disable=SC2086
+untracked_now="$(git ls-files --others --exclude-standard -- $paths)"
+changelog_now="$(cat CHANGELOG.md)"
+if [ "$committed_now" != "$committed" ] || [ "$untracked_now" != "$untracked" ] || [ "$changelog_now" != "$changelog_text" ]; then
+	echo "check-changelog-entry: the tree changed while this check ran, so no single tree was checked; run it again" >&2
+	exit 1
+fi
 
 if [ -n "$entry" ]; then
 	echo "check-changelog-entry: the changed files carry an [Unreleased] entry"

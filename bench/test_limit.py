@@ -281,12 +281,39 @@ def check() -> None:
         defined == wired,
         f"checks defined but not wired (or wired but gone): defined={sorted(defined)} wired={sorted(wired)}",
     )
-    with tempfile.TemporaryDirectory() as temp:
-        directory = Path(temp)
-        check_argv(directory, temp)
-        leader = write_leader(directory)
-        check_deadline(directory, temp, leader)
-        check_interrupt(directory, temp, leader)
+    # Defined-and-listed is not run: deleting a `check_*` call below left
+    # the set equality above green while that check never executed, so the
+    # suite printed the same pass over work it no longer did. Count
+    # executions through the globals every internal call resolves by name,
+    # and require each wired check to have run exactly once by the time
+    # the calls below return, as bench/test_maxrss.py already holds.
+    ran: list[str] = []
+    originals: dict[str, object] = {}
+    for name in wired:
+        original = globals()[name]
+        originals[name] = original
+
+        def counting(fn: object = original, label: str = name) -> object:
+            def wrapper(*args: object, **kwargs: object) -> object:
+                ran.append(label)
+                # because: each wrapped check takes its own declared arguments, forwarded unchanged
+                return fn(*args, **kwargs)  # type: ignore[operator,arg-type]
+
+            return wrapper
+
+        globals()[name] = counting()
+    try:
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            check_argv(directory, temp)
+            leader = write_leader(directory)
+            check_deadline(directory, temp, leader)
+            check_interrupt(directory, temp, leader)
+    finally:
+        globals().update(originals)
+    expect(
+        sorted(ran) == sorted(wired), f"checks wired but not run exactly once: ran={sorted(ran)} wired={sorted(wired)}"
+    )
 
 
 if __name__ == "__main__":
