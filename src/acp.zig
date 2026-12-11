@@ -480,9 +480,14 @@ fn writeNotification(w: *std.Io.Writer, method: []const u8, params_json: []const
     try w.writeAll("}\n");
 }
 
-/// The method every `session/update` frame names. The chunk frames below write
-/// it themselves so the whole frame is one pass into the caller's buffer.
-const session_update = "session/update";
+/// The notification envelope up to the params, with `session/update` already
+/// JSON-encoded: the method every chunk and tool frame names, spelled out so
+/// it is not re-escaped by `writeNotificationPrefix` once per frame. The
+/// bytes are the ones that prefix writes for that method: nothing in
+/// `session/update` needs an escape, so its encoding is itself quoted.
+fn writeSessionUpdatePrefix(w: *std.Io.Writer) !void {
+    try w.writeAll("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":");
+}
 
 /// Writes one whole `session/update` frame for a message chunk: envelope,
 /// params and newline.
@@ -493,7 +498,7 @@ const session_update = "session/update";
 /// prompt that streams thousands of chunks allocates the frame once instead of
 /// once per chunk.
 pub fn writeMessageUpdateNotification(w: *std.Io.Writer, session_id: []const u8, kind: MessageKind, text: []const u8) !void {
-    try writeNotificationPrefix(w, session_update);
+    try writeSessionUpdatePrefix(w);
     try writeMessageUpdate(w, session_id, kind, text);
     try w.writeAll("}\n");
 }
@@ -511,7 +516,7 @@ pub fn writeToolUpdateNotification(
     status: ToolStatus,
     output: []const u8,
 ) !void {
-    try writeNotificationPrefix(w, session_update);
+    try writeSessionUpdatePrefix(w);
     try writeToolUpdate(w, allocator, session_id, id, name, args_json, status, output);
     try w.writeAll("}\n");
 }

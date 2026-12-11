@@ -368,10 +368,21 @@ fn seatbeltProfile(arena: std.mem.Allocator, roots: []const []const u8) std.mem.
         if (root.len == 0) continue;
         if (std.mem.indexOfAny(u8, root, &control_bytes) != null) continue;
         try out.appendSlice(arena, "  (subpath \"");
-        for (root) |c| {
-            if (c == '"' or c == '\\') try out.append(arena, '\\');
+        // One append per run between the bytes that need escaping, not one
+        // per byte of the root: a path is unescaped almost everywhere, so
+        // this is one slice append where the byte loop appended the whole
+        // root. The output is the same either way, byte for byte.
+        var run_start: usize = 0;
+        var at: usize = 0;
+        while (at < root.len) : (at += 1) {
+            const c = root[at];
+            if (c != '"' and c != '\\') continue;
+            try out.appendSlice(arena, root[run_start..at]);
+            try out.appendSlice(arena, "\\");
             try out.append(arena, c);
+            run_start = at + 1;
         }
+        try out.appendSlice(arena, root[run_start..]);
         try out.appendSlice(arena, "\")\n");
     }
     try out.appendSlice(arena, ")\n");
