@@ -5,9 +5,12 @@
 # Copy to ~/.microagent/config.toml, or point MICROAGENT_CONFIG or --config at
 # it. A run that finds no file at the default path writes this file there and is
 # configured by it, so a copy and a first run's template come to the same thing.
-# Every key is optional: a missing key, a bad value or a named file that is not
-# there keeps the built-in default, and the first line this file gets wrong is
-# named on stderr. Every table is not: a table this build does not know is
+# Every key is optional: a missing key or a bad value keeps the built-in
+# default, and the first line this file gets wrong is named on stderr. A file
+# at the default path that cannot be read is named on stderr and the run
+# continues on the defaults, but a path named by --config or MICROAGENT_CONFIG
+# that cannot be read stops the run before the first request. Every table is
+# not: a table this build does not know is
 # somebody else's and is passed over with every key under it, since a file may
 # carry sections for another tool and a newer config has to stay usable on an
 # older binary. So a misspelled table name is a setting left at its default in

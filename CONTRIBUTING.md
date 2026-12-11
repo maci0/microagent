@@ -87,7 +87,7 @@ make check-asset-run        # cross-build and start this host's published asset
 make instructions CHECK=--check   # instruction counts against baseline bands
 ```
 
-`make help` lists all targets. `make fmt` applies `zig fmt` and `ruff format`,
+`make help` lists the targets below. `make fmt` applies `zig fmt` and `ruff format`,
 and `make fmt-check` checks the Zig formatting without changing files (the
 Python format check is `ruff format --check` inside `lint-python`). `make check-zig`
 runs the compiler's own `zig ast-check` over each Zig file on its own, which
