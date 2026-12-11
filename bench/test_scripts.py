@@ -965,6 +965,12 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
         "import os,pathlib,sys\n"
         f"if sys.argv[1] == 'env': print('.lib_dir = \"{fixture}\",'); sys.exit(0)\n"
         "args = sys.argv[1:]\n"
+        # The shipped ISA level is the claim instructions.sh measures at:
+        # release builds name only -Dtarget= with no -Dcpu= (baseline), while
+        # a bare zig test resolves to the host native CPU. A build without
+        # -mcpu=baseline would measure/compare at the wrong level and still
+        # pass a stand-in that ignored argv, so refuse it here.
+        "if '-mcpu=baseline' not in args: print('fake zig: missing -mcpu=baseline', file=sys.stderr); sys.exit(9)\n"
         "output = pathlib.Path(next(a.split('=', 1)[1] for a in args if a.startswith('-femit-bin=')))\n"
         "count = 1 if args[args.index('--test-filter') + 1] == 'zzzz_no_such_test' else 2\n"
         "code = os.environ.get('TEST_EXIT', '0') if count == 2 else '0'\n"
