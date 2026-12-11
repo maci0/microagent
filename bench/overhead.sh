@@ -98,6 +98,35 @@ for agent in $agents; do
 			continue
 			;;
 		esac
+		# The badge names the mode but no CPU level, so a `-Dcpu=native`
+		# ReleaseSmall binary badges identically and its wider lanes
+		# would time as shipped baseline (build.zig defaults every
+		# `-Dtarget=` build to baseline) while faulting on a baseline
+		# CPU. On x86_64 the baseline emits no YMM/ZMM register use, so
+		# refuse a `%ymm`/`%zmm` in the resolved binary the same way
+		# bench/harbor.sh does; objdump absent or another arch leaves
+		# the badge check alone, as harbor's scan does.
+		case "$(uname -m 2>/dev/null || echo x86_64)" in
+		amd64) host_arch=x86_64 ;;
+		arm64) host_arch=aarch64 ;;
+		*) host_arch=$(uname -m 2>/dev/null || echo x86_64) ;;
+		esac
+		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
+			microagent_binary=$(command -v "$agent" 2>/dev/null || echo "$agent")
+			# Separate line, not a pipeline in the `if`: objdump's own
+			# failure (an unreadable binary) must not read as grep's
+			# no-match, and `|| true` keeps that failure from failing
+			# the row over a scan that could not run.
+			objdump -d "$microagent_binary" >"$work/disasm" 2>/dev/null || true
+			if grep -q '%ymm\|%zmm' "$work/disasm" 2>/dev/null; then
+				printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
+				printf '%-14s %10s %10s %10s %10s\n' "$agent" - - - -
+				failed=1
+				measured=1
+				rm -rf "$work"
+				continue
+			fi
+		fi
 	fi
 	# The mean is read by the key it is written under, not by its column: a
 	# field position is only right for one layout, and hyperfine's export is

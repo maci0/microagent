@@ -186,6 +186,30 @@ def check_overhead_no_answer() -> None:
         )
         multiline = run(ROOT / "bench/overhead.sh", "microagent", env=env)
         expect(multiline.returncode == 1 and "not ReleaseSmall" in multiline.stderr, multiline)
+        # The badge names the mode but no CPU level: a `-Dcpu=native`
+        # ReleaseSmall binary badges identically, so on x86_64 a `%ymm`
+        # in its disassembly is a wider level than the shipped baseline
+        # (build.zig's default) and its figure must fail the row the
+        # same way harbor.sh refuses it, not time as shipped. The
+        # stand-in objdump prints the register; removing the scan
+        # passes this case as a measured row, which is the fault.
+        executable(commands / "objdump", "print(' 123: vmovdqa %ymm0, %ymm1')\n")
+        executable(
+            commands / "microagent",
+            "import sys\n"
+            "if '--version' in sys.argv: print('microagent 0.0.0 (ReleaseSmall)')\n"
+            "elif '--print' not in sys.argv: print('pong')\n",
+        )
+        wide = run(ROOT / "bench/overhead.sh", "microagent", env=env)
+        expect(wide.returncode == 1 and "YMM/ZMM" in wide.stderr and "baseline" in wide.stderr, wide)
+        # Control: the same badge with a baseline-level disassembly
+        # (xmm only, which baseline emits) still measures.
+        executable(commands / "objdump", "print(' 123: movdqa %xmm0, %xmm1')\n")
+        narrow = run(ROOT / "bench/overhead.sh", "microagent", env=env)
+        # The measured row is the one-shot prompt's, beside the YMM
+        # refusal's `-` row; a silent stand-in would read no-answer.
+        expect(narrow.returncode == 1 and "no-answer" in narrow.stdout and "YMM/ZMM" not in narrow.stderr, narrow)
+        (commands / "objdump").unlink()
         # Names portable.sh's harness_argv knows, or overhead.sh skips the
         # agent as unmeasurable before the pong prompt is ever run. The
         # stand-in must badge itself ReleaseSmall or the mode guard refuses
