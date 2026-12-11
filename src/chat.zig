@@ -2302,6 +2302,133 @@ test "the word predicates agree with the scalar rules when a borrow crosses lane
     }
 }
 
+// The predicates above are held to their scalar rules as values, but a
+// caller can still step a word it must not, or stop a word short where the
+// short tail belongs to the byte loop: a word step that runs one lane too
+// far copies the special byte it swallowed, and one that stops one lane
+// early leaves a printable byte to a tail that may never reach it. Held
+// here at every offset of a string longer than three words and in a short
+// tail after a long run, against scalar twins that spell each escaper's
+// rule a byte at a time, so the word step and its byte tail are one
+// decision rather than a predicate proved beside the loops that use it.
+test "every lane reaches the scalar answer at every offset, short tail included" {
+    const specials = [_]u8{ 0x00, 0x1f, 0x20, 0x7e, 0x7f, '"', '\\', 0x80, 0xff };
+    const spans = [_]usize{ 0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 25 };
+    for (spans) |span| {
+        for (specials) |special| {
+            for (0..span) |at| {
+                var text: [25]u8 = undefined;
+                @memset(&text, 'a');
+                text[at] = special;
+                const input = text[0..span];
+                // writeJsonString: a literal byte is copied, an escaped byte
+                // is spelled, and a byte above ASCII goes through the UTF-8
+                // check, so a lone high byte in a run of 'a' is a replacement.
+                {
+                    var buf = JsonBuf.init(std.testing.allocator);
+                    defer buf.deinit();
+                    try writeJsonString(buf.writer(), input);
+                    var want: std.ArrayList(u8) = .empty;
+                    defer want.deinit(std.testing.allocator);
+                    try want.append(std.testing.allocator, '"');
+                    for (input) |c| {
+                        if (json_literal_byte[c]) {
+                            try want.append(std.testing.allocator, c);
+                        } else if (jsonNeedsEscape(c)) {
+                            switch (c) {
+                                '"' => try want.appendSlice(std.testing.allocator, "\\\""),
+                                '\\' => try want.appendSlice(std.testing.allocator, "\\\\"),
+                                '\n' => try want.appendSlice(std.testing.allocator, "\\n"),
+                                '\r' => try want.appendSlice(std.testing.allocator, "\\r"),
+                                '\t' => try want.appendSlice(std.testing.allocator, "\\t"),
+                                0x08 => try want.appendSlice(std.testing.allocator, "\\b"),
+                                0x0c => try want.appendSlice(std.testing.allocator, "\\f"),
+                                else => {
+                                    try want.appendSlice(std.testing.allocator, "\\u00");
+                                    try want.append(std.testing.allocator, hex_digits[c >> 4]);
+                                    try want.append(std.testing.allocator, hex_digits[c & 0x0f]);
+                                },
+                            }
+                        } else {
+                            try want.appendSlice(std.testing.allocator, "\u{fffd}");
+                        }
+                    }
+                    try want.append(std.testing.allocator, '"');
+                    std.testing.expectEqualStrings(want.items, buf.items()) catch |err| {
+                        std.debug.print("writeJsonString span {d} byte {x:0>2} at {d}\n", .{ span, special, at });
+                        return err;
+                    };
+                }
+                // terminalSafeAnswer: printable ASCII and \n, \t, \r pass,
+                // every other ASCII control is a \xNN escape, and a lone high
+                // byte is a replacement.
+                {
+                    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+                    defer state.deinit();
+                    const arena = state.allocator();
+                    const got = try terminalSafeAnswer(arena, input);
+                    var want: std.ArrayList(u8) = .empty;
+                    defer want.deinit(std.testing.allocator);
+                    for (input) |c| {
+                        if ((c >= 0x20 and c < 0x7f) or c == '\n' or c == '\t' or c == '\r') {
+                            try want.append(std.testing.allocator, c);
+                        } else if (c < 0x80) {
+                            try want.appendSlice(std.testing.allocator, &.{ '\\', 'x', hex_digits[c >> 4], hex_digits[c & 0x0f] });
+                        } else {
+                            try want.appendSlice(std.testing.allocator, "\u{fffd}");
+                        }
+                    }
+                    std.testing.expectEqualStrings(want.items, got) catch |err| {
+                        std.debug.print("terminalSafeAnswer span {d} byte {x:0>2} at {d}\n", .{ span, special, at });
+                        return err;
+                    };
+                }
+                // terminalSafe: printable ASCII passes, every other ASCII
+                // byte is a dot, and a lone high byte is a dot.
+                {
+                    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+                    defer state.deinit();
+                    const arena = state.allocator();
+                    const got = terminalSafe(arena, input);
+                    var want: std.ArrayList(u8) = .empty;
+                    defer want.deinit(std.testing.allocator);
+                    for (input) |c| {
+                        try want.append(std.testing.allocator, if (c >= 0x20 and c < 0x7f) c else '.');
+                    }
+                    std.testing.expectEqualStrings(want.items, got) catch |err| {
+                        std.debug.print("terminalSafe span {d} byte {x:0>2} at {d}\n", .{ span, special, at });
+                        return err;
+                    };
+                }
+                // safeText, quoted whole: printable ASCII passes, a C0
+                // control or DEL is a \xNN escape, and a lone high byte is a
+                // replacement. Quoted whole, so no budget cut decides it.
+                {
+                    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+                    defer state.deinit();
+                    const arena = state.allocator();
+                    const got = safeTextAll(arena, input);
+                    var want: std.ArrayList(u8) = .empty;
+                    defer want.deinit(std.testing.allocator);
+                    for (input) |c| {
+                        if (c >= 0x20 and c < 0x7f) {
+                            try want.append(std.testing.allocator, c);
+                        } else if (c < 0x80) {
+                            try want.appendSlice(std.testing.allocator, &.{ '\\', 'x', hex_digits[c >> 4], hex_digits[c & 0x0f] });
+                        } else {
+                            try want.appendSlice(std.testing.allocator, "\u{fffd}");
+                        }
+                    }
+                    std.testing.expectEqualStrings(want.items, got) catch |err| {
+                        std.debug.print("safeTextAll span {d} byte {x:0>2} at {d}\n", .{ span, special, at });
+                        return err;
+                    };
+                }
+            }
+        }
+    }
+}
+
 test "a string that is not UTF-8 still serializes as valid JSON" {
     const cases = [_]struct { name: []const u8, bytes: []const u8 }{
         .{ .name = "lone lead byte", .bytes = "\xff" },
