@@ -18,6 +18,7 @@ import json
 import math
 import sys
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 
 
@@ -153,8 +154,15 @@ def summarize(job: Path, expected: int | None) -> int:
         # `int` here, and a string reward crashed the mean below: each of
         # those read as a scored trial and poisoned (or crashed) the average
         # the sample is quoted by, so all three are unscored trials instead.
-        if isinstance(row[0], (int, float)) and not isinstance(row[0], bool) and math.isfinite(row[0]):
-            scored.append(row[0])
+        # `math.isfinite` alone crashes on an int past float range (`10**400`
+        # parsed from JSON): `OverflowError`, not a refusal. Ints are finite
+        # by construction, so only floats need the check, and the mean below
+        # is summed as exact rationals (see there).
+        reward = row[0]
+        if (isinstance(reward, int) and not isinstance(reward, bool)) or (
+            isinstance(reward, float) and math.isfinite(reward)
+        ):
+            scored.append(Fraction(reward))
     # A mean over the scored trials only, when some trials carry no reward,
     # is a score over a subset the reader cannot size from the mean line
     # alone: an errored trial with no verifier result drops out of the
@@ -172,7 +180,13 @@ def summarize(job: Path, expected: int | None) -> int:
     print(f"in={stats.get('n_input_tokens')} out={stats.get('n_output_tokens')} tokens")
     for reward, tokens, wall, task_name in rows:
         print(f"  {reward!s:>5}  in/out {tokens:>14}  {wall:>7}  {task_name}")
-    print(f"mean reward over {len(scored)} scored: {sum(scored) / len(scored):.3f}")
+    # Exact rational mean, not `sum(scored) / len(scored)` in binary float:
+    # Rewards 1e308 twice overflow that sum to `inf` though the mean is 1e308,
+    # and an int reward past 2**53 was silently rounded (`9007199254740993`
+    # printed as `...992.000`). `Fraction(float)` is the float's exact value,
+    # so ordinary rewards print exactly as before at three decimals.
+    mean = sum(scored, Fraction(0)) / len(scored)
+    print(f"mean reward over {len(scored)} scored: {mean:.3f}")
     return 0
 
 
