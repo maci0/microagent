@@ -177,8 +177,43 @@ pub fn isPathWritable(io: Io, arena: std.mem.Allocator, path: []const u8, writab
     // so a byte prefix test on the typed spelling refused a path the kernel
     // would open. The part that does not exist yet is under that ancestor, so
     // the ancestor being inside puts it inside too.
+    //
+    // Fast grant: `real` already has every link followed, so its deepest
+    // existing ancestor is found by stat alone. When that ancestor, in the
+    // spelling the walk produced, already sits under a root byte for byte,
+    // the root's own canonical spelling agrees with it on every component up
+    // to the root, so the filesystem-reported spelling `resolvedPrefix`
+    // would return names the same directory there and the grant is the same:
+    // one realpath walk per tool write saved. A path the byte test refuses
+    // may still be inside under the filesystem's spelling (a name typed in
+    // the other normalization, or another case), so a refusal falls through
+    // to `resolvedPrefix` unchanged rather than answering here.
+    if (statPrefix(io, real)) |prefix| {
+        if (withinAnyRoot(prefix, writable_roots)) return true;
+    }
     const existing = resolvedPrefix(io, arena, real) orelse return false;
     return withinAnyRoot(existing, writable_roots);
+}
+
+/// The deepest existing ancestor of `path`, in `path`'s own spelling: one
+/// stat per missing ancestor, and the ancestor itself when it is there.
+/// Null when no ancestor can be stat'ed to exist (the walk at the root, or a
+/// stat refused for a reason other than not-there), which the caller reads
+/// as "ask `resolvedPrefix` instead", never as a refusal.
+fn statPrefix(io: Io, path: []const u8) ?[]const u8 {
+    var probe = path;
+    while (true) {
+        _ = std.Io.Dir.cwd().statFile(io, probe, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => {
+                const parent = std.fs.path.dirname(probe) orelse return null;
+                if (parent.len == 0 or std.mem.eql(u8, parent, probe)) return null;
+                probe = parent;
+                continue;
+            },
+            else => return null,
+        };
+        return probe;
+    }
 }
 
 /// Whether `path` is under any of `writable_roots`, reading a root as covering a whole path

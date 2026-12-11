@@ -754,8 +754,8 @@ fn fuzzRequest(_: void, smith: *std.testing.Smith) !void {
     // A frame the parser accepts is one object whose version, method, id and
     // params are exactly the members it read, so a second reading of the same
     // bytes has to name the same request. The two readings share no scanner:
-    // `parseRequest` walks the document once for depth and once to build the
-    // value, and this walks the object the second build returned.
+    // `parseRequest` reads the depth from the bytes and parses once to build
+    // the value, and this walks the object the second build returned.
     const again = try std.json.parseFromSliceLeaky(std.json.Value, arena, chat.stripBom(frame), .{});
     const object = switch (again) {
         .object => |o| o,
@@ -1631,16 +1631,65 @@ test "ACP model option lists every configured model with the current one selecte
     }
 }
 
+/// Whether a frame nests `{}` or `[]` deeper than `max_frame_depth`, read
+/// from its own bytes. The walk tracks strings, because a brace in one opens
+/// nothing: only a structural byte raises the depth. That is the depth itself
+/// for every frame the parse accepts, not a bound on it, so a frame the walk
+/// clears is parsed once and nothing else. A frame past the ceiling is still
+/// walked with a `Scanner` by the caller, so the refusal there is unchanged
+/// and still lands before the parse that would have recursed. Same shape as
+/// the MCP client's frame walk in `mcp.zig`.
+fn exceedsFrameDepth(frame: []const u8) bool {
+    var depth: usize = 0;
+    var at: usize = 0;
+    while (at < frame.len) {
+        const c = frame[at];
+        at += 1;
+        switch (c) {
+            '"' => {
+                // Inside a string only a backslash or the closing quote can
+                // change the read, so the next such byte is found as one span
+                // rather than tested byte by byte. A backslash skips the byte
+                // after it, which cannot close the string.
+                while (at < frame.len) {
+                    const next = std.mem.indexOfAny(u8, frame[at..], "\"\\") orelse {
+                        at = frame.len;
+                        break;
+                    };
+                    const sc = frame[at + next];
+                    at += next + 1;
+                    if (sc == '\\') at += 1 else break;
+                }
+            },
+            '{', '[' => {
+                depth += 1;
+                if (depth > max_frame_depth) return true;
+            },
+            '}', ']' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
+}
+
 pub fn parseRequest(allocator: std.mem.Allocator, frame_in: []const u8) !Request {
     // A client that writes its frames through a BOM-emitting writer puts the
     // mark ahead of the first frame only: the JSON parser refuses it there, so
     // the session died on its first message. It is not JSON whitespace, but it
     // is not content either, and a mark mid-stream stays an error.
     const frame = chat.stripBom(frame_in);
-    var scanner = std.json.Scanner.initCompleteInput(allocator, frame);
-    defer scanner.deinit();
-    while (try scanner.next() != .end_of_document) {
-        if (scanner.stackHeight() > max_frame_depth) return error.FrameTooDeep;
+    // Depth first, from the bytes, then one parse: a `Scanner` walk ahead of
+    // the parse tokenized every frame twice, and frames arrive per prompt and
+    // per chunk-sized control message on this connection. A frame the byte
+    // walk reads as too deep goes to the scanner, which names the same
+    // refusal (or the syntax error, for bytes that are not JSON at all) the
+    // old walk did, before any parse recurses.
+    if (exceedsFrameDepth(frame)) {
+        var scanner = std.json.Scanner.initCompleteInput(allocator, frame);
+        defer scanner.deinit();
+        while (try scanner.next() != .end_of_document) {
+            if (scanner.stackHeight() > max_frame_depth) return error.FrameTooDeep;
+        }
     }
     const value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, frame, .{});
     if (value != .object) return error.InvalidRequest;
