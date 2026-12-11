@@ -30,6 +30,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   into a bench record with no sign on the row. A filtered
   `zig build test -Dtest-filter=...` (the edit loop) no longer compiles the
   program or runs `clispec_check`; the unfiltered run still does both.
+- `make musl` now builds `ReleaseSmall`, the shipped mode, instead of
+  inheriting `OPT`, for the same reason: the Harbor adapter runs that
+  binary in scored containers, so an ambient `OPT=Debug` would have put
+  an unshipped mode's binary where the shipped one is expected. The
+  import-graph test now also refuses a module missing from the test
+  collection block in `src/main.zig`, whose tests a filtered run would
+  otherwise never collect.
 
 ## [0.41.0] - 2026-12-09
 

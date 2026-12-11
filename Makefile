@@ -193,7 +193,7 @@ help:
 	  'help                  this list' \
 	  'default               the ReleaseSmall build, the target bare make runs' \
 	  'build                 zig build -Doptimize=$(OPT) -> $(BIN)' \
-	  'musl                  static musl binary for integrations/harbor, for this host ($(MUSL_ARCH))' \
+	  'musl                  static musl binary for integrations/harbor, for this host ($(MUSL_ARCH)), on the ReleaseSmall (shipped) build' \
 	  'version               the version build.zig.zon declares' \
 	  'test [FILTER=...]     the whole unit test suite, or only the tests FILTER names' \
 	  'test-cli              built CLI against a loopback provider (also in unfiltered test)' \
@@ -352,8 +352,15 @@ endif
 # `check-reproducible`, which compares two builds rather than a build against a
 # pin. `zig-release-version` is what makes a rehearsal on a laptop the same
 # bytes the tag publishes, which is the claim CONTRIBUTING.md makes.
+# Pin ReleaseSmall, the shipped mode, whatever OPT names, for the reason
+# `bench` names above it: the Harbor adapter runs this binary inside task
+# containers and a scored run reads its figures, so an ambient
+# `OPT=Debug` or `OPT=ReleaseFast` would put an unshipped mode's binary
+# where the shipped one is expected, with no sign on the result. The
+# release targets below (`release-assets`, `check-asset-run`,
+# `check-reproducible`) already pin the same mode.
 musl: zig-release-version
-	$(ZIG) build -Dtarget=$(MUSL_ARCH)-linux-musl -Doptimize=$(OPT) --prefix $(CROSS_PREFIX)/$(MUSL_ARCH)-linux-musl
+	$(ZIG) build -Dtarget=$(MUSL_ARCH)-linux-musl -Doptimize=ReleaseSmall --prefix $(CROSS_PREFIX)/$(MUSL_ARCH)-linux-musl
 	cp $(CROSS_PREFIX)/$(MUSL_ARCH)-linux-musl/bin/microagent $(MUSL_BINARY).tmp
 	mv $(MUSL_BINARY).tmp $(MUSL_BINARY)
 

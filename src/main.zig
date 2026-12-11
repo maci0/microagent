@@ -11263,7 +11263,11 @@ const max_man_page_bytes: usize = 256 * 1024;
 // compile -- Zig resolves lazily -- so the graph, not the build, is what has
 // to refuse one. Every sibling `@import` in `src/*.zig` (excluding the two
 // modules outside the graph, `copy` and the `clispec_check` executable) must
-// be an edge the map lists, and `main` must import every module in the map.
+// be an edge the map lists, `main` must import every module in the map, and
+// the `test` block that references every module must reference each one:
+// following the import proves the file is reached, not that a filtered run
+// collects its tests, so a module added to the map without a reference
+// there runs nowhere filtered while the unfiltered suite stays green.
 test "the import graph is a DAG with no edge from a module to one above it" {
     const gpa = std.testing.allocator;
     const io = std.testing.io;
@@ -11325,6 +11329,41 @@ test "the import graph is a DAG with no edge from a module to one above it" {
                 defer gpa.free(needle);
                 if (std.mem.indexOf(u8, text, needle) == null) {
                     std.debug.print("\nmain.zig does not import {s}.zig, which the layer map lists under it\n", .{r.name});
+                    return error.TestUnexpectedResult;
+                }
+                // The test collection block references each module by its
+                // const name, except `chat` (reached through every module
+                // above it) and `main` itself. The const names are not the
+                // stems: `net` is `net`, `clispec` is `clispec`, the rest
+                // carry `_mod`. A missing reference leaves that module's
+                // tests uncollected in a filtered run.
+                // The const name each stem is imported as in src/main.zig.
+                const table = [_]struct { stem: []const u8, ref: []const u8 }{
+                    .{ .stem = "acp", .ref = "acp_mod" },
+                    .{ .stem = "chat", .ref = "chat_mod" },
+                    .{ .stem = "clispec", .ref = "clispec" },
+                    .{ .stem = "config", .ref = "config_mod" },
+                    .{ .stem = "conversation", .ref = "conversation_mod" },
+                    .{ .stem = "mcp", .ref = "mcp_mod" },
+                    .{ .stem = "net", .ref = "net" },
+                    .{ .stem = "sandbox", .ref = "sandbox_mod" },
+                    .{ .stem = "session", .ref = "session_mod" },
+                    .{ .stem = "setup", .ref = "setup_mod" },
+                    .{ .stem = "skill", .ref = "skill_mod" },
+                    .{ .stem = "stream", .ref = "stream_mod" },
+                    .{ .stem = "tool", .ref = "tool_mod" },
+                    .{ .stem = "update", .ref = "update_mod" },
+                };
+                const ref_name: []const u8 = for (table) |row2| {
+                    if (std.mem.eql(u8, row2.stem, r.name)) break row2.ref;
+                } else {
+                    std.debug.print("\n{s}: a module in the layer map with no const name in the test collection table; name its import in src/main.zig here\n", .{r.name});
+                    return error.TestUnexpectedResult;
+                };
+                const ref = try std.mem.concat(gpa, u8, &.{ "_ = ", ref_name, ";" });
+                defer gpa.free(ref);
+                if (std.mem.indexOf(u8, text, ref) == null) {
+                    std.debug.print("\nmain.zig does not reference {s} in its test collection block, so a filtered run collects no tests from {s}.zig; add `_ = {s};` there\n", .{ ref_name, r.name, ref_name });
                     return error.TestUnexpectedResult;
                 }
             }
