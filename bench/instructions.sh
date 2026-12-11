@@ -250,7 +250,7 @@ measure() {
 			# 99.9x is >= 99.9 for any x, and 99.89x is below only if the
 			# first digit is below 9. One digit decides, as the numeric
 			# compare in awk did.
-			enabled_tenths=${enabled_frac%${enabled_frac#?}}
+			enabled_tenths=${enabled_frac%"${enabled_frac#?}"}
 			case "$enabled_tenths" in
 			'' | *[!0-9]*) enabled_tenths=0 ;;
 			esac
