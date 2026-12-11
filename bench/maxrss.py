@@ -215,6 +215,28 @@ def exec_traced(exe: str, argv: list[str]) -> NoReturn:
         os._exit(EXEC_FAILED)
 
 
+def _reap_traced_pass(pids: set[int]) -> None:
+    """One ``WNOHANG`` pass over ``pids``, discarding each pid it reaps."""
+    for pid in list(pids):
+        try:
+            seen, status = os.waitpid(pid, os.WNOHANG | WALL)
+        except ChildProcessError:
+            # Reaped elsewhere -- by a stop racing the kill above -- so
+            # there is nothing left for this pid. Raising here escaped
+            # the cleanup in _peak_rss_kb and masked the failure being
+            # cleaned up after, leaving the caller to report a reap
+            # error for a child that is, in fact, gone.
+            pids.discard(pid)
+            continue
+        if seen == 0:
+            continue
+        if os.WIFSTOPPED(status):
+            with suppress(OSError):
+                ptrace(PTRACE_CONT, seen, signal.SIGKILL)
+        elif os.WIFEXITED(status) or os.WIFSIGNALED(status):
+            pids.discard(seen)
+
+
 def kill_traced(pids: set[int]) -> None:
     # Every process known to still be running, root first. Killing one at a
     # time and letting the tracer resume it is what keeps a stopped child
@@ -241,24 +263,7 @@ def kill_traced(pids: set[int]) -> None:
         if time.monotonic() > deadline:
             pids.clear()
             break
-        for pid in list(pids):
-            try:
-                seen, status = os.waitpid(pid, os.WNOHANG | WALL)
-            except ChildProcessError:
-                # Reaped elsewhere -- by a stop racing the kill above -- so
-                # there is nothing left for this pid. Raising here escaped
-                # the cleanup in _peak_rss_kb and masked the failure being
-                # cleaned up after, leaving the caller to report a reap
-                # error for a child that is, in fact, gone.
-                pids.discard(pid)
-                continue
-            if seen == 0:
-                continue
-            if os.WIFSTOPPED(status):
-                with suppress(OSError):
-                    ptrace(PTRACE_CONT, seen, signal.SIGKILL)
-            elif os.WIFEXITED(status) or os.WIFSIGNALED(status):
-                pids.discard(seen)
+        _reap_traced_pass(pids)
         if pids:
             # A process stopped at its exit stop does not die on SIGKILL
             # until the tracer resumes it, so a wait that reports nothing

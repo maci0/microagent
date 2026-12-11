@@ -1107,10 +1107,12 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
     executable(
         checker,
         "import json,os,pathlib,sys\n"
+        "paths = [arg for arg in sys.argv[1:] if arg.endswith('.sh')]\n"
         "record = pathlib.Path(os.environ['SHELL_BODIES'])\n"
-        "if not record.exists():\n"
-        " bodies = [pathlib.Path(arg).read_text() for arg in sys.argv[1:] if arg.endswith('.sh')]\n"
-        " record.write_text(json.dumps(bodies))\n",
+        "if record.exists() and record.read_text(encoding='utf-8') != '':\n"
+        "    sys.exit(0)\n"
+        "bodies = [pathlib.Path(arg).read_text(encoding='utf-8') for arg in paths]\n"
+        "record.write_text(json.dumps(bodies), encoding='utf-8')\n",
     )
     values = (
         ("'printf \"%s\\n\" ok'", 'printf "%s\\n" ok'),

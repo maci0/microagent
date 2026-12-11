@@ -202,7 +202,9 @@ lock_scan="$(printf '%s\n' "$lock_text" | awk -v pins="$pins" -v manifest="$mani
 # tree no longer holds, which is the torn read the snapshots above exist to
 # close, from the other side. The re-read is a comparison, not a second
 # answer: nothing below reads either path again.
-if [ "$(cat "$manifest")" != "$manifest_text" ] || [ "$(cat "$lock")" != "$lock_text" ]; then
+manifest_now="$(cat "$manifest")"
+lock_now="$(cat "$lock")"
+if [ "$manifest_now" != "$manifest_text" ] || [ "$lock_now" != "$lock_text" ]; then
   echo "$manifest or $lock changed while this check ran, so no single pair was checked; run it again" >&2;
   exit 1;
 fi

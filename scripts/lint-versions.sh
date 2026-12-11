@@ -56,8 +56,10 @@ single_line() {
     *) printf '%s' "$1" ;;
   esac
 }
-ruff_pin="$(single_line "$(sed -n 's/^ruff==\([^ ;\\]*\).*/\1/p' lint-requirements.txt)")"
-yamllint_pin="$(single_line "$(sed -n 's/^yamllint==\([^ ;\\]*\).*/\1/p' lint-requirements.txt)")"
+ruff_pin_raw="$(sed -n 's/^ruff==\([^ ;\\]*\).*/\1/p' lint-requirements.txt)"
+ruff_pin="$(single_line "$ruff_pin_raw")"
+yamllint_pin_raw="$(sed -n 's/^yamllint==\([^ ;\\]*\).*/\1/p' lint-requirements.txt)"
+yamllint_pin="$(single_line "$yamllint_pin_raw")"
 { [ "$ruff_pin" = "$RUFF_VERSION" ] && [ "$yamllint_pin" = "$YAMLLINT_VERSION" ]; } || {
   echo "lint-requirements.txt pins ruff==$ruff_pin and yamllint==$yamllint_pin, not $RUFF_VERSION and $YAMLLINT_VERSION: CI installs that file, so a bump here has to bump the Makefile too, and the file is recompiled from lint-requirements.in with: uv pip compile --generate-hashes --python-version 3.12 --universal -o lint-requirements.txt lint-requirements.in" >&2; bad=1; }
 # The manifest the lock is compiled from is read too. Every other record of a pin
@@ -68,12 +70,15 @@ yamllint_pin="$(single_line "$(sed -n 's/^yamllint==\([^ ;\\]*\).*/\1/p' lint-re
 for source in lint-requirements.in lint-requirements.txt; do
   test -f "$source" || { echo "no $source, so the linter pins cannot be checked" >&2; exit 1; }
 done
-ruff_source="$(single_line "$(sed -n 's/^ruff==\([^ ;\\]*\).*/\1/p' lint-requirements.in)")"
-yamllint_source="$(single_line "$(sed -n 's/^yamllint==\([^ ;\\]*\).*/\1/p' lint-requirements.in)")"
+ruff_source_raw="$(sed -n 's/^ruff==\([^ ;\\]*\).*/\1/p' lint-requirements.in)"
+ruff_source="$(single_line "$ruff_source_raw")"
+yamllint_source_raw="$(sed -n 's/^yamllint==\([^ ;\\]*\).*/\1/p' lint-requirements.in)"
+yamllint_source="$(single_line "$yamllint_source_raw")"
 { [ -n "$ruff_source" ] && [ -n "$yamllint_source" ] && [ "$ruff_source" = "$ruff_pin" ] && [ "$yamllint_source" = "$yamllint_pin" ] && [ "$ruff_source" = "$RUFF_VERSION" ] && [ "$yamllint_source" = "$YAMLLINT_VERSION" ]; } || {
   echo "lint-requirements.in names ruff==$ruff_source and yamllint==$yamllint_source, where lint-requirements.txt names ruff==$ruff_pin and yamllint==$yamllint_pin, and the gate runs $RUFF_VERSION and $YAMLLINT_VERSION: the manifest uv compiles from has to name the versions CI installs, or the next recompile lands a linter bump no run gated" >&2;
   echo "a bump to either has to bump RUFF_VERSION or YAMLLINT_VERSION, lint-requirements.in, and lint-requirements.txt, in the same change" >&2; bad=1; }
-ruff_required="$(single_line "$(sed -n 's/^required-version = "\(.*\)"/\1/p' ruff.toml)")"
+ruff_required_raw="$(sed -n 's/^required-version = "\(.*\)"/\1/p' ruff.toml)"
+ruff_required="$(single_line "$ruff_required_raw")"
 [ "$ruff_required" = "$RUFF_VERSION" ] || {
   echo "ruff.toml requires ruff $ruff_required, not $RUFF_VERSION: a contributor running 'ruff check --config ruff.toml' directly is told nothing by the gate, and 'required-version' is the one pin ruff reads there" >&2;
   echo "a bump to RUFF_VERSION has to bump required-version, and lint-requirements.txt, in the same change" >&2; bad=1; }
@@ -86,7 +91,8 @@ ruff_required="$(single_line "$(sed -n 's/^required-version = "\(.*\)"/\1/p' ruf
 # interpreters and the gate stayed green, which is the drift this whole script
 # exists to catch. A manifest with no --python-version line is reported rather
 # than skipped, so a reworded comment cannot silently turn the check off.
-ruff_target="$(single_line "$(sed -n 's/^target-version = "\(py[0-9]*\)"/\1/p' ruff.toml)")"
+ruff_target_raw="$(sed -n 's/^target-version = "\(py[0-9]*\)"/\1/p' ruff.toml)"
+ruff_target="$(single_line "$ruff_target_raw")"
 # A lock's --python-version is X.Y[.Z]; ruff's target is pyXY. Dropping every
 # dot made 3.1.2 read as py312 (a false accept against a py312 target) and
 # 3.12.1 as py3121 (a false refusal of a 3.12 lock). Keep only major.minor:
@@ -99,7 +105,8 @@ python_py() {
 # through `single_line` above is blanked then, so the empty checks below
 # refuse it by name rather than trusting the first line sed printed.
 for source in lint-requirements.in "$manifest"; do
-  lock_target="$(single_line "$(sed -n 's/.*uv pip compile.*--python-version[= ]["'"'"']*\([0-9][0-9.]*\).*/\1/p' "$source")")"
+  lock_target_raw="$(sed -n 's/.*uv pip compile.*--python-version[= ]["'"'"']*\([0-9][0-9.]*\).*/\1/p' "$source")"
+  lock_target="$(single_line "$lock_target_raw")"
   lock_py="$(python_py "$lock_target")"
   { [ -n "$ruff_target" ] && [ -n "$lock_target" ] && [ "$ruff_target" = "$lock_py" ]; } || {
     echo "ruff.toml checks against $ruff_target and $source resolves its lock for $lock_target: a py target raised here without the floor raised there lints against an interpreter the lock does not resolve for" >&2;
@@ -115,7 +122,8 @@ done
 # by the same `sed` shape as the two manifests, so a reworded line is reported
 # rather than skipped.
 venv_action=".github/actions/setup-linters/action.yml"
-venv_target="$(single_line "$(sed -n 's/.*uv venv --python[= ]["'"'"']*\([0-9][0-9.]*\).*/\1/p' "$venv_action")")"
+venv_target_raw="$(sed -n 's/.*uv venv --python[= ]["'"'"']*\([0-9][0-9.]*\).*/\1/p' "$venv_action")"
+venv_target="$(single_line "$venv_target_raw")"
 venv_py="$(python_py "$venv_target")"
 { [ -n "$ruff_target" ] && [ -n "$venv_target" ] && [ "$ruff_target" = "$venv_py" ]; } || {
   echo "ruff.toml checks against $ruff_target and $venv_action builds its venv for $venv_target: the gate runs on an interpreter nobody declared, so a bump to the floor has to bump this venv with it" >&2;
@@ -132,7 +140,8 @@ venv_py="$(python_py "$venv_target")"
 # is a 3.11 name: the run fails at the first summarize, after the containers
 # have already been paid for, rather than at the install. Read by the same `sed`
 # shape as the venv above, so a reworded line is reported rather than skipped.
-harbor_venv_target="$(single_line "$(sed -n 's/.*uv venv --python[= ]["'"'"']*\([0-9][0-9.]*\).*/\1/p' "$harbor_readme")")"
+harbor_venv_target_raw="$(sed -n 's/.*uv venv --python[= ]["'"'"']*\([0-9][0-9.]*\).*/\1/p' "$harbor_readme")"
+harbor_venv_target="$(single_line "$harbor_venv_target_raw")"
 harbor_venv_py="$(python_py "$harbor_venv_target")"
 { [ -n "$ruff_target" ] && [ -n "$harbor_venv_target" ] && [ "$ruff_target" = "$harbor_venv_py" ]; } || {
   echo "ruff.toml checks against $ruff_target and $harbor_readme creates its venv for ${harbor_venv_target:-no interpreter at all}: a benchmark is then measured in whatever interpreter uv finds on PATH rather than the one its lock resolves for" >&2;
@@ -148,14 +157,16 @@ harbor_venv_py="$(python_py "$harbor_venv_target")"
 # check is that the action still asks: a `version:` carrying a literal, a step
 # that stopped running `make`, or a `version:` naming an id no step declares is
 # a second place the pin moves without the file that names it.
-uv_step="$(single_line "$(sed -n 's/^[[:space:]]*version:[[:space:]]*["'"'"']*.*steps\.\([A-Za-z0-9_-]*\)\.outputs\.version }}["'"'"']*[[:space:]]*$/\1/p' "$venv_action")")"
+uv_step_raw="$(sed -n 's/^[[:space:]]*version:[[:space:]]*["'"'"']*.*steps\.\([A-Za-z0-9_-]*\)\.outputs\.version }}["'"'"']*[[:space:]]*$/\1/p' "$venv_action")"
+uv_step="$(single_line "$uv_step_raw")"
 uv_asked="$(sed -n 's/.*make --no-print-directory required-uv-version.*/required-uv-version/p' "$venv_action")"
 uv_ids="$(sed -n 's/^[[:space:]]*id: \([A-Za-z0-9_-]*\)$/\1/p' "$venv_action")"
 { [ "$uv_asked" = required-uv-version ] && [ -n "$uv_step" ] && printf '%s\n' "$uv_ids" | grep -qx -- "$uv_step"; } || {
   echo "$venv_action installs no uv version the Makefile names: UV_VERSION is what 'make --no-print-directory required-uv-version' prints, and the step that installs uv reads no such output, its version: naming step '${uv_step:-none}', so setup-uv installs whichever release is newest and the program that resolves the hashed locks changes without a diff" >&2;
   echo "the step that installs uv has to read 'make --no-print-directory required-uv-version' into an output and pass that output as its version:" >&2; bad=1; }
 sc_asked="$(sed -n 's/.*make --no-print-directory required-shellcheck-version.*/required-shellcheck-version/p' "$venv_action")"
-sc_url="$(single_line "$(sed -n 's|.*shellcheck/releases/download/v\([^/]*\)/.*|\1|p' "$venv_action")")"
+sc_url_raw="$(sed -n 's|.*shellcheck/releases/download/v\([^/]*\)/.*|\1|p' "$venv_action")"
+sc_url="$(single_line "$sc_url_raw")"
 # because: '${version}' is literal text in the action's URL, not a variable to expand here
 # shellcheck disable=SC2016
 { [ "$sc_asked" = required-shellcheck-version ] && [ "$sc_url" = '${version}' ]; } || {
