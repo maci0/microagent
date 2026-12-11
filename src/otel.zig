@@ -214,7 +214,7 @@ fn pairs(arena: std.mem.Allocator, env: *const std.process.Environ.Map, name: []
     try out.ensureTotalCapacity(arena, std.mem.countScalar(u8, raw, ',') + 1);
     var n: usize = 0;
     while (it.next()) |item| {
-        n += 1;
+        n +|= 1;
         if (std.mem.trim(u8, item, " \t").len == 0) continue;
         const eq = std.mem.indexOfScalar(u8, item, '=') orelse return fail(arena, problem, "{s} entry {d} has no '='", .{ name, n });
         const key = std.mem.trim(u8, item[0..eq], " \t");
@@ -496,7 +496,7 @@ pub const Telemetry = struct {
         // 2^53 below -- refuse it here, where the count is still exact.
         const gap_ns: i128 = @as(i128, ended) - @as(i128, started);
         if (gap_ns < 0 or gap_ns > 9007199254740992) {
-            t.dropped += 1;
+            t.dropped +|= 1;
         } else {
             const seconds = @as(f64, @floatFromInt(gap_ns)) / std.time.ns_per_s;
             t.observe(.duration, "", model, provider, failure orelse "", seconds);
@@ -509,14 +509,14 @@ pub const Telemetry = struct {
             // the encoding is still exact; the span attributes above keep it.
             if (r.prompt_reported) blk: {
                 if (r.prompt_tokens > 9007199254740992) {
-                    t.dropped += 1;
+                    t.dropped +|= 1;
                     break :blk;
                 }
                 t.observe(.tokens, "input", model, provider, "", @floatFromInt(r.prompt_tokens));
             }
             if (r.completion_reported) blk: {
                 if (r.completion_tokens > 9007199254740992) {
-                    t.dropped += 1;
+                    t.dropped +|= 1;
                     break :blk;
                 }
                 t.observe(.tokens, "output", model, provider, "", @floatFromInt(r.completion_tokens));
@@ -558,16 +558,16 @@ pub const Telemetry = struct {
         var span = std.Io.Writer.Allocating.fromArrayList(t.gpa, &t.span_scratch);
         defer t.span_scratch = span.toArrayList();
         t.writeSpan(&span.writer, id, parent, name, kind, started, attrs, failure) catch {
-            t.dropped += 1;
+            t.dropped +|= 1;
             return;
         };
         const json = span.written();
         if (json.len > max_pending_span_bytes or t.spans.items.len + json.len + 1 > max_pending_span_bytes) {
-            t.dropped += 1;
+            t.dropped +|= 1;
             return;
         }
         t.spans.ensureUnusedCapacity(t.gpa, json.len + 1) catch {
-            t.dropped += 1;
+            t.dropped +|= 1;
             return;
         };
         if (t.spans.items.len != 0) t.spans.appendAssumeCapacity(',');
@@ -614,7 +614,7 @@ pub const Telemetry = struct {
         // before a point is created, so no count-0 point reaches the wire
         // with `min=inf, max=-inf` either.
         if (!std.math.isFinite(v_in) or v_in < 0) {
-            t.dropped += 1;
+            t.dropped +|= 1;
             return;
         }
         // A token count past 2^53 has no exact `f64` spelling: a provider
@@ -626,7 +626,7 @@ pub const Telemetry = struct {
         // f64-native and a real run's gap is far under this, so no
         // duration is refused here.
         if (metric == .tokens and v_in > 9007199254740992.0) {
-            t.dropped += 1;
+            t.dropped +|= 1;
             return;
         }
         const v = if (v_in == 0) @as(f64, 0) else v_in; // fold -0.0 to 0
@@ -635,22 +635,22 @@ pub const Telemetry = struct {
                 std.mem.eql(u8, p.provider, provider) and std.mem.eql(u8, p.error_type, error_type)) break p;
         } else blk: {
             if (t.points.items.len == max_points) {
-                t.dropped += 1;
+                t.dropped +|= 1;
                 return;
             }
             const owned = t.gpa.dupe(u8, model) catch {
-                t.dropped += 1;
+                t.dropped +|= 1;
                 return;
             };
             const owned_provider = t.gpa.dupe(u8, provider) catch {
                 t.gpa.free(owned);
-                t.dropped += 1;
+                t.dropped +|= 1;
                 return;
             };
             t.points.append(t.gpa, .{ .metric = metric, .token_type = token_type, .model = owned, .provider = owned_provider, .error_type = error_type }) catch {
                 t.gpa.free(owned);
                 t.gpa.free(owned_provider);
-                t.dropped += 1;
+                t.dropped +|= 1;
                 return;
             };
             break :blk &t.points.items[t.points.items.len - 1];
@@ -664,8 +664,8 @@ pub const Telemetry = struct {
         // JSON number, for sum. Saturating at `f64` max keeps the wire
         // valid and points at the overflow bucket the value already took;
         // the count and bucket still record the observation.
-        p.counts[bucket] += 1;
-        p.count += 1;
+        p.counts[bucket] +|= 1;
+        p.count +|= 1;
         p.sum = @min(std.math.floatMax(f64), p.sum + v);
         p.min = @min(p.min, v);
         p.max = @max(p.max, v);

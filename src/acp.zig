@@ -287,7 +287,7 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
                 }
             } else if (std.mem.eql(u8, kind.string, "resource_link")) {
                 const uri = block.object.get("uri") orelse continue;
-                if (uri == .string) total +|= uri.string.len * 2 +| 32;
+                if (uri == .string) total +|= (uri.string.len *| 2) +| 32;
             }
         }
         try out.ensureTotalCapacity(allocator, @min(total, max_prompt_bytes));
@@ -1758,7 +1758,7 @@ fn exceedsFrameDepth(frame: []const u8) bool {
                 }
             },
             '{', '[' => {
-                depth += 1;
+                depth +|= 1;
                 if (depth > max_frame_depth) return true;
             },
             '}', ']' => depth -|= 1,
@@ -1884,9 +1884,9 @@ fn rawFloatId(frame: []const u8) ?[]const u8 {
                         } else return null;
                         continue;
                     }
-                    if (c == '{' or c == '[') depth += 1;
+                    if (c == '{' or c == '[') depth +|= 1;
                     if (c == '}' or c == ']') {
-                        depth -= 1;
+                        depth -|= 1;
                         if (depth == 0) break;
                     }
                 } else return null;
@@ -2340,7 +2340,7 @@ fn paramsTextBound(arena: std.mem.Allocator, params: std.json.Value) usize {
     var stack: std.ArrayList(std.json.Value) = .empty;
     stack.append(arena, params) catch return std.math.maxInt(usize);
     while (stack.pop()) |value| switch (value) {
-        .string => |s| total +|= 2 * s.len + 128,
+        .string => |s| total +|= (2 *| s.len) +| 128,
         .array => |a| stack.appendSlice(arena, a.items) catch return std.math.maxInt(usize),
         .object => |o| {
             var it = o.iterator();
