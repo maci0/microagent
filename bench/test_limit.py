@@ -19,7 +19,13 @@ def expect(condition: object, detail: object) -> None:
 
 def cleanup_descendant(marker: Path) -> None:
     if marker.exists():
-        with suppress(ProcessLookupError):
+        # Suppress ValueError as well as ProcessLookupError: this runs on the
+        # way out of a failed check, and a marker read mid-write (empty or
+        # partial) would otherwise raise here, masking the failure that sent
+        # cleanup and leaving the descendant alive. The fixture writes the
+        # marker atomically (see write_leader), so this is the backstop for a
+        # marker left by anything else, not the mechanism.
+        with suppress(ProcessLookupError, ValueError):
             # The marker holds an ASCII pid the script wrote itself. The encoding
             # is named rather than left to the locale: a run under a locale whose
             # default codec is not UTF-8 would raise UnicodeDecodeError here and
@@ -52,7 +58,12 @@ def write_leader(directory: Path) -> Path:
         "import os, pathlib, signal, subprocess, sys, time\n"
         "child = subprocess.Popen([sys.executable, '-c', "
         "'import os, pathlib, signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-        'pathlib.Path("descendant.pid").write_text(str(os.getpid())); signal.pause()' + "'])\n"
+        # The marker is staged and renamed into place, never written in place:
+        # cleanup_descendant can read it on a failure path at any moment, and
+        # an in-place write_text truncates first, so a reader landing between
+        # the truncate and the write sees an empty or partial pid.
+        'pathlib.Path("descendant.pid.tmp").write_text(str(os.getpid())); '
+        'os.replace("descendant.pid.tmp", "descendant.pid"); signal.pause()' + "'])\n"
         "while not pathlib.Path('descendant.pid').exists(): time.sleep(0.01)\n"
         "if sys.argv[1] == 'normal': sys.exit(0)\n"
         "if sys.argv[1] == 'ignore': signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
