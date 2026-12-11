@@ -178,20 +178,26 @@ with open(path, "a+b") as handle:
                 os.ftruncate(handle.fileno(), cut)
     # The needle spellings and whether the gate applies at all depend
     # only on `run`, never on the line, so they are built once here instead
-    # of on every line of a long results file. Every spelling a writer can
-    # emit for this value is in the set -- the raw text a compact printf
-    # row carries, the ensure_ascii spelling a writer such as bench/row.py
-    # carries, and the ensure_ascii=False spelling -- so a line is skipped
-    # only when it demonstrably is not this run.
+    # of on every line of a long results file. The spellings are the
+    # value dumps variants (raw, ascii-escaped, unescaped) at each JSON
+    # whitespace spelling a writer can put around the
+    # separator -- none, one space, a tab -- and a hand-spaced row
+    # (spaces before the key, spaces after the colon) is parsed rather
+    # than gated past, so a line is skipped only when it demonstrably is
+    # not this run by any of them. Quotes are chr(34) because no
+    # apostrophe may appear in this program (see the lock above).
     run_gate = None
     if isinstance(run, str):
-        run_gate = (
-            chr(34) + "run" + chr(34) + ":" + chr(34) + run + chr(34),
-            chr(34) + "run" + chr(34) + ": " + chr(34) + run + chr(34),
-            chr(34) + "run" + chr(34) + ":" + json.dumps(run, ensure_ascii=False),
-            chr(34) + "run" + chr(34) + ": " + json.dumps(run, ensure_ascii=False),
-            chr(34) + "run" + chr(34) + ":" + json.dumps(run),
-            chr(34) + "run" + chr(34) + ": " + json.dumps(run),
+        quote = chr(34)
+        spellings = []
+        for dumped in (quote + run + quote, json.dumps(run, ensure_ascii=False), json.dumps(run)):
+            if dumped not in spellings:
+                spellings.append(dumped)
+        run_gate = tuple(
+            quote + "run" + quote + before + ":" + after + dumped
+            for dumped in spellings
+            for before in ("", " ")
+            for after in ("", " ", "  ", chr(9))
         )
     handle.seek(0)
     for raw_line in handle:
@@ -203,9 +209,12 @@ with open(path, "a+b") as handle:
         # reads the run off the raw text before any parse, against the
         # spellings built once above: a line carrying none of them is
         # another run, and a line carrying one is parsed and compared
-        # below. A hand-spaced row spelling its run with different
-        # spacing is the one shape the gate can miss: it reads as another
-        # run here, and the comparison below never sees it.
+        # below. A line spelling its run with spacing no spelling covers
+        # (several spaces before the key, say) reads as another run here
+        # and the comparison below never sees it, so the repeat is
+        # appended beside it: the gate trades that miss for not parsing
+        # every line of a long file, and the spellings cover every
+        # writer this tree has.
         if run_gate and all(s not in line for s in run_gate):
             continue
         try:

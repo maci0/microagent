@@ -27,8 +27,11 @@ trap 'rm -f "$tmp"' EXIT
 
 # One pass over every file, and one finding per line, so a file with three
 # problems is reported three times rather than stopping at the first. A fence
-# is a line whose first non-space characters are three or more backticks or
-# tildes; it opens a block only a run of the same character at least as long
+# is a line whose first non-space characters, after at most three leading
+# spaces, are three or more backticks or tildes -- CommonMark's indent, so a
+# ``` line indented four spaces is an indented code block's content rather
+# than a fence, and reading it as one invented an unclosed fence over the
+# rest of a file that had none; it opens a block only a run of the same character at least as long
 # closes, so a ``` line inside a ```` block is content, not a second toggle
 # that would leave the file looking closed while the renderer still shows
 # code, and a ~~~ block hides its tabs the way a ``` block does. The state it
@@ -39,10 +42,20 @@ awk '
   function say(what) { printf "%s:%d: %s\n", FILENAME, FNR, what }
   function unbalanced(name) { printf "%s: a fence that is never closed, so the rest of the file renders as code\n", name }
   function fence_run(line,   s, n) {
-    s = linesub(line)
+    s = fence_sub(line)
     n = 0
     while (substr(s, n + 1, 1) == substr(s, 1, 1)) n++
     return n
+  }
+  # The line past a fence indent, or empty when the indent is past what a
+  # fence may carry, so a four-space indented code block fence line is
+  # content, not a fence.
+  function fence_sub(line,   s, n) {
+    s = line
+    n = 0
+    while (substr(s, 1, 1) == " " && n < 4) { s = substr(s, 2); n++ }
+    if (n == 4) return ""
+    return s
   }
   function linesub(line,   s) {
     s = line
@@ -58,7 +71,7 @@ awk '
   FNR == 1 { if (NR > 1 && infence) unbalanced(name); name = FILENAME; infence = 0; blanks = 0 }
   {
     if (/\r$/) say("a CRLF line ending; .gitattributes writes LF, and git hands a script one that dies on set -u")
-    stripped = linesub($0)
+    stripped = fence_sub($0)
     is_fence = 0
     if (substr(stripped, 1, 3) == "```" || substr(stripped, 1, 3) == "~~~") {
       if (infence) {

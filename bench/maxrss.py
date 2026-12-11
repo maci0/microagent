@@ -20,9 +20,13 @@ passed the overhead gate on the wrapper's small number. Processes in the tree th
 running when the root exited are waited for -- the root exited only when its own work was done,
 so a descendant it left behind is not undone work this measurement may drop -- and a descendant
 still running after that wait is killed and the measurement refused rather than reported short.
-Threads need no tracing of their own: a thread shares its process's `VmHWM`, which already counts
-them. Linux only; it needs permission to ptrace its own descendants, which the default
-`kernel.yama.ptrace_scope` gives.
+Threads are traced like any clone, but their peaks are not summed per thread: a thread shares
+its process's `VmHWM`, so every thread of one process reads the one shared mark at its exit
+stop, and summing those reads charged that mark once per thread -- a threaded command read
+several times its resident set, worst exactly where work moved onto threads. The figure
+therefore sums one peak per thread group (the maximum over its threads' stops), over the
+groups in the tree. Linux only; it needs permission to ptrace its own descendants, which the
+default `kernel.yama.ptrace_scope` gives.
 """
 
 from __future__ import annotations
@@ -107,6 +111,20 @@ def hwm_kb(pid: int) -> int:
         if line.startswith("VmHWM:"):
             return int(line.split()[1])
     raise RuntimeError(f"no VmHWM for traced process {pid}")
+
+
+def tgid_kb(pid: int) -> int:
+    """The thread group `pid` belongs to, from the same `/proc` read.
+
+    A clone event announces threads as readily as processes, and a thread's
+    `VmHWM` is its whole group's mark, so peaks are keyed by this group
+    rather than by the thread's own id: summing per thread charged one
+    process's resident set once per thread.
+    """
+    for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
+        if line.startswith("Tgid:"):
+            return int(line.split()[1])
+    raise RuntimeError(f"no Tgid for traced process {pid}")
 
 
 def ptrace(request: int, pid: int = 0, data: int = 0) -> None:
@@ -250,7 +268,8 @@ def _on_stop(state: _TraceState, seen: int, status: int, argv0: str) -> None:
         # contribute, and a sum that skipped it would read short rather
         # than failed, so the refusal is the measurement's, here as for
         # the root.
-        peaks[seen] = max(peaks.get(seen, 0), hwm_kb(seen))
+        group = tgid_kb(seen)
+        peaks[group] = max(peaks.get(group, 0), hwm_kb(seen))
         _continue_traced(seen, pending)
     elif event in (PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK, PTRACE_EVENT_CLONE):
         child = event_pid(seen)
@@ -358,6 +377,8 @@ def _peak_rss_kb(exe: str, argv: list[str]) -> int:
         if root_exit != 0:
             raise RuntimeError(f"{argv[0]} exited {root_exit}; no successful measurement")
         total = sum(peaks.values())
+        # Peaks are keyed by thread group, and the root is its group's
+        # leader, so the root's own mark is present under the root's pid.
         if total <= 0 or pid not in peaks:
             raise RuntimeError(f"{argv[0]} exited {root_exit}; no successful measurement")
         return total
