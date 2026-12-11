@@ -75,6 +75,25 @@ test "the session directory is trimmed, and an empty one turns the log off" {
 /// on stderr, because a directory the caller named and no log appeared in it
 /// is a store a monitor is reading that will stay empty, and the run is the
 /// only place that can say so.
+// Serializes `write` and `close` on a log. A record's turn number, its
+// cached spellings and `dir_synced` are mutated in place, and a failed
+// write closes the slot: two callers recording at once would otherwise
+// race the read-modify-write of `turn` (two records carrying one number,
+// one number never carried), interleave their lines on the file, and
+// close the handle under each other. Holding it for the whole write,
+// fsync included, makes one record atomic; it is taken uncancelably, as
+// the output sinks in `net` take theirs, so a cancelled waiter cannot
+// abandon a record it already counted in `turn`.
+//
+// One lock for every log rather than one per log: a per-log mutex would
+// sit inside the `?Session` payload, and nulling the slot on close
+// poisons that payload in a checked build, mutex included, so the next
+// closer would lock poison. A record is already serialized by its
+// fsync, so a second log queueing behind the first costs a write that
+// was never going to overlap.
+var write_mutex: Io.Mutex = .init;
+
+/// One session log per run; see the module header for what it is for.
 pub const Session = struct {
     file: Io.File,
     cwd: []const u8,
@@ -984,9 +1003,17 @@ test "a walk that gives up mid-tree leaves no descriptor behind" {
 /// already closed: in a debug build that is a panic, and in a release one it
 /// closes whatever file descriptor the number has been reused for.
 pub fn close(io: Io, session: *?Session) void {
-    const s = session.* orelse return;
+    // Under `write_mutex`, the lock the write path takes: a writer inside
+    // `write` finishes its record before the handle goes, a writer arriving
+    // after reads the null slot and records nothing rather than writing to a
+    // closed handle, and the handle is closed exactly once whichever caller
+    // wins the lock. The slot is nulled before the close, as it was when this
+    // ran unlocked.
+    write_mutex.lockUncancelable(io);
+    defer write_mutex.unlock(io);
+    const live = session.* orelse return;
     session.* = null;
-    s.file.close(io);
+    live.file.close(io);
 }
 
 /// How long the model spent on one response. It travels in the record because
@@ -1089,6 +1116,17 @@ pub const Record = struct {
 };
 
 fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) void {
+    // The whole record -- counter, spellings, line, write and syncs -- runs
+    // under `write_mutex`, so two writers cannot share a turn number,
+    // interleave lines, or close the handle under each other, and a writer
+    // arriving after a close reads the null slot and records nothing. The
+    // error paths below null the slot inline rather than through `close`,
+    // which would retake the non-reentrant lock. The lock is taken
+    // uncancelably, as the output sinks in `net` take theirs: a cancelled
+    // task abandoning a half-counted turn would leave a gap in the numbers
+    // a monitor joins on.
+    write_mutex.lockUncancelable(io);
+    defer write_mutex.unlock(io);
     const s = session.* orelse return;
     // Saturating, like the usage adds in `chat.Usage.add`: a bare `+= 1`
     // traps a checked build at `maxInt(u64)` and wraps to turn 0 in a
@@ -1127,12 +1165,17 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     const ts_ms = recordStampMs(s.pinned_ns orelse Io.Clock.real.now(io).nanoseconds);
     const line = sessionRecord(arena, ts_ms, turn, session.*.?.cwd_json, session.*.?.model_json, record) catch |err| {
         net.note(io, arena, "microagent: a session record for {s} could not be built ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
-        close(io, session);
+        // Inline close under the lock held above: `close` would retake the
+        // non-reentrant `write_mutex` and self-deadlock. Nulling the slot
+        // first is what makes the handle close exactly once, as `close` does.
+        session.* = null;
+        s.file.close(io);
         return;
     };
     s.file.writeStreamingAll(io, line) catch |err| {
         net.note(io, arena, "microagent: the session log under {s} could not be written ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
-        close(io, session);
+        session.* = null;
+        s.file.close(io);
         return;
     };
     // The record is on its way to the monitor the moment the write returns, and
@@ -1760,6 +1803,48 @@ test "a written record is on disk before the write returns" {
     // record that was never written.
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\n"));
     try std.testing.expect(std.mem.endsWith(u8, bytes, "\n"));
+}
+
+test "concurrent records on one session keep every turn exactly once" {
+    const alloc = std.testing.allocator;
+    var f = try StoreFixture.init(alloc);
+    defer f.deinit();
+    const io = f.io();
+    var locked: chat.LockedArena = .{ .io = io, .inner = f.arena() };
+    const arena = locked.allocator();
+    const store = try storeRelative(arena, io, f.tmp);
+    var no_env: std.process.Environ.Map = .init(alloc);
+    defer no_env.deinit();
+    const pinned: i128 = 1_700_000_000_123_456_789;
+    var session: ?Session = openAt(io, arena, &no_env, store, "test/model", pinned) orelse return error.TestUnexpectedResult;
+    const expected_name = try arena.print("{d}.jsonl", .{@as(u128, @intCast(pinned))});
+    const total: usize = 200;
+    const Writers = struct {
+        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, count: usize) void {
+            var result: chat.ChatResult = .{ .completion_tokens = 1 };
+            var i: usize = 0;
+            while (i < count) : (i += 1) writeRecord(io_, arena_, slot, 1, &result);
+        }
+    };
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total / 2 });
+    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total - total / 2 });
+    try tasks.await(io);
+    close(io, &session);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ store, expected_name }), alloc, .unlimited);
+    defer alloc.free(bytes);
+    try std.testing.expectEqual(total, std.mem.count(u8, bytes, "\n"));
+    var seen: [total + 1]bool = @splat(false);
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    while (lines.next()) |entry| {
+        if (entry.len == 0) continue;
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, entry, .{}) catch return error.TestUnexpectedResult;
+        const turn = parsed.value.object.get("turn").?.integer;
+        try std.testing.expect(turn >= 1 and turn <= total);
+        try std.testing.expect(!seen[@intCast(turn)]);
+        seen[@intCast(turn)] = true;
+    }
 }
 
 /// The shape `run` has around its log: a mutable session for the turns in
