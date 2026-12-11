@@ -105,20 +105,31 @@ ruff_target="$(single_line "$ruff_target_raw")"
 python_py() {
   # `py<major><minor>` from `X.Y[.Z]`, in shell expansions rather than a
   # `printf | sed` fork per call: the value is one short spelling, and the
-  # expansions below are the sed's own groups. A value with no dot keeps
-  # the sed's verdict (no match, printed unchanged).
+  # expansions below are the sed's own groups. Anything else keeps the
+  # sed's verdict (no match, printed unchanged), so a spelling no lock
+  # writes -- `3.12x`, `3.12-foo` -- never reads as the py312 it merely
+  # starts with: the leading-digit run alone accepted those, and a floor
+  # spelled that way passed against a py312 target nobody declared.
   case "$1" in
     *.*)
       _major="${1%%.*}"
       _rest="${1#*.}"
-      # The minor is the leading digit run of what follows the major's dot:
-      # the sed's second group, with any tail (`3.12.1`, `3.1x`) past it.
-      _minor="${_rest%%[!0-9]*}"
+      # The minor is the leading digit run of what follows the major's dot,
+      # and what follows it may only be a patch tail (`3.12.1`): digits and
+      # one further dot-separated digit run, nothing past that.
+      _minor="${_rest%%[!0-9.]*}"
+      case "$_rest" in
+        "$_minor") ;;
+        *) printf '%s' "$1"; return ;;
+      esac
+      case "$_minor" in
+        *.*.*|*.) printf '%s' "$1"; return ;;
+      esac
       case "$_major" in
         *[!0-9]*|'') printf '%s' "$1" ;;
         *)
           if [ -n "$_minor" ]; then
-            printf 'py%s%s' "$_major" "$_minor"
+            printf 'py%s%s' "$_major" "${_minor%%.*}"
           else
             printf '%s' "$1"
           fi

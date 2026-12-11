@@ -40,10 +40,22 @@ from counts import MAX_EXACT, counted
 
 _MAX_EXACT_SPELLING = str(MAX_EXACT)
 _LINES_RE = re.compile(r"\+([0-9]+)/-([0-9]+)(?: \(([0-9]+) binary\))?")
+# The one `fail(...)` spelling run.sh emits, whole: `fail(check=<rc>,agent=<rc>)`
+# with both exit codes spelled as plain counts inside the exact bound, so a
+# reader extracting them cannot total a verdict nobody shaped. A prefix match
+# filed `fail(check=`, `fail(check=garbage,agent=)` and
+# `fail(check=0,agent=0)EXTRA` beside measured rows as verdicts no grouping
+# counts -- the same silent drop the checks below refuse, one field over.
+_FAIL_RE = re.compile(r"fail\(check=([0-9]+),agent=([0-9]+)\)")
 
 
 def _count_ok(value: str) -> bool:
     return counted(value) is not None
+
+
+def _is_fail_spelling(value: str) -> bool:
+    match = _FAIL_RE.fullmatch(value)
+    return match is not None and all(_count_ok(count) for count in match.groups())
 
 
 def _is_plain_duration_spelling(value: str) -> bool:
@@ -175,7 +187,7 @@ def main() -> None:
     # and the same refusal review_row.py makes for an unknown `verify`.
     if (
         result != "pass"
-        and not result.startswith("fail(check=")
+        and not _is_fail_spelling(result)
         and result
         not in (
             "prompt-error",
