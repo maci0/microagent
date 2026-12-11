@@ -258,7 +258,7 @@ class Handler(BaseHTTPRequestHandler):
         """Silence the per-request access log; stderr stays for errors."""
 
 
-def _decimal_count(text: str) -> int:
+def _decimal_count(text: str, cap: int) -> int:
     # Digits only: argparse's `type=int` also reads `1_0` as 10 and `+5` as
     # 5, so `--frames 1_0` silently served ten frames where the token
     # spelled one number with an underscore in it. A count on this command
@@ -286,17 +286,27 @@ def _decimal_count(text: str) -> int:
             raise argparse.ArgumentTypeError(f"invalid decimal count: {text!r}")
         if not saturated:
             value = value * 10 + (ord(char) - ord("0"))
-            # Past every bound main refuses on, the exact value no longer
+            # Past the bound `main` refuses on, the exact value no longer
             # reaches any decision; growing it further only costs digits.
-            saturated = value > MAX_FRAMES and value > 65535
-    return MAX_FRAMES + 1 if saturated else value
+            # The bound differs per argument: `--frames` and the port are
+            # refused past their caps, so saturating there is exact where
+            # a decision is made, while `--fail-first` is spent one
+            # refusal per request with no cap refusing it, so its exact
+            # value decides how many refusals are owed.
+            saturated = value > cap
+    return cap + 1 if saturated else value
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("port", type=_decimal_count)
-    parser.add_argument("--frames", type=_decimal_count, default=DEFAULT_FRAMES)
-    parser.add_argument("--fail-first", type=_decimal_count, default=0)
+    parser.add_argument("port", type=lambda text: _decimal_count(text, 65535))
+    parser.add_argument(
+        "--frames", type=lambda text: _decimal_count(text, MAX_FRAMES), default=DEFAULT_FRAMES
+    )
+    # No cap refuses `--fail-first`, and every refusal it owes is spent,
+    # so it saturates only past 2**63 -- a count no run can spend -- far
+    # beyond the frames and port caps the shared reading above uses.
+    parser.add_argument("--fail-first", type=lambda text: _decimal_count(text, 1 << 63), default=0)
     args = parser.parse_args()
     # `_decimal_count` spells digits only, so no count here can be negative;
     # the one bound still owed is the frames' memory bound above, checked
