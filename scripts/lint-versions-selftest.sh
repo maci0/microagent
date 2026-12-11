@@ -29,10 +29,16 @@ set -eu
 # Serialize against a concurrent run on this tree: every case below rewrites
 # shared files in place and restores them, so two runs interleaved restore
 # each other's backups and can leave a moved pin behind (or pass on a tree
-# the other run moved). The lock file lives beside the tree, not in it, and
-# exits only when this run finishes; a missing flock fails closed, never
-# silently unlocked.
-lock_file=".lint-versions-selftest.lock"
+# the other run moved). The lock is anchored at the tree root (this script's
+# parent directory), not at the caller's cwd: the cases below name files
+# relative to the root, so a run launched from elsewhere must lock -- and
+# perturb -- the tree it was pointed at, never a same-named file in the
+# caller's directory. It exits only when this run finishes; a missing flock
+# fails closed, never silently unlocked.
+# because: CDPATH= is a per-command environment prefix, not an assignment
+# shellcheck disable=SC1007
+repo="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+lock_file="$repo/.lint-versions-selftest.lock"
 exec 9>"$lock_file"
 if ! flock 9; then
     echo "lint-versions-selftest.sh: could not lock $lock_file" >&2
@@ -96,20 +102,33 @@ backup_of() {
 # Put every file back where the copy in $work holds it. Split from the cleanup
 # below because the cases between them still need $work: a case restores the
 # tree so the next one starts from what was found, and only the exit path
-# discards the copies.
+# discards the copies. Each restore is staged beside its target and renamed
+# over it, so a reader (a concurrent lint-versions run) never sees a
+# half-copied pin, and a kill mid-restore leaves either the old bytes or the
+# restored ones whole. A file with no backup (cleanup already ran, or the
+# interrupt landed before the backup loop finished) is skipped rather than
+# copied from a missing source over the live file.
 restore() {
   for file in $files; do
     backup="$(backup_of "$file")"
-    cp "$backup" "$file"
+    test -f "$backup" || continue
+    staged="$file.restore.$$"
+    cp "$backup" "$staged" && mv -f "$staged" "$file"
   done
 }
 # The exit path, on an interrupt as well as a normal finish, so an interrupted
 # run leaves no manifest edited for the next one and no temporary behind.
+# Idempotent, and the signal traps exit: a plain `trap cleanup INT TERM`
+# resumes after the trap, so cleanup would run again on EXIT over a $work
+# it had already removed -- and one signal handler that does not exit lets
+# the script keep perturbing a tree the operator just interrupted.
 cleanup() {
   restore
   rm -rf "$work"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 for file in $files; do
   backup="$(backup_of "$file")"
   cp "$file" "$backup"
@@ -191,11 +210,15 @@ expect() {
 # scratch directory and is renamed over the original. The rename takes the
 # mode the redirect gave the new file rather than the one the old one had,
 # which is why `restore` puts the backup back rather than this being the last
-# write: every case ends with the file as the tree found it.
+# write: every case ends with the file as the tree found it. The staged copy
+# is beside the target, not in $work: a rename across filesystems is a copy
+# followed by a remove, which a concurrent reader can catch half-written,
+# and $work is under the system temp dir while the tree may be mounted
+# elsewhere. A unique suffix keeps two cases from staging over each other.
 edit_in_place() {
   target="$1"
   shift
-  edited="$(backup_of "$target").edited"
+  edited="$target.lint-versions-edited.$$"
   sed "$@" "$target" > "$edited" || return 1
   mv -f "$edited" "$target"
 }

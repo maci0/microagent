@@ -290,15 +290,18 @@ class Provider(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def respond_recorded(self, count: int) -> None:
+    def respond_recorded(self, parsed: dict[str, Any], count: int) -> None:
         """Answer a request `record` already logged, without logging it again.
 
-        `count` is the number `record` returned for it, so the refusal this
-        request gets is decided on its own body and number even if another
-        handler thread has recorded since. Only the refusal half of `do_POST`
-        runs here; the streamed answer is `stream_answer`'s.
+        `parsed` and `count` are the two `record` returned for it, so the
+        refusal this request gets is decided on its own body and number even
+        if another handler thread has recorded since -- or the next `invoke`
+        has cleared `seen` and re-indexed it, which a `seen[count - 1]` read
+        here would silently answer the wrong request (or run off the end).
+        Only the refusal half of `do_POST` runs here; the streamed answer is
+        `stream_answer`'s.
         """
-        status = Provider.refusal_status(Provider.seen[count - 1], count)
+        status = Provider.refusal_status(parsed, count)
         if status:
             self.send_response(status)
             if status == 429 and Provider.retry_after:
@@ -306,7 +309,7 @@ class Provider(BaseHTTPRequestHandler):
             self.send_header("content-length", "0")
             self.end_headers()
             return
-        self.stream_answer(Provider.seen[count - 1])
+        self.stream_answer(parsed)
 
     # because: BaseHTTPRequestHandler declares this parameter name
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -713,9 +716,9 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             # and the append are one locked step in `record`, so two handler
             # threads cannot both decide as request 1. A dropped request was
             # still recorded, exactly as the count measured it before.
-            _, count = self.record(self.rfile.read(int(self.headers["content-length"])))
+            parsed, count = self.record(self.rfile.read(int(self.headers["content-length"])))
             if count > self.drops and count != self.stream_failure_at:
-                self.respond_recorded(count)
+                self.respond_recorded(parsed, count)
                 return
             if count == self.stream_failure_at:
                 body = b'data: {"error":{"message":"provider unavailable"}}\n\n'
