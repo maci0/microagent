@@ -446,6 +446,17 @@ const seatbelt_devices = [_][]const u8{ "/dev/null", "/dev/tty", "/dev/dtracehel
 /// and a caller that read the profile itself would bind to this backend's shape.
 fn seatbeltProfile(arena: std.mem.Allocator, roots: []const []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    // The profile's size is known before the first append: the fixed head,
+    // one device line each, and per root the subpath wrapper plus the root
+    // itself (a quote or backslash in it takes one more byte, reserved for
+    // by the *2). One reservation replaces the growth ladder's realloc-and-
+    // copy at every step on the startup path.
+    var capacity: usize = "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n".len + ")\n".len;
+    for (seatbelt_devices) |device| capacity += "  (literal \"\")\n".len + device.len;
+    for (roots) |root| if (root.len != 0) {
+        capacity += "  (subpath \"\")\n".len +| root.len *| 2;
+    };
+    try out.ensureTotalCapacityPrecise(arena, capacity);
     try out.appendSlice(arena, "(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n");
     for (seatbelt_devices) |device| {
         try out.print(arena, "  (literal \"{s}\")\n", .{device});
