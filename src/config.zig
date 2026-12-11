@@ -1607,9 +1607,7 @@ fn stringArray(arena: std.mem.Allocator, raw: []const u8) ?[]const []const u8 {
 /// of the whole value for one boolean.
 fn stringArrayMarked(arena: std.mem.Allocator, raw: []const u8, quoted_empty: ?*bool) ?[]const []const u8 {
     if (quoted_empty) |flag| flag.* = false;
-    const text = std.mem.trim(u8, stripComments(arena, raw) orelse return null, " \t");
-    if (text.len < 2 or text[0] != '[' or text[text.len - 1] != ']') return null;
-    const parts = splitQuoted(arena, text[1 .. text.len - 1], ',') orelse return null;
+    const parts = splitBracketed(arena, raw, '[', ']') orelse return null;
     var out: std.ArrayList([]const u8) = .empty;
     for (parts) |part| {
         const item = unquote(arena, part) orelse return null;
@@ -1685,9 +1683,7 @@ fn providerHeaders(arena: std.mem.Allocator, raw: []const u8) ?[]const [2][]cons
 }
 
 fn inlineTableOf(arena: std.mem.Allocator, raw: []const u8, comptime validKey: fn ([]const u8) bool) ?[]const [2][]const u8 {
-    const text = std.mem.trim(u8, stripComments(arena, raw) orelse return null, " \t");
-    if (text.len < 2 or text[0] != '{' or text[text.len - 1] != '}') return null;
-    const parts = splitQuoted(arena, text[1 .. text.len - 1], ',') orelse return null;
+    const parts = splitBracketed(arena, raw, '{', '}') orelse return null;
     var out: std.ArrayList([2][]const u8) = .empty;
     for (parts) |pair| {
         if (pair.len == 0) continue;
@@ -1748,87 +1744,124 @@ fn stripComment(raw: []const u8) []const u8 {
     return raw[0..at];
 }
 
-/// A value with every `#` comment outside quotes taken off, one line at a time.
-/// The single-line reader above cuts at the first `#` outside quotes, which is
-/// the whole text for a value written on one line; a value joined over several
-/// lines carries its comment on the line the operator wrote it on, and cutting
-/// the text there took the rest of the list with it: the elements after a
-/// commented line were not read, and the key was refused over a comment.
+/// The pieces of a bracketed value (`[...]` or `{...}`), split on commas
+/// outside quotes, with every `#` comment outside quotes taken off in the
+/// same walk. One walk replaces the two this reader paid per list: comment
+/// stripping scanned the whole value, then splitting rescanned it, and the
+/// stripped copy was retained in the arena besides the parts.
 ///
-/// The newlines the comments sat on go with them, so an element carries no
-/// line break of its own. Text with no comment is returned as written: the
-/// scan moving no run is the scan that found none, so `raw` goes back uncopied.
-fn stripComments(arena: std.mem.Allocator, raw: []const u8) ?[]const u8 {
-    var out: std.ArrayList(u8) = .empty;
+/// The outer brackets are required exactly as they were when the stripped
+/// text was trimmed of `" \t"`: the first kept byte is the opening bracket
+/// and the last kept byte past trailing spaces and comments is the closing
+/// one, so a comment after the bracket (`[...] # note`) is taken off and
+/// the bracket it trailed still closes the value, while any other kept
+/// byte after it refuses. A comment inside the brackets is dropped with
+/// the newline it sat on, so the element after it carries no line break
+/// of its own, and a comma in that comment is text, which the walk gives
+/// by skipping the comment before the separator test sees it. Elements
+/// are trimmed of `" \t\r\n"`: a line break is trimmed like a space, so
+/// an element beginning on its own line does not start with one.
+///
+/// Until the first comment, parts are slices of `raw` itself. From the
+/// first comment on, the current part's kept bytes are copied into a
+/// scratch buffer and each part is copied out of it trimmed, because a
+/// part cannot slice a buffer the next append may move. The copy is paid
+/// only by a value that carries a comment.
+///
+/// Null when a quote is never closed, which is a value that cannot be
+/// read whole.
+fn splitBracketed(arena: std.mem.Allocator, raw: []const u8, open: u8, close: u8) ?[]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
     var quote: u8 = 0;
+    var opened = false;
+    // The current part: a slice of `raw` from `part_start` until the first
+    // comment, then the bytes buffered in `part_buf`, fed by kept runs of
+    // `raw` from `run_start`.
+    var part_buf: std.ArrayList(u8) = .empty;
+    var buffered = false;
+    var part_start: usize = 0;
+    var run_start: usize = 0;
     var i: usize = 0;
-    // `start` is where the current verbatim run began: a run is appended
-    // as one slice when it ends, where one append per byte paid a
-    // capacity check a byte over a multi-line value that is mostly
-    // quotes and plain text.
-    var start: usize = 0;
-    while (i < raw.len) : (i += 1) {
+    while (i < raw.len) {
         const c = raw[i];
         if (quote != 0) {
+            // A `,` or a `"` an escape stands in front of is text, which is
+            // the other half of what `indexOutsideQuotes` does above: a
+            // value that opened with `"` is still open after a `\"`, so
+            // the element is not cut in the middle of it. Both bytes stay
+            // in the current run either way.
             if (quote == '"' and c == '\\') {
+                i += 2;
+            } else {
+                if (c == quote) quote = 0;
                 i += 1;
-                continue;
             }
-            if (c == quote) quote = 0;
-            continue;
-        }
-        if (c == '"' or c == '\'') {
-            quote = c;
             continue;
         }
         if (c == '#') {
-            out.appendSlice(arena, raw[start..i]) catch return null;
+            // Drop the comment and the newline it sat on: the kept run
+            // restarts past it, and at the end of the text there is no
+            // newline to drop.
+            if (opened) {
+                if (!buffered) {
+                    buffered = true;
+                    part_buf.appendSlice(arena, raw[part_start..i]) catch return null;
+                } else {
+                    part_buf.appendSlice(arena, raw[run_start..i]) catch return null;
+                }
+            }
             while (i < raw.len and raw[i] != '\n') i += 1;
-            // The newline the comment sat on is dropped with the comment,
-            // as before: the run restarts past it. At the end of the text
-            // there is no newline to drop, and the run restarts at the end.
-            start = if (i < raw.len) i + 1 else raw.len;
+            if (i < raw.len) i += 1;
+            run_start = i;
             continue;
         }
-    }
-    // No comment outside quotes anywhere: `start` never moved.
-    if (start == 0) return raw;
-    out.appendSlice(arena, raw[start..]) catch return null;
-    return out.items;
-}
-
-/// The pieces of a bracketed value, split on `sep` outside quotes, so a comma
-/// inside a quoted element is text rather than a separator. Null when a quote
-/// is never closed, which is a line that cannot be read whole.
-fn splitQuoted(arena: std.mem.Allocator, inner: []const u8, sep: u8) ?[]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    var start: usize = 0;
-    var quote: u8 = 0;
-    var i: usize = 0;
-    while (i < inner.len) : (i += 1) {
-        const c = inner[i];
-        if (quote != 0) {
-            // A `,` or a `"` an escape stands in front of is text, which is the
-            // other half of what `indexOutsideQuotes` does above: a value that
-            // opened with `"` is still open after a `\"`, so the element is not
-            // cut in the middle of it.
-            if (quote == '"' and c == '\\') i += 1 else if (c == quote) quote = 0;
+        if (!opened) {
+            if (c == ' ' or c == '\t') {
+                i += 1;
+                continue;
+            }
+            if (c != open) return null;
+            opened = true;
+            part_start = i + 1;
+            run_start = i + 1;
+            i += 1;
             continue;
         }
         if (c == '"' or c == '\'') {
             quote = c;
+            i += 1;
             continue;
         }
-        if (c == sep) {
-            // A line break is trimmed like a space: an element of a list that
-            // runs over several lines begins on its own line, and the newline
-            // in front of it would leave the value starting with one.
-            out.append(arena, std.mem.trim(u8, inner[start..i], " \t\r\n")) catch return null;
-            start = i + 1;
+        if (c == ',') {
+            if (buffered) {
+                part_buf.appendSlice(arena, raw[run_start..i]) catch return null;
+                const kept = arena.dupe(u8, std.mem.trim(u8, part_buf.items, " \t\r\n")) catch return null;
+                out.append(arena, kept) catch return null;
+                part_buf.clearRetainingCapacity();
+            } else {
+                out.append(arena, std.mem.trim(u8, raw[part_start..i], " \t\r\n")) catch return null;
+            }
+            part_start = i + 1;
+            run_start = i + 1;
+            i += 1;
+            continue;
         }
+        i += 1;
     }
-    if (quote != 0) return null;
-    out.append(arena, std.mem.trim(u8, inner[start..], " \t\r\n")) catch return null;
+    if (quote != 0 or !opened) return null;
+    // The last part, less the closing bracket it ends with once trailing
+    // spaces and comments are off it.
+    if (buffered) {
+        part_buf.appendSlice(arena, raw[run_start..]) catch return null;
+        const text = std.mem.trimEnd(u8, part_buf.items, " \t");
+        if (text.len == 0 or text[text.len - 1] != close) return null;
+        const kept = arena.dupe(u8, std.mem.trim(u8, text[0 .. text.len - 1], " \t\r\n")) catch return null;
+        out.append(arena, kept) catch return null;
+    } else {
+        const text = std.mem.trimEnd(u8, raw[part_start..], " \t");
+        if (text.len == 0 or text[text.len - 1] != close) return null;
+        out.append(arena, std.mem.trim(u8, text[0 .. text.len - 1], " \t\r\n")) catch return null;
+    }
     return out.items;
 }
 
@@ -2397,7 +2430,7 @@ test "a basic string carries its escapes, and a literal string carries none" {
 }
 
 // A list is cut on the separators outside the quotes, which a `,` behind an
-// escape is not. `splitQuoted` and `indexOutsideQuotes` read the two quoting
+// escape is not. `splitBracketed` and `indexOutsideQuotes` read the two quoting
 // forms the way `unquote` does, so the element and the comment are found at the
 // same place the value ends.
 test "a separator behind an escape stays inside the element" {

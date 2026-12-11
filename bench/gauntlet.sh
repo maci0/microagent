@@ -289,7 +289,11 @@ for agent in $agents; do
 				# level, so its failed scan stands alone as before. A real
 				# binary (ELF or Mach-O magic) objdump fails on was never
 				# scanned, so an empty count cannot pass it as baseline.
-				magic=$(head -c 4 "$microagent_binary" 2>/dev/null | od -An -tx1 2>/dev/null || true)
+				# One process, not `head | od`: `head` forked per boxed
+				# harness on top of the objdump fork it gates, and `od`
+				# read the same four bytes a second time. `od -N 4`
+				# alone caps its own read at the four magic bytes.
+				magic=$(od -An -tx1 -N 4 "$microagent_binary" 2>/dev/null || true)
 				case "$magic" in
 				*'7f 45 4c 46' | *'cf fa ed fe'* | *'ce fa ed fe'* | *'ca fe ba be'* | *'be ba fe ca'*)
 					is_binary=1
@@ -504,8 +508,32 @@ EOF_COUNTS
 		;;
 	*)
 		if [ "$passed" != - ] && [ "$failed" != - ]; then
-			want=$(python3 -c 'import sys; print(sys.argv[1].lstrip("0") or "0")' "$reviews_run")
-			got=$(python3 -c 'import sys; print(int(sys.argv[1].lstrip("0") or "0") + int(sys.argv[2].lstrip("0") or "0"))' "$passed" "$failed" 2>/dev/null || printf '-')
+			# One interpreter for both spellings: normalizing `want`
+			# and summing `got` were two `python3 -c` startups (~10 ms
+			# each, measured) for three short decimals per agent. The
+			# length-then-lexical compare below stays in the shell, so
+			# a count past a signed long still decides by spelling,
+			# and the sum is refused the same way when either part's
+			# digits alone pass the bound, as the ceiling sums above
+			# refuse theirs. `got` prints `-` on refusal.
+			gotwant=$(python3 -c '
+import sys
+def norm(s):
+    d = s.lstrip("0") or "0"
+    if len(d) > 19:
+        return None
+    return int(d)
+a, b, want = norm(sys.argv[1]), norm(sys.argv[2]), norm(sys.argv[3])
+if a is None or b is None or want is None or a + b > 9223372036854775807:
+    print("-"); print(want if want is not None else "-"); sys.exit(0)
+print(a + b); print(want)
+' "$passed" "$failed" "$reviews_run" 2>/dev/null) || gotwant='-'
+			{
+				IFS= read -r got || got='-'
+				IFS= read -r want || want='-'
+			} <<EOF_GOTWANT
+$gotwant
+EOF_GOTWANT
 			[ "$got" = "$want" ] || counts_incomplete=1
 		fi
 		;;

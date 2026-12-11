@@ -855,7 +855,14 @@ pub fn call(io: Io, arena: std.mem.Allocator, args_text: []const u8, set: Skills
 /// instead of spending a call on a listing it cannot get.
 fn installedList(arena: std.mem.Allocator, set: Skills) ![]const u8 {
     if (set.items.len == 0) return "none";
+    // One allocation for the whole list: the names and their separators are
+    // known before the first append, where growing `buf` name by name paid
+    // a capacity check (and, past each doubling, a realloc and copy) per
+    // name on the error path that prints this list.
+    var total: usize = 2 *| (set.items.len - 1);
+    for (set.items) |skill| total = total +| skill.name.len;
     var buf: std.ArrayList(u8) = .empty;
+    try buf.ensureTotalCapacity(arena, total);
     for (set.items, 0..) |skill, i| {
         if (i != 0) try buf.appendSlice(arena, ", ");
         try buf.appendSlice(arena, skill.name);
