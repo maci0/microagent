@@ -132,14 +132,12 @@ class Provider(BaseHTTPRequestHandler):
         time, so a handler thread arriving later cannot change which request
         this decision was about.
         """
-        # Only the mode in force is asked about: building every entry would
-        # serialize `body` on each ordinary request, where no refusal is on.
+        # Only the mode in force is asked about: dumping the whole body to
+        # test "any" on every request would serialize the largest payload
+        # the client sends (the full conversation) once per turn, where no
+        # refusal is on.
         mode = Provider.refuse_cache
-        refused = (
-            "cache_control" in json.dumps(body)
-            if mode == "any"
-            else mode == "top" and "cache_control" in body
-        )
+        refused = "cache_control" in json.dumps(body) if mode == "any" else mode == "top" and "cache_control" in body
         if refused or count <= Provider.context_rejections:
             return 400
         if count <= Provider.rate_limited:

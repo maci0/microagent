@@ -4757,7 +4757,7 @@ fn runTurn(
     const has_tool_history = msg_has_tool_history orelse hasToolHistory(msgs.items);
     var billed: chat_mod.ChatResult = .{};
     var result = while (true) {
-        const request_prefix = if (request_opts.max_tokens == opts.max_tokens) prefix else try bodyPrefix(arena, request_opts);
+        const request_prefix = if (request_opts.max_tokens == opts.max_tokens) prefix else try withMaxTokens(arena, prefix, opts.max_tokens, request_opts.max_tokens);
         break streamChatTraced(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items, &billed) catch |err| {
             if (err == error.ContextLengthExceeded and !retried_context) {
                 const before = msgs.items.len;
@@ -5100,6 +5100,47 @@ fn writeToolsJson(w: *std.Io.Writer, builtin_tools: []const u8, extra: []const u
     }
     try w.writeAll(extra);
     try w.writeAll("]");
+}
+
+/// `prefix` with the `max_tokens` it spells replaced by `want`, one copy of
+/// the prefix rather than a re-serialization of every constant field it
+/// carries (tool schema included). A turn under a context window clamps the
+/// ceiling on nearly every turn, so rebuilding the whole prefix per turn
+/// re-joined the MCP tools and re-escaped every built-in schema each time.
+/// The field is spelled once, by `bodyPrefix`, at a fixed neighbour:
+/// comma, key, digits, comma. A tool schema quoting the key inside one of
+/// its own strings closes the quote where that trailing comma would be, so
+/// the spelling occurs only as the field itself. Falls back to the prefix
+/// itself when the spelling is not the one expected, so a shape change
+/// degrades to the old cost rather than to a wrong body.
+fn withMaxTokens(arena: std.mem.Allocator, prefix: []const u8, have: u32, want: u32) ![]u8 {
+    if (have == want) return arena.dupe(u8, prefix);
+    const spelled = std.fmt.allocPrint(arena, "{d}", .{have}) catch return error.OutOfMemory;
+    // `bodyPrefix` spells the ceiling under one of these two keys, by
+    // impersonation; the run's prefix carries exactly one of them.
+    var at: ?usize = null;
+    var digits_at: usize = undefined;
+    for ([_][]const u8{ "max_tokens", "max_completion_tokens" }) |key| {
+        const head = std.fmt.allocPrint(arena, ",\"{s}\":{s}", .{ key, spelled }) catch return error.OutOfMemory;
+        if (std.mem.indexOf(u8, prefix, head)) |found| {
+            at = found;
+            digits_at = found + head.len - spelled.len;
+            break;
+        }
+    }
+    if (at == null) return arena.dupe(u8, prefix);
+    // The byte after the digits is the field's own separator or the end of
+    // the prefix, which `bodyPrefix` leaves the field at when nothing else
+    // follows. Anything else means the digits found are a prefix of a longer
+    // number's, and the caller must rebuild rather than splice.
+    const after = digits_at + spelled.len;
+    if (after != prefix.len and prefix[after] != ',') return arena.dupe(u8, prefix);
+    const replacement = std.fmt.allocPrint(arena, "{d}", .{want}) catch return error.OutOfMemory;
+    const out = try arena.alloc(u8, prefix.len - spelled.len + replacement.len);
+    @memcpy(out[0..digits_at], prefix[0..digits_at]);
+    @memcpy(out[digits_at..][0..replacement.len], replacement);
+    @memcpy(out[digits_at + replacement.len ..], prefix[digits_at + spelled.len ..]);
+    return out;
 }
 
 fn derivePromptCacheKey(arena: std.mem.Allocator, model: []const u8, system_text: []const u8) ![]const u8 {
@@ -11784,6 +11825,27 @@ test "a run that offers no tool sends no schema and only its own system text" {
     try std.testing.expectEqualStrings("", try systemText(arena, null, "/work/tree", "", "", "", all, false));
     const agents = try systemText(arena, null, "/work/tree", "", "\n\n--- begin repository instructions: AGENTS.md ---\nx", "", all, false);
     try std.testing.expect(std.mem.startsWith(u8, agents, "--- begin repository instructions"));
+}
+
+test "a clamped ceiling splices that one number and no other field" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    // No tools, no reasoning, nothing after the ceiling: the field is the
+    // prefix's last bytes, which is the spelling that must still splice.
+    var all: std.EnumSet(chat_mod.Tool) = .empty;
+    for (chat_mod.tools()) |tool| all.insert(tool);
+    const bare = try bodyPrefix(arena, .{ .model = "m", .disabled_tools = all, .max_tokens = 65536 });
+    const clamped = try withMaxTokens(arena, bare, 65536, 7);
+    const bare_rebuilt = try bodyPrefix(arena, .{ .model = "m", .disabled_tools = all, .max_tokens = 7 });
+    try std.testing.expectEqualStrings(bare_rebuilt, clamped);
+    // With a field behind it, the comma is the separator kept.
+    const full = try bodyPrefix(arena, .{ .model = "m", .max_tokens = 65536, .temperature = 0.5 });
+    const cut = try withMaxTokens(arena, full, 65536, 12345);
+    try std.testing.expect(std.mem.indexOf(u8, cut, ",\"max_tokens\":12345,\"temperature\":") != null);
+    // The byte-identical-except-the-number claim, against a rebuild.
+    const rebuilt = try bodyPrefix(arena, .{ .model = "m", .max_tokens = 12345, .temperature = 0.5 });
+    try std.testing.expectEqualStrings(rebuilt, cut);
 }
 
 test "the built-in schema is the constant unless the config turned a tool off" {
