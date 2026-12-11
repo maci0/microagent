@@ -1549,8 +1549,13 @@ fn credentialWordIn(command: []const u8) ?[]const u8 {
         if (isCredentialPath(word)) return word;
         // A word carrying a glob is asked whether the shell could expand it to
         // a credential, because the name rule above is a question about a name
-        // and the shell never names the file this word reaches.
-        if (wordGlobsCredential(word)) return word; // `cat /proc/self/environ` is a word the name rule above clears, for
+        // and the shell never names the file this word reaches. The glob
+        // question copies the word to a stack row and scans it for `*?`
+        // before any table is read, and answers false for a word with
+        // neither -- which is most of them -- so the cheap test runs first
+        // and the copy is paid only where a glob could still be in it. A
+        // bracket class is `?` to that function, so the gate includes it.
+        if (std.mem.indexOfAny(u8, word, "*?[") != null and wordGlobsCredential(word)) return word; // `cat /proc/self/environ` is a word the name rule above clears, for
         // the reason `isProcfsCredential` gives. A `$PPID` in the spelling is
         // expanded by the shell after this walk rather than by it, so that
         // word arrives here in three pieces and is not caught; the file behind
@@ -1954,15 +1959,35 @@ fn endsWithIgnoreCase(s: []const u8, suffix: []const u8) bool {
         _ = nextFolded(suffix, &xi);
         want += 1;
     }
-    var i: usize = 0;
+    // One walk over `s` instead of three (count, re-walk to the tail
+    // offset, compare): the walk records each code point's start offset in
+    // a ring, so the tail -- the last `want` starts -- is read back from
+    // where the walk already passed. The folded sequence compared below is
+    // the same one this walk stepped, so the answer cannot move. `want`
+    // over the ring's size keeps the old count-then-rewalk shape; every
+    // caller passes a fixed suffix of at most nine code points.
+    var ring: [64]usize = undefined;
     var have: usize = 0;
+    var i: usize = 0;
+    if (want <= ring.len) {
+        while (i < s.len) {
+            ring[have % ring.len] = i;
+            _ = nextFolded(s, &i);
+            have += 1;
+        }
+        if (have < want) return false;
+        var si = ring[(have - want) % ring.len];
+        var xi2: usize = 0;
+        while (xi2 < suffix.len) {
+            if (nextFolded(s, &si) != nextFolded(suffix, &xi2)) return false;
+        }
+        return si == s.len;
+    }
     while (i < s.len) {
         _ = nextFolded(s, &i);
         have += 1;
     }
     if (have < want) return false;
-    // The byte offset where the tail starts: `want` folded code points from
-    // the end, walked forward from the start.
     var tail: usize = 0;
     var seen: usize = 0;
     while (seen < have - want) : (seen += 1) {

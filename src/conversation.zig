@@ -159,14 +159,23 @@ fn elideToolResults(
         };
         if (text.len <= threshold) continue;
         if (isElisionMarker(text)) continue;
-        const marker = try arena.print(elision_marker, .{text.len});
         // A marker that is not shorter than the result it replaces saves
         // nothing, and the subtraction below wraps a usize rather than
         // undercounts when it is longer. The second pass asks for results down
         // to `min_marker_bytes`, which is the marker spelling its own size, so
         // a result that marker cannot shorten is left whole and counts as no
-        // saving.
-        if (marker.len >= text.len) continue;
+        // saving. Its length is the template's with the `{d}` placeholder
+        // (three bytes) taken for the decimal digits, so the no-saving case
+        // is decided by counting digits rather than by formatting a marker
+        // nobody keeps.
+        var digits: usize = 1;
+        var rest_len = text.len;
+        while (rest_len >= 10) {
+            rest_len /= 10;
+            digits += 1;
+        }
+        if (elision_marker.len - 3 + digits >= text.len) continue;
+        const marker = try arena.print(elision_marker, .{text.len});
         size += text.len - marker.len;
         content.* = .{ .string = marker };
     }
