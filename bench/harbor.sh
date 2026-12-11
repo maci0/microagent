@@ -459,11 +459,13 @@ for harness in $harnesses; do
 		# register the baseline level cannot emit. A missing binary is
 		# the adapter's to name with its build hint, so a path that does
 		# not run falls through to it rather than reading as a mode
-		# refusal. The register scan is x86_64-only (`objdump` absent, an
-		# unreadable binary, or another arch leaves the mode check to
-		# stand alone): naming a baseline `make musl` build refuses
-		# nothing, while a native build on this host is caught here
-		# rather than at the fault it would take on a baseline CPU.
+		# refusal. The register scan is x86_64-only, and on x86_64 a scan
+		# that cannot run decides nothing: `objdump` absent or failing
+		# over the uploaded binary refuses here like `bench/run.sh`, not
+		# warns while harbor runs, because a baseline `make musl` build
+		# is caught by the completed scan and a native one is caught
+		# here rather than credited to baseline. Another arch has no
+		# YMM/ZMM spelling to scan for, so the mode check stands alone.
 		host_arch=$(uname -m 2>/dev/null || echo x86_64)
 		case "$host_arch" in
 		amd64) host_arch=x86_64 ;;
@@ -472,6 +474,19 @@ for harness in $harnesses; do
 		microagent_binary=${MICROAGENT_BINARY:-"$root/integrations/harbor/microagent-$host_arch-linux-musl"}
 		if [ -x "$microagent_binary" ]; then
 			mode_line=$("$microagent_binary" --version 2>/dev/null || true)
+			# One line only, as overhead.sh/run.sh guard the same read:
+			# `*" (ReleaseSmall)"` over the whole capture matches a
+			# banner whose last line ends in the badge while its first
+			# line is garbled, so a multi-line capture read as shipped.
+			# `microagent --version` is one line (clispec_check pins
+			# its exact bytes), so anything carrying a newline is not
+			# that line.
+			case "$mode_line" in
+			*"
+"*)
+				mode_line="$mode_line "
+				;;
+			esac
 			case "$mode_line" in
 			*" (ReleaseSmall)")
 				;;
@@ -489,15 +504,58 @@ for harness in $harnesses; do
 			# (`not ReleaseSmall` stays out of it: the mode is right,
 			# the level is not, and the rebuild line names both).
 			if [ "$host_arch" = x86_64 ]; then
+				# A text script stand-in (the tests' microagent, named
+				# by MICROAGENT_BINARY) is not ELF/Mach-O objdump can
+				# read and never claimed a CPU level, so its failed
+				# scan stands alone as gauntlet.sh spells it; a real
+				# binary objdump was asked to read and failed on was
+				# never scanned. `objdump` absent refuses outright
+				# below: no scan ran at all, for any binary.
+				scan_is_binary=0
+				magic=$(head -c 4 "$microagent_binary" 2>/dev/null | od -An -tx1 2>/dev/null || true)
+				case "$magic" in
+				*'7f 45 4c 46' | *'cf fa ed fe'* | *'ce fa ed fe'* | *'ca fe ba be'* | *'be ba fe ca'*)
+					scan_is_binary=1
+					;;
+				esac
 				if ! command -v objdump >/dev/null 2>&1; then
-					printf '%s: no objdump on PATH, so the CPU level of %s decides nothing here; its ReleaseSmall badge alone does not name the level its trials are read at\n' "$0" "$microagent_binary" >&2
-				elif objdump -d "$microagent_binary" >/dev/null 2>&1; then
-					if objdump -d "$microagent_binary" 2>/dev/null | grep -q '%ymm\|%zmm'; then
-						printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with make musl or zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
-						exit 2
-					fi
+					printf '%s: no objdump on PATH, so the CPU level of %s was not checked and no shipped-level figure is recorded; install objdump or rebuild with make musl or zig build -Doptimize=ReleaseSmall -Dcpu=baseline\n' "$0" "$microagent_binary" >&2
+					exit 2
+				fi
+				# One pass, streamed through grep without `-q`: the
+				# status is kept beside the stream (a few bytes in
+				# $jobs_dir, removed on both exits) because a pipeline
+				# reports grep's status, so objdump's own failure
+				# would read beside a wide match as a refusal for a
+				# level never proven, or beside no match as a clean
+				# baseline scan that never ran. Grep without `-q`
+				# reads the whole stream, so a match early in a long
+				# disassembly cannot SIGPIPE objdump into a spurious
+				# failure; the recorded status decides first, so a
+				# `%ymm` printed before objdump failed reads
+				# unscanned, never proven wide. This also disassembles
+				# once: the check-then-scan spelling ran objdump
+				# twice over the same binary.
+				# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
+				# shellcheck disable=SC2312
+				scan_rc_file=$(mktemp "$jobs_dir/.harbor-objdump-rc-XXXXXX") || exit 2
+				if ( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$scan_rc_file" ) | grep '%ymm\|%zmm' >/dev/null 2>&1; then
+					scan_wide=1
 				else
-					printf '%s: objdump could not disassemble %s, so its CPU level decides nothing here; the YMM/ZMM scan neither passed nor refused it\n' "$0" "$microagent_binary" >&2
+					scan_wide=0
+				fi
+				scan_rc=$(cat "$scan_rc_file" 2>/dev/null || printf '1')
+				rm -f "$scan_rc_file"
+				if [ "$scan_rc" != 0 ] && [ "$scan_is_binary" -eq 0 ]; then
+					scan_rc=0
+					scan_wide=0
+				fi
+				if [ "$scan_rc" != 0 ]; then
+					printf '%s: objdump could not disassemble %s, so its CPU level was not checked and no shipped-level figure is recorded; rebuild with make musl or zig build -Doptimize=ReleaseSmall -Dcpu=baseline\n' "$0" "$microagent_binary" >&2
+					exit 2
+				elif [ "$scan_wide" -eq 1 ]; then
+					printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with make musl or zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
+					exit 2
 				fi
 			fi
 		fi
