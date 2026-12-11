@@ -126,6 +126,8 @@ bad=0
 # the unchanged tree, and the case would report a refusal it did not cause.
 ruff_pin_seen="$(sed -n 's/^ruff==\([^ ]*\).*/\1/p' "$linter_lock")"
 test -n "$ruff_pin_seen" || { echo "no ruff pin in $linter_lock, so there is nothing to perturb" >&2; exit 1; }
+yamllint_pin_seen="$(sed -n 's/^yamllint==\([^ ]*\).*/\1/p' "$linter_lock")"
+test -n "$yamllint_pin_seen" || { echo "no yamllint pin in $linter_lock, so there is nothing to perturb" >&2; exit 1; }
 
 # The starting state, asked before anything is perturbed: a check that refuses
 # every tree including the correct one is not a check.
@@ -240,12 +242,49 @@ drop_shellcheck_version() {
 }
 drop_shellcheck_version
 
+# The installed ruff and yamllint themselves, against the Makefile pins the
+# script is handed, for the reason the shellcheck case above gives: a
+# contributor running a different ruff or yamllint locally gated with a checker
+# CI never runs and nothing said so. Fakes on PATH answering foreign versions
+# are what have to be refused here.
+drop_ruff_version() {
+  printf '%s\n' '#!/bin/sh' 'printf "ruff 0.0.1\n"' > "$work/ruff"
+  chmod +x "$work/ruff"
+  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
+    echo "installed ruff version: accepted, as it should not be" >&2
+    bad=1
+  else
+    grep -q "ruff 0.0.1, the gate runs" "$work/out" || { cat "$work/out" >&2; bad=1; }
+    echo "the installed ruff version: refused, as it should"
+  fi
+  rm -f "$work/ruff"
+}
+drop_ruff_version
+drop_yamllint_version() {
+  printf '%s\n' '#!/bin/sh' 'printf "yamllint 0.0.1\n"' > "$work/yamllint"
+  chmod +x "$work/yamllint"
+  if PATH="$work:$PATH" ZIG_VERSION="$ZIG_VERSION" SHELLCHECK_VERSION="$SHELLCHECK_VERSION" RUFF_VERSION="$RUFF_VERSION" YAMLLINT_VERSION="$YAMLLINT_VERSION" sh scripts/lint-versions.sh "$manifest" > "$work/out" 2>&1; then
+    echo "installed yamllint version: accepted, as it should not be" >&2
+    bad=1
+  else
+    grep -q "yamllint 0.0.1, the gate runs" "$work/out" || { cat "$work/out" >&2; bad=1; }
+    echo "the installed yamllint version: refused, as it should"
+  fi
+  rm -f "$work/yamllint"
+}
+drop_yamllint_version
+
 # The version pins, the other thing the script refuses. RUFF_VERSION names the
 # version the gate runs and the four places that have to agree with it are the
 # Makefile, lint-requirements.in, lint-requirements.txt and ruff.toml, so the file
 # the script reads the compiled pin back out of is what moves here.
 drop_ruff_pin() { edit_in_place "$linter_lock" "s/^ruff==$ruff_pin_seen/ruff==0.0.1/"; }
 expect "the ruff pin in lint-requirements.txt" "$linter_lock" drop_ruff_pin
+# The yamllint pin beside it, moved on its own: perturbing only the ruff pin
+# leaves a gate that stopped comparing the yamllint pin (or read the wrong file
+# back) green on a yamllint drift, and nothing else in the tree says so.
+drop_yamllint_pin() { edit_in_place "$linter_lock" "s/^yamllint==$yamllint_pin_seen/yamllint==0.0.1/"; }
+expect "the yamllint pin in lint-requirements.txt" "$linter_lock" drop_yamllint_pin
 
 # The uv setup-linters installs the hashed linters with, the one pin in that
 # action an install can move on its own: a `version:` naming a literal, or none

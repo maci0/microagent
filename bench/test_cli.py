@@ -276,6 +276,11 @@ MEASURED_OUTCOME = re.compile(r"^(  (?:ok|FAILED|not run) \S+ in )\d+(ms)$", re.
 # The terminal run summary elapsed ms, for the same reason: a wall-clock
 # reading on stderr, not a decision the run made.
 MEASURED_SUMMARY = re.compile(r"^(microagent: run \S+ in )\d+(ms)", re.MULTILINE)
+# The elapsed time on an ACP prompt line, finished or failed, for the same
+# reason. The session id beside it is kept: it is a decision the run made (the
+# client's own bytes, spelled back), not a clock reading, and masking it would
+# let two runs naming different sessions diff clean.
+MEASURED_ACP_PROMPT = re.compile(r"(prompt (?:finished in|failed after) )\d+(ms)")
 # The two fields of a session record that come off a clock: the stamp the record
 # carries and the model time beside it. Every other byte of the line is what the
 # run did, and a replay has to reproduce it.
@@ -285,13 +290,17 @@ MEASURED_RECORD = re.compile(r'"(ts|elapsed_ms)":\d+')
 def without_measurements(text: str) -> str:
     """`text` with the readings a run takes off a clock held to a placeholder.
 
-    Three kinds, and only three: the duration on a tool's outcome line, the
-    elapsed time on the terminal run summary line, and the stamp and model time
-    of a session record. All are how long something took, which no run reproduces
+    Four kinds, and only four: the duration on a tool's outcome line, the
+    elapsed time on the terminal run summary line, the elapsed time on an ACP
+    prompt line, and the stamp and model time of a session record. All are how
+    long something took, which no run reproduces
     twice; everything around them is a decision the run made and has to come
     back as the same bytes.
     """
-    return MEASURED_RECORD.sub(r'"\1":N', MEASURED_OUTCOME.sub(r"\1N\2", MEASURED_SUMMARY.sub(r"\1N\2", text)))
+    return MEASURED_RECORD.sub(
+        r'"\1":N',
+        MEASURED_ACP_PROMPT.sub(r"\1N\2", MEASURED_OUTCOME.sub(r"\1N\2", MEASURED_SUMMARY.sub(r"\1N\2", text))),
+    )
 
 
 def invoke(
@@ -301,6 +310,7 @@ def invoke(
     Provider.bodies.clear()
     Provider.paths.clear()
     Provider.post_headers.clear()
+    Provider.get_headers.clear()
     # A wholly synthetic environment keeps user credentials and settings out.
     env = {
         "PATH": os.environ.get("PATH", ""),

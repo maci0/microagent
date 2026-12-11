@@ -1,4 +1,5 @@
 #!/bin/sh
+set -e
 # The test file lives beside the code under repair, so a weakened or deleted
 # test would pass a broken duration.py. Carry the pristine test here and
 # refuse any other: the verdict must come from the cases setup.sh wrote.
