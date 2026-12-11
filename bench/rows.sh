@@ -181,31 +181,50 @@ with open(path, "a+b") as handle:
                 os.ftruncate(handle.fileno(), cut)
                 handle.flush()
                 os.fsync(handle.fileno())
-    # The needle spellings and whether the gate applies at all depend
+    # The value spellings and whether the gate applies at all depend
     # only on `run`, never on the line, so they are built once here instead
     # of on every line of a long results file. The spellings are the
-    # value dumps variants (raw, ascii-escaped, unescaped) at each JSON
-    # whitespace spelling a writer can put around the
-    # separator -- none, one space, a tab -- and a hand-spaced row
-    # (spaces before the key, spaces after the colon) is parsed rather
-    # than gated past, so a line is skipped only when it demonstrably is
-    # not this run by any of them. Quotes are chr(34) because no
-    # apostrophe may appear in this program (see the lock above).
-    run_gate = None
+    # value dumps variants (raw, ascii-escaped, unescaped): a writer can
+    # put any JSON whitespace around the separator, so the gate below
+    # finds the run key and skips whitespace itself rather than matching
+    # a finite list of spacings, where a hand-spaced row (several spaces
+    # before the colon, say) gated past the comparison and its repeat
+    # was appended beside it as a second sample of one measurement.
+    # Quotes are chr(34) because no apostrophe may appear in this program
+    # (see the lock above).
+    run_forms = None
     if isinstance(run, str):
-        # The spellings as a set, built once: for a run of plain ASCII the
-        # raw, ensure_ascii and ensure_ascii=False forms are the same
-        # string spelled three times, and every line of a long results
-        # file paid repeated substring scans for identical needles.
-        # Dedupe by equality keeps every distinct spelling a writer can
-        # emit, which is the whole gate.
         quote = chr(34)
-        run_gate = tuple(dict.fromkeys(
-            quote + "run" + quote + before + ":" + after + dumped
-            for dumped in (quote + run + quote, json.dumps(run, ensure_ascii=False), json.dumps(run))
-            for before in ("", " ")
-            for after in ("", " ", "  ", chr(9))
-        ))
+        run_forms = tuple(dict.fromkeys((
+            quote + run + quote,
+            json.dumps(run, ensure_ascii=False),
+            json.dumps(run),
+        )))
+
+    def carries_run(line):
+        # Whether the text spells this run as the value of a run key, at
+        # any spacing the separator allows. Every occurrence of the key
+        # is tried, so the word inside another field value costs a parse
+        # below rather than hiding the row after it. A false answer skips
+        # the parse; a true one only sends the line to the comparison,
+        # which decides on the parsed row.
+        quote = chr(34)
+        key_at = quote + "run" + quote
+        start = 0
+        while True:
+            at = line.find(key_at, start)
+            if at == -1:
+                return False
+            pos = at + len(key_at)
+            while pos < len(line) and line[pos] in " \t\r":
+                pos += 1
+            if pos < len(line) and line[pos] == ":":
+                pos += 1
+                while pos < len(line) and line[pos] in " \t\r":
+                    pos += 1
+                if any(line.startswith(form, pos) for form in run_forms):
+                    return True
+            start = at + len(key_at)
     handle.seek(0)
     for raw_line in handle:
         if not raw_line.strip():
@@ -213,16 +232,10 @@ with open(path, "a+b") as handle:
         line = raw_line.decode("utf-8", errors="replace")
         # A line from another run cannot be this run row, so most lines of a
         # long results file are never this row and never parsed. The gate
-        # reads the run off the raw text before any parse, against the
-        # spellings built once above: a line carrying none of them is
-        # another run, and a line carrying one is parsed and compared
-        # below. A line spelling its run with spacing no spelling covers
-        # (several spaces before the key, say) reads as another run here
-        # and the comparison below never sees it, so the repeat is
-        # appended beside it: the gate trades that miss for not parsing
-        # every line of a long file, and the spellings cover every
-        # writer this tree has.
-        if run_gate and all(s not in line for s in run_gate):
+        # reads the run off the raw text before any parse: a line that does
+        # not spell this run as a run value, at any separator spacing, is
+        # another run, and a line that does is parsed and compared below.
+        if run_forms is not None and not carries_run(line):
             continue
         try:
             row_ = json.loads(line)

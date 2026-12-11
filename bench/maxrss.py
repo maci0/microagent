@@ -382,8 +382,13 @@ def _trace_tree(root: int, argv0: str, state: _TraceState) -> tuple[int, dict[in
             break
         if root_exit is not None and not live:
             break
+        # The deadline is checked on every pass, not only a quiet one: a
+        # descendant left running that keeps producing stops (a busy loop
+        # stopped and continued by this tracer) is progress on every pass,
+        # and gating the refusal on a pass with none let such a descendant
+        # hold the measurement past the bound the refusal exists to keep.
+        _refuse_unfinished(argv0, root_exit, live, deadline)
         if not progressed:
-            _refuse_unfinished(argv0, root_exit, live, deadline)
             time.sleep(0.001)
     if root_exit is None:
         raise RuntimeError(f"{argv0} did not reach its exec stop; tracing or exec failed")

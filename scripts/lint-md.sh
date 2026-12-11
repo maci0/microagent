@@ -75,7 +75,12 @@ awk '
     is_fence = 0
     if (substr(stripped, 1, 3) == "```" || substr(stripped, 1, 3) == "~~~") {
       if (infence) {
-        if (substr(stripped, 1, 1) == fence_char && fence_run(stripped) >= fence_n) { infence = 0; is_fence = 1 }
+        # Only a run of the fence character alone closes: a closing fence
+        # carries no info string in CommonMark, so a ```rust line inside the
+        # block is content. Closing on it read the rest of the block as
+        # prose and the real closing line as a new opening, so everything
+        # after it went unchecked inside a fence the gate thought was open.
+        if (substr(stripped, 1, 1) == fence_char && fence_run(stripped) == length(stripped) && fence_run(stripped) >= fence_n) { infence = 0; is_fence = 1 }
       } else {
         fence_char = substr(stripped, 1, 1); fence_n = fence_run(stripped); infence = 1; is_fence = 1
       }
