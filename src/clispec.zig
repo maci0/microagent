@@ -496,7 +496,16 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
     var in_flight: std.atomic.Value(u32) = .init(0);
     var max_in_flight: std.atomic.Value(u32) = .init(0);
     const Calls = struct {
-        fn enter(active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
+        // Record this job in flight, then hold it until a second job is
+        // also in flight (or a short bound passes). Recording and exiting
+        // at once measures only whether two spawns happened to overlap:
+        // the gate opens before any worker starts, so the first job can
+        // finish its whole body before the second worker is even spawned,
+        // and the test skips on every multi-CPU host instead of proving
+        // the threaded bytes. Holding here makes the overlap the spawn
+        // order cannot: on a one-worker pool the bound expires, the
+        // high-water mark stays 1, and the caller skips as before.
+        fn enter(io_: std.Io, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
             const now = active.fetchAdd(1, .acq_rel) + 1;
             var seen = high.load(.acquire);
             while (now > seen) {
@@ -506,16 +515,21 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
                 }
                 break;
             }
+            var waited_ns: i64 = 0;
+            while (active.load(.acquire) < 2 and waited_ns < 250 * std.time.ns_per_ms) {
+                io_.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch return;
+                waited_ns += std.time.ns_per_ms;
+            }
         }
         fn setup(io_: std.Io, gate_: *std.Io.Event, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32), allocator: std.mem.Allocator, changed: bool, path: []const u8, out: *?[]u8) void {
             gate_.wait(io_) catch return;
-            enter(active, high);
+            enter(io_, active, high);
             out.* = setupJson(allocator, changed, path, true) catch null;
             _ = active.fetchSub(1, .acq_rel);
         }
         fn status(io_: std.Io, gate_: *std.Io.Event, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32), allocator: std.mem.Allocator, held: UpdateStatus, out: *?[]u8) void {
             gate_.wait(io_) catch return;
-            enter(active, high);
+            enter(io_, active, high);
             out.* = updateStatusJson(allocator, held, true) catch null;
             _ = active.fetchSub(1, .acq_rel);
         }
