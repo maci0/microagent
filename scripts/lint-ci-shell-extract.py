@@ -30,6 +30,18 @@ except ImportError:
         "with '--require-hashes' into a venv on PATH (see CONTRIBUTING.md)"
     )
 
+# Prefer libyaml when the installed PyYAML was built with it: composing the
+# four workflow files dominates this script's runtime in the pure-Python
+# parser (~8 ms/file vs ~0.4 ms/file measured; the substitute scan over the
+# extracted bodies is under 1 ms/file). The node tree this script reads --
+# mapping/sequence/scalar shape, `value`, `style` for block scalars, and
+# `start_mark.line` -- is identical under CSafeLoader except plain scalars
+# report style '' where BaseLoader reports None; `extract` normalizes that
+# one spelling so the manifest lines cannot depend on which parser ran.
+# A PyYAML built without libyaml has no CSafeLoader attribute and keeps the
+# pure loader, so the check still runs everywhere the pinned requirements do.
+YAML_LOADER = getattr(yaml, "CSafeLoader", None) or yaml.BaseLoader
+
 # A `${{ ... }}` expression is not shell, and shellcheck reads it as a syntax
 # error whatever it says. It is replaced rather than left, because the point of
 # the extraction is to check the shell around it, and the replacement keeps one
@@ -419,7 +431,7 @@ def extract(directory: Path, prelude: str, head: int, filenames: list[str]) -> N
     with (directory / "manifest").open("w", encoding="utf-8") as manifest:
         for index, filename in enumerate(filenames, 1):
             try:
-                root = fields(yaml.compose(Path(filename).read_text(encoding="utf-8"), Loader=yaml.BaseLoader))
+                root = fields(yaml.compose(Path(filename).read_text(encoding="utf-8"), Loader=YAML_LOADER))
             except (OSError, UnicodeError, yaml.YAMLError) as error:
                 sys.exit(f"{filename}: {error}")
             refuse_bad_shapes(filename, root)
@@ -441,10 +453,12 @@ def extract(directory: Path, prelude: str, head: int, filenames: list[str]) -> N
                     (directory / f"{name}.sh").write_text(
                         f"# shellcheck shell=bash\n{prelude}\n{value}\n", encoding="utf-8"
                     )
-                    base = body.start_mark.line + (2 if body.style in ("|", ">") else 1)
+                    # '' (libyaml plain) and None (pure plain) are one style.
+                    style = body.style or None
+                    base = body.start_mark.line + (2 if style in ("|", ">") else 1)
                     # ponytail: folded/quoted scalars map to their start line;
                     # per-character source maps only if precise multiline locations are needed.
-                    anchor = 0 if body.style == "|" else base
+                    anchor = 0 if style == "|" else base
                     manifest.write(f"{name}\t{filename}\t{base - head}\t{anchor}\n")
 
 

@@ -559,6 +559,12 @@ fn codepointCount(s: []const u8) usize {
 /// The rows are fixed-size buffers on the stack: `b_len` is under 255, so
 /// they fit. No allocator is reached, so a misspelling cannot pay a page
 /// mapping per candidate.
+/// Whether every byte is ASCII, so codepoints and bytes are one walk.
+fn allAscii(bytes: []const u8) bool {
+    for (bytes) |c| if (!std.ascii.isAscii(c)) return false;
+    return true;
+}
+
 fn editDistance(a: []const u8, a_len: usize, b: []const u8, b_len: usize) ?usize {
     if (a_len >= std.math.maxInt(u8)) return null;
     if (b_len >= std.math.maxInt(u8)) return null;
@@ -567,6 +573,25 @@ fn editDistance(a: []const u8, a_len: usize, b: []const u8, b_len: usize) ?usize
     var prev_row = prev[0 .. b_len + 1];
     var cur_row = cur[0 .. b_len + 1];
     for (0..b_len + 1) |j| prev_row[j] = @intCast(j);
+    // Fast path, taken by every flag name this is called with (all ASCII):
+    // when both inputs are ASCII every codepoint is the byte itself, so the
+    // inner loop compares `a[i] == b[j]` directly and the cut of `b` below
+    // -- a 255-entry decode table built and then walked per row -- is never
+    // built at all. Same distances: one-byte codepoints, one-byte cells.
+    // `a_len`/`b_len` are the codepoint counts nearestFlag computed; on
+    // ASCII they are the byte lengths, so slicing to them is exact.
+    if (allAscii(a[0..a_len]) and allAscii(b[0..b_len])) {
+        var i: usize = 0;
+        while (i < a_len) : (i += 1) {
+            cur_row[0] = @intCast(i + 1);
+            for (0..b_len) |j| {
+                const cost: u8 = if (a[i] == b[j]) 0 else 1;
+                cur_row[j + 1] = @min(@min(cur_row[j] + 1, prev_row[j + 1] + 1), prev_row[j] + cost);
+            }
+            std.mem.swap([]u8, &prev_row, &cur_row);
+        }
+        return prev_row[b_len];
+    }
     // The codepoints of `b` are cut once, here, rather than re-decoded on
     // every row of `a`: the row loop walked `b` from the front for each
     // codepoint of `a`, paying a `utf8SequenceLen` decode per cell for a
