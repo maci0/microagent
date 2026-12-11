@@ -631,7 +631,7 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
             # this check decided nothing on this host, so a reader does not
             # take the green run for a terminal that was exercised.
             print(
-                f"no pseudo-terminal on this host ({err}): the setup terminal check is skipped (decides nothing here)",
+                f"skipped: no pseudo-terminal on this host ({err}), so the setup terminal check ran nothing here",
                 file=sys.stderr,
             )
             TERMINAL_SKIPPED.append(True)
@@ -2255,6 +2255,7 @@ if __name__ == "__main__":
     assert_checks_wired(_wired_ran)
     if TERMINAL_SKIPPED:
         print(
+            "skipped: 1 (no pseudo-terminal on this host, so the setup terminal check ran nothing here)\n"
             "CLI checks passed except the setup terminal check, skipped for lack of a "
             "pseudo-terminal on this host (decides nothing there): REPL, ceilings, usage, "
             "sessions, tool outcomes, input, deadlines, exit statuses and citations"

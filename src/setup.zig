@@ -420,10 +420,18 @@ fn runWithBlankAnswers(io: std.Io, arena: std.mem.Allocator, saved_cwd: []const 
     }
     const linux = std.os.linux;
     var pipe_fds: [2]linux.fd_t = undefined;
-    if (linux.errno(linux.pipe(&pipe_fds)) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(linux.pipe(&pipe_fds)) != .SUCCESS) {
+        // Named, like every other skip here: run-test.sh counts a leading
+        // `skipped: ` line, and a bare SkipZigTest passes in silence.
+        std.debug.print("\nskipped: pipe would not open here, so the wizard's answers are not fed by pipe in this test\n", .{});
+        return error.SkipZigTest;
+    }
     defer _ = linux.close(pipe_fds[0]);
     const saved_stdin = linux.dup(0);
-    if (linux.errno(saved_stdin) != .SUCCESS) return error.SkipZigTest;
+    if (linux.errno(saved_stdin) != .SUCCESS) {
+        std.debug.print("\nskipped: stdin could not be duplicated here, so the wizard's answers are not fed by pipe in this test\n", .{});
+        return error.SkipZigTest;
+    }
     defer {
         _ = linux.dup2(@as(i32, @intCast(saved_stdin)), 0);
         _ = linux.close(@as(linux.fd_t, @intCast(saved_stdin)));
