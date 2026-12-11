@@ -214,24 +214,27 @@ fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, s
             net.note(io, arena, "microagent: a session log path under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             return null;
         };
-        var file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode }) catch |err| switch (err) {
+        const file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode, .lock = .exclusive }) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => |e| {
                 net.note(io, arena, "microagent: a session log under {s} could not be created ({s}); this run records no usage\n", .{ shown, @errorName(e) });
                 return null;
             },
         };
-        // Hold an exclusive flock on the live log for as long as it is open, so
-        // a concurrent pruner can tell a run still writing from a finished log:
-        // without it a pruner whose window reaches this name (a clamped clock
-        // reuses stamps, so a later run can hold a name an earlier run wrote)
-        // unlinks the name under the writer, whose later records land in an
-        // unlinked inode no monitor can read, and the freed name is then
-        // reused by a third log beside the first's lost tail. The file was
-        // just created exclusively, so no other holder can exist and this
-        // never waits. A lock the platform or filesystem refuses costs the
-        // log nothing: it is still written, merely unguarded against a prune.
-        _ = file.tryLock(io, .exclusive) catch {};
+        // The create above holds an exclusive flock from open, so a concurrent
+        // pruner can tell a run still writing from a finished log: without it a
+        // pruner whose window reaches this name (a clamped clock reuses stamps,
+        // so a later run can hold a name an earlier run wrote) unlinks the name
+        // under the writer, whose later records land in an unlinked inode no
+        // monitor can read, and the freed name is then reused by a third log
+        // beside the first's lost tail. Locking at open rather than in a
+        // separate `tryLock` after it closes the window between the name
+        // appearing and the lock landing, in which a pruner could take its
+        // own lock on the still-unlocked inode and unlink the name under
+        // this writer before the writer's lock attempt. The file was just
+        // created exclusively, so no other holder can exist and this never
+        // waits. A filesystem that refuses the lock at open still creates
+        // the log above, merely unguarded against a prune.
         return file;
     }
     net.note(io, arena, "microagent: {d} session log names under {s} were already taken; this run records no usage\n", .{ session_name_attempts, shown });
@@ -797,6 +800,11 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
             if (first_err == null) first_err = err;
             continue;
         };
+        // Closed at the end of this candidate, not the end of the pass: a
+        // `defer` here would hold every candidate's fd (and, once locked,
+        // its flock) until the prune returned, doubling fds against the
+        // quota on a large pass and keeping each deleted name's inode
+        // locked past its unlink.
         defer candidate.close(io);
         const acquired = candidate.tryLock(io, .exclusive) catch |err| {
             failed += 1;
@@ -804,6 +812,24 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
             continue;
         };
         if (!acquired) continue;
+        // The name may have been unlinked and re-created between the walk
+        // and this open: locking the inode now at `f.path` and deleting
+        // the name would then unlink a different, possibly live, log.
+        // Compare the locked inode against the name's current inode and
+        // skip when they differ, so the delete lands only on the file
+        // this pass locked. A name that vanished is a failed delete, not
+        // a skipped live log.
+        const locked_stat = candidate.stat(io) catch |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        const path_stat = dir.statFile(io, f.path, .{}) catch |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        if (locked_stat.inode != path_stat.inode) continue;
         dir.deleteFile(io, f.path) catch |err| {
             failed += 1;
             if (first_err == null) first_err = err;

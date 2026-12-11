@@ -231,21 +231,29 @@ new_job() {
 	# UTC (`date -u`), not host-local time: a job name for the same instant is
 	# the same in every TZ, and a DST fall-back repeating a local hour cannot
 	# make a second run reuse a name the collision check then had to repair.
+	#
+	# The name is claimed by creating its directory, not by scanning for its
+	# absence: `[ -e "$jobs_dir/$base" ]` only names a free slot at the
+	# instant it runs, and two runs starting in the same second (a rerun
+	# from a second shell, a pid namespace that repeats pids) or a hostile
+	# pre-created tree can both pass that scan for one name, after which
+	# harbor writes both runs' trials into the one job directory and the
+	# summary is a mean nobody can explain. `mkdir` without `-p` is the
+	# claim: it succeeds for exactly one caller per name, and a name it
+	# refuses is already held, so the next suffix is tried. A hundred
+	# refusals means the names are being held by something that is not
+	# going away, and a colliding name printed anyway would share the
+	# directory this exists to keep separate, so it is refused instead.
 	base="$1-$(date -u +%H%M%S)-$$"
 	n=0
-	while [ -e "$jobs_dir/$base" ] && [ "$n" -lt 100 ]; do
+	while ! mkdir "$jobs_dir/$base" 2>/dev/null; do
 		n=$((n + 1))
+		if [ "$n" -ge 100 ]; then
+			echo "bench/harbor.sh: no free job name for '$1' under $jobs_dir" >&2
+			return 1
+		fi
 		base="$1-$(date -u +%H%M%S)-$$-$n"
 	done
-	# A hundred collisions means the names above are being held by something
-	# that is not going away (a pre-created tree, a pid namespace that
-	# repeats), and printing the colliding name anyway would share the
-	# directory the comment above exists to keep separate. Refused, so the
-	# caller stops instead of running into a job it cannot tell apart.
-	if [ -e "$jobs_dir/$base" ]; then
-		echo "bench/harbor.sh: no free job name for '$1' under $jobs_dir" >&2
-		return 1
-	fi
 	printf '%s' "$base"
 }
 

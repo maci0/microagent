@@ -119,6 +119,10 @@ def hammer(port: int, requests: int) -> dict[int, int]:
         except BaseException as error:  # noqa: BLE001 - recorded, then judged in `hammer`
             with counts_lock:
                 escaped.append(repr(error))
+                # `one` escaped before `record`, so without this the thread
+                # is nowhere in the counts: `escaped` alone already fails
+                # the check, and the count stays honest too.
+                counts[-2] = counts.get(-2, 0) + 1
 
     threads = [threading.Thread(target=guarded, args=(req,)) for req in requests_list]
     run_threads(threads, start)
