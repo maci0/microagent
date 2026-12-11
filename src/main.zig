@@ -5110,11 +5110,14 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
         }
     }
     // OpenAI prompt cache routing key and 24h retention for models that honor them.
+    // `sendsOpenAiCache`/`sendsOpenAiRetention` both walk `opts.model` by
+    // segment; the outer test already establishes the cache half, so the
+    // retention half is the raw flags plus its own walk, once.
     if (sendsOpenAiCache(opts)) {
         const key = if (opts.prompt_cache_key.len != 0) opts.prompt_cache_key else try derivePromptCacheKey(arena, opts.model, "");
         try w.writeAll(",\"prompt_cache_key\":");
         try chat_mod.writeJsonString(w, key);
-        if (sendsOpenAiRetention(opts)) {
+        if (opts.prompt_cache == .@"1h" and !opts.openai_retention_off and supports24hRetention(opts.model)) {
             try w.writeAll(",\"prompt_cache_retention\":\"24h\"");
         }
     }
@@ -5450,11 +5453,15 @@ fn shedOptional(opts: Options) ?Shed {
         next.cache_markers = .none;
         return .{ .opts = next, .fields = "the system message's cache marker" };
     }
-    if (sendsOpenAiRetention(opts)) {
+    // One `sendsOpenAiCache` walk serves both branches below: retention is
+    // that walk plus its flags, spelled out so the model is not tokenized
+    // twice to decide which field a 400 sheds first.
+    const openai_cache = sendsOpenAiCache(opts);
+    if (openai_cache and opts.prompt_cache == .@"1h" and !opts.openai_retention_off and supports24hRetention(opts.model)) {
         next.openai_retention_off = true;
         return .{ .opts = next, .fields = "the prompt cache retention" };
     }
-    if (sendsOpenAiCache(opts)) {
+    if (openai_cache) {
         next.openai_cache_off = true;
         return .{ .opts = next, .fields = "the prompt cache key" };
     }
