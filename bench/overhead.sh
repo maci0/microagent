@@ -51,6 +51,15 @@ trap 'stop_child TERM; exit 143' TERM
 printf '%-14s %10s %10s %10s %10s\n' agent startup_ms peak_kb wall_s tokens
 printf '%s\n' "---------------------------------------------------------"
 
+# The host architecture is a fact of the machine, probed once here rather
+# than per measured agent below: `uname -m` is a fork+exec per agent for a
+# value that cannot change mid-run.
+host_arch=$(uname -m 2>/dev/null || echo x86_64)
+case "$host_arch" in
+amd64) host_arch=x86_64 ;;
+arm64) host_arch=aarch64 ;;
+esac
+
 for agent in $agents; do
 	if ! command -v "$agent" >/dev/null 2>&1; then
 		printf '%s: %s is not on PATH, skipping it\n' "$0" "$agent" >&2
@@ -139,11 +148,8 @@ for agent in $agents; do
 		# objdump or grep absent or another arch leaves the badge check
 		# alone, as harbor's scan does, because no scan was attempted
 		# on such a machine.
-		host_arch=$(uname -m 2>/dev/null || echo x86_64)
-		case "$host_arch" in
-		amd64) host_arch=x86_64 ;;
-		arm64) host_arch=aarch64 ;;
-		esac
+		# objdump or grep absent leaves the badge check alone, as harbor's
+		# scan does, because no scan was attempted on such a machine.
 		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1 && command -v grep >/dev/null 2>&1; then
 			microagent_binary=$(command -v "$agent" 2>/dev/null || echo "$agent")
 			# Streamed through grep rather than written to $work/disasm

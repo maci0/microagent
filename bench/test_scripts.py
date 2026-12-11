@@ -19,6 +19,52 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
+def last_json_line(path: Path) -> dict[str, object]:
+    # Streamed backwards in blocks: the results files are append-only and grow
+    # without bound over a bench campaign, so reading the whole file (and
+    # splitting it into a list of every line) to take its last line costs
+    # O(total bytes) per read. Backward blocks find the last line in
+    # O(last-line) whenever the final block already holds two newlines.
+    block = 65536
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, 2)
+            end = handle.tell()
+            buf = b""
+            while end > 0:
+                take = min(block, end)
+                end -= take
+                handle.seek(end)
+                buf = handle.read(take) + buf
+                # A trailing newline makes lines[-1] empty and lines[-2] the
+                # last line; once buf holds a newline pair the last line is
+                # complete unless end == 0 (buf is the whole file).
+                if buf.count(b"\n") >= 2 or end == 0:
+                    lines = buf.split(b"\n")
+                    last = lines[-2] if lines[-1] == b"" and len(lines) > 1 else lines[-1]
+                    return json.loads(last.decode("utf-8")) if last.strip() else {}
+            return {}
+    except FileNotFoundError:
+        return {}
+
+
+def count_lines(path: Path) -> int:
+    # O(1)-memory line count for the 10ms polls below: splitlines() would
+    # materialize a list of every line per trip just to count them. The
+    # trailing chunk settles whether a final line lacks its newline, which
+    # splitlines counts and a bare newline count would miss.
+    try:
+        seen = 0
+        tail = b""
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                seen += chunk.count(b"\n")
+                tail = chunk
+        return seen + (1 if tail and not tail.endswith(b"\n") else 0)
+    except FileNotFoundError:
+        return 0
+
+
 def expect(condition: object, detail: object) -> None:
     if not condition:
         raise AssertionError(detail)
@@ -747,7 +793,7 @@ def check_gauntlet_verify_failed(directory: Path, env: dict[str, str]) -> None:
     verify_env = dict(env, GAUNTLET_WORK=str(directory / "verify-work"), GAUNTLET_VERIFY="false")
     result = run(bench / "gauntlet.sh", "verify-agent", env=verify_env)
     expect(result.returncode == 1 and "FAILED" in result.stdout, result)
-    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    row = last_json_line(bench / "gauntlet-results.jsonl")
     expect(row["verify"] == "FAILED", row)
     ok_env = dict(
         env, GAUNTLET_WORK=str(directory / "verify-work-ok"), GAUNTLET_VERIFY="true", GAUNTLET_RUN_ID="verify-ok-run"
@@ -946,7 +992,7 @@ def check_gauntlet_no_clock(directory: Path, env: dict[str, str]) -> None:
     clock_env = dict(env, GAUNTLET_WORK=str(directory / "no-clock-work"))
     result = run(bench / "gauntlet.sh", "verify-agent", env=clock_env)
     expect(result.returncode == 1 and "no-clock" in result.stdout, result)
-    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    row = last_json_line(bench / "gauntlet-results.jsonl")
     expect(row["wall_s"] is None and row["passed"] is None, row)
     (commands / "perl").unlink()
 
@@ -978,7 +1024,7 @@ def check_gauntlet_incomplete(directory: Path, env: dict[str, str]) -> None:
     executable(commands / "gauntlet", "print('no summary here')\n")
     result = run(bench / "gauntlet.sh", "verify-agent", env=base_env)
     expect(result.returncode == 1 and "did not report a complete" in result.stderr, result)
-    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    row = last_json_line(bench / "gauntlet-results.jsonl")
     expect(row["passed"] is None and row["failed"] is None, row)
 
     executable(
@@ -987,7 +1033,7 @@ def check_gauntlet_incomplete(directory: Path, env: dict[str, str]) -> None:
     )
     result = run(bench / "gauntlet.sh", "verify-agent", env=dict(base_env, GAUNTLET_RUN_ID="incomplete-rc-run"))
     expect(result.returncode == 1 and "did not report a complete" in result.stderr, result)
-    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    row = last_json_line(bench / "gauntlet-results.jsonl")
     expect(row["rc"] == 7 and row["passed"] == 1, row)
 
     # A backwards clock pair: start reads 5s, end reads 0, so wall_s is null
@@ -1005,7 +1051,7 @@ def check_gauntlet_incomplete(directory: Path, env: dict[str, str]) -> None:
     executable(commands / "gauntlet", "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 1')\n")
     result = run(bench / "gauntlet.sh", "verify-agent", env=dict(base_env, GAUNTLET_RUN_ID="incomplete-clock-run"))
     expect(result.returncode == 1, result)
-    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    row = last_json_line(bench / "gauntlet-results.jsonl")
     expect(row["wall_s"] is None and row["passed"] == 1, row)
     (commands / "perl").unlink()
     counter.unlink(missing_ok=True)
@@ -2388,7 +2434,7 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
             variant_env = dict(env, BENCH_RUN_ID=variant, GAUNTLET_RUN_ID=variant)
             result = run(bench / name, agent, env=variant_env, GIT_FAIL=fail)
             expect(result.returncode == 0, result)
-            row = json.loads((bench / results).read_text().splitlines()[-1])
+            row = last_json_line(bench / results)
             expect(row["run"] == variant and row["agent"] == agent, row)
             if fail:
                 expect(row.get("lines") == "n/a" if name == "run.sh" else row["changed_files"] is None, row)
@@ -2747,19 +2793,15 @@ def check_parallel(fixture: Path, env: dict[str, str]) -> None:
                     )
                 )
                 deadline = time.monotonic() + 15
-                # One read per poll, not exists()+read()+len(splitlines) per
-                # trip: the loop wakes every 10ms for up to 15s, and each
-                # trip re-read and re-split the whole calls file to count
-                # its lines. A missing file reads as no lines yet.
+                # Count lines in O(1) memory per poll (count_lines), not
+                # len(read_text().splitlines()): the loop wakes every 10ms
+                # for up to 15s, and splitlines materialized a list of every
+                # line per trip just to count them. A missing file reads as
+                # no lines yet, with no exists() stat before the open paying
+                # a second syscall per trip.
                 seen = 0
                 while time.monotonic() < deadline:
-                    # The read itself names a missing file: an exists() stat
-                    # before it paid a second syscall per 10ms trip to learn
-                    # what the failed open already says.
-                    try:
-                        seen = len(calls.read_text().splitlines())
-                    except FileNotFoundError:
-                        seen = 0
+                    seen = count_lines(calls)
                     if seen >= count or processes[-1].poll() is not None:
                         break
                     time.sleep(0.01)
