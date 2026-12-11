@@ -91,24 +91,19 @@ def _word_stream(count: int) -> bytearray:
     # the index without a str-then-encode round trip. Measured ~15% off
     # the 250k-frame build (43 ms -> 37 ms); frames are cached after the
     # first build, so this is startup the first request to a fresh count
-    # pays, not per-request work. The header and prefix are constant within
-    # a run, so they are joined once per run (`head`): three extends per
-    # frame instead of four, same bytes in the same order (~40 ms -> ~33 ms
-    # median at the cap, interleaved). The caller owns the final `bytes()`
-    # copy: `_body_for` extends the tail onto this bytearray and copies
-    # once, rather than this copy plus the-concat copy the `+` spelling
-    # paid for the whole body.
+    # pays, not per-request work. The whole frame -- header, prefix, index
+    # and suffix -- is one template per run, formatted and extended once
+    # per frame rather than three extends per frame: measured ~25% off
+    # the 250k-frame build interleaved (~33 ms -> ~25 ms), same bytes in
+    # the same order. The caller owns the final `bytes()` copy:
+    # `_body_for` extends the tail onto this bytearray and copies once,
+    # rather than this copy plus the-concat copy the `+` spelling paid
+    # for the whole body.
     for digits in range(1, len(str(count)) + 1):
-        head = b"%x\r\n" % (fixed + digits) + prefix
+        frame = b"%x\r\n" % (fixed + digits) + prefix + b"%d" + suffix
         lo = 0 if digits == 1 else 10 ** (digits - 1)
-        # Header and prefix are the same bytes at every index in this run, so
-        # they enter the body as one extend per frame rather than two; the
-        # bytes written are the same ones, in the same order. `head` already
-        # carries both, joined once above.
         for i in range(lo, min(count, 10**digits)):
-            extend(head)
-            extend(b"%d" % i)
-            extend(suffix)
+            extend(frame % i)
     return body
 
 
