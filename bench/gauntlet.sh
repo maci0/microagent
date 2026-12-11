@@ -45,17 +45,32 @@ verify_cmd="${GAUNTLET_VERIFY:-}"
 # kills a healthy run or bounds nothing. The shell bound adds an allowance
 # for the verify check and startup: it is a ceiling on the process, not
 # the per-review deadline gauntlet keeps.
-run_bound_s=$(printf '%s' "$timeout_per_review" | awk '{
-	total = 0; rest = $0
-	while (match(rest, /^[0-9]+[smhd]/)) {
-		part = substr(rest, RSTART, RLENGTH)
-		num = substr(part, 1, length(part) - 1); unit = substr(part, length(part), 1)
-		total += num * (unit == "s" ? 1 : unit == "m" ? 60 : unit == "h" ? 3600 : 86400)
-		rest = substr(rest, RLENGTH + 1)
-	}
-	if (rest != "" || total <= 0) exit 1
-	print total
-}') || {
+# Summed in python3, not awk: awk numbers are doubles, so 9007199254740993s
+# read back as ...992 and a huge duration printed as 1e+24 -- text the shell
+# arithmetic below then refuses (`Illegal number`) or, where the product
+# overflows a signed long, silently wraps to a bound of seconds. Every
+# consumer here is a signed-long shell integer handed to limit.py, so a
+# duration whose parts or running total would overflow one is refused (with
+# the 600s allowance the ceiling adds) rather than summed in a double and
+# hoped back into an integer.
+run_bound_s=$(printf '%s' "$timeout_per_review" | python3 -c '
+import re, sys
+rest = sys.stdin.read()
+total = 0
+limit = 9223372036854775807 - 600
+while True:
+    match = re.match(r"([0-9]+)([smhd])", rest)
+    if not match:
+        break
+    mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match.group(2)]
+    total = total + int(match.group(1)) * mult
+    if total > limit:
+        sys.exit(1)
+    rest = rest[match.end():]
+if rest or total <= 0:
+    sys.exit(1)
+print(total)
+') || {
 	printf '%s: GAUNTLET_TIMEOUT=%s is not a duration gauntlet accepts (90s, 8m, 1h, 2d), so the shell bound cannot be set\n' "$0" "$timeout_per_review" >&2
 	exit 2
 }
@@ -63,9 +78,29 @@ run_bound_s=$(printf '%s' "$timeout_per_review" | awk '{
 # invocation may run, plus room for the verify check and clone/startup
 # work. It only has to be finite and larger than a healthy invocation;
 # gauntlet's `-t` remains the deadline a review is measured against.
+# The product is checked in python3 for the same reason the sum above is:
+# shell arithmetic wraps past its signed long (a bound of
+# 4611686018427387904 times 4 reviews read back as 600), and a wrapped
+# ceiling bounds nothing. A reviews cap naming no count reads as 1, as it
+# did before, and a leading zero is decimal here (`010` is ten reviews, not
+# the octal eight `$(( ))` read it as) because python3 parses it that way.
 case "$max_reviews" in '' | *[!0-9]*) reviews_cap=1 ;; *) reviews_cap=$max_reviews ;; esac
-[ "$reviews_cap" -gt 0 ] || reviews_cap=1
-max_run_bound_s=$((run_bound_s * reviews_cap + 600))
+# A cap with a leading zero and another digit (`08`) is refused by `$(( ))`
+# as an octal constant; strip leading zeros so it reads as the decimal count
+# the case above validated. A cap of nothing but zeros is one review.
+while [ "${reviews_cap#0}" != "$reviews_cap" ] && [ -n "${reviews_cap#0}" ]; do reviews_cap=${reviews_cap#0}; done
+[ "$reviews_cap" != 0 ] || reviews_cap=1
+max_run_bound_s=$(python3 -c '
+import sys
+reviews = int(sys.argv[1])
+total = int(sys.argv[2]) * reviews + 600
+if total > 9223372036854775807:
+    sys.exit(1)
+print(total)
+' "$reviews_cap" "$run_bound_s") || {
+	printf '%s: GAUNTLET_TIMEOUT=%s times GAUNTLET_MAX_REVIEWS=%s overflows the shell bound, so the ceiling cannot be set\n' "$0" "$timeout_per_review" "$max_reviews" >&2
+	exit 2
+}
 # The child this script is currently waiting on (a `run_limited`
 # supervisor), or empty. The trap forwards the signal to it, because
 # `limit.py` turns INT into a group kill and a bounded reap; reaping is

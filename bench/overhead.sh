@@ -106,10 +106,22 @@ for agent in $agents; do
 	# any one of them without costing a slow-but-live startup its number.
 	hf_rc=0
 	run_bounded 60 "$work" hyperfine -w 3 -r 20 -N --export-json "$work/startup.json" "$agent --version" >/dev/null 2>&1 || hf_rc=$?
-	if [ "$hf_rc" -ne 0 ] || ! startup=$(awk 'match($0, /"mean"[[:space:]]*:[[:space:]]*[0-9.eE+-]+/) {
+	# The mean is a JSON number, so its spelling is one json allows -- an
+	# optional minus, digits with an optional fraction, an optional exponent
+	# -- not the bag of number-ish characters the looser pattern took: it
+	# matched `-1` (a negative startup), `1e999` (inf milliseconds) and `1.2.3`
+	# (1.2 seconds) and printed each as a measured startup. A negative or
+	# non-finite mean is no measurement either: seconds < 0 rejects the
+	# negative spellings the pattern still admits, and `seconds != seconds`
+	# or an infinite product is inf, which %.1f spells `inf` beside real
+	# ones. Either leaves the column `-` and fails the run below.
+	if [ "$hf_rc" -ne 0 ] || ! startup=$(awk 'match($0, /"mean"[[:space:]]*:[[:space:]]*-?[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?[[:space:],}]/) {
 			seconds = substr($0, RSTART, RLENGTH)
 			sub(/^[^:]*:[[:space:]]*/, "", seconds)
-			printf "%.1f", seconds * 1000
+			sub(/[[:space:],}]$/, "", seconds)
+			ms = seconds * 1000
+			if (seconds < 0 || ms != ms || ms >= 1.7976931348623157e308 * 2) exit 1
+			printf "%.1f", ms
 			exit
 		}' "$work/startup.json"); then
 		startup=-
@@ -194,7 +206,12 @@ for agent in $agents; do
 		rm -rf "$work"
 		continue
 	fi
-	wall=$(echo "$end $start" | awk '{printf "%.1f", ($1-$2)/1000000000}')
+	# A backwards pair (end before start) is no duration: unlike gauntlet.sh,
+	# which spells it `-` for review_row.py to null, this row has no null
+	# spelling, so a negative wall time printed here beside real ones read as
+	# a harness faster than zero. Spell it no-clock, as a failed reading
+	# above does, rather than a negative measurement.
+	wall=$(echo "$end $start" | awk '{ d = $1 - $2; printf "%s", d < 0 ? "no-clock" : sprintf("%.1f", d / 1000000000) }')
 	# Only microagent prints a machine-readable cumulative total.
 	tokens=$(awk '{ s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v }' "$work/out" 2>/dev/null)
 	[ -z "$tokens" ] && tokens=-

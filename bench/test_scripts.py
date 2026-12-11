@@ -138,6 +138,72 @@ def check_overhead_no_answer() -> None:
         expect(answered.returncode == 0 and "no-answer" not in answered.stdout, answered)
 
 
+def check_numeric_edges() -> None:
+    """Durations and measured times stay exact, finite, and non-negative.
+
+    `bench/gauntlet.sh` summed its `-t` duration in awk doubles, so
+    `9007199254740993s` read back as `9007199254740992` and a huge duration
+    printed `1e+24` for shell arithmetic to refuse or wrap (a bound of
+    `4611686018427387904` times 4 reviews read back as 600). The bound is
+    now summed and multiplied in exact integers and refused past the signed
+    long limit.py takes, so the script is run here with no `gauntlet` on
+    PATH: a bound it accepted falls through to that refusal, one it refused
+    names the duration instead. `bench/overhead.sh` likewise printed a
+    negative or infinite hyperfine mean (`-1` -> `-1000.0` ms, `1e999` ->
+    `inf`) and a backwards clock pair as a negative wall time, each beside
+    real measurements; both now read as the unmeasured `-` / `no-clock`
+    spellings the scripts already use.
+    """
+    plain = dict(os.environ, PATH="/usr/bin:/bin")
+    for timeout, reviews, refused in (
+        ("9007199254740993s", "1", False),
+        ("8m", "3", False),
+        ("1h30m", "2", False),
+        ("08s", "010", False),
+        ("999999999999999999999999s", "1", True),
+        ("4611686018427387904s", "4", True),
+        ("0s", "1", True),
+        ("90x", "1", True),
+    ):
+        result = run(ROOT / "bench/gauntlet.sh", env=plain, GAUNTLET_TIMEOUT=timeout, GAUNTLET_MAX_REVIEWS=reviews)
+        expect(result.returncode == 2, (timeout, reviews, result))
+        named = "is not a duration gauntlet accepts" in result.stderr or "overflows the shell bound" in result.stderr
+        expect(named == refused, (timeout, reviews, refused, result))
+
+    source = (ROOT / "bench/overhead.sh").read_text(encoding="utf-8")
+    needle = 'wall=$(echo "$end $start" | awk \''
+    expect(needle in source, "the wall conversion this check runs is not in overhead.sh")
+    program = source.split(needle, 1)[1].split("')", 1)[0]
+    for readings, want in (("5000000000 0", "5.0"), ("0 5000000000", "no-clock"), ("0 0", "0.0")):
+        # because: this repository's own wall conversion, over synthetic clock readings
+        result = subprocess.run(  # noqa: S603
+            [shutil.which("awk") or "awk", program],
+            input=readings + "\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        expect(result.returncode == 0 and result.stdout == want, (readings, want, result))
+
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        commands = directory / "bin"
+        commands.mkdir()
+        env = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}", BENCH_WORK=str(directory / "work"))
+        executable(commands / "claude", "import sys\nprint('pong')\n")
+        for mean, measured in (("0.001", True), ("-1", False), ("1e999", False)):
+            executable(
+                commands / "hyperfine",
+                "import pathlib,sys\n"
+                "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
+                f'destination.write_text(\'{{"results":[{{"mean":{mean}}}]}}\')\n',
+            )
+            result = run(ROOT / "bench/overhead.sh", "claude", env=env)
+            columns = result.stdout.splitlines()[2].split() if len(result.stdout.splitlines()) > 2 else []
+            expect(bool(columns) and (columns[1] != "-") == measured, (mean, measured, result))
+
+
 def check_gauntlet_verify_failed(directory: Path, env: dict[str, str]) -> None:
     """A gauntlet row whose verify failed fails the run, not only the row.
 
@@ -285,6 +351,7 @@ def check() -> None:
     check_row_counts()
     check_gauntlet_elapsed_rounding()
     check_overhead_no_answer()
+    check_numeric_edges()
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         commands = directory / "bin"
