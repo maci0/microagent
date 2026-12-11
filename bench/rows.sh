@@ -49,13 +49,12 @@
 # stale lock to clean up after a crash (the kernel drops it with the descriptor).
 # It is taken only for the microseconds between the read and the append, so a
 # copy waiting on it waits for another copy's append rather than for its
-# benchmark. A filesystem that refuses `flock` (some network mounts do) falls
-# back to the unlocked read-then-write this had before: a duplicate row on such a
-# host is the outcome there, and losing every row on it would be worse than the
-# duplicate. The fallback says so on stderr, naming this row refused (exit 2)
-# rather than a duplicate silently accepted, so a host whose results file
-# cannot lock reads as inconclusive here instead of as a completed
-# measurement whose sample count a reader cannot trust.
+# benchmark. A filesystem that refuses `flock` (some network mounts do) has no
+# fallback: the row is refused with exit 2 and nothing is appended, because an
+# unlocked read-then-write can append a second row for one measurement and a
+# duplicate a reader counts as a sample is worse than no row. A host whose
+# results file cannot lock therefore reads as inconclusive here instead of as
+# a completed measurement whose sample count a reader cannot trust.
 #
 # A process killed between the row's last byte and its newline leaves a tail with
 # nothing ending it, and the append below would land on that same line: the row
@@ -125,8 +124,8 @@ def lock(handle):
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
     except OSError:
         print(
-            "bench/rows.sh: cannot lock the results file, so this row was "
-            "recorded without the dedup its readers rely on",
+            "bench/rows.sh: cannot lock the results file, so this row is "
+            "refused (exit 2) rather than recorded without dedup",
             file=sys.stderr,
         )
         raise SystemExit(2) from None
@@ -177,14 +176,22 @@ with open(path, "a+b") as handle:
                 handle.write(bytes([10]))
             else:
                 os.ftruncate(handle.fileno(), cut)
-    # The two needle spellings and whether the gate applies at all depend
+    # The needle spellings and whether the gate applies at all depend
     # only on `run`, never on the line, so they are built once here instead
-    # of on every line of a long results file.
+    # of on every line of a long results file. Every spelling a writer can
+    # emit for this value is in the set -- the raw text a compact printf
+    # row carries, the ensure_ascii spelling a writer such as bench/row.py
+    # carries, and the ensure_ascii=False spelling -- so a line is skipped
+    # only when it demonstrably is not this run.
     run_gate = None
-    if isinstance(run, str) and chr(34) not in run and chr(92) not in run:
+    if isinstance(run, str):
         run_gate = (
             chr(34) + "run" + chr(34) + ":" + chr(34) + run + chr(34),
             chr(34) + "run" + chr(34) + ": " + chr(34) + run + chr(34),
+            chr(34) + "run" + chr(34) + ":" + json.dumps(run, ensure_ascii=False),
+            chr(34) + "run" + chr(34) + ": " + json.dumps(run, ensure_ascii=False),
+            chr(34) + "run" + chr(34) + ":" + json.dumps(run),
+            chr(34) + "run" + chr(34) + ": " + json.dumps(run),
         )
     handle.seek(0)
     for raw_line in handle:
@@ -192,24 +199,14 @@ with open(path, "a+b") as handle:
             continue
         line = raw_line.decode("utf-8", errors="replace")
         # A line from another run cannot be this run row, so most lines of a
-        # long results file are never this row. The gate reads the run off
-        # the raw text before any parse: a line carrying neither spelling
-        # below is another run only while this run value spells itself in
-        # JSON as its raw text, and only while a row this recorder writes
-        # spells its run one of those two ways. Both hold for the rows
-        # `bench/run.sh` and `bench/gauntlet.sh` write, which build the row
-        # with `printf` compact or one space after each colon, so the gate
-        # is exact for every row this process writes and parse-all for
-        # every other run value. A run carrying a quote or a backslash
-        # spells its JSON differently from its raw text, so such a run
-        # parses every line, and a hand-edited row spelling its run with
-        # different spacing is the one shape the gate can miss: it reads
-        # as another run here, and the comparison below never sees it.
-        if (
-            run_gate
-            and run_gate[0] not in line
-            and run_gate[1] not in line
-        ):
+        # long results file are never this row and never parsed. The gate
+        # reads the run off the raw text before any parse, against the
+        # spellings built once above: a line carrying none of them is
+        # another run, and a line carrying one is parsed and compared
+        # below. A hand-spaced row spelling its run with different
+        # spacing is the one shape the gate can miss: it reads as another
+        # run here, and the comparison below never sees it.
+        if run_gate and all(s not in line for s in run_gate):
             continue
         try:
             row_ = json.loads(line)

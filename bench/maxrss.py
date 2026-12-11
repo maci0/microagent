@@ -11,8 +11,18 @@ high-water mark. Polling /proc instead misses a command that lives a few hundred
 the kernel's counter for waited-for children (`getrusage`) includes this interpreter's memory from
 before the exec, which is larger than the whole of a small harness. Only exec and exit are traced.
 
-A command that starts other processes is measured by the first one only. Linux only; it needs
-permission to ptrace its own child, which the default `kernel.yama.ptrace_scope` gives.
+A command that starts other processes is measured over the whole tree it starts: fork, vfork and
+clone are traced as well, each started process contributes its own `VmHWM` read at its exit stop,
+and the figure printed is the sum over the tree. Summing, rather than taking the largest, is what
+keeps work handed to a child, a helper or a pool from reading as free: a wrapper that spawns its
+work measured the wrapper alone before, and a candidate that moved its allocation into a child
+passed the overhead gate on the wrapper's small number. Processes in the tree that were still
+running when the root exited are waited for -- the root exited only when its own work was done,
+so a descendant it left behind is not undone work this measurement may drop -- and a descendant
+still running after that wait is killed and the measurement refused rather than reported short.
+Threads need no tracing of their own: a thread shares its process's `VmHWM`, which already counts
+them. Linux only; it needs permission to ptrace its own descendants, which the default
+`kernel.yama.ptrace_scope` gives.
 """
 
 from __future__ import annotations
@@ -22,6 +32,7 @@ import os
 import shutil
 import signal
 import sys
+import time
 from contextlib import suppress
 from functools import cache
 from pathlib import Path
@@ -30,11 +41,40 @@ from typing import NoReturn
 PTRACE_TRACEME = 0
 PTRACE_CONT = 7
 PTRACE_SETOPTIONS = 0x4200
+PTRACE_GETEVENTMSG = 0x4201
+PTRACE_O_TRACEFORK = 0x2
+PTRACE_O_TRACEVFORK = 0x4
+PTRACE_O_TRACECLONE = 0x8
 PTRACE_O_TRACEEXEC = 0x10
 PTRACE_O_TRACEEXIT = 0x40
+PTRACE_EVENT_FORK = 1
+PTRACE_EVENT_VFORK = 2
+PTRACE_EVENT_CLONE = 3
 PTRACE_EVENT_EXEC = 4
 PTRACE_EVENT_EXIT = 6
+PTRACE_EVENT_GROUP_STOP = 7
 EXEC_FAILED = 127
+
+# What `PTRACE_SETOPTIONS` is handed for every process in the tree. The
+# inherit flag is not in it: a cloned thread inherits the options, and a
+# forked child inherits them only through the call below on the child's
+# initial stop, which is also where a failure to trace it is a refusal
+# rather than a process the sum silently lacks.
+TRACE_OPTIONS = PTRACE_O_TRACEEXIT | PTRACE_O_TRACEEXEC | PTRACE_O_TRACEFORK | PTRACE_O_TRACEVFORK | PTRACE_O_TRACECLONE
+
+# `waitpid(..., __WALL)`: without it a traced descendant that is not this
+# process's child is not reported at all, and a root that exits while a
+# descendant is still running ends the wait with that descendant untraced
+# and its memory uncounted.
+WALL = 0x40000000
+
+# How long a root that has exited may leave descendants running before the
+# measurement is refused. A command that daemonizes writes its number into
+# a grandchild the root never waits for; waiting for it has no bound at
+# all, and the bench would hang on a recorder meant to take microseconds
+# beside it. The bound refuses the measurement instead, naming the reason,
+# so a daemon left behind reads as no measurement rather than a short one.
+DESCENDANT_WAIT_S = 30.0
 
 libc = ctypes.CDLL(None, use_errno=True)
 
@@ -76,6 +116,17 @@ def ptrace(request: int, pid: int = 0, data: int = 0) -> None:
         raise OSError(ctypes.get_errno(), "ptrace")
 
 
+def event_pid(pid: int) -> int:
+    """The pid a fork/vfork/clone event announces, read off this stop."""
+    call = _libc_ptrace()
+    if call is False:
+        raise RuntimeError("this host's libc has no ptrace; the measurement is Linux's")
+    message = ctypes.c_ulong(0)
+    if call(PTRACE_GETEVENTMSG, pid, None, ctypes.byref(message)) == -1:
+        raise OSError(ctypes.get_errno(), "ptrace PTRACE_GETEVENTMSG")
+    return int(message.value)
+
+
 def exec_traced(exe: str, argv: list[str]) -> NoReturn:
     try:
         ptrace(PTRACE_TRACEME)
@@ -89,15 +140,18 @@ def exec_traced(exe: str, argv: list[str]) -> NoReturn:
         os._exit(EXEC_FAILED)
 
 
-def kill_traced(pid: int) -> None:
-    with suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGKILL)
+def kill_traced(pids: set[int]) -> None:
+    # Every process known to still be running, root first. Killing one at a
+    # time and letting the tracer resume it is what keeps a stopped child
+    # from holding the signal until it is continued; the wait below ends
+    # when nothing traced is left to report, which is also the case where
+    # every one of them was already reaped.
+    for pid in sorted(pids, reverse=True):
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
     while True:
-        # Even SIGKILL waits for the tracer to resume an exit stop.
-        with suppress(OSError):
-            ptrace(PTRACE_CONT, pid, signal.SIGKILL)
         try:
-            _, status = os.waitpid(pid, 0)
+            pid, status = os.waitpid(-1, os.WNOHANG | WALL)
         except ChildProcessError:
             # Already reaped: a stop racing the kill above reaped it, and
             # there is nothing left to wait for. Raising here escaped the
@@ -105,8 +159,21 @@ def kill_traced(pid: int) -> None:
             # up after, leaving the caller to report a reap error for a
             # child that is, in fact, gone.
             return
-        if os.WIFEXITED(status) or os.WIFSIGNALED(status):
-            return
+        if pid == 0:
+            # A process stopped at its exit stop does not die on SIGKILL
+            # until the tracer resumes it, so a wait that reports nothing
+            # ready is answered by resuming every survivor with the kill
+            # signal, not by waiting again: the wait alone never ends.
+            for survivor in list(pids):
+                with suppress(OSError):
+                    ptrace(PTRACE_CONT, survivor, signal.SIGKILL)
+            time.sleep(0.001)
+            continue
+        if os.WIFSTOPPED(status):
+            with suppress(OSError):
+                ptrace(PTRACE_CONT, pid, signal.SIGKILL)
+        elif os.WIFEXITED(status) or os.WIFSIGNALED(status):
+            pids.discard(pid)
 
 
 def _raise(signum: int, _frame: object) -> NoReturn:
@@ -151,37 +218,153 @@ def peak_rss_kb(argv: list[str]) -> int:
                 signal.signal(signum, handler)
 
 
+def _continue_traced(pid: int, pending: set[int], deliver: int = 0, *, arm: bool = False) -> None:
+    """Resume one stopped process, arming its trace options first if asked.
+
+    `arm` is for a process at its first stop: the options go on while it is
+    stopped, where the call cannot be refused for a child already running
+    away untraced.
+    """
+    if arm:
+        pending.discard(pid)
+        ptrace(PTRACE_SETOPTIONS, pid, TRACE_OPTIONS)
+    ptrace(PTRACE_CONT, pid, deliver)
+
+
+class _TraceState:
+    """The sets `_on_stop` reads and writes for one measurement."""
+
+    def __init__(self) -> None:
+        self.live: set[int] = set()
+        self.pending: set[int] = set()
+        self.peaks: dict[int, int] = {}
+
+
+def _on_stop(state: _TraceState, seen: int, status: int, argv0: str) -> None:
+    """Handle one ptrace stop: read a mark, arm a new process, or deliver a signal."""
+    live, pending, peaks = state.live, state.pending, state.peaks
+    event = status >> 16
+    stopsig = os.WSTOPSIG(status)
+    if event == PTRACE_EVENT_EXIT:
+        # The last moment the process exists, /proc still holding its final
+        # mark. A descendant that fails this read has no number to
+        # contribute, and a sum that skipped it would read short rather
+        # than failed, so the refusal is the measurement's, here as for
+        # the root.
+        peaks[seen] = max(peaks.get(seen, 0), hwm_kb(seen))
+        _continue_traced(seen, pending)
+    elif event in (PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK, PTRACE_EVENT_CLONE):
+        child = event_pid(seen)
+        if child <= 0:
+            raise RuntimeError(f"{argv0}: a trace event named no child process")
+        live.add(child)
+        pending.add(child)
+        _continue_traced(seen, pending)
+    elif event == PTRACE_EVENT_EXEC:
+        # A clone that execs before its delivery stop was reported is still
+        # a new process to trace: the options go on at this stop, the first
+        # one the tracer is guaranteed to see for it.
+        _continue_traced(seen, pending, arm=seen in pending)
+    elif event == PTRACE_EVENT_GROUP_STOP:
+        # Continue without the stopping signal: delivering SIGSTOP would
+        # stop it again at once, and the group stop is the kernel telling
+        # the tracer the whole group is stopped, not a signal for it.
+        _continue_traced(seen, pending)
+    elif stopsig == signal.SIGSTOP and seen in pending:
+        # The delivery stop a forked child arrives at: arm it now, while
+        # it is stopped, or it runs away untraced and its memory is lost.
+        _continue_traced(seen, pending, arm=True)
+    elif stopsig == signal.SIGTRAP and seen in pending:
+        # A first stop with no event asked for: a cloned thread stopped by
+        # SIGTRAP where the delivery stop usually spells SIGSTOP. A trap
+        # with no pending process is a genuine signal and is delivered
+        # below, which is what ends a process stopped that way.
+        _continue_traced(seen, pending, arm=True)
+    else:
+        # A genuine signal stop, SIGCHLD above all: the process is waiting
+        # on it (`wait` sits in sigsuspend until SIGCHLD arrives), so
+        # delivering it is what lets a shell that started work in the
+        # background finish. Suppressing it here hung such a command
+        # until the descendant bound refused a finished measurement.
+        _continue_traced(seen, pending, stopsig)
+
+
+def _trace_tree(root: int, argv0: str, state: _TraceState) -> tuple[int, dict[int, int]]:
+    """Trace the root and every descendant it starts, until none is left.
+
+    Returns the root's exit code and each process's peak. A descendant the
+    root leaves running is waited for up to `DESCENDANT_WAIT_S`; past that
+    the measurement is refused rather than reported short.
+    """
+    pending, peaks = state.pending, state.peaks
+    live = state.live
+    root_exit: int | None = None
+    deadline: float | None = None
+    while True:
+        try:
+            seen, status = os.waitpid(-1, os.WNOHANG | WALL)
+        except ChildProcessError:
+            break
+        if seen == 0:
+            _refuse_unfinished(argv0, root_exit, live, deadline)
+            time.sleep(0.001)
+            continue
+        if os.WIFSTOPPED(status):
+            _on_stop(state, seen, status, argv0)
+            continue
+        if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+            live.discard(seen)
+            pending.discard(seen)
+            if seen == root:
+                root_exit = os.waitstatus_to_exitcode(status)
+                deadline = time.monotonic() + DESCENDANT_WAIT_S
+                continue
+            if root_exit is not None and not live:
+                break
+            continue
+        _continue_traced(seen, pending)  # pragma: no cover - no other shape
+    if root_exit is None:
+        raise RuntimeError(f"{argv0} did not reach its exec stop; tracing or exec failed")
+    if live:
+        raise RuntimeError(f"{argv0} exited {root_exit} with descendants unreaped; no complete measurement")
+    return root_exit, peaks
+
+
+def _refuse_unfinished(argv0: str, root_exit: int | None, live: set[int], deadline: float | None) -> None:
+    """Refuse a root that exited leaving descendants past the wait bound."""
+    if root_exit is not None and live and time.monotonic() > (deadline or 0):
+        raise RuntimeError(
+            f"{argv0} exited {root_exit} leaving {len(live)} descendant(s) "
+            f"running past {DESCENDANT_WAIT_S:g}s; no complete measurement"
+        )
+
+
 def _peak_rss_kb(exe: str, argv: list[str]) -> int:
     pid = os.fork()
     if pid == 0:
         exec_traced(exe, argv)
-    reaped = False
+    # Every process this measurement still owes: the root until it is reaped
+    # and each announced descendant until it is. A descendant's options go
+    # on at its first stop, in `_on_stop`.
+    state = _TraceState()
+    state.live.add(pid)
+    live = state.live
     try:
         _, status = os.waitpid(pid, 0)  # the stop the exec delivers
-        reaped = os.WIFEXITED(status) or os.WIFSIGNALED(status)
-        if reaped or os.WSTOPSIG(status) != signal.SIGTRAP:
+        if os.WIFEXITED(status) or os.WIFSIGNALED(status) or os.WSTOPSIG(status) != signal.SIGTRAP:
             raise RuntimeError(f"{argv[0]} did not reach its exec stop; tracing or exec failed")
-        ptrace(PTRACE_SETOPTIONS, pid, PTRACE_O_TRACEEXIT | PTRACE_O_TRACEEXEC)
+        ptrace(PTRACE_SETOPTIONS, pid, TRACE_OPTIONS)
         ptrace(PTRACE_CONT, pid)
-        peak = 0
-        while True:
-            _, status = os.waitpid(pid, 0)
-            if os.WIFEXITED(status) or os.WIFSIGNALED(status):
-                reaped = True
-                code = os.waitstatus_to_exitcode(status)
-                if code != 0 or peak <= 0:
-                    raise RuntimeError(f"{argv[0]} exited {code}; no successful measurement")
-                return peak
-            deliver = os.WSTOPSIG(status)
-            if status >> 16 == PTRACE_EVENT_EXIT:
-                peak = hwm_kb(pid)
-                deliver = 0
-            elif status >> 16 == PTRACE_EVENT_EXEC:
-                deliver = 0
-            ptrace(PTRACE_CONT, pid, deliver)
+        root_exit, peaks = _trace_tree(pid, argv[0], state)
+        if root_exit != 0:
+            raise RuntimeError(f"{argv[0]} exited {root_exit}; no successful measurement")
+        total = sum(peaks.values())
+        if total <= 0 or pid not in peaks:
+            raise RuntimeError(f"{argv[0]} exited {root_exit}; no successful measurement")
+        return total
     finally:
-        if not reaped:
-            kill_traced(pid)
+        if live:
+            kill_traced(live)
 
 
 def main() -> int:

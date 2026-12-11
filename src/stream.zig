@@ -154,10 +154,14 @@ fn heldIsWholeObject(held: []const u8) bool {
 /// The frame shapes `applyFrame` reads, declared so the common frame parses
 /// without building a `std.json.Value` tree.
 ///
-/// A stream sends one frame per token, and the tree measured ~7,200 retired
-/// instructions a frame against ~4,100 for this. Every field the generic path
-/// reads is named here, all three cached-token spellings included, and the
-/// counters stay `Value` so `chat_mod.num` reads them exactly as it did before.
+/// A stream sends one frame per token. The declared parse is the faster of
+/// the two (`bench/instructions.baseline` records the content-frame row it
+/// gates, on the machine and toolchain that file names); the generic parse
+/// it replaces measured roughly 7,200 retired instructions a frame against
+/// roughly 4,100 for this one when the shapes were introduced, on that
+/// machine. Every field the generic path reads is named here, all three
+/// cached-token spellings included, and the counters stay `Value` so
+/// `chat_mod.num` reads them exactly as it did before.
 const StreamFrame = struct {
     usage: ?UsageFrame = null,
     choices: []const Choice = &.{},
