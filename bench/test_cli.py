@@ -2136,7 +2136,54 @@ def check_acp_session_paths(binary: Path, root: Path, url: str) -> None:
         client.close()
 
 
+def assert_checks_wired(ran: list[str]) -> None:
+    # A `check_*` added here and never called from `__main__` (or from the
+    # wrapper that calls it) would sit defined and unrun while the suite
+    # printed the same pass, as bench/test_limit.py and test_maxrss.py
+    # already guard: deleting one call from `__main__` likewise left the
+    # defined set unchanged with nothing executing it. Hold both halves:
+    # every defined `check_*` (helpers included) is wired somewhere, and
+    # every wired name in `ran` executed exactly once in this invocation.
+    # The retry gate runs a subset and exits before the full list, so it
+    # passes the names it ran and expects exactly those; the full run
+    # passes its whole invocation. A `check_*` helper called only from
+    # another check (the otel sub-checks, the harbor-number sub-checks)
+    # is wired, and runs once via its wrapper.
+    defined = {name for name, fn in globals().items() if name.startswith("check") and callable(fn) and name != "check"}
+    expect(len(ran) == len(set(ran)), f"a check ran more than once: ran={sorted(ran)}")
+    expect(set(ran) <= defined, f"checks ran but are not defined: ran={sorted(set(ran) - defined)}")
+    if "--retry-check" in sys.argv[2:]:
+        expect(
+            set(ran) == {"check_rate_limit", "check_response_head_retry", "check_request_write_retry"},
+            f"retry gate ran the wrong checks: ran={sorted(ran)}",
+        )
+    else:
+        expect(
+            set(ran) == defined,
+            f"checks defined but not wired (or wired but gone): defined={sorted(defined)} ran={sorted(set(ran))}",
+        )
+
+
 if __name__ == "__main__":
+    # Count executions through the globals every internal call resolves by
+    # name, as test_maxrss.py does: wrapping each `check_*` before any of
+    # them runs makes a deleted call in `__main__` a verdict here rather
+    # than a silent pass over work never done.
+    _wired_ran: list[str] = []
+    _wired_originals: dict[str, object] = {}
+    for _name, _fn in list(globals().items()):
+        if _name.startswith("check") and callable(_fn) and _name != "check":
+            _wired_originals[_name] = _fn
+
+            def _counting(fn: object = _fn, label: str = _name) -> object:
+                def _wrapper(*args: object, **kwargs: object) -> object:
+                    _wired_ran.append(label)
+                    # because: each wrapped check takes its own declared arguments, forwarded unchanged
+                    return fn(*args, **kwargs)  # type: ignore[operator,arg-type]
+
+                return _wrapper
+
+            globals()[_name] = _counting()
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
         thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
@@ -2158,6 +2205,7 @@ if __name__ == "__main__":
                 check_rate_limit(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
                 check_response_head_retry(binary, Path(temp))
                 check_request_write_retry(binary, Path(temp))
+                assert_checks_wired(_wired_ran)
                 print("Provider retry checks passed")
                 raise SystemExit(0)
             check_refs(Path(temp))
@@ -2195,6 +2243,7 @@ if __name__ == "__main__":
         finally:
             server.shutdown()
             thread.join()
+    assert_checks_wired(_wired_ran)
     if TERMINAL_SKIPPED:
         print(
             "CLI checks passed except the setup terminal check, skipped for lack of a "

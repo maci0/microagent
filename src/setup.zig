@@ -408,7 +408,12 @@ fn runWithBlankAnswers(io: std.Io, arena: std.mem.Allocator, saved_cwd: []const 
     // Restored even on the skip below: the caller has already moved the
     // process into its temp directory, and a skip that left it there
     // would run every later test from a directory about to be deleted.
-    defer std.process.setCurrentPath(io, saved_cwd) catch {};
+    // A failed restore is loud, not swallowed: `catch {}` left those
+    // later tests resolving relative paths under a deleted directory,
+    // which is the pollution `CwdFixture` in tool.zig already panics on.
+    defer std.process.setCurrentPath(io, saved_cwd) catch |err| {
+        std.debug.panic("could not restore the working directory: {s}", .{@errorName(err)});
+    };
     if (@import("builtin").os.tag != .linux) {
         std.debug.print("\nskipped: not Linux, so no pipe to feed the wizard's answers here\n", .{});
         return error.SkipZigTest;
@@ -541,7 +546,11 @@ test "a setup rollback copy for a readable config is kept owner-only" {
     const saved_cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
     const tmp_rel = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
     const tmp_path = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, arena);
-    defer std.process.setCurrentPath(io, saved_cwd) catch {};
+    // See `runWithBlankAnswers`: a swallowed restore failure leaves every
+    // later test in this directory after `tmp.cleanup()` deletes it.
+    defer std.process.setCurrentPath(io, saved_cwd) catch |err| {
+        std.debug.panic("could not restore the working directory: {s}", .{@errorName(err)});
+    };
     try std.process.setCurrentPath(io, tmp_path);
     // Existing loose destination: the writer alone would keep 0644.
     try dir.writeFile(io, .{ .sub_path = "config.toml.bak", .data = "stale" });

@@ -748,6 +748,53 @@ def check_run_bounded_rejoins() -> None:
     expect(lines == ["trapped", "rc=7 pid=[]"], lines)
 
 
+def assert_checks_wired(ran: list[str]) -> None:
+    # A `check_*` added here and never called would sit defined and unrun
+    # while the suite printed the same pass, as bench/test_limit.py and
+    # test_maxrss.py already guard (and test_cli.py now does): deleting a
+    # call from `check()` likewise left the defined set unchanged with
+    # nothing executing it. Hold both halves by counting executions
+    # through the globals every internal call resolves by name. The
+    # `--workflows` gate runs only the workflow checks, so it passes the
+    # names it ran and expects exactly those; the full run passes its
+    # whole invocation. A helper called only from another check (the
+    # rows sub-checks, `check_cache_key_inputs`) is wired, and runs once
+    # via its wrapper. `check_rows_rewritten_once` and
+    # `check_rows_distinct_runs_kept` run once per row variant, so a
+    # second execution of those two is the fixture shape, not a repeat.
+    defined = {name for name, fn in globals().items() if name.startswith("check_") and callable(fn)}
+    repeated = {"check_rows_rewritten_once", "check_rows_distinct_runs_kept"}
+    counts = {name: ran.count(name) for name in set(ran)}
+    expect(
+        all(count == 1 or name in repeated for name, count in counts.items()),
+        f"a check ran more than once: ran={sorted(ran)}",
+    )
+    expect(set(ran) <= defined, f"checks ran but are not defined: ran={sorted(set(ran) - defined)}")
+    if sys.argv[1:] == ["--workflows"]:
+        expect(
+            set(ran)
+            == {
+                "check_workflows",
+                "check_cache_key_inputs",
+                "check_run_bounded_rejoins",
+                "check_row_counts",
+                "check_gauntlet_elapsed_rounding",
+                "check_overhead_no_answer",
+                "check_bench_mode_refused",
+                "check_numeric_edges",
+            },
+            f"workflow gate ran the wrong checks: ran={sorted(ran)}",
+        )
+    else:
+        # `check_workflows` (and its `check_cache_key_inputs` helper) run
+        # only under `--workflows`: the full gate above never reaches them,
+        # so they are the two defined-but-not-in-this-mode names, not drift.
+        expect(
+            set(ran) == defined - {"check_workflows", "check_cache_key_inputs"},
+            f"checks defined but not wired (or wired but gone): defined={sorted(defined)} ran={sorted(set(ran))}",
+        )
+
+
 def check() -> None:
     check_run_bounded_rejoins()
     check_row_counts()
@@ -2387,5 +2434,21 @@ def check_parallel(fixture: Path, env: dict[str, str]) -> None:
 if __name__ == "__main__":
     if sys.argv[1:] not in ([], ["--workflows"]):
         sys.exit("usage: test_scripts.py [--workflows]")
+    _wired_ran: list[str] = []
+    _wired_originals: dict[str, object] = {}
+    for _name, _fn in list(globals().items()):
+        if _name.startswith("check_") and callable(_fn):
+            _wired_originals[_name] = _fn
+
+            def _counting(fn: object = _fn, label: str = _name) -> object:
+                def _wrapper(*args: object, **kwargs: object) -> object:
+                    _wired_ran.append(label)
+                    # because: each wrapped check takes its own declared arguments, forwarded unchanged
+                    return fn(*args, **kwargs)  # type: ignore[operator,arg-type]
+
+                return _wrapper
+
+            globals()[_name] = _counting()
     check()
+    assert_checks_wired(_wired_ran)
     print("Workflow shell checks passed" if sys.argv[1:] else "Benchmark and release gate failure checks passed")
