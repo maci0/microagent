@@ -1062,6 +1062,25 @@ fn gitRanNothing(arena: std.mem.Allocator, cmd: []const u8, res: Captured, limit
 /// picking one stream and dropping the other is what made the truncated history
 /// look like the whole one.
 fn gitResult(arena: std.mem.Allocator, res: Captured, limit: usize) ![]const u8 {
+    // A clean call that printed only on stdout and whose lines all fit is
+    // handed back as the capture itself: `captureResult`'s fast path would
+    // hand back the same lone stream, but only after `firstLines` had been
+    // asked to cut it and the exit note formatted. Only the shape with no
+    // note beside it qualifies, so the cut, the exit line and the at-limit
+    // flag are all absent here, and a capped one keeps the note the shape
+    // below writes.
+    if (res.stdout.len > 0 and res.stderr.len == 0 and res.term == .exited and res.term.exited == 0 and
+        !res.partial().atCaptureLimit())
+    {
+        const capped = try firstLines(arena, res.stdout, limit);
+        if (capped.len == res.stdout.len) return capped;
+        return captureResult(arena, .{
+            .stdout = capped,
+            .stderr = "",
+            .at_limit = false,
+            .term = res.term,
+        });
+    }
     // The line cap is the one git is cut by, and it only says so when it is the
     // one that cut. A capture the byte cap ended short of the line cap is
     // marked by `captureResult` for the reason `runSearchTool` marks one: a
@@ -3611,17 +3630,21 @@ const ast_skeleton_min = 3;
 /// literal text like any other.
 fn patternSkeleton(arena: std.mem.Allocator, pattern: []const u8) !?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, pattern.len);
     var i: usize = 0;
+    var run_start: usize = 0;
     while (i < pattern.len) {
         const name_at = i + 1;
         if (pattern[i] == '$' and name_at < pattern.len and startsMetavarName(pattern[name_at])) {
+            if (i > run_start) out.appendSliceAssumeCapacity(pattern[run_start..i]);
             i = name_at;
             while (i < pattern.len and continuesMetavarName(pattern[i])) i += 1;
+            run_start = i;
             continue;
         }
-        try out.append(arena, pattern[i]);
         i += 1;
     }
+    if (i > run_start) out.appendSliceAssumeCapacity(pattern[run_start..i]);
     const literal = std.mem.trim(u8, out.items, " \t\r\n");
     if (literal.len == 0) return null;
     return literal;
@@ -3747,7 +3770,14 @@ fn rewriteKeepsPatternShape(pattern: []const u8, rewrite: []const u8) !bool {
 
 /// Bytes read from a child pipe per operation. Both pipes are drained in one
 /// batch, so neither can fill up and wedge the child while the other is read.
-const capture_chunk = 8 * 1024;
+///
+/// 64 KiB is the default pipe capacity on Linux: one batch completion then
+/// carries a full pipe's worth instead of an eighth of it, so a chatty child
+/// costs 8x fewer batch waits and appends. The two stack buffers are 128 KiB
+/// of stack in `runCapped`: the run's 1 MiB io-worker stacks (`main.zig`) take
+/// it, and so do the test threads' default stacks; keep `capture_chunk` at or
+/// below 64 KiB on that account.
+const capture_chunk = 64 * 1024;
 
 /// What a capped child produced: the first `limit` bytes of each stream, and the
 /// status it exited with.
