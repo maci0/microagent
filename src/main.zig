@@ -6111,7 +6111,13 @@ fn streamChatOnce(
     // Set when a 400 lowered this request; a 200 after that records what it
     // proves for the rest of the run.
     var shed_any = false;
-    var wire = WireMessages.init(msgs, cacheTtl(req_opts), req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
+    // `cacheTtl` tokenizes `opts.model` on every call and `req_opts.model`
+    // never changes in this loop -- only `cache_markers`, `cache_ttl_omit`,
+    // `prompt_cache`, `openai_*_off`, and the optional fields are shed --
+    // so its result is held beside the flags it reads and refreshed only
+    // where `req_opts` is replaced below. Verbatim: same call, same inputs.
+    var req_ttl = cacheTtl(req_opts);
+    var wire = WireMessages.init(msgs, req_ttl, req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
     // One buffer for the request writer to run through: the body itself is
     // written straight from the prefix and the conversation, so this only ever
     // holds a flush's worth.
@@ -6156,7 +6162,7 @@ fn streamChatOnce(
             }
             return cause;
         };
-        if (debugOn()) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + wire.len() + body_close.len});
+        if (debug_enabled.load(.acquire)) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + wire.len() + body_close.len});
 
         var response = withStallTimeout(io, opts.stall_timeout_s, std.http.Client.Request.receiveHead, .{ open, &redirect_buffer }) catch |err| {
             // A clean close before any response headers can be a stale connection.
@@ -6166,7 +6172,7 @@ fn streamChatOnce(
             return err;
         };
         response_head_status = response.head.status;
-        if (debugOn()) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
+        if (debug_enabled.load(.acquire)) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
         if (response.head.status != .ok) {
             // The resends the declaration above is for, on the status that
             // carries the refusal.
@@ -6183,7 +6189,8 @@ fn streamChatOnce(
                 req_opts = shed.opts;
                 shed_any = true;
                 prefix_now = try bodyPrefix(arena, req_opts);
-                wire = WireMessages.init(msgs, cacheTtl(req_opts), req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
+                req_ttl = cacheTtl(req_opts);
+                wire = WireMessages.init(msgs, req_ttl, req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
                 net.note(io, arena, "microagent: {s} answered HTTP 400; retrying without {s}\n", .{ shown_url, shed.fields });
                 continue;
             };
