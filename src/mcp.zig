@@ -1467,18 +1467,28 @@ fn presetForHost(host: []const u8) ?Preset {
     return null;
 }
 
-/// The compact form of `tool` on the host of `preset`, or null when the table
-/// does not know the pair.
-fn terseFor(host: []const u8, tool: []const u8) ?Terse {
-    const preset = presetForHost(host) orelse return null;
+/// The compact form of `tool` for `preset`, or null when the table does
+/// not know the pair.
+fn terseForPreset(preset: Preset, tool: []const u8) ?Terse {
     for (terse_tools) |t| {
         if (t.preset == preset and std.mem.eql(u8, t.tool, tool)) return t;
     }
     return null;
 }
 
-/// `terseFor` for a connected server: only a remote one has a host to match.
-fn terseForServer(server: *const Server, tool: []const u8) ?Terse {
+/// The compact form of `tool` on the host of `preset`, or null when the table
+/// does not know the pair.
+fn terseFor(host: []const u8, tool: []const u8) ?Terse {
+    const preset = presetForHost(host) orelse return null;
+    return terseForPreset(preset, tool);
+}
+
+/// The preset a connected server's host names, or null for stdio and for a
+/// host the table does not know. Decoded once for the whole `tools/list`
+/// loop in `buildTools`: the server and its uri do not change across that
+/// loop, so re-deriving the host percent-decoding and scanning the preset
+/// urls per tool was invariant work per item.
+fn presetForServer(server: *const Server) ?Preset {
     const http = switch (server.transport) {
         .http => |h| h,
         .stdio => return null,
@@ -1488,7 +1498,13 @@ fn terseForServer(server: *const Server, tool: []const u8) ?Terse {
     // component stores.
     var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
     const host = (http.uri.host orelse return null).toRaw(&host_buf) catch return null;
-    return terseFor(host, tool);
+    return presetForHost(host);
+}
+
+/// `terseFor` for a connected server: only a remote one has a host to match.
+fn terseForServer(server: *const Server, tool: []const u8) ?Terse {
+    const preset = presetForServer(server) orelse return null;
+    return terseForPreset(preset, tool);
 }
 
 test "the compact preset tools are valid schemas for exactly the tools they name" {
@@ -2411,6 +2427,9 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
     var found: std.ArrayList(Tool) = .empty;
     var names: std.StringHashMap(void) = .init(scratch);
     defer names.deinit();
+    // Invariant across the loop below: one server, one uri. Hoisting it
+    // verbatim keeps every per-tool answer byte-identical.
+    const server_preset = presetForServer(server);
     for (tools) |item| {
         const entry = switch (item) {
             .object => |o| o,
@@ -2439,7 +2458,8 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
             error.NameTooLong => continue,
             else => return null,
         };
-        if (terseForServer(server, name)) |terse| {
+        const terse_hit = if (server_preset) |preset| terseForPreset(preset, name) else null;
+        if (terse_hit) |terse| {
             const terse_description = presetDescription(arena, terse) catch return null;
             found.append(arena, .{ .name = kept_name, .exposed = exposed, .description = terse_description, .schema = terse.schema }) catch return null;
             continue;

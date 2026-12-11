@@ -57,14 +57,30 @@ unfixed=0
 # struct is the same declaration written inside one, and nothing else in the
 # tree spells a name that way. So a line is a definition when it matches one of
 # those and the name is a word on it.
+# Answers for the most recently asked-about source. Sources never change
+# mid-run (this script writes citations, not sources), so the last file's
+# definition list and line count stay valid; asking about another file
+# rebuilds neither from scratch, only repoints at its cache file.
+defs_for=
+defs_file=
+lines_for=
+lines=
+
 defs() {
   # Read once per file per run: the same source answers every citation that
   # names it, and the list is what the whole run is asked for. The file is
   # read as it stands at the first citation that names it, which is where a
   # rewrite above (there is none: this script writes citations, not sources)
-  # would have been a stale answer.
-  cache="$defs_dir/$(printf '%s' "$1" | tr '/.' '__')"
-  if [ ! -f "$cache" ]; then
+  # would have been a stale answer. Sets $defs_file for $1 instead
+  # of printing the whole list: the caller greps the cache file directly,
+  # so a citation pays one awk over the cache, not a cat of it plus a pipe.
+  if [ "$1" = "$defs_for" ]; then
+    return
+  fi
+  defs_for="$1"
+  lines_for=
+  defs_file="$defs_dir/$(printf '%s' "$1" | tr '/.' '__')"
+  if [ ! -f "$defs_file" ]; then
     awk '
       match($0, /^[ \t]*(pub )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
         rest = substr($0, RSTART, RLENGTH)
@@ -75,9 +91,9 @@ defs() {
           seen[name] = 1
         }
       }
-    ' "$1" > "$cache"
+    ' "$1" > "$defs_file.tmp"
+    mv "$defs_file.tmp" "$defs_file"
   fi
-  cat "$cache"
 }
 
 for file in "$@"; do
@@ -142,8 +158,8 @@ for file in "$@"; do
     fi
 
     if [ -n "$sym" ]; then
-      path_defs="$(defs "$path")"
-      got="$(printf '%s\n' "$path_defs" | awk -v s="$sym" '$1 == s { print $2 }')"
+      defs "$path"
+      got="$(awk -v s="$sym" '$1 == s { print $2 }' "$defs_file")"
       if [ -z "$got" ]; then
         printf '%s: cites %s, which %s does not define\n' "$file" "$sym" "$path" >> "$tmp"
         unfixed=1
@@ -223,7 +239,17 @@ for file in "$@"; do
       fi
     fi
 
-    lines="$(awk 'END { print NR }' "$path")"
+    # A paired citation whose line is already its definition and whose span
+    # is that single line is in range by construction: got is a line of
+    # $path (the definitions were read from it), so the range walk below
+    # can only pass. Spans naming a range, and bare citations, keep it.
+    if [ -n "$sym" ] && [ "$span" = "$want" ]; then
+      continue
+    fi
+    if [ "$path" != "$lines_for" ]; then
+      lines_for="$path"
+      lines="$(awk 'END { print NR }' "$path")"
+    fi
     # Numeric coercion also rejects enormous references without shell integer overflow.
     if ! awk -v first="$want" -v last="${span##*-}" -v lines="$lines" \
       'BEGIN { exit !((first + 0) >= 1 && (last + 0) >= (first + 0) && (last + 0) <= (lines + 0)) }'; then
