@@ -60,22 +60,32 @@ if [ -n "$unexact" ]; then
 fi
 pins="$pinned_lines"
 test -n "$pins" || { echo "$manifest pins no package, so this dependency set is undeclared" >&2; exit 1; }
-# A here-document rather than a pipe: a pipe would run the loop in a subshell
-# and throw away the bad=1 it sets.
-while read -r pin; do
-  awk -v pin="$pin" '
+# One pass over the lock for every pin, rather than one awk per pin re-reading
+# it: the Harbor lock is 2,339 lines and a pin's absence is only known at the
+# end, so the per-pin form read that file once per pin besides spawning an awk
+# each time. Which pins are missing is asked of the one pass, in pin order.
+missing_pins="$(awk -v pins="$pins" '
     function norm(s) { s = tolower(s); gsub(/[-._]+/, "-", s); return s }
-    BEGIN { split(pin, wanted, "==") }
-    split($1, actual, "==") == 2 && norm(actual[1]) == norm(wanted[1]) && actual[2] == wanted[2] { found = 1 }
-    END { exit !found }
-  ' "$lock" || {
+    BEGIN {
+      n = split(pins, pinlist, "\n")
+      for (i = 1; i <= n; i++) {
+        split(pinlist[i], wanted, "==")
+        wantname[i] = norm(wanted[1]); wantver[i] = wanted[2]; pinof[i] = pinlist[i]
+      }
+    }
+    split($1, actual, "==") == 2 {
+      an = norm(actual[1])
+      for (i = 1; i <= n; i++) if (!found[i] && an == wantname[i] && actual[2] == wantver[i]) found[i] = 1
+    }
+    END { for (i = 1; i <= n; i++) if (!found[i]) print pinof[i] }
+  ' "$lock")"
+if [ -n "$missing_pins" ]; then
+  printf '%s\n' "$missing_pins" | while read -r pin; do
     echo "$manifest pins $pin, which $lock does not: the lock is older than the pin, so a run installs a release the manifest no longer names" >&2;
     echo "regenerate it with the 'uv pip compile' at the top of $manifest" >&2;
-    bad=1;
-  }
-done <<EOF
-$pins
-EOF
+  done
+  bad=1;
+fi
 awk -v manifest="$manifest" '
   /^[[:space:]]*#/ {
     line = $0; sub(/^[[:space:]]*#[[:space:]]*/, "", line); sub(/^via[[:space:]]+/, "", line);

@@ -365,7 +365,11 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             continue;
         }
         const text = readHead(io, scratch, dir, rel, entry.name, stat.size) orelse continue;
-        const name = skillName(scratch, entry.name, text) catch |err| switch (err) {
+        // One split for both readers: `skillName` and `skillDescription`
+        // each cut the same frontmatter, so the head was walked twice and
+        // the closing-delimiter search repeated for every skill.
+        const split = splitFrontmatter(text);
+        const name = skillNameIn(scratch, entry.name, fieldIn(split.block, "name")) catch |err| switch (err) {
             error.InvalidName => {
                 net.note(io, arena, "microagent: skill {s} is skipped: a name may hold only letters, digits, dot, dash and underscore\n", .{chat.safeTextAll(arena, entry.name)});
                 continue;
@@ -388,7 +392,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             net.note(io, arena, "microagent: skill {s} is already loaded from another directory; the first one wins\n", .{chat.safeTextAll(arena, name)});
             continue;
         }
-        const stated = skillDescription(text);
+        const stated = skillDescriptionIn(split, fieldIn(split.block, "description"));
         const description = arena.dupe(u8, stated[0..@min(stated.len, max_skill_description_bytes)]) catch |err| {
             net.note(io, arena, "microagent: skill {s}: its description could not be read ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
@@ -492,7 +496,11 @@ fn sortByName(items: []Skill) void {
 /// both as one thing, and the caller would report a name it could not hold as
 /// a name it could not spell.
 fn skillName(arena: std.mem.Allocator, dir_name: []const u8, text: []const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
-    const named = field(text, "name") orelse dir_name;
+    return skillNameIn(arena, dir_name, field(text, "name"));
+}
+
+fn skillNameIn(arena: std.mem.Allocator, dir_name: []const u8, named_field: ?[]const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
+    const named = named_field orelse dir_name;
     const raw = if (named.len == 0) dir_name else named;
     if (raw.len == 0 or raw.len > max_name_bytes) return error.InvalidName;
     for (raw) |c| {
@@ -506,13 +514,16 @@ fn skillName(arena: std.mem.Allocator, dir_name: []const u8, text: []const u8) (
 /// line of the body. A body written as `# Heading` then prose has its heading
 /// as the description, which is the line its author wrote for a reader first.
 fn skillDescription(text: []const u8) []const u8 {
-    const body = splitFrontmatter(text).body;
+    const split = splitFrontmatter(text);
+    return skillDescriptionIn(split, fieldIn(split.block, "description"));
+}
+
+fn skillDescriptionIn(split: Split, stated: ?[]const u8) []const u8 {
     // A `description:` with nothing after it reads as absent, the same rule
     // `skillName` applies to `name:`. Left as the field's own empty value the
     // listing showed a skill with no line at all, while a file that left the
     // key out entirely got its heading.
-    const stated = field(text, "description");
-    const line = if (stated == null or stated.?.len == 0) firstLine(body) else stated.?;
+    const line = if (stated == null or stated.?.len == 0) firstLine(split.body) else stated.?;
     return std.mem.trim(u8, line, " \t\r\n");
 }
 
@@ -559,7 +570,13 @@ fn splitFrontmatter(raw: []const u8) Split {
 /// space keeps it, and a key the block does not carry answers null the way an
 /// absent block does.
 fn field(raw_text: []const u8, key: []const u8) ?[]const u8 {
-    const block = splitFrontmatter(raw_text).block;
+    return fieldIn(splitFrontmatter(raw_text).block, key);
+}
+
+/// `field` over a block `splitFrontmatter` already cut: one skill is split
+/// for its name and again for its description, and the second split only
+/// re-walked the same lines to reach the same block.
+fn fieldIn(block: []const u8, key: []const u8) ?[]const u8 {
     var lines = std.mem.splitScalar(u8, block, '\n');
     while (lines.next()) |raw| {
         const line = std.mem.trim(u8, raw, " \t\r");
