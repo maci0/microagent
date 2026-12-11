@@ -1853,6 +1853,24 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
             "no shell:",
         ),
         (
+            "a floating runner label",
+            (
+                "permissions:\n  contents: read\nconcurrency:\n  group: g\n"
+                "jobs:\n  lint:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: echo ok\n"
+            ),
+            "floating label",
+        ),
+        (
+            "a floating runner label in a matrix row",
+            (
+                "permissions:\n  contents: read\nconcurrency:\n  group: g\n"
+                "jobs:\n  lint:\n    runs-on: ${{ matrix.os }}\n    timeout-minutes: 5\n"
+                "    strategy:\n      matrix:\n        include:\n          - os: ubuntu-latest\n"
+                "    steps:\n      - run: echo ok\n"
+            ),
+            "floating label",
+        ),
+        (
             "a composite checkout that keeps its credentials",
             "runs:\n  using: composite\n  steps:\n    - uses: actions/checkout@" + "a" * 40 + " # v7.0.1\n",
             "persist-credentials",

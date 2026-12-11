@@ -1716,7 +1716,27 @@ check-asset-run: zig-release-version python-floor
 # records the commit date rather than the minute the release was cut. The
 # stamp is applied after the renames, so an interrupted run never leaves a
 # stamped name over unstamped bytes.
+#
+# A tagged build refuses a dirty tree for the same reason the SBOM's commit
+# has to be this tree's: `make sbom` names `git log -1` in its document
+# namespace and `release.yml` attests the digests against the tag's commit,
+# so assets built from uncommitted edits would publish under that commit's
+# name and attest under it too -- a rebuild of the tagged source would then
+# not reproduce them, which is the claim `check-reproducible` exists to make.
+# The refusal is over BUILD_INPUT_PATHS (the paths the build reads) plus the
+# whole-tree tracked diff `check-reproducible` asks, because a manifest the
+# inventory names is also an input to what the release describes. An untagged
+# rehearsal is the working tree's own business and stays as it was.
 release-assets: zig-release-version
+	@if [ -n "$(TAG)" ]; then \
+	  dirty="$$(git diff --name-only --no-renames HEAD --; git ls-files --others --exclude-standard -- $(BUILD_INPUT_PATHS))"; \
+	  test -z "$$dirty" || { \
+	    echo "release-assets refuses a tagged build from a dirty tree:" >&2; \
+	    printf '%s\n' "$$dirty" >&2; \
+	    echo "the assets and the SBOM would name HEAD while containing uncommitted edits, so no rebuild of the tag reproduces them: commit or stash the edits first" >&2; \
+	    exit 1; \
+	  }; \
+	fi
 	rm -rf dist
 	mkdir -p dist
 	@set -eu; for target in $(RELEASE_TARGETS); do \
@@ -2061,6 +2081,15 @@ check-reproducible: zig-release-version
 # each pin carries is the third count: a pin the document records as declared is
 # one the manifests record as a root, so the ninety the benchmark harness pulls
 # in cannot be described as direct dependencies of the tree.
+#
+# The document is also regenerated over the same stand-ins under a second
+# epoch, locale and timezone, and the two are compared after the two date
+# fields the epoch legitimately moves are normalised away. `check-reproducible`
+# covers the binaries' bytes; the inventory's are decided by this generator's
+# sorts and its `date` conversion, and nothing compared two inventories, so a
+# locale-sensitive `sort` or a wall-clock fallback here would publish a
+# sidecar no second run reproduces -- the check-sbom stand-ins are what a
+# release's `make sbom` runs over, so the comparison belongs beside them.
 check-sbom:
 	@set -eu; \
 	dir="$$(mktemp -d)"; \
@@ -2115,7 +2144,24 @@ check-sbom:
 	  echo "$$doc is $$mode, not the published 0o644: sbom.sh stages through mktemp (0600), so the inventory ships the builder's staging mode unless it names one, and a packager tarring dist/ records that instead of a function of the source" >&2; \
 	  exit 1; \
 	}; \
-	echo "$$doc names both stand-in assets with their digests, all $$pins declared pins and the zig $$toolchain toolchain"
+	dir2="$$(mktemp -d)"; \
+	trap 'rm -rf "$$dir" "$$dir2"' EXIT; \
+	for name in microagent-v0.0.0-x86_64-linux-musl microagent-v0.0.0-LICENSE; do \
+	  cp "$$dir/$$name" "$$dir2/$$name"; \
+	done; \
+	LC_ALL=C.UTF-8 TZ=Asia/Tokyo SOURCE_DATE_EPOCH=1800000000 \
+	SHA256_CMD="$$($(SHA256_CMD))" SHA1_CMD="$$($(SHA1_CMD))" \
+	  ZIG_VERSION="$$toolchain" \
+	  sh scripts/sbom.sh "$$dir2" lint-requirements.txt $(HARBOR_DIR)/requirements.lock >/dev/null; \
+	doc2="$$dir2/microagent-v0.0.0.spdx.json"; \
+	test -f "$$doc2" || { echo "the second generator run wrote no $$doc2" >&2; exit 1; }; \
+	sed 's/"created": "[^"]*"/"created": "normalized"/; s/"annotationDate": "[^"]*"/"annotationDate": "normalized"/' "$$doc" > "$$dir/first.normalized"; \
+	sed 's/"created": "[^"]*"/"created": "normalized"/; s/"annotationDate": "[^"]*"/"annotationDate": "normalized"/' "$$doc2" > "$$dir/second.normalized"; \
+	cmp "$$dir/first.normalized" "$$dir/second.normalized" || { \
+	  echo "$$doc and $$doc2 differ beyond the epoch's two date fields, so the inventory is not reproducible under a second locale and timezone" >&2; \
+	  exit 1; \
+	}; \
+	echo "$$doc names both stand-in assets with their digests, all $$pins declared pins and the zig $$toolchain toolchain, and regenerates byte-identically (modulo its two epoch dates) under another locale and timezone"
 
 clean:
 	rm -rf zig-out .zig-cache dist $(CROSS_PREFIX) $(HARBOR_DIR)/microagent-*-linux-musl $(HARBOR_DIR)/microagent-*-linux-musl.tmp

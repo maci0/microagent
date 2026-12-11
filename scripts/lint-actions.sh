@@ -36,6 +36,13 @@
 #        property that matters; whether the older run is cancelled is a policy
 #        decision the release workflow deliberately answers the other way,
 #        because a cancelled publish leaves a half-written release.
+#      - every `runs-on:` label must name a versioned image, never a floating
+#        `-latest` alias. The alias resolves to whatever image GitHub currently
+#        points it at, so the host tool versions and the runner's own
+#        `uname -m` change without a diff in this tree; a versioned label
+#        (`ubuntu-24.04`, `macos-15`) is the same image until a row here is
+#        changed on purpose, checked on the spelling so a matrix alias cannot
+#        hide it either.
 #      - every `actions/checkout` step must set `persist-credentials: false`.
 #        The default writes the job's token into `.git/config`, where a later
 #        step that runs a build script, a test, or a fetched dependency has it
@@ -327,6 +334,36 @@ for filename in sys.argv[1:]:
         # the runner reports. Refuse the combination here.
         if "uses" in job and "steps" in job:
             workflow_message(job_key, f"job {label} declares both uses: and steps:, so its steps never run: a reusable-workflow caller has no steps of its own")
+        # A floating runner label (`ubuntu-latest`) names no image this tree
+        # chose: GitHub retargets it without a diff here, moving the host's
+        # preinstalled tools and `uname` answers under the build. A versioned
+        # label is checked on its spelling here rather than trusted, and the
+        # matrix rows of a `runs-on: ${{ matrix.os }}` are checked member by
+        # member, so a floating alias cannot hide behind the expression. An
+        # expression no matrix in this job owns is the runner's to judge.
+        runs_on = job.get("runs-on")
+        if runs_on is not None:
+            labels = []
+            if isinstance(runs_on, yaml.ScalarNode):
+                labels.append(text_of(runs_on))
+            elif runs_on.tag == "tag:yaml.org,2002:seq":
+                labels.extend(text_of(item) for item in runs_on.value)
+            strategy = job.get("strategy")
+            if isinstance(strategy, yaml.MappingNode):
+                strategy_fields = fields(strategy)
+                matrix_node = strategy_fields.get("matrix")
+                if isinstance(matrix_node, yaml.MappingNode):
+                    matrix_fields = fields(matrix_node)
+                    include_node = matrix_fields.get("include")
+                    if isinstance(include_node, yaml.SequenceNode):
+                        for row in include_node.value:
+                            for row_value in fields(row).values():
+                                if isinstance(row_value, yaml.ScalarNode):
+                                    labels.append(row_value.value)
+            for label_text in labels:
+                lowered = label_text.lower()
+                if lowered.endswith("-latest") or lowered == "latest":
+                    workflow_message(runs_on, f"job {label} may run on the floating label {label_text!r}, which GitHub retargets to a new image without a diff here: name a versioned runner (for example ubuntu-24.04 or macos-15) so the build host is a choice in this tree")
         # A job with neither `steps:` nor a job-level `uses:` runs nothing:
         # the steps pass below skips it as a reusable-workflow caller, but
         # it calls nothing either, so a job whose steps were deleted in an
