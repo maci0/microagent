@@ -206,10 +206,26 @@ def kill_traced(pids: set[int]) -> None:
     # from holding the signal until it is continued; the wait below ends
     # when nothing traced is left to report, which is also the case where
     # every one of them was already reaped.
+    #
+    # The wait is bounded, and a pid still unreaped past the bound is
+    # dropped rather than waited on forever: cleanup runs in `_peak_rss_kb`'s
+    # `finally` under `_measure_lock`, so a traced process that never dies
+    # on SIGKILL -- stopped in uninterruptible sleep, or a stop the resume
+    # below cannot deliver -- held that lock and spun here for the life of
+    # the process, deadlocking every later measurement behind a cleanup
+    # meant to take milliseconds. Dropping is the same answer the
+    # `ChildProcessError` path below gives a pid already gone: the caller
+    # is already failing the measurement, and a descendant the kernel will
+    # not reap is not this function's to wait out. The bound is well past
+    # a SIGKILLed process's exit stop by orders of magnitude.
+    deadline = time.monotonic() + 30.0
     for pid in sorted(pids, reverse=True):
         with suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)
     while pids:
+        if time.monotonic() > deadline:
+            pids.clear()
+            break
         for pid in list(pids):
             try:
                 seen, status = os.waitpid(pid, os.WNOHANG | WALL)

@@ -57,6 +57,18 @@ bad=0
 # neither verified against a pin nor reachable from a root, and the orphan check
 # below reports that.
 manifest_text="$(cat "$manifest")"
+# The lock is read into a snapshot too, for the same reason one step wider:
+# the manifest snapshot above is taken now and the lock was read from its
+# path much later, at the awk below, so a manifest rewritten between the two
+# reads (an editor saving, a concurrent checkout or regeneration) answered
+# from the old manifest against a lock the new manifest was never checked
+# against -- and the gate passed a pair no single pair of files ever
+# described, at the exact moment a bump was landing. Reading both now
+# narrows that to one pair, and the re-read before the verdicts below
+# refuses a pair that changed under the check rather than reporting on a
+# snapshot the tree no longer holds: a refusal to describe a moving pair
+# is the honest answer, and the next run describes the settled one.
+lock_text="$(cat "$lock")"
 # A requirement name allows one optional extras bracket (`pkg[extra]==1.0`),
 # which uv writes into a lock verbatim: a name pattern without the bracket
 # read such a line as no pin at all, so the set was refused as undeclared, and
@@ -95,7 +107,7 @@ test -n "$pins" || { echo "$manifest pins no package, so this dependency set is 
 # the same order the separate passes did, and a pin's absence is still only
 # known at the end, which the one pass keeps.
 roots="$(printf '%s\n' "$pins" | awk '{ sub(/==.*/, ""); printf "%s ", $0 }')"
-lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
+lock_scan="$(printf '%s\n' "$lock_text" | awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
     function norm(s) { s = tolower(s); sub(/\[.*/, "", s); gsub(/[-._]+/, "-", s); return s }
     function finish() { if (name != "" && (hashes == 0 || malformed)) print "unverified=" name }
     BEGIN {
@@ -164,7 +176,18 @@ lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
       for (idx = 1; idx <= m; idx++) { c = queue[idx]; k = split(rev[c], ch, " "); for (j = 1; j <= k; j++) if (ch[j] != "" && !(ch[j] in seen)) { seen[ch[j]] = 1; queue[++m] = ch[j] } }
       for (i = 1; i <= nseq; i++) if (!(seq[i] in seen)) print "orphan=" seq[i]
     }
-  ' "$lock")"
+  ' -)"
+# (the scan above reads the snapshot on stdin, so a lock line spelling any
+# heredoc marker cannot truncate what the awk sees)
+# A pair rewritten while the scan above ran is a pair these verdicts do not
+# describe: refuse it as undeclared rather than pass or fail a snapshot the
+# tree no longer holds, which is the torn read the snapshots above exist to
+# close, from the other side. The re-read is a comparison, not a second
+# answer: nothing below reads either path again.
+if [ "$(cat "$manifest")" != "$manifest_text" ] || [ "$(cat "$lock")" != "$lock_text" ]; then
+  echo "$manifest or $lock changed while this check ran, so no single pair was checked; run it again" >&2;
+  exit 1;
+fi
 missing_pins="$(printf '%s\n' "$lock_scan" | sed -n 's/^missing=//p')"
 unread_lines="$(printf '%s\n' "$lock_scan" | sed -n 's/^unread=//p')"
 unverified="$(printf '%s\n' "$lock_scan" | sed -n 's/^unverified=//p')"
