@@ -393,13 +393,34 @@ def write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
     the other's head, and a reader (the upload awaited after the config
     write in `setup`) never sees a torn file. The rename is atomic.
     Sync, so it is called from sync code only; `write_log` shares it.
+
+    The staging file is synced before the rename and its directory after
+    it, the order `net.writeFileAtomic` uses in the Zig writer this mirrors:
+    without the first, a power loss after the rename leaves the name in
+    place over bytes the disk never took, and without the second it can
+    lose the name itself. A directory that cannot be opened or synced
+    (Windows has no fsyncable directory handle) is skipped rather than
+    failing a write whose bytes are already durable.
     """
     fd, staging = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             os.fchmod(handle.fileno(), mode)
             handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
         Path(staging).replace(path)
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+        except OSError:
+            pass
+        else:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(dir_fd)
     except BaseException:
         with suppress(OSError):
             Path(staging).unlink()

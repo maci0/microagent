@@ -14,6 +14,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- Sync the results file after `record_run_row` appends or repairs a row, and
+  its directory when the call created the file, so a row reported as recorded
+  survives a power loss; the Harbor adapter's `write_atomic` now syncs its
+  staging file before the rename and its directory after it, the order the
+  binary's own atomic writer uses.
+
 ### Added
 
 - `make lintenv` builds the pinned linter venv in gitignored `.scratch/lintenv`

@@ -1345,6 +1345,7 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
         check_rows_distinct_runs_kept(bench / name, bench / results, env, agent)
     check_rows_concurrent(fixture, env)
     check_rows_partial_append(fixture, env)
+    check_rows_synced(fixture, env)
     check_parallel(fixture, env)
     check_missing_harness_refused(bench, env)
     check_monotonic_clocks(directory, env)
@@ -1566,6 +1567,51 @@ def check_rows_partial_append(fixture: Path, env: dict[str, str]) -> None:
     result = record(results, env, '{"run":"unterminated","agent":"row-agent"}', "agent")
     expect(result.returncode == 0, result)
     expect(results.read_text(encoding="utf-8") == whole + "\n", "a rerun of the repaired row appended a second one")
+
+
+def check_rows_synced(fixture: Path, env: dict[str, str]) -> None:
+    """A recorded row is synced to disk before the recorder returns.
+
+    The flush alone leaves the row in the kernel page cache, where every later
+    reader in this boot sees it and a power loss loses it: the caller told the
+    measurement was recorded comes back to a results file without the row.
+    The recorder is exercised with ``os.fsync`` replaced by a line the fixture
+    copy carries in place of the real call, one recorder run per mutation
+    shape, and the replacement raises: a recording or a repair that returns
+    without its sync fails, and one whose sync is only reached after the row
+    is claimed recorded fails the same way. A fresh results file also syncs
+    its parent directory, for the directory entry the creation published.
+    """
+    source = (ROOT / "bench/rows.sh").read_text(encoding="utf-8")
+    needle = "os.fsync(handle.fileno())"
+    expect(source.count(needle) >= 2, "the recorder no longer syncs at the lines this stand-in replaces")
+    broken = fixture / "bench" / "rows-unsynced.sh"
+    broken.write_text(source.replace(needle, 'raise OSError("no fsync here")'), encoding="utf-8")
+    results = fixture / "bench" / "synced-results.jsonl"
+
+    def record_broken(row: str) -> subprocess.CompletedProcess[str]:
+        script = '. "$ROWS"\nrecord_run_row "$RESULTS" "$ROW" agent\n'
+        # because: the real recorder logic, over a synthetic results file and a refusing fsync
+        return subprocess.run(  # noqa: S603
+            ["/bin/sh", "-c", script],
+            cwd=ROOT,
+            env=dict(env, ROWS=str(broken), RESULTS=str(results), ROW=row),
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+
+    # A fresh append, a fragment repair, and a whole-row repair each sync
+    # before the row they make durable is reported as recorded.
+    for body, row in (
+        ("", '{"run":"synced-fresh","agent":"row-agent"}'),
+        ('{"run": "synced-fragment", "agent": "row", "wa', '{"run":"synced-after","agent":"row-agent"}'),
+        ('{"run": "synced-whole", "agent": "row-agent"}', '{"run":"synced-whole","agent":"row-agent"}'),
+    ):
+        results.write_text(body, encoding="utf-8")
+        result = record_broken(row)
+        expect(result.returncode != 0, f"an unsynced record ({row}) returned success: {result}")
 
 
 def record(results: Path, env: dict[str, str], row: str, *fields: str) -> subprocess.CompletedProcess[str]:

@@ -145,6 +145,7 @@ with open(path, "a+b") as handle:
     # the results files are append-only and never shrink, so reading one whole
     # per recorded row made every row cost the bytes of all rows before it.
     lock(handle)
+    created = os.path.exists(path)
     size = os.fstat(handle.fileno()).st_size
     # A crashed append left no newline after the last row it wrote, so the tail
     # is repaired before this call compares or writes anything: see the comment
@@ -174,8 +175,12 @@ with open(path, "a+b") as handle:
             if isinstance(whole, dict):
                 handle.seek(0, os.SEEK_END)
                 handle.write(bytes([10]))
+                handle.flush()
+                os.fsync(handle.fileno())
             else:
                 os.ftruncate(handle.fileno(), cut)
+                handle.flush()
+                os.fsync(handle.fileno())
     # The needle spellings and whether the gate applies at all depend
     # only on `run`, never on the line, so they are built once here instead
     # of on every line of a long results file. The spellings are the
@@ -231,8 +236,40 @@ with open(path, "a+b") as handle:
             and row_.get("run") == run
             and tuple(row_.get(name) for name in fields) == key
         ):
+            # A repair above already synced its write before this exit, so the
+            # row found here is durable either way: the flush and sync that
+            # made it so ran before the comparison that found it.
             sys.exit(0)
     handle.write((row_text + chr(10)).encode("utf-8"))
     handle.flush()
+    # The flush above puts the row in the kernel page cache, where every later
+    # reader in this boot sees it, and the close that ends the with block takes
+    # no further step: a power loss between the flush and the disk taking the
+    # bytes loses a row this call already reported as recorded, beside the
+    # committed rows it extends. The session log in src/session.zig syncs every
+    # record for the same reason; this recorder is the other durable append in
+    # the tree and owes the same flush, once per row, before it returns. A
+    # repair write above is synced at the point it is made, so a repair whose
+    # row turns out to be this run row is durable before the exit above.
+    os.fsync(handle.fileno())
+    if not created:
+        # The file sync covers the bytes, not the directory entry that names
+        # them when this call created the file: a power loss there loses the
+        # whole results file with the row in it. Sync the parent directory
+        # once, on creation only, the way the session log syncs its entry on
+        # the first record alone. A directory that cannot be synced is a host
+        # whose entries are durable by construction or not at all, and the
+        # file sync above is the whole guarantee there.
+        try:
+            dir_fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY)
+        except OSError:
+            pass
+        else:
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(dir_fd)
 ' "$@"
 }

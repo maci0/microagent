@@ -1681,6 +1681,34 @@ def check_harbor_connection_values(binary: Path, root: Path, url: str) -> None:
             expect(adapter.base_url() == value and adapter.api_key() == "fixture", value)
 
 
+def check_harbor_write_atomic_syncs(root: Path) -> None:
+    """The adapter staging write is synced before and after its rename.
+
+    ``write_atomic`` mirrors ``net.writeFileAtomic`` in miniature: the config
+    it writes is uploaded to the container on the strength of the rename, and a
+    synced staging file renamed without a directory sync can still lose the
+    name. With ``os.fsync`` made to raise, the write must fail and leave no
+    file at the destination, rather than report bytes that a power loss
+    takes: a rename over unsynced bytes is the half-written file the atomic
+    writer exists never to publish.
+    """
+    adapter = load_harbor()
+    target = root / "config.toml"
+    with patch.object(adapter.os, "fsync", side_effect=OSError("no fsync here")):
+        try:
+            adapter.write_atomic(target, 'model = "fixture"\n')
+        except OSError:
+            pass
+        else:
+            raise AssertionError("write_atomic reported a write whose sync failed")
+    expect(not target.exists(), "an unsynced write was renamed into place")
+    staging = [entry for entry in root.iterdir() if entry.suffix == ".tmp"]
+    expect(not staging, f"the failed write left its staging file behind: {staging}")
+    adapter.write_atomic(target, 'model = "fixture"\n')
+    expect(target.read_text(encoding="utf-8") == 'model = "fixture"\n', "a synced write did not land")
+    expect((target.stat().st_mode & 0o777) == 0o600, "the synced write lost its mode")
+
+
 def check_acp_envelopes(binary: Path, root: Path, url: str) -> None:
     """A request is answered once, and a notification is not answered at all.
 
@@ -1811,6 +1839,7 @@ if __name__ == "__main__":
             check_compressed_error(binary, Path(temp))
             check_harbor_numbers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_harbor_connection_values(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_harbor_write_atomic_syncs(Path(temp))
         finally:
             server.shutdown()
             thread.join()
