@@ -76,10 +76,17 @@ awk '
     # the run, and left the block open over prose a renderer shows outside
     # it -- unchecked for the tabs and trailing spaces the gate exists for,
     # and reported as an unclosed fence the file does not have. The CRLF
-    # itself is still refused on its own line below.
+    # itself is still refused on its own line below. The stripping runs
+    # only on a fence candidate (a run of three or more backticks or
+    # tildes): `core` is read only by the closing test, which is itself
+    # reached only past that candidate check, so the two substitutions
+    # over every line of every file -- the bulk of this pass -- bought
+    # nothing on the lines that were never candidates.
     core = s
-    sub(/\r$/, "", core)
-    sub(/[ \t]+$/, "", core)
+    if (run >= 3 && (c == "`" || c == "~")) {
+      sub(/\r$/, "", core)
+      sub(/[ \t]+$/, "", core)
+    }
   }
   # The fence state belongs to one file. Left to run from the file before, an
   # unclosed fence in one file is cancelled by the first fence in the next, and
@@ -139,19 +146,53 @@ awk '
   }
 ' "$@" > "$tmp"
 
-# The last line and the newline after it, which awk cannot see: a file whose
-# last line is blank carries a trailing blank line, and one whose last byte is
-# not a newline makes every later diff report that line as rewritten.
-for file in "$@"; do
-  last_byte="$(tail -c 1 "$file")"
-  last_line="$(tail -n 1 "$file")"
-  if [ -n "$last_byte" ]; then
-    printf '%s: no newline at the end of the file; the next diff reports the last line as changed\n' "$file" >> "$tmp"
-  fi
-  if [ -z "$last_line" ]; then
-    printf '%s: a blank line at the end of the file\n' "$file" >> "$tmp"
-  fi
-done
+# The last line and the newline after it, which the line pass above cannot
+# see: a file whose last line is blank carries a trailing blank line, and one
+# whose last byte is not a newline makes every later diff report that line as
+# rewritten. One awk process asks it of every file, where the shell loop this
+# replaced forked two `tail`s per file -- 34 processes for the tracked set,
+# each a fork and exec to read one byte or one line. The record separator is
+# a byte the text never carries in practice (SOH, \001), so each file arrives
+# as one record holding its whole bytes, final newline included, and the last
+# byte and last line are read off it directly. A SOH inside a file splits it
+# into fragments that are rejoined with the separator, restoring the bytes;
+# the one shape this cannot see is a file whose last byte is the separator
+# itself after a newline, which awk reports as ending at that newline. Files
+# in ARGV are walked in order so an empty file -- no record at all -- is still
+# named: its last line is blank, as `tail -n 1` of it read.
+awk '
+  function emit(file, rec,   n, parts, ends_nl) {
+    if (file == "") return
+    ends_nl = (length(rec) > 0 && substr(rec, length(rec), 1) == "\n")
+    if (length(rec) > 0 && !ends_nl)
+      printf "%s: no newline at the end of the file; the next diff reports the last line as changed\n", file
+    if (length(rec) == 0) { printf "%s: a blank line at the end of the file\n", file; return }
+    n = split(rec, parts, "\n")
+    if (ends_nl) {
+      if (n >= 2 && parts[n - 1] == "") printf "%s: a blank line at the end of the file\n", file
+    } else if (parts[n] == "") printf "%s: a blank line at the end of the file\n", file
+  }
+  BEGIN {
+    RS = sprintf("%c", 1)
+    SOH = RS
+    for (i = 1; i < ARGC; i++) files[i] = ARGV[i]
+    nfiles = ARGC - 1
+    idx = 1; cur = ""; rec = ""
+  }
+  {
+    # A later fragment of the file already in hand (a SOH inside it split
+    # the record) rejoins before the walk below: asked first, a fragment
+    # would read as the next file still to come, skip past files never
+    # started, and name them blank from empty records they never gave.
+    if (FILENAME == cur) { rec = rec SOH $0; next }
+    while (idx <= nfiles && FILENAME != files[idx]) { emit(files[idx], ""); idx++ }
+    emit(cur, rec); cur = FILENAME; rec = $0; idx++
+  }
+  END {
+    emit(cur, rec)
+    while (idx <= nfiles) { emit(files[idx], ""); idx++ }
+  }
+' "$@" >> "$tmp"
 
 if [ -s "$tmp" ]; then
   sort "$tmp" >&2

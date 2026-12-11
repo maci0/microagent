@@ -39,73 +39,98 @@
 # tool fails the job there rather than passing the suite without it.
 set -eu
 
+# The two probes are independent -- neither verdict waits on the other tool
+# answering -- so they run at once and the waits below collect them in the
+# fixed rg, ast-grep order the messages print in. Probed one after the other
+# with a hung first tool, an equally hung second paid a second full deadline
+# (ten seconds on this host, where the installed ast-grep hangs its
+# `--version`): the bound a reader waits out is the longest single probe,
+# not their sum. `probe_one` runs in this shell (never in a command
+# substitution, whose subshell would orphan the background pid it prints)
+# and leaves the probe and watchdog pids in `probe_pid`/`watchdog_pid` for
+# the caller to file per tool.
+probe_one() {
+  probe_pid=""
+  "$1" --version >/dev/null 2>&1 &
+  probe_pid=$!
+  ( sleep 5; kill -KILL "$probe_pid" 2>/dev/null ) >/dev/null 2>&1 &
+  watchdog_pid=$!
+}
+# Reap one probe and its watchdog, leaving the probe's status in `reap_rc`:
+# a probe answered (or killed past the deadline) is reaped by the `wait` on
+# the probe itself, and the watchdog is killed and reaped here whether the
+# probe answered or timed out, so no sleeper outlives the gate. Guarded
+# throughout: under `set -e` a bare `wait` of a killed or failed probe (137
+# past the deadline, 127 when it cannot spawn) would exit with the probe's
+# status before the refusal below could print.
+reap_one() {
+  reap_rc=""
+  wait "$1" 2>/dev/null || reap_rc=$?
+  kill "$2" 2>/dev/null || true
+  wait "$2" 2>/dev/null || true
+  case "$reap_rc" in
+  '') reap_rc=0 ;;
+  esac
+}
+
 bad=0
-for tool in rg ast-grep; do
-  found="$(command -v "$tool" 2>/dev/null || true)"
-  if [ -z "$found" ]; then
-    bad=1
-    case "$tool" in
-    rg)
-      echo "check-delegated-tools: rg is not on PATH, so the tests that drive the search tool skip themselves and the runner counts a skip as a pass; install it (macOS: 'brew install ripgrep'; Debian/Ubuntu: 'apt-get install ripgrep')" >&2
-      ;;
-    ast-grep)
-      echo "check-delegated-tools: ast-grep is not on PATH, so the tests that drive the ast tool skip themselves and the runner counts a skip as a pass; install it (macOS: 'brew install ast-grep'; or 'cargo install ast-grep')" >&2
-      ;;
-    esac
-    continue
-  fi
-  # Found by name; now prove it spawns and answers. Output is discarded:
-  # `--version` text differs by build and says nothing here beyond that the
-  # program ran, which is all this gate is entitled to claim. The resolved
-  # path is run, not the name: a PATH re-search (as `timeout` does) falls
-  # through to a later match when the first cannot exec (a gone interpreter
-  # reads as ENOENT) and answers for a program the tests -- which spawn the
-  # first match -- never reach.
-  # The bound is this shell's, not `timeout`'s (see the header): probe in
-  # the background, reaped by `wait` the moment it exits, with a watchdog
-  # that kills it past the five-second deadline. Only the probe process itself is
-  # killed: a child it spawned and left running holds no pipe this gate
-  # reads, and the probe's own exit is the verdict either way. A probe
-  # that cannot spawn at all exits at once with the shell's 127, which
-  # the `wait` below reads as the same cannot-run verdict, with no later
-  # PATH match consulted.
-  probe_rc=""
-  "$found" --version >/dev/null 2>&1 &
-  probe=$!
-  # Wait for the probe itself rather than polling it: a background
-  # watchdog kills it past the same five-second bound, so a probe that
-  # exits at once is reaped at once with no polling interval before
-  # the verdict, and a hung probe costs one watchdog sleep instead of
-  # fifty poll sleeps before it is killed at five seconds. The
-  # watchdog is killed and reaped below whether the probe answered or
-  # timed out, and its output goes nowhere so a kill racing its sleep
-  # cannot hold this gate's own output open.
-  # KILL, not TERM: a probe that ignores TERM (or a shim whose exec'd
-  # child inherits SIG_IGN) survives `kill` and the `wait` below then
-  # blocks for its life, so the five-second bound refused nothing and
-  # the gate hung reading as flake. KILL cannot be ignored; the wait
-  # then reaps it at once and the verdict below is this probe's.
-  ( sleep 5; kill -KILL "$probe" 2>/dev/null ) >/dev/null 2>&1 &
-  watchdog=$!
-  # Guarded: under `set -e` a bare `wait` of a killed or failed probe
-  # (137 past the deadline, 127 when it cannot spawn) would exit here
-  # with the probe's status before the refusal below could print.
-  wait "$probe" 2>/dev/null || probe_rc=$?
-  kill "$watchdog" 2>/dev/null || true
-  wait "$watchdog" 2>/dev/null || true
-  case "$probe_rc" in
-  '') probe_rc=0 ;;
-  esac
-  test "$probe_rc" -eq 0 && continue
+found_rg="$(command -v rg 2>/dev/null || true)"
+found_ast="$(command -v ast-grep 2>/dev/null || true)"
+if [ -z "$found_rg" ]; then
   bad=1
-  case "$tool" in
-  rg)
+  echo "check-delegated-tools: rg is not on PATH, so the tests that drive the search tool skip themselves and the runner counts a skip as a pass; install it (macOS: 'brew install ripgrep'; Debian/Ubuntu: 'apt-get install ripgrep')" >&2
+fi
+if [ -z "$found_ast" ]; then
+  bad=1
+  echo "check-delegated-tools: ast-grep is not on PATH, so the tests that drive the ast tool skip themselves and the runner counts a skip as a pass; install it (macOS: 'brew install ast-grep'; or 'cargo install ast-grep')" >&2
+fi
+# Found by name; now prove each spawns and answers. Output is discarded:
+# `--version` text differs by build and says nothing here beyond that the
+# program ran, which is all this gate is entitled to claim. The resolved
+# path is run, not the name: a PATH re-search (as `timeout` does) falls
+# through to a later match when the first cannot exec (a gone interpreter
+# reads as ENOENT) and answers for a program the tests -- which spawn the
+# first match -- never reach.
+# The bound is this shell's, not `timeout`'s (see the header): each probe
+# runs in the background, reaped by `wait` the moment it exits, with a
+# watchdog that kills it past the five-second deadline. Only the probe
+# process itself is killed: a child it spawned and left running holds no
+# pipe this gate reads, and the probe's own exit is the verdict either way.
+# A probe that cannot spawn at all exits at once with the shell's 127,
+# which the reap reads as the same cannot-run verdict, with no later PATH
+# match consulted.
+# Wait for each probe itself rather than polling it: a background watchdog
+# kills it past the same five-second bound, so a probe that exits at once
+# is reaped at once with no polling interval before the verdict, and a hung
+# probe costs one watchdog sleep instead of fifty poll sleeps before it is
+# killed at five seconds. The watchdog is killed and reaped in `reap_one`
+# whether the probe answered or timed out, and its output goes nowhere so a
+# kill racing its sleep cannot hold this gate's own output open. KILL, not
+# TERM: a probe that ignores TERM (or a shim whose exec'd child inherits
+# SIG_IGN) survives `kill` and the `wait` then blocks for its life, so the
+# five-second bound refused nothing and the gate hung reading as flake.
+# KILL cannot be ignored; the wait then reaps it at once and the verdict
+# below is this probe's.
+probe_rg=""; watchdog_rg=""; probe_ast=""; watchdog_ast=""
+if [ -n "$found_rg" ]; then
+  probe_one "$found_rg"; probe_rg=$probe_pid; watchdog_rg=$watchdog_pid
+fi
+if [ -n "$found_ast" ]; then
+  probe_one "$found_ast"; probe_ast=$probe_pid; watchdog_ast=$watchdog_pid
+fi
+if [ -n "$probe_rg" ]; then
+  reap_one "$probe_rg" "$watchdog_rg"
+  if [ "$reap_rc" -ne 0 ]; then
+    bad=1
     echo "check-delegated-tools: rg is on PATH but does not run (--version failed), so spawning it fails the way a missing rg does and the tests that drive the search tool skip themselves while the runner counts a skip as a pass; reinstall it (macOS: 'brew install ripgrep'; Debian/Ubuntu: 'apt-get install ripgrep')" >&2
-    ;;
-  ast-grep)
+  fi
+fi
+if [ -n "$probe_ast" ]; then
+  reap_one "$probe_ast" "$watchdog_ast"
+  if [ "$reap_rc" -ne 0 ]; then
+    bad=1
     echo "check-delegated-tools: ast-grep is on PATH but does not run (--version failed), so spawning it fails the way a missing ast-grep does and the tests that drive the ast tool skip themselves while the runner counts a skip as a pass; reinstall it (macOS: 'brew install ast-grep'; or 'cargo install ast-grep')" >&2
-    ;;
-  esac
-done
+  fi
+fi
 
 test "$bad" -eq 0
