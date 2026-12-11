@@ -78,12 +78,16 @@ def seconds(value: str) -> float | None:
         return None
     if not math.isfinite(parsed) or parsed < 0 or abs(parsed) > MAX_EXACT:
         return None
-    # A negative spelling too small for a double (`-0.` then 400 zeros
-    # and a `1`) parses to `-0.0`, which the `< 0` check above cannot
-    # see: without its spelling checked it would read as a measured
-    # `0.0`, beside the `-0.0` the `%.1f` producer spells for a gap under
-    # a twentieth of a second read backwards, which is genuinely zero.
-    if parsed == 0 and value.startswith("-") and any(c not in "0." for c in value[1:]):
+    # A spelling too small for a double (`0.` then 400 zeros and a `1`)
+    # parses to `0.0`, which no numeric check above can see: without its
+    # spelling checked it would read as a measured `0.0` beside the
+    # genuine zeros (`0.0`, and the `-0.0` a gap under a twentieth of a
+    # second read backwards spells), though it measured a nonzero --
+    # if unrepresentably small -- duration. The negative twin is no
+    # measurement for the `< 0` reason above; the positive one is no
+    # measurement because a duration the double cannot spell is not
+    # the zero beside it.
+    if parsed == 0 and any(c not in "0.-" for c in value):
         return None
     return 0.0 if parsed == 0 else parsed
 
