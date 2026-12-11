@@ -59,6 +59,12 @@ def seconds(value: str) -> float | None:
     oversized = len(whole_digits) > len(max_exact) or (len(whole_digits) == len(max_exact) and whole_digits > max_exact)
     if not whole.isdigit() or oversized or (dot and not fraction.isdigit()):
         return None
+    # A whole part longer than 309 digits overflows a double whatever the
+    # fraction holds, so the parse below would only spell `inf` to reject:
+    # 10**309 is already past the largest finite double, and a longer
+    # spelling is larger still. It reads as absent without the conversion.
+    if len(whole.lstrip("0")) > 309:
+        return None
     try:
         parsed = float(value)
     except ValueError:

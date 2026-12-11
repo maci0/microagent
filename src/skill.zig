@@ -130,7 +130,25 @@ pub const Skills = struct {
                 if (i > 0) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));
                 break;
             }
-            const shown = chat.safeText(arena, skill.description, max_skill_description_bytes);
+            // Discovery already cut the description to what the listing can
+            // show, so only the first `max_skill_description_bytes` reach the
+            // escape. A head that is all printable ASCII is its own escaping
+            // at or under that budget, so it is appended from the stored
+            // bytes: `safeText` would copy it into the run arena only for
+            // this loop to copy it into `buf`, paying two copies and the
+            // arena retention the second gate was added to avoid. Anything
+            // else still goes through `safeText`, whose escaping, budget and
+            // boundary rules are unchanged, and the second gate still
+            // decides whether the escaped line fits.
+            const head = skill.description[0..raw_shown_len];
+            var printable = true;
+            for (head) |c| {
+                if (c < 0x20 or c >= 0x7f) {
+                    printable = false;
+                    break;
+                }
+            }
+            const shown = if (printable) head else chat.safeText(arena, skill.description, max_skill_description_bytes);
             if (buf.items.len + 2 + skill.name.len + 2 + shown.len + 1 > max_prompt_bytes) {
                 if (i > 0) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));
                 break;
