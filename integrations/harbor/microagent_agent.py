@@ -655,8 +655,7 @@ class Microagent(BaseAgent):
             # to this. The message says what was dropped and why, and is a
             # warning because the one branch that could be made loud by
             # raising would cost the trial the work the tree already holds.
-            lines = (result.stdout or "").strip().splitlines()
-            probe_line = lines[-1].strip() if lines else ""
+            probe_line = version_line[-1].strip() if version_line else ""
             if probe_line == "CA_BUNDLE_MISSING":
                 self.logger.warning(
                     "ca bundle %s did not land at %s (%s); the container keeps its own "

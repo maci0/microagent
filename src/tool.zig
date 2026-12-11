@@ -1976,11 +1976,6 @@ fn wordMatches(word: []const u8, entry: []const u8) bool {
 /// cut them, so `sudo` arrives as a word of its own.
 const deny_word_separators = " \t\n$&;<>|()[]{}*?!#:=";
 
-/// The characters a shell reads as quoting rather than as part of a word, and
-/// which `deny_word_separators` leaves inside a word for `equalsUnquoted` to
-/// read out of it.
-const quote_characters = "\"'\\";
-
 /// Whether `word` and `entry` are the same word once the shell's quoting is read
 /// out of both of them. To a shell `s'udo'`, `su"do"` and `su\do` are all the
 /// single word `sudo`, and the walk above reached the words through a tokenizer
@@ -2012,7 +2007,11 @@ fn equalsUnquoted(word: []const u8, entry: []const u8) bool {
 /// ASCII-only fold read the KELVIN SIGN and the long s as ordinary bytes.
 fn nextFoldedUnquoted(s: []const u8, i: *usize) ?u21 {
     while (i.* < s.len) {
-        if (std.mem.indexOfScalar(u8, quote_characters, s[i.*]) != null) {
+        // Byte equality against the three quote bytes, not a search of the
+        // set: `indexOfScalar` rescans the (short) set per byte, and this runs
+        // per code point of every word an entry is compared against.
+        const b = s[i.*];
+        if (b == '"' or b == '\'' or b == '\\') {
             i.* += 1;
             continue;
         }
