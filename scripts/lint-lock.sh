@@ -104,7 +104,12 @@ lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
       if (split($1, actual, "==") == 2) {
         an = norm(actual[1])
         nc = split(pinidx[an], cand, " ")
-        for (ci = 1; ci <= nc; ci++) if (cand[ci] != "" && !found[cand[ci]] && actual[2] == wantver[cand[ci]]) found[cand[ci]] = 1
+        # Versions compare as strings, not numbers: awk reads a split
+        # field that spells a number as a numeric string, so `1.1` and
+        # `1.10` compare equal as doubles though they are different
+        # releases, and a lock left at 1.10 passed a manifest edited to
+        # 1.1. Concatenating "" makes each side a plain string.
+        for (ci = 1; ci <= nc; ci++) if (cand[ci] != "" && !found[cand[ci]] && (actual[2] "") == (wantver[cand[ci]] "")) found[cand[ci]] = 1
       }
       next
     }

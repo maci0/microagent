@@ -125,10 +125,17 @@ def main() -> int:
     if len(sys.argv) < 4 or not sys.argv[1].isascii() or not sys.argv[1].isdecimal():
         print("run_limited: expected positive seconds, directory and command", file=sys.stderr)
         return 2
-    try:
-        seconds = int(sys.argv[1])
-    except ValueError:
-        seconds = 0
+    # The bound is checked on the spelling before `int()`, leading zeros
+    # aside: a digit string longer than `int()`'s conversion limit (4300
+    # digits by default) raises `ValueError` there, and reading that as 0
+    # refused a padded spelling of a small deadline (`...0001` over 4300
+    # zeros) beside the oversized ones it meant to refuse. Equal-length
+    # digit strings compare lexically as they compare numerically, so no
+    # length of padding reaches the conversion.
+    digits = sys.argv[1].lstrip("0") or "0"
+    limit = str(sys.maxsize)
+    oversized = len(digits) > len(limit) or (len(digits) == len(limit) and digits > limit)
+    seconds = 0 if oversized else int(digits)
     if not 1 <= seconds <= sys.maxsize:
         print("run_limited: seconds must be between 1 and the platform integer limit", file=sys.stderr)
         return 2

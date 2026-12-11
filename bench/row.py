@@ -18,7 +18,7 @@ import json
 import math
 import sys
 
-from counts import counted
+from counts import MAX_EXACT, counted
 
 
 def seconds(value: str) -> float | None:
@@ -39,6 +39,14 @@ def seconds(value: str) -> float | None:
     `%.1f` prints for a gap under a twentieth of a second read backwards
     -- is zero, and is written as `0.0` rather than `-0.0`, a spelling no
     duration reader should have to special-case.
+
+    A whole part past `2**53 - 1` is absent for the reason `counts.counted`
+    gives one: the JSON readers of these rows hold numbers as IEEE-754
+    doubles, which cannot spell every integer past that bound, so
+    `9007199254740993.0` read back as `9007199254740992.0` -- a duration a
+    second shorter than the one spelled, beside real durations in every
+    mean it joins. The bound is checked on the spelling, leading zeros
+    aside, before `float()` rounds it away.
     """
     if value in ("null", "-"):
         return None
@@ -46,7 +54,10 @@ def seconds(value: str) -> float | None:
         return None
     body = value.removeprefix("-")
     whole, dot, fraction = body.partition(".")
-    if not whole.isdigit() or (dot and not fraction.isdigit()):
+    whole_digits = whole.lstrip("0") or "0"
+    max_exact = str(MAX_EXACT)
+    oversized = len(whole_digits) > len(max_exact) or (len(whole_digits) == len(max_exact) and whole_digits > max_exact)
+    if not whole.isdigit() or oversized or (dot and not fraction.isdigit()):
         return None
     try:
         parsed = float(value)
