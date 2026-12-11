@@ -60,6 +60,53 @@ const unicode_spaces = [_][]const u8{
     "\u{0085}",
 };
 
+/// The spaces in `unicode_spaces` that start with `lead`, in that list's
+/// order, so the trim below probes only the entries an end byte could start
+/// rather than all of them: a lead byte no entry starts with takes nothing,
+/// which is the common case for an end byte that is not a space at all.
+/// The trim's fuzz corpus is built from `unicode_spaces`, so an entry left
+/// out here fails that test rather than quietly ceasing to trim. The front
+/// end buckets by a space's lead byte; the back end by its last byte below,
+/// which is a different byte: trimming an end that is `E3 80 80` by its
+/// last byte buckets with the other `80`-ending spaces, not with `E3`.
+fn unicodeSpacesStartingWith(lead: u8) []const []const u8 {
+    return switch (lead) {
+        0xc2 => &.{ "\u{00a0}", "\u{0085}" },
+        0xe1 => &.{"\u{1680}"},
+        0xe2 => &.{
+            "\u{2000}", "\u{2001}", "\u{2002}", "\u{2003}", "\u{2004}", "\u{2005}",
+            "\u{2006}", "\u{2007}", "\u{2008}", "\u{2009}", "\u{200a}", "\u{2028}",
+            "\u{2029}", "\u{202f}", "\u{205f}",
+        },
+        0xe3 => &.{"\u{3000}"},
+        else => &.{},
+    };
+}
+
+/// The spaces in `unicode_spaces` that end with `last`, in that list's
+/// order, for the back end's probe: the mirror of the lead bucket above.
+fn unicodeSpacesEndingWith(last: u8) []const []const u8 {
+    return switch (last) {
+        0x80 => &.{ "\u{1680}", "\u{2000}", "\u{3000}" },
+        0x81 => &.{"\u{2001}"},
+        0x82 => &.{"\u{2002}"},
+        0x83 => &.{"\u{2003}"},
+        0x84 => &.{"\u{2004}"},
+        0x85 => &.{ "\u{2005}", "\u{0085}" },
+        0x86 => &.{"\u{2006}"},
+        0x87 => &.{"\u{2007}"},
+        0x88 => &.{"\u{2008}"},
+        0x89 => &.{"\u{2009}"},
+        0x8a => &.{"\u{200a}"},
+        0x9f => &.{"\u{205f}"},
+        0xa0 => &.{"\u{00a0}"},
+        0xa8 => &.{"\u{2028}"},
+        0xa9 => &.{"\u{2029}"},
+        0xaf => &.{"\u{202f}"},
+        else => &.{},
+    };
+}
+
 /// An environment value with the whitespace a value arrives wrapped in taken
 /// off both ends: the ASCII set above, and the Unicode spaces a copied value
 /// carries. Every variable this program reads goes through here, so a stray
@@ -103,7 +150,7 @@ pub fn trimEnvValue(value: []const u8) []const u8 {
         }
         var advanced = false;
         if (value[lo] >= 0x80) {
-            for (unicode_spaces) |space| {
+            for (unicodeSpacesStartingWith(value[lo])) |space| {
                 if (hi - lo >= space.len and std.mem.startsWith(u8, value[lo..hi], space)) {
                     lo += space.len;
                     advanced = true;
@@ -113,7 +160,7 @@ pub fn trimEnvValue(value: []const u8) []const u8 {
         }
         if (advanced) continue;
         if (value[hi - 1] >= 0x80) {
-            for (unicode_spaces) |space| {
+            for (unicodeSpacesEndingWith(value[hi - 1])) |space| {
                 if (hi - lo >= space.len and std.mem.endsWith(u8, value[lo..hi], space)) {
                     hi -= space.len;
                     advanced = true;
