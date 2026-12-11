@@ -390,22 +390,48 @@ for filename in sys.argv[1:]:
                 matrix_node = strategy_fields.get("matrix")
                 if isinstance(matrix_node, yaml.MappingNode):
                     matrix_fields = fields(matrix_node)
-                    if isinstance(runs_on_script, str) and runs_on_script.startswith("${{"):
-                        axis_match = re.search(r"matrix\s*\.\s*([A-Za-z0-9_-]+)", runs_on_script)
-                        bracket_match = None if axis_match else re.search(r"matrix\s*\[\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\]", runs_on_script)
+                    # The axis an expression draws on, from every spelling
+                    # that can name it: a scalar `runs-on:` and each element
+                    # of a sequence `runs-on:` alike, plus a dimension
+                    # written as a bare scalar (`os: ubuntu-latest`) beside
+                    # the list dimension (`os: [ubuntu-latest]`). Only that
+                    # axis is read, for the reason above: sweeping every
+                    # dimension or include value judged labels the job
+                    # never runs on and non-runner keys such as
+                    # `release_target`.
+                    if isinstance(runs_on, yaml.ScalarNode):
+                        runs_on_texts = [runs_on_script]
+                    elif isinstance(runs_on, yaml.SequenceNode):
+                        runs_on_texts = [text_of(item) for item in runs_on.value]
+                    else:
+                        runs_on_texts = []
+                    axes = []
+                    for runs_on_text in runs_on_texts:
+                        if not runs_on_text.startswith("${{"):
+                            continue
+                        axis_match = re.search(r"matrix\s*\.\s*([A-Za-z0-9_-]+)", runs_on_text, re.IGNORECASE)
+                        bracket_match = None if axis_match else re.search(r"matrix\s*\[\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\]", runs_on_text, re.IGNORECASE)
                         axis = (axis_match or bracket_match).group(1) if (axis_match or bracket_match) else None
-                        if axis is not None:
-                            axis_node = matrix_fields.get(axis)
-                            if isinstance(axis_node, yaml.SequenceNode):
-                                labels.extend(text_of(item) for item in axis_node.value)
-                            include_node = matrix_fields.get("include")
-                            if isinstance(include_node, yaml.SequenceNode):
-                                for row in include_node.value:
-                                    row_value = fields(row).get(axis)
-                                    if isinstance(row_value, yaml.ScalarNode):
-                                        labels.append(row_value.value)
-                                    elif isinstance(row_value, yaml.SequenceNode):
-                                        labels.extend(text_of(item) for item in row_value.value)
+                        if axis is not None and all(axis.lower() != known.lower() for known in axes):
+                            axes.append(axis)
+                    matrix_by_lower = {name.lower(): node for name, node in matrix_fields.items()}
+                    include_node = matrix_by_lower.get("include")
+                    for axis in axes:
+                        axis_node = matrix_by_lower.get(axis.lower())
+                        if isinstance(axis_node, yaml.SequenceNode):
+                            labels.extend(text_of(item) for item in axis_node.value)
+                        elif isinstance(axis_node, yaml.ScalarNode):
+                            labels.append(axis_node.value)
+                        if isinstance(include_node, yaml.SequenceNode):
+                            for row in include_node.value:
+                                row_fields = fields(row)
+                                row_value = row_fields.get(axis)
+                                if row_value is None:
+                                    row_value = next((value for key, value in row_fields.items() if key.lower() == axis.lower()), None)
+                                if isinstance(row_value, yaml.ScalarNode):
+                                    labels.append(row_value.value)
+                                elif isinstance(row_value, yaml.SequenceNode):
+                                    labels.extend(text_of(item) for item in row_value.value)
             for label_text in labels:
                 lowered = label_text.lower()
                 if lowered.endswith("-latest") or lowered == "latest":

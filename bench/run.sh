@@ -41,6 +41,15 @@ work_root="${BENCH_WORK:-$root/.scratch/bench}"
 mkdir -p "$work_root" || exit 2
 work_root=$(mktemp -d "$work_root/run-XXXXXX") || exit 2
 printf '%s: work saved in %s\n' "$0" "$work_root" >&2
+# The INT/TERM traps forward to the child `run_bounded` is waiting on
+# (`child_pid`/`stop_child` come from bench/portable.sh), as gauntlet.sh and
+# overhead.sh already do: a foreground `run_limited` defers the trap until it
+# returns at its deadline (600s by default), and a TERM to the shell alone
+# leaves limit.py's supervisor and the agent it runs orphaned, still writing
+# the task tree after this script has exited. Backgrounding the bounded
+# joins below is what lets the trap interrupt the wait at once.
+trap 'stop_child INT; exit 130' INT
+trap 'stop_child TERM; exit 143' TERM
 results="$root/bench/results.jsonl"
 timeout_s="${BENCH_TIMEOUT:-600}"
 # BENCH_TIMEOUT goes to limit.py, which refuses anything but a positive
@@ -146,7 +155,14 @@ for agent in $agents; do
 	# refuses before any task runs and writes no row. Only microagent's line
 	# is read; another harness's version text is its own.
 	if [ "$agent" = microagent ]; then
-		mode_line=$(microagent --version 2>/dev/null || true)
+		# Bounded and captured to a file, not a command substitution: a
+		# substitution's trap is deferred behind the probe until it returns,
+		# so a TERM waited out an unbounded `--version` (a hanging binary
+		# never returned at all) and never reached the child -- the same
+		# deferred-trap case overhead.sh's version probe already avoids.
+		: >"$work_root/version"
+		run_bounded 30 "$work_root" microagent --version >"$work_root/version" 2>/dev/null || true
+		mode_line=$(cat "$work_root/version" 2>/dev/null || true)
 		# One line only, as overhead.sh guards the same read: `*" (ReleaseSmall)"`
 		# over the whole capture matches a banner whose last line ends in the
 		# badge while its version line does not, so a garbled or multi-line
@@ -214,8 +230,16 @@ for agent in $agents; do
 			microagent_binary=$(command -v microagent)
 			# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
 			# shellcheck disable=SC2312
-			( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$work_root/objdump-rc" ) | grep '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm' >/dev/null 2>&1
-			grep_rc=$?
+			# Bound through `run_bounded`, like overhead.sh's scan: a foreground
+			# pipeline's trap is deferred until the scan ends, so a TERM during
+			# a hung objdump waited out the whole disassembly and reached no
+			# child. The statuses ride in files: the inner pipeline's own
+			# exits, not the bounded join's, decide wide/unscanned below, and
+			# a scan killed at the bound writes neither, so objdump-rc reads
+			# as the failure it is (the `|| printf '1'` below) and grep-rc as
+			# an error past 1.
+			run_bounded 30 "$work_root" sh -c '( "$1" -d "$2" 2>/dev/null; echo "$?" >"$3" ) | grep '\''[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm'\'' >/dev/null 2>&1; echo "$?" >"$4"' sh objdump "$microagent_binary" "$work_root/objdump-rc" "$work_root/grep-rc" >/dev/null 2>&1 || true
+			grep_rc=$(cat "$work_root/grep-rc" 2>/dev/null || printf '2')
 			if [ "$grep_rc" -eq 0 ]; then
 				wide=1
 			else
@@ -328,7 +352,11 @@ for agent in $agents; do
 			record_row "$agent" "$task" null null "n/a" "no-clock" || exit 2
 			continue
 		fi
-		run_limited "$timeout_s" "$work" sh -c "$cmd" >"$work/.out" 2>"$work/.err"
+		# Bounded through `run_bounded`, so the INT/TERM trap above can
+		# interrupt the join and forward to limit.py at once: a foreground
+		# `run_limited` here deferred the trap until the agent's own deadline
+		# and left the supervisor group orphaned on a TERM to the shell.
+		run_bounded "$timeout_s" "$work" sh -c "$cmd" >"$work/.out" 2>"$work/.err"
 		rc=$?
 		# The clock is read at both ends and both readings have to answer. A
 		# source that reads for the first one can still fail for the second, and

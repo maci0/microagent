@@ -39,15 +39,21 @@ test "${1:-}" != "" || { echo "usage: run-test.sh <command...>" >&2; exit 2; }
 
 # Whether the wrapped command is a zig test run, read off argv before it
 # runs: the basename of $1 is `zig` (or a path to it) and some later word
-# is `test` or `test-sanitize`. A generic command (`sh -c ...`) never
-# matches, so the refusal below cannot turn a non-zig command's output
-# into a verdict about tests it never ran.
+# is `test` or `test-sanitize`, or names the test filter
+# (`-Dtest-filter=...`, or the spaced `-Dtest-filter` whose value is the
+# next word). The filter spelling matters: `zig build -Dtest-filter=test`
+# promises a test run with no step word at all, and reading only whole
+# `test` words let a shim printing nothing pass this wrapper green over
+# zero binaries -- the no-work pass the refusal below exists to refuse.
+# A generic command (`sh -c ...`) never matches, so the refusal below
+# cannot turn a non-zig command's output into a verdict about tests it
+# never ran.
 is_zig_test=0
 case "${1##*/}" in
 zig | zig.exe)
   for _word in "$@"; do
     case "$_word" in
-    test | test-sanitize) is_zig_test=1 ;;
+    test | test-sanitize | -Dtest-filter | -Dtest-filter=*) is_zig_test=1 ;;
     esac
   done
   ;;
