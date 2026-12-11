@@ -1083,8 +1083,14 @@ pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
 /// the duration beside a pinned `ts` would be the one leak left in a log
 /// whose name and stamps are otherwise spelled in advance.
 pub fn isPinned(session: *const ?Session) bool {
-    const s = session.* orelse return false;
-    return s.pinned_ns != null;
+    // Read the field in place rather than copying the whole slot: `write`
+    // mutates `turn`, the cached spellings and `dir_synced` in place under
+    // `write_mutex`, and a copy here raced those stores byte for byte.
+    // `pinned_ns` itself is set once at open, before the slot is published,
+    // and never written again, so reading it needs no lock. The payload
+    // capture also keeps the slot tag read to the one word `close` writes.
+    if (session.*) |*s| return s.pinned_ns != null;
+    return false;
 }
 
 /// One record per response, into the log this run opened.

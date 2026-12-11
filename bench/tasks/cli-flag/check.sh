@@ -19,6 +19,7 @@ set -e
 # has all-distinct words and the third has one word repeated. A fix
 # that counts distinct words passes all three; either shortcut fails
 # at least one.
+set -e
 rm -f test_wc.py
 cat > test_wc.py <<'PY'
 import subprocess
