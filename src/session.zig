@@ -664,8 +664,22 @@ const max_age_prune_per_pass = 10;
 /// from the future, so it is not expired either: a wrong clock in that
 /// direction must not empty a store that is under the count window.
 fn stampExpired(stamp: u128, now_ns: i128) bool {
-    if (now_ns <= 0) return false;
-    const now: u128 = @intCast(now_ns);
+    return expiredBefore(stamp, expiryCutoff(now_ns));
+}
+
+/// The frame-invariant half of `stampExpired`: the reading `now_ns` fixed
+/// once can expire only stamps at or below the cutoff it names (and nothing
+/// when it is not a usable reading at all). The prune prefix walk tests
+/// every sorted stamp against one reading, so it hoists this rather than
+/// re-deriving -- and re-branching on -- the same frame constant per log.
+/// `null` is the cutoff that expires nothing.
+fn expiryCutoff(now_ns: i128) ?u128 {
+    if (now_ns <= 0) return null;
+    return @intCast(now_ns);
+}
+
+fn expiredBefore(stamp: u128, cutoff: ?u128) bool {
+    const now = cutoff orelse return false;
     if (stamp > now) return false;
     return now - stamp > max_session_log_age_ns;
 }
@@ -866,14 +880,20 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     var deleting: usize = 0;
     var age_deleting: usize = 0;
     var first_expired = false;
+    // The expiry cutoff is a frame invariant of this walk: one reading
+    // (`now_ns`), tested against every sorted stamp. Hoisted verbatim --
+    // `expiredBefore(stamp, cutoff)` is `stampExpired(stamp, now_ns)` with
+    // the reading's branch and cast taken once instead of per log.
+    const cutoff = expiryCutoff(now_ns);
+    const kept_from = found.items.len -| keep;
     var i: usize = 0;
     while (i < found.items.len) : (i += 1) {
-        // `i + keep` rather than `found.items.len - keep`, so a `keep` past the
-        // size of the store underflows into a window that deletes all of it.
-        // The addition saturates: `i + keep` wrapping at maxInt would compare
-        // as the smallest window and mark the whole store over-count.
-        const over_count = i +| keep < found.items.len;
-        const expired = stampExpired(found.items[i].key.stamp, now_ns);
+        // Over-count once the index has passed the kept tail. `len -| keep`
+        // saturates to the whole store for a `keep` past its size -- the
+        // same window `i +| keep` saturating compare named -- without the
+        // per-step saturating add against a frame-constant `len`.
+        const over_count = i < kept_from;
+        const expired = expiredBefore(found.items[i].key.stamp, cutoff);
         if (i == 0) first_expired = expired;
         if (!over_count and !expired) break;
         // Stop at the age cap: the prefix stays valid, the rest is left for a
