@@ -82,6 +82,21 @@ argv_for() {
 # completed benchmark. A harness with no row is also not the same as a row
 # reporting fail: results readers group by run and would never see it was asked for.
 skipped=0
+# No task is not a run of no tasks: with an empty tasks directory the glob
+# below stays literal, the loop runs once against a task named `*`, its
+# setup fails, and the invocation exits 0 over a bogus setup-error row for a
+# case nobody defined. Refuse before the loop, as a missing harness is
+# refused, so an empty task set cannot read as a completed benchmark.
+found_task=0
+for task_dir in "$tasks_dir"/*; do
+	[ -d "$task_dir" ] && found_task=1
+	break
+done
+if [ "$found_task" -eq 0 ]; then
+	printf '%s: no task in %s, so there is nothing to measure and no row is written\n' \
+		"$0" "$tasks_dir" >&2
+	exit 2
+fi
 printf '%-10s %-14s %8s %10s %8s  %s\n' agent task wall_s tokens lines result
 printf '%s\n' "--------------------------------------------------------------------------"
 
@@ -117,7 +132,17 @@ for agent in $agents; do
 			continue
 		fi
 
-		prompt=$(cat "$task_dir/prompt.txt")
+		# A prompt the task does not define is not an empty prompt: `cat`
+		# failing here left PROMPT empty, the agent ran on nothing, and a
+		# tree that passes the check the task never posed was recorded as
+		# a measured pass with a wall time and a token count. Written as
+		# an error row and skipped, exactly as a failed setup is, because
+		# the run measured a tree the task never defined.
+		if ! prompt=$(cat "$task_dir/prompt.txt"); then
+			printf '%-10s %-14s %8s %10s %8s  %s\n' "$agent" "$task" - - - prompt-error
+			record_row "$agent" "$task" null null "n/a" "prompt-error" || exit 2
+			continue
+		fi
 		# Exported rather than prefixed to the call: a `VAR=x func` prefix
 		# persists after the function in a POSIX shell.
 		PROMPT=$prompt
@@ -153,7 +178,11 @@ for agent in $agents; do
 			record_row "$agent" "$task" null null "n/a" "no-clock" || exit 2
 			continue
 		fi
-		wall=$(awk -v e="$end" -v s="$start" 'BEGIN {printf "%.1f", (e-s)/1000000000}')
+		# A backwards pair is no duration either: the row writer already
+		# reads a negative wall time as absent, so writing `-` here keeps
+		# the printed table and the row saying the same thing instead of
+		# printing a negative duration the row disowns.
+		wall=$(awk -v e="$end" -v s="$start" 'BEGIN { d = e - s; printf "%s", d < 0 ? "-" : sprintf("%.1f", d / 1000000000) }')
 
 		# `git add -A` first, because a bare `git diff` compares the worktree
 		# with the index and an untracked file is in neither, so a task whose

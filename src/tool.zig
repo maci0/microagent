@@ -5727,6 +5727,22 @@ test "a name rule folds Unicode case, not only ASCII, and still reads a bad byte
     try std.testing.expect(isCredentialName("id_rsa"));
     try std.testing.expect(isProcfsCredential("/proc/self/environ"));
     try std.testing.expect(!isProcfsCredential("/proc/self/environ2"));
+    // The one-walk tail agrees with the count-then-rewalk shape it replaced
+    // wherever the ring wraps. A short name keeps the tail inside the
+    // ring's first entries, so a ring that read the wrong slot once it
+    // wrapped answered from a stale onset and the answer moved only on
+    // names longer than the ring. These names run past it plain, signed
+    // and folded, and the negatives beside them are the ones a stale onset
+    // would have waved through: a tail that is not the suffix must not
+    // become one because the ring wrapped onto its onset.
+    try std.testing.expect(isCredentialName(chat.repeat(64, "x").* ++ ".pem"));
+    try std.testing.expect(!isCredentialName(chat.repeat(64, "x").* ++ ".peq"));
+    const kelvin_key = chat.repeat(64, "x").* ++ "server." ++ "\u{212a}" ++ "ey";
+    try std.testing.expect(isCredentialName(kelvin_key));
+    const kelvin_kex = chat.repeat(64, "x").* ++ "server." ++ "\u{212b}" ++ "ey";
+    try std.testing.expect(!isCredentialName(kelvin_kex));
+    try std.testing.expect(isCredentialName(chat.repeat(201, "x").* ++ "." ++ "PEM"));
+    try std.testing.expect(!isCredentialName(chat.repeat(201, "x").* ++ "." ++ "PEQ"));
 }
 
 test "a fuzzed path is refused exactly when one of its components names a credential" {

@@ -86,6 +86,16 @@ expect() {
   file="$2"
   shift 2
   "$@"
+  # The plant itself is checked before the gate is: a case file the plant
+  # failed to write reaches the gate as a missing input, the gate refuses
+  # it for that reason alone, and the case reads "refused, as it should"
+  # over a directive nobody planted. A refusal over nothing is the false
+  # green this self-test exists to close, so the planted directive has to
+  # be on disk, naming the code the case is about, before the gate runs.
+  if [ ! -f "$work/case.sh" ]; then
+    echo "$label: the planted case file was never written, so the refusal below would say nothing" >&2
+    exit 1
+  fi
   run_stale "$work/live.sh" "$work/case.sh"
   if [ "$refused" = yes ]; then
     echo "$label: refused, as it should"

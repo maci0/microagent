@@ -540,6 +540,37 @@ test "a second compaction pass leaves the first pass's markers as they are" {
     try std.testing.expectEqualStrings(marker, array.items[2].object.get("content").?.string);
 }
 
+// The digit-count shortcut for the marker's length has to agree with the
+// formatted marker, or the no-saving case is decided on a length no marker
+// has. The sharp boundary is a two-digit result: 38 bytes is exactly the
+// marker that names it, kept whole below; 39 bytes is one past that
+// marker, replaced for a saving of one byte. A digit count off by one in
+// either direction flips one of those answers.
+test "a result at the marker's own length is kept and one past it is replaced" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    inline for ([_]struct { len: comptime_int, saved: usize }{ .{ .len = 38, .saved = 0 }, .{ .len = 39, .saved = 1 }, .{ .len = 40, .saved = 2 } }) |case| {
+        const content = chat_mod.repeat(case.len, "y");
+        try std.testing.expectEqual(@as(usize, case.len), content.len);
+        var msgs: std.ArrayList(u8) = .empty;
+        defer msgs.deinit(gpa);
+        try msgs.appendSlice(gpa, "[{\"role\":\"user\",\"content\":\"look\"},");
+        try msgs.appendSlice(gpa, "{\"role\":\"tool\",\"tool_call_id\":\"call_0\",\"content\":\"" ++ content ++ "\"}]");
+        const parsed = try std.json.parseFromSlice(std.json.Value, arena, msgs.items, .{});
+        defer parsed.deinit();
+        const saved = try elideToolResults(arena, parsed.value.array, min_marker_bytes, std.math.maxInt(usize));
+        try std.testing.expectEqual(case.saved, saved);
+        if (case.saved == 0) {
+            try std.testing.expectEqualStrings(content, parsed.value.array.items[1].object.get("content").?.string);
+        } else {
+            try std.testing.expectEqualStrings(try arena.print(elision_marker, .{@as(usize, case.len)}), parsed.value.array.items[1].object.get("content").?.string);
+        }
+    }
+}
+
 // A tool result is the model's own file dump, and one that happens to begin
 // with the marker's own spelling must not be mistaken for a marker: it is
 // still a result, and eliding it is the only thing that frees its bytes.

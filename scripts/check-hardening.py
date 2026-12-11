@@ -21,6 +21,7 @@ from __future__ import annotations
 import struct
 import sys
 from pathlib import Path
+from typing import BinaryIO
 
 PT_GNU_STACK = 0x6474E551
 PT_GNU_RELRO = 0x6474E552
@@ -32,6 +33,32 @@ class RefusedError(Exception):
     def __init__(self, message: str) -> None:
         super().__init__(message)
         self.message = message
+
+
+def program_header_count(handle: BinaryIO, data: bytes, phnum: int) -> int:
+    # PN_XNUM (0xFFFF) is not a count: the real program-header count is then
+    # the section header 0's sh_info, and the low half-word in the ELF
+    # header is its escape marker. Reading 0xFFFF as the count refused a
+    # valid header whose table is shorter than that claim as truncated.
+    # Resolving it here makes the refusal name an unresolvable count
+    # instead, and keeps a count the escape spells from being read as a
+    # plain one. Below the escape the header word is the count, as the
+    # loader reads it. Only section header 0 is read, at e_shoff, so the
+    # rest of the file stays unread as in program_headers.
+    if phnum != 0xFFFF:
+        return phnum
+    shoff = struct.unpack_from("<Q", data, 40)[0]
+    shentsize = struct.unpack_from("<H", data, 58)[0]
+    if shoff == 0 or shentsize < 64:
+        raise RefusedError("uses PN_XNUM but has no section header 0 to spell its program-header count")
+    handle.seek(shoff)
+    section = handle.read(64)
+    if len(section) < 64:
+        raise RefusedError("uses PN_XNUM but has no section header 0 to spell its program-header count")
+    count = struct.unpack_from("<I", section, 44)[0]
+    if count == 0:
+        raise RefusedError("uses PN_XNUM but section header 0 spells no program-header count")
+    return count
 
 
 def program_headers(path: Path) -> list[tuple[int, int]]:
@@ -52,6 +79,7 @@ def program_headers(path: Path) -> list[tuple[int, int]]:
                 raise RefusedError("is not ELF64 little-endian, the shape both published Linux targets carry")
             phoff = struct.unpack_from("<Q", data, 32)[0]
             phentsize, phnum = struct.unpack_from("<HH", data, 54)
+            phnum = program_header_count(handle, data, phnum)
             # An ELF64 program header is 56 bytes (p_type and p_flags are its
             # first two words). Accepting a smaller stride reads entries at
             # offsets the loader never uses: a header claiming 8-byte entries
