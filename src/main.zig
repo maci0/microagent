@@ -12646,8 +12646,21 @@ const AcpMailbox = struct {
     cancel_mutex: Io.Mutex = .init,
     active: ?*std.atomic.Value(bool) = null,
     active_id: ?[]const u8 = null,
+    /// A cancel that arrived before its prompt installed `active`, with the
+    /// session it named. The id is not optional: `pending_cancel` alone
+    /// would let a cancel for session A, queued behind a prompt for A that
+    /// then never ran, cancel the next prompt for B. It slices the reader
+    /// thread's frame arena, which the reader resets per frame, so it is
+    /// duplicated under `cancel_mutex` in `noteCancel` -- the slice never outlives
+    /// the frame it was parsed from.
     pending_cancel: bool = false,
+    pending_cancel_id: ?[]u8 = null,
     prompt_pending: bool = false,
+    /// Owned duplicate of the pending prompt's session id, for the same
+    /// reason `pending_cancel_id` is: the reader's frame arena is reset
+    /// before the frame after the prompt's, so a slice into it would dangle
+    /// by the time a later cancel compared against it.
+    prompt_pending_id: ?[]u8 = null,
 
     fn push(self: *AcpMailbox, frame: []u8) !void {
         self.mutex.lockUncancelable(self.io);
@@ -12712,22 +12725,46 @@ const AcpMailbox = struct {
         self.active_id = if (flag != null) session_id else null;
     }
 
-    fn takePending(self: *AcpMailbox) bool {
+    fn takePending(self: *AcpMailbox, session_id: []const u8) bool {
         self.cancel_mutex.lockUncancelable(self.io);
         defer self.cancel_mutex.unlock(self.io);
-        const pending = self.pending_cancel;
+        defer self.prompt_pending = false;
+        defer if (self.prompt_pending_id) |id| {
+            self.gpa.free(id);
+            self.prompt_pending_id = null;
+        };
+        const pending = self.pending_cancel and blk: {
+            // A pending cancel with no id stored means the allocation that
+            // would have kept it failed; the prompt that follows it is the
+            // one `prompt_pending` gated, so it still applies. A stored id
+            // must name this prompt's session exactly.
+            if (self.pending_cancel_id) |id| break :blk std.mem.eql(u8, id, session_id);
+            break :blk true;
+        };
+        // Whatever the outcome, this prompt consumed the pending state: a
+        // cancel for another session must not survive to cancel a third.
+        if (self.pending_cancel_id) |id| {
+            self.gpa.free(id);
+            self.pending_cancel_id = null;
+        }
         self.pending_cancel = false;
-        self.prompt_pending = false;
         return pending;
     }
 
     /// The reader sees a prompt request before the main thread has installed
     /// its cancel flag. A cancel that follows it belongs to that prompt; a
     /// cancel sent while the connection is idle does not belong to the next.
-    fn notePrompt(self: *AcpMailbox) void {
+    /// The id is duplicated, not sliced: it names the prompt in a frame the
+    /// reader's arena is reset before it parses the next one, so the slice
+    /// would dangle by the time a following cancel compared against it. On
+    /// OOM the id stays null and `noteCancel` falls back to the pre-id
+    /// behaviour for that prompt.
+    fn notePrompt(self: *AcpMailbox, session_id: []const u8) void {
         self.cancel_mutex.lockUncancelable(self.io);
         defer self.cancel_mutex.unlock(self.io);
         self.prompt_pending = true;
+        if (self.prompt_pending_id) |old| self.gpa.free(old);
+        self.prompt_pending_id = if (session_id.len != 0) self.gpa.dupe(u8, session_id) catch null else null;
     }
 
     /// Called by the reader thread, which may see the notification before the
@@ -12741,6 +12778,16 @@ const AcpMailbox = struct {
                 if (std.mem.eql(u8, id, session_id)) flag.store(true, .release);
             } else flag.store(true, .release);
         } else if (self.prompt_pending) {
+            if (self.prompt_pending_id) |id| {
+                if (!std.mem.eql(u8, id, session_id)) return;
+            }
+            // The cancel names the pending prompt's session; keep that id
+            // (duplicated, because `session_id` slices this frame's arena,
+            // which the reader resets before the prompt runs) so
+            // `takePending` can refuse it if the prompt that starts next
+            // is another session's.
+            if (self.pending_cancel_id) |old| self.gpa.free(old);
+            self.pending_cancel_id = self.gpa.dupe(u8, session_id) catch null;
             self.pending_cancel = true;
         }
     }
@@ -12758,6 +12805,18 @@ const AcpMailbox = struct {
     }
 
     fn deinit(self: *AcpMailbox) void {
+        self.cancel_mutex.lockUncancelable(self.io);
+        if (self.pending_cancel_id) |id| {
+            self.gpa.free(id);
+            self.pending_cancel_id = null;
+        }
+        if (self.prompt_pending_id) |id| {
+            self.gpa.free(id);
+            self.prompt_pending_id = null;
+        }
+        self.pending_cancel = false;
+        self.prompt_pending = false;
+        self.cancel_mutex.unlock(self.io);
         self.mutex.lockUncancelable(self.io);
         self.done.store(true, .release);
         self.condition.broadcast(self.io);
@@ -12841,6 +12900,45 @@ test "the ACP mailbox delivers every frame once, in order, across two threads" {
     try std.testing.expectEqual(total, i);
 }
 
+// A cancel that arrives before its prompt installs its flag is held pending
+// for that prompt -- but only that prompt. A cancel naming session A must
+// not cancel the next prompt for session B when A's prompt never ran to
+// `takePending` (a malformed prompt frame, a session closed in between):
+// the pending flag carries the session id it arrived for, and
+// `takePending` for another session drops it instead of applying it. A
+// cancel for a session other than the pending prompt's is not held at all.
+test "a pending ACP cancel names its session and does not spill to the next prompt" {
+    const gpa = std.testing.allocator;
+    var mailbox: AcpMailbox = .{ .io = std.testing.io, .gpa = gpa };
+    defer mailbox.deinit();
+
+    // Cancel for A arrives while A's prompt is pending: applies to A.
+    mailbox.notePrompt("sess_a");
+    mailbox.noteCancel("sess_a");
+    try std.testing.expect(mailbox.takePending("sess_a"));
+    // Consumed: a second take for the same prompt does not replay it.
+    try std.testing.expect(!mailbox.takePending("sess_a"));
+
+    // Cancel for A arrives while B's prompt is pending: not held for B,
+    // and not held for A either (it named a prompt that was not pending).
+    mailbox.notePrompt("sess_b");
+    mailbox.noteCancel("sess_a");
+    try std.testing.expect(!mailbox.takePending("sess_b"));
+
+    // A's prompt was noted pending but never ran; its cancel is left
+    // pending. B's prompt must not be cancelled by it, and must not leave
+    // it behind for a third prompt.
+    mailbox.notePrompt("sess_a");
+    mailbox.noteCancel("sess_a");
+    mailbox.notePrompt("sess_b");
+    try std.testing.expect(!mailbox.takePending("sess_b"));
+    try std.testing.expect(!mailbox.takePending("sess_a"));
+
+    // A cancel with no prompt pending is not held for the next prompt.
+    mailbox.noteCancel("sess_a");
+    try std.testing.expect(!mailbox.takePending("sess_a"));
+}
+
 fn acpReaderThread(mailbox: *AcpMailbox) void {
     var input_storage: [64 * 1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(mailbox.io, &input_storage);
@@ -12862,7 +12960,11 @@ fn acpReaderThread(mailbox: *AcpMailbox) void {
         };
         _ = arena.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
         if (acp_mod.parseRequest(arena.allocator(), frame)) |request| {
-            if (std.mem.eql(u8, request.method, "session/prompt")) mailbox.notePrompt();
+            if (std.mem.eql(u8, request.method, "session/prompt")) {
+                var sid: []const u8 = "";
+                if (request.params) |params| sid = acp_mod.stringField(params, "sessionId") catch "";
+                mailbox.notePrompt(sid);
+            }
             // Closing a session cancels its work, exactly as `session/cancel`
             // does. Handling that on the reader thread is what lets a close
             // arrive while the prompt it is closing is still streaming.
@@ -13980,7 +14082,7 @@ fn acpPromptTurn(
     prompt.cancel.store(false, .release);
     if (conn.mailbox) |mailbox| {
         mailbox.setActive(&prompt.cancel, session.id);
-        if (mailbox.takePending()) prompt.cancel.store(true, .release);
+        if (mailbox.takePending(session.id)) prompt.cancel.store(true, .release);
     }
     defer if (conn.mailbox) |mailbox| mailbox.setActive(null, "");
 
