@@ -151,7 +151,28 @@ def check() -> None:
     # and libc checks below were called only from `__main__`, so a caller
     # importing `check()` -- the file's own entry point, and the one a
     # runner that imports rather than executes would use -- ran a suite
-    # silently missing them and reported the same pass line.
+    # silently missing them and reported the same pass line. The count
+    # below is the other half: a `check_*` added here and never called from
+    # `measured` or this function would otherwise sit defined and unrun
+    # while the suite printed the same pass, so the defined set must equal
+    # the wired set, and adding a check means wiring it and listing it.
+    wired = {
+        "check_exec",
+        "check_threaded",
+        "check_descendant",
+        "check_refusals",
+        "check_failed_children",
+        "check_unreadable_hwm",
+        "check_tracing_failure",
+        "check_libc_without_ptrace",
+    }
+    defined = {
+        name
+        for name, fn in globals().items()
+        if name.startswith("check_") and callable(fn)
+    }
+    if defined != wired:
+        raise AssertionError(f"checks defined but not wired (or wired but gone): defined={sorted(defined)} wired={sorted(wired)}")
     measured()
     check_tracing_failure()
     check_libc_without_ptrace()
@@ -230,4 +251,9 @@ if __name__ == "__main__":
         check()
         print("Memory benchmark checks passed")
     else:
-        print("Memory benchmark checks skipped: Linux only")
+        # `skipped: ` first, as every other skip in this harness spells it,
+        # so a log reader counting skips counts this one too: the sentence
+        # form named the skip only to a reader already looking for it,
+        # while the run still went green and could be read as these checks
+        # having run on a host that measured nothing.
+        print("skipped: Memory benchmark checks, Linux only")

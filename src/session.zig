@@ -1857,6 +1857,14 @@ test "a written record is on disk before the write returns" {
 }
 
 test "concurrent records on one session keep every turn exactly once" {
+    // A one-CPU host cannot overlap the writers, so concurrency cannot be
+    // shown there; it is skipped (counted as a pass) rather than failed.
+    // A multi-CPU host whose writers never overlap fails below.
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    if (cpu_count < 2) {
+        std.debug.print("\nskipped: one CPU, so the concurrent writers have no second thread to run on here\n", .{});
+        return error.SkipZigTest;
+    }
     const alloc = std.testing.allocator;
     var f = try StoreFixture.init(alloc);
     defer f.deinit();
@@ -1879,16 +1887,21 @@ test "concurrent records on one session keep every turn exactly once" {
     var session: ?Session = openAt(io, arena, &no_env, store, "test/model", pinned) orelse return error.TestUnexpectedResult;
     const expected_name = try arena.print("{d}.jsonl", .{@as(u128, @intCast(pinned))});
     const total: usize = 200;
-    // Each writer records itself in flight and holds until the second
-    // writer is also in flight (bounded, as the threaded tests in
-    // `clispec` hold theirs): without the hold, the first job can finish
-    // its whole loop before the second worker is spawned. The high-water
-    // mark is asserted below, so a pool that fell back to one thread at a
-    // time fails here rather than passing as concurrent proof.
     var in_flight: std.atomic.Value(u32) = .init(0);
     var max_in_flight: std.atomic.Value(u32) = .init(0);
     const Writers = struct {
-        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, count: usize, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
+        // Each writer records itself in flight and holds until the second
+        // writer is also in flight (bounded, as the threaded tests in
+        // `clispec` hold theirs): without the hold, the first job can finish
+        // its whole loop before the second worker is spawned. The high-water
+        // mark is asserted below, so a pool that fell back to one thread at a
+        // time fails here rather than passing as concurrent proof.
+        // Recording and writing at once measures only whether two spawns
+        // happened to overlap; holding makes the overlap the spawn order
+        // cannot, so a pool that fell back to one thread runs the writers
+        // one after the other, the bound expires, and the high-water mark
+        // stays 1.
+        fn enter(io_: Io, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
             const now = active.fetchAdd(1, .acq_rel) + 1;
             var seen = high.load(.acquire);
             while (now > seen) {
@@ -1900,13 +1913,16 @@ test "concurrent records on one session keep every turn exactly once" {
             }
             var waited_ns: i64 = 0;
             while (active.load(.acquire) < 2 and waited_ns < 250 * std.time.ns_per_ms) {
-                io_.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch break;
+                io_.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch return;
                 waited_ns += std.time.ns_per_ms;
             }
+        }
+        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, count: usize, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
             var result: chat.ChatResult = .{ .completion_tokens = 1 };
+            enter(io_, active, high);
+            defer _ = active.fetchSub(1, .acq_rel);
             var i: usize = 0;
             while (i < count) : (i += 1) writeRecord(io_, arena_, slot, 1, &result);
-            _ = active.fetchSub(1, .acq_rel);
         }
     };
     var tasks: std.Io.Group = .init;
@@ -1914,6 +1930,11 @@ test "concurrent records on one session keep every turn exactly once" {
     try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total / 2, &in_flight, &max_in_flight });
     try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total - total / 2, &in_flight, &max_in_flight });
     try tasks.await(io);
+    // Without two writers in flight at once this ran one thread after the
+    // other and the turns came out exactly once with no contention at
+    // all, so the write mutex it exists to exercise was never tested.
+    // The CPU count above already refused a one-CPU host, so no overlap
+    // here means the concurrent form never ran concurrently.
     try std.testing.expect(max_in_flight.load(.acquire) >= 2);
     close(io, &session);
     const bytes = try std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ store, expected_name }), alloc, .unlimited);

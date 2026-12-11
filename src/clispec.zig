@@ -453,8 +453,11 @@ test "concurrent status lines equal the inline lines, call for call" {
 // pretty `first`/`depth` walk), pre-filling every destination with noise so
 // an unwritten or short result shows, and counting overlap: each job
 // raises the in-flight count and records the high-water mark before the
-// barrier, so a run that fell back to one thread at a time -- or ran on a
-// single-core host -- is skipped rather than passing as a threaded proof.
+// barrier. A single-core host is skipped, because it cannot overlap; a
+// multi-core host whose jobs never overlap fails, because a one-thread
+// fallback on a host with cores is a threaded proof that compared one
+// thread with itself and passed -- the same refusal the batch test below
+// already makes.
 // Equality is byte-for-byte, the contract `writeSetup`/`writeUpdateStatus`
 // already keep on a pipe.
 test "threaded pretty status lines equal the inline lines, with overlap proven" {
@@ -519,7 +522,7 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
         // and the test skips on every multi-CPU host instead of proving
         // the threaded bytes. Holding here makes the overlap the spawn
         // order cannot: on a one-worker pool the bound expires, the
-        // high-water mark stays 1, and the caller skips as before.
+        // high-water mark stays 1, and the caller fails as below.
         fn enter(io_: std.Io, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
             const now = active.fetchAdd(1, .acq_rel) + 1;
             var seen = high.load(.acquire);
@@ -558,12 +561,13 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
     gate.set(io);
     try tasks.await(io);
     // The overlap proof the compact test cannot give: without two jobs in
-    // flight at once this compared one thread with itself. Skip rather
-    // than pass, so a single-worker host never reads as threaded proof.
-    if (max_in_flight.load(.acquire) < 2) {
-        std.debug.print("\nskipped: no two jobs overlapped, so this compared one thread with itself\n", .{});
-        return error.SkipZigTest;
-    }
+    // flight at once this compared one thread with itself. Fail rather
+    // than skip: the CPU count above already refused a one-CPU host, so
+    // reaching here with no overlap means the threaded form never ran
+    // threaded, and a skip here (counted as a pass) would let the pretty
+    // path keep a green verdict on a host where it was never exercised
+    // concurrently -- the refusal the batch test below already makes.
+    try std.testing.expect(max_in_flight.load(.acquire) >= 2);
     try std.testing.expectEqualSlices(u8, inline_setup_one, setup_one_slot.?);
     try std.testing.expectEqualSlices(u8, inline_setup_two, setup_two_slot.?);
     try std.testing.expectEqualSlices(u8, inline_status_one, status_one_slot.?);

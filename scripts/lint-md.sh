@@ -71,8 +71,14 @@ awk '
     # trailing whitespace removed rather than the whole line: requiring the
     # run to be the whole line read a closing line padded with a space as
     # never closing the block, and the rest of the file was reported as
-    # code while a renderer shows it as prose.
+    # code while a renderer shows it as prose. A CR goes first, for the
+    # same reason: a CRLF closing line kept its CR in `core`, never matched
+    # the run, and left the block open over prose a renderer shows outside
+    # it -- unchecked for the tabs and trailing spaces the gate exists for,
+    # and reported as an unclosed fence the file does not have. The CRLF
+    # itself is still refused on its own line below.
     core = s
+    sub(/\r$/, "", core)
     sub(/[ \t]+$/, "", core)
   }
   # The fence state belongs to one file. Left to run from the file before, an
@@ -80,7 +86,12 @@ awk '
   # a tree where two files each have one passes with both of them unbalanced:
   # the rest of each file renders as a code block and the gate says nothing.
   # So the file that is ending is named, and the one starting is reset. The
-  # last file is the one END still has, and the same line closes it.
+  # last file is the one END still has, and the same line closes it -- except
+  # a trailing empty file, which has no first line for FNR==1 to fire on:
+  # FILENAME at END is then that empty file, and naming it blamed an unclosed
+  # fence in the file before it on a file with no fence at all, so the report
+  # sent the reader to the wrong file. `name` still holds the file that opened
+  # the fence, which is the one END names.
   FNR == 1 { if (NR > 1 && infence) unbalanced(name); name = FILENAME; infence = 0; blanks = 0 }
   {
     if (/\r$/) say("a CRLF line ending; .gitattributes writes LF, and git hands a script one that dies on set -u")
@@ -113,7 +124,7 @@ awk '
     }
   }
   END {
-    if (infence) unbalanced(FILENAME)
+    if (infence) unbalanced(name)
   }
 ' "$@" > "$tmp"
 
