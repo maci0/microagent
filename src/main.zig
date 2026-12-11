@@ -5289,13 +5289,18 @@ fn writeToolsJson(w: *std.Io.Writer, builtin_tools: []const u8, extra: []const u
 /// degrades to the old cost rather than to a wrong body.
 fn withMaxTokens(arena: std.mem.Allocator, prefix: []const u8, have: u32, want: u32) ![]u8 {
     if (have == want) return arena.dupe(u8, prefix);
-    const spelled = std.fmt.allocPrint(arena, "{d}", .{have}) catch return error.OutOfMemory;
+    // Stack buffers, not arena prints: a clamped turn lands here nearly
+    // every turn, and the three spellings it needs are at most ten digits
+    // plus a key, so the only arena allocation left is the splice copy.
+    var spelled_buf: [16]u8 = undefined;
+    const spelled = std.mem.print(&spelled_buf, "{d}", .{have}) catch unreachable;
     // `bodyPrefix` spells the ceiling under one of these two keys, by
     // impersonation; the run's prefix carries exactly one of them.
     var at: ?usize = null;
     var digits_at: usize = undefined;
     for ([_][]const u8{ "max_tokens", "max_completion_tokens" }) |key| {
-        const head = std.fmt.allocPrint(arena, ",\"{s}\":{s}", .{ key, spelled }) catch return error.OutOfMemory;
+        var head_buf: [64]u8 = undefined;
+        const head = std.mem.print(&head_buf, ",\"{s}\":{s}", .{ key, spelled }) catch unreachable;
         if (std.mem.indexOf(u8, prefix, head)) |found| {
             at = found;
             digits_at = found + head.len - spelled.len;
@@ -5309,7 +5314,8 @@ fn withMaxTokens(arena: std.mem.Allocator, prefix: []const u8, have: u32, want: 
     // number's, and the caller must rebuild rather than splice.
     const after = digits_at + spelled.len;
     if (after != prefix.len and prefix[after] != ',') return arena.dupe(u8, prefix);
-    const replacement = std.fmt.allocPrint(arena, "{d}", .{want}) catch return error.OutOfMemory;
+    var replacement_buf: [16]u8 = undefined;
+    const replacement = std.mem.print(&replacement_buf, "{d}", .{want}) catch unreachable;
     const out = try arena.alloc(u8, prefix.len - spelled.len + replacement.len);
     @memcpy(out[0..digits_at], prefix[0..digits_at]);
     @memcpy(out[digits_at..][0..replacement.len], replacement);
