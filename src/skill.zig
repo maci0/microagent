@@ -361,6 +361,14 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             net.note(io, arena, "microagent: skills directory {s} could not be listed ({s}); the skills after this point are not found\n", .{ chat.safeTextAll(arena, root_path), @errorName(err) });
             break;
         } orelse break;
+        // A file (or anything else that is neither a directory nor a link to
+        // one) is skipped by kind in the walk below without its name ever
+        // being read, so copying it out here retains an allocation and a
+        // listing slot for a name nothing looks at -- on a mispointed root
+        // holding files rather than skill directories, one a file, for the
+        // whole pass. Only directories and links are listed; their relative
+        // order is the sorted order either way.
+        if (entry.kind != .directory and entry.kind != .sym_link) continue;
         entries.append(listing, .{ .name = listing.dupe(u8, entry.name) catch |err| {
             net.note(io, arena, "microagent: skills directory {s} could not be listed ({s}); the skills after this point are not found\n", .{ chat.safeTextAll(arena, root_path), @errorName(err) });
             break;
@@ -548,7 +556,7 @@ fn skillName(arena: std.mem.Allocator, dir_name: []const u8, text: []const u8) (
     return skillNameIn(arena, dir_name, field(text, "name"));
 }
 
-fn skillNameIn(arena: std.mem.Allocator, dir_name: []const u8, named_field: ?[]const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
+fn skillNameIn(_: std.mem.Allocator, dir_name: []const u8, named_field: ?[]const u8) (error{InvalidName} || std.mem.Allocator.Error)![]const u8 {
     const named = named_field orelse dir_name;
     const raw = if (named.len == 0) dir_name else named;
     if (raw.len == 0 or raw.len > max_name_bytes) return error.InvalidName;
@@ -556,7 +564,11 @@ fn skillNameIn(arena: std.mem.Allocator, dir_name: []const u8, named_field: ?[]c
         const ok = std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c == '.';
         if (!ok) return error.InvalidName;
     }
-    return arena.dupe(u8, raw);
+    // Returned as the slice it was read from, not a copy: discovery copies
+    // a kept skill's name into the run arena itself, and copying here too
+    // paid an allocation for every valid name -- duplicates included --
+    // whose copy was then copied again or thrown away at the scratch reset.
+    return raw;
 }
 
 /// A skill's one line: the frontmatter's description, else the first non-empty
