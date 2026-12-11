@@ -173,10 +173,35 @@ def check() -> None:
     }
     if defined != wired:
         raise AssertionError(f"checks defined but not wired (or wired but gone): defined={sorted(defined)} wired={sorted(wired)}")
-    measured()
-    check_tracing_failure()
-    check_libc_without_ptrace()
-    check_refusals()
+    # Defined-and-listed is not run: deleting a `check_*` call from
+    # `measured` (or from here) left the set equality above green while
+    # that check never executed, so the suite printed the same pass over
+    # work it no longer did. Count executions through the globals every
+    # internal call resolves by name, and require each wired check to
+    # have run exactly once by the time the calls below return.
+    ran: list[str] = []
+    originals: dict[str, object] = {}
+    for name in wired:
+        original = globals()[name]
+        originals[name] = original
+
+        def counting(fn: object = original, label: str = name) -> object:
+            def wrapper(*args: object, **kwargs: object) -> object:
+                ran.append(label)
+                return fn(*args, **kwargs)  # type: ignore[operator,arg-type]
+
+            return wrapper
+
+        globals()[name] = counting()
+    try:
+        measured()
+        check_tracing_failure()
+        check_libc_without_ptrace()
+        check_refusals()
+    finally:
+        globals().update(originals)
+    if sorted(ran) != sorted(wired):
+        raise AssertionError(f"checks wired but not run exactly once: ran={sorted(ran)} wired={sorted(wired)}")
 
 
 def check_failed_children() -> None:

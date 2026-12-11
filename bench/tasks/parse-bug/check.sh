@@ -24,4 +24,29 @@ print("ok")
 PY
 mv -f "$tmp" test_duration.py
 trap - EXIT INT TERM
-exec python3 test_duration.py
+# The verdict is the test's own `ok` line beside its exit status, not the
+# status alone: code under repair that exits the interpreter at import
+# (`sys.exit(0)`, `os._exit(0)`) or returns from a case without printing
+# would otherwise read as a pass over zero cases run, which is the same
+# unrun-work verdict the count assert above refuses in the other shape.
+# Capture under `set +e` so a failing test still fails here with its own
+# output shown, then require both: exit 0 and an `ok` line of its own.
+out_file="$(mktemp .tmp.out.XXXXXX)"
+trap 'rm -f "$out_file"' EXIT INT TERM
+set +e
+python3 test_duration.py >"$out_file" 2>&1
+rc=$?
+set -e
+cat "$out_file"
+trap - EXIT INT TERM
+if test "$rc" -ne 0; then
+  rm -f "$out_file"
+  exit "$rc"
+fi
+if grep -qx ok "$out_file"; then
+  rm -f "$out_file"
+else
+  rm -f "$out_file"
+  echo "check.sh: test_duration.py exited 0 without printing ok, so no case verdict was reached" >&2
+  exit 1
+fi

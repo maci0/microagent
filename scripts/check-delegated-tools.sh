@@ -20,11 +20,18 @@
 # also run, `--version` being the one invocation both tools answer at once
 # with no input and no walk: a program that cannot spawn, or that runs and
 # fails, or that does not answer inside the bound, fails here as a program
-# that cannot run, named with the same install command. The bound is
-# `timeout`'s where the host has one (the Linux runners do); a host without
-# it runs the probe unbounded, which for a program that does run is the
-# same quick answer, and for one that does not is a hang here rather than
-# a suite that skips to a pass in silence.
+# that cannot run, named with the same install command. The bound is not
+# left to the host's `timeout`: that program is only found by name too, so
+# a broken `timeout` shim on PATH failed every probe and blamed rg and
+# ast-grep for a fault in the measuring tool, while a host with no
+# `timeout` at all ran the probe unbounded -- a program that hangs on
+# `--version` then hung the gate (which reads as infrastructure flake to
+# retry, not as a refusal) beside the suite it was guarding. The probe is
+# instead run in the background under this shell, polled against a
+# deadline, and killed past it: the same five seconds, from the shell
+# running the gate, with no second named program in the verdict. A
+# background probe that exits on its own is reaped by the `wait` that
+# collects it, so no probe outlives the loop iteration that started it.
 #
 # A laptop without them is not refused work: `make test` still runs and its
 # wrapper counts the skips out loud. What is refused is calling that run
@@ -50,15 +57,33 @@ for tool in rg ast-grep; do
   # Found by name; now prove it spawns and answers. Output is discarded:
   # `--version` text differs by build and says nothing here beyond that the
   # program ran, which is all this gate is entitled to claim. The resolved
-  # path is run, not the name: `timeout` searches PATH itself and, when the
-  # first match cannot exec (a gone interpreter reads as ENOENT), falls
-  # through to a later match and answers for a program the tests -- which
-  # spawn the first match -- never reach.
-  if command -v timeout >/dev/null 2>&1; then
-    timeout 5 "$found" --version >/dev/null 2>&1 && continue
-  else
-    "$found" --version >/dev/null 2>&1 && continue
-  fi
+  # path is run, not the name: a PATH re-search (as `timeout` does) falls
+  # through to a later match when the first cannot exec (a gone interpreter
+  # reads as ENOENT) and answers for a program the tests -- which spawn the
+  # first match -- never reach.
+  # The bound is this shell's, not `timeout`'s (see the header): probe in
+  # the background, poll once a tenth of a second against a five-second
+  # deadline, and kill the probe past it. Only the probe process itself is
+  # killed: a child it spawned and left running holds no pipe this gate
+  # reads, and the probe's own exit is the verdict either way. A probe
+  # that cannot spawn at all exits at once with the shell's 127, which
+  # the `wait` below reads as the same cannot-run verdict, with no later
+  # PATH match consulted.
+  probe_rc=""
+  "$found" --version >/dev/null 2>&1 &
+  probe=$!
+  waited=0
+  while kill -0 "$probe" 2>/dev/null; do
+    if test "$waited" -ge 50; then
+      kill "$probe" 2>/dev/null || true
+      break
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+    waited=$((waited + 1))
+  done
+  wait "$probe" 2>/dev/null
+  probe_rc=$?
+  test "$probe_rc" -eq 0 && test "$waited" -lt 50 && continue
   bad=1
   case "$tool" in
   rg)
