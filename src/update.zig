@@ -133,7 +133,19 @@ fn trustedGithubUrl(url: []const u8) bool {
     if (std.mem.findScalar(u8, host, ':')) |colon| {
         const port = host[colon + 1 ..];
         if (port.len == 0) return false;
-        for (port) |c| if (!std.ascii.isDigit(c)) return false;
+        // A port is a 16-bit field: digits alone admit 65536 and
+        // 99999999999999999999, which no TCP port can hold. Accumulate with
+        // an early cap (the same shape `check-macos-floor.py` uses for a
+        // packed version byte) so an unbounded digit string is refused
+        // without ever overflowing, and 0 -- never a connectable port --
+        // is refused with it.
+        var value: u32 = 0;
+        for (port) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+            value = value * 10 + (c - '0');
+            if (value > 65535) return false;
+        }
+        if (value == 0) return false;
         host = host[0..colon];
     }
     return hostTrusted(host);
@@ -1055,6 +1067,8 @@ test "update: only a github host is fetched from, however the url spells it" {
     try std.testing.expect(trustedGithubUrl("https://codeload.github.com/x"));
     try std.testing.expect(trustedGithubUrl("https://github.com:443/maci0/microagent"));
     try std.testing.expect(trustedGithubUrl("https://api.github.com:8443/x"));
+    try std.testing.expect(trustedGithubUrl("https://github.com:65535/x"));
+    try std.testing.expect(trustedGithubUrl("https://github.com:0443/x"));
 
     // The bare githubusercontent.com is not trusted, only its subdomains.
     for ([_][]const u8{
@@ -1078,6 +1092,10 @@ test "update: only a github host is fetched from, however the url spells it" {
         "https://",
         "https:///maci0/microagent",
         "https://github.com:/x",
+        "https://github.com:0/x",
+        "https://github.com:0000/x",
+        "https://github.com:65536/x",
+        "https://github.com:99999999999999999999/x",
         "https://github.com:443abc/x",
         "https://github.com:443@evil.com/x",
         "https://user@github.com/x",
@@ -1261,7 +1279,20 @@ fn fuzzTrustedUrl(_: void, smith: *std.testing.Smith) !void {
     const slash = std.mem.findScalar(u8, rest, '/') orelse rest.len;
     const authority = rest[0..slash];
     var host = authority;
-    if (std.mem.findScalar(u8, host, ':')) |colon| host = host[0..colon];
+    if (std.mem.findScalar(u8, host, ':')) |colon| {
+        // A trusted url's port, when it spells one, is a connectable TCP
+        // port: 1..=65535, read with the same early cap the check uses so
+        // a mutation cannot overflow the oracle either.
+        const port = host[colon + 1 ..];
+        var value: u32 = 0;
+        for (port) |c| {
+            if (!std.ascii.isDigit(c)) return error.TestUnexpectedResult;
+            value = value * 10 + (c - '0');
+            if (value > 65535) return error.TestUnexpectedResult;
+        }
+        try std.testing.expect(value != 0);
+        host = host[0..colon];
+    }
     if (!githubHostByLabels(host)) {
         std.debug.print("\ntrusted a url whose host is '{s}': {s}\n", .{ host, url });
         return error.TestUnexpectedResult;

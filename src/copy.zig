@@ -57,12 +57,16 @@ fn copyWords(dest: ?[*]u8, src: ?[*]const u8, len: usize, direction: enum { forw
         return dest;
     }
     var at: usize = 0;
-    while (at + 4 * word <= len) : (at += 4 * word) {
+    // `len - at` rather than `at + 4 * word <= len`: `at <= len` is the
+    // loop invariant, so the subtraction cannot underflow, where the
+    // addition would wrap (in Release) for a `len` within one block of
+    // `maxInt(usize)` and admit a block the destination has no room for.
+    while (len - at >= 4 * word) : (at += 4 * word) {
         inline for (0..4) |lane| {
             @as(*align(1) u64, @ptrCast(d + at + lane * word)).* = @as(*align(1) const u64, @ptrCast(s + at + lane * word)).*;
         }
     }
-    while (at + word <= len) : (at += word) {
+    while (len - at >= word) : (at += word) {
         @as(*align(1) u64, @ptrCast(d + at)).* = @as(*align(1) const u64, @ptrCast(s + at)).*;
     }
     while (at < len) : (at += 1) d[at] = s[at];

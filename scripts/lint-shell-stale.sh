@@ -45,6 +45,7 @@ set -eu
 
 dialect=
 if [ "${1:-}" = -s ]; then
+  : "${2:?usage: lint-shell-stale.sh [-s NAME] <file.sh> [file.sh ...]}"
   dialect="-s $2"
   shift 2
 fi

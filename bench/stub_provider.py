@@ -18,6 +18,9 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_FRAMES = 5000
+# A chat-completions body this stub discards needs no more room than this;
+# a larger stated length would only park a handler thread in rfile.read.
+MAX_BODY_BYTES = 16 * 1024 * 1024
 
 # ThreadingHTTPServer serves every request on its own thread, so the two
 # pieces of shared mutable state here guard their read-modify-writes with
@@ -107,7 +110,22 @@ class Handler(BaseHTTPRequestHandler):
     _tail_cache: tuple[int, bytes] = (-1, b"")
 
     def do_POST(self) -> None:
-        self.rfile.read(int(self.headers.get("content-length", "0")))
+        length_header = self.headers.get("content-length", "0")
+        try:
+            length = int(length_header)
+        except (ValueError, OverflowError):
+            length = -1
+        if length < 0 or length > MAX_BODY_BYTES:
+            body = json.dumps({"error": "invalid content-length"}).encode()
+            self.send_response(400)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.send_header("connection", "close")
+            self.close_connection = True
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.rfile.read(length)
         # Spend a failure under the lock and carry the answer out of it, so the
         # check and the decrement are one step: a request is refused exactly
         # while a failure is still owed, no matter how many arrive at once.
@@ -154,6 +172,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.frames < 0 or args.fail_first < 0:
         parser.error("--frames and --fail-first take a count of 0 or more")
+    if not 0 <= args.port <= 65535:
+        parser.error("port must be between 0 and 65535")
     Handler.frames = args.frames
     Handler.failures_left = args.fail_first
     ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
