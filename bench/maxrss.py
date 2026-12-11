@@ -127,10 +127,18 @@ def _libc_ptrace() -> object:
 # from threads other than the one under `_measure_lock`, and without it
 # the check-then-read below can return another pid's marks (or raise
 # IndexError) when a second caller replaces the entry between the check
-# and the fetch. The lock is held only for the list access, never across
-# the `/proc` read, so a slow read does not serialize callers.
+# and the fetch.
+# `_marks_generation` is bumped by the exit-stop clear in `_on_stop`: a
+# reader whose `/proc` read began before that clear captured the old
+# process's lines, and refilling the cache after it would answer a later
+# read for a reused pid with the dead process's marks. The generation is
+# checked under the lock on refill, so that reader still returns what it
+# read (its own call asked for that pid at that moment) but does not
+# repopulate the cache. The lock is held only for the list access, never
+# across the `/proc` read, so a slow read does not serialize callers.
 _last_marks: list[tuple[int, int, int]] = []
 _marks_lock = threading.Lock()
+_marks_generation = 0
 
 
 def _status_marks(pid: int) -> tuple[int, int]:
@@ -143,6 +151,7 @@ def _status_marks(pid: int) -> tuple[int, int]:
     """
     with _marks_lock:
         cached = _last_marks[0] if _last_marks else None
+        generation = _marks_generation
     if cached is not None and cached[0] == pid:
         return cached[1], cached[2]
     tgid: int | None = None
@@ -174,7 +183,12 @@ def _status_marks(pid: int) -> tuple[int, int]:
     if hwm is None:
         raise RuntimeError(f"no VmHWM for traced process {pid}")
     with _marks_lock:
-        _last_marks[:] = [(pid, tgid, hwm)]
+        # A clear since the read began (the exit stop for this pid, after
+        # which the kernel may reuse it) means these lines may name the
+        # dead process: return them to this caller, which asked now, but
+        # do not let them answer a later caller for the reused pid.
+        if generation == _marks_generation:
+            _last_marks[:] = [(pid, tgid, hwm)]
     return tgid, hwm
 
 
@@ -371,9 +385,13 @@ def _on_stop(state: _TraceState, seen: int, status: int, argv0: str) -> None:
         peaks[group] = max(peaks.get(group, 0), hwm_kb(seen))
         # The one-deep cache served this stop: drop it here, so a pid the
         # kernel hands to the next process is read fresh rather than
-        # answered with this process's marks.
+        # answered with this process's marks. The generation bump is what
+        # stops a concurrent reader whose read began before this clear
+        # from refilling the cache with the dead process's lines.
+        global _marks_generation
         with _marks_lock:
             _last_marks.clear()
+            _marks_generation += 1
         _continue_traced(seen, pending)
     elif event in (PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK, PTRACE_EVENT_CLONE):
         child = event_pid(seen)

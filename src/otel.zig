@@ -361,11 +361,20 @@ pub const Telemetry = struct {
 
     /// Records the root span, failed with the signal's name after a SIGINT or SIGTERM.
     fn endRoot(t: *Telemetry) void {
+        // Snapshot under the lock, then release it before `record`: a
+        // concurrent `fail` may still be waiting, and holding `mutex`
+        // across `record` (which locks it again for the append) would
+        // self-deadlock on a non-reentrant mutex. The snapshot is
+        // re-checked nowhere: `fail` after this read loses the root
+        // error, which is the first-failure-wins rule at the root's own
+        // recording moment.
         const failure = switch (net.interrupt_signal.load(.seq_cst)) {
             0 => blk: {
+                var snapshot: ?[]const u8 = undefined;
                 t.mutex.lockUncancelable(t.io);
-                defer t.mutex.unlock(t.io);
-                break :blk t.root_error;
+                snapshot = t.root_error;
+                t.mutex.unlock(t.io);
+                break :blk snapshot;
             },
             @backingInt(std.posix.SIG.INT) => "SIGINT",
             else => "SIGTERM",
