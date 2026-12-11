@@ -519,11 +519,27 @@ for harness in $harnesses; do
 			# The mode badge cannot see the CPU level, and a native
 			# ReleaseSmall build faults on a baseline CPU while passing
 			# every test on the machine that built it: on x86_64 the
-			# baseline level emits no YMM/ZMM register use, so one in
-			# the shipped binary is a wider level than the one its
-			# trials are read at. Refused with the mode's own words
-			# (`not ReleaseSmall` stays out of it: the mode is right,
-			# the level is not, and the rebuild line names both).
+			# baseline level (x86-64 baseline: SSE2 only) emits no
+			# VEX-encoded instruction at all, so any VEX mnemonic
+			# (`vmovaps`, `vzeroupper`, ...) or BMI/BMI2 mnemonic
+			# (`bzhi`, `mulx`, `rorx`, ...) in the shipped binary is
+			# a wider level than the one its trials are read at.
+			# `%ymm`/`%zmm` alone is not enough: an AVX build can
+			# keep double-width values in `%xmm` with VEX encoding
+			# (128-bit lanes, AVX/FMA/BMI2 features still required
+			# to run it), and a YMM-only scan credited such a build
+			# to the baseline it faults on. Checked against real
+				# review-loop: keep
+			# `-Dcpu=baseline` and `-Dcpu=haswell` ReleaseSmall
+			# disassemblies: the widened pattern matches nothing in
+			# the baseline binary and the VEX mnemonics throughout
+			# the haswell one. Baseline SSE2 mnemonics never start
+			# with `v` (its vector mnemonics are `movaps` &c.), and
+			# `tzcnt`/`lzcnt`/`popcnt` are spelled the same at both
+			# levels, so neither is matched. Refused with the
+			# mode's own words (`not ReleaseSmall` stays out of
+			# it: the mode is right, the level is not, and the
+			# rebuild line names both).
 			if [ "$host_arch" = x86_64 ]; then
 				# A text script stand-in (the tests' microagent, named
 				# by MICROAGENT_BINARY) is not ELF/Mach-O objdump can
@@ -560,7 +576,7 @@ for harness in $harnesses; do
 				# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
 				# shellcheck disable=SC2312
 				scan_rc_file=$(mktemp "$jobs_dir/.harbor-objdump-rc-XXXXXX") || exit 2
-				if ( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$scan_rc_file" ) | grep '%ymm\|%zmm' >/dev/null 2>&1; then
+				if ( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$scan_rc_file" ) | grep '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm' >/dev/null 2>&1; then
 					scan_wide=1
 				else
 					scan_wide=0
