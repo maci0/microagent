@@ -300,7 +300,12 @@ measure() {
 					count = $i
 					gsub(/,/, "", count)
 					enabled = ""
-					for (j = i + 2; j <= NF; j++) if ($j ~ /^[0-9]+([.][0-9]+)?%$/) enabled = $j
+					for (j = i + 2; j <= NF; j++) {
+						f = $j
+						sub(/^\(/, "", f)
+						sub(/\)$/, "", f)
+						if (f ~ /^[0-9]+([.][0-9]+)?%$/) enabled = f
+					}
 					if (is_instr && !have_i) { have_i = 1; ci = count "|" enabled }
 					if (is_cyc && !have_c) { have_c = 1; cc = count "|" enabled }
 					if (have_i && have_c) exit
@@ -458,6 +463,18 @@ if [ "$baseline_cycles" = - ]; then printf '%s\n' "bench/instructions.sh: note: 
 # unreadable baseline still fails here, before any row is measured, rather
 # than midway through the rows.
 if [ "${1:-}" = --check ]; then
+	# A line with no tab field separator (a space-separated name and count, a
+	# name alone) matched no row below and vanished from the recorded-names
+	# check after the loop, so the gate exited 0 over a baseline line it never
+	# judged: a guard dropped from the record reads as a guard still kept.
+	# Refuse the file whole, naming the line, as the duplicate check below
+	# refuses its spelling.
+	badline=$(awk -F'\t' '!/^#/ && $0 !~ /^[[:space:]]*$/ && (NF < 2 || $1 ~ /^[[:space:]]*$/) { print NR ": " $0; exit }' \
+		"$root/bench/instructions.baseline") || exit 2
+	[ -z "$badline" ] || {
+		printf 'bench/instructions.sh: bench/instructions.baseline line %s has no tab-separated instructions field, so no row is judged at its value: separate the path and its count with a tab\n' "$badline" >&2
+		exit 2
+	}
 	awk -F'\t' '!/^#/ && NF >= 2 && $1 !~ /^[[:space:]]*$/ { print $1 "\t" $2 }' \
 		"$root/bench/instructions.baseline" >"$work/baselines" || exit 2
 	# A duplicate name: the lookup below takes the first line, so a second
