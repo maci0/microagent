@@ -138,6 +138,58 @@ def _step_tail(
     return index + 1, in_single, in_double, True
 
 
+# Every character that can change how the scan steps from here: a `$` may open
+# an expression or `((`, `)` may close arithmetic, `<` may open a heredoc, a
+# newline may activate one, `#` may open a comment, `\` escapes the next
+# character, and `'`/`"` flip quote state. An ordinary run holds none of them.
+SPECIALS = re.compile(r"[$)<\n#\\'\"]")
+
+
+def _ordinary_run_end(value: str, index: int, value_len: int) -> int:
+    """Index where the ordinary run starting at `index` ends.
+
+    The first special at or after `index`, or `value_len` when there is none.
+    A `#` that opens no comment (no word boundary before it) is ordinary
+    text, so the run extends past it exactly as `_step_tail` would step over
+    it one character at a time. Landing ON the special that ends the run is
+    the point: the caller then runs quote state and its `$`/`<`/`((` checks on
+    it in their original order, rather than stepping its tail here past
+    those checks — stepping in the same iteration would flip a quote before
+    a following expression was seen, so one right after a quote was missed.
+    """
+    nxt = SPECIALS.search(value, index)
+    plain_end = value_len if nxt is None else nxt.start()
+    while (
+        plain_end < value_len
+        and value[plain_end] == "#"
+        and plain_end > 0
+        and value[plain_end - 1] not in " \t\n;|&()"
+    ):
+        nxt = SPECIALS.search(value, plain_end + 1)
+        plain_end = value_len if nxt is None else nxt.start()
+    return plain_end
+
+
+def _run_step(
+    value: str, index: int, value_len: int, *, in_single: bool, in_double: bool
+) -> tuple[int, bool, bool] | object:
+    """Advance over the ordinary run at `index`, or take the tail step at it.
+
+    A run that reaches the end consumes the rest of the body. A run of zero
+    length leaves its special in hand for the caller's checks and tail step,
+    in their original order, so the tail step is taken here instead.
+    """
+    plain_end = _ordinary_run_end(value, index, value_len)
+    if plain_end >= value_len:
+        return value_len, in_single, in_double
+    if plain_end == index:
+        index, in_single, in_double, _ = _step_tail(
+            value, index, value_len, in_single=in_single, in_double=in_double
+        )
+        return index, in_single, in_double
+    return plain_end, in_single, in_double
+
+
 def substitute_expressions(value: str) -> str:
     """`value` with every `${{ ... }}` expression replaced by its stand-in.
 
@@ -207,7 +259,17 @@ def substitute_expressions(value: str) -> str:
             pending.append(queued[0])
             index = queued[1]
             continue
-        index, in_single, in_double, _ = _step_tail(value, index, value_len, in_single=in_single, in_double=in_double)
+        # Ordinary run: jump to the next character that could change how the
+        # scan steps (see `_ordinary_run_end`) instead of stepping one
+        # character at a time through the bulk of the body. Nothing inside
+        # such a run can flip a quote, open a comment or heredoc, open `((`,
+        # close `))`, or start an expression, and `pending`/`active`/`arith`
+        # only change at a newline, which is among the specials, so quote
+        # state carries across the jump unchanged and no heredoc body is
+        # entered by crossing one.
+        index, in_single, in_double = _run_step(
+            value, index, value_len, in_single=in_single, in_double=in_double
+        )
     if start < value_len:
         out.append(value[start:])
     return "".join(out)

@@ -104,8 +104,12 @@ done
 # `[ -gt ]` checks below parse decimal either way; the `$(( ))` uses do
 # not, so the spellings are normalized here, once. An all-zero spelling
 # becomes the single digit 0, which the positive check then refuses.
-runs=$(printf '%s' "$runs" | sed 's/^0*//')
-tolerance=$(printf '%s' "$tolerance" | sed 's/^0*//')
+# Parameter expansion, not a `sed` spawn each: this runs at every invocation
+# on two short strings, where forking two processes to strip at most a
+# handful of zeros costs more than the script's own startup checks around it.
+# The shortest-prefix form removes exactly what `s/^0*//` removed.
+runs=${runs#"${runs%%[!0]*}"}
+tolerance=${tolerance#"${tolerance%%[!0]*}"}
 runs=${runs:-0}
 tolerance=${tolerance:-0}
 [ "$runs" -gt 0 ] 2>/dev/null || {
