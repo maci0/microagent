@@ -2571,3 +2571,58 @@ test "the declared and generic parses fold one frame the same way" {
         }
     }
 }
+
+// The pair test above compares the fields its cases happen to move. Two
+// fields it never moves are left standing at their defaults on both sinks,
+// so a divergence there — `has_reasoning_content` set only when reasoning
+// text is non-empty, say, or `over_cap_fragments` counted only on the
+// declared parse — passes it while the same frame folds differently by
+// spelling. This feeds each form one frame that moves both, plus an
+// unreceived slot from a sparse index, and compares the whole state.
+test "the declared and generic parses agree on every field one frame moves" {
+    const gpa = std.testing.allocator;
+    // A second choice the declared shapes refuse whole and the generic
+    // walk never reads past the first choice: same trick as the pair
+    // test above, so one payload takes each form.
+    const refuse = ",{\"delta\":{\"content\":5}}";
+    const at_cap = "{\"index\":64,\"id\":\"over\",\"function\":{\"name\":\"bash\",\"arguments\":\"aa\"}}";
+    const sparse = "{\"index\":2,\"id\":\"c\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}";
+    const declared = "{\"choices\":[{\"delta\":{\"reasoning_content\":\"why\",\"content\":\"hi\",\"tool_calls\":[" ++ at_cap ++ "," ++ sparse ++ "]}}]}";
+    const generic = "{\"choices\":[{\"delta\":{\"reasoning_content\":\"why\",\"content\":\"hi\",\"tool_calls\":[" ++ at_cap ++ "," ++ sparse ++ "]}}" ++ refuse ++ "]}";
+    var a = FrameSink.init(gpa);
+    defer a.deinit();
+    try a.feed(declared);
+    var b = FrameSink.init(gpa);
+    defer b.deinit();
+    try b.feed(generic);
+    // Each field is pinned, not only compared: two sinks that both left a
+    // field at its default agree with each other and prove nothing.
+    for ([_]*const FrameSink{ &a, &b }) |sink| {
+        try std.testing.expectEqual(@as(usize, 0), sink.unparsable);
+        try std.testing.expect(sink.result.has_reasoning_content);
+        try std.testing.expectEqual(@as(usize, 1), sink.result.over_cap_fragments);
+        try std.testing.expectEqualStrings("why", sink.result.reasoning_content.items);
+        try std.testing.expectEqualStrings("hi", sink.result.content.items);
+        // Reasoning, content and both calls' arguments are all charged:
+        // 3 + 2 + 2 + 2, the dropped over-cap call's arguments included.
+        try std.testing.expectEqual(@as(usize, 9), sink.result.streamed);
+        try std.testing.expectEqual(@as(usize, 3), sink.calls.items.len);
+        try std.testing.expect(!sink.calls.items[0].received);
+        try std.testing.expect(!sink.calls.items[1].received);
+        try std.testing.expectEqualStrings("", sink.calls.items[0].id);
+        try std.testing.expectEqualStrings("", sink.calls.items[1].name);
+        try std.testing.expectEqual(@as(usize, 0), sink.calls.items[0].args.items.len);
+        try std.testing.expect(sink.calls.items[2].received);
+        try std.testing.expectEqualStrings("c", sink.calls.items[2].id);
+    }
+    try std.testing.expectEqual(a.result.has_reasoning_content, b.result.has_reasoning_content);
+    try std.testing.expectEqual(a.result.over_cap_fragments, b.result.over_cap_fragments);
+    try std.testing.expectEqual(a.result.streamed, b.result.streamed);
+    try std.testing.expectEqual(a.calls.items.len, b.calls.items.len);
+    for (a.calls.items, b.calls.items) |ca, cb| {
+        try std.testing.expectEqualStrings(ca.id, cb.id);
+        try std.testing.expectEqualStrings(ca.name, cb.name);
+        try std.testing.expectEqualStrings(ca.args.items, cb.args.items);
+        try std.testing.expectEqual(ca.received, cb.received);
+    }
+}
