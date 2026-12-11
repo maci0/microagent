@@ -1583,19 +1583,31 @@ fn httpDateEpochSeconds(raw: []const u8) ?i64 {
     if (!std.mem.eql(u8, zone, "GMT")) return null;
 
     var clock = std.mem.splitScalar(u8, time_text, ':');
-    const hour = std.fmt.parseInt(i64, clock.next() orelse return null, 10) catch return null;
-    const minute = std.fmt.parseInt(i64, clock.next() orelse return null, 10) catch return null;
-    const second = std.fmt.parseInt(i64, clock.next() orelse return null, 10) catch return null;
+    // Each field is its two grammar digits and no sign: `parseInt` alone
+    // reads `+8`, a run of leading zeros and, at a wider type, a value the
+    // range check below then has to catch, so `008:49:37` or `+8:49:37`
+    // named a wait the grammar's `08:49:37` also names, and a field of
+    // unbounded digits reached the multiply with only the range check
+    // between it and the epoch. Two digits is what the grammar spells for
+    // every clock field, and the day field below is the same shape.
+    const hour_text = clock.next() orelse return null;
+    const minute_text = clock.next() orelse return null;
+    const second_text = clock.next() orelse return null;
     if (clock.next() != null) return null;
+    if (hour_text.len != 2 or minute_text.len != 2 or second_text.len != 2) return null;
+    const hour = std.fmt.parseInt(u32, hour_text, 10) catch return null;
+    const minute = std.fmt.parseInt(u32, minute_text, 10) catch return null;
+    const second = std.fmt.parseInt(u32, second_text, 10) catch return null;
 
     if (year < 1) return null;
 
+    if (day_text.len != 2) return null;
     const day = std.fmt.parseInt(u32, day_text, 10) catch return null;
     if (day == 0 or day > std.time.epoch.getDaysInMonth(@intCast(year), @fromBackingInt(@intCast(month)))) return null;
-    if (hour < 0 or hour > 23 or minute < 0 or minute > 59 or second < 0 or second > 60) return null;
+    if (hour > 23 or minute > 59 or second > 60) return null;
 
     return daysFromCivil(year, month, day) * @as(i64, std.time.s_per_day) +
-        hour * std.time.s_per_hour + minute * std.time.s_per_min + second;
+        @as(i64, hour) * std.time.s_per_hour + @as(i64, minute) * std.time.s_per_min + @as(i64, second);
 }
 
 /// The year an IMF-fixdate names, or null when it is not the four digits

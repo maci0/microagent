@@ -22,5 +22,12 @@ def counted(value: str) -> int | None:
         return None
     if not value or any(c < "0" or c > "9" for c in value):
         return None
-    result = int(value)
-    return result if result <= MAX_EXACT else None
+    # The bound is checked on the spelling before `int()`: a field longer
+    # than `int()`'s conversion limit (4300 digits by default) raised
+    # `ValueError` there instead of reading as absent, and a run of leading
+    # zeros spelled a small count at that length. Length first, zeros
+    # aside, then the exact comparison `review_row.counted` makes.
+    digits = value.lstrip("0") or "0"
+    if len(digits) > 16 or (len(digits) == 16 and digits > str(MAX_EXACT)):
+        return None
+    return int(digits)

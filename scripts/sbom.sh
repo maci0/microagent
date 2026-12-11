@@ -187,6 +187,21 @@ case "${SOURCE_DATE_EPOCH:-}" in
 		exit 1
 		;;
 esac
+# A timestamp past a signed 64-bit count is refused here rather than handed
+# to a conversion below: it is outside every one this host offers, and
+# several `date` implementations wrap or clamp it instead of failing, so
+# the document would carry a creation time nobody named. The bound is
+# compared on the spelling, leading zeros aside -- the conversion reads
+# them away -- so no length of padding reaches the arithmetic:
+# 9223372036854775807 is the largest count either form can be handed.
+epoch_digits="${SOURCE_DATE_EPOCH#"${SOURCE_DATE_EPOCH%%[!0]*}"}"
+# because: equal-length digit strings compare lexically exactly as they compare numerically, and POSIX test has no string-greater form shellcheck admits
+# shellcheck disable=SC2071,SC3012
+if [ "${#epoch_digits}" -gt 19 ] || { [ "${#epoch_digits}" -eq 19 ] && [ "$epoch_digits" '>' "9223372036854775807" ]; }; then
+	echo "SOURCE_DATE_EPOCH is '$SOURCE_DATE_EPOCH', which is not a Unix timestamp this inventory can carry: it is past the largest count a date conversion can be handed, so the document would name a creation time nobody set" >&2
+	exit 1
+fi
+
 if created="$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
 	:
 elif created="$(date -u -r "$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
