@@ -58,17 +58,22 @@ stage=
 # struct is the same declaration written inside one, and nothing else in the
 # tree spells a name that way. So a line is a definition when it matches one of
 # those and the name is a word on it.
-# Answers for the most recently asked-about source. Sources never change
-# mid-run (this script writes citations, not sources), so the last file's
-# definition list and line count stay valid; asking about another file
-# rebuilds neither from scratch, only repoints at its cache file.
-# The lookup answer for the most recent (sym, defs_file) is kept likewise:
-# the threat model cites the same symbol many times, and each repeat forked
-# an awk over the definitions file to re-derive an answer already printed
-# in this run. The last answer covers the repeats this gate actually makes
-# -- a control and the prose around it naming one function in successive
-# rows. A different symbol or file re-asks; nothing is assumed beyond the
-# last ask. One awk over the cache, not a cat of it plus a second awk.
+# Answers for the most recently asked-about source stay in variables, so a
+# repeat ask costs nothing; every source's answers stay in its cache file
+# under $defs_dir for the whole run, and asking about another source
+# repoints at its cache file rather than rebuilding it. Sources never
+# change mid-run (this script writes citations, not sources), so a cache
+# file read once stays true for the run.
+# Citations interleave sources -- the threat model walks one source, then
+# another, then the first again -- so holding only the last source's
+# answer forked a printf|tr pair to name the cache file and an awk over
+# that file for nearly every citation: 395 such switches and 853 lookups
+# in one gated run, each re-deriving an answer the run had already
+# printed. The lookups no longer fork at all: a definitions file holds one
+# short line per definition in one source, and the shell reads it with its
+# own loop where the forked awk read it before. The cache name is the
+# source path under $defs_dir by concatenation, so naming it is not a
+# fork either; the directory it needs is made once, when the file is.
 defs_for=
 defs_file=
 lines_for=
@@ -83,7 +88,35 @@ lookup() {
   fi
   got_for="$1"
   got_file="$defs_file"
-  got="$(awk -v s="$1" '$1 == s { print $2 }' "$defs_file")"
+  got=
+  _sym="$1"
+  while IFS= read -r _line || [ -n "$_line" ]; do
+    if [ "${_line%% *}" = "$_sym" ]; then
+      got="${_line#* }"
+      break
+    fi
+  done < "$defs_file"
+}
+
+# The line count of $1 in $lines, counted once per source per run: bare and
+# ranged citations ask for it, and they interleave sources the way the
+# lookups above do, so counting it with a forked awk on every switch was
+# 472 forks in the same run. The count is written beside the definitions
+# cache and read back with the shell's own read, so later switches fork
+# nothing.
+lines_of() {
+  if [ "$1" = "$lines_for" ]; then
+    return
+  fi
+  lines_for="$1"
+  _count_file="$defs_dir/$1.lines"
+  if [ -f "$_count_file" ]; then
+    IFS= read -r lines < "$_count_file" || true
+  else
+    lines="$(awk 'END { print NR }' "$1")"
+    mkdir -p "${_count_file%/*}"
+    printf '%s\n' "$lines" > "$_count_file"
+  fi
 }
 
 defs() {
@@ -92,15 +125,15 @@ defs() {
   # read as it stands at the first citation that names it, which is where a
   # rewrite above (there is none: this script writes citations, not sources)
   # would have been a stale answer. Sets $defs_file for $1 instead
-  # of printing the whole list: the caller greps the cache file directly,
-  # so a citation pays one awk over the cache, not a cat of it plus a pipe.
+  # of printing the whole list: the caller reads the cache file directly,
+  # so a citation pays one shell scan of the cache, not a forked helper.
   if [ "$1" = "$defs_for" ]; then
     return
   fi
   defs_for="$1"
-  lines_for=
-  defs_file="$defs_dir/$(printf '%s' "$1" | tr '/.' '__')"
+  defs_file="$defs_dir/$1.defs"
   if [ ! -f "$defs_file" ]; then
+    mkdir -p "${defs_file%/*}"
     awk '
       match($0, /^[ \t]*(pub )?(inline )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
         rest = substr($0, RSTART, RLENGTH)
@@ -296,10 +329,7 @@ for file in "$@"; do
     if [ -n "$sym" ] && [ "$span" = "$want" ] && [ "$written" = "$sym" ]; then
       continue
     fi
-    if [ "$path" != "$lines_for" ]; then
-      lines_for="$path"
-      lines="$(awk 'END { print NR }' "$path")"
-    fi
+    lines_of "$path"
     # The bounds check is arithmetic the shell already has: `want` and the
     # end of `span` are digits the reader above matched, so the only
     # coercion left is the enormous-reference refusal, which a length
