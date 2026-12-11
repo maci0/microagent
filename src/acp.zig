@@ -780,6 +780,20 @@ test "JSON-RPC requests preserve IDs and reject invalid envelopes" {
         const wanted = try std.fmt.allocPrint(a, "\"id\":{s}", .{spelling});
         try std.testing.expect(std.mem.indexOf(u8, aw.written(), wanted) != null);
     }
+    // The same float id spelled after long string members and a nested
+    // object: `rawFloatId` walks past those values to reach it, and a walk
+    // that miscounts an escape there names no id (or the wrong bytes), so
+    // the reply would carry the parsed float instead of the digits sent.
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"note\":\"a\\\"b\\\\c long text here\"},\"id\":1.50}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":[\"x\\\"y\",{\"deep\":\"p\\\\q\"}],\"id\":-0.0}",
+    }) |late_frame| {
+        const parsed = try parseRequest(a, late_frame);
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try writeResult(&aw.writer, parsed.id.?, "{}");
+        const wanted = if (std.mem.indexOf(u8, late_frame, "1.50")) |_| "\"id\":1.50" else "\"id\":-0.0";
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), wanted) != null);
+    }
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"1.0\",\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":false}"));
@@ -1862,11 +1876,14 @@ fn rawFloatId(frame: []const u8) ?[]const u8 {
             '"' => {
                 at += 1;
                 while (at < frame.len) {
-                    const c = frame[at];
+                    const next = std.mem.indexOfAny(u8, frame[at..], "\"\\") orelse return null;
+                    at += next;
+                    if (frame[at] == '\\') {
+                        at += 2;
+                        continue;
+                    }
                     at += 1;
-                    if (c == '\\') {
-                        if (at < frame.len) at += 1;
-                    } else if (c == '"') break;
+                    break;
                 } else return null;
             },
             '{', '[' => {
@@ -1876,11 +1893,14 @@ fn rawFloatId(frame: []const u8) ?[]const u8 {
                     at += 1;
                     if (c == '"') {
                         while (at < frame.len) {
-                            const s = frame[at];
+                            const next = std.mem.indexOfAny(u8, frame[at..], "\"\\") orelse return null;
+                            at += next;
+                            if (frame[at] == '\\') {
+                                at += 2;
+                                continue;
+                            }
                             at += 1;
-                            if (s == '\\') {
-                                if (at < frame.len) at += 1;
-                            } else if (s == '"') break;
+                            break;
                         } else return null;
                         continue;
                     }
