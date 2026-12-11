@@ -86,9 +86,17 @@ lock_text="$(cat "$lock")"
 # whether the remainder still held a `==`, and a false refusal the moment
 # the bracket is carved by pattern instead. One word, captured whole, asks
 # the same question of the line uv reads.
-pinned_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^\([A-Za-z0-9_.-]*\(\[[^]]*\]\)\?==[A-Za-z0-9_.!+-]*\)\(.*\)/\1/p')"
+# The pin read allows the same leading whitespace the requirement read
+# allows: anchored at column one it dropped an indented pin whole, so the
+# exactness check (which reads the trimmed first word) saw a valid pin no
+# lock entry was ever asked for, and a manifest pinning a second package
+# only off column one passed against a lock that never carried it. An
+# empty version is not a pin either: `ruff==` asked the lock for an empty
+# version and passed when the lock spelled one, though uv installs no such
+# requirement, so the version carries one character at least on both reads.
+pinned_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^[ \t]*\([A-Za-z0-9_.-]*\(\[[^]]*\]\)\?==[A-Za-z0-9_.!+-]\+\)\(.*\)/\1/p')"
 requirement_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^[ \t]*\([^# \t][^ \t]*\)/\1/p')"
-unexact="$(printf '%s\n' "$requirement_lines" | grep -vE '^[A-Za-z0-9_.-]+(\[[^]]+\])?==[A-Za-z0-9_.!+-]*$' || true)"
+unexact="$(printf '%s\n' "$requirement_lines" | grep -vE '^[A-Za-z0-9_.-]+\[[^]]+\]==[A-Za-z0-9_.!+-]+$|^[A-Za-z0-9_.-]+==[A-Za-z0-9_.!+-]+$' || true)"
 if [ -n "$unexact" ]; then
   echo "$manifest does not pin every requirement to an exact version:" >&2;
   printf '%s\n' "$unexact" | sed 's/^/  /' >&2;
@@ -126,7 +134,7 @@ lock_scan="$(printf '%s\n' "$lock_text" | awk -v pins="$pins" -v manifest="$mani
       # short list the name actually carries.
       for (i = 1; i <= npins; i++) pinidx[wantname[i]] = pinidx[wantname[i]] " " i
     }
-    /^[A-Za-z0-9_.-]+(\[[^]]+\])?==/ {
+    /^[A-Za-z0-9_.-]+(\[[^]]+\])?==[A-Za-z0-9_.!+-]/ {
       finish()
       name = $1; sub(/==.*/, "", name); hashes = 0; malformed = 0
       cur = norm(name); names[cur] = 1; seq[++nseq] = cur; multi = 0
@@ -142,7 +150,10 @@ lock_scan="$(printf '%s\n' "$lock_text" | awk -v pins="$pins" -v manifest="$mani
       }
       next
     }
-    /--hash=/ {
+    # A `--hash=` on a comment line counts for nothing: uv reads the line
+    # as a comment, so a hash spelled only there verified no artifact, and
+    # counting it passed an entry carrying no hash at all.
+    /--hash=/ && $0 !~ /^[[:space:]]*#/ {
       for (i = 1; i <= NF; i++) if ($i ~ /^--hash=/) {
         digest = $i; sub(/^--hash=sha256:/, "", digest);
         if ($i !~ /^--hash=sha256:/ || length(digest) != 64 || digest ~ /[^0-9a-fA-F]/) malformed = 1;
@@ -155,6 +166,13 @@ lock_scan="$(printf '%s\n' "$lock_text" | awk -v pins="$pins" -v manifest="$mani
       if ($0 ~ /^[[:space:]]*# via[[:space:]]*$/) { multi = 1; next }
       if ($0 ~ /^[[:space:]]*# via[[:space:]]+/) { multi = 0; for (i = 2; i <= NF; i++) if ($i != "-r") parents[cur] = parents[cur] " " norm($i); next }
       if ($0 ~ /^[[:space:]]*#   [^ ]/) { if (multi) for (i = 1; i <= NF; i++) parents[cur] = parents[cur] " " norm($i); next }
+    }
+    /^[ \t]+[^ \t#]/ && $0 !~ /--hash=/ {
+      # An indented line that is neither a comment nor a `--hash=` field is
+      # read by uv as a requirement of its own and by this gate as nothing:
+      # the unread rule below only fires at column one, so a stray token
+      # indented under an entry passed every question while uv installs it.
+      print "unread=" $1
     }
     /^[^ \t#]/ {
       # A line the entry pattern above did not take is one this gate cannot

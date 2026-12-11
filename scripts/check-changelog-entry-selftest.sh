@@ -11,12 +11,12 @@
 # temporary directory the trap removes, with its own git identity, so nothing
 # about the checkout this runs in decides the answer.
 #
-# The cases are the nine the gate can give a wrong answer to: a source change
+# The cases are the ten the gate can give a wrong answer to: a source change
 # with no entry, the same change with an entry, a change to prose alone, a
 # checkout of the base itself, a change to the config template the binary
 # embeds, a file renamed out of the sources, a new source file that is not
-# staged yet, a tracked source file deleted, and a new bench file that is not
-# staged yet. Each one is the whole of what the script reads, so a later edit
+# staged yet, a tracked source file deleted, a new bench file that is not
+# staged yet, and a deleted bench file in a scratch copy the gate cannot read. Each one is the whole of what the script reads, so a later edit
 # that keeps the passing path and drops a failing one goes red here rather than
 # in a review. The last three are the paths the list of files a release note
 # describes used to be read in a way that could not see: a template that was
@@ -30,7 +30,7 @@
 # a caller acts on, and the message is only what a reader is given beside it: a
 # run that reads the message alone calls a gate that prints its refusal and
 # exits 0 a refusal, and the gate is then green on every tree it exists to
-# refuse while this file reports all four cases passed. The same run cannot
+# refuse while this file reports every case passed. The same run cannot
 # tell a pass from a run that ended early and printed nothing.
 set -eu
 
@@ -43,6 +43,8 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT INT TERM
 
 fail() { echo "check-changelog-entry-selftest: $1" >&2; exit 1; }
+
+cases=0
 
 git -C "$work" init -q
 git -C "$work" config user.email a@b.c
@@ -70,6 +72,7 @@ git -C "$work" branch --set-upstream-to=trunk
 status=0
 out=
 run() {
+	cases=$((cases + 1))
 	status=0
 	out="$(sh "$work/scripts/check-changelog-entry.sh" 2>&1)" || status=$?
 }
@@ -191,4 +194,30 @@ if [ "$status" -ne 0 ]; then
 	fail "the tree still differs after the untracked bench file was removed (status $status): $out"
 fi
 
-echo "check-changelog-entry-selftest: 9 cases passed"
+# 10. the same deleted-bench-file case against a scratch copy of the gate
+# whose tree it cannot read (chmod 000 on the copy root): a gate that reads
+# its own root wrong, or a selftest that cannot tell a run that stopped
+# before asking from a refusal, passes here. The gate must refuse loudly
+# (nonzero, naming the unreadable tree), never exit 0 in silence. chmod is
+# skipped where the OS ignores it for root, which is not this selftest to
+# hear about: there the copy stays readable and the case is a no-op pass.
+mkdir -p "$work/tree/src" "$work/tree/scripts"
+printf 'const x = 1;\n' >"$work/tree/src/main.zig"
+printf '# Changelog\n\n## [Unreleased]\n' >"$work/tree/CHANGELOG.md"
+cp "$gate" "$work/tree/scripts/check-changelog-entry.sh"
+chmod 000 "$work/tree" 2>/dev/null || true
+if [ -r "$work/tree/src/main.zig" ]; then
+	chmod 755 "$work/tree" "$work/tree/src" "$work/tree/scripts" 2>/dev/null || true
+	rm -rf "$work/tree" || fail "the scratch tree could not be removed after case 10"
+else
+	gate_status=0
+	gate_out="$(sh "$work/tree/scripts/check-changelog-entry.sh" 2>&1)" || gate_status=$?
+	chmod 755 "$work/tree" "$work/tree/src" "$work/tree/scripts" 2>/dev/null || true
+	if [ "$gate_status" -eq 0 ]; then
+		fail "a gate run over a tree it cannot read exited 0: $gate_out"
+	fi
+	rm -rf "$work/tree" || fail "the scratch tree could not be removed after case 10"
+fi
+test ! -e "$work/tree" || fail "the scratch tree survived its removal after case 10"
+
+echo "check-changelog-entry-selftest: $cases gate runs passed"
