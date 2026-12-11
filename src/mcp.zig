@@ -4620,6 +4620,14 @@ const FakeMcp = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     seen: std.ArrayList([]u8) = .empty,
 
+    /// Set only by the odd-tail concurrency test: while set, every reply
+    /// first sleeps, so overlapped handshakes show as concurrent replies
+    /// rather than as identical bytes an inline fallback also produces.
+    /// The test clears it before any other test in this process replies.
+    var hold_replies: std.atomic.Value(bool) = .init(false);
+    var reply_active: std.atomic.Value(u32) = .init(0);
+    var reply_max_active: std.atomic.Value(u32) = .init(0);
+
     /// What the server does at a `tools/call`, or to everything.
     const Flavor = enum {
         /// SSE with a notification first, plain JSON for the list, an echo of
@@ -4721,6 +4729,19 @@ const FakeMcp = struct {
         const body = try request.addManyAsSlice(self.gpa, body_len);
         try reader.interface.readSliceAll(body);
         try self.seen.append(self.gpa, try self.gpa.dupe(u8, request.items));
+        if (hold_replies.load(.acquire)) {
+            const now = reply_active.fetchAdd(1, .acq_rel) + 1;
+            var seen_max = reply_max_active.load(.acquire);
+            while (now > seen_max) {
+                if (reply_max_active.cmpxchgWeak(seen_max, now, .acq_rel, .acquire)) |prev| {
+                    seen_max = prev;
+                    continue;
+                }
+                break;
+            }
+            defer _ = reply_active.fetchSub(1, .acq_rel);
+            net.durationMs(20).sleep(self.io) catch {};
+        }
 
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
@@ -5320,11 +5341,20 @@ test "concurrent handshakes keep an odd tail in config order, byte for byte as o
     // `concurrent`, so every handshake runs inline) down to the bytes of the
     // tool schema `connect` builds, and each server's own call is checked:
     // a table crossed between workers resolves under the wrong exposed name
-    // or not at all.
+    // or not at all. The threaded run must also prove it ran threaded:
+    // FakeMcp holds each reply briefly while `hold_replies` is set, so on a
+    // multi-CPU machine two handshakes overlap -- without that, every
+    // assertion here also passes if `connect` fell back to the inline form
+    // and compared the one-thread code with itself.
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const threaded_io = threaded.io();
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    FakeMcp.reply_active.store(0, .release);
+    FakeMcp.reply_max_active.store(0, .release);
+    FakeMcp.hold_replies.store(true, .release);
+    defer FakeMcp.hold_replies.store(false, .release);
 
     const count = 5;
     // Both shapes: the threaded io of a run, and the inline io every other
@@ -5371,6 +5401,9 @@ test "concurrent handshakes keep an odd tail in config order, byte for byte as o
     };
     var threaded_run = try Shape.run(threaded_io);
     defer threaded_run.stop();
+    if (cpu_count > 1)
+        try std.testing.expect(FakeMcp.reply_max_active.load(.acquire) >= 2);
+    FakeMcp.hold_replies.store(false, .release);
     var inline_run = try Shape.run(std.testing.io);
     defer inline_run.stop();
 

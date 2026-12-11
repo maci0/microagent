@@ -156,6 +156,27 @@ for agent in $agents; do
 			continue
 			;;
 		esac
+		# The mode badge names no CPU level: a `-Dcpu=native` ReleaseSmall
+		# binary badges identically and its wider lanes would be credited
+		# to the shipped baseline (`build.zig` defaults every `-Dtarget=`
+		# build to baseline) while faulting on a baseline CPU. On x86_64
+		# the baseline emits no YMM/ZMM register, so one in the binary is
+		# a wider level than it ships at -- the same refusal harbor.sh
+		# makes before scoring. `objdump` absent or another arch leaves
+		# the mode check to stand alone, as there.
+		host_arch=$(uname -m 2>/dev/null || echo x86_64)
+		case "$host_arch" in
+		amd64) host_arch=x86_64 ;;
+		arm64) host_arch=aarch64 ;;
+		esac
+		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
+			microagent_binary=$(command -v microagent)
+			if objdump -d "$microagent_binary" 2>/dev/null | grep -q '%ymm\|%zmm'; then
+				printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
+				skipped=2
+				continue
+			fi
+		fi
 	fi
 	for task_dir in "$tasks_dir"/*; do
 		# Only a directory is a case: a stray file in tasks/ sorted into the
