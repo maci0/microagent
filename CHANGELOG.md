@@ -85,6 +85,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- `bench/row.py` now refuses a blank `task` and a `result` outside the
+  verdict spellings `bench/run.sh` passes (`pass`, `fail(check=…,agent=…)`
+  and its harness errors), so a caller bug cannot commit a row to
+  `bench/results.jsonl` that per-task and per-verdict totals silently drop;
+  the test cases that passed an invented `ok` verdict now pass `pass`.
 - The copy and clispec test binaries now take the same tracked file
   inputs as the main suites (`build.zig` names them on every Run step), so
   Zig no longer reuses their recorded pass after a file their tests read

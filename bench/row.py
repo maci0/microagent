@@ -17,10 +17,12 @@ A spelling that is neither a measurement nor one of the two absent spellings
 the two spellings above name: written as absent beside measured rows it would
 be dropped from every total without a reader seeing why, so this script names
 it on stderr as deciding nothing while writing the field as absent, rather
-than refusing a row whose other fields were measured. A row with no run id or
-no agent names no measurement at all -- it would land in the file beside
-measured rows and a reader grouping by run or agent would silently drop it
-from every total -- so it is refused whole, as `review_row.py` refuses one.
+than refusing a row whose other fields were measured. A row with no run id,
+agent, or task names no measurement at all -- it would land in the file beside
+measured rows and a reader grouping by run, agent, or task would silently drop it
+from every total -- so it is refused whole, as `review_row.py` refuses one, as
+is a `result` outside the verdict spellings `run.sh` passes (`pass`,
+`fail(check=…,agent=…)`, and its harness errors), for the same reason.
 """
 
 from __future__ import annotations
@@ -152,8 +154,28 @@ def main() -> None:
     # passes a real id (`run_id` is stamped before any agent runs) and an
     # agent name from its own list, so an absent or blank one is a caller bug,
     # not an absent count.
-    if not run_id.strip() or not agent.strip():
-        sys.exit("row.py: run id and agent must both be named")
+    if not run_id.strip() or not agent.strip() or not task.strip():
+        sys.exit("row.py: run id, agent, and task must all be named")
+    # `result` is the row's verdict column, grouped on by every reader of
+    # results.jsonl: `pass`, `fail(check=…,agent=…)`, and the harness-error
+    # spellings run.sh passes for a measurement it could not take. An empty
+    # or padded or unknown spelling lands in the file as a row no grouping
+    # counts -- the same silent drop the run/agent check above refuses,
+    # and the same refusal review_row.py makes for an unknown `verify`.
+    if (
+        result != "pass"
+        and not result.startswith("fail(check=")
+        and result
+        not in (
+            "prompt-error",
+            "argv-error",
+            "no-clock",
+            "check-error",
+            "setup-error",
+            "commit-error",
+        )
+    ):
+        sys.exit(f"row.py: result {result!r} is not pass, fail(...), or a known harness error")
     row = {
         "run": run_id,
         "agent": agent,

@@ -76,11 +76,11 @@ def check_row_counts() -> None:
     averaging the file never sees a negative duration drag a mean down.
     """
     cases = (
-        ("row.py", ("run", "agent", "task", "-0.5", "-5", "+1/-0", "ok"), ("wall_s", "tokens")),
-        ("row.py", ("run", "agent", "task", "1.5", "12.5", "+1/-0", "ok"), ("tokens",)),
+        ("row.py", ("run", "agent", "task", "-0.5", "-5", "+1/-0", "pass"), ("wall_s", "tokens")),
+        ("row.py", ("run", "agent", "task", "1.5", "12.5", "+1/-0", "pass"), ("tokens",)),
         ("review_row.py", ("run", "agent", "1", "0", "2", "-5", "10", "ok", "0"), ("wall_s",)),
         ("review_row.py", ("run", "agent", "1", "0", "2", "12.5", "10", "ok", "0"), ("wall_s",)),
-        ("row.py", ("run", "agent", "task", "1", "9007199254740993", "+1/-0", "ok"), ("tokens",)),
+        ("row.py", ("run", "agent", "task", "1", "9007199254740993", "+1/-0", "pass"), ("tokens",)),
         ("review_row.py", ("run", "agent", "1", "0", "2", "1", "9007199254740993", "ok", "0"), ("tokens",)),
     )
     for name, args, null_fields in cases:
@@ -96,6 +96,53 @@ def check_row_counts() -> None:
         row = json.loads(result.stdout)
         for field in null_fields:
             expect(row[field] is None, (name, args, row))
+
+
+def check_row_keys_and_verdicts() -> None:
+    """A blank key or an unknown verdict is refused whole, never filed.
+
+    `task` is half of the results file's key alongside `run` and `agent`,
+    and `result` is the verdict readers group on: a blank task or a padded,
+    empty, or invented verdict would commit beside measured rows and drop
+    out of every per-task and per-verdict total silently, the same drop
+    `review_row.py` refuses for an unknown `verify`. The spellings run.sh
+    actually passes -- `pass`, `fail(check=…,agent=…)`, and its harness
+    errors -- still record.
+    """
+    refused = (
+        ("row.py", ("run", "agent", "", "1", "2", "+1/-0", "pass")),
+        ("row.py", ("run", "agent", "  ", "1", "2", "+1/-0", "pass")),
+        ("row.py", ("run", "agent", "task", "1", "2", "+1/-0", "")),
+        ("row.py", ("run", "agent", "task", "1", "2", "+1/-0", "bogus")),
+        ("row.py", ("run", "agent", "task", "1", "2", "+1/-0", "pass ")),
+        ("row.py", ("run", "agent", "task", "1", "2", "+1/-0", "ok")),
+    )
+    for name, args in refused:
+        # because: this repository's own row scripts, over synthetic keys/verdicts
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "bench" / name), *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        expect(result.returncode != 0 and not result.stdout.strip(), (name, args, result))
+    recorded = (
+        ("row.py", ("run", "agent", "task", "1", "2", "+1/-0", "pass")),
+        ("row.py", ("run", "agent", "task", "1", "2", "+1/-0", "fail(check=2,agent=1)")),
+        ("row.py", ("run", "agent", "task", "1", "2", "+1/-0", "setup-error")),
+        ("row.py", ("run", "agent", "task", "1", "2", "+1/-0", "check-error")),
+    )
+    for name, args in recorded:
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "bench" / name), *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        expect(result.returncode == 0, (name, args, result))
+        expect(json.loads(result.stdout)["result"] == args[-1], (name, args, result))
 
 
 def check_gauntlet_elapsed_rounding() -> None:
@@ -798,6 +845,7 @@ def assert_checks_wired(ran: list[str]) -> None:
 def check() -> None:
     check_run_bounded_rejoins()
     check_row_counts()
+    check_row_keys_and_verdicts()
     check_gauntlet_elapsed_rounding()
     check_overhead_no_answer()
     check_bench_mode_refused()
