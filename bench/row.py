@@ -69,7 +69,7 @@ def seconds(value: str) -> float | None:
         parsed = float(value)
     except ValueError:
         return None
-    if not math.isfinite(parsed) or parsed < 0:
+    if not math.isfinite(parsed) or parsed < 0 or abs(parsed) > MAX_EXACT:
         return None
     return 0.0 if parsed == 0 else parsed
 
