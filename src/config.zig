@@ -1173,19 +1173,33 @@ fn addToList(
 /// every decimal key in the file goes through the one spelling. Null is a
 /// value this reader cannot use.
 fn parseDecimalU32(raw: []const u8) ?u32 {
+    const negative = raw.len != 0 and raw[0] == '-';
     const digits = if (raw.len != 0 and (raw[0] == '+' or raw[0] == '-')) raw[1..] else raw;
     if (digits.len == 0 or digits.len > 1 and digits[0] == '0') return null;
-    // One underscore at most between digits: not first, not last, not doubled.
+    // One pass validates the spelling and accumulates the value, where
+    // validating and then `parseInt`-ing rescanned every byte: the
+    // accumulation refuses overflow as the parse did (`-1` overflows a
+    // `u32` parse, so a negative spelling refuses unless it is zero), and
+    // a trailing underscore the accumulation alone would miss is refused
+    // by the `prev_underscore` at the end. One underscore at most between
+    // digits: not first, not last, not doubled.
     var prev_underscore = true;
+    var value: u32 = 0;
     for (digits, 0..) |byte, i| {
         if (byte == '_') {
             if (prev_underscore or i + 1 == digits.len) return null;
         } else if (!std.ascii.isDigit(byte)) {
             return null;
+        } else {
+            const digit: u32 = byte - '0';
+            if (value > (std.math.maxInt(u32) - digit) / 10) return null;
+            value = value * 10 + digit;
         }
         prev_underscore = byte == '_';
     }
-    return std.fmt.parseInt(u32, raw, 10) catch null;
+    if (prev_underscore) return null;
+    if (negative and value != 0) return null;
+    return value;
 }
 
 /// The TOML booleans, `true` and `false`, and nothing else.

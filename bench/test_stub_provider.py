@@ -76,6 +76,12 @@ def hammer(port: int, requests: int) -> dict[int, int]:
             # a racing record happened to read first.
             counts["malformed"] = max(counts.get("malformed", 0), malformed)
 
+    # The shape every successful answer must have, spelled once before any
+    # thread starts: recomputing the f-string needle (and its encode) per
+    # request paid an allocation per thread for a constant.
+    expected_frames = Handler.frames + 2  # word frames + stop + [DONE]
+    last_word = f"word{Handler.frames - 1} ".encode()
+
     def one(req: urllib.request.Request) -> None:
         nonlocal malformed
         try:
@@ -96,9 +102,9 @@ def hammer(port: int, requests: int) -> dict[int, int]:
                     status = response.status
                     body = response.read()
                 shapes_ok = (
-                    body.count(b"data: ") == Handler.frames + 2  # word frames + stop + [DONE]
+                    body.count(b"data: ") == expected_frames
                     and b"word0 " in body
-                    and f"word{Handler.frames - 1} ".encode() in body
+                    and last_word in body
                     and b'"finish_reason": "stop"' in body
                     and b"data: [DONE]" in body
                     and b'"total_tokens": 12' in body  # frames(2) + prompt(10)

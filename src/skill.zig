@@ -121,8 +121,11 @@ pub const Skills = struct {
             "Skills are procedures the operator installed. When a task matches one, call " ++
             "`" ++ tool_name ++ "` with its name first and follow what it returns; the listing " ++
             "says when each applies.\n");
-        const note = try arena.print("- and {d} more not listed\n", .{self.items.len});
-        const note_len = note.len;
+        // The note's width at the greatest count it can carry, computed
+        // rather than printed: `arena.print` retained a copy in the run
+        // arena on every call, including calls that listed every skill
+        // and never printed the note at all.
+        const note_len = noteLen(self.items.len);
         // Eligible-skill count from the current cut on, carried as the loop
         // invariant: decrementing it once per named skill gives the same
         // remainder `remainingEligible(self.items, idx)` counted from the
@@ -166,7 +169,7 @@ pub const Skills = struct {
                 // so this is the cut, with no escape paid for it. The note
                 // reserving its own width here keeps the block inside the
                 // cap when the note is appended below.
-                if (listed_any) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{eligible_remaining}));
+                if (listed_any) try appendNote(&buf, arena, eligible_remaining);
                 break;
             }
             // Discovery already cut the description to what the listing can
@@ -189,7 +192,7 @@ pub const Skills = struct {
             }
             const shown = if (printable) head else chat.safeText(arena, skill.description, max_skill_description_bytes);
             if (buf.items.len + 2 + skill.name.len + 2 + shown.len + 1 + note_len > max_prompt_bytes) {
-                if (listed_any) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{eligible_remaining}));
+                if (listed_any) try appendNote(&buf, arena, eligible_remaining);
                 break;
             }
             listed_any = true;
@@ -204,10 +207,29 @@ pub const Skills = struct {
     }
 };
 
+/// Bytes the overflow note spells for `count`: fixed framing plus digits.
+fn noteLen(count: usize) usize {
+    var digits: usize = 1;
+    var rest = count;
+    while (rest >= 10) : (rest /= 10) digits += 1;
+    return 6 + digits + 17;
+}
+
+/// Append the overflow note for `count`, formatted on the stack rather
+/// than in the run arena: at most one call appends it, and the arena
+/// copy it replaced was retained for the run's life on every call.
+fn appendNote(buf: *std.ArrayList(u8), arena: std.mem.Allocator, count: usize) !void {
+    var numbuf: [20]u8 = undefined;
+    const digits = std.fmt.bufPrint(&numbuf, "{d}", .{count}) catch unreachable;
+    try buf.appendSlice(arena, "- and ");
+    try buf.appendSlice(arena, digits);
+    try buf.appendSlice(arena, " more not listed\n");
+}
+
 /// One directory skills are read from, and whether anything named it. A root
 /// the operator named is one they believe is there, so a directory that is
-/// missing, unreadable or not a directory is worth a line; the default root is
-/// absent on most machines and silence about it is correct.
+/// missing, unreadable or not a directory is worth a line; the default
+/// root is absent on most machines and silence about it is correct.
 ///
 /// Public because the trace names the roots: a run that found no skills and a
 /// run that looked in the wrong directories print the same count, and the count
