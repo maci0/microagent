@@ -224,31 +224,62 @@ fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, s
             net.note(io, arena, "microagent: a session log path under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             return null;
         };
-        const file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode, .lock = .exclusive }) catch |err| switch (err) {
+        var file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode, .lock = .exclusive }) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => |e| {
                 net.note(io, arena, "microagent: a session log under {s} could not be created ({s}); this run records no usage\n", .{ shown, @errorName(e) });
                 return null;
             },
         };
-        // The create above holds an exclusive flock from open, so a concurrent
-        // pruner can tell a run still writing from a finished log: without it a
-        // pruner whose window reaches this name (a clamped clock reuses stamps,
-        // so a later run can hold a name an earlier run wrote) unlinks the name
-        // under the writer, whose later records land in an unlinked inode no
-        // monitor can read, and the freed name is then reused by a third log
-        // beside the first's lost tail. Locking at open rather than in a
-        // separate `tryLock` after it closes the window between the name
-        // appearing and the lock landing, in which a pruner could take its
-        // own lock on the still-unlocked inode and unlink the name under
-        // this writer before the writer's lock attempt. The file was just
-        // created exclusively, so no other holder can exist and this never
-        // waits. A filesystem that refuses the lock at open still creates
-        // the log above, merely unguarded against a prune.
+        // The create above holds an exclusive flock before it returns, so a
+        // concurrent pruner can tell a run still writing from a finished log:
+        // without it a pruner whose window reaches this name (a clamped clock
+        // reuses stamps, so a later run can hold a name an earlier run wrote)
+        // unlinks the name under the writer, whose later records land in an
+        // unlinked inode no monitor can read, and the freed name is then
+        // reused by a third log beside the first's lost tail.
+        //
+        // On Linux and Windows that flock is a separate syscall after the
+        // create (only the BSDs lock atomically with open), so the name is
+        // visible and still unlocked in between: a pruner whose window
+        // reaches this stamp can win its non-blocking lock on the inode,
+        // unlink the name, and only then does this create's blocking flock
+        // land -- on an unlinked inode whose records no monitor will ever
+        // read. Re-check the name against the locked inode before handing
+        // the file out, the same comparison the pruner makes from the other
+        // side: a name that is gone, or now names a different inode, means
+        // this fd's tail would be lost, so close it and try the next name
+        // rather than returning a log no reader can see. The check runs
+        // before any record is written, so nothing is lost by retrying.
+        // A filesystem that refuses the lock at open still creates the log
+        // above, merely unguarded against a prune.
+        const still_named = logStillNamed(io, file, path) catch |err| {
+            net.note(io, arena, "microagent: a session log under {s} could not be checked after creating it ({s}); this run records no usage\n", .{ shown, @errorName(err) });
+            file.close(io);
+            return null;
+        };
+        if (!still_named) {
+            file.close(io);
+            continue;
+        }
         return file;
     }
     net.note(io, arena, "microagent: {d} session log names under {s} were already taken; this run records no usage\n", .{ session_name_attempts, shown });
     return null;
+}
+
+/// Whether `path` still names the inode `file` holds open. False when the
+/// name is gone or now names a different inode -- the state a pruner leaves
+/// when it unlinks a fresh log in the window before the creator's flock
+/// lands (see `createSessionLog`). A stat failure other than the name being
+/// gone is an error the caller names, not a verdict either way.
+fn logStillNamed(io: Io, file: Io.File, path: []const u8) !bool {
+    const locked_stat = try file.stat(io);
+    const path_stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return false,
+        else => return err,
+    };
+    return locked_stat.inode == path_stat.inode;
 }
 
 /// This run's log, or null when the run asked for none. Takes the directory
@@ -2332,6 +2363,46 @@ test "a prune does not delete a log a run still holds open" {
     live.close(io);
     try std.testing.expectEqual(@as(usize, 1), pruneSessionsTo(io, arena, dir_path, 1, 0));
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "1.jsonl", .{}));
+}
+
+// The create/prune window on a platform whose flock lands after the name is
+// visible: a pruner can lock and unlink the fresh inode before the creator's
+// flock lands, and the creator must not hand out a log whose name is gone
+// (its records would land in an unlinked inode no monitor reads). The race
+// itself is timing, so the state it leaves is built directly: an open,
+// flocked log whose name has been unlinked. Opening the next log at that
+// stamp must move to the freed name's neighbour and hand out a file whose
+// name still points at it, which the re-check in
+// `createSessionLog` retries on.
+test "a log whose name was unlinked under its open is not handed out" {
+    var store = try StoreFixture.init(std.testing.allocator);
+    defer store.deinit();
+    const io = store.io();
+    const arena = store.arena();
+    const dir_path = try store.path();
+
+    var orphan = createSessionLog(io, arena, dir_path, 1) orelse return error.TestUnexpectedResult;
+    defer orphan.close(io);
+    const orphan_path = try std.fs.path.join(arena, &.{ dir_path, "1.jsonl" });
+    try std.testing.expect(try logStillNamed(io, orphan, orphan_path));
+    try store.tmp.dir.deleteFile(io, "1.jsonl");
+    // The state the create/prune window leaves: an open, flocked log whose
+    // name is gone. `createSessionLog` retries on exactly this verdict, so
+    // the handed-out log below is the recreated name's inode, not this one.
+    try std.testing.expect(!try logStillNamed(io, orphan, orphan_path));
+
+    const log = createSessionLog(io, arena, dir_path, 1) orelse return error.TestUnexpectedResult;
+    defer log.close(io);
+    try std.testing.expect(try logStillNamed(io, log, orphan_path));
+    // Writing through the handed-out handle is visible at the name a
+    // monitor reads, and its inode is not the orphan's.
+    try log.writeStreamingAll(io, "kept\n");
+    var buf: [8]u8 = undefined;
+    var reopened = try store.tmp.dir.openFile(io, "1.jsonl", .{ .mode = .read_only });
+    defer reopened.close(io);
+    const read = try reopened.readStreaming(io, &.{&buf});
+    try std.testing.expectEqualStrings("kept\n", buf[0..read]);
+    try std.testing.expect((try log.stat(io)).inode != (try orphan.stat(io)).inode);
 }
 
 // A run whose store cannot be created records nothing, and from outside a
