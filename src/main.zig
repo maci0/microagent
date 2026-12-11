@@ -509,6 +509,12 @@ test "the async limit covers the handshakes and their address fan-out" {
     // the configuration rather than a counter, and the only way to fail it is
     // for the run to configure a smaller limit.
     try std.testing.expectEqual(io_worker_limit, @backingInt(threaded.async_limit));
+    // The 1 MiB stack is the other half of that configuration: sixteen
+    // workers at std's 16 MiB default is the address space above, and a
+    // stack that came back smaller than the call paths need faults a
+    // worker only when a batch finally queues enough work to reach it.
+    // The test above cannot see either, because it never runs a task.
+    try std.testing.expectEqual(io_worker_stack_bytes, threaded.stack_size);
 }
 
 const word_bytes = @sizeOf(usize);
