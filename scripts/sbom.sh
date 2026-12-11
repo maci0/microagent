@@ -83,7 +83,7 @@ for path in "$dist"/microagent-v*; do
 	# there, and a document that changes each time it is regenerated describes
 	# nothing.
 	case "$name" in
-	*.sha256 | *.spdx.json | *.spdx.json.tmp.*) continue ;;
+	*.sha256 | *.spdx.json | *.spdx.json.tmp.* | *.tmp.*) continue ;;
 	esac
 	test -f "$path" || continue
 	# A name outside this set is a path a JSON string would have to escape, and
@@ -651,8 +651,8 @@ EOF
 # `make release-assets` stages an asset and `make checksums` stages a sidecar.
 # The block above can stop halfway: an asset whose digest cannot be read exits
 # from inside it, and a redirect into the final name leaves half a document
-# there. Both asset loops above already skip `*.spdx.json` and the staging
-# shape `*.spdx.json.tmp.*` below, and `make checksums` skips `*.tmp` as well
+# there. Both asset loops above already skip `*.spdx.json`, the asset
+# snapshot shape `*.tmp.*`, and the staging shape below, and `make checksums` skips `*.tmp` as well
 # never hashed into the package, but nothing downstream can tell a truncated
 # document from a complete one: `check-checksums` reads every `dist/microagent-*`
 # back, hashes whatever is there and compares it with the sidecar written from

@@ -16,6 +16,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -47,16 +48,25 @@ class Completed:
         self.stderr = stderr
 
 
+# `sys.argv` and `sys.stdout`/`sys.stderr` are process-global, so two
+# concurrent in-process calls would swap each other's argv and streams
+# mid-call and read a result under the wrong arguments. Serializing the
+# swap+call+restore makes the helper safe if a future parallel runner
+# drives cases in threads; the unittest path stays sequential either way.
+_run_lock = threading.Lock()
+
+
 def run_summarize(*args: str) -> Completed:
-    argv = sys.argv
-    sys.argv = ["summarize.py", *args]
-    stdout, stderr = io.StringIO(), io.StringIO()
-    try:
-        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            returncode = summarize.main()
-    finally:
-        sys.argv = argv
-    return Completed(returncode, stdout.getvalue(), stderr.getvalue())
+    with _run_lock:
+        argv = sys.argv
+        sys.argv = ["summarize.py", *args]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                returncode = summarize.main()
+        finally:
+            sys.argv = argv
+        return Completed(returncode, stdout.getvalue(), stderr.getvalue())
 
 
 def summarize_job(stats: object, rows: list[str]) -> Completed:
