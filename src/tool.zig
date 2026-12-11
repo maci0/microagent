@@ -6570,6 +6570,34 @@ test "a search glob naming a credentials file does not re-include it" {
             std.debug.print("search glob '{s}' leaked a credentials file\n", .{glob});
             return error.TestUnexpectedResult;
         }
+        // The control, on the negated glob: a positive glob is a whitelist,
+        // so `*.env` rightly searches only the credential file and the
+        // exclusions rightly empty it -- no source match is owed there, and
+        // requiring one would fail a correct search. `!.env` whitelists
+        // nothing, so the source file in the same tree, carrying the same
+        // marker, must still come back: a glob ordering or backend that
+        // emptied every result would pass the leak check above on an empty
+        // answer, and this is what tells that apart from the exclusions
+        // doing their work. The positive shapes are pinned by the same
+        // absence: with the exclusions removed they return the dotenv line
+        // (verified against ripgrep directly), so an empty answer here is
+        // the exclusions, not a search that ran nothing.
+        if (std.mem.eql(u8, glob, "!.env") and (std.mem.indexOf(u8, out, "src/main.zig") == null or std.mem.indexOf(u8, out, "MARKER=source") == null)) {
+            std.debug.print("search glob '{s}' lost the ordinary source match: {s}\n", .{ glob, out });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // The same control without any model glob at all: the source match is
+    // owed, so a backend that silently returned nothing for this tree
+    // cannot pass the loop above by emptying every answer.
+    {
+        var args: std.json.ObjectMap = .empty;
+        try args.put(arena, "pattern", .{ .string = "MARKER" });
+        try args.put(arena, "path", .{ .string = root });
+        const out = try toolSearch(io, arena, args, null, null);
+        try skipWithoutDelegatedProgram(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "src/main.zig") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "MARKER=dotenv") == null);
     }
 }
 

@@ -383,6 +383,42 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     return changed;
 }
 
+/// Drives one `run` against `path` (relative to `tmp`, which the caller has
+/// already entered and stocked) with blank answers on stdin, restoring both
+/// the cwd and fd 0 afterwards. `run` reads the wizard's answers from stdin
+/// whatever the terminal and spells its path relative to the cwd, so a test
+/// of its save lock has to feed it a full set of keep-current answers
+/// through a pipe swapped onto fd 0 and run it from inside its directory.
+/// Enough blanks for every question, with slack for one added later; the
+/// pipe is closed after the writes, so a short count fails as
+/// SetupCancelled rather than hanging. Linux only here: pipe/dup2 are
+/// spelled through the raw syscalls other Linux-only tests use.
+fn runWithBlankAnswers(io: std.Io, arena: std.mem.Allocator, saved_cwd: []const u8, path: []const u8) !bool {
+    // Restored even on the skip below: the caller has already moved the
+    // process into its temp directory, and a skip that left it there
+    // would run every later test from a directory about to be deleted.
+    defer std.process.setCurrentPath(io, saved_cwd) catch {};
+    if (@import("builtin").os.tag != .linux) {
+        std.debug.print("\nskipped: not Linux, so no pipe to feed the wizard's answers here\n", .{});
+        return error.SkipZigTest;
+    }
+    const linux = std.os.linux;
+    var pipe_fds: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe(&pipe_fds)) != .SUCCESS) return error.SkipZigTest;
+    defer _ = linux.close(pipe_fds[0]);
+    const saved_stdin = linux.dup(0);
+    if (linux.errno(saved_stdin) != .SUCCESS) return error.SkipZigTest;
+    defer {
+        _ = linux.dup2(@as(i32, @intCast(saved_stdin)), 0);
+        _ = linux.close(@as(linux.fd_t, @intCast(saved_stdin)));
+    }
+    var blank: [256]u8 = @splat('\n');
+    _ = linux.write(pipe_fds[1], &blank, blank.len);
+    _ = linux.close(pipe_fds[1]);
+    _ = linux.dup2(pipe_fds[0], 0);
+    return run(io, arena, path, "test/model", 1024 * 1024);
+}
+
 test "a second setup is refused the save lock while one is held" {
     // The lock `run` holds from the final reread through the rename is
     // what makes that reread a lock rather than a compare: without it two
@@ -391,15 +427,40 @@ test "a second setup is refused the save lock while one is held" {
     // non-blocking exclusive attempt is refused while one is held, so the
     // second setup reports the conflict the reread reports for a save that
     // already landed instead of waiting on the first one's seconds.
+    //
+    // Driven through `run` itself, not a second descriptor re-enacting
+    // the flock: a tryLock on a sibling proves only that flock excludes,
+    // which the kernel guarantees regardless of this code. If `run`'s
+    // tryLock were deleted, or its refusal swallowed, the call below
+    // would save over the held config and return `changed`; asserting
+    // `error.ConfigChangedDuringSetup` and the untouched bytes is what
+    // fails then. `run` reads its answers from stdin whatever the
+    // terminal, so the test feeds blank lines (keep every current value)
+    // through a pipe swapped onto fd 0, and runs `run` from inside the
+    // temp directory it names, as the rollback test below does, because
+    // `run` spells its path relative to the cwd.
     const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = tmp.dir;
+    try dir.writeFile(io, .{ .sub_path = "config.toml", .data = "model = \"x\"\n" });
     var held = try dir.createFile(io, "config.toml", .{ .read = true, .truncate = false, .lock = .exclusive });
     defer held.close(io);
-    var blocked = try dir.openFile(io, "config.toml", .{ .mode = .read_only });
-    defer blocked.close(io);
-    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+
+    const saved_cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
+    const tmp_rel = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const tmp_path = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, arena);
+    try std.process.setCurrentPath(io, tmp_path);
+    // Blank answers keep every current value, so the wizard changes
+    // nothing and a lock-free `run` would reach the save with `changed`
+    // false -- the refusal below is the only thing standing between the
+    // held lock and a silent success.
+    try std.testing.expectError(error.ConfigChangedDuringSetup, runWithBlankAnswers(io, arena, saved_cwd, "config.toml"));
+    try std.testing.expectEqualStrings("model = \"x\"\n", try dir.readFileAlloc(io, "config.toml", arena, .limited(1024)));
+    try std.testing.expectError(error.FileNotFound, dir.access(io, "config.toml.bak", .{}));
 }
 
 test "a second setup through a symlink is refused the save lock" {
@@ -413,7 +474,18 @@ test "a second setup through a symlink is refused the save lock" {
     // every spelling names, so the attempt through the link is refused
     // while the target itself holds the lock -- the same refusal `run`
     // gives a setup that arrives while another is saving.
+    //
+    // Driven through `run` naming the link, for the same reason as the
+    // test above: a tryLock on a descriptor opened through the link
+    // proves only that the kernel resolves the link to one inode. If
+    // `run` locked a sibling named from the link's spelling, it would
+    // take that fresh, uncontended file, save through the link, and
+    // return normally here; the refusal and the untouched target are
+    // what fail then.
     const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = tmp.dir;
@@ -422,9 +494,16 @@ test "a second setup through a symlink is refused the save lock" {
     var held = try dir.openFile(io, "config.toml", .{ .mode = .read_only });
     defer held.close(io);
     try std.testing.expect(try held.tryLock(io, .exclusive));
-    var blocked = try dir.openFile(io, "link.toml", .{ .mode = .read_only });
-    defer blocked.close(io);
-    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+
+    const saved_cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
+    const tmp_rel = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const tmp_path = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, arena);
+    try std.process.setCurrentPath(io, tmp_path);
+
+    try std.testing.expectError(error.ConfigChangedDuringSetup, runWithBlankAnswers(io, arena, saved_cwd, "link.toml"));
+    try std.testing.expectEqualStrings("model = \"x\"\n", try dir.readFileAlloc(io, "config.toml", arena, .limited(1024)));
+    try std.testing.expectError(error.FileNotFound, dir.access(io, "config.toml.bak", .{}));
+    try std.testing.expectError(error.FileNotFound, dir.access(io, "link.toml.setup-lock", .{}));
 }
 
 test "a setup rollback copy for a readable config is kept owner-only" {

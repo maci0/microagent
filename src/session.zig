@@ -2402,21 +2402,59 @@ test "a store that cannot be opened is named, and deletes nothing" {
 // from its walk through its deletes: without it both settle on the same
 // oldest prefix, and a name freed and re-created between one walk and its
 // deletes (a clamped clock reuses stamps) is unlinked from under the run
-// now writing it. A non-blocking exclusive attempt is refused while one
-// holder keeps the lock, the same shape the update install lock is tested.
+// now writing it. Driven through `pruneSessionsTo` itself, not a second
+// descriptor re-enacting the flock: a tryLock on a sibling proves only
+// that flock excludes, which the kernel guarantees regardless of this
+// code. If the lock acquisition in `pruneSessionsTo` were deleted, the
+// blocked pass below would walk the store and delete the over-window
+// logs while the first pruner still holds its lock; asserting that every
+// log survives untouched until the lock frees is what fails then.
 test "a prune lock is held while a prune runs" {
     var store = try StoreFixture.init(std.testing.allocator);
     defer store.deinit();
     const io = store.io();
+    const arena = store.arena();
+    const dir_path = try store.path();
 
-    var held = try store.tmp.dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock = .exclusive });
-    defer held.close(io);
-
-    var blocked = try store.tmp.dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock_nonblocking = true });
-    defer blocked.close(io);
-    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+    // Two logs over a keep of one: an unblocked pass deletes the oldest.
+    for ([_]u128{ 1, 2 }) |stamp| {
+        const name = try arena.print("{d}.jsonl", .{stamp});
+        try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
+    }
     // The lock file is not a log name, so the count window never sees it.
     try std.testing.expect(logName(prune_lock_name) == null);
+
+    var held = try store.tmp.dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock = .exclusive });
+
+    // `pruneSessionsTo` takes the lock with a blocking createFile, so
+    // driving it inline here would wait on the held lock forever. Run it
+    // on a task and give it a bounded chance to (wrongly) finish: a
+    // lock-free pass over two tiny files completes well inside the
+    // window, a correctly blocked one is still waiting when it expires.
+    const Prune = struct {
+        fn run(task_io: Io, task_arena: std.mem.Allocator, task_dir: []const u8, removed: *usize, done: *std.atomic.Value(bool)) void {
+            removed.* = pruneSessionsTo(task_io, task_arena, task_dir, 1, test_now_ns);
+            done.store(true, .release);
+        }
+    };
+    var removed: usize = 0;
+    var done = std.atomic.Value(bool).init(false);
+    var future = io.async(Prune.run, .{ io, arena, dir_path, &removed, &done });
+    defer _ = future.cancel(io);
+
+    try net.durationMs(500).sleep(io);
+    try std.testing.expect(!done.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 2), try countSessionLogs(io, dir_path));
+
+    // Released, the same pass lands whole: the oldest log goes, the
+    // newest stays, and the count it reports is the delete it made.
+    held.close(io);
+    _ = future.await(io);
+    try std.testing.expect(done.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), removed);
+    try std.testing.expectEqual(@as(usize, 1), try countSessionLogs(io, dir_path));
+    try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "1.jsonl", .{}));
+    try store.tmp.dir.access(io, "2.jsonl", .{});
 }
 
 // A log a run still holds open is live, and a prune whose window reaches it

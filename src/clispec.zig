@@ -1389,7 +1389,11 @@ comptime {
 }
 
 fn packed_mode() []const u8 {
-    const packed_value: PackedStruct = switch (builtin.mode) {
+    return packed_mode_for(builtin.mode);
+}
+
+fn packed_mode_for(mode: std.builtin.OptimizeMode) []const u8 {
+    const packed_value: PackedStruct = switch (mode) {
         .debug => .{ .mode_value = 0, .fast_value = 0, .safe_value = 0, .small_value = 0, .debug_value = 1 },
         .small => .{ .mode_value = 1, .fast_value = 0, .safe_value = 0, .small_value = 1, .debug_value = 0 },
         .safe => .{ .mode_value = 2, .fast_value = 0, .safe_value = 1, .small_value = 0, .debug_value = 0 },
@@ -1406,5 +1410,33 @@ fn packed_mode() []const u8 {
 }
 
 test "the packed mode shape stays one byte" {
+    // Agreement with `build_mode` alone would pass if both spellings were
+    // transposed together -- `packed_mode` returning "ReleaseSafe" for the
+    // `.small` bits and `build_mode` naming `.small` "ReleaseSafe" -- or if
+    // the packed layout were widened with the comptime sizes above merely
+    // updated to match. The literal for this build's mode and the byte
+    // sizes pin what the shape actually is; the agreement check keeps the
+    // two spellings answering the same mode.
+    try std.testing.expectEqual(@as(usize, 1), @sizeOf(PackedStruct));
+    try std.testing.expectEqual(@as(u16, 8), @bitSizeOf(PackedStruct));
+    try std.testing.expectEqualStrings(switch (builtin.mode) {
+        .debug => "Debug",
+        .small => "ReleaseSmall",
+        .safe => "ReleaseSafe",
+        .fast => "ReleaseFast",
+    }, packed_mode());
     try std.testing.expectEqualStrings(build_mode, packed_mode());
+    // Every mode decodes through the packed helper to its own spelling,
+    // not only the mode this build is running: a transposition of the
+    // 1/2/3 arms above is invisible to the checks for the running mode
+    // alone, and each release mode is otherwise run only on its own axis.
+    const arms = [_]struct { mode: std.builtin.OptimizeMode, want: []const u8 }{
+        .{ .mode = .debug, .want = "Debug" },
+        .{ .mode = .small, .want = "ReleaseSmall" },
+        .{ .mode = .safe, .want = "ReleaseSafe" },
+        .{ .mode = .fast, .want = "ReleaseFast" },
+    };
+    for (arms) |arm| {
+        try std.testing.expectEqualStrings(arm.want, packed_mode_for(arm.mode));
+    }
 }

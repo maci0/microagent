@@ -2244,18 +2244,53 @@ test "update: replacing the binary twice leaves the one install" {
 // what serializes two installers: without it, keep-prev, keep-prev, rename,
 // rename interleavings delete the first installer's `.prev` link before
 // either rename lands, leaving the installed binary's rollback two releases
-// back. A non-blocking exclusive attempt is refused while one is held.
+// back. Driven through `replaceBinary` itself, not a second descriptor
+// re-enacting the flock: a tryLock on a sibling proves only that flock
+// excludes, which the kernel guarantees regardless of this code. If the
+// lock acquisition were deleted or made non-blocking-tolerant, the call
+// below would install `new-binary` over `old-binary` and refresh `.prev`
+// while the first installer still holds the lock; asserting the old bytes
+// and the absence of `.prev` is what fails then.
 test "update: a second installer is refused the install lock while one is held" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const exe = try tmpFile(tmp, "microagent");
+    defer std.testing.allocator.free(exe);
 
+    try tmp.dir.writeFile(io, .{ .sub_path = "microagent", .data = "old-binary" });
     var held = try tmp.dir.createFile(io, "microagent" ++ install_lock_suffix, .{ .read = true, .truncate = false, .lock = .exclusive });
-    defer held.close(io);
 
-    var blocked = try tmp.dir.createFile(io, "microagent" ++ install_lock_suffix, .{ .read = true, .truncate = false, .lock_nonblocking = true });
-    defer blocked.close(io);
-    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+    // `replaceBinary` takes the lock with a blocking createFile, so driving
+    // it inline here would wait on the held lock forever. Run it on a
+    // threaded io and give it a bounded chance to (wrongly) complete: a
+    // lock-free or lock-ignored install finishes well inside the window,
+    // a correctly blocked one is still waiting when it expires.
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const tio = threaded.io();
+    const Install = struct {
+        fn run(task_io: std.Io, task_exe: []const u8, task_bytes: []const u8, done: *std.atomic.Value(bool)) void {
+            replaceBinary(task_io, task_exe, task_bytes) catch {};
+            done.store(true, .release);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    var future = tio.async(Install.run, .{ tio, exe, @as([]const u8, "new-binary"), &done });
+    defer _ = future.cancel(tio);
+
+    try net.durationMs(500).sleep(io);
+    try std.testing.expect(!done.load(.acquire));
+    try expectFile(tmp.dir, "microagent", "old-binary");
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "microagent.prev", .{}));
+
+    // Released, the same installer lands whole: bytes, rollback copy, and
+    // the lock file left in place for the next installer to contend on.
+    held.close(io);
+    _ = future.await(tio);
+    try std.testing.expect(done.load(.acquire));
+    try expectFile(tmp.dir, "microagent", "new-binary");
+    try expectFile(tmp.dir, "microagent.prev", "old-binary");
 }
 
 // Resolving before the lock is taken splits installers across lock files: a
