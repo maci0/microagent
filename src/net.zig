@@ -3422,6 +3422,15 @@ const DeadlineProbe = struct {
         _ = io;
         for (out, 0..) |*cell, i| cell.* = byte +% @as(u8, @intCast(i % 251));
     }
+    fn fillAndAnswer(io: Io, out: []u8, byte: u8) !usize {
+        try fill(io, out, byte);
+        return @as(usize, byte) * 100 + out.len;
+    }
+    fn writeThenFail(io: Io, out: []u8, byte: u8) !usize {
+        _ = io;
+        out[0] = byte;
+        return error.TestUnexpectedResult;
+    }
     fn fail(io: Io, out: []u8) !void {
         _ = io;
         _ = out;
@@ -3448,4 +3457,27 @@ test "a raced operation equals its inline result, and a timeout joins before ret
     var slow_buf: [8]u8 = @splat(0xBB);
     try std.testing.expectError(error.Timeout, withDeadline(io, durationMs(1), DeadlineProbe.sleepLong, .{ io, &slow_buf }));
     try std.testing.expectEqualSlices(u8, &.{ 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB, 0xBB }, &slow_buf);
+}
+
+// The raced result must carry the operation's outcome, not only its side
+// effects on a buffer: a finished operation inside a generous deadline
+// hands back its payload, and one that fails hands back its error -- a
+// race that reported Timeout for either, or dropped the payload the way
+// cancelDiscard would, passes every buffer comparison above and fails
+// here. Deterministic: both operations return at once, long before the
+// ten-second clock, and neither sleeps, so no timing decides the case.
+test "a raced operation hands back its payload and its error, not a timeout" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var raced_buf: [64]u8 = @splat(0xAA);
+    const answer = try withDeadline(io, durationMs(10_000), DeadlineProbe.fillAndAnswer, .{ io, &raced_buf, @as(u8, 7) });
+    try std.testing.expectEqual(@as(usize, 7 * 100 + raced_buf.len), answer);
+    var expect_buf: [64]u8 = @splat(0xAA);
+    try DeadlineProbe.fill(io, &expect_buf, 7);
+    try std.testing.expectEqualSlices(u8, &expect_buf, &raced_buf);
+    var err_buf: [8]u8 = @splat(0xAA);
+    try std.testing.expectError(error.TestUnexpectedResult, withDeadline(io, durationMs(10_000), DeadlineProbe.writeThenFail, .{ io, &err_buf, @as(u8, 9) }));
+    try std.testing.expectEqual(@as(u8, 9), err_buf[0]);
+    try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA }, err_buf[1..]);
 }
