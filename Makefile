@@ -210,6 +210,7 @@ preflight:
 # lint-versions holds that line and the venv floor to the same value.
 LINTENV := .scratch/lintenv
 lintenv:
+	@test -n "$(PYTHON_FLOOR)" || { echo "ruff.toml's target-version names no Python floor for the lint venv, so 'uv venv --python' would name no interpreter and build the pinned lock into whatever uv finds first: fix ruff.toml's target-version line" >&2; exit 1; }
 	@command -v uv >/dev/null 2>&1 || { \
 	  echo "uv is not on PATH: 'make lintenv' needs it to build $(LINTENV); install uv $(UV_VERSION) (the version required-uv-version names and CI installs) from its pinned release at https://github.com/astral-sh/uv/releases/tag/$(UV_VERSION) and verify it before running it; do not pipe an installer into a shell" >&2; \
 	  exit 1; }
@@ -1030,6 +1031,12 @@ DESTDIR ?=
 # same pin `musl` and `bench` carry): an ambient `OPT=Debug` left an
 # unstripped debug binary, or `OPT=ReleaseFast` an unshipped mode's binary,
 # where the released one is expected, with no sign on the installed file.
+#
+# A DESTDIR staging install stamps every file's mtime from SOURCE_DATE_EPOCH
+# (defaulted to the commit date at the top of this file): `dpkg`/`rpm` record
+# those mtimes in the package they build, and `install` unstamped leaves the
+# wall clock, so the same tree packaged twice a minute apart differs. A live
+# install keeps its wall-clock mtime, as a file a package manager just wrote.
 install: override OPT := ReleaseSmall
 install: zig-release-version build
 	install -d -m 755 $(DESTDIR)$(BINDIR)
@@ -1042,6 +1049,10 @@ install: zig-release-version build
 	install -m644 docs/microagent.1 $(DESTDIR)$(MANDIR)/man1/microagent.1
 	install -d -m 755 $(DESTDIR)$(LICENSEDIR)
 	install -m644 LICENSE $(DESTDIR)$(LICENSEDIR)/LICENSE
+	@if [ -n "$(DESTDIR)" ]; then \
+	  test -n "$(SOURCE_DATE_EPOCH)" || { echo "a DESTDIR staging install stamps file mtimes from SOURCE_DATE_EPOCH, and this tree has no commit to default it from: set SOURCE_DATE_EPOCH" >&2; exit 1; }; \
+	  python3 -c 'import os,sys; epoch=int(sys.argv[1]); [os.utime(p, (epoch, epoch)) for p in sys.argv[2:]]' "$(SOURCE_DATE_EPOCH)" "$(DESTDIR)$(BINDIR)/microagent" "$(DESTDIR)$(MANDIR)/man1/microagent.1" "$(DESTDIR)$(LICENSEDIR)/LICENSE" || exit 1; \
+	fi
 
 # The man page and `--help` are two renderings of one interface, and the one
 # that is wrong is whichever a reader happens to reach first. Every long flag
@@ -1649,6 +1660,13 @@ check-asset-run: zig-release-version python-floor
 # target whose output is published, and a compiler other than the pinned one
 # produces an asset no checksum ever described, reproducibly enough to pass
 # check-reproducible.
+#
+# Every asset's mtime is then stamped from SOURCE_DATE_EPOCH, so `dist/`
+# itself is a function of the source: two rehearsals at different wall clocks
+# leave byte- and metadata-identical trees, and a packager tarring `dist/`
+# records the commit date rather than the minute the release was cut. The
+# stamp is applied after the renames, so an interrupted run never leaves a
+# stamped name over unstamped bytes.
 release-assets: zig-release-version
 	rm -rf dist
 	mkdir -p dist
@@ -1661,6 +1679,8 @@ release-assets: zig-release-version
 	@if [ -n "$(TAG)" ]; then \
 		install -m644 LICENSE "dist/$(ASSET_PREFIX)LICENSE"; \
 	fi
+	@test -n "$(SOURCE_DATE_EPOCH)" || { echo "release-assets stamps dist/ mtimes from SOURCE_DATE_EPOCH, and this tree has no commit to default it from: set SOURCE_DATE_EPOCH" >&2; exit 1; }
+	@python3 -c 'import glob,os,sys; epoch=int(sys.argv[1]); [os.utime(p, (epoch, epoch)) for p in glob.glob(sys.argv[2])]' "$(SOURCE_DATE_EPOCH)" "dist/$(ASSET_PREFIX)*"
 
 # What the release ships, as an SPDX inventory: the assets with the digest of
 # each, and every third-party pin this tree declares with the manifest that

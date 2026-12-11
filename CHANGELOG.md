@@ -78,6 +78,17 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- A `clispec` test built through the bare name instead of through the `chat`
+  module it already imports, so `make` stopped at compile time until the
+  test runner happened to reach it; release builds no longer fail on it.
+- `make install DESTDIR=...`, `make release-assets` and `make sbom` now
+  stamp the mtimes of the files they stage from `SOURCE_DATE_EPOCH`, so a
+  package built from `DESTDIR` or a tarball of `dist/` records the commit
+  date instead of the minute the build ran; a live `make install` keeps
+  its wall-clock mtime. `make lintenv` refuses an empty Python floor rather
+  than naming no interpreter, and `bench/harbor.sh` and
+  `bench/instructions.sh` pin `LC_ALL`, `TZ` and `SOURCE_DATE_EPOCH` like
+  the other bench scripts when run directly.
 - Sync the results file after `record_run_row` appends or repairs a row, and
   its directory when the call created the file, so a row reported as recorded
   survives a power loss; the Harbor adapter's `write_atomic` now syncs its

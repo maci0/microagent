@@ -23,6 +23,17 @@
 #   JOBS_DIR=~/harbor-jobs                     where results land
 set -u
 
+# Pinned as bench/portable.sh pins them for the other bench scripts, which
+# this one does not source: a direct run under a host locale sorts the task
+# list and summary rows differently, and a timezone shifts the job
+# timestamps it records, so two runs of one sample disagree for reasons no
+# row names. `make` exports the same pair, so a run through it is unchanged.
+LC_ALL=C
+TZ=UTC
+export LC_ALL TZ
+: "${SOURCE_DATE_EPOCH:=$(git -C "$(dirname "$0")/.." log -1 --format=%at 2>/dev/null || true)}"
+[ -n "${SOURCE_DATE_EPOCH:-}" ] && export SOURCE_DATE_EPOCH || true
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 bench=${1:-tb2}
 shift 2>/dev/null || true

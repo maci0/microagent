@@ -538,6 +538,14 @@ EOF
 # one and never half of either.
 } > "$staging"
 mv "$staging" "$out"
+# The inventory is a published asset beside the binaries, and the binaries'
+# mtimes are stamped from SOURCE_DATE_EPOCH by `release-assets`: stamp this
+# file the same way, or a `dist/` that is otherwise a function of the source
+# carries one file whose mtime is the minute the inventory was regenerated,
+# and a packager tarring `dist/` records that minute rather than the date the
+# document names. SOURCE_DATE_EPOCH was validated above, so the stamp cannot
+# be handed a non-timestamp.
+python3 -c 'import os,sys; epoch=int(sys.argv[1]); os.utime(sys.argv[2], (epoch, epoch))' "$SOURCE_DATE_EPOCH" "$out"
 trap - EXIT
 
 echo "wrote $out: $asset_count assets, $pin_count declared pins"

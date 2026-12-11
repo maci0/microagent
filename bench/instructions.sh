@@ -57,6 +57,16 @@
 # from `perf stat`, and macOS has no equivalent that counts instructions.
 set -u
 
+# Pinned as bench/portable.sh pins them for the other bench scripts, which
+# this one does not source: it sorts its samples below, and a host locale's
+# collation would order them differently on two machines measuring the same
+# tree. `make` exports the same pair, so a run through it is unchanged.
+LC_ALL=C
+TZ=UTC
+export LC_ALL TZ
+: "${SOURCE_DATE_EPOCH:=$(git -C "$(dirname "$0")/.." log -1 --format=%at 2>/dev/null || true)}"
+[ -n "${SOURCE_DATE_EPOCH:-}" ] && export SOURCE_DATE_EPOCH || true
+
 # Only the documented spellings may gate: an unknown argument (`--chek`,
 # `--check` with a typo after it) fell through every `--check` comparison
 # below and printed the table with exit 0, so a gate invoked under a name

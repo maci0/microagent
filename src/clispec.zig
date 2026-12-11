@@ -458,7 +458,7 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
     // the bare arena's unsynchronized concurrent growth is the race
     // `LockedArena` exists to refuse, and pre-growing the nodes inline
     // only narrows that window to allocations past the inline bytes.
-    var locked: LockedArena = .{ .io = io, .inner = state.allocator() };
+    var locked: chat.LockedArena = .{ .io = io, .inner = state.allocator() };
     const arena = locked.allocator();
     const one_status = UpdateStatus{
         .tag = "v9",
