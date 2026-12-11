@@ -533,6 +533,18 @@ fn allLiteral(word: u64) bool {
     return ((below_space | word | quote | backslash) & lane_highs) == 0;
 }
 
+/// Whether all eight bytes of `word` are printable ASCII (`0x20..0x7f`): none
+/// below space, none DEL or above. This is `allLiteral` without the quote and
+/// backslash refusals, spelled once here because `safeText` and
+/// `terminalSafeAnswer` each carried the same two SWAR tests inline, so a
+/// changed constant in one copy left the other agreeing with neither and no
+/// test held the pair to the scalar rule.
+fn allPrintable(word: u64) bool {
+    const below_space = (word -% lane_ones * 0x20) & ~word;
+    const del = ((word ^ lane_ones * 0x7f) -% lane_ones) & ~word;
+    return ((below_space | word | del) & lane_highs) == 0;
+}
+
 /// Writes `s` as a JSON string. Text reaching here came from outside the
 /// process: a tool result, a file's bytes, a working directory, an argv entry.
 /// Bytes above ASCII are copied when they form a UTF-8 sequence and become
@@ -1197,10 +1209,7 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             }
             at += 1;
             while (at + word_bytes <= s.len) {
-                const word = std.mem.readInt(u64, s[at..][0..word_bytes], .little);
-                const below_space = (word -% lane_ones * 0x20) & ~word;
-                const del = ((word ^ lane_ones * 0x7f) -% lane_ones) & ~word;
-                if (((below_space | word | del) & lane_highs) != 0) break;
+                if (!allPrintable(std.mem.readInt(u64, s[at..][0..word_bytes], .little))) break;
                 at += word_bytes;
             }
         }
@@ -1352,10 +1361,7 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             // below is what decides DEL, so the word test must refuse it.
             i += 1;
             while (i + word_bytes <= s.len) {
-                const word = std.mem.readInt(u64, s[i..][0..word_bytes], .little);
-                const below_space = (word -% lane_ones * 0x20) & ~word;
-                const del = ((word ^ lane_ones * 0x7f) -% lane_ones) & ~word;
-                if (((below_space | word | del) & lane_highs) != 0) break;
+                if (!allPrintable(std.mem.readInt(u64, s[i..][0..word_bytes], .little))) break;
                 i += word_bytes;
             }
             continue;
@@ -2081,6 +2087,29 @@ test "the word predicate agrees with the scalar rule at every lane" {
             word &= ~(@as(u64, 0xff) << shift);
             word |= @as(u64, c) << shift;
             try std.testing.expectEqual(json_literal_byte[c], allLiteral(word));
+        }
+    }
+}
+
+// `allPrintable` is the same word-at-a-time shape with the quote and backslash
+// refusals dropped, and both callers lean on the difference: `safeText` and
+// `terminalSafeAnswer` quote a quote or a backslash as text, so a word holding
+// one has to pass here while `allLiteral` refuses it. Held to the scalar
+// printable rule at every lane and every byte value, the way `allLiteral` is
+// held to its table above, so a changed constant in the one helper fails here
+// rather than letting one caller quote a control as clean.
+test "the printable word predicate agrees with the scalar rule at every lane" {
+    try std.testing.expect(allPrintable(lane_ones * 'a'));
+    try std.testing.expect(allPrintable(lane_ones * '"'));
+    try std.testing.expect(allPrintable(lane_ones * '\\'));
+    for (0..8) |lane| {
+        const shift: u6 = @intCast(lane * 8);
+        for (0..256) |n| {
+            const c: u8 = @intCast(n);
+            var word = lane_ones * 'a';
+            word &= ~(@as(u64, 0xff) << shift);
+            word |= @as(u64, c) << shift;
+            try std.testing.expectEqual(c >= 0x20 and c < 0x7f, allPrintable(word));
         }
     }
 }
