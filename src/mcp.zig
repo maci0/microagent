@@ -1496,21 +1496,53 @@ fn presetHost(url: []const u8) []const u8 {
     return rest[0..(std.mem.indexOfScalar(u8, rest, '/') orelse rest.len)];
 }
 
+/// Every preset's host, spelled once. These four urls are compile-time
+/// constants, so their hosts do not move between lookups; recomputing them
+/// inside the scan below redid the `://` and `/` searches per preset per
+/// lookup. Derived from `url` here, so a url edit cannot leave a stale
+/// host behind: this block is the only place the spelling is made.
+const preset_hosts = blk: {
+    var hosts: [std.enums.values(Preset).len][]const u8 = undefined;
+    for (std.enums.values(Preset), 0..) |preset, i| hosts[i] = presetHost(preset.url());
+    break :blk hosts;
+};
+
 /// The preset a host belongs to, or null for an endpoint a config wrote.
 fn presetForHost(host: []const u8) ?Preset {
-    for (std.enums.values(Preset)) |preset| {
-        if (std.ascii.eqlIgnoreCase(presetHost(preset.url()), host)) return preset;
+    for (std.enums.values(Preset), preset_hosts) |preset, preset_host| {
+        if (std.ascii.eqlIgnoreCase(preset_host, host)) return preset;
     }
     return null;
 }
 
 /// The compact form of `tool` for `preset`, or null when the table does
-/// not know the pair.
+/// not know the pair. The table is grouped by preset in enum order —
+/// asserted at comptime below, so reordering an entry fails to compile
+/// rather than silently narrowing this scan — and the scan stops at the
+/// end of the preset's own run rather than walking the other presets'
+/// entries and testing a tag that cannot match.
 fn terseForPreset(preset: Preset, tool: []const u8) ?Terse {
     for (terse_tools) |t| {
-        if (t.preset == preset and std.mem.eql(u8, t.tool, tool)) return t;
+        if (@backingInt(t.preset) < @backingInt(preset)) continue;
+        if (@backingInt(t.preset) > @backingInt(preset)) break;
+        if (std.mem.eql(u8, t.tool, tool)) return t;
     }
     return null;
+}
+
+// `terseForPreset` stops its scan at the first entry past the preset it
+// seeks, which is exact only while `terse_tools` never goes backwards in
+// enum order. Asserted here, next to the ordering it protects, so a
+// reordered entry is a compile error instead of a tool quietly losing
+// its compact form.
+comptime {
+    var previous: ?Preset = null;
+    for (terse_tools) |t| {
+        if (previous) |p| {
+            if (@backingInt(t.preset) < @backingInt(p)) @compileError("terse_tools must stay grouped in Preset enum order");
+        }
+        previous = t.preset;
+    }
 }
 
 /// The compact form of `tool` on the host of `preset`, or null when the table
