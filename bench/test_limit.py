@@ -42,6 +42,13 @@ def cleanup_descendant(marker: Path) -> None:
         pid = int(text)
     except ValueError:
         return
+    # A stale or torn marker spelling 0, a negative, or a number past the
+    # C long a pid fits in is no descendant: 0 asks getpgid about this
+    # process's own group (killpg on it would SIGKILL the test), a negative
+    # addresses a group rather than a descendant, and an over-long pid
+    # raises OverflowError from getpgid, masking the failure cleanup ran on.
+    if pid <= 0 or pid > sys.maxsize:
+        return
     # A pid whose process is gone, or whose number was recycled, is a stale
     # marker: the descendant this run wrote it for has exited, so killing by
     # the bare number (or its group) would SIGKILL a process this test never
