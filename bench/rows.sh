@@ -147,6 +147,10 @@ def lock(handle):
             signal.setitimer(signal.ITIMER_REAL, remaining, pending[1])
 
 
+# Settled before the append open below can create the file: checking after
+# that open always found it there, so a fresh results file never synced
+# its parent directory entry.
+created = not os.path.exists(path)
 with open(path, "a+b") as handle:
     # The one descriptor is opened for append and read back from the start, so
     # the check and the append below are one step no other copy can interleave
@@ -156,7 +160,6 @@ with open(path, "a+b") as handle:
     # the results files are append-only and never shrink, so reading one whole
     # per recorded row made every row cost the bytes of all rows before it.
     lock(handle)
-    created = os.path.exists(path)
     size = os.fstat(handle.fileno()).st_size
     # A crashed append left no newline after the last row it wrote, so the tail
     # is repaired before this call compares or writes anything: see the comment
@@ -276,7 +279,7 @@ with open(path, "a+b") as handle:
     # repair write above is synced at the point it is made, so a repair whose
     # row turns out to be this run row is durable before the exit above.
     os.fsync(handle.fileno())
-    if not created:
+    if created:
         # The file sync covers the bytes, not the directory entry that names
         # them when this call created the file: a power loss there loses the
         # whole results file with the row in it. Sync the parent directory
