@@ -116,6 +116,15 @@ pub const Session = struct {
     /// fields still gets the new spelling on the next record.
     cwd_json: []const u8 = "",
     model_json: []const u8 = "",
+    /// The bare `cwd`/`model` the spellings above were built from, by
+    /// identity (ptr+len) and by content. A spelling holding an escape
+    /// never equals its bare text, so content alone re-spelled it on
+    /// every record -- one buffer plus dupe per field per turn, arena
+    /// memory never freed. Identity hits the fixed-for-run case;
+    /// content hits an equal reallocation. Neither trusts a stale copy:
+    /// a new value is re-spelled before use.
+    cwd_spelled_from: []const u8 = "",
+    model_spelled_from: []const u8 = "",
     /// Nanoseconds the reading this store was opened from is pinned to, or
     /// null for a run that reads the wall clock at each write instead.
     ///
@@ -372,7 +381,7 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{shown});
         return null;
     };
-    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .pinned_ns = now_ns };
+    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .cwd_spelled_from = cwd, .model_spelled_from = model, .pinned_ns = now_ns };
 }
 
 /// The `cwd` a record carries, which is the resolved working directory with
@@ -406,10 +415,14 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
 /// is what `writeJsonString` writes for empty text, so a fallback that
 /// cannot spell still contributes the two quotes a record needs.
 fn spellJsonString(arena: std.mem.Allocator, text: []const u8) []const u8 {
-    var jb = chat.JsonBuf.init(arena);
-    defer jb.deinit();
-    chat.writeJsonString(jb.writer(), text) catch return "\"\"";
-    return arena.dupe(u8, jb.items()) catch "\"\"";
+    // One allocation, transferred: initCapacity reserves the raw size so
+    // plain ASCII (the ordinary cwd/model) never grows, and toOwnedSlice
+    // hands the buffer over instead of dupe-copying it and freeing the
+    // original -- the old pair copied every spelling twice.
+    var aw = std.Io.Writer.Allocating.initCapacity(arena, text.len + 2) catch std.Io.Writer.Allocating.init(arena);
+    errdefer aw.deinit();
+    chat.writeJsonString(&aw.writer, text) catch return "\"\"";
+    return aw.toOwnedSlice() catch return "\"\"";
 }
 
 /// Whether `spelling` is `text` with nothing to escape between its quotes:
@@ -418,8 +431,9 @@ fn spellJsonString(arena: std.mem.Allocator, text: []const u8) []const u8 {
 /// escapes is re-spelled on each record rather than trusted from a stale
 /// copy. That is the safe direction: the check costs a compare and never
 /// lets a wrong spelling through.
-fn spelledAs(spelling: []const u8, text: []const u8) bool {
+fn spelledAs(spelling: []const u8, text: []const u8, from: []const u8) bool {
     if (spelling.len < 2 or spelling[0] != '"' or spelling[spelling.len - 1] != '"') return false;
+    if (from.ptr == text.ptr and from.len == text.len) return true;
     return std.mem.eql(u8, spelling[1 .. spelling.len - 1], text);
 }
 
@@ -806,6 +820,11 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
         for (found.items) |f| arena.free(f.path);
         found.deinit(arena);
     }
+    // One grow to the retention window the pass enforces: a store at the
+    // window (the ordinary busy case) appends its first entries without
+    // reallocating, instead of walking the doubling ladder copying every
+    // prior entry. The reservation is a ceiling, not a count.
+    found.ensureTotalCapacity(arena, keep) catch {};
     // Top level only: `createSessionLog` writes directly in the store, so a
     // nested file is never this program's log. Iterating one level avoids
     // opening every subdirectory a tool left in the store (open + read per
@@ -1147,8 +1166,14 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // spells its field is re-spelled, so a record never carries a stale
     // directory or model. Comparing the field with its spelling is shorter
     // than re-escaping it, and the escape is the cost being kept.
-    if (!spelledAs(session.*.?.cwd_json, s.cwd)) session.*.?.cwd_json = spellJsonString(arena, s.cwd);
-    if (!spelledAs(session.*.?.model_json, s.model)) session.*.?.model_json = spellJsonString(arena, s.model);
+    if (!spelledAs(session.*.?.cwd_json, s.cwd, session.*.?.cwd_spelled_from)) {
+        session.*.?.cwd_json = spellJsonString(arena, s.cwd);
+        session.*.?.cwd_spelled_from = s.cwd;
+    }
+    if (!spelledAs(session.*.?.model_json, s.model, session.*.?.model_spelled_from)) {
+        session.*.?.model_json = spellJsonString(arena, s.model);
+        session.*.?.model_spelled_from = s.model;
+    }
     // Read at the write, so a log opened from the wall clock says when each
     // response landed rather than when the file was created: a monitor
     // following a run while it is going deltas these against each other to

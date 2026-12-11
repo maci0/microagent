@@ -978,6 +978,11 @@ pub fn stripOutput(
             if (out == null) {
                 var list: std.ArrayList([]const u8) = .empty;
                 errdefer list.deinit(gpa);
+                // Exact final size: flags only shrink argv, so dropping
+                // at most the spec+value entries means argv.len bounds
+                // the copy; one reserve replaces the grow ladder the
+                // seeded appendSlice plus per-arg appends would walk.
+                try list.ensureTotalCapacity(gpa, argv.len);
                 try list.appendSlice(gpa, argv[0..flag_at]);
                 out = list;
             }
