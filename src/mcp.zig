@@ -2129,6 +2129,52 @@ test "MCP commands and arguments refuse embedded NUL before spawning" {
     }
 }
 
+test "concurrent jobs run exactly once and match the inline result byte for byte" {
+    // The remote-handshake fork in `connect` runs each job on a pool thread
+    // when the io has threads and inline otherwise (`remote.concurrent(...)
+    // catch handshakeInto(...)`). Both shapes owe the same answer: every job
+    // exactly once, and bytes identical to the one-thread form, read back in
+    // the order the jobs were submitted, not completion order. A job dropped
+    // or run twice shows up as a wrong count; a slot written from the wrong
+    // job shows up as bytes that differ from the inline reference.
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Job = struct {
+        fn run(io_: Io, gate_: *Io.Event, m: u8, runs_: *std.atomic.Value(u32), out: []u8) void {
+            gate_.wait(io_) catch return;
+            _ = runs_.fetchAdd(1, .acq_rel);
+            for (out, 0..) |*byte, at| byte.* = m +% @as(u8, @intCast(at % 251));
+        }
+    };
+    var gate: Io.Event = .unset;
+    var runs: [5]std.atomic.Value(u32) = @splat(.init(0));
+    var threaded_out: [5][64]u8 = undefined;
+    for (&threaded_out) |*slot| @memset(slot, 0xaa);
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    for (&threaded_out, &runs, 0..) |*out, *counter, index| {
+        try group.concurrent(io, Job.run, .{ io, &gate, @as(u8, @intCast(index + 1)), counter, out });
+    }
+    gate.set(io);
+    try group.await(io);
+    for (&runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+
+    // Inline reference: the same job body on this thread, no pool. Threaded
+    // slots were pre-filled with 0xaa, so a slot no job wrote, or a write
+    // past its slot, shows as bytes that differ from this reference.
+    var inline_out: [5][64]u8 = undefined;
+    for (&inline_out) |*slot| @memset(slot, 0xaa);
+    var inline_runs: [5]std.atomic.Value(u32) = @splat(.init(0));
+    for (&inline_out, &inline_runs, 0..) |*out, *counter, index| {
+        Job.run(io, &gate, @as(u8, @intCast(index + 1)), counter, out);
+    }
+    for (&inline_runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+    for (&threaded_out, &inline_out) |*got_slot, *want_slot| try std.testing.expectEqualSlices(u8, want_slot, got_slot);
+}
+
 test "concurrent handshakes each keep their own tool table on the shared run arena" {
     // The rest of this file connects through `std.testing.io`, which has no
     // threads, so `Group.concurrent` refuses and every remote handshake runs
