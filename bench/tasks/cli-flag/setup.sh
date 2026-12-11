@@ -3,11 +3,12 @@ set -e
 cat > wc.py <<'PY'
 import sys
 
-def count(text):
-    return len(text.split())
+def count(text, unique=False):
+    words = text.split()
+    return len(set(words)) if unique else len(words)
 
 def main(argv):
-    print(count(sys.stdin.read()))
+    print(count(sys.stdin.read(), "--unique" in argv))
 
 if __name__ == "__main__":
     main(sys.argv[1:])

@@ -21,15 +21,16 @@ DEFAULT_FRAMES = 5000
 
 # ThreadingHTTPServer serves every request on its own thread, so the two
 # pieces of shared mutable state here guard their read-modify-writes with
-# this lock: the failure counter, and the frames cache below. CPython's GIL
-# happens not to switch inside the counter's sequence, so no run was observed
-# going short there; the lock is here because the flag promises the first K
-# requests are refused and that promise should hold by construction rather
-# than by accident of a language implementation. The cache needs it for a
-# different reason: two threads racing to build the same frames are merely
-# wasteful, but a thread that reads the cache count, switches, and then
-# reads the frames after another thread replaced them can serve frames for
-# the wrong count.
+# this lock: the failure counter, and the frames cache build below. CPython's
+# GIL happens not to switch inside the counter's sequence, so no run was
+# observed going short there; the lock is here because the flag promises the
+# first K requests are refused and that promise should hold by construction
+# rather than by accident of a language implementation. The cache needs it
+# for a different reason: two threads racing to build the same frames are
+# merely wasteful, but a thread that reads the cache count, switches, and
+# then reads the frames after another thread replaced them can serve frames
+# for the wrong count. Readers take the whole cached tuple in one load (see
+# `_frames_for`), so the per-request hit path takes no lock at all.
 _failure_lock = threading.Lock()
 
 
@@ -44,6 +45,25 @@ def _word_stream(count: int) -> bytes:
         payload = b"data: " + json.dumps({"choices": [{"delta": {"content": f"word{i} "}}]}).encode() + b"\n\n"
         shelled.append(b"%x\r\n" % len(payload) + payload + b"\r\n")
     return b"".join(shelled)
+
+
+def _frames_for(count: int) -> bytes:
+    # Hot callers read the cache without the lock, so the count and the frames
+    # travel in one tuple and a published entry is never mutated. A miss builds
+    # under the lock and rechecks, since two threads can both miss; readers
+    # take the whole tuple in one load, so a thread that switches mid-lookup
+    # still serves the count it read. The lock is uncontended after the first
+    # build, so a per-request lookup never waits on it.
+    cached = Handler._frames_cache
+    if cached[0] == count:
+        return cached[1]
+    with _failure_lock:
+        cached = Handler._frames_cache
+        if cached[0] == count:
+            return cached[1]
+        frames = _word_stream(count)
+        Handler._frames_cache = (count, frames)
+        return frames
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -79,10 +99,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "text/event-stream")
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
-        with _failure_lock:
-            if Handler._frames_cache[0] != self.frames:
-                Handler._frames_cache = (self.frames, _word_stream(self.frames))
-            frames = Handler._frames_cache[1]
+        frames = _frames_for(self.frames)
         # One write for the whole body: the word frames, the stop frame, and
         # [DONE] are all fixed once the count is, so they are shelled together
         # rather than written frame by frame.
