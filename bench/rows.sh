@@ -89,12 +89,23 @@ def canon(value):
     # number (1e999 and Infinity both parse to the same float) stays one
     # key. Negative zero is folded to positive zero first: -0.0 and 0.0
     # are the same measurement, and dumps would otherwise spell the keys
-    # apart and append the repeat as a second sample. NaN needs no
-    # handling: the parser hands back one shared NaN, dumps spells it the
-    # same way on both sides, and the comparison below is on spellings,
-    # never on the float itself.
+    # apart and append the repeat as a second sample. The fold recurses:
+    # a field value need not be a bare number (a list or object carrying
+    # -0.0 spelled the keys apart just the same, so {"v": -0.0} and
+    # {"v": 0.0} appended a second sample of one measurement). NaN needs
+    # no handling: the parser hands back one shared NaN, dumps spells it
+    # the same way on both sides, and the comparison below is on
+    # spellings, never on the float itself.
     if isinstance(value, float) and value == 0:
         value = 0.0
+    elif isinstance(value, list):
+        value = [canon(item) for item in value]
+        return "[" + ", ".join(value) + "]"
+    elif isinstance(value, dict):
+        parts = []
+        for k in sorted(value):
+            parts.append(json.dumps(k, ensure_ascii=False) + ": " + canon(value[k]))
+        return "{" + ", ".join(parts) + "}"
     return json.dumps(value, sort_keys=True, ensure_ascii=False)
 
 
