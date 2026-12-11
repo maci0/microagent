@@ -12203,6 +12203,41 @@ test "the variables that hold a remote server's key are scrubbed from the tool e
     try std.testing.expectEqualStrings("sk-docs", entries[1].api_key);
 }
 
+test "environMap reads the word-scan length at every alignment" {
+    // `environMap` is the one caller of `cstrlen`, and its entries sit at
+    // whatever alignment the process block puts them at: a scan that is
+    // right on its own buffers but wrong at the block offsets would
+    // truncate or extend an entry here and nowhere else. Place entries
+    // at every starting offset in one block-shaped buffer, one of them
+    // long enough to need the second-word scan, and compare against
+    // `createMap` on the same block, byte for byte.
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        std.debug.print("\nskipped: no environ block of the shape this test holds on this target\n", .{});
+        return error.SkipZigTest;
+    }
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const value_len = 2 * word_bytes + 3;
+    for (0..word_bytes) |pad| {
+        const block = try arena.alloc(u8, pad + "P=1".len + 1 + "LONG=".len + value_len + 1);
+        @memset(block, 'p');
+        @memcpy(block[pad..][0.."P=1".len], "P=1");
+        block[pad + "P=1".len] = 0;
+        const long_at = pad + "P=1".len + 1;
+        @memcpy(block[long_at..][0.."LONG=".len], "LONG=");
+        @memset(block[long_at + "LONG=".len ..][0..value_len], 'x');
+        block[block.len - 1] = 0;
+        const lines = [_:null]?[*:0]const u8{ @ptrCast(block.ptr + pad), @ptrCast(block.ptr + long_at) };
+        const environ: std.process.Environ = .{ .block = .{ .slice = &lines } };
+        var ours = try environMap(arena, environ);
+        var reference = try environ.createMap(arena);
+        try std.testing.expectEqualStrings("1", ours.get("P").?);
+        try std.testing.expectEqualStrings(reference.get("LONG").?, ours.get("LONG").?);
+        try std.testing.expectEqual(value_len, ours.get("LONG").?.len);
+    }
+}
+
 test "cstrlen agrees with std.mem.len at every alignment and length" {
     // The string ends flush with the end of the allocation, the hardest place for a scan: it must
     // stop at the terminator and must not depend on what follows it.
@@ -13478,6 +13513,40 @@ test "the ACP mailbox byte band admits every frame once, in order, across two th
     // and the next batch's pushes wait against a band that is already used.
     try std.testing.expectEqual(@as(usize, 0), mailbox.queued_bytes);
     try std.testing.expectEqual(@as(usize, 0), mailbox.queued);
+}
+
+test "a detached ACP reader frees its heap mailbox once, after its read returns" {
+    // The detached path in `runAcp`: nobody joins the thread, so the
+    // reader itself must free the heap mailbox when it exits, exactly
+    // once, and only after `owner_gone` was set. Drive the same pair the
+    // production path uses (spawn, set `owner_gone`, detach, let the
+    // function exit) against a testing allocator: a double free or a
+    // leak fails the allocator check at test end, and a free before the
+    // exit would fault on the mutex the exit path still touches.
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const mailbox = try gpa.create(AcpMailbox);
+    mailbox.* = .{ .io = io, .gpa = gpa };
+    const done = try gpa.create(std.atomic.Value(bool));
+    done.* = .init(false);
+    defer gpa.destroy(done);
+    const Reader = struct {
+        fn run(mb: *AcpMailbox, finished: *std.atomic.Value(bool)) void {
+            defer finished.store(true, .release);
+            defer mb.releaseIfDetached();
+        }
+    };
+    const reader = try std.Thread.spawn(.{}, Reader.run, .{ mailbox, done });
+    mailbox.owner_gone.store(true, .release);
+    reader.detach();
+    var waited: i64 = 0;
+    while (!done.load(.acquire) and waited < 2 * std.time.ns_per_s) {
+        try io.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake);
+        waited += std.time.ns_per_ms;
+    }
+    try std.testing.expect(done.load(.acquire));
 }
 
 fn acpReaderThread(mailbox: *AcpMailbox) void {
