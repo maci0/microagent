@@ -232,6 +232,7 @@ def _check_locked() -> None:
         def counting(fn: object = original, label: str = name) -> object:
             def wrapper(*args: object, **kwargs: object) -> object:
                 ran.append(label)
+                # because: each wrapped check takes its own declared arguments, forwarded unchanged
                 return fn(*args, **kwargs)  # type: ignore[operator,arg-type]
 
             return wrapper

@@ -135,6 +135,7 @@ def check_row_keys_and_verdicts() -> None:
         ("row.py", ("run", "agent", "task", "1", "2", "+1/-0", "check-error")),
     )
     for name, args in recorded:
+        # because: this row runs only this repository's own bench/row.py over fixed recorded cases
         result = subprocess.run(  # noqa: S603
             [sys.executable, str(ROOT / "bench" / name), *args],
             capture_output=True,
