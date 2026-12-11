@@ -110,15 +110,21 @@ pub const Skills = struct {
             "`" ++ tool_name ++ "` with its name first and follow what it returns; the listing " ++
             "says when each applies.\n");
         for (self.items, 0..) |skill, i| {
-            const line = try arena.print("- {s}: {s}\n", .{
-                skill.name,
-                chat.safeText(arena, skill.description, max_skill_description_bytes),
-            });
-            if (buf.items.len + line.len > max_prompt_bytes) {
+            // The line is appended piece by piece rather than printed to a
+            // scratch slice and copied in whole: the gate reads the would-be
+            // length before any of it lands, so a skill past the cap pays no
+            // copy at all, and a kept one pays one. The bytes are the same
+            // ones `print` wrote, in the same order.
+            const shown = chat.safeText(arena, skill.description, max_skill_description_bytes);
+            if (buf.items.len + 2 + skill.name.len + 2 + shown.len + 1 > max_prompt_bytes) {
                 if (i > 0) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));
                 break;
             }
-            try buf.appendSlice(arena, line);
+            try buf.appendSlice(arena, "- ");
+            try buf.appendSlice(arena, skill.name);
+            try buf.appendSlice(arena, ": ");
+            try buf.appendSlice(arena, shown);
+            try buf.appendSlice(arena, "\n");
         }
         return buf.items;
     }
@@ -375,7 +381,11 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
         // each cut the same frontmatter, so the head was walked twice and
         // the closing-delimiter search repeated for every skill.
         const split = splitFrontmatter(text);
-        const name = skillNameIn(scratch, entry.name, fieldIn(split.block, "name")) catch |err| switch (err) {
+        // One walk of the block collects both fields: `fieldIn` scans from
+        // the top each time, so the description lookup re-walked every line
+        // the name lookup had already read (and re-found the name line).
+        const fields = fieldsIn(split.block);
+        const name = skillNameIn(scratch, entry.name, fields.name) catch |err| switch (err) {
             error.InvalidName => {
                 net.note(io, arena, "microagent: skill {s} is skipped: a name may hold only letters, digits, dot, dash and underscore\n", .{chat.safeTextAll(arena, entry.name)});
                 continue;
@@ -398,7 +408,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             net.note(io, arena, "microagent: skill {s} is already loaded from another directory; the first one wins\n", .{chat.safeTextAll(arena, name)});
             continue;
         }
-        const stated = skillDescriptionIn(split, fieldIn(split.block, "description"));
+        const stated = skillDescriptionIn(split, fields.description);
         const description = arena.dupe(u8, stated[0..@min(stated.len, max_skill_description_bytes)]) catch |err| {
             net.note(io, arena, "microagent: skill {s}: its description could not be read ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
@@ -589,12 +599,41 @@ fn fieldIn(block: []const u8, key: []const u8) ?[]const u8 {
         if (line.len == 0 or line[0] == '#') continue;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         if (!std.mem.eql(u8, std.mem.trim(u8, line[0..colon], " \t"), key)) continue;
-        var value = std.mem.trim(u8, line[colon + 1 ..], " \t");
-        if (value.len >= 2 and (value[0] == '"' or value[0] == '\'') and value[value.len - 1] == value[0])
-            value = value[1 .. value.len - 1];
-        return value;
+        return fieldValue(line, colon);
     }
     return null;
+}
+
+/// The two fields discovery reads, from one walk of the block: `fieldIn`
+/// twice re-walks every line for the second key, past the first key's line.
+const Fields = struct { name: ?[]const u8 = null, description: ?[]const u8 = null };
+
+fn fieldsIn(block: []const u8) Fields {
+    var out: Fields = .{};
+    var lines = std.mem.splitScalar(u8, block, '\n');
+    while (lines.next()) |raw| {
+        if (out.name != null and out.description != null) break;
+        const line = std.mem.trim(u8, raw, " \t\r");
+        if (line.len == 0 or line[0] == '#') continue;
+        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+        const key = std.mem.trim(u8, line[0..colon], " \t");
+        if (out.name == null and std.mem.eql(u8, key, "name")) {
+            out.name = fieldValue(line, colon);
+        } else if (out.description == null and std.mem.eql(u8, key, "description")) {
+            out.description = fieldValue(line, colon);
+        }
+    }
+    return out;
+}
+
+/// One `key: value` line's value: surrounding spaces trimmed, a matched
+/// pair of quotes dropped. Shared by `fieldIn` and `fieldsIn` so the two
+/// walks read a value identically.
+fn fieldValue(line: []const u8, colon: usize) []const u8 {
+    var value = std.mem.trim(u8, line[colon + 1 ..], " \t");
+    if (value.len >= 2 and (value[0] == '"' or value[0] == '\'') and value[value.len - 1] == value[0])
+        value = value[1 .. value.len - 1];
+    return value;
 }
 
 /// The body of one skill, frontmatter removed: what the model gets back from a
