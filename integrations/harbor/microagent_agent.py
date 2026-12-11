@@ -567,7 +567,8 @@ class Microagent(BaseAgent):
         )
         if result.return_code != 0:
             raise RuntimeError(f"microagent did not run in the container: {result.stdout or ''}{result.stderr or ''}")
-        self.logger.info("microagent ready: %s", (result.stdout or "").strip().splitlines()[0] if (result.stdout or "").strip() else "")
+        version_line = (result.stdout or "").strip().splitlines()
+        self.logger.info("microagent ready: %s", version_line[0] if version_line else "")
         if bundle is not None:
             # The probe ran after `&& --version`, so its line follows the
             # version line in stdout. A missing bundle is not the same as no

@@ -446,7 +446,10 @@ prompt content stable between turns and invocations with the same directory and 
 
 Caching depends on the provider and model. JSON member order alone does not guarantee a cache hit:
 the provider decides how to turn the request into model tokens, whether to cache them, and how long
-to retain them. The client never sends `prompt_cache_key`.
+to retain them. For OpenAI models (`gpt-4o`, `gpt-4.1`, `gpt-5`, `o1`, `o3` or `o4` segments) the
+client sends a derived `prompt_cache_key` instead, with `prompt_cache_retention: "24h"` at the
+default `"1h"` TTL for the `gpt-4.1`/`gpt-5`/`o3`/`o4` subset; a provider that rejects either field
+gets the turn again without it.
 
 Claude caches nothing unless the request marks it. For a model ID with a segment, split at `/`, `.`
 and `:`, that starts with `claude` (any case: `claude-sonnet-5.5`, `anthropic/claude-sonnet-5.5`,
@@ -466,7 +469,10 @@ and the last tail is never read, so a short run whose final turn adds a large to
 more than an uncached one.
 `prompt_cache` in the config file sets the TTL: `"1h"` (the default), `"5m"` (writes cost 1.25
 times the input price; for runs whose requests start less than five minutes apart) or `"off"`. Any
-other value is named on stderr and keeps `"1h"`.
+other value is named on stderr and keeps `"1h"`. `provider_order` (upstream provider names in
+preference order) and `provider_fallbacks` (allow fallbacks) are file-only OpenRouter routing
+preferences, sent as the request `provider` object only when one is set; an empty name in
+`provider_order` keeps the default.
 Anthropic's own OpenAI-compatible endpoint (`api.anthropic.com/v1/chat/completions`) does not cache
 at all; reach Claude through a gateway. A provider that answers a marked request with HTTP 400, for
 example one that refuses the 1-hour TTL on an older model, gets the turn again without the

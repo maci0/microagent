@@ -236,7 +236,7 @@ help:
 	  'fmt-python            rewrite the tracked .py files, which zig fmt does not reach' \
 	  'fmt-check             zig fmt --check over the tracked .zig and .zon files, without rewriting; the .py format check is lint-python' \
 	  'check-zig             zig ast-check over every tracked .zig and .zon file, which needs no build' \
-	  'check                 preflight, zig-version, python-floor, check-unreleased, check-changelog-history, check-changelog-tags, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build' \
+	  'check                 preflight, check-delegated-tools, zig-version, python-floor, check-unreleased, check-changelog-history, check-changelog-tags, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build, a staged install' \
 	  'python-floor          refuse a python3 older than the bench scripts need, naming the floor; test runs it first' \
 	  'lint                  the version and lock checks, the release inventory, the target names, then shellcheck, ruff, yamllint, toml parsing, the Markdown checks and the citations' \
 	  'lint-shell            shellcheck over every tracked .sh file, and refuse a directive that silences nothing' \
