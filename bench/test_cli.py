@@ -298,7 +298,11 @@ class Provider(BaseHTTPRequestHandler):
         )
         body = (reasoning_frames + "data: " + json.dumps(frame) + "\n\ndata: [DONE]" + ending).encode()
         if billed_error:
-            plain_usage = '{"total_tokens":"unknown"}' if invalid_usage else '{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}'
+            plain_usage = (
+                '{"total_tokens":"unknown"}'
+                if invalid_usage
+                else '{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}'
+            )
             usage = failure_usage or plain_usage
             body = (
                 reasoning_frames

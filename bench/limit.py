@@ -69,10 +69,10 @@ def wait_status(fd: int, seconds: int, interrupted: object = None) -> bool:
         # Asked once before blocking too: a signal recorded before the
         # pipe was installed queued no byte in it, so only this entry
         # check sees it instead of the wait running to its deadline.
-        # because: interrupted is a zero-argument checker by contract, typed object so callers may pass None
-        # because: `interrupted` is the zero-argument checker `run` passes
-        # because: it is typed `object`, so the parameter stays narrow here
-        if interrupted is not None and interrupted():  # type: ignore[operator]
+        # because: `interrupted` is the zero-argument checker `run` passes when
+        # it is not None (the None case returned above); typed `object` so
+        # callers may pass None, so the parameter stays narrow here
+        if interrupted():  # type: ignore[operator]
             return False
         while True:
             if (remaining := deadline - time.monotonic()) <= 0:
@@ -82,9 +82,9 @@ def wait_status(fd: int, seconds: int, interrupted: object = None) -> bool:
                 if select.select([fd], [], [], 0)[0]:
                     return True
                 os.read(wake_r, 4096)
-                # because: interrupted is a zero-argument checker by contract, typed object so callers may pass None
-                # because: `interrupted` is the zero-argument checker `run` passes
-                # because: it is typed `object`, so the parameter stays narrow here
+                # because: `interrupted` is the zero-argument checker `run` passes when
+                # it is not None (the None case returned above); typed `object` so
+                # callers may pass None, so the parameter stays narrow here
                 if interrupted():  # type: ignore[operator]
                     return False
     finally:

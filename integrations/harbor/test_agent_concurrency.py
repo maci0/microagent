@@ -70,7 +70,6 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 await asyncio.gather(*[asyncio.to_thread(agent_mod.write_atomic, path, text) for text in texts])
                 landed = path.read_text(encoding="utf-8")
                 expect(landed in texts, "landed text is exactly one writer's text, unspliced")
-                # The glob runs after every writer joined, so it blocks nothing.
                 # because: the glob runs after every writer joined, so it blocks nothing
                 expect(list(Path(tmp).glob(".*.tmp")) == [], "no staging file left behind")  # noqa: ASYNC240
 
@@ -192,6 +191,8 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 agent_mod.os.fsync = slow_fsync  # type: ignore[misc]
                 context = _Context()
                 try:
+                    # because: _Env and _Context here are the local stand-ins for
+                    # Harbor's BaseEnvironment and AgentContext that `run` takes
                     task = asyncio.create_task(agent.run("instruction", _Env(), context))  # type: ignore[arg-type]
                     await asyncio.sleep(0.1)
                     task.cancel()

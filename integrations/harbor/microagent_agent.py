@@ -430,9 +430,7 @@ def normalize_model(model_name: str | None) -> str:
     return model_name
 
 
-def write_atomic(
-    path: Path, text: str, mode: int = 0o600, aborted: threading.Event | None = None
-) -> None:
+def write_atomic(path: Path, text: str, mode: int = 0o600, aborted: threading.Event | None = None) -> None:
     """`text` at `path`, via a unique sibling staging file renamed into place.
 
     Never an in-place O_TRUNC write: two concurrent writers each keep their
