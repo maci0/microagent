@@ -293,11 +293,57 @@ pub fn writeUpdateStatus(io: std.Io, arena: std.mem.Allocator, status: UpdateSta
     try net.writeOut(io, try updateStatusJson(arena, status, stdoutPretty(io)));
 }
 
+/// An arena is not thread-safe: two workers growing one arena at once race
+/// its current-node pointer, and the second growth can hand bytes the first
+/// worker is writing to the other. The concurrent tests below run their
+/// calls on worker tasks, so they allocate through this mutex-wrapped arena
+/// (the same shape `mcp.zig` uses for its parallel handshakes) rather than
+/// the bare arena, whose unsynchronized concurrent growth this wrapper
+/// exists to refuse.
+const LockedArena = struct {
+    io: std.Io,
+    inner: std.mem.Allocator,
+    mutex: std.Io.Mutex = .init,
+
+    fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inner.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inner.rawResize(memory, alignment, len, ret_addr);
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.inner.rawRemap(memory, alignment, len, ret_addr);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.inner.rawFree(memory, alignment, ret_addr);
+    }
+};
+
 test "concurrent status lines each carry the call that wrote them" {
     const io = std.testing.io;
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
-    const arena = state.allocator();
+    var locked: LockedArena = .{ .io = io, .inner = state.allocator() };
+    const arena = locked.allocator();
     var setup_out: ?[]u8 = null;
     var status_out: ?[]u8 = null;
     var gate: std.Io.Event = .unset;
@@ -348,7 +394,8 @@ test "concurrent status lines equal the inline lines, call for call" {
     const io = std.testing.io;
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
-    const arena = state.allocator();
+    var locked: LockedArena = .{ .io = io, .inner = state.allocator() };
+    const arena = locked.allocator();
     const one_status = UpdateStatus{
         .tag = "v9",
         .page = "https://example.test/v9",

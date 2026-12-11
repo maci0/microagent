@@ -212,25 +212,33 @@ const Wizard = struct {
     }
 };
 
-/// The name beside the config the setup save's lock is taken on, so two
-/// `microagent setup` processes saving the same config cannot both pass the
-/// unchanged-file check and then overwrite each other: the reread before the
-/// save is a compare, not a lock, and the window between that reread and the
-/// rename that publishes the wizard's text is where a second save's bytes
-/// (and the first save's `<path>.bak`, written from the same `original`)
-/// would be lost without a trace. The resolve-to-rename section runs under
-/// an exclusive advisory lock on this file, held until the rename and its
-/// directory flush are done, the way `update.replaceBinary` holds its
-/// install lock. Advisory only: a writer that never takes it can still
-/// rename, but every setup of this tool takes it, which is the race here. A
-/// crashed holder loses the lock with its file descriptor, so a later setup
-/// is never wedged by a stale lock file; the file itself is left in place,
-/// since unlinking a lock file another process may already hold open would
-/// let a third process lock a fresh inode past it. The lock is taken only
-/// for the final reread-and-save, not for the questions: holding it across
-/// an interactive wizard would make a second setup hang on a prompt the
-/// operator may never answer, and the reread under the lock still refuses
-/// a save built on a config the first save already replaced.
+/// Two `microagent setup` processes saving the same config cannot both
+/// pass the unchanged-file check and then overwrite each other: the reread
+/// before the save is a compare, not a lock, and the window between that
+/// reread and the rename that publishes the wizard's text is where a second
+/// save's bytes (and the first save's `<path>.bak`, written from the same
+/// `original`) would be lost without a trace. The reread-to-rename section
+/// in `run` therefore runs under an exclusive advisory lock, held until the
+/// rename and its directory flush are done, non-blocking so a second setup
+/// refuses at once instead of waiting on a prompt the holder may never
+/// answer. Advisory only: a writer that never takes it can still rename,
+/// but every setup of this tool takes it, which is the race here. A crashed
+/// holder loses the lock with its file descriptor, so a later setup is
+/// never wedged by a stale lock.
+///
+/// The lock is taken on the config file itself, opened through the caller's
+/// spelling, never on a sibling named from that spelling (`<path>.setup-lock`):
+/// a sibling keys the lock to the name, not the file, so two setups naming
+/// one config through different spellings -- a symlink and its target, a
+/// relative and an absolute path -- take locks on different files, both
+/// proceed past the reread, and the second rename silently replaces the
+/// first. Opening the config follows the spelling to the one inode every
+/// spelling names, so every setup of that file contends on one lock. The
+/// holder saves by rename, which replaces the name while the lock stays on
+/// the old inode: a setup that opens the name after that rename locks the
+/// new inode uncontended, but its reread then compares against the bytes
+/// the first save published and refuses, which is the same refusal the
+/// contended path gives -- no save built on replaced bytes lands either way.
 const setup_lock_suffix = ".setup-lock";
 
 /// Keep one owner-only copy of the config a save replaces, beside it as
@@ -305,13 +313,17 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     // on a lock whose holder is saving for the same seconds it is: the
     // operator re-runs it against the config the first save left, which is
     // the answer the reread below gives for a save that already landed.
-    const lock_path = try arena.print("{s}{s}", .{ path, setup_lock_suffix });
-    var setup_lock = std.Io.Dir.cwd().createFile(io, lock_path, .{ .read = true, .truncate = false, .lock_nonblocking = true }) catch |err| switch (err) {
-        error.WouldBlock => return error.ConfigChangedDuringSetup,
+    // Locked on the config itself (see `setup_lock_suffix`): opening it
+    // follows any spelling -- symlink, relative, hard link -- to the one
+    // inode every setup of this file contends on, where a `<path>.setup-lock`
+    // sibling would give each spelling its own uncontended lock file.
+    var setup_lock = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch |err| switch (err) {
+        error.FileNotFound => return error.ConfigChangedDuringSetup,
         else => |e| return e,
     };
     defer setup_lock.close(io);
-    if (!try setup_lock.tryLock(io, .exclusive)) return error.ConfigChangedDuringSetup;
+    const locked = setup_lock.tryLock(io, .exclusive) catch return error.ConfigChangedDuringSetup;
+    if (!locked) return error.ConfigChangedDuringSetup;
     const latest = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes));
     if (!std.mem.eql(u8, latest, original)) return error.ConfigChangedDuringSetup;
     var changed = false;
@@ -346,9 +358,34 @@ test "a second setup is refused the save lock while one is held" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = tmp.dir;
-    var held = try dir.createFile(io, "config.toml" ++ setup_lock_suffix, .{ .read = true, .truncate = false, .lock = .exclusive });
+    var held = try dir.createFile(io, "config.toml", .{ .read = true, .truncate = false, .lock = .exclusive });
     defer held.close(io);
-    var blocked = try dir.createFile(io, "config.toml" ++ setup_lock_suffix, .{ .read = true, .truncate = false, .lock_nonblocking = true });
+    var blocked = try dir.openFile(io, "config.toml", .{ .mode = .read_only });
+    defer blocked.close(io);
+    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+}
+
+test "a second setup through a symlink is refused the save lock" {
+    // `run` locks the config the caller's spelling opens, not a sibling
+    // named from that spelling: a `<path>.setup-lock` file would key the
+    // lock to the name, so a setup naming the config through a symlink (or
+    // a relative path, or a hard link) would take a different, uncontended
+    // lock file past a holder using the target's own name, both rereads
+    // would pass, and the second save would replace the first without a
+    // trace. Opening the spelled path follows the link to the one inode
+    // every spelling names, so the attempt through the link is refused
+    // while the target itself holds the lock -- the same refusal `run`
+    // gives a setup that arrives while another is saving.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.writeFile(io, .{ .sub_path = "config.toml", .data = "model = \"x\"\n" });
+    try dir.symLink(io, "config.toml", "link.toml", .{});
+    var held = try dir.openFile(io, "config.toml", .{ .mode = .read_only });
+    defer held.close(io);
+    try std.testing.expect(try held.tryLock(io, .exclusive));
+    var blocked = try dir.openFile(io, "link.toml", .{ .mode = .read_only });
     defer blocked.close(io);
     try std.testing.expect(!try blocked.tryLock(io, .exclusive));
 }
