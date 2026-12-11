@@ -57,9 +57,26 @@ bad=0
 # neither verified against a pin nor reachable from a root, and the orphan check
 # below reports that.
 manifest_text="$(cat "$manifest")"
-pinned_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^\([A-Za-z0-9_.-]*==[A-Za-z0-9_.!+-]*\)\(.*\)/\1\2/p')"
-requirement_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^[^#][ \t]*\([A-Za-z0-9_.-]*\)\(.*\)/\1\2/p')"
-unexact="$(printf '%s\n' "$requirement_lines" | grep -vE '^[A-Za-z0-9_.-]+==[A-Za-z0-9_.!+-]*$' || true)"
+# A requirement name allows one optional extras bracket (`pkg[extra]==1.0`),
+# which uv writes into a lock verbatim: a name pattern without the bracket
+# read such a line as no pin at all, so the set was refused as undeclared, and
+# in the lock the same miss skipped the entry whole -- no hash verdict and no
+# orphan verdict either, so an unverified bracketed entry passed this gate
+# while the identical unbracketed entry failed it. The bracket is spelled
+# `\[[^]]*\]` because a `]` leading a bracket expression is not portable:
+# the sed and awk here read `[]...]` as a class holding `]` and the letters
+# after it rather than as a bracket opening, so that spelling matched no
+# bracketed name at all and the fix it describes was invisible to both.
+# The requirement read keeps the whole first word rather than a name carved
+# out of it: the spelling it replaces ate the line's first character before
+# its capture began (`[^#]`), so every unindented requirement reached the
+# exactness check one letter short -- invisible while the check only asked
+# whether the remainder still held a `==`, and a false refusal the moment
+# the bracket is carved by pattern instead. One word, captured whole, asks
+# the same question of the line uv reads.
+pinned_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^\([A-Za-z0-9_.-]*\(\[[^]]*\]\)\?==[A-Za-z0-9_.!+-]*\)\(.*\)/\1/p')"
+requirement_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^[ \t]*\([^# \t][^ \t]*\)/\1/p')"
+unexact="$(printf '%s\n' "$requirement_lines" | grep -vE '^[A-Za-z0-9_.-]+(\[[^]]+\])?==[A-Za-z0-9_.!+-]*$' || true)"
 if [ -n "$unexact" ]; then
   echo "$manifest does not pin every requirement to an exact version:" >&2;
   printf '%s\n' "$unexact" | sed 's/^/  /' >&2;
@@ -79,7 +96,7 @@ test -n "$pins" || { echo "$manifest pins no package, so this dependency set is 
 # known at the end, which the one pass keeps.
 roots="$(printf '%s\n' "$pins" | awk '{ sub(/==.*/, ""); printf "%s ", $0 }')"
 lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
-    function norm(s) { s = tolower(s); gsub(/[-._]+/, "-", s); return s }
+    function norm(s) { s = tolower(s); sub(/\[.*/, "", s); gsub(/[-._]+/, "-", s); return s }
     function finish() { if (name != "" && (hashes == 0 || malformed)) print "unverified=" name }
     BEGIN {
       npins = split(pins, pinlist, "\n")
@@ -97,7 +114,7 @@ lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
       # short list the name actually carries.
       for (i = 1; i <= npins; i++) pinidx[wantname[i]] = pinidx[wantname[i]] " " i
     }
-    /^[A-Za-z0-9_.-]+==/ {
+    /^[A-Za-z0-9_.-]+(\[[^]]+\])?==/ {
       finish()
       name = $1; sub(/==.*/, "", name); hashes = 0; malformed = 0
       cur = norm(name); names[cur] = 1; seq[++nseq] = cur; multi = 0
@@ -127,6 +144,17 @@ lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
       if ($0 ~ /^[[:space:]]*# via[[:space:]]+/) { multi = 0; for (i = 2; i <= NF; i++) if ($i != "-r") parents[cur] = parents[cur] " " norm($i); next }
       if ($0 ~ /^[[:space:]]*#   [^ ]/) { if (multi) for (i = 1; i <= NF; i++) parents[cur] = parents[cur] " " norm($i); next }
     }
+    /^[^ \t#]/ {
+      # A line the entry pattern above did not take is one this gate cannot
+      # read as an entry at all -- an extras spelling outside the bracket
+      # the pattern carries, a name one character wide, a stray word -- and
+      # until here it passed every question by being none of them: no pin
+      # answered it, no hash was charged to it, and no orphan reachability
+      # named it, while uv installs the line regardless. Said as its own
+      # refusal rather than absorbed into either list, whose messages name
+      # a package this line may not spell.
+      print "unread=" $1
+    }
     END {
       finish()
       for (i = 1; i <= npins; i++) if (!found[i]) print "missing=" pinof[i]
@@ -138,6 +166,7 @@ lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
     }
   ' "$lock")"
 missing_pins="$(printf '%s\n' "$lock_scan" | sed -n 's/^missing=//p')"
+unread_lines="$(printf '%s\n' "$lock_scan" | sed -n 's/^unread=//p')"
 unverified="$(printf '%s\n' "$lock_scan" | sed -n 's/^unverified=//p')"
 orphans="$(printf '%s\n' "$lock_scan" | sed -n 's/^orphan=//p')"
 if [ -n "$missing_pins" ]; then
@@ -155,6 +184,11 @@ case "$lock_scan" in
     bad=1;
     ;;
 esac
+if [ -n "$unread_lines" ]; then
+  echo "$lock has lines this check cannot read as a pinned entry, so no hash or reachability verdict covers them:" >&2;
+  echo "$unread_lines" >&2;
+  bad=1;
+fi
 if [ -n "$unverified" ]; then
   echo "$lock has entries with missing or malformed --hash=sha256 digests:" >&2;
   echo "$unverified" >&2;

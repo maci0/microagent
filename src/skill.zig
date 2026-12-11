@@ -110,6 +110,14 @@ pub const Skills = struct {
             "`" ++ tool_name ++ "` with its name first and follow what it returns; the listing " ++
             "says when each applies.\n");
         for (self.items, 0..) |skill, i| {
+            // A skill with no name has no listing line and no `skill` call
+            // that reaches it: the line would read `- : <description>`, a
+            // skill with no handle the model could name, and `find` answers
+            // a call for "" with the first such skill in the list. Discovery
+            // never keeps one, so this is a hand-built list's shape; the
+            // listing skips it rather than printing a handle that is not
+            // one, and the count below still covers every unlisted skill.
+            if (skill.name.len == 0) continue;
             // The line is appended piece by piece rather than printed to a
             // scratch slice and copied in whole: the gate reads the would-be
             // length before any of it lands, so a skill past the cap pays no
@@ -1159,6 +1167,17 @@ test "the prompt lists every skill and is empty when there is none" {
     try std.testing.expect(std.mem.indexOf(u8, block, "SKILLS") != null);
     try std.testing.expect(std.mem.indexOf(u8, block, "- a: does a") != null);
     try std.testing.expect(std.mem.indexOf(u8, block, tool_name) != null);
+
+    // A skill with no name prints no line: `- : does a` offers the model a
+    // listing entry it cannot name to `skill`, and `find("")` answering the
+    // first of them would hand back a body the prompt never described as
+    // loadable by that name. A named skill beside it still lists.
+    const mixed = try (Skills{ .items = &.{
+        .{ .name = "", .description = "does a", .path = "/a" },
+        .{ .name = "b", .description = "does b", .path = "/b" },
+    } }).prompt(arena);
+    try std.testing.expect(std.mem.indexOf(u8, mixed, "- :") == null);
+    try std.testing.expect(std.mem.indexOf(u8, mixed, "- b: does b") != null);
 }
 
 // The listing is what every later turn re-sends, so past `max_prompt_bytes`

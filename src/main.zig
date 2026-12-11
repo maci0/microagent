@@ -13966,9 +13966,9 @@ fn acpNewSessionResult(arena: std.mem.Allocator, session: *const AcpSession) ![]
     try w.writeAll("{\"sessionId\":");
     try chat_mod.writeJsonString(w, session.id);
     try w.writeAll(",\"modes\":");
-    try w.writeAll(try acp_mod.modesJson(arena, session.mode));
+    try acp_mod.writeModesJson(w, session.mode);
     try w.writeAll(",\"configOptions\":");
-    try w.writeAll(try acp_mod.configOptionsJson(arena, session.opts.model, session.opts.models, session.mode));
+    try acp_mod.writeConfigOptionsJson(w, session.opts.model, session.opts.models, session.mode);
     try w.writeAll("}");
     return aw.written();
 }

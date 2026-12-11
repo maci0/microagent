@@ -939,31 +939,17 @@ fn numOrZero(v: ?std.json.Value) u64 {
 /// why.
 pub fn maybeNum(v: ?std.json.Value, unparsable: ?*usize) ?u64 {
     const value = v orelse return null;
+    // Only the quoted spelling is counted when it is not a number; every
+    // other shape is `countArg`'s answer, which is null for a negative, NaN,
+    // boolean, container or JSON null alike. Folding any of those in as the
+    // zero `countArg` refuses would erase what an earlier frame billed, and
+    // `usage.total` is what `spendCeilingReached` reads.
     switch (value) {
         .string, .number_string => {
             if (countArg(value)) |n| return n;
             if (unparsable) |n| n.* += 1;
             return null;
         },
-        // A count below zero is a count nobody sent, not a count of zero:
-        // folding that zero into a usage total erases what an earlier frame
-        // billed. `usage.total` is what `spendCeilingReached` reads, so a run
-        // that had already spent its budget read zero and never stopped.
-        .integer => |n| return if (n >= 0) @intCast(n) else null,
-        // A count spelled as a float is truncated, the way `countArg` reads
-        // one, and a negative one is the case the integer arm above names: it
-        // clamps to zero, and folding that zero into a total erases what an
-        // earlier frame billed. The two spellings of a number have to agree or
-        // the guard is a guard on half the input: `{"prompt_tokens": -1.0}`
-        // parses as a float and reaches this arm rather than the one above.
-        // No other float is absent: -0.0 is zero (`-0.0 >= 0` holds), and NaN
-        // fails the `>= 0` comparison and is absent here as well.
-        .float => |f| return if (f >= 0) std.math.lossyCast(u64, f) else null,
-        // A declared field the provider omitted parses as JSON `null` rather
-        // than as an absent optional, so both are null here. So is a boolean,
-        // an array or an object: a frame carrying one of those under a count's
-        // name carried no count, and reading it as zero is a bill that comes up
-        // short with nothing on the operator's screen to say why.
         else => return countArg(value),
     }
 }
