@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 MAX_EXACT = 2**53 - 1
+_MAX_EXACT_SPELLING = str(MAX_EXACT)
 
 
 def counted(value: str) -> int | None:
@@ -20,14 +21,15 @@ def counted(value: str) -> int | None:
     """
     if value in ("null", "-") or not value.isascii() or not value.isdigit():
         return None
-    if not value or any(c < "0" or c > "9" for c in value):
-        return None
     # The bound is checked on the spelling before `int()`: a field longer
     # than `int()`'s conversion limit (4300 digits by default) raised
     # `ValueError` there instead of reading as absent, and a run of leading
     # zeros spelled a small count at that length. Length first, zeros
     # aside, then the exact comparison `review_row.counted` makes.
+    # `isascii()`+`isdigit()` already spell plain ASCII digits (and exclude
+    # empty), so no second per-char scan; the bound's spelling is a module
+    # fact, computed once rather than per call.
     digits = value.lstrip("0") or "0"
-    if len(digits) > 16 or (len(digits) == 16 and digits > str(MAX_EXACT)):
+    if len(digits) > 16 or (len(digits) == 16 and digits > _MAX_EXACT_SPELLING):
         return None
     return int(digits)

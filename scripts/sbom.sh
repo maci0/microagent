@@ -385,7 +385,11 @@ trap 'rm -f "$staging"' EXIT
 		# the sidecars `make checksums` writes from the same bytes. Escaped
 		# here rather than refused, because the words are description, not
 		# identity: the pin above is refused a spelling no scanner reads back.
-		role="$(printf '%s' "$role" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+		# Absent both bytes the sed spawn is a fork that cannot change the
+		# string; only a role carrying one pays it (~90 pins per run).
+		case "$role" in
+		*\\* | *\"*) role="$(printf '%s' "$role" | sed 's/\\/\\\\/g; s/"/\\"/g')" ;;
+		esac
 		printf ',\n'
 		printf '    {\n'
 		printf '      "SPDXID": "SPDXRef-Package-%s-%s",\n' "$name" "$pin_version"
