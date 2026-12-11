@@ -54,6 +54,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   refuses a dynamically linked Linux asset, whose partial RELRO would
   otherwise pass as the full RELRO the fully static assets carry.
 
+### Fixed
+
+- The test run steps now depend on the directory `src/` and name every
+  `src/*.zig` file present at graph time, so adding a module no listed file
+  changed re-runs the import-graph test instead of reusing a cached pass
+  that never read the new file.
+
 ## [0.41.0] - 2026-12-09
 
 ### Fixed

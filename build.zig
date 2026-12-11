@@ -203,7 +203,7 @@ pub fn build(b: *std.Build) void {
     pin_test_env(run_safe_copy);
 
     // These tests read tracked files directly from the build root.
-    for ([_][]const u8{
+    const fixed_inputs = [_][]const u8{
         "src/acp.zig",
         "src/chat.zig",
         "src/clispec.zig",
@@ -224,9 +224,48 @@ pub fn build(b: *std.Build) void {
         "config.example.toml",
         "integrations/harbor/microagent_agent.py",
         "integrations/harbor/README.md",
-    }) |path| {
+    };
+    for (fixed_inputs) |path| {
         run_tests.addFileInput(b.path(path));
         run_safety.addFileInput(b.path(path));
+    }
+
+    // The import-graph test iterates src/ itself, so the set of files there
+    // is an input no fixed list can name: a new module nobody imports yet
+    // changed no listed file, and the cached run step passed without
+    // re-reading the directory the test exists to check. Depend on the
+    // directory's entries so adding or removing a file re-configures the
+    // graph (and the run step's hash), and enumerate src/*.zig at graph
+    // time so each file is named as a run input.
+    b.dependOnDirectoryContents(b.path("src"));
+    {
+        var src_dir = std.Io.Dir.cwd().openDir(b.graph.io, "src", .{ .iterate = true }) catch
+            @panic("cannot open src/ to name the test inputs it holds");
+        defer src_dir.close(b.graph.io);
+        var names: std.ArrayList([]const u8) = .empty;
+        var it = src_dir.iterate();
+        while (it.next(b.graph.io) catch @panic("cannot list src/ to name the test inputs it holds")) |entry| {
+            if (!std.mem.endsWith(u8, entry.name, ".zig")) continue;
+            names.append(b.allocator, b.dupe(entry.name)) catch @panic("OOM");
+        }
+        std.mem.sort([]const u8, names.items, {}, struct {
+            fn lessThan(_: void, lhs: []const u8, rhs: []const u8) bool {
+                return std.mem.lessThan(u8, lhs, rhs);
+            }
+        }.lessThan);
+        for (names.items) |name| {
+            const path = b.pathJoin(&.{ "src", name });
+            var listed = false;
+            for (fixed_inputs) |fixed| {
+                if (std.mem.eql(u8, fixed, path)) {
+                    listed = true;
+                    break;
+                }
+            }
+            if (listed) continue;
+            run_tests.addFileInput(b.path(path));
+            run_safety.addFileInput(b.path(path));
+        }
     }
 
     const safety_step = b.step("test-sanitize", "Run unit tests optimized with runtime safety checks");
