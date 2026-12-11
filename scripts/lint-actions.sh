@@ -154,10 +154,6 @@ for filename in sys.argv[1:]:
         steps = f.get("steps")
         owner_steps.append([fields(step) for step in steps.value] if isinstance(steps, yaml.SequenceNode) else [])
 
-    def steps_of(f):
-        steps = f.get("steps")
-        return steps.value if isinstance(steps, yaml.SequenceNode) else []
-
     refs = [f.get("uses") for f in owner_fields]
     for step_fields_list in owner_steps:
         refs.extend(step_fields.get("uses") for step_fields in step_fields_list)
@@ -185,8 +181,8 @@ for filename in sys.argv[1:]:
     # interpolation in either reaches the same `.git/config` and the same
     # shell. The `shell:` rule is composite-only, because a job step has the
     # runner's bash default and a composite step has none. `owner_steps`
-    # above is that shared list of field dicts; steps_of stays for the
-    # composite pass, which reads the runs mapping directly.
+    # above is that shared list of field dicts; the composite passes
+    # below read the runs owner's entry (`owner_steps[-1]`) directly.
 
     def refuse(message):
         global bad
@@ -214,8 +210,10 @@ for filename in sys.argv[1:]:
     # above are asked of them alone.
     composite_runs = root.get("runs")
     if isinstance(composite_runs, yaml.MappingNode):
-        for step in steps_of(fields(composite_runs)):
-            step_fields = fields(step)
+        # The runs owner's steps are the last of `owner_steps`, already
+        # fielded once above; reading them there keeps every diagnostic
+        # byte-identical without rebuilding the same mapping twice more.
+        for step_fields in owner_steps[-1]:
             if "run" in step_fields and "shell" not in step_fields:
                 print(
                     f"{filename}:{line_of(step_fields['run'])}: "
@@ -257,8 +255,7 @@ for filename in sys.argv[1:]:
         # A composite action's steps run in the calling job, so its checkout
         # is asked the persist-credentials question here rather than skipped
         # with the workflow rules it has no jobs for.
-        for step in steps_of(fields(composite_runs)):
-            step_fields = fields(step)
+        for step_fields in owner_steps[-1]:
             uses = step_fields.get("uses")
             if not isinstance(uses, yaml.ScalarNode) or not (uses.value.startswith("actions/checkout@") or uses.value.startswith("actions/checkout/")):
                 continue
