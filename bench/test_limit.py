@@ -30,10 +30,13 @@ def cleanup_process_group(pid: int) -> None:
     # through the supervisor this test's own helper spawned needs no
     # marker. A pid that does not lead its group, or leads this test's
     # own, is not that supervisor and is left alone, and a leader
-    # already gone between getpgid and killpg is suppressed.
+    # already gone between getpgid and killpg is suppressed. So is a
+    # pid past the C int a pid_t fits (2147483648 passed the sys.maxsize
+    # guard above): getpgid raises OverflowError converting it, which
+    # would otherwise mask the failure cleanup ran on.
     if pid <= 0 or pid > sys.maxsize:
         return
-    with suppress(ProcessLookupError, PermissionError):
+    with suppress(ProcessLookupError, PermissionError, OverflowError):
         if os.getpgid(pid) == pid and pid != os.getpgrp():
             os.killpg(pid, signal.SIGKILL)
 
@@ -96,8 +99,11 @@ def cleanup_descendant(marker: Path) -> None:
     # A stale or torn marker spelling 0, a negative, or a number past the
     # C long a pid fits in is no descendant: 0 asks getpgid about this
     # process's own group (killpg on it would SIGKILL the test), a negative
-    # addresses a group rather than a descendant, and an over-long pid
-    # raises OverflowError from getpgid, masking the failure cleanup ran on.
+    # addresses a group rather than a descendant. A pid between the C int
+    # a pid_t fits and that long still passes this guard and raises
+    # OverflowError from getpgid's narrower conversion, so the suppress
+    # below takes it for the same reason, never masking the failure
+    # cleanup ran on.
     if pid <= 0 or pid > sys.maxsize:
         return
     # A pid whose process is gone, or whose number was recycled, is a stale
@@ -110,7 +116,7 @@ def cleanup_descendant(marker: Path) -> None:
     # group leader and never the descendant itself. A recycled pid that
     # happens to lead its own group fails that last test and is left alone,
     # as is any pid in this test's own group.
-    with suppress(ProcessLookupError, PermissionError):
+    with suppress(ProcessLookupError, PermissionError, OverflowError):
         group = os.getpgid(pid)
         if group != pid and group != os.getpgrp() and os.getpgid(group) == group:
             os.killpg(group, signal.SIGKILL)
@@ -168,6 +174,14 @@ def check_argv(directory: Path, temp: str) -> None:
         expect(result.returncode == 2, result.stderr)
     result = invoke(directory, [str(sys.maxsize), temp, "true"])
     expect(result.returncode == 0, result.stderr)
+    # A stale marker past the C int a pid_t fits (2147483648) but under
+    # sys.maxsize is no descendant: getpgid's OverflowError converting
+    # it must not escape cleanup, masking the failure it ran on, and
+    # the same spelling handed straight to cleanup_process_group.
+    marker = directory / "descendant.pid"
+    marker.write_text("2147483648", encoding="utf-8")
+    cleanup_descendant(marker)
+    cleanup_process_group(2147483648)
     for command, expected in (
         (["/bin/sh", "-c", "exit 7"], 7),
         ([str(directory / "missing")], 127),
