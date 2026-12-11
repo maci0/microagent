@@ -62,25 +62,32 @@ def floor_tuple(text: str) -> tuple[int, int, int]:
     return (numbers[0], numbers[1], numbers[2])
 
 
-def _build_version_floor(fd: object, size: int, ncmds: int) -> tuple[int, int, int] | None:
-    offset = 32
+def _build_version_floor(fd: object, size: int, ncmds: int, sizeofcmds: int) -> tuple[int, int, int] | None:
+    # Load commands are contiguous after the 32-byte header and bounded by
+    # the header's own `sizeofcmds`, so one read of that region replaces a
+    # seek+read per command (ncmds syscalls); walking it in memory refuses
+    # the same truncations at the same offsets, and the read never reaches
+    # past the commands into the asset body.
+    if ncmds == 0:
+        return None
+    if 32 > size:
+        raise RefusedError("is truncated inside its load commands")
+    region_len = min(size - 32, sizeofcmds)
+    fd.seek(32)
+    region = fd.read(region_len)
+    if len(region) < region_len:
+        raise RefusedError("is truncated inside its load commands")
+    offset = 0
     for _ in range(ncmds):
-        if offset + 8 > size:
+        if offset + 8 > region_len:
             raise RefusedError("is truncated inside its load commands")
-        fd.seek(offset)
-        head = fd.read(8)
-        if len(head) < 8:
-            raise RefusedError("is truncated inside its load commands")
-        cmd, cmdsize = struct.unpack_from("<II", head)
-        if cmdsize < 8 or offset + cmdsize > size:
+        cmd, cmdsize = struct.unpack_from("<II", region, offset)
+        if cmdsize < 8 or offset + cmdsize > region_len:
             raise RefusedError("is truncated inside its load commands")
         if cmd == LC_BUILD_VERSION:
             if cmdsize < 24:
                 raise RefusedError("has a truncated LC_BUILD_VERSION load command")
-            rest = fd.read(16)
-            if len(rest) < 16:
-                raise RefusedError("has a truncated LC_BUILD_VERSION load command")
-            platform, minos = struct.unpack_from("<II", rest)
+            platform, minos = struct.unpack_from("<II", region, offset + 8)
             if platform != PLATFORM_MACOS:
                 raise RefusedError(f"stamps platform {platform}, not macOS, so its floor is not a macOS floor")
             return version_tuple(minos)
@@ -110,7 +117,8 @@ def stamped_floor(path: Path) -> tuple[int, int, int]:
         if header[:4] != bytes((0xCF, 0xFA, 0xED, 0xFE)):
             raise RefusedError("is not a 64-bit little-endian Mach-O, so its stamped floor cannot be checked here")
         ncmds = struct.unpack_from("<I", header, 16)[0]
-        found = _build_version_floor(fd, size, ncmds)
+        sizeofcmds = struct.unpack_from("<I", header, 20)[0]
+        found = _build_version_floor(fd, size, ncmds, sizeofcmds)
         if found is not None:
             return found
     raise RefusedError("has no LC_BUILD_VERSION load command, so no minimum macOS version is stamped")

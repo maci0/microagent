@@ -77,29 +77,29 @@ shellcheck $SHELLCHECK_OPTS $dialect -f gcc $(cat "$tmp/copies") > "$tmp/report"
 : > "$tmp/raised"
 grep -o 'SC[0-9][0-9]*' "$tmp/report" | sort -u > "$tmp/raised" || true
 
+# One awk pass over every file, with the raised set loaded once: the loop
+# below forked an awk per input file and re-read the raised set in each, so
+# startup cost grew with the file count. A single pass keeps FILENAME/FNR
+# per record, carries `stale` across files, and exits 1 if any directive
+# names a check the stripped tree never raised.
 stale=0
-for file in "$@"; do
-  # The raised set is loaded once per file, not re-read per directive code:
-  # fires() opened and scanned $tmp/raised for every code on every directive
-  # line, so the awk pass cost directives x raised lines in file re-reads.
-  awk -v raised="$tmp/raised" '
-    BEGIN {
-      while ((getline line < raised) > 0) seen[line] = 1
-      close(raised)
-    }
-    /^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/ {
-      line = $0
-      sub(/^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/, "", line)
-      gsub(/[[:space:]]/, "", line)
-      n = split(line, codes, ",")
-      for (i = 1; i <= n; i++)
-        if (codes[i] != "" && !(codes[i] in seen)) {
-          printf "%s:%d: %s silences nothing: shellcheck raises no %s anywhere over this tree, so the directive hides no finding and covers one only if it comes back\n", FILENAME, FNR, codes[i], codes[i]
-          stale = 1
-        }
-    }
-    END { exit stale ? 1 : 0 }
-  ' "$file" || stale=1
-done
+awk -v raised="$tmp/raised" '
+  BEGIN {
+    while ((getline line < raised) > 0) seen[line] = 1
+    close(raised)
+  }
+  /^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/ {
+    line = $0
+    sub(/^[[:space:]]*#[[:space:]]*shellcheck[= ]disable=/, "", line)
+    gsub(/[[:space:]]/, "", line)
+    n = split(line, codes, ",")
+    for (i = 1; i <= n; i++)
+      if (codes[i] != "" && !(codes[i] in seen)) {
+        printf "%s:%d: %s silences nothing: shellcheck raises no %s anywhere over this tree, so the directive hides no finding and covers one only if it comes back\n", FILENAME, FNR, codes[i], codes[i]
+        stale = 1
+      }
+  }
+  END { exit stale ? 1 : 0 }
+' "$@" || stale=$?
 
 test "$stale" -eq 0

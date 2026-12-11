@@ -88,8 +88,10 @@ fn parseVersion(release: []const u8) ?Version {
 /// own triple. Either side that is not a version is `.eq`, which leaves the
 /// caller on `sameRelease`.
 fn compareVersions(running: []const u8, tag: []const u8) std.math.Order {
-    const a = parseVersion(running) orelse return .eq;
-    const b = parseVersion(tag) orelse return .eq;
+    return compareParsed(parseVersion(running) orelse return .eq, parseVersion(tag) orelse return .eq);
+}
+
+fn compareParsed(a: Version, b: Version) std.math.Order {
     for (a.triple, b.triple) |an, bn| {
         if (an != bn) return if (an < bn) .lt else .gt;
     }
@@ -890,13 +892,19 @@ pub fn run(
     if (!trustedGithubUrl(rel.page)) return fail(io, "refusing to install unverified binary", .{});
 
     const tag = quoteUntrusted(arena, rel.tag);
-    const order = compareVersions(version, rel.tag);
+    // Parse each side once and compare the results: the run used to re-parse
+    // the tag (and the running version) here after `compareVersions` had
+    // already parsed both, so the same strings were split and parsed three
+    // times to answer three questions that two parses answer.
+    const running_parsed = parseVersion(version);
+    const tag_parsed = parseVersion(rel.tag);
+    const order: std.math.Order = if (running_parsed) |a| (if (tag_parsed) |b| compareParsed(a, b) else .eq) else .eq;
     const current = sameRelease(version, rel.tag);
     // A tag that is not a version triple cannot be ordered against the running
     // build, so the message above says so and nothing is installed from it: an
     // unversioned asset published under such a tag is not a release, and a run
     // that replaced the binary with it said the running build was older.
-    const tag_is_version = parseVersion(rel.tag) != null;
+    const tag_is_version = tag_parsed != null;
     // `compareVersions` reads a missing component as 0, so `0.1` and `v0.1.0`
     // are the same release spelled two ways and a build suffix a tag does not
     // carry compares equal to the triple. Installing over either would download
@@ -904,7 +912,7 @@ pub fn run(
     // It is separate from `current` because that one compares the two names
     // themselves, and a name `parseVersion` cannot read reaches `.eq` without
     // anything to say about the release but that it could not be compared.
-    const same_version = order == .eq and parseVersion(version) != null and tag_is_version;
+    const same_version = order == .eq and running_parsed != null and tag_is_version;
     switch (order) {
         .eq => if (current or same_version)
             say(io, "{s} {s} is current (latest release: {s})", .{ tool_name, version, tag })

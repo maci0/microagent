@@ -47,6 +47,24 @@ def _word_stream(count: int) -> bytes:
     return b"".join(shelled)
 
 
+def _stop_tail(count: int) -> bytes:
+    # The stop frame and [DONE] are the same function of the count on every
+    # request, so shelled once here rather than rebuilt (dict + json.dumps)
+    # in do_POST per request alongside the already-cached word frames.
+    done = b"data: [DONE]\n\n"
+    payload = b"data: " + json.dumps(
+        {
+            "choices": [{"delta": {}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": count,
+                "total_tokens": count + 10,
+            },
+        }
+    ).encode() + b"\n\n"
+    return b"%x\r\n" % len(payload) + payload + b"\r\n" + b"%x\r\n" % len(done) + done + b"\r\n0\r\n\r\n"
+
+
 def _frames_for(count: int) -> bytes:
     # Hot callers read the cache without the lock, so the count and the frames
     # travel in one tuple and a published entry is never mutated. A miss builds
@@ -66,6 +84,19 @@ def _frames_for(count: int) -> bytes:
         return frames
 
 
+def _tail_for(count: int) -> bytes:
+    cached = Handler._tail_cache
+    if cached[0] == count:
+        return cached[1]
+    with _failure_lock:
+        cached = Handler._tail_cache
+        if cached[0] == count:
+            return cached[1]
+        tail = _stop_tail(count)
+        Handler._tail_cache = (count, tail)
+        return tail
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     frames = DEFAULT_FRAMES
@@ -73,6 +104,7 @@ class Handler(BaseHTTPRequestHandler):
     # because: the frames every request answers are pure functions of their index,
     # so the shelled bytes are built once per count rather than per request
     _frames_cache: tuple[int, bytes] = (-1, b"")
+    _tail_cache: tuple[int, bytes] = (-1, b"")
 
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers.get("content-length", "0")))
@@ -99,28 +131,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "text/event-stream")
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
-        frames = _frames_for(self.frames)
         # One write for the whole body: the word frames, the stop frame, and
         # [DONE] are all fixed once the count is, so they are shelled together
         # rather than written frame by frame.
-        stop = self._chunk(
-            {
-                "choices": [{"delta": {}, "finish_reason": "stop"}],
-                "usage": {
-                    "prompt_tokens": 10,
-                    "completion_tokens": self.frames,
-                    "total_tokens": self.frames + 10,
-                },
-            }
-        )
-        done = b"data: [DONE]\n\n"
-        self.wfile.write(frames + stop + b"%x\r\n" % len(done) + done + b"\r\n0\r\n\r\n")
+        self.wfile.write(_frames_for(self.frames) + _tail_for(self.frames))
         self.wfile.flush()
-
-    @staticmethod
-    def _chunk(frame: dict[str, object]) -> bytes:
-        payload = b"data: " + json.dumps(frame).encode() + b"\n\n"
-        return b"%x\r\n" % len(payload) + payload + b"\r\n"
 
     # because: the name is the one BaseHTTPRequestHandler.log_message declares
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
