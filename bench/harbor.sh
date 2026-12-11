@@ -341,10 +341,21 @@ if [ -z "${HARBOR_JOBS:-}" ]; then
 	# as a count of zero.
 	affinity_full=$(taskset -pc $$ 2>/dev/null) && affinity_list=$(printf '%s\n' "$affinity_full" | sed -n 's/.*: //p') || affinity_list=
 	affinity_lines=$(printf '%s\n' "$affinity_list" | tr ',' '\n') && affinity_jobs=$(printf '%s\n' "$affinity_lines" | awk '
-		BEGIN { n = 0 }
-		/^[0-9]+-[0-9]+$/ { split($0, r, "-"); n += r[2] - r[1] + 1; next }
-		/^[0-9]+$/ { n += 1 }
-		END { print n }') || affinity_jobs=
+		BEGIN { n = 0; bad = 0 }
+		/^[0-9]+-[0-9]+$/ {
+			split($0, r, "-")
+			# A reversed or over-long range (`5-3`, a spelling past the
+			# shell integer the compare below uses) is not a count the
+			# parser can trust: refuse the whole list rather than let
+			# `r[2] - r[1] + 1` go negative or wrap in a double and cap
+			# the jobs by a number no core count spelled.
+			if (length(r[1]) > 9 || length(r[2]) > 9 || r[2] < r[1]) bad = 1
+			else n += r[2] - r[1] + 1
+			next
+		}
+		/^[0-9]+$/ { if (length($0) > 9) bad = 1; else n += 1; next }
+		{ bad = 1 }
+		END { if (bad) print ""; else print n }') || affinity_jobs=
 	case "$affinity_jobs" in
 	''|*[!0-9]*|0) affinity_jobs= ;;
 	esac
@@ -415,13 +426,24 @@ for harness in $harnesses; do
 	fi
 	case "$harness" in
 	microagent)
-		# The scored binary must be the shipped mode: this arm uploads it and
-		# its trials are read as ReleaseSmall figures, while the adapter only
-		# logs the container's --version and scores any mode it finds. Refuse
-		# here, before harbor starts a container, unless the binary the
-		# adapter will upload names ReleaseSmall. A missing binary is the
-		# adapter's to name with its build hint, so a path that does not run
-		# falls through to it rather than reading as a mode refusal.
+		# The scored binary must be the shipped build, mode and level both:
+		# this arm uploads it and its trials are read as shipped figures
+		# (ReleaseSmall at the baseline CPU `build.zig` defaults every
+		# `-Dtarget=` build to), while the adapter only logs the
+		# container's --version and scores any mode it finds -- and
+		# `--version` names the mode but no CPU level, so a `-Dcpu=native`
+		# ReleaseSmall binary badges identically and its wider lanes
+		# would be credited to the shipped baseline. Refuse here, before
+		# harbor starts a container, unless the binary the adapter will
+		# upload names ReleaseSmall and, on x86_64, carries no YMM/ZMM
+		# register the baseline level cannot emit. A missing binary is
+		# the adapter's to name with its build hint, so a path that does
+		# not run falls through to it rather than reading as a mode
+		# refusal. The register scan is x86_64-only (`objdump` absent, an
+		# unreadable binary, or another arch leaves the mode check to
+		# stand alone): naming a baseline `make musl` build refuses
+		# nothing, while a native build on this host is caught here
+		# rather than at the fault it would take on a baseline CPU.
 		host_arch=$(uname -m 2>/dev/null || echo x86_64)
 		case "$host_arch" in
 		amd64) host_arch=x86_64 ;;
@@ -438,6 +460,20 @@ for harness in $harnesses; do
 				exit 2
 				;;
 			esac
+			# The mode badge cannot see the CPU level, and a native
+			# ReleaseSmall build faults on a baseline CPU while passing
+			# every test on the machine that built it: on x86_64 the
+			# baseline level emits no YMM/ZMM register use, so one in
+			# the shipped binary is a wider level than the one its
+			# trials are read at. Refused with the mode's own words
+			# (`not ReleaseSmall` stays out of it: the mode is right,
+			# the level is not, and the rebuild line names both).
+			if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
+				if objdump -d "$microagent_binary" 2>/dev/null | grep -q '%ymm\|%zmm'; then
+					printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with make musl or zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
+					exit 2
+				fi
+			fi
 		fi
 		# The three ceilings the benchmark fixes are defaults, not overrides: an
 		# operator who exported one of them meant it, and a value written here
