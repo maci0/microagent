@@ -147,6 +147,18 @@ for agent in $agents; do
 	# is read; another harness's version text is its own.
 	if [ "$agent" = microagent ]; then
 		mode_line=$(microagent --version 2>/dev/null || true)
+		# One line only, as overhead.sh guards the same read: `*" (ReleaseSmall)"`
+		# over the whole capture matches a banner whose last line ends in the
+		# badge while its version line does not, so a garbled or multi-line
+		# --version read as shipped. `microagent --version` is one line
+		# (clispec_check pins its exact bytes), so anything carrying a
+		# newline is not that line.
+		case "$mode_line" in
+		*"
+"*)
+			mode_line="$mode_line "
+			;;
+		esac
 		case "$mode_line" in
 		*" (ReleaseSmall)")
 			;;

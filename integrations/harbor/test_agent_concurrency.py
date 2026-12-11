@@ -59,7 +59,14 @@ class WriteAtomicConcurrency(unittest.TestCase):
         async def run() -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "shared.txt"
-                texts = [f"writer-{index}-" + "x" * 10_000 for index in range(8)]
+                # Each payload is unique at every offset, not only in its
+                # prefix: a prefix plus one repeated byte is spliced at
+                # any offset inside the repeated run and still equals the
+                # head writer's whole text byte for byte, so the check
+                # below passed the torn write it exists to refuse. The
+                # repeated block spells the writer index, so a splice of
+                # two texts differs from both at the seam.
+                texts = [f"writer-{index}-" + str(index) * 10_000 for index in range(8)]
                 await asyncio.gather(*[asyncio.to_thread(agent_mod.write_atomic, path, text) for text in texts])
                 landed = path.read_text(encoding="utf-8")
                 expect(landed in texts, "landed text is exactly one writer's text, unspliced")

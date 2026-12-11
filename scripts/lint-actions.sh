@@ -96,8 +96,16 @@ def text_of(node):
 SHA_PIN = re.compile(r"[0-9a-f]{40}")
 VERSION_COMMENT = re.compile(r"#[ \t]*v[ \t]*$")
 # The pattern is fixed for every file, so it is compiled with the other two
-# rather than once per file before its step loop.
-UNTRUSTED = re.compile(r"\$\{\{[^}]*\b(?:github\.event\b|github\.head_ref\b|github\.base_ref\b|github\.ref\b|github\.ref_name\b|inputs\.)")
+# rather than once per file before its step loop. Case-insensitive,
+# because Actions context names are: `GitHub.Event.Issue.Title` resolves
+# exactly as the lower-case spelling does, so a case-sensitive pattern
+# read that injection as the safe `matrix.*`/`runner.*` spellings below
+# and passed it. Whitespace is allowed around the dots for the same
+# reason: `github . event . issue . title` is the same context.
+UNTRUSTED = re.compile(
+    r"\$\{\{[^}]*\b(?:github\s*(?:\.\s*|\[\s*['\"])(?:event\b|head_ref\b|base_ref\b|ref\b|ref_name\b)|inputs\s*(?:\.|\[\s*['\"]))",
+    re.IGNORECASE,
+)
 
 
 bad = False
