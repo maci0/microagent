@@ -53,7 +53,20 @@ probe_one() {
   probe_pid=""
   "$1" --version >/dev/null 2>&1 &
   probe_pid=$!
-  ( sleep 5; kill -KILL "$probe_pid" 2>/dev/null ) >/dev/null 2>&1 &
+  # The watchdog re-checks the pid is still a live child of this shell
+  # (`kill -0` succeeds) before the KILL: past the deadline the probe is
+  # ours to kill, but a probe that answered at the deadline is already
+  # reaped and its pid is free for the kernel to hand to the next spawn
+  # -- under load, or on a host whose pid space wraps fast, the bare
+  # `kill -KILL $probe_pid` at five seconds wants a dead number and can
+  # take an unrelated process that reused it. `kill -0` narrows that to
+  # the pid still existing; the remaining reuse-after-check window is
+  # one instruction wide and needs a full pid wrap inside it, which is
+  # the ceiling a POSIX shell without pidfds cannot do better than.
+  (
+    sleep 5
+    kill -0 "$probe_pid" 2>/dev/null && kill -KILL "$probe_pid" 2>/dev/null
+  ) >/dev/null 2>&1 &
   watchdog_pid=$!
 }
 # Reap one probe and its watchdog, leaving the probe's status in `reap_rc`:

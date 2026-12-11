@@ -162,6 +162,14 @@ pub const Session = struct {
     /// runs of the same scenario produce two identical file names carrying two
     /// different timelines.
     pinned_ns: ?i128 = null,
+    /// Atomic mirror of `pinned_ns != null` for `isPinned`, which reads
+    /// without `write_mutex` (it takes no `Io` to lock with, and its caller
+    /// in `main` holds no lock): the slot tag and this word are the only
+    /// fields a lock-free read may touch, because `close` nulls the slot
+    /// and `write` mutates the payload in place under the mutex, so any
+    /// payload read raced one of those stores. Set once where `pinned_ns`
+    /// is set (`openAt` sets it, `open` clears both), never written again.
+    pinned: std.atomic.Value(bool) = .init(false),
     /// 1-based count of records written to this log. The turn number is the
     /// join key a monitor uses to correlate a later stderr tool line or ACP
     /// update with the record for the turn that produced it; two turns can
@@ -351,6 +359,7 @@ pub fn open(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Ma
     // the records to the wall clock, so the argument here is the wall clock.
     var session = openAt(io, arena, env, session_dir, model, Io.Clock.real.now(io).nanoseconds) orelse return null;
     session.pinned_ns = null;
+    session.pinned.store(false, .release);
     return session;
 }
 
@@ -406,7 +415,7 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{shown});
         return null;
     };
-    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .cwd_spelled_from = cwd, .model_spelled_from = model, .pinned_ns = now_ns };
+    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .cwd_spelled_from = cwd, .model_spelled_from = model, .pinned_ns = now_ns, .pinned = .init(true) };
 }
 
 /// The `cwd` a record carries, which is the resolved working directory with
@@ -1116,13 +1125,14 @@ pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
 /// the duration beside a pinned `ts` would be the one leak left in a log
 /// whose name and stamps are otherwise spelled in advance.
 pub fn isPinned(session: *const ?Session) bool {
-    // Read the field in place rather than copying the whole slot: `write`
-    // mutates `turn`, the cached spellings and `dir_synced` in place under
-    // `write_mutex`, and a copy here raced those stores byte for byte.
-    // `pinned_ns` itself is set once at open, before the slot is published,
-    // and never written again, so reading it needs no lock. The payload
-    // capture also keeps the slot tag read to the one word `close` writes.
-    if (session.*) |*s| return s.pinned_ns != null;
+    // Only the slot tag and the atomic mirror: `close` stores null to the
+    // tag under `write_mutex` and `write` mutates the payload in place
+    // under the same lock, so reading any payload field here raced both
+    // (`pinned_ns` is set once at open, but the optional's tag beside it
+    // is the word `close` writes). This function takes no `Io`, so it
+    // cannot take `write_mutex`; the mirror is written once at open,
+    // before the slot is published, and needs no lock.
+    if (session.*) |*s| return s.pinned.load(.acquire);
     return false;
 }
 
@@ -2058,6 +2068,67 @@ test "concurrent records on one session keep every turn exactly once" {
         try std.testing.expect(!seen[@intCast(turn)]);
         seen[@intCast(turn)] = true;
     }
+}
+
+// `isPinned` reads the slot while `writeRecord` mutates it and `close` nulls
+// it, all under `write_mutex` except the read: the read takes no `Io`, so it
+// names no lock to take, and its one production caller (`recordElapsedMs`)
+// runs the same unsynchronized way the writers do. The read must therefore
+// touch only words no writer stores to concurrently in a torn way: the
+// slot tag and the atomic mirror. This drives reader, writer and closer at
+// one slot through the threaded pool the concurrent-records test uses, and
+// asserts the mirror's answer stays the opened store's until the close.
+test "isPinned reads safely while records write and the log closes" {
+    if (runnableCpus() < 2) {
+        std.debug.print("\nskipped: one CPU, so no reader/writer overlap to prove here\n", .{});
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    var f = try StoreFixture.init(alloc);
+    defer f.deinit();
+    const io = f.io();
+    var locked: chat.LockedArena = .{ .io = io, .inner = f.arena() };
+    const arena = locked.allocator();
+    const store = try storeRelative(arena, io, f.tmp);
+    var no_env: std.process.Environ.Map = .init(alloc);
+    defer no_env.deinit();
+    const pinned: i128 = 1_700_000_000_123_456_789;
+    var session: ?Session = openAt(io, arena, &no_env, store, "test/model", pinned) orelse return error.TestUnexpectedResult;
+    var stop: std.atomic.Value(bool) = .init(false);
+    var saw_unpinned: std.atomic.Value(bool) = .init(false);
+    var closing: std.atomic.Value(bool) = .init(false);
+    const Worker = struct {
+        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, done: *std.atomic.Value(bool), bad: *std.atomic.Value(bool), is_closing: *std.atomic.Value(bool)) void {
+            var result: chat.ChatResult = .{ .completion_tokens = 1 };
+            while (!done.load(.acquire)) {
+                // A false here is only a torn read while the store is
+                // certainly open: once `closing` is set the null slot
+                // answers false rightly, and that answer is not the bug.
+                if (!isPinned(slot) and !is_closing.load(.acquire)) bad.store(true, .release);
+                writeRecord(io_, arena_, slot, 1, &result);
+            }
+        }
+    };
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    try tasks.concurrent(io, Worker.run, .{ io, arena, &session, &stop, &saw_unpinned, &closing });
+    try tasks.concurrent(io, Worker.run, .{ io, arena, &session, &stop, &saw_unpinned, &closing });
+    // Let both workers run under the reader, then close under them: the
+    // closer takes `write_mutex`, so it waits out any record in flight and
+    // later records read the null slot and write nothing.
+    var waited_ns: i64 = 0;
+    while (waited_ns < 50 * std.time.ns_per_ms) : (waited_ns += std.time.ns_per_ms) {
+        io.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch break;
+    }
+    closing.store(true, .release);
+    close(io, &session);
+    stop.store(true, .release);
+    try tasks.await(io);
+    // The mirror still answers for the opened store before the close took
+    // the slot; after it, the null slot reads unpinned, which is the
+    // documented closed answer and must not be the torn payload.
+    try std.testing.expect(!saw_unpinned.load(.acquire));
+    try std.testing.expect(!isPinned(&session));
 }
 
 /// The shape `run` has around its log: a mutable session for the turns in

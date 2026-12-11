@@ -32,7 +32,13 @@ for file in "$@"; do
 done
 
 tmp="$(mktemp)"
+# INT and TERM too: an EXIT trap alone does not run when the shell is
+# killed by a signal it has no handler for, so the temp file (one finding
+# per line over every markdown file) outlived every interrupted lint in
+# $TMPDIR. The signal traps exit, which still runs the EXIT cleanup.
 trap 'rm -f "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # One pass over every file, and one finding per line, so a file with three
 # problems is reported three times rather than stopping at the first. A fence

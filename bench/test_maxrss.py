@@ -5,9 +5,20 @@ from __future__ import annotations
 import os
 import signal
 import sys
+import threading
 from unittest.mock import patch
 
 import maxrss
+
+# `check` swaps the check_* globals for counting wrappers and restores them
+# afterwards, and `check_refusals` installs a SIGINT sentinel: two runs at
+# once would save each other's wrappers as the "originals" (leaving a
+# wrapper installed for good) and read the other run's handler as its own.
+# One run at a time makes both sequences atomic. Ceiling: this serializes
+# only callers in this process that take it; a runner driving threads must
+# still not expect parallel proof, and SIGINT install stays main-thread
+# only (signal.signal raises off it, whatever the lock).
+_check_lock = threading.Lock()
 
 
 def refused(command: list[str], error: type[Exception], message: str) -> None:
@@ -174,6 +185,11 @@ def check_peak_not_final(big: int) -> None:
 
 
 def check() -> None:
+    with _check_lock:
+        _check_locked()
+
+
+def _check_locked() -> None:
     # Every check this file holds, not only `measured`'s: the tracing-failure
     # and libc checks below were called only from `__main__`, so a caller
     # importing `check()` -- the file's own entry point, and the one a
@@ -228,6 +244,9 @@ def check() -> None:
         check_refusals()
     finally:
         globals().update(originals)
+    # The lock wraps the whole swap-and-run above; the count assert reads
+    # `ran` only after the restore, still inside it, so a second run can
+    # neither append to this list nor restore over these originals.
     if sorted(ran) != sorted(wired):
         raise AssertionError(f"checks wired but not run exactly once: ran={sorted(ran)} wired={sorted(wired)}")
 
