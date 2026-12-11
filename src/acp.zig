@@ -729,6 +729,18 @@ test "JSON-RPC requests preserve IDs and reject invalid envelopes" {
         try writeResult(&bw.writer, big_id.id.?, "{}");
         try std.testing.expect(std.mem.indexOf(u8, bw.written(), "\"id\":18446744073709551615") != null);
     }
+    // A float id the binary parse underflows (`1e-400` reads as 0.0) or
+    // signs (`-0.0` prints as `-0`) must still answer with the number the
+    // client sent, not the rounded neighbour: the reply id has to match
+    // the request id exactly or the client never pairs them.
+    for ([_][]const u8{ "1e-400", "-0.0", "-1e-400", "1.50" }) |spelling| {
+        const frame = try std.fmt.allocPrint(a, "{{\"jsonrpc\":\"2.0\",\"id\":{s},\"method\":\"initialize\",\"params\":{{}}}}", .{spelling});
+        const parsed = try parseRequest(a, frame);
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try writeResult(&aw.writer, parsed.id.?, "{}");
+        const wanted = try std.fmt.allocPrint(a, "\"id\":{s}", .{spelling});
+        try std.testing.expect(std.mem.indexOf(u8, aw.written(), wanted) != null);
+    }
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"1.0\",\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"x\"}"));
     try std.testing.expectError(error.InvalidRequest, parseRequest(a, "{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":false}"));
@@ -1708,6 +1720,137 @@ fn exceedsFrameDepth(frame: []const u8) bool {
     return false;
 }
 
+/// The raw bytes of the top-level `"id"` number in an accepted frame, or
+/// null when the walk cannot name them unambiguously. The frame has
+/// already parsed, so strings are valid JSON and braces balance; the walk
+/// only tracks nesting and string escapes far enough to find the one
+/// top-level member whose decoded key is `id`. A key carrying escapes is
+/// decoded minimally (enough to recognise `id`, including `\u0069`); any
+/// doubt returns null and the caller keeps the parsed float.
+fn rawFloatId(frame: []const u8) ?[]const u8 {
+    var at: usize = 0;
+    const skipWs = struct {
+        fn f(bytes: []const u8, pos: *usize) void {
+            while (pos.* < bytes.len and (bytes[pos.*] == ' ' or bytes[pos.*] == '\t' or bytes[pos.*] == '\n' or bytes[pos.*] == '\r')) pos.* += 1;
+        }
+    }.f;
+    skipWs(frame, &at);
+    if (at >= frame.len or frame[at] != '{') return null;
+    at += 1;
+    while (true) {
+        skipWs(frame, &at);
+        if (at >= frame.len) return null;
+        if (frame[at] == '}') return null;
+        if (frame[at] != '"') return null;
+        const key_start = at + 1;
+        var scan = key_start;
+        while (scan < frame.len) {
+            const c = frame[scan];
+            if (c == '\\') {
+                scan += 2;
+                continue;
+            }
+            if (c == '"') break;
+            scan += 1;
+        } else return null;
+        const key_end = scan;
+        const is_id = blk: {
+            const raw_key = frame[key_start..key_end];
+            if (std.mem.indexOfScalar(u8, raw_key, '\\') == null) break :blk std.mem.eql(u8, raw_key, "id");
+            var cell: [2]u8 = undefined;
+            var n: usize = 0;
+            var i: usize = 0;
+            while (i < raw_key.len) {
+                const c = raw_key[i];
+                var cp: u21 = c;
+                if (c == '\\') {
+                    i += 1;
+                    if (i >= raw_key.len) return null;
+                    switch (raw_key[i]) {
+                        '"' => cp = '"',
+                        '\\' => cp = '\\',
+                        '/' => cp = '/',
+                        'b' => cp = 8,
+                        'f' => cp = 12,
+                        'n' => cp = '\n',
+                        'r' => cp = '\r',
+                        't' => cp = '\t',
+                        'u' => {
+                            if (i + 4 >= raw_key.len) return null;
+                            cp = std.fmt.parseInt(u21, raw_key[i + 1 .. i + 5], 16) catch return null;
+                            i += 4;
+                        },
+                        else => return null,
+                    }
+                }
+                if (cp > 0x7f or n >= 2) break :blk false;
+                cell[n] = @intCast(cp);
+                n += 1;
+                i += 1;
+            }
+            break :blk n == 2 and std.mem.eql(u8, cell[0..], "id");
+        };
+        at = key_end + 1;
+        skipWs(frame, &at);
+        if (at >= frame.len or frame[at] != ':') return null;
+        at += 1;
+        skipWs(frame, &at);
+        if (at >= frame.len) return null;
+        if (is_id) {
+            const start = at;
+            if (frame[at] == '-' or (frame[at] >= '0' and frame[at] <= '9')) {
+                while (at < frame.len and (frame[at] == '-' or frame[at] == '+' or frame[at] == '.' or frame[at] == 'e' or frame[at] == 'E' or (frame[at] >= '0' and frame[at] <= '9'))) at += 1;
+                if (at == start) return null;
+                return frame[start..at];
+            }
+            return null;
+        }
+        switch (frame[at]) {
+            '"' => {
+                at += 1;
+                while (at < frame.len) {
+                    const c = frame[at];
+                    at += 1;
+                    if (c == '\\') {
+                        if (at < frame.len) at += 1;
+                    } else if (c == '"') break;
+                } else return null;
+            },
+            '{', '[' => {
+                var depth: usize = 0;
+                while (at < frame.len) {
+                    const c = frame[at];
+                    at += 1;
+                    if (c == '"') {
+                        while (at < frame.len) {
+                            const s = frame[at];
+                            at += 1;
+                            if (s == '\\') {
+                                if (at < frame.len) at += 1;
+                            } else if (s == '"') break;
+                        } else return null;
+                        continue;
+                    }
+                    if (c == '{' or c == '[') depth += 1;
+                    if (c == '}' or c == ']') {
+                        depth -= 1;
+                        if (depth == 0) break;
+                    }
+                } else return null;
+            },
+            else => {
+                while (at < frame.len and frame[at] != ',' and frame[at] != '}') at += 1;
+            },
+        }
+        skipWs(frame, &at);
+        if (at < frame.len and frame[at] == ',') {
+            at += 1;
+            continue;
+        }
+        return null;
+    }
+}
+
 pub fn parseRequest(allocator: std.mem.Allocator, frame_in: []const u8) !Request {
     // A client that writes its frames through a BOM-emitting writer puts the
     // mark ahead of the first frame only: the JSON parser refuses it there, so
@@ -1727,8 +1870,24 @@ pub fn parseRequest(allocator: std.mem.Allocator, frame_in: []const u8) !Request
             if (scanner.stackHeight() > max_frame_depth) return error.FrameTooDeep;
         }
     }
-    const value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, frame, .{});
+    var value = try std.json.parseFromSliceLeaky(std.json.Value, allocator, frame, .{});
     if (value != .object) return error.InvalidRequest;
+    // A float-spelled id has already been rounded to binary by the parse:
+    // `1e-400` reads as 0.0 and `-0.0` prints back as `-0`, so two distinct
+    // numbers the client sent would answer with one wrong reply id and the
+    // client would wait on a response that never matches. Keep the exact
+    // digits sent, the same way a past-i64 integer already rides as a
+    // `.number_string`; the walk fails soft to the parsed float whenever
+    // it cannot name the id unambiguously.
+    if (value.object.get("id")) |id_field| {
+        if (id_field == .float) {
+            if (rawFloatId(frame)) |raw| {
+                const kept = allocator.dupe(u8, raw) catch raw;
+                const id_value = value.object.getEntry("id").?;
+                id_value.value_ptr.* = .{ .number_string = kept };
+            }
+        }
+    }
     const object = value.object;
     const version = object.get("jsonrpc") orelse return error.InvalidRequest;
     if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return error.InvalidRequest;

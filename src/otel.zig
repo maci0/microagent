@@ -433,8 +433,19 @@ pub const Telemetry = struct {
         const seconds = @max(0, @as(f64, @floatFromInt(gap_ns)) / std.time.ns_per_s);
         t.observe(.duration, "", model, provider, failure orelse "", seconds);
         if (result) |r| {
-            if (r.prompt_reported) t.observe(.tokens, "input", model, provider, "", @floatFromInt(r.prompt_tokens));
-            if (r.completion_reported) t.observe(.tokens, "output", model, provider, "", @floatFromInt(r.completion_tokens));
+            // The counts are the histogram's only token inputs, and a count
+            // past 2^53 has no exact f64 spelling: converting first would
+            // round 2^53+1 to 2^53 and slip past `observe`'s guard, recording
+            // a count nobody sent. Refuse in the integer domain here, where
+            // the encoding is still exact; the span attributes above keep it.
+            if (r.prompt_reported) blk: {
+                if (r.prompt_tokens > 9007199254740992) break :blk;
+                t.observe(.tokens, "input", model, provider, "", @floatFromInt(r.prompt_tokens));
+            }
+            if (r.completion_reported) blk: {
+                if (r.completion_tokens > 9007199254740992) break :blk;
+                t.observe(.tokens, "output", model, provider, "", @floatFromInt(r.completion_tokens));
+            }
         }
     }
 
@@ -833,6 +844,40 @@ test "a token count past exact f64 range is dropped, and a huge sum saturates" {
     t.observe(.duration, "", "model", "provider", "", std.math.floatMax(f64));
     try std.testing.expectEqual(@as(usize, 2), t.points.items.len);
     try std.testing.expectEqual(std.math.floatMax(f64), t.points.items[1].sum);
+}
+
+test "a reported token count past 2^53 never reaches the histogram as its rounded neighbour" {
+    var t: Telemetry = .{ .gpa = std.testing.allocator, .io = std.testing.io, .cfg = .{
+        .traces_url = "", .metrics_url = "", .headers = &.{}, .interval_ms = 0, .resource = "", .parent = null, .traces = false, .metrics = true,
+    }, .client = undefined, .started_ns = 0 };
+    defer {
+        for (t.points.items) |p| {
+            t.gpa.free(p.model);
+            t.gpa.free(p.provider);
+        }
+        t.points.deinit(t.gpa);
+    }
+    const uri = std.Uri.parse("https://example.test/v1") catch unreachable;
+    // 2^53+1 sent by a provider: `@floatFromInt` rounds it to 2^53 before
+    // `observe` could refuse it, so the refusal has to happen on the u64.
+    // The duration point always lands; no token point may appear.
+    var over: chat.ChatResult = .{ .prompt_tokens = 9007199254740993, .prompt_reported = true, .completion_tokens = std.math.maxInt(u64), .completion_reported = true };
+    defer over.deinit(std.testing.allocator);
+    t.chatRequest(0, "model", uri, &over, null);
+    try std.testing.expectEqual(@as(usize, 1), t.points.items.len);
+    try std.testing.expectEqual(Metric.duration, t.points.items[0].metric);
+    // Exactly 2^53 is representable and kept.
+    var exact: chat.ChatResult = .{ .prompt_tokens = 9007199254740992, .prompt_reported = true };
+    defer exact.deinit(std.testing.allocator);
+    t.chatRequest(0, "model", uri, &exact, null);
+    var found = false;
+    for (t.points.items) |p| {
+        if (p.metric == .tokens and std.mem.eql(u8, p.token_type, "input")) {
+            found = true;
+            try std.testing.expectEqual(@as(f64, 9007199254740992), p.sum);
+        }
+    }
+    try std.testing.expect(found);
 }
 
 test "providers are named by a known host, and any other host as itself" {
