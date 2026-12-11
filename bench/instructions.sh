@@ -416,6 +416,12 @@ case "$baseline_cycles" in '' | *[!0-9]*) baseline_cycles=- ;; esac
 printf '%-36s %14s %14s %14s %14s\n' 'path (mcpu=baseline)' instructions instr_per_unit cycles cycles_per_unit
 printf '%s\n' "--------------------------------------------------------------------------------------------"
 printf '%-36s %14s %14s %14s %14s\n' baseline "$baseline" - "$baseline_cycles" -
+# A row whose cycles count is scaled or absent prints `-` while a baseline
+# cycles count prints a number: that row's cycles column decided nothing.
+# `per-row cycles missing` is set in the row loop below (declared here for
+# `set -u`) and the note after the loop covers the case the baseline note
+# cannot: no usable baseline cycles is already noted above.
+cycles_missing_rows=
 if [ "$baseline_cycles" = - ]; then printf '%s\n' "bench/instructions.sh: note: no usable cycles count beside instructions; cycles columns print - and decide nothing" >&2; fi
 
 # Every row this run measured, so the baseline can be checked the other way
@@ -432,6 +438,19 @@ if [ "$baseline_cycles" = - ]; then printf '%s\n' "bench/instructions.sh: note: 
 if [ "${1:-}" = --check ]; then
 	awk -F'\t' '!/^#/ && NF >= 2 && $1 !~ /^[[:space:]]*$/ { print $1 "\t" $2 }' \
 		"$root/bench/instructions.baseline" >"$work/baselines" || exit 2
+	# A duplicate name: the lookup below takes the first line, so a second
+	# line for the same path was never judged -- its band guard left with
+	# no row, err or exit code naming it. Refuse the file whole (fewer
+	# results than the record claims, in the record's own spelling): the
+	# fix is deleting the duplicate line, keeping the value the row is
+	# gated at. Checked before any row is measured so a bad record fails
+	# fast, like the unreadable-file case above.
+	dup=$(awk -F'\t' '{ if (seen[$1]++) print $1 }' "$work/baselines" || exit 2)
+	dup_names=$(printf '%s' "$dup" | tr '\n' ' ') || exit 2
+	[ -z "$dup" ] || {
+		printf 'bench/instructions.sh: bench/instructions.baseline records %s more than once, and the lookup below judges only the first line: delete the duplicate line(s) so every recorded path is gated at the value it names\n' "$dup_names" >&2
+		exit 2
+	}
 fi
 
 regressed=0
@@ -454,6 +473,13 @@ while IFS='|' read -r name filter units; do
 		per=-
 	fi
 	if [ "$cycles" != - ] && [ "$baseline_cycles" != - ] && [ "$cycles" -ge "$baseline_cycles" ]; then cycles_per=$(((cycles - baseline_cycles) / units)); else cycles_per=-; fi
+	# A `-` cycles column beside a usable baseline cycles number: this row's
+	# cycles decided nothing (scaled, absent or unreadable on this row's
+	# samples, while the baseline row's counted). A row retiring fewer
+	# cycles than the baseline also prints `-` per unit with no note needed:
+	# its cycles count exists and is printed, only the net is noise. The
+	# note after the loop names the row; cycles gate nothing either way.
+	if [ "$cycles" = - ] && [ "$baseline_cycles" != - ]; then cycles_missing_rows="$cycles_missing_rows $name"; fi
 	# The noise floor, measured rather than assumed: the spread of this row's
 	# own repeats, in the same per-unit figure as the band. When the machine
 	# moves a row by as much as the band allows, the median says nothing about
@@ -520,6 +546,10 @@ while IFS='|' read -r name filter units; do
 		fi
 	fi
 done <"$rows"
+
+if [ -n "$cycles_missing_rows" ]; then
+	printf 'bench/instructions.sh: note: no usable cycles count for row(s)%s beside instructions; those rows print - in the cycles columns and their cycles decided nothing (instructions still gated if --check)\n' "$cycles_missing_rows" >&2
+fi
 
 # The other direction of the comparison: every path the baseline records has to
 # have been measured by a row in this file. A row renamed or deleted outright
