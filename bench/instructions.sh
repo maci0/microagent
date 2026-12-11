@@ -150,6 +150,11 @@ command -v perf >/dev/null 2>&1 || {
 # command substitution there spawned a `printf` process per row for a value
 # that never changes in a run.
 tab=$(printf '\t')
+# The newline between the instructions and cycles lines the measure pass
+# prints, named once for the same reason: a literal newline splits the two
+# lines without a process per sample, and `$'\n'` is not POSIX sh.
+nl='
+'
 work_root="${BENCH_WORK:-$root/.scratch/instructions}"
 # mktemp inside that root rather than at a fixed name: two runs on one host
 # would otherwise share one directory, and each would delete the other's binary.
@@ -270,21 +275,36 @@ measure() {
 		# rather than what the path retired. Read as a plain count it moves
 		# with whatever else the machine was counting, and a gated row
 		# compared against a baseline recorded at 100% is then a verdict
-		# about the other events rather than about the code.
+		# about the other events rather than about the code. Instructions
+		# and cycles come from the same log in one pass (each event's first
+		# count, as the two scans this replaces took them), so the log is
+		# read once per sample instead of twice.
 		counted=$(awk '
 			{
 				for (i = 1; i < NF; i++) {
-					if ($i !~ /^[0-9,]+$/ || $(i + 1) !~ /^instructions/) continue
+					if ($i !~ /^[0-9,]+$/) continue
+					ev = $(i + 1)
+					is_instr = (ev ~ /^instructions/)
+					is_cyc = (ev ~ /^cycles/)
+					if (!is_instr && !is_cyc) continue
 					count = $i
 					gsub(/,/, "", count)
 					enabled = ""
 					for (j = i + 2; j <= NF; j++) if ($j ~ /^[0-9]+([.][0-9]+)?%$/) enabled = $j
-					print count "|" enabled
-					exit
+					if (is_instr && !have_i) { have_i = 1; ci = count "|" enabled }
+					if (is_cyc && !have_c) { have_c = 1; cc = count "|" enabled }
+					if (have_i && have_c) exit
 				}
-			}' "$work/perf.log")
-		sample=${counted%%|*}
-		enabled=${counted#*|}
+			}
+			END { print (have_i ? ci : "|"); print (have_c ? cc : "|") }' "$work/perf.log")
+		# Two lines always, instructions first: an absent event is the lone
+		# `|`, so its empty sample fails the digit case below exactly as the
+		# separate scans' empty strings did, and a cycles-only log cannot be
+		# taken for the instructions count.
+		instr_line=${counted%%"$nl"*}
+		sample=${instr_line%%|*}
+		enabled=${instr_line#*|}
+		cycles_counted=${counted#*"$nl"}
 		case "$sample" in
 		'' | *[!0-9]*)
 			printf 'bench/instructions.sh: perf reported no single instruction count for filter %s\n' "$filter" >&2
@@ -334,17 +354,9 @@ measure() {
 				return 3
 			fi
 		fi
-		# Cycles beside instructions, same invocation: a scaled or absent
-		# cycles count prints `-` below and decides nothing (see the header).
-		cycles_counted=$(awk '
-			{
-				for (i = 1; i < NF; i++) {
-					if ($i !~ /^[0-9,]+$/ || $(i + 1) !~ /^cycles/) continue
-					cc = $i; gsub(/,/, "", cc); ce = ""
-					for (j = i + 2; j <= NF; j++) if ($j ~ /^[0-9]+([.][0-9]+)?%$/) ce = $j
-					print cc "|" ce; exit
-				}
-			}' "$work/perf.log")
+		# Cycles beside instructions, same invocation (read above): a scaled
+		# or absent cycles count prints `-` below and decides nothing (see
+		# the header).
 		cycle_sample=${cycles_counted%%|*}
 		cycle_enabled=${cycles_counted#*|}
 		case "$cycle_sample" in

@@ -900,15 +900,13 @@ fn outputSpec(arg: []const u8) ?union(enum) { joined: []const u8, separate } {
     return null;
 }
 
-fn flagName(arg: []const u8) []const u8 {
-    if (std.mem.startsWith(u8, arg, "--")) {
-        if (std.mem.indexOfScalar(u8, arg, '=')) |eq| return arg[0..eq];
-    }
-    return arg;
-}
-
-fn valueJoined(arg: []const u8) bool {
-    return std.mem.startsWith(u8, arg, "--") and std.mem.indexOfScalar(u8, arg, '=') != null;
+/// A long flag's name and whether its value is joined (`--model=x`), from
+/// the one `=` scan a valued-flag test used to make twice per argument:
+/// `flagName` cut at the `=`, `valueJoined` searched for it again.
+fn flagArg(arg: []const u8) struct { name: []const u8, joined: bool } {
+    if (!std.mem.startsWith(u8, arg, "--")) return .{ .name = arg, .joined = false };
+    if (std.mem.indexOfScalar(u8, arg, '=')) |eq| return .{ .name = arg[0..eq], .joined = true };
+    return .{ .name = arg, .joined = false };
 }
 
 fn safeToken(value: []const u8) bool {
@@ -981,8 +979,8 @@ pub fn stripOutput(
             i += 1;
             continue;
         }
-        const name = flagName(arg);
-        if (takes_value(name) and !valueJoined(arg)) {
+        const flag = flagArg(arg);
+        if (takes_value(flag.name) and !flag.joined) {
             try out.append(gpa, arg);
             i += 1;
             if (i < argv.len) {
@@ -1230,16 +1228,15 @@ fn fuzzStripOutput(_: void, smith: *std.testing.Smith) !void {
             continue;
         }
         if (i > 1) {
-            const prev = stripped.argv[i - 1];
-            const prev_name = flagName(prev);
-            if (takesValue(prev_name) and !valueJoined(prev)) {
+            const prev_flag = flagArg(stripped.argv[i - 1]);
+            if (takesValue(prev_flag.name) and !prev_flag.joined) {
                 i += 1;
                 continue;
             }
         }
         try std.testing.expect(outputSpec(arg) == null);
-        const name = flagName(arg);
-        if (takesValue(name) and !valueJoined(arg)) {
+        const flag = flagArg(arg);
+        if (takesValue(flag.name) and !flag.joined) {
             i += 2;
             continue;
         }
