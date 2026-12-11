@@ -199,6 +199,23 @@ fn withinAnyRoot(path: []const u8, writable_roots: []const []const u8) bool {
 fn resolvedPrefix(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
     var probe = path;
     while (true) {
+        // One stat says whether this ancestor is there at all, before
+        // `realPathFileAlloc` walks every component above it again and
+        // allocates its answer: `isPathWritable` runs per tool write, and a
+        // path whose leaf (or a few components above it) does not exist yet —
+        // the normal case for a new file — paid that full walk per missing
+        // ancestor.
+        // The stat only gates the realpath, so a stat the filesystem refuses
+        // for another reason still falls through to it and takes its error.
+        _ = std.Io.Dir.cwd().statFile(io, probe, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => {
+                const parent = std.fs.path.dirname(probe) orelse return null;
+                if (parent.len == 0 or std.mem.eql(u8, parent, probe)) return null;
+                probe = parent;
+                continue;
+            },
+            else => {},
+        };
         if (std.Io.Dir.cwd().realPathFileAlloc(io, probe, arena)) |real| return real else |err| switch (err) {
             error.FileNotFound, error.NotDir => {},
             else => return null,

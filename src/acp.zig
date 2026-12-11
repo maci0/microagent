@@ -352,8 +352,19 @@ pub fn parseMode(value: []const u8) ?[]const u8 {
 
 /// `mode` is the session's current mode.
 pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    try writeModesJson(&aw.writer, mode);
+    return aw.toOwnedSlice();
+}
+
+fn writeModesJson(w: *std.Io.Writer, mode: []const u8) !void {
     const current = parseMode(mode) orelse "auto";
-    return allocator.print("{{\"currentModeId\":\"{s}\",\"availableModes\":{s}}}", .{ current, mode_ids_json });
+    try w.writeAll("{\"currentModeId\":\"");
+    try w.writeAll(current);
+    try w.writeAll("\",\"availableModes\":");
+    try w.writeAll(mode_ids_json);
+    try w.writeAll("}");
 }
 
 /// The `configOptions` a session advertises. The model option is what makes an
@@ -364,7 +375,12 @@ pub fn modesJson(allocator: std.mem.Allocator, mode: []const u8) ![]u8 {
 /// reads `configOptions` sees the value it set rather than the default.
 pub fn configOptionsJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(allocator);
-    const w = &aw.writer;
+    errdefer aw.deinit();
+    try writeConfigOptionsJson(&aw.writer, model, models, mode);
+    return aw.toOwnedSlice();
+}
+
+fn writeConfigOptionsJson(w: *std.Io.Writer, model: []const u8, models: []const []const u8, mode: []const u8) !void {
     const current = parseMode(mode) orelse "auto";
     // `auto` and `code` are the modes `session/set_mode` accepts. Omitting
     // either leaves a client that reads only `configOptions` disagreeing
@@ -384,7 +400,6 @@ pub fn configOptionsJson(allocator: std.mem.Allocator, model: []const u8, models
         try w.writeAll(",\"description\":\"A model this session may switch to\"}");
     }
     try w.writeAll("]}]");
-    return aw.toOwnedSlice();
 }
 
 pub fn configOptionsResultJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
@@ -393,9 +408,20 @@ pub fn configOptionsResultJson(allocator: std.mem.Allocator, model: []const u8, 
 }
 
 pub fn sessionStateJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
-    const modes = try modesJson(allocator, mode);
-    const options = try configOptionsJson(allocator, model, models, mode);
-    return allocator.print("{{\"modes\":{s},\"configOptions\":{s}}}", .{ modes, options });
+    // One writer, not two intermediate slices embedded in a third: this is
+    // the value `session/resume`, `session/load` and `acpNewSessionResult`
+    // build per session frame, so the modes and options bytes are written
+    // once into the one allocation instead of twice more into temporaries
+    // the caller then frees with its arena.
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("{\"modes\":");
+    try writeModesJson(w, mode);
+    try w.writeAll(",\"configOptions\":");
+    try writeConfigOptionsJson(w, model, models, mode);
+    try w.writeAll("}");
+    return aw.toOwnedSlice();
 }
 
 /// The prompt capabilities: text, resource_link and embedded text resources.

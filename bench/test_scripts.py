@@ -225,7 +225,8 @@ def check_numeric_edges() -> None:
                 f'destination.write_text(\'{{"results":[{{"mean":{mean}}}]}}\')\n',
             )
             result = run(ROOT / "bench/overhead.sh", "claude", env=env)
-            columns = result.stdout.splitlines()[2].split() if len(result.stdout.splitlines()) > 2 else []
+            lines = result.stdout.splitlines()
+            columns = lines[2].split() if len(lines) > 2 else []
             expect(bool(columns) and (columns[1] != "-") == measured, (mean, measured, result))
 
 
@@ -1662,10 +1663,13 @@ def check_parallel(fixture: Path, env: dict[str, str]) -> None:
                     )
                 )
                 deadline = time.monotonic() + 15
-                while (
-                    not calls.exists() or len(calls.read_text().splitlines()) < count
-                ) and time.monotonic() < deadline:
-                    if processes[-1].poll() is not None:
+                # One read per poll, not exists()+read()+len(splitlines) per
+                # trip: the loop wakes every 10ms for up to 15s, and each
+                # trip re-read and re-split the whole calls file to count
+                # its lines. A missing file reads as no lines yet.
+                while time.monotonic() < deadline:
+                    seen = len(calls.read_text().splitlines()) if calls.exists() else 0
+                    if seen >= count or processes[-1].poll() is not None:
                         break
                     time.sleep(0.01)
                 if not (calls.exists() and len(calls.read_text().splitlines()) == count):
