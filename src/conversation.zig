@@ -178,6 +178,20 @@ fn elideToolResults(
         // (three bytes) taken for the decimal digits, so the no-saving case
         // is decided by counting digits rather than by formatting a marker
         // nobody keeps.
+        // The marker naming `n` is `elision_marker.len - 3 + digits(n)`
+        // bytes, so `n` is kept whole exactly when that reaches `n`.
+        // That can only happen for a short `n`, near that marker length
+        // itself (tens of bytes): a length past the widest marker beats
+        // every marker it could name, so it is replaced on length alone
+        // and the division loop below runs only where it decides the
+        // answer — the 38/39-byte boundary the tests pin.
+        const widest_marker = elision_marker.len - 3 + comptime std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)}).len;
+        if (text.len > widest_marker) {
+            const marker = try arena.print(elision_marker, .{text.len});
+            size += text.len - marker.len;
+            content.* = .{ .string = marker };
+            continue;
+        }
         var digits: usize = 1;
         var rest_len = text.len;
         while (rest_len >= 10) {

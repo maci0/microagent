@@ -146,8 +146,10 @@ fn argumentsAreAnObject(gpa: std.mem.Allocator, args: []const u8) bool {
     var last: usize = args.len;
     while (last > first and (args[last - 1] == ' ' or args[last - 1] == '\t' or args[last - 1] == '\r' or args[last - 1] == '\n')) last -= 1;
     if (args[last - 1] != '}') return false;
+    // `first..last` already starts at `{` and ends at `}` (the two gates
+    // above stopped there), so that retest could only ever pass: the
+    // validator below is the check that remains.
     const trimmed = args[first..last];
-    if (trimmed.len == 0 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
     return std.json.validate(gpa, trimmed) catch false;
 }
 
@@ -489,6 +491,17 @@ fn applyUsage(result: *chat_mod.ChatResult, u: UsageFields, unparsable: *usize) 
         // above are the whole of this frame.
         return;
     }
+    // All three cached spellings absent: the ranked reads below each
+    // answer null for an absent spelling, so `frame_cached` stays null
+    // and the only write left is the summed total at the end — owed
+    // exactly when no provider total stands, which is the case the
+    // guard above did not return on. Fold that sum here and stop,
+    // rather than ranking three reads that cannot answer.
+    if (usageAbsent(u.cached) and usageAbsent(u.cache_hit) and usageAbsent(u.cache_read)) {
+        if (!result.total_from_provider)
+            result.total_tokens = result.prompt_tokens +| result.completion_tokens;
+        return;
+    }
     // The three spellings are ranked within the frame, not against the folded
     // total, so a frame carrying none of them leaves what the earlier frames
     // billed. A zero is the field left where it started rather than a count
@@ -702,8 +715,13 @@ fn applyCallDelta(
         // the id and an argument string that is an object on its own is a
         // delivery rather than a fragment, and it is the whole of what the
         // slot holds.
+        // The piece's first byte decides most fragments: a continuation
+        // almost never begins with `{`, so that test comes before the
+        // held-object walk, which only a re-announced whole object needs.
+        // Same conjunction, reordered — `and` reads left to right here.
         if (id != null and id.?.len != 0 and
-            call.args.items.len > 0 and heldIsWholeObject(call.args.items) and piece.len != 0 and piece[0] == '{')
+            piece.len != 0 and piece[0] == '{' and
+            call.args.items.len > 0 and heldIsWholeObject(call.args.items))
         {
             call.args.clearRetainingCapacity();
         }
