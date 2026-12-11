@@ -1169,13 +1169,21 @@ pub const Servers = struct {
 fn callParams(arena: std.mem.Allocator, tool_name: []const u8, args_text: []const u8) ![]u8 {
     const args = std.mem.trim(u8, args_text, " \t\r\n");
     if (args.len != 0) {
-        // The parse is here only to decide whether the request can be sent,
-        // so the tree it builds is dropped before the round trip rather than
-        // kept in the run's arena, for the reason the handshake gives.
-        var args_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer args_state.deinit();
-        _ = std.json.parseFromSliceLeaky(std.json.Value, args_state.allocator(), args, .{}) catch
-            return error.ArgumentsNotJson;
+        // The check is here only to decide whether the request can be sent,
+        // so it tokenizes rather than parses: the tree a parse builds is
+        // thrown away before the round trip, and building it allocates its
+        // share of the argument text (every string, number and container)
+        // on a scratch arena per call. The scanner walks the same grammar
+        // and refuses the same bytes; what it does not do is check number
+        // ranges or duplicate keys, neither of which the spliced bytes
+        // need decided here, because the server parses them itself.
+        // `args` is trimmed, so the scanner's complete-input read starts
+        // at the first byte of the value.
+        var scanner = std.json.Scanner.initCompleteInput(arena, args);
+        defer scanner.deinit();
+        while (scanner.next()) |token| {
+            if (token == .end_of_document) break;
+        } else |_| return error.ArgumentsNotJson;
     }
     var pb = chat.JsonBuf.init(arena);
     try pb.writer().writeAll("{\"name\":");
@@ -2737,9 +2745,21 @@ fn fuzzTools(_: void, smith: *std.testing.Smith) !void {
 fn schemaJson(arena: std.mem.Allocator, value: ?std.json.Value) ![]const u8 {
     const v = value orelse return "{\"type\":\"object\"}";
     if (v != .object) return "{\"type\":\"object\"}";
-    const text = try std.json.Stringify.valueAlloc(arena, v, .{});
-    if (text.len > max_schema_bytes) return omitted_schema_json;
-    return text;
+    // Serialized into a capped buffer rather than allocated whole and then
+    // measured: a schema past the ceiling is replaced either way, so the
+    // bytes past it are work nobody keeps. `valueAlloc` grew a copy the
+    // size of the server's schema (up to the 4 MB frame ceiling) on the
+    // arena for a result the next line threw away, times every oversized
+    // tool on the server. A fixed writer reports a full buffer as
+    // WriteFailed, which is the one overflow treated as the cut here,
+    // the same reading `cappedJson` gives it. One byte past the ceiling
+    // is allocated so a schema that exactly fits is kept whole.
+    const buffer = try arena.alloc(u8, max_schema_bytes + 1);
+    var writer: Io.Writer = .fixed(buffer);
+    std.json.Stringify.value(v, .{}, &writer) catch |err| switch (err) {
+        error.WriteFailed => return omitted_schema_json,
+    };
+    return writer.buffered();
 }
 
 // Every schema the request can carry is bounded, and a server's own bytes
