@@ -631,7 +631,17 @@ fn applyCallDelta(
     // dropped, and the assistant message the provider reads next names only
     // the ones that were kept, so the count is what says what happened to
     // them.
-    const idx = chat_mod.numIndex(index);
+    //
+    // A fractional float index names no slot either: `numIndex` reads its
+    // integer part, so `0.9` would glue its fragments onto slot 0 and `1.9`
+    // onto slot 1. An integral float (`1.0`, `1e30`) keeps the reader's
+    // answer. A fraction that is not finite-floored to an integer is not an
+    // index a provider meant.
+    const fractional = switch (index) {
+        .float => |f| !(f >= 0 and @floor(f) == f),
+        else => false,
+    };
+    const idx = if (fractional) std.math.maxInt(usize) else chat_mod.numIndex(index);
     if (idx >= max_tool_calls) {
         // Discarded arguments still spend the response allowance. Fragments
         // may interleave, so report their count without calling it a call count.
@@ -1862,6 +1872,19 @@ test "a tool call past the parallel-call ceiling is counted and reported" {
     result.over_cap_fragments = 0;
     try applyCallDelta(arena, .{ .float = 1e30 }, null, null, null, &result, &calls);
     try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
+    // A fractional index names no slot: truncating it would glue its
+    // fragments onto the call below it (`0.9` onto slot 0), so it is
+    // counted over-cap like a negative one. An integral float keeps its
+    // slot, as an integer index does.
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .float = 0.9 }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .float = 1.9 }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
+    result.over_cap_fragments = 0;
+    try applyCallDelta(arena, .{ .float = 0.0 }, null, null, null, &result, &calls);
+    try std.testing.expectEqual(@as(usize, 0), result.over_cap_fragments);
     // A missing index is slot zero, the single-call stream that omits it.
     result.over_cap_fragments = 0;
     try applyCallDelta(arena, .{ .null = {} }, null, null, null, &result, &calls);
