@@ -214,13 +214,29 @@ for agent in $agents; do
 	# its uploaded binary: a `-Dcpu=native` ReleaseSmall build badges
 	# identically, faults on a baseline CPU, and its wider lanes would be
 	# credited to the shipped level. The scan is x86_64-only (`uname -m`
-	# naming the host; objdump absent or an unreadable binary leaves the
-	# mode check to stand alone, harbor.sh's terms), and it resolves the
-	# binary `command -v` found, so a script stand-in the tests put on
-	# PATH -- a text file objdump cannot read -- is not refused for a
-	# level it never claimed.
+	# naming the host; objdump absent leaves the mode check to stand
+	# alone, harbor.sh's terms), and it resolves the binary `command -v`
+	# found, so a script stand-in the tests put on PATH -- a text file
+	# objdump cannot read -- is not refused for a level it never
+	# claimed. A binary objdump was asked to read and failed on is
+	# refused rather than passed on an empty scan: an empty `scan`
+	# read as "no YMM/ZMM found" while no disassembly was ever taken,
+	# so a `-Dcpu=native` build whose disassembly failed timed as
+	# baseline. Only a grep count over a completed disassembly passes.
 	if [ "$harness" = microagent ]; then
 		mode_line=$("$harness" --version 2>/dev/null || true)
+		# One line only, as overhead.sh: `*" (ReleaseSmall)"` over the whole
+		# capture matches a banner whose last line ends in the badge while
+		# its version line does not, so a garbled or multi-line --version
+		# read as shipped and its wall/tokens row landed beside measured
+		# ReleaseSmall rows. `microagent --version` is one line, so
+		# anything carrying a newline is not that line.
+		case "$mode_line" in
+		*"
+"*)
+			mode_line="$mode_line "
+			;;
+		esac
 		case "$mode_line" in
 		*" (ReleaseSmall)")
 			;;
@@ -239,9 +255,35 @@ for agent in $agents; do
 		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
 			microagent_binary=$(command -v "$harness" 2>/dev/null || true)
 			scan=''
+			scan_failed=0
 			if [ -n "$microagent_binary" ] && [ -x "$microagent_binary" ]; then
-				if objdump -d "$microagent_binary" >"$work_root/.ymm-scan" 2>/dev/null; then scan=$(grep -c '%ymm\|%zmm' "$work_root/.ymm-scan" || true); fi
+				# A text script stand-in (the tests' microagent) is not an
+				# ELF objdump can read; it never claimed a CPU level, so
+				# its failed scan stands alone as before. A real binary
+				# (ELF magic) objdump fails on was never scanned, so an
+				# empty count cannot pass it as baseline.
+				magic=$(head -c 4 "$microagent_binary" 2>/dev/null | od -An -tx1 2>/dev/null || true)
+				case "$magic" in
+				*'7f 45 4c 46'*)
+					is_elf=1
+					;;
+				*)
+					is_elf=0
+					;;
+				esac
+				if objdump -d "$microagent_binary" >"$work_root/.ymm-scan" 2>/dev/null; then
+					scan=$(grep -c '%ymm\|%zmm' "$work_root/.ymm-scan" || true)
+				elif [ "$is_elf" = 1 ]; then
+					scan_failed=1
+				fi
 				rm -f "$work_root/.ymm-scan"
+			fi
+			if [ "$scan_failed" = 1 ]; then
+				printf '%s: %s built %s could not be disassembled, so its YMM/ZMM scan decides nothing; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
+				printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
+				any_failed=1
+				record_row "$agent" null null null null null null null || exit 2
+				continue
 			fi
 			case "$scan" in
 			'' | 0) ;;
