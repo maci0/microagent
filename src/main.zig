@@ -4738,6 +4738,9 @@ fn runTurn(
     // change to the request. No completion or tools ran on that HTTP 400.
     const asked = Io.Timestamp.now(io, model_clock).nanoseconds;
     var retried_context = false;
+    // The context-retry arm below asks the same question of the same bytes;
+    // msgs does not change between this read and that arm within one turn.
+    const has_tool_history = hasToolHistory(msgs.items);
     var billed: chat_mod.ChatResult = .{};
     var result = while (true) {
         const request_prefix = if (request_opts.max_tokens == opts.max_tokens) prefix else try bodyPrefix(arena, request_opts);
@@ -4746,7 +4749,7 @@ fn runTurn(
                 const before = msgs.items.len;
                 const limit = before -| 1;
                 var floor: usize = 0;
-                if (hasToolHistory(msgs.items))
+                if (has_tool_history)
                     try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, limit, limit - limit / 8);
                 if (msgs.items.len != before or request_opts.max_tokens > 1) {
                     if (msgs.items.len != before) context.prompt_tokens = 0 else request_opts.max_tokens = @max(request_opts.max_tokens / 2, 1);
@@ -4968,6 +4971,9 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
     // one buffer hold both.
     var jb = chat_mod.JsonBuf.initCapacity(arena, body_scaffolding_bytes);
     const w = jb.writer();
+    // One `namesCacheControlModel` walk serves the tools marker and the
+    // top-level one below; opts.model does not change inside this call.
+    const ttl = cacheTtl(opts);
     try w.print("{{\"model\":", .{});
     try chat_mod.writeJsonString(w, opts.model);
     // An empty `tools` array is refused by some providers, so a run that
@@ -4981,7 +4987,7 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
         // identical to what it was before either feature existed.
         const builtin_tools = if (opts.disabled_tools.count() == 0) tools_json else try builtinToolsJson(arena, opts.disabled_tools);
         const extra = try extraToolsJson(arena, opts);
-        const tool_cache_json = if (cacheTtl(opts)) |ttl| cacheControlJson(ttl, opts.cache_ttl_omit) else null;
+        const tool_cache_json = if (ttl) |t| cacheControlJson(t, opts.cache_ttl_omit) else null;
         try writeToolsJson(w, builtin_tools, extra, tool_cache_json);
     }
     try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
@@ -5041,9 +5047,9 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
     // Automatic caching of the growing conversation, for a provider that reads
     // a top-level marker (OpenRouter, or a gateway forwarding it to Anthropic's
     // Messages API).
-    if (cacheTtl(opts)) |ttl| if (opts.cache_markers == .both) {
+    if (ttl) |t| if (opts.cache_markers == .both) {
         try w.writeAll(",\"cache_control\":");
-        try w.writeAll(cacheControlJson(ttl, opts.cache_ttl_omit));
+        try w.writeAll(cacheControlJson(t, opts.cache_ttl_omit));
     };
     try w.writeAll(",\"messages\":");
     return jb.items();
@@ -5991,8 +5997,10 @@ fn streamChatOnce(
     var scanned: usize = 0;
     var done = false;
     var unparsable: usize = 0;
-    // Sampled once for the stream: stdout does not change kind mid-turn,
-    // and every chunk flush used to pay an isatty syscall to relearn it.
+    // Whether stdout is a terminal does not change while a turn streams, but
+    // `isTty` is a syscall: asked once here rather than once per read chunk in
+    // `writeOutPrefix` below (and once more by the final flush's `Emit`), and
+    // skipped entirely when an ACP sink takes the bytes instead.
     const stdout_tty = opts.acp_sink == null and (std.Io.File.stdout().isTty(io) catch false);
     while (!done and !result.dropped) {
         // A client that cancelled the prompt must not wait for the whole
