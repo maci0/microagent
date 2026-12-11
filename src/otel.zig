@@ -20,6 +20,8 @@ const max_pending_span_bytes: usize = 512 * 1024;
 const max_points: usize = 64;
 /// Longest attribute value taken from the model or the wire (tool name, model name).
 const max_attr_bytes: usize = 256;
+/// Attributes a `chat` span can carry: five always, four more when the provider sent them.
+const max_chat_attrs: usize = 9;
 /// W3C trace-context limit on `tracestate`.
 const max_tracestate_bytes: usize = 512;
 const traceparent_len: usize = 55;
@@ -227,11 +229,11 @@ fn writeAttr(w: *Io.Writer, key: []const u8, v: Value) Io.Writer.Error!void {
 }
 
 /// The `gen_ai.provider.name` for a base url's host: the provider when the
-/// host is one, else `openai`, the API every endpoint here speaks.
+/// host is one, else the host itself, so a self-hosted server groups as itself.
 fn providerName(host: []const u8) []const u8 {
     const known = [_][2][]const u8{ .{ "openai.com", "openai" }, .{ "deepseek.com", "deepseek" }, .{ "openrouter.ai", "openrouter" }, .{ "opencode.ai", "opencode" } };
     for (known) |k| if (std.ascii.eqlIgnoreCase(host, k[0]) or net.asciiLabelSuffix(host, k[0])) return k[1];
-    return "openai";
+    return host;
 }
 
 const Metric = enum { tokens, duration };
@@ -241,7 +243,7 @@ const Point = struct {
     /// `input` or `output` for tokens, empty for duration.
     token_type: []const u8,
     model: []u8,
-    provider: []const u8,
+    provider: []u8,
     /// An error name, or empty.
     error_type: []const u8,
     counts: [token_bounds.len + 1]u64 = @splat(0),
@@ -294,7 +296,10 @@ pub const Telemetry = struct {
         t.flush() catch {};
         t.client.deinit();
         t.spans.deinit(t.gpa);
-        for (t.points.items) |p| t.gpa.free(p.model);
+        for (t.points.items) |p| {
+            t.gpa.free(p.model);
+            t.gpa.free(p.provider);
+        }
         t.points.deinit(t.gpa);
     }
 
@@ -310,7 +315,7 @@ pub const Telemetry = struct {
         const host = if (uri.host) |h| h.toRaw(&host_buf) catch "" else "";
         const port: u64 = uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else 80;
         const provider = providerName(host);
-        var attr_buf: [9]Attr = undefined;
+        var attr_buf: [max_chat_attrs]Attr = undefined;
         var attrs: std.ArrayList(Attr) = .initBuffer(&attr_buf);
         attrs.appendSliceAssumeCapacity(&.{
             .{ .key = "gen_ai.operation.name", .value = .{ .string = "chat" } },
@@ -422,8 +427,14 @@ pub const Telemetry = struct {
                 t.dropped += 1;
                 return;
             };
-            t.points.append(t.gpa, .{ .metric = metric, .token_type = token_type, .model = owned, .provider = provider, .error_type = error_type }) catch {
+            const owned_provider = t.gpa.dupe(u8, provider) catch {
                 t.gpa.free(owned);
+                t.dropped += 1;
+                return;
+            };
+            t.points.append(t.gpa, .{ .metric = metric, .token_type = token_type, .model = owned, .provider = owned_provider, .error_type = error_type }) catch {
+                t.gpa.free(owned);
+                t.gpa.free(owned_provider);
                 t.dropped += 1;
                 return;
             };
@@ -618,10 +629,10 @@ test "a traceparent is taken only when the W3C spec says it is valid" {
     }) |bad| try std.testing.expect(traceparent(bad) == null);
 }
 
-test "providers are named by host, and any other OpenAI-compatible host as openai" {
+test "providers are named by a known host, and any other host as itself" {
     try std.testing.expectEqualStrings("openrouter", providerName("openrouter.ai"));
     try std.testing.expectEqualStrings("deepseek", providerName("api.deepseek.com"));
     try std.testing.expectEqualStrings("openai", providerName("api.openai.com"));
-    try std.testing.expectEqualStrings("openai", providerName("127.0.0.1"));
-    try std.testing.expectEqualStrings("openai", providerName("notopenrouter.ai"));
+    try std.testing.expectEqualStrings("127.0.0.1", providerName("127.0.0.1"));
+    try std.testing.expectEqualStrings("notopenrouter.ai", providerName("notopenrouter.ai"));
 }
