@@ -2245,6 +2245,63 @@ test "the printable word predicate agrees with the scalar rule at every lane" {
     }
 }
 
+// The tests above vary one lane against an all-'a' word, so every other lane
+// is one known-good byte and no subtraction borrow can arrive from a
+// neighbour. The SWAR terms subtract a whole word at once (`word -% lane_ones
+// * 0x20` and the `-% lane_ones` equality terms), where a lane below the
+// constant borrows from the next lane up; a borrow a neighbouring special
+// sets up or absorbs is the case a one-lane test cannot reach, and it is what
+// the `& ~word` masks and the `| word` term exist to contain. Held here
+// against the scalar rules with two varying lanes at every lane pair (including
+// the top lane, where a borrow out of the word is dropped) and with
+// deterministic pseudo-random words, so a change that lets a borrow set or
+// clear a neighbour's high bit fails here rather than quoting a control as
+// clean or refusing a clean word.
+test "the word predicates agree with the scalar rules when a borrow crosses lanes" {
+    // Every byte that sits on a boundary of either rule, plus the values a
+    // borrow is made of (a lane at zero or one underflows any constant).
+    const interesting = [_]u8{ 0x00, 0x01, 0x02, 0x1f, 0x20, 0x21, 0x22, 0x5c, 0x61, 0x7e, 0x7f, 0x80, 0x81, 0xff };
+    for (0..7) |lane| {
+        const shift: u6 = @intCast(lane * 8);
+        const next: u6 = @intCast((lane + 1) * 8);
+        for (interesting) |lo| {
+            for (interesting) |hi| {
+                var word = lane_ones * 'a';
+                word &= ~(@as(u64, 0xff) << shift);
+                word &= ~(@as(u64, 0xff) << next);
+                word |= @as(u64, lo) << shift;
+                word |= @as(u64, hi) << next;
+                var lit = true;
+                var printable = true;
+                for (0..8) |k| {
+                    const b: u8 = @intCast((word >> @intCast(k * 8)) & 0xff);
+                    lit = lit and json_literal_byte[b];
+                    printable = printable and b >= 0x20 and b < 0x7f;
+                }
+                try std.testing.expectEqual(lit, allLiteral(word));
+                try std.testing.expectEqual(printable, allPrintable(word));
+            }
+        }
+    }
+    // Untried combinations no hand-picked list names: a fixed-seed xorshift
+    // word at a time, each lane still judged by the scalar rule it replaces.
+    var state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for (0..4096) |_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        var lit = true;
+        var printable = true;
+        for (0..8) |k| {
+            const b: u8 = @intCast((state >> @intCast(k * 8)) & 0xff);
+            lit = lit and json_literal_byte[b];
+            printable = printable and b >= 0x20 and b < 0x7f;
+        }
+        try std.testing.expectEqual(lit, allLiteral(state));
+        try std.testing.expectEqual(printable, allPrintable(state));
+    }
+}
+
 test "a string that is not UTF-8 still serializes as valid JSON" {
     const cases = [_]struct { name: []const u8, bytes: []const u8 }{
         .{ .name = "lone lead byte", .bytes = "\xff" },
