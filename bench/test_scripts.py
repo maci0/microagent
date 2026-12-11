@@ -458,6 +458,45 @@ def check_overhead_peak_and_no_clock(directory: Path, env: dict[str, str]) -> No
     (commands / "perl").unlink()
     counter.unlink(missing_ok=True)
 
+    # An awk that fails only the wall conversion prints nothing for it:
+    # the wall column read blank beside measured rows and the run exited
+    # 0, the empty-startup shape above in the last column. The stand-in
+    # delegates every other awk program to the real one, stdin included.
+    executable(commands / "claude", "import sys\nprint('pong')\n")
+    real_awk = shutil.which("awk")
+    expect(real_awk is not None, "awk is required for the wall-conversion stand-in")
+    executable(
+        commands / "awk",
+        "import subprocess,sys\n"
+        "program = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "data = sys.stdin.read()\n"
+        "if 'no-clock' in program:\n"
+        "    sys.exit(3)\n"
+        f"sys.exit(subprocess.run([{real_awk!r}] + sys.argv[1:], input=data, text=True).returncode)\n",
+    )
+    result = run(ROOT / "bench/overhead.sh", "claude", env=dict(env, BENCH_WORK=str(directory / "empty-wall-work")))
+    expect(result.returncode == 1 and "no-clock" in result.stdout, result)
+    (commands / "awk").unlink()
+
+    # A discovery run with no default harness on PATH measured nothing:
+    # every agent skipped, the table held only its header, and the run
+    # exited 0 -- fewer results than cases, passed whole. The stand-in
+    # PATH carries only the tools the skip path reaches (symlinked, so
+    # their real spellings run) and no agent name at all.
+    bare = directory / "bare-bin"
+    bare.mkdir()
+    for tool in ("python3", "dirname", "mktemp", "mkdir", "rm", "awk", "perl"):
+        found = shutil.which(tool)
+        if found is not None:
+            (bare / tool).symlink_to(found)
+        elif tool == "python3":
+            raise AssertionError(f"{tool} is required for the bare-PATH stand-in")
+    bare_env = dict(env, PATH=str(bare), BENCH_WORK=str(directory / "bare-work"))
+    result = run(ROOT / "bench/overhead.sh", env=bare_env)
+    expect(result.returncode == 2 and "no harness was measured" in result.stderr, result)
+    lines = result.stdout.splitlines()
+    expect(len(lines) == 2, result)
+
 
 def check_gauntlet_no_clock(directory: Path, env: dict[str, str]) -> None:
     """A gauntlet row taken with no clock fails the run, it is not a pass.

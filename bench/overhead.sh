@@ -308,6 +308,15 @@ function add1(x,   i, d, c) {
 	}
 	printf "%s.%d", sec, tenth
 }')
+	# An empty or non-numeric conversion is no duration either: an awk that
+	# failed printed nothing, and the blank column beside measured walls
+	# read as a completed row while exiting 0 -- the empty-startup and
+	# empty-peak shapes above. Spell it no-clock, like a backwards pair.
+	case "$wall" in
+	'' | *[!0-9.]*)
+		wall=no-clock
+		;;
+	esac
 	# A backwards pair decides nothing: the rc / pong checks below only
 	# run on a measured row, so without this the row printed `no-clock`
 	# beside measured ones and the run still exited 0.
@@ -353,6 +362,16 @@ done
 # a silent 0. The default list above is discovery over whatever is on PATH,
 # so only a named run is held to it.
 if [ "$named" -gt 0 ] && { [ "$skipped" -ne 0 ] || [ "$measured" -eq 0 ]; }; then
+	exit 2
+fi
+# A discovery run that measured nothing is not a completed bench either:
+# with no default harness on PATH (or none with a known invocation) every
+# agent skipped above, the table held only its header, and the run exited
+# 0 over zero measurements -- fewer results than cases, refused whole
+# rather than passed. A discovery run whose attempts failed already
+# carries `failed`, and keeps that measured-failure exit.
+if [ "$measured" -eq 0 ] && [ "$failed" -eq 0 ]; then
+	printf '%s: no harness was measured, so this run decides nothing\n' "$0" >&2
 	exit 2
 fi
 exit "$failed"
