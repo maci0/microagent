@@ -36,6 +36,7 @@ class _BaseAgent:
         self.logger = logging.getLogger("test-agent")
 
 
+# because: ModuleType has no BaseAgent attribute; this stub installs the class Harbor subclasses
 _base.BaseAgent = _BaseAgent  # type: ignore[attr-defined]
 for _name in ("harbor", "harbor.agents"):
     _mod = types.ModuleType(_name)
@@ -62,6 +63,7 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 landed = path.read_text(encoding="utf-8")
                 expect(landed in texts, "landed text is exactly one writer's text, unspliced")
                 # The glob runs after every writer joined, so it blocks nothing.
+                # because: the glob runs after every writer joined, so it blocks nothing
                 expect(list(Path(tmp).glob(".*.tmp")) == [], "no staging file left behind")  # noqa: ASYNC240
 
         asyncio.run(run())
@@ -78,6 +80,7 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 def slow_fsync(_fd: int) -> None:
                     time.sleep(0.3)
 
+                # because: agent_mod.os is the stdlib os module; patching its fsync is the test subject
                 agent_mod.os.fsync = slow_fsync  # type: ignore[misc]
                 ticks = 0
                 try:
@@ -94,6 +97,7 @@ class WriteAtomicConcurrency(unittest.TestCase):
                     with contextlib.suppress(asyncio.CancelledError):
                         await tick_task
                 finally:
+                    # because: agent_mod.os is the stdlib os module; restoring the patched fsync is the test subject
                     agent_mod.os.fsync = original  # type: ignore[misc]
                 text = (Path(tmp) / "log.txt").read_text(encoding="utf-8")
                 return ticks, text

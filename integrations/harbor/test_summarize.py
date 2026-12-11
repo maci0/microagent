@@ -182,6 +182,7 @@ class Mean(unittest.TestCase):
             (trial / "result.json").write_text(
                 '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}', encoding="utf-8"
             )
+            # because: this test runs only the repository's own summarizer over a synthetic job directory
             result = subprocess.run(  # noqa: S603
                 [sys.executable, str(HERE / "summarize.py"), str(job), "00000000000000000001"],
                 capture_output=True,
@@ -190,6 +191,7 @@ class Mean(unittest.TestCase):
             )
             expect(result.returncode == 0, result.stderr)
             expect("mean reward over 1 scored: 1.000" in result.stdout, result.stdout)
+            # because: this test runs only the repository's own summarizer over a synthetic job directory
             refused = subprocess.run(  # noqa: S603
                 [sys.executable, str(HERE / "summarize.py"), str(job), "000"],
                 capture_output=True,

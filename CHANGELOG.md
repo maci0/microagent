@@ -121,6 +121,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 - `bench/limit.py`'s one `type: ignore` now carries the `# because:` line
   `lint-python` asks for, so the gate reaches the ruff checks behind it
   on this tree instead of stopping at the marker pre-check.
+- The contributor gate now reaches the checks behind its own pre-checks:
+  every `noqa` and `type: ignore` in the Harbor tests carries the
+  `# because:` line `lint-python` requires, `bench/test_scripts.py`'s
+  `check()` delegates its Harbor block to a helper so it stays within the
+  statement limit, the two files `ruff format` would rewrite are formatted,
+  and the stale `src/*.zig:line` citations in `docs/threat-model.md` are
+  rewritten by `make check-refs FIX=1`, so a fresh clone reaches a green
+  `make check` instead of failing one gate step at a time.
 
 - A response that failed after the provider reported usage (an error frame
   after the usage frame) now adds those counts to the stdout usage line and its

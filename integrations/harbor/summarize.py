@@ -303,7 +303,7 @@ def summarize(job: Path, expected: int | None) -> int:
     # `0.062`, `1/2000` as `0.000`) and a mean a hair below zero printed
     # `-0.000`, a negative zero score nobody wrote. Scaled-integer half-up
     # on the magnitude keeps the sign off a rounded-to-zero mean.
-    milli = (abs(mean) * 1000 + Fraction(1, 2))
+    milli = abs(mean) * 1000 + Fraction(1, 2)
     milli = milli.numerator // milli.denominator
     sign = "-" if mean < 0 and milli else ""
     print(f"mean reward over {len(scored)} scored: {sign}{milli // 1000}.{milli % 1000:03d}")
@@ -325,11 +325,7 @@ def main() -> int:
     # refused it while `1` passed the same count.
     asked = sys.argv[2]
     digits = asked.lstrip("0") or "0"
-    expected = (
-        int(digits)
-        if asked.isascii() and asked.isdigit() and len(digits) <= 18 and int(digits) >= 1
-        else None
-    )
+    expected = int(digits) if asked.isascii() and asked.isdigit() and len(digits) <= 18 and int(digits) >= 1 else None
     if expected is None:
         print("summarize.py: the expected trial count must be a positive decimal integer", file=sys.stderr)
         return 2

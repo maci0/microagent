@@ -512,79 +512,7 @@ def check() -> None:
 
         check_instructions(directory, env)
 
-        record = directory / "harbor.json"
-        ceilings = directory / "harbor-env.json"
-        executable(
-            commands / "harbor",
-            "import json,os,pathlib,sys\n"
-            "pathlib.Path(os.environ['RECORD']).write_text(json.dumps(sys.argv[1:]))\n"
-            "pathlib.Path(os.environ['RECORD_ENV']).write_text(json.dumps({\n"
-            "    name: os.environ[name]\n"
-            "    for name in (\n"
-            "        'MICROAGENT_AGENT_TIMEOUT_SEC',\n"
-            "        'MICROAGENT_BUDGET_SECONDS',\n"
-            "        'MICROAGENT_MAX_TURNS',\n"
-            "    )\n"
-            "    if name in os.environ\n"
-            "}))\n"
-            "sys.exit(int(os.environ.get('HARBOR_EXIT', '0')))\n",
-        )
-        executable(
-            commands / "summary-python",
-            "import json,os,sys\n"
-            "if os.environ.get('RECORD_SUMMARY'):\n"
-            "    pathlib = __import__('pathlib')\n"
-            "    pathlib.Path(os.environ['RECORD_SUMMARY']).write_text(json.dumps(sys.argv[2:]))\n"
-            "if sys.argv[1].endswith('summarize.py'): sys.exit(int(os.environ.get('SUMMARY_EXIT', '0')))\n"
-            f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
-        )
-        env.update(
-            HARBOR=str(commands / "harbor"),
-            PYTHON=str(commands / "summary-python"),
-            RECORD=str(record),
-            RECORD_ENV=str(ceilings),
-            RECORD_SUMMARY=str(directory / "summary-argv.json"),
-            PROVIDER="deepseek",
-            MICROAGENT_API_KEY="synthetic-fixture",
-            TASKS="fixture",
-            JOBS_DIR=str(directory / "jobs"),
-        )
-        for url, host in (
-            ("https://proxy.example.test/v1", "proxy.example.test"),
-            ('https://proxy.example.test/v1?x="quoted"', "proxy.example.test"),
-            ("http://[::1]:8123/v1", "::1"),
-        ):
-            result = run(ROOT / "bench/harbor.sh", "deepswe", "opencode", env=env, MICROAGENT_BASE_URL=url)
-            expect(result.returncode == 0, result)
-            argv = json.loads(record.read_text())
-            expect(argv[argv.index("--allow-agent-host") + 1] == host, argv)
-            config = next(value.split("=", 1)[1] for value in argv if value.startswith("opencode_config="))
-            expect(json.loads(config)["provider"]["deepseek"]["options"]["baseURL"] == url, config)
-            # The summary is told how many tasks this run asked for, so it can
-            # refuse a job that holds fewer trial results than that: a sample
-            # that shrank is a finding, not a mean over whatever landed.
-            summary_argv = json.loads((directory / "summary-argv.json").read_text())
-            expect(summary_argv[-1] == "1", summary_argv)
-        for changes, status in (({"HARBOR_EXIT": "7"}, 7), ({"SUMMARY_EXIT": "9"}, 9)):
-            result = run(
-                ROOT / "bench/harbor.sh",
-                "deepswe",
-                "microagent",
-                env=env,
-                MICROAGENT_BASE_URL="https://proxy.example.test/v1",
-                **changes,
-            )
-            expect(result.returncode == status, result)
-        record.unlink()
-        result = run(
-            ROOT / "bench/harbor.sh",
-            "deepswe",
-            "microagent",
-            env=env,
-            MICROAGENT_BASE_URL="https://proxy.example.test:bad/v1",
-        )
-        expect(result.returncode == 2 and not record.exists(), result)
-        expect(not list((directory / "jobs").glob(".harbor-log-*")), "Harbor output logs were left behind")
+        record, ceilings = check_harbor_main(directory, commands, env)
 
         # The three ceilings the microagent arm fixes are defaults, so an
         # operator who exported one of them gets theirs: a value written in
@@ -605,6 +533,83 @@ def check() -> None:
         check_gauntlet_no_clock(directory, env)
         check_gauntlet_incomplete(directory, env)
         check_gauntlet_verify_failed(directory, env)
+
+
+def check_harbor_main(directory: Path, commands: Path, env: dict[str, str]) -> tuple[Path, Path]:
+    record = directory / "harbor.json"
+    ceilings = directory / "harbor-env.json"
+    executable(
+        commands / "harbor",
+        "import json,os,pathlib,sys\n"
+        "pathlib.Path(os.environ['RECORD']).write_text(json.dumps(sys.argv[1:]))\n"
+        "pathlib.Path(os.environ['RECORD_ENV']).write_text(json.dumps({\n"
+        "    name: os.environ[name]\n"
+        "    for name in (\n"
+        "        'MICROAGENT_AGENT_TIMEOUT_SEC',\n"
+        "        'MICROAGENT_BUDGET_SECONDS',\n"
+        "        'MICROAGENT_MAX_TURNS',\n"
+        "    )\n"
+        "    if name in os.environ\n"
+        "}))\n"
+        "sys.exit(int(os.environ.get('HARBOR_EXIT', '0')))\n",
+    )
+    executable(
+        commands / "summary-python",
+        "import json,os,sys\n"
+        "if os.environ.get('RECORD_SUMMARY'):\n"
+        "    pathlib = __import__('pathlib')\n"
+        "    pathlib.Path(os.environ['RECORD_SUMMARY']).write_text(json.dumps(sys.argv[2:]))\n"
+        "if sys.argv[1].endswith('summarize.py'): sys.exit(int(os.environ.get('SUMMARY_EXIT', '0')))\n"
+        f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
+    )
+    env.update(
+        HARBOR=str(commands / "harbor"),
+        PYTHON=str(commands / "summary-python"),
+        RECORD=str(record),
+        RECORD_ENV=str(ceilings),
+        RECORD_SUMMARY=str(directory / "summary-argv.json"),
+        PROVIDER="deepseek",
+        MICROAGENT_API_KEY="synthetic-fixture",
+        TASKS="fixture",
+        JOBS_DIR=str(directory / "jobs"),
+    )
+    for url, host in (
+        ("https://proxy.example.test/v1", "proxy.example.test"),
+        ('https://proxy.example.test/v1?x="quoted"', "proxy.example.test"),
+        ("http://[::1]:8123/v1", "::1"),
+    ):
+        result = run(ROOT / "bench/harbor.sh", "deepswe", "opencode", env=env, MICROAGENT_BASE_URL=url)
+        expect(result.returncode == 0, result)
+        argv = json.loads(record.read_text())
+        expect(argv[argv.index("--allow-agent-host") + 1] == host, argv)
+        config = next(value.split("=", 1)[1] for value in argv if value.startswith("opencode_config="))
+        expect(json.loads(config)["provider"]["deepseek"]["options"]["baseURL"] == url, config)
+        # The summary is told how many tasks this run asked for, so it can
+        # refuse a job that holds fewer trial results than that: a sample
+        # that shrank is a finding, not a mean over whatever landed.
+        summary_argv = json.loads((directory / "summary-argv.json").read_text())
+        expect(summary_argv[-1] == "1", summary_argv)
+    for changes, status in (({"HARBOR_EXIT": "7"}, 7), ({"SUMMARY_EXIT": "9"}, 9)):
+        result = run(
+            ROOT / "bench/harbor.sh",
+            "deepswe",
+            "microagent",
+            env=env,
+            MICROAGENT_BASE_URL="https://proxy.example.test/v1",
+            **changes,
+        )
+        expect(result.returncode == status, result)
+    record.unlink()
+    result = run(
+        ROOT / "bench/harbor.sh",
+        "deepswe",
+        "microagent",
+        env=env,
+        MICROAGENT_BASE_URL="https://proxy.example.test:bad/v1",
+    )
+    expect(result.returncode == 2 and not record.exists(), result)
+    expect(not list((directory / "jobs").glob(".harbor-log-*")), "Harbor output logs were left behind")
+    return record, ceilings
 
 
 def check_harbor_ceilings(root: Path, env: dict[str, str], record: Path, ceilings: Path) -> None:

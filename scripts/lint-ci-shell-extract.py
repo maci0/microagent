@@ -160,10 +160,7 @@ def _ordinary_run_end(value: str, index: int, value_len: int) -> int:
     nxt = SPECIALS.search(value, index)
     plain_end = value_len if nxt is None else nxt.start()
     while (
-        plain_end < value_len
-        and value[plain_end] == "#"
-        and plain_end > 0
-        and value[plain_end - 1] not in " \t\n;|&()"
+        plain_end < value_len and value[plain_end] == "#" and plain_end > 0 and value[plain_end - 1] not in " \t\n;|&()"
     ):
         nxt = SPECIALS.search(value, plain_end + 1)
         plain_end = value_len if nxt is None else nxt.start()
@@ -183,9 +180,7 @@ def _run_step(
     if plain_end >= value_len:
         return value_len, in_single, in_double
     if plain_end == index:
-        index, in_single, in_double, _ = _step_tail(
-            value, index, value_len, in_single=in_single, in_double=in_double
-        )
+        index, in_single, in_double, _ = _step_tail(value, index, value_len, in_single=in_single, in_double=in_double)
         return index, in_single, in_double
     return plain_end, in_single, in_double
 
@@ -267,9 +262,7 @@ def substitute_expressions(value: str) -> str:
         # only change at a newline, which is among the specials, so quote
         # state carries across the jump unchanged and no heredoc body is
         # entered by crossing one.
-        index, in_single, in_double = _run_step(
-            value, index, value_len, in_single=in_single, in_double=in_double
-        )
+        index, in_single, in_double = _run_step(value, index, value_len, in_single=in_single, in_double=in_double)
     if start < value_len:
         out.append(value[start:])
     return "".join(out)
