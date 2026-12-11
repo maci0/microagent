@@ -137,6 +137,14 @@ def check_deadline(directory: Path, temp: str, leader: Path) -> None:
                 expect(time.monotonic() - started < 5, "the 1-second deadline was not enforced promptly")
             elif mode == "ignore":
                 expect(time.monotonic() - started < 8, "the flush grace after the deadline ran unbounded")
+            else:
+                # "normal" exits at once, before any deadline: the same
+                # promptness bound as "term", because a runner that
+                # returned the right status seconds late would pass
+                # every code here while inflating every benchmark wall
+                # time it bounds. The invoke timeout (9s) is only the
+                # hang backstop, not this.
+                expect(time.monotonic() - started < 5, "a command that exited at once was not returned promptly")
             expect(marker.exists(), result.stderr)
             expect(result.returncode == expected, result.stderr)
             # The descendant holds stdout open while paused. communicate

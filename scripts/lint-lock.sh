@@ -137,6 +137,17 @@ lock_scan="$(printf '%s\n' "$lock_text" | awk -v pins="$pins" -v manifest="$mani
     /^[A-Za-z0-9_.-]+(\[[^]]+\])?==[A-Za-z0-9_.!+-]/ {
       finish()
       name = $1; sub(/==.*/, "", name); hashes = 0; malformed = 0
+      # A second entry under the name-plus-extras spelling the lock
+      # already carries is a line no generated lock holds: uv writes one entry per
+      # package, and a duplicate -- the same version twice, or a second
+      # version beside it -- either installs twice under one name or makes
+      # the install unsatisfiable, while every other question here still
+      # answered it: the pin was found, its hash was valid, and
+      # reachability read the shared name as seen. Refused as unread
+      # rather than absorbed into either list, whose messages name a
+      # package the duplicate may not spell.
+      if (name in entry_seen) print "unread=" $1
+      entry_seen[name] = 1
       cur = norm(name); names[cur] = 1; seq[++nseq] = cur; multi = 0
       if (split($1, actual, "==") == 2) {
         an = norm(actual[1])
@@ -167,11 +178,15 @@ lock_scan="$(printf '%s\n' "$lock_text" | awk -v pins="$pins" -v manifest="$mani
       if ($0 ~ /^[[:space:]]*# via[[:space:]]+/) { multi = 0; for (i = 2; i <= NF; i++) if ($i != "-r") parents[cur] = parents[cur] " " norm($i); next }
       if ($0 ~ /^[[:space:]]*#   [^ ]/) { if (multi) for (i = 1; i <= NF; i++) parents[cur] = parents[cur] " " norm($i); next }
     }
-    /^[ \t]+[^ \t#]/ && $0 !~ /--hash=/ {
+    /^[ \t]+[^ \t#]/ && $0 !~ /^[ \t]+--hash=/ {
       # An indented line that is neither a comment nor a `--hash=` field is
       # read by uv as a requirement of its own and by this gate as nothing:
       # the unread rule below only fires at column one, so a stray token
       # indented under an entry passed every question while uv installs it.
+      # The exemption is a `--hash=` field first on the line, not the token
+      # anywhere: a stray requirement carrying a hash token later on the
+      # line was exempted whole and passed, while uv reads it as a
+      # requirement of its own and installs it.
       print "unread=" $1
     }
     /^[^ \t#]/ {

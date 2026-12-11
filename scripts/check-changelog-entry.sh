@@ -87,6 +87,14 @@ fi
 # describes no change, so fences are tracked (any run of 3+ backticks or
 # tildes opens one, and only a run of the same character alone, at least as
 # long, closes it) and their lines are never read as a heading or an entry.
+# A changelog that is not there decides nothing, and the awk below
+# failing on it was the whole refusal: a gate that cannot read the file
+# it judges says so in its own name, not as a bare tool error.
+if [ ! -r CHANGELOG.md ]; then
+	echo "check-changelog-entry: CHANGELOG.md is missing or unreadable, so whether an [Unreleased] entry exists cannot be read" >&2
+	exit 1
+fi
+
 entry="$(awk '
 	# The line past a fence indent of at most three spaces, the same indent
 	# lint-md.sh reads a fence at. A fence indented one to three spaces is a
@@ -129,7 +137,13 @@ entry="$(awk '
 	}
 	index($0, "## [Unreleased]") == 1 { inside = 1; next }
 	/^## / { inside = 0 }
-	inside && /^- / { print "entry"; exit }
+	# A bullet is a list marker at the head of the line once up to three
+	# spaces of indent are taken off -- the indent a fence is read at
+	# above, and the one CommonMark allows a list to carry. Reading only
+	# a column-one "- " refused a tree carrying an entry spelled [*] or
+	# indented, which is a failing verdict on a tree that did the work:
+	# the gate stops crediting an entry nobody wrote anew.
+	inside && /^ {0,3}[-*][ \t]/ { print "entry"; exit }
 ' CHANGELOG.md)"
 
 if [ -n "$entry" ]; then
