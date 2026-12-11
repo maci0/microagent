@@ -1,7 +1,18 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    // Default to each architecture's baseline CPU unless the caller names one
+    // with `-Dcpu=`. Release assets are built with only `-Dtarget=` (see the
+    // Makefile), which resolves to that baseline, so the shipped level is the
+    // baseline on every arch. The empty default target instead resolves a
+    // bare host build to the build machine's native CPU:
+    // the binary then carries AVX/AVX-512 and faults on any simpler CPU,
+    // while passing every test run on the machine that built it. Naming the
+    // baseline here makes the README's plain `zig build -Doptimize=ReleaseSmall`
+    // and the Makefile's host build the level that ships, and leaves an
+    // explicit `-Dcpu=<model>` (including `native` for a local experiment) as
+    // the only way off it.
+    const target = b.standardTargetOptions(.{ .default_target = .{ .cpu_model = .baseline } });
     const optimize = b.standardOptimizeOption(.{});
     // A bare `zig build` is the README's first command, so it cannot leave the
     // compiler question to the Makefile: `make install` and `release-assets`

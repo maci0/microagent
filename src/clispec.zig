@@ -333,6 +333,83 @@ test "concurrent status lines each carry the call that wrote them" {
     try std.testing.expect(std.mem.indexOf(u8, status_line, "/tmp/one") == null);
 }
 
+// `setupJson` and `updateStatusJson` each keep their arguments in a
+// call-scoped body (`Body`), because a field of a function-scoped struct is
+// one slot every caller shares and two calls writing at once would each
+// print the other's arguments. The test above runs one call of each kind at
+// once, which catches that only if the two bodies read different fields;
+// two calls of the same function at once read the same fields, so a shared
+// slot would land one call's line in the other's output whole. This runs
+// both kinds twice, and compares every threaded line byte for byte with the
+// same call made inline on this thread, so a threaded result that differs
+// from the one-thread result -- each call printing the other's path, say --
+// fails however the sharing happens.
+test "concurrent status lines equal the inline lines, call for call" {
+    const io = std.testing.io;
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const one_status = UpdateStatus{
+        .tag = "v9",
+        .page = "https://example.test/v9",
+        .running = "v1",
+        .relation = "behind",
+        .current = false,
+        .changed = true,
+        .path = "/bin/microagent",
+    };
+    const two_status = UpdateStatus{
+        .tag = "v10",
+        .page = "https://example.test/v10",
+        .running = "v2",
+        .relation = "older",
+        .current = true,
+        .changed = false,
+        .path = null,
+    };
+    // The one-thread bytes each concurrent call has to match, made inline
+    // before any task is spawned.
+    const inline_setup_one = try setupJson(arena, true, "/tmp/one", false);
+    const inline_setup_two = try setupJson(arena, false, "/tmp/two", false);
+    const inline_status_one = try updateStatusJson(arena, one_status, false);
+    const inline_status_two = try updateStatusJson(arena, two_status, false);
+    var setup_out_one: ?[]u8 = null;
+    var setup_out_two: ?[]u8 = null;
+    var status_out_one: ?[]u8 = null;
+    var status_out_two: ?[]u8 = null;
+    var gate: std.Io.Event = .unset;
+    const Calls = struct {
+        fn setup(io_: std.Io, gate_: *std.Io.Event, allocator: std.mem.Allocator, changed: bool, path: []const u8, out: *?[]u8) void {
+            gate_.wait(io_) catch return;
+            out.* = setupJson(allocator, changed, path, false) catch null;
+        }
+        fn status(io_: std.Io, gate_: *std.Io.Event, allocator: std.mem.Allocator, held: UpdateStatus, out: *?[]u8) void {
+            gate_.wait(io_) catch return;
+            out.* = updateStatusJson(allocator, held, false) catch null;
+        }
+    };
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    try tasks.concurrent(io, Calls.setup, .{ io, &gate, arena, true, "/tmp/one", &setup_out_one });
+    try tasks.concurrent(io, Calls.setup, .{ io, &gate, arena, false, "/tmp/two", &setup_out_two });
+    try tasks.concurrent(io, Calls.status, .{ io, &gate, arena, one_status, &status_out_one });
+    try tasks.concurrent(io, Calls.status, .{ io, &gate, arena, two_status, &status_out_two });
+    gate.set(io);
+    try tasks.await(io);
+    const setup_one = setup_out_one orelse return error.TestUnexpectedResult;
+    const setup_two = setup_out_two orelse return error.TestUnexpectedResult;
+    const status_one = status_out_one orelse return error.TestUnexpectedResult;
+    const status_two = status_out_two orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualSlices(u8, inline_setup_one, setup_one);
+    try std.testing.expectEqualSlices(u8, inline_setup_two, setup_two);
+    try std.testing.expectEqualSlices(u8, inline_status_one, status_one);
+    try std.testing.expectEqualSlices(u8, inline_status_two, status_two);
+    // Not two copies of one call's line: the four inline references differ,
+    // so the equalities above cannot pass on a single shared result.
+    try std.testing.expect(!std.mem.eql(u8, inline_setup_one, inline_setup_two));
+    try std.testing.expect(!std.mem.eql(u8, inline_status_one, inline_status_two));
+}
+
 // `matchesAny` decides `error.NoMatch` before `schemaJson` writes a byte, so
 // a wrong answer is a document for a command that does not exist or a refusal
 // of one that does. The prefix form needs the space after the filter: "up"
