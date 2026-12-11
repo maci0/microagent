@@ -37,6 +37,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   import-graph test now also refuses a module missing from the test
   collection block in `src/main.zig`, whose tests a filtered run would
   otherwise never collect.
+- `make install` now builds `ReleaseSmall`, the shipped mode, instead of
+  inheriting `OPT`, for the same reason, and `make check-hardening` now
+  refuses a dynamically linked Linux asset, whose partial RELRO would
+  otherwise pass as the full RELRO the fully static assets carry.
 
 ## [0.41.0] - 2026-12-09
 

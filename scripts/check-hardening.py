@@ -25,6 +25,7 @@ from pathlib import Path
 PT_GNU_STACK = 0x6474E551
 PT_GNU_RELRO = 0x6474E552
 PF_X = 0x1
+PT_DYNAMIC = 2
 
 
 class RefusedError(Exception):
@@ -76,6 +77,8 @@ def check(path: Path) -> None:
     headers = program_headers(path)
     types = {p_type for p_type, _flags in headers}
     stack_flags = {flags for p_type, flags in headers if p_type == PT_GNU_STACK}
+    if PT_DYNAMIC in types:
+        raise RefusedError("is dynamically linked, so GNU_RELRO alone is not full RELRO without DT_BIND_NOW")
     if PT_GNU_RELRO not in types:
         raise RefusedError("has no GNU_RELRO segment, so its GOT is not read-only after relocation")
     if not stack_flags:

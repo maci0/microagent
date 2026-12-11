@@ -995,7 +995,11 @@ DESTDIR ?=
 # PATH, so a contributor installing on a newer zig ships bytes no release ever
 # published and no checksum describes. `check` reached this only as one step
 # among the gate's, and a contributor reading the README runs `make install`
-# on its own.
+# on its own. Pin ReleaseSmall, the shipped mode, whatever OPT names (the
+# same pin `musl` and `bench` carry): an ambient `OPT=Debug` left an
+# unstripped debug binary, or `OPT=ReleaseFast` an unshipped mode's binary,
+# where the released one is expected, with no sign on the installed file.
+install: override OPT := ReleaseSmall
 install: zig-release-version build
 	install -d -m 755 $(DESTDIR)$(BINDIR)
 	if test -z "$(DESTDIR)" && test -f "$(DESTDIR)$(BINDIR)/microagent"; then cp -f "$(DESTDIR)$(BINDIR)/microagent" "$(DESTDIR)$(BINDIR)/microagent.prev" || exit 1; fi

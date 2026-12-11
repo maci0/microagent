@@ -606,17 +606,19 @@ def check_hardening(directory: Path) -> None:
     platform. Without a check here the reader could pass every asset it was
     handed -- or be bypassed by a make edit -- and a dropped GNU_RELRO would
     ship quietly. A stand-in ELF names each refusal: no RELRO, no stack
-    segment, an executable stack, and a truncated table.
+    segment, an executable stack, a dynamic link, and a truncated table.
     """
     fixture = directory / "hardening"
     fixture.mkdir()
     relro = 0x6474E552
     stack = 0x6474E551
+    dynamic = 2
     cases = (
         ("sound", [(relro, 4), (stack, 6)], 0),
         ("no-relro", [(stack, 6)], 1),
         ("no-stack", [(relro, 4)], 1),
         ("exec-stack", [(relro, 4), (stack, 7)], 1),
+        ("dynamic", [(relro, 4), (stack, 6), (dynamic, 4)], 1),
     )
     for name, phdrs, want in cases:
         asset = fixture / f"{name}.elf"
