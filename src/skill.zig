@@ -123,6 +123,14 @@ pub const Skills = struct {
             "says when each applies.\n");
         const note = try arena.print("- and {d} more not listed\n", .{self.items.len});
         const note_len = note.len;
+        // Eligible-skill count from the current cut on, carried as the loop
+        // invariant: decrementing it once per named skill gives the same
+        // remainder `remainingEligible(self.items, idx)` counted from the
+        // cut, without a scan of the tail on the one skill the cap falls on.
+        var eligible_remaining: usize = 0;
+        for (self.items) |skill| {
+            if (skill.name.len != 0) eligible_remaining += 1;
+        }
         // The greatest width the note can spell, against the count it will
         // actually carry: the count is at most `items.len`, whose spelling
         // is the note's own, so measuring the note printed with that count
@@ -130,7 +138,7 @@ pub const Skills = struct {
         // known. The carried count is the eligible skills from the cut on,
         // never more than `items.len`, so the measured width covers it.
         var listed_any = false;
-        for (self.items, 0..) |skill, idx| {
+        for (self.items) |skill| {
             // A skill with no name has no listing line and no `skill` call
             // that reaches it: the line would read `- : <description>`, a
             // skill with no handle the model could name, and `find` answers
@@ -158,7 +166,7 @@ pub const Skills = struct {
                 // so this is the cut, with no escape paid for it. The note
                 // reserving its own width here keeps the block inside the
                 // cap when the note is appended below.
-                if (listed_any) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{remainingEligible(self.items, idx)}));
+                if (listed_any) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{eligible_remaining}));
                 break;
             }
             // Discovery already cut the description to what the listing can
@@ -181,10 +189,11 @@ pub const Skills = struct {
             }
             const shown = if (printable) head else chat.safeText(arena, skill.description, max_skill_description_bytes);
             if (buf.items.len + 2 + skill.name.len + 2 + shown.len + 1 + note_len > max_prompt_bytes) {
-                if (listed_any) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{remainingEligible(self.items, idx)}));
+                if (listed_any) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{eligible_remaining}));
                 break;
             }
             listed_any = true;
+            eligible_remaining -= 1;
             try buf.appendSlice(arena, "- ");
             try buf.appendSlice(arena, skill.name);
             try buf.appendSlice(arena, ": ");
@@ -194,20 +203,6 @@ pub const Skills = struct {
         return buf.items;
     }
 };
-
-/// The eligible skills (named ones: a nameless skill has no listing line a
-/// remainder could be counting toward) from `from` on, which is the number
-/// the overflow note carries when the cut falls at `from`. Counting every
-/// item from the cut on charged the note with nameless skills the listing
-/// never offered and would never offer, so a run told it had dropped more
-/// skills than it had installed under names it could call.
-fn remainingEligible(items: []const Skill, from: usize) usize {
-    var count: usize = 0;
-    for (items[from..]) |skill| {
-        if (skill.name.len != 0) count += 1;
-    }
-    return count;
-}
 
 /// One directory skills are read from, and whether anything named it. A root
 /// the operator named is one they believe is there, so a directory that is

@@ -990,8 +990,13 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
         // a padded id no provider answers to, and `[" "]` a run whose first
         // entry was one space.
         const ids = arena.dupe([]const u8, raw_ids) catch return config.note(.{ .key = key, .kind = .bad_value });
-        for (ids) |*id| id.* = std.mem.trim(u8, id.*, " \t\r\n");
-        for (ids) |id| if (id.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
+        // Trim and the empty test in one pass: the trimmed spelling is the
+        // stored one, and an empty-after-trim id refuses the value either
+        // way, so no caller sees a partially trimmed list on refusal.
+        for (ids) |*id| {
+            id.* = std.mem.trim(u8, id.*, " \t\r\n");
+            if (id.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
+        }
         // One probe per id rather than a scan of every earlier id: a long
         // `models` list made the duplicate check quadratic. A failed probe
         // refuses the value, as the bad-value return above refuses any id
@@ -1040,8 +1045,10 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
             return config.note(.{ .key = key, .kind = .bad_value });
         if (quoted_empty) return config.note(.{ .key = key, .kind = .bad_value });
         const names = arena.dupe([]const u8, raw_names) catch return config.note(.{ .key = key, .kind = .bad_value });
-        for (names) |*name| name.* = std.mem.trim(u8, name.*, " \t\r\n");
-        for (names) |name| if (name.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
+        for (names) |*name| {
+            name.* = std.mem.trim(u8, name.*, " \t\r\n");
+            if (name.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
+        }
         config.provider_order = names;
         return;
     }
@@ -1644,12 +1651,14 @@ fn providerHeaders(arena: std.mem.Allocator, raw: []const u8) ?[]const [2][]cons
         // the probe there is an exact compare against it rather than a
         // second case-insensitive pass over the original name.
         for (reserved_provider_headers) |name| if (std.mem.eql(u8, lowered, name)) return null;
-    }
-    for (pairs) |pair| {
         // A C0 control other than tab, DEL, and the C1 range: UTF-8 spells
         // U+0080..U+009F as `C2 80..9F`, above every byte test here, and a
         // terminal acts on U+009B (CSI) exactly as on ESC. A value carrying
-        // one reaches no wire safely, so the table is refused whole.
+        // one reaches no wire safely, so the table is refused whole. Asking
+        // it in this pass rather than a second one over `pairs` refuses the
+        // same table: both tests are a pure `null` on the same pair, no
+        // output reaches the caller until both have passed, and the two
+        // loops' order of refusal between pairs is unobservable.
         var at: usize = 0;
         while (at < pair[1].len) {
             const c = pair[1][at];
