@@ -24,6 +24,7 @@
 //! the same way `config.zig` reads its config.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 const chat = @import("chat.zig");
@@ -534,6 +535,54 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
 /// The head of one `SKILL.md`: up to `skill_head_bytes` of it, which is all
 /// the listing reads and all it keeps. A read that fails is named and the
 /// skill is left out, the way a whole-file read that failed used to be.
+fn openNoBlock(io: Io, dir: std.Io.Dir, rel: []const u8) Io.File.OpenError!Io.File {
+    // A stat-then-open pair leaves a window in which the entry can be
+    // swapped to a FIFO, whose blocking open waits for a writer the run
+    // never is: a hang no deadline on this `Io` can cancel. O_NONBLOCK
+    // answers at once for a pipe and is a no-op on a regular file; the
+    // handle goes back to blocking before any read, and the fstat the
+    // callers already do is what then names the pipe NotFile.
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return dir.openFile(io, rel, .{});
+    }
+    var flags: std.posix.O = switch (builtin.target.os.tag) {
+        .linux => .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOCTTY = true },
+        else => .{ .ACCMODE = .RDONLY, .CLOEXEC = true, .NOCTTY = true },
+    };
+    if (@hasField(std.posix.O, "NONBLOCK")) flags.NONBLOCK = true;
+    const fd = std.posix.openat(dir.handle, rel, flags, 0) catch |err| return switch (err) {
+        error.AccessDenied => error.AccessDenied,
+        error.FileNotFound => error.FileNotFound,
+        error.IsDir => error.IsDir,
+        error.NotDir => error.NotDir,
+        error.PermissionDenied => error.PermissionDenied,
+        error.SymLinkLoop => error.SymLinkLoop,
+        error.SystemResources => error.SystemResources,
+        error.ProcessFdQuotaExceeded => error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded => error.SystemFdQuotaExceeded,
+        error.BadPathName => error.BadPathName,
+        error.NameTooLong => error.NameTooLong,
+        else => error.Unexpected,
+    };
+    errdefer if (builtin.target.os.tag == .linux) {
+        _ = std.posix.system.close(fd);
+    } else {
+        _ = std.c.close(fd);
+    };
+    if (@hasField(std.posix.O, "NONBLOCK")) {
+        const cur = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(u32, 0));
+        if (std.posix.errno(cur) != .SUCCESS) return error.Unexpected;
+        var fl: std.posix.O = undefined;
+        @memcpy(std.mem.asBytes(&fl), std.mem.asBytes(&cur)[0..@sizeOf(std.posix.O)]);
+        fl.NONBLOCK = false;
+        var cleared: usize = 0;
+        @memcpy(std.mem.asBytes(&cleared)[0..@sizeOf(std.posix.O)], std.mem.asBytes(&fl));
+        const set = std.posix.system.fcntl(fd, std.posix.F.SETFL, cleared);
+        if (std.posix.errno(set) != .SUCCESS) return error.Unexpected;
+    }
+    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+}
+
 fn readHead(
     io: Io,
     arena: std.mem.Allocator,
@@ -542,13 +591,24 @@ fn readHead(
     dir_name: []const u8,
     size: u64,
 ) ?[]const u8 {
-    var file = dir.openFile(io, rel, .{}) catch |err| {
+    var file = openNoBlock(io, dir, rel) catch |err| {
         if (err != error.FileNotFound)
             net.note(io, arena, "microagent: skill {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, dir_name), @errorName(err) });
         return null;
     };
     defer file.close(io);
-    const head = arena.alloc(u8, @intCast(@min(size, skill_head_bytes))) catch |err| {
+    // The open above cannot block on a pipe, but a pipe it did open is
+    // still not a file to read a head from: name it the way the stat
+    // that preceded the open would have.
+    const opened = file.stat(io) catch |err| {
+        net.note(io, arena, "microagent: skill {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, dir_name), @errorName(err) });
+        return null;
+    };
+    if (opened.kind != .file) {
+        net.note(io, arena, "microagent: skill {s} is skipped: SKILL.md is not a regular file\n", .{chat.safeTextAll(arena, dir_name)});
+        return null;
+    }
+    const head = arena.alloc(u8, @intCast(@min(@min(size, opened.size), skill_head_bytes))) catch |err| {
         net.note(io, arena, "microagent: skill {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, dir_name), @errorName(err) });
         return null;
     };
@@ -729,12 +789,13 @@ fn load(io: Io, arena: std.mem.Allocator, skill: *const Skill) ![]const u8 {
     // the second name pointed at -- a directory's error, or a file past
     // the cap discovery refused -- instead of the NotFile or StreamTooLong
     // this one names. The first stat also refuses a pipe without opening
-    // it; a FIFO swapped in after it is the one window left, and it blocks
-    // the open exactly as the stat-then-read pair did before.
+    // it; a FIFO swapped in after it would block a plain open until a
+    // writer arrived, which `openNoBlock` answers at once so the fstat
+    // below names it NotFile instead.
     const named = std.Io.Dir.cwd().statFile(io, skill.path, .{}) catch |err|
         return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
     if (named.kind != .file) return arena.print("error: cannot read skill {s}: NotFile", .{skill.name});
-    var file = std.Io.Dir.cwd().openFile(io, skill.path, .{}) catch |err|
+    var file = openNoBlock(io, std.Io.Dir.cwd(), skill.path) catch |err|
         return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
     defer file.close(io);
     const stat = file.stat(io) catch |err|

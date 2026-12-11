@@ -84,33 +84,33 @@ class Provider(BaseHTTPRequestHandler):
         """Put every switch back to the ordinary response, so a check starts
         from the one shape every case falls back to.
         """
-        cls.empty = False
-        cls.trailing_newline = True
-        cls.bad_call = False
-        cls.hang = False
-        cls.hang_body = False
-        cls.billed_error = False
-        cls.invalid_usage = False
-        cls.failure_usage = ""
-        cls.response_bytes = 0
-        cls.response_calls = False
-        cls.reasoning_content = None
-        cls.tool_call_args = ""
-        cls.refuse_cache = ""
-        cls.context_rejections = 0
-        cls.rate_limited = 0
-        cls.retry_after = "3"
-        cls.server_errors = 0
         with cls.lock:
+            cls.empty = False
+            cls.trailing_newline = True
+            cls.bad_call = False
+            cls.hang = False
+            cls.hang_body = False
+            cls.billed_error = False
+            cls.invalid_usage = False
+            cls.failure_usage = ""
+            cls.response_bytes = 0
+            cls.response_calls = False
+            cls.reasoning_content = None
+            cls.tool_call_args = ""
+            cls.refuse_cache = ""
+            cls.context_rejections = 0
+            cls.rate_limited = 0
+            cls.retry_after = "3"
+            cls.server_errors = 0
             cls.get_headers = []
-        cls.models_body = None
+            cls.models_body = None
 
     def do_GET(self) -> None:
         expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
         with Provider.lock:
             Provider.paths.append(self.path)
             Provider.get_headers.append({k.lower(): v for k, v in self.headers.items()})
-        body = Provider.models_body
+            body = Provider.models_body
         if body is None or not self.path.endswith("/models"):
             self.send_response(404)
             self.send_header("content-length", "0")
@@ -132,17 +132,23 @@ class Provider(BaseHTTPRequestHandler):
         time, so a handler thread arriving later cannot change which request
         this decision was about.
         """
+        # Snapshot the switches under the lock, so the count compared below
+        # is the one in force for this request even if the next case has
+        # changed them by the time the comparison runs.
+        with Provider.lock:
+            mode = Provider.refuse_cache
+            context_rejections = Provider.context_rejections
+            rate_limited, server_errors = Provider.rate_limited, Provider.server_errors
         # Only the mode in force is asked about: dumping the whole body to
         # test "any" on every request would serialize the largest payload
         # the client sends (the full conversation) once per turn, where no
         # refusal is on.
-        mode = Provider.refuse_cache
         refused = "cache_control" in json.dumps(body) if mode == "any" else mode == "top" and "cache_control" in body
-        if refused or count <= Provider.context_rejections:
+        if refused or count <= context_rejections:
             return 400
-        if count <= Provider.rate_limited:
+        if count <= rate_limited:
             return 429
-        if count <= Provider.rate_limited + Provider.server_errors:
+        if count <= rate_limited + server_errors:
             return 503
         return 0
 
@@ -155,8 +161,10 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header("content-type", "text/event-stream")
         self.end_headers()
         cap = 16 * 1024 * 1024
+        with Provider.lock:
+            response_bytes, response_calls = Provider.response_bytes, Provider.response_calls
         try:
-            if Provider.response_bytes > cap:
+            if response_bytes > cap:
                 call = {
                     "index": 0,
                     "id": "pending",
@@ -167,13 +175,13 @@ class Provider(BaseHTTPRequestHandler):
                 )
             delta = (
                 {"tool_calls": [{"index": 64, "function": {"arguments": "x" * 65536}}]}
-                if Provider.response_calls
+                if response_calls
                 else {"content": "x" * 65536}
             )
             chunk = ("data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\n").encode()
-            for _ in range(Provider.response_bytes // 65536):
+            for _ in range(response_bytes // 65536):
                 self.wfile.write(chunk)
-            if Provider.response_bytes > cap:
+            if response_bytes > cap:
                 self.rfile.read(1)  # No terminator: the byte ceiling must close the stream.
             else:
                 self.wfile.write(b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
@@ -187,7 +195,9 @@ class Provider(BaseHTTPRequestHandler):
         Its own method because the switch it reads is one more thing `do_POST`
         decides, and that method is already at the limit this project lints to.
         """
-        call = {"index": 0, "id": "call", "function": {"name": "bash", "arguments": Provider.tool_call_args}}
+        with Provider.lock:
+            args = Provider.tool_call_args
+        call = {"index": 0, "id": "call", "function": {"name": "bash", "arguments": args}}
         return {"delta": {"content": "working", "tool_calls": [call]}, "finish_reason": "tool_calls"}
 
     def record(self, raw: bytes) -> tuple[dict[str, Any], int]:
@@ -211,17 +221,21 @@ class Provider(BaseHTTPRequestHandler):
         expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
         raw = self.rfile.read(int(self.headers["content-length"]))
         parsed, count = self.record(raw)
-        if Provider.response_bytes:
+        with Provider.lock:
+            response_bytes = Provider.response_bytes
+            retry_after = Provider.retry_after
+            context_rejections = Provider.context_rejections
+        if response_bytes:
             self.bulk_response()
             return
         status = Provider.refusal_status(parsed, count)
         if status:
             self.send_response(status)
-            if status == 429 and Provider.retry_after:
-                self.send_header("retry-after", Provider.retry_after)
+            if status == 429 and retry_after:
+                self.send_header("retry-after", retry_after)
             body = (
                 b'{"error":{"code":"context_length_exceeded"}}'
-                if status == 400 and count <= Provider.context_rejections
+                if status == 400 and count <= context_rejections
                 else b""
             )
             self.send_header("content-length", str(len(body)))
@@ -235,8 +249,17 @@ class Provider(BaseHTTPRequestHandler):
         `do_POST` so `respond_recorded` can answer a counted request without
         recording it a second time.
         """
-        if Provider.hang:
-            if Provider.hang_body:
+        with Provider.lock:
+            hang, hang_body = Provider.hang, Provider.hang_body
+            tool_call_args, reasoning_content = Provider.tool_call_args, Provider.reasoning_content
+            empty, trailing_newline = Provider.empty, Provider.trailing_newline
+            billed_error = Provider.billed_error
+            failure_usage, invalid_usage = Provider.failure_usage, Provider.invalid_usage
+            bad_call = Provider.bad_call
+            if bad_call:
+                Provider.bad_call = False
+        if hang:
+            if hang_body:
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.send_header("content-length", "100")
@@ -245,18 +268,13 @@ class Provider(BaseHTTPRequestHandler):
             return
         choice = (
             self.tool_call_frame()
-            if Provider.tool_call_args
-            and (Provider.reasoning_content is None or parsed["messages"][-1]["role"] != "tool")
-            else ({"delta": {"content": "" if Provider.empty else "answer"}, "finish_reason": "stop"})
+            if tool_call_args and (reasoning_content is None or parsed["messages"][-1]["role"] != "tool")
+            else ({"delta": {"content": "" if empty else "answer"}, "finish_reason": "stop"})
         )
         frame = {
             "choices": [choice],
             "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
         }
-        with Provider.lock:
-            bad_call = Provider.bad_call
-            if bad_call:
-                Provider.bad_call = False
         if bad_call:
             frame["choices"] = [
                 {
@@ -269,22 +287,19 @@ class Provider(BaseHTTPRequestHandler):
                     "finish_reason": "tool_calls",
                 }
             ]
-        ending = "\n\n" if Provider.trailing_newline else ""
+        ending = "\n\n" if trailing_newline else ""
         reasoning_frames = (
             "".join(
                 "data: " + json.dumps({"choices": [{"delta": {"reasoning_content": piece}}]}) + "\n\n"
-                for piece in ("", Provider.reasoning_content[:3], Provider.reasoning_content[3:])
+                for piece in ("", reasoning_content[:3], reasoning_content[3:])
             )
-            if Provider.reasoning_content is not None
+            if reasoning_content is not None
             else ""
         )
         body = (reasoning_frames + "data: " + json.dumps(frame) + "\n\ndata: [DONE]" + ending).encode()
-        if Provider.billed_error:
-            usage = Provider.failure_usage or (
-                '{"total_tokens":"unknown"}'
-                if Provider.invalid_usage
-                else '{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}'
-            )
+        if billed_error:
+            plain_usage = '{"total_tokens":"unknown"}' if invalid_usage else '{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}'
+            usage = failure_usage or plain_usage
             body = (
                 reasoning_frames
                 + 'data: {"usage":'
@@ -311,8 +326,10 @@ class Provider(BaseHTTPRequestHandler):
         status = Provider.refusal_status(parsed, count)
         if status:
             self.send_response(status)
-            if status == 429 and Provider.retry_after:
-                self.send_header("retry-after", Provider.retry_after)
+            with Provider.lock:
+                retry_after = Provider.retry_after
+            if status == 429 and retry_after:
+                self.send_header("retry-after", retry_after)
             self.send_header("content-length", "0")
             self.end_headers()
             return
@@ -737,10 +754,12 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             # threads cannot both decide as request 1. A dropped request was
             # still recorded, exactly as the count measured it before.
             parsed, count = self.record(self.rfile.read(int(self.headers["content-length"])))
-            if count > self.drops and count != self.stream_failure_at:
+            with Provider.lock:
+                drops, stream_failure_at = type(self).drops, type(self).stream_failure_at
+            if count > drops and count != stream_failure_at:
                 self.respond_recorded(parsed, count)
                 return
-            if count == self.stream_failure_at:
+            if count == stream_failure_at:
                 body = b'data: {"error":{"message":"provider unavailable"}}\n\n'
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
