@@ -25,6 +25,16 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   no `tools` member and the system message is `system_prompt_extra` (plus any
   repository instructions) without the coding-agent prompt, which described
   tools such a run does not have.
+- OpenTelemetry export: with `OTEL_EXPORTER_OTLP_ENDPOINT` set, a run posts
+  GenAI spans (`invoke_agent microagent`, `chat {model}`, `execute_tool {tool}`)
+  and the `gen_ai.client.token.usage` and `gen_ai.client.operation.duration`
+  histograms to `/v1/traces` and `/v1/metrics` as OTLP/HTTP JSON, with a valid
+  `TRACEPARENT` as the root span's parent. Unset, nothing is sent. The
+  `OTEL_*` variables were ignored before; now `OTEL_EXPORTER_OTLP_PROTOCOL`
+  other than `http/json`, or any set `OTEL_EXPORTER_OTLP_*` or
+  `OTEL_*_EXPORTER` variable this does not read, exits 2 naming it.
+  `OTEL_EXPORTER_OTLP_HEADERS` is removed from every tool's environment, and
+  `TRACEPARENT` and `TRACESTATE` are while export is on.
 
 ### Changed
 

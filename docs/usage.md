@@ -11,6 +11,7 @@ Everything a run reads and everything it writes. The [README](../README.md) is t
 - [Config file](#config-file): [provider settings](#provider-settings), [repository instructions](#repository-instructions), [system prompt addendum](#system-prompt-addendum), [skills](#skills), [MCP servers](#mcp-servers), [tool set](#tool-set), [command filter](#command-filter), [sandbox](#sandbox)
 - [Tools](#tools): [tool environment](#tool-environment)
 - [Output](#output): [stdout](#stdout), [exit status](#exit-status), [session log](#session-log), [what survives](#what-survives-and-how-to-get-it-back)
+- [OpenTelemetry](#opentelemetry)
 - [Failure handling](#failure-handling)
 - [Driving it from gauntlet](#driving-it-from-gauntlet)
 - [Agent Client Protocol](#agent-client-protocol)
@@ -248,6 +249,15 @@ TMPDIR                   added to the sandbox writable roots whenever
                          host exporting it elsewhere gets the same root,
                          and one exporting it at /tmp gains nothing.
 
+OTEL_EXPORTER_OTLP_ENDPOINT
+                         export traces and metrics as OTLP/HTTP JSON to
+                         this base url; unset exports nothing. Also read:
+                         OTEL_EXPORTER_OTLP_HEADERS,
+                         OTEL_EXPORTER_OTLP_PROTOCOL (http/json only),
+                         OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES,
+                         OTEL_METRIC_EXPORT_INTERVAL, OTEL_SDK_DISABLED,
+                         and TRACEPARENT and TRACESTATE as the parent
+
 A variable set to an empty string is not a value: MICROAGENT_MODEL,
 MICROAGENT_BASE_URL, MICROAGENT_REASONING_EFFORT, MICROAGENT_TEMPERATURE,
 MICROAGENT_BUDGET_SECONDS,
@@ -395,8 +405,13 @@ date and line number with the name cut out.
 **GitHub.** `microagent update` and `microagent update --check` ask
 `https://api.github.com/repos/<owner>/<repo>/releases/latest` and the release page for the asset, so
 GitHub sees this machine's IP address and, in the `User-Agent`, the version. Nothing else in a run
-contacts GitHub: there is no telemetry, no analytics, no crash report, and no update check on a run
-that was not asked to update. See [Update](#update).
+contacts GitHub: there is no analytics, no crash report, and no update check on a run that was not
+asked to update. See [Update](#update).
+
+**An OTLP collector**, only when `OTEL_EXPORTER_OTLP_ENDPOINT` names one: span and metric names, the
+model names, token counts, durations, tool names, the provider's host and port, finish reasons and
+the resource attributes, with the `OTEL_EXPORTER_OTLP_HEADERS` headers. See
+[OpenTelemetry](#opentelemetry).
 
 **MCP servers.** A configured local server is a child process on this machine. One call sends it the
 tool name and the model's arguments for that call, and nothing else: no conversation, no system
@@ -1001,9 +1016,9 @@ stderr, and two identical calls with different ids are two calls.
 
 Every tool subprocess and every local MCP server inherits the run's environment. Every run
 (one-shot, `--repl` and `acp`) first removes the variables this binary sends as credentials:
-`MICROAGENT_API_KEY`, `GITHUB_TOKEN`, and each variable a remote server's `api_key_env` names. A
-local MCP server gets that environment plus its own `env` entries, so a server that needs one of
-those values must be given it there.
+`MICROAGENT_API_KEY`, `GITHUB_TOKEN`, `OTEL_EXPORTER_OTLP_HEADERS`, and each variable a remote
+server's `api_key_env` names. A local MCP server gets that environment plus its own `env`
+entries, so a server that needs one of those values must be given it there.
 
 ## Output
 
@@ -1210,6 +1225,57 @@ it is what bounds a busy store. Know also that `MICROAGENT_SESSION_DIR` decides 
 is pruned, so copy one before changing the variable to a populated directory. There is no soft-delete window: a pruned or deleted log is gone, and the
 retention windows above (200 logs, 30 days) are also the RPO ceiling for a store nobody backs up —
 anything older cannot be recovered, only re-measured from the provider's billing.
+
+## OpenTelemetry
+
+Traces and metrics go to an OTLP/HTTP JSON collector, and only when `OTEL_EXPORTER_OTLP_ENDPOINT`
+names one. The OpenTelemetry spec defaults to `http://localhost:4318`; this deliberately does not,
+so a run makes no connection nobody asked for.
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318   # POSTs to /v1/traces and /v1/metrics
+export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20$TOKEN"
+microagent "fix the failing test"
+```
+
+| variable | meaning |
+| --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | base url, http or https; `/v1/traces` and `/v1/metrics` are appended |
+| `OTEL_EXPORTER_OTLP_HEADERS` | `key=value,...`, values percent-decoded. A credential: never printed, removed from every tool's environment, and refused over plain http to anything but loopback |
+| `OTEL_EXPORTER_OTLP_PROTOCOL` | `http/json`, the only one supported |
+| `OTEL_SERVICE_NAME` | `service.name`, default `microagent` |
+| `OTEL_RESOURCE_ATTRIBUTES` | more resource attributes, `key=value,...`; `service.version` is always this build's |
+| `OTEL_METRIC_EXPORT_INTERVAL` | milliseconds between exports, default 60000 |
+| `OTEL_SDK_DISABLED` | `true` turns export off |
+| `TRACEPARENT`, `TRACESTATE` | a valid W3C trace context parents the run's root span; an invalid one is ignored. Removed from the tool environment while export is on, since tool calls do not propagate it |
+
+They are read once at startup, and an empty value is unset. A value the run cannot use, or any
+other set `OTEL_EXPORTER_OTLP_*` or `OTEL_*_EXPORTER` variable (signal-specific endpoints,
+`OTEL_TRACES_EXPORTER`), exits 2 naming the variable.
+
+What is exported follows the GenAI semantic conventions. No prompt, message, file content, tool
+argument or tool result is put in an attribute.
+
+- `invoke_agent microagent`: the root span, one per process (a whole `--repl` or `acp` session),
+  status ERROR with `error.type` when the run fails with exit 1.
+- `chat {model}`: one CLIENT span per model request: `gen_ai.provider.name`, `gen_ai.request.model`,
+  `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `server.address`, `server.port`,
+  `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` only when the provider reported them,
+  and `error.type` with status ERROR on failure. HTTP retries belong to the request's span; the retry
+  after a context-length refusal is a span of its own. The provider name is `openai`, `deepseek`,
+  `openrouter` or `opencode` by host, else `openai`, the API every endpoint here speaks.
+- `execute_tool {tool}`: one span per tool call, status ERROR when it failed.
+- `gen_ai.client.token.usage` (`{token}`) and `gen_ai.client.operation.duration` (`s`): cumulative
+  histograms with the conventions' bucket boundaries, by operation, provider, model, and token type
+  or `error.type`. The OpenTelemetry-to-Prometheus naming rules make them
+  `gen_ai_client_token_usage` and `gen_ai_client_operation_duration_seconds`.
+
+Everything goes out every `OTEL_METRIC_EXPORT_INTERVAL` and once at exit, so a run shorter than the
+interval posts once. An export is one POST per signal, bounded by 10 s and not retried; a failure
+is one `microagent: otel: ...` line on stderr naming the signal and does not change the exit status.
+Spans past 512 KiB between exports, and metric attribute sets past 64, are dropped and counted on
+stderr. A parent whose sampled flag is off gets no spans; metrics still go out. The exporter runs
+inside the process: the [sandbox](#sandbox) confines writes only, and export grants a tool nothing.
 
 ## Failure handling
 

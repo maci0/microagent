@@ -1,0 +1,627 @@
+//! OpenTelemetry export: GenAI spans and metrics as OTLP/HTTP JSON, read from
+//! the standard `OTEL_*` variables once at startup and off unless
+//! `OTEL_EXPORTER_OTLP_ENDPOINT` names a collector. Export never fails or
+//! slows a run: a full buffer drops data, a failed post is one stderr note,
+//! and the flush at exit is bounded by `export_timeout_ms`.
+
+const std = @import("std");
+const Io = std.Io;
+const chat = @import("chat.zig");
+const net = @import("net.zig");
+
+const version = @import("build_options").version;
+
+/// Bound on one export, including the flush at exit.
+pub const export_timeout_ms: u64 = 10_000;
+const default_interval_ms: u64 = 60_000;
+/// Finished spans held between exports; past it a span is dropped and counted.
+const max_pending_span_bytes: usize = 512 * 1024;
+/// Distinct metric attribute sets kept; an observation of a new one past it is dropped and counted.
+const max_points: usize = 64;
+/// Longest attribute value taken from the model or the wire (tool name, model name).
+const max_attr_bytes: usize = 256;
+/// W3C trace-context limit on `tracestate`.
+const max_tracestate_bytes: usize = 512;
+const traceparent_len: usize = 55;
+const default_service_name = "microagent";
+
+/// The GenAI semantic conventions' recommended explicit bucket boundaries.
+const token_bounds = [_]f64{ 1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864 };
+const duration_bounds = [_]f64{ 0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92 };
+comptime {
+    std.debug.assert(token_bounds.len == duration_bounds.len);
+}
+
+const endpoint_var = "OTEL_EXPORTER_OTLP_ENDPOINT";
+pub const headers_var = "OTEL_EXPORTER_OTLP_HEADERS";
+const protocol_var = "OTEL_EXPORTER_OTLP_PROTOCOL";
+const disabled_var = "OTEL_SDK_DISABLED";
+const interval_var = "OTEL_METRIC_EXPORT_INTERVAL";
+const service_var = "OTEL_SERVICE_NAME";
+const resource_var = "OTEL_RESOURCE_ATTRIBUTES";
+
+/// Every `OTEL_*` variable read. Any other set `OTEL_EXPORTER_OTLP_*` or
+/// `OTEL_*_EXPORTER` is refused at startup rather than ignored.
+pub const vars = [_][]const u8{ endpoint_var, headers_var, protocol_var, disabled_var, interval_var, service_var, resource_var };
+/// The W3C trace context a parent process hands down.
+pub const context_vars = [_][]const u8{ "TRACEPARENT", "TRACESTATE" };
+
+pub const Parent = struct {
+    trace_id: [16]u8,
+    span_id: [8]u8,
+    sampled: bool,
+    state: []const u8 = "",
+};
+
+pub const Config = struct {
+    traces_url: []const u8,
+    metrics_url: []const u8,
+    headers: []const std.http.Header,
+    interval_ms: u64,
+    /// The resource's attributes, as an OTLP JSON array.
+    resource: []const u8,
+    parent: ?Parent,
+};
+
+/// The export configuration, or null when export is off. A value this cannot
+/// use is `error.Invalid` with `problem` naming the variable, never a header value.
+pub fn fromEnv(arena: std.mem.Allocator, env: *const std.process.Environ.Map, problem: *[]const u8) error{ Invalid, OutOfMemory }!?Config {
+    if (value(env, disabled_var)) |v| {
+        if (std.ascii.eqlIgnoreCase(v, "true")) return null;
+        if (!std.ascii.eqlIgnoreCase(v, "false")) return fail(arena, problem, disabled_var ++ " is true or false", .{});
+    }
+    for (env.keys()) |name| {
+        const exporter = std.mem.startsWith(u8, name, "OTEL_EXPORTER_OTLP_") or
+            (std.mem.startsWith(u8, name, "OTEL_") and std.mem.endsWith(u8, name, "_EXPORTER"));
+        if (!exporter or value(env, name) == null) continue;
+        for (vars) |known| {
+            if (std.mem.eql(u8, name, known)) break;
+        } else return fail(arena, problem, "{s} is not supported; the exporter reads " ++ endpoint_var ++ ", " ++ headers_var ++ " and " ++ protocol_var, .{chat.safeTextAll(arena, name)});
+    }
+    if (value(env, protocol_var)) |p| {
+        if (!std.mem.eql(u8, p, "http/json"))
+            return fail(arena, problem, protocol_var ++ " is {s}; only http/json is supported", .{chat.safeText(arena, p, net.quoted_value_bytes)});
+    }
+    const base = value(env, endpoint_var) orelse return null;
+    // Not quoted back: a url may carry userinfo.
+    const uri = std.Uri.parse(base) catch return fail(arena, problem, endpoint_var ++ " is not a url", .{});
+    const web = std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https");
+    if (!web or uri.query != null or uri.fragment != null or !net.hasUsableHost(base) or net.hasHeaderControlBytes(base))
+        return fail(arena, problem, endpoint_var ++ " is not an http or https base url with a host and no query", .{});
+    if (net.hasIpLiteralHost(base))
+        return fail(arena, problem, endpoint_var ++ " names its host as an IP literal in brackets, which this http client cannot dial; use a host name", .{});
+
+    var headers: std.ArrayList(std.http.Header) = .empty;
+    for (try pairs(arena, env, headers_var, problem)) |pair| {
+        for (pair[0]) |c| if (c <= ' ' or c == ':' or c >= 0x7f) return fail(arena, problem, headers_var ++ " holds a header name that is not a token", .{});
+        if (net.hasHeaderControlBytes(pair[1])) return fail(arena, problem, headers_var ++ " holds a value with a control character", .{});
+        try headers.append(arena, .{ .name = pair[0], .value = pair[1] });
+    }
+    // The rule the provider key is held to: a credential never crosses the network in the clear.
+    if (headers.items.len != 0 and !net.urlCarriesKey(base))
+        return fail(arena, problem, headers_var ++ " would go to " ++ endpoint_var ++ " in the clear; use https, or http on loopback", .{});
+
+    var interval_ms = default_interval_ms;
+    if (value(env, interval_var)) |v| {
+        interval_ms = std.fmt.parseInt(u64, v, 10) catch 0;
+        if (interval_ms == 0) return fail(arena, problem, interval_var ++ " is a whole number of milliseconds, at least 1", .{});
+    }
+
+    const attrs = try pairs(arena, env, resource_var, problem);
+    var service: []const u8 = default_service_name;
+    for (attrs) |a| if (std.mem.eql(u8, a[0], "service.name")) {
+        service = a[1];
+    };
+    if (value(env, service_var)) |s| service = s;
+    const resource = resourceJson(arena, service, attrs) catch return error.OutOfMemory;
+
+    var parent = if (value(env, "TRACEPARENT")) |v| traceparent(v) else null;
+    if (parent) |*p| if (value(env, "TRACESTATE")) |s| {
+        if (s.len <= max_tracestate_bytes and !net.hasHeaderControlBytes(s)) p.state = try arena.dupe(u8, s);
+    };
+
+    const trimmed = std.mem.trimEnd(u8, base, "/");
+    return .{
+        .traces_url = try arena.print("{s}/v1/traces", .{trimmed}),
+        .metrics_url = try arena.print("{s}/v1/metrics", .{trimmed}),
+        .headers = headers.items,
+        .interval_ms = interval_ms,
+        .resource = resource,
+        .parent = parent,
+    };
+}
+
+fn resourceJson(arena: std.mem.Allocator, service: []const u8, attrs: []const [2][]const u8) Io.Writer.Error![]const u8 {
+    var resource: Io.Writer.Allocating = .init(arena);
+    const w = &resource.writer;
+    try w.writeAll("[");
+    try writeAttr(w, "service.name", .{ .string = service });
+    try w.writeAll(",");
+    try writeAttr(w, "service.version", .{ .string = version });
+    for (attrs) |a| {
+        if (std.mem.eql(u8, a[0], "service.name") or std.mem.eql(u8, a[0], "service.version")) continue;
+        try w.writeAll(",");
+        try writeAttr(w, a[0], .{ .string = a[1] });
+    }
+    try w.writeAll("]");
+    return resource.written();
+}
+
+fn value(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
+    const v = net.trimEnvValue(env.get(name) orelse return null);
+    return if (v.len == 0) null else v;
+}
+
+fn fail(arena: std.mem.Allocator, problem: *[]const u8, comptime fmt: []const u8, args: anytype) error{ Invalid, OutOfMemory } {
+    problem.* = try arena.print(fmt, args);
+    return error.Invalid;
+}
+
+/// `key=value,...` with each value percent-decoded, copied into `arena` so the
+/// caller may remove the variable afterwards. An entry is named by position:
+/// a value may be a secret.
+fn pairs(arena: std.mem.Allocator, env: *const std.process.Environ.Map, name: []const u8, problem: *[]const u8) ![]const [2][]const u8 {
+    var out: std.ArrayList([2][]const u8) = .empty;
+    var it = std.mem.splitScalar(u8, value(env, name) orelse return &.{}, ',');
+    var n: usize = 0;
+    while (it.next()) |item| {
+        n += 1;
+        if (std.mem.trim(u8, item, " \t").len == 0) continue;
+        const eq = std.mem.indexOfScalar(u8, item, '=') orelse return fail(arena, problem, "{s} entry {d} has no '='", .{ name, n });
+        const key = std.mem.trim(u8, item[0..eq], " \t");
+        if (key.len == 0) return fail(arena, problem, "{s} entry {d} has no key", .{ name, n });
+        const decoded = std.Uri.percentDecodeInPlace(try arena.dupe(u8, std.mem.trim(u8, item[eq + 1 ..], " \t")));
+        try out.append(arena, .{ try arena.dupe(u8, key), decoded });
+    }
+    return out.items;
+}
+
+/// A W3C `traceparent`, or null for any value the spec says to ignore.
+fn traceparent(v: []const u8) ?Parent {
+    if (v.len < traceparent_len or (v.len > traceparent_len and v[traceparent_len] != '-')) return null;
+    if (v[2] != '-' or v[35] != '-' or v[52] != '-') return null;
+    for (v[0..traceparent_len]) |c| if (std.ascii.isUpper(c)) return null;
+    var ver: [1]u8 = undefined;
+    var flags: [1]u8 = undefined;
+    var p: Parent = .{ .trace_id = undefined, .span_id = undefined, .sampled = false };
+    _ = std.fmt.hexToBytes(&ver, v[0..2]) catch return null;
+    _ = std.fmt.hexToBytes(&p.trace_id, v[3..35]) catch return null;
+    _ = std.fmt.hexToBytes(&p.span_id, v[36..52]) catch return null;
+    _ = std.fmt.hexToBytes(&flags, v[53..55]) catch return null;
+    if (ver[0] == 0xff or (ver[0] == 0 and v.len != traceparent_len)) return null;
+    if (std.mem.allEqual(u8, &p.trace_id, 0) or std.mem.allEqual(u8, &p.span_id, 0)) return null;
+    p.sampled = flags[0] & 1 == 1;
+    return p;
+}
+
+const Value = union(enum) {
+    string: []const u8,
+    int: u64,
+    strings: []const []const u8,
+};
+const Attr = struct { key: []const u8, value: Value };
+
+fn writeAttr(w: *Io.Writer, key: []const u8, v: Value) Io.Writer.Error!void {
+    try w.writeAll("{\"key\":");
+    try chat.writeJsonString(w, key);
+    try w.writeAll(",\"value\":");
+    switch (v) {
+        .string => |s| {
+            try w.writeAll("{\"stringValue\":");
+            try chat.writeJsonString(w, s[0..@min(s.len, max_attr_bytes)]);
+            try w.writeAll("}");
+        },
+        .int => |n| try w.print("{{\"intValue\":\"{d}\"}}", .{n}),
+        .strings => |list| {
+            try w.writeAll("{\"arrayValue\":{\"values\":[");
+            for (list, 0..) |s, i| {
+                if (i != 0) try w.writeAll(",");
+                try w.writeAll("{\"stringValue\":");
+                try chat.writeJsonString(w, s[0..@min(s.len, max_attr_bytes)]);
+                try w.writeAll("}");
+            }
+            try w.writeAll("]}}");
+        },
+    }
+    try w.writeAll("}");
+}
+
+/// The `gen_ai.provider.name` for a base url's host: the provider when the
+/// host is one, else `openai`, the API every endpoint here speaks.
+fn providerName(host: []const u8) []const u8 {
+    const known = [_][2][]const u8{ .{ "openai.com", "openai" }, .{ "deepseek.com", "deepseek" }, .{ "openrouter.ai", "openrouter" }, .{ "opencode.ai", "opencode" } };
+    for (known) |k| if (std.ascii.eqlIgnoreCase(host, k[0]) or net.asciiLabelSuffix(host, k[0])) return k[1];
+    return "openai";
+}
+
+const Metric = enum { tokens, duration };
+
+const Point = struct {
+    metric: Metric,
+    /// `input` or `output` for tokens, empty for duration.
+    token_type: []const u8,
+    model: []u8,
+    provider: []const u8,
+    /// An error name, or empty.
+    error_type: []const u8,
+    counts: [token_bounds.len + 1]u64 = @splat(0),
+    count: u64 = 0,
+    sum: f64 = 0,
+    min: f64 = std.math.inf(f64),
+    max: f64 = -std.math.inf(f64),
+};
+
+/// One exporter for the process: the root `invoke_agent` span, and what every
+/// model request and tool call adds under it. Shared by concurrent ACP
+/// prompts, so everything it holds is behind `mutex`.
+pub const Telemetry = struct {
+    gpa: std.mem.Allocator,
+    io: Io,
+    cfg: Config,
+    client: std.http.Client,
+    trace_id: [16]u8 = undefined,
+    root_id: [8]u8 = undefined,
+    started_ns: i96,
+    /// An error name the root span ends with, set by a run that failed.
+    root_error: ?[]const u8 = null,
+    mutex: Io.Mutex = .init,
+    /// Finished spans, comma-joined OTLP JSON objects.
+    spans: std.ArrayList(u8) = .empty,
+    points: std.ArrayList(Point) = .empty,
+    /// Spans and observations lost to a full buffer since the last export.
+    dropped: usize = 0,
+    ticker: Io.Group = .init,
+
+    /// Starts the root span and the periodic export. `t` must not move until `finish`.
+    pub fn start(t: *Telemetry, gpa: std.mem.Allocator, io: Io, cfg: Config, ca_bundle: []const u8, arena: std.mem.Allocator) void {
+        t.* = .{ .gpa = gpa, .io = io, .cfg = cfg, .client = .{ .allocator = gpa, .io = io }, .started_ns = now(io) };
+        io.random(&t.root_id);
+        if (cfg.parent) |p| t.trace_id = p.trace_id else io.random(&t.trace_id);
+        net.loadCaBundle(&t.client, io, gpa, ca_bundle, arena);
+        t.ticker.concurrent(io, tick, .{t}) catch |err|
+            net.note(io, arena, "microagent: otel: no periodic export ({s}); everything is exported at exit\n", .{@errorName(err)});
+    }
+
+    /// Ends the root span and flushes, bounded by `export_timeout_ms`.
+    pub fn finish(t: *Telemetry) void {
+        t.ticker.cancel(t.io);
+        const parent = if (t.cfg.parent) |p| p.span_id else null;
+        t.record(t.root_id, parent, "invoke_agent microagent", .internal, t.started_ns, &.{
+            .{ .key = "gen_ai.operation.name", .value = .{ .string = "invoke_agent" } },
+            .{ .key = "gen_ai.agent.name", .value = .{ .string = "microagent" } },
+        }, t.root_error);
+        // Only `ticker`'s task is ever cancelled, and it has been joined.
+        t.flush() catch {};
+        t.client.deinit();
+        t.spans.deinit(t.gpa);
+        for (t.points.items) |p| t.gpa.free(p.model);
+        t.points.deinit(t.gpa);
+    }
+
+    pub fn now(io: Io) i96 {
+        return Io.Clock.real.now(io).nanoseconds;
+    }
+
+    /// One model request (a `chat` span and its metrics), started at `started`
+    /// on the real clock. `result` is null when it failed with `failure`.
+    pub fn chatRequest(t: *Telemetry, started: i96, model: []const u8, uri: std.Uri, result: ?*const chat.ChatResult, failure: ?[]const u8) void {
+        const ended = now(t.io);
+        var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+        const host = if (uri.host) |h| h.toRaw(&host_buf) catch "" else "";
+        const port: u64 = uri.port orelse if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) 443 else 80;
+        const provider = providerName(host);
+        var attr_buf: [9]Attr = undefined;
+        var attrs: std.ArrayList(Attr) = .initBuffer(&attr_buf);
+        attrs.appendSliceAssumeCapacity(&.{
+            .{ .key = "gen_ai.operation.name", .value = .{ .string = "chat" } },
+            .{ .key = "gen_ai.provider.name", .value = .{ .string = provider } },
+            .{ .key = "gen_ai.request.model", .value = .{ .string = model } },
+            .{ .key = "server.address", .value = .{ .string = host } },
+            .{ .key = "server.port", .value = .{ .int = port } },
+        });
+        var reasons: [1][]const u8 = undefined;
+        if (result) |r| {
+            if (r.served_model.len != 0) attrs.appendAssumeCapacity(.{ .key = "gen_ai.response.model", .value = .{ .string = r.served_model } });
+            if (r.finish_reason.len != 0) {
+                reasons[0] = r.finish_reason;
+                attrs.appendAssumeCapacity(.{ .key = "gen_ai.response.finish_reasons", .value = .{ .strings = &reasons } });
+            }
+            if (r.prompt_reported) attrs.appendAssumeCapacity(.{ .key = "gen_ai.usage.input_tokens", .value = .{ .int = r.prompt_tokens } });
+            if (r.completion_reported) attrs.appendAssumeCapacity(.{ .key = "gen_ai.usage.output_tokens", .value = .{ .int = r.completion_tokens } });
+        }
+        var name_buf: [max_attr_bytes + "chat ".len]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "chat {s}", .{model[0..@min(model.len, max_attr_bytes)]}) catch unreachable;
+        var id: [8]u8 = undefined;
+        t.io.random(&id);
+        t.record(id, t.root_id, name, .client, started, attrs.items, failure);
+
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        const seconds = @as(f64, @floatFromInt(ended - started)) / std.time.ns_per_s;
+        t.observe(.duration, "", model, provider, failure orelse "", seconds);
+        if (result) |r| {
+            if (r.prompt_reported) t.observe(.tokens, "input", model, provider, "", @floatFromInt(r.prompt_tokens));
+            if (r.completion_reported) t.observe(.tokens, "output", model, provider, "", @floatFromInt(r.completion_tokens));
+        }
+    }
+
+    /// One tool call's `execute_tool` span.
+    pub fn toolCall(t: *Telemetry, started: i96, tool: []const u8, failure: ?[]const u8) void {
+        var name_buf: [max_attr_bytes + "execute_tool ".len]u8 = undefined;
+        const name = std.fmt.bufPrint(&name_buf, "execute_tool {s}", .{tool[0..@min(tool.len, max_attr_bytes)]}) catch unreachable;
+        var id: [8]u8 = undefined;
+        t.io.random(&id);
+        t.record(id, t.root_id, name, .internal, started, &.{
+            .{ .key = "gen_ai.operation.name", .value = .{ .string = "execute_tool" } },
+            .{ .key = "gen_ai.tool.name", .value = .{ .string = tool } },
+        }, failure);
+    }
+
+    const Kind = enum(u8) { internal = 1, client = 3 };
+
+    fn record(t: *Telemetry, id: [8]u8, parent: ?[8]u8, name: []const u8, kind: Kind, started: i96, attrs: []const Attr, failure: ?[]const u8) void {
+        // A parent that was not sampled asks for no spans below it.
+        if (t.cfg.parent) |p| if (!p.sampled) return;
+        var span: Io.Writer.Allocating = .init(t.gpa);
+        defer span.deinit();
+        t.writeSpan(&span.writer, id, parent, name, kind, started, attrs, failure) catch {
+            t.mutex.lockUncancelable(t.io);
+            defer t.mutex.unlock(t.io);
+            t.dropped += 1;
+            return;
+        };
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        const json = span.written();
+        if (t.spans.items.len + json.len + 1 > max_pending_span_bytes) {
+            t.dropped += 1;
+            return;
+        }
+        t.spans.ensureUnusedCapacity(t.gpa, json.len + 1) catch {
+            t.dropped += 1;
+            return;
+        };
+        if (t.spans.items.len != 0) t.spans.appendAssumeCapacity(',');
+        t.spans.appendSliceAssumeCapacity(json);
+    }
+
+    fn writeSpan(t: *Telemetry, w: *Io.Writer, id: [8]u8, parent: ?[8]u8, name: []const u8, kind: Kind, started: i96, attrs: []const Attr, failure: ?[]const u8) Io.Writer.Error!void {
+        try w.print("{{\"traceId\":\"{s}\",\"spanId\":\"{s}\"", .{ &std.fmt.bytesToHex(t.trace_id, .lower), &std.fmt.bytesToHex(id, .lower) });
+        if (parent) |p| try w.print(",\"parentSpanId\":\"{s}\"", .{&std.fmt.bytesToHex(p, .lower)});
+        if (t.cfg.parent) |p| if (p.state.len != 0) {
+            try w.writeAll(",\"traceState\":");
+            try chat.writeJsonString(w, p.state);
+        };
+        try w.writeAll(",\"name\":");
+        try chat.writeJsonString(w, name);
+        try w.print(",\"kind\":{d},\"startTimeUnixNano\":\"{d}\",\"endTimeUnixNano\":\"{d}\",\"attributes\":[", .{ @backingInt(kind), started, now(t.io) });
+        for (attrs, 0..) |a, i| {
+            if (i != 0) try w.writeAll(",");
+            try writeAttr(w, a.key, a.value);
+        }
+        if (failure) |f| {
+            if (attrs.len != 0) try w.writeAll(",");
+            try writeAttr(w, "error.type", .{ .string = f });
+        }
+        try w.writeAll("]");
+        if (failure != null) try w.writeAll(",\"status\":{\"code\":2}");
+        try w.writeAll("}");
+    }
+
+    /// Adds one observation; the caller holds `mutex`.
+    fn observe(t: *Telemetry, metric: Metric, token_type: []const u8, model: []const u8, provider: []const u8, error_type: []const u8, v: f64) void {
+        const p = for (t.points.items) |*p| {
+            if (p.metric == metric and std.mem.eql(u8, p.token_type, token_type) and std.mem.eql(u8, p.model, model) and
+                std.mem.eql(u8, p.provider, provider) and std.mem.eql(u8, p.error_type, error_type)) break p;
+        } else blk: {
+            if (t.points.items.len == max_points) {
+                t.dropped += 1;
+                return;
+            }
+            const owned = t.gpa.dupe(u8, model) catch {
+                t.dropped += 1;
+                return;
+            };
+            t.points.append(t.gpa, .{ .metric = metric, .token_type = token_type, .model = owned, .provider = provider, .error_type = error_type }) catch {
+                t.gpa.free(owned);
+                t.dropped += 1;
+                return;
+            };
+            break :blk &t.points.items[t.points.items.len - 1];
+        };
+        const bounds: []const f64 = if (metric == .tokens) &token_bounds else &duration_bounds;
+        const bucket = for (bounds, 0..) |b, i| {
+            if (v <= b) break i;
+        } else bounds.len;
+        p.counts[bucket] += 1;
+        p.count += 1;
+        p.sum += v;
+        p.min = @min(p.min, v);
+        p.max = @max(p.max, v);
+    }
+
+    fn writeMetrics(t: *Telemetry, w: *Io.Writer) Io.Writer.Error!void {
+        try w.print("{{\"resourceMetrics\":[{{\"resource\":{{\"attributes\":{s}}},\"scopeMetrics\":[{{\"scope\":{{\"name\":\"microagent\",\"version\":\"{s}\"}},\"metrics\":[", .{ t.cfg.resource, version });
+        const at = now(t.io);
+        var first_metric = true;
+        for ([_]Metric{ .tokens, .duration }) |metric| {
+            var first_point = true;
+            for (t.points.items) |p| {
+                if (p.metric != metric) continue;
+                if (first_point) {
+                    if (!first_metric) try w.writeAll(",");
+                    first_metric = false;
+                    const name, const unit = if (metric == .tokens) .{ "gen_ai.client.token.usage", "{token}" } else .{ "gen_ai.client.operation.duration", "s" };
+                    // aggregationTemporality 2 is CUMULATIVE.
+                    try w.print("{{\"name\":\"{s}\",\"unit\":\"{s}\",\"histogram\":{{\"aggregationTemporality\":2,\"dataPoints\":[", .{ name, unit });
+                } else try w.writeAll(",");
+                first_point = false;
+                try w.writeAll("{\"attributes\":[");
+                try writeAttr(w, "gen_ai.operation.name", .{ .string = "chat" });
+                try w.writeAll(",");
+                try writeAttr(w, "gen_ai.provider.name", .{ .string = p.provider });
+                try w.writeAll(",");
+                try writeAttr(w, "gen_ai.request.model", .{ .string = p.model });
+                if (p.token_type.len != 0) {
+                    try w.writeAll(",");
+                    try writeAttr(w, "gen_ai.token.type", .{ .string = p.token_type });
+                }
+                if (p.error_type.len != 0) {
+                    try w.writeAll(",");
+                    try writeAttr(w, "error.type", .{ .string = p.error_type });
+                }
+                try w.print("],\"startTimeUnixNano\":\"{d}\",\"timeUnixNano\":\"{d}\",\"count\":\"{d}\",\"sum\":{d},\"min\":{d},\"max\":{d},\"bucketCounts\":[", .{ t.started_ns, at, p.count, p.sum, p.min, p.max });
+                for (p.counts, 0..) |c, i| try w.print("{s}\"{d}\"", .{ if (i == 0) "" else ",", c });
+                try w.writeAll("],\"explicitBounds\":[");
+                const bounds: []const f64 = if (metric == .tokens) &token_bounds else &duration_bounds;
+                for (bounds, 0..) |b, i| try w.print("{s}{d}", .{ if (i == 0) "" else ",", b });
+                try w.writeAll("]}");
+            }
+            if (!first_point) try w.writeAll("]}}");
+        }
+        try w.writeAll("]}]}]}");
+    }
+
+    fn tick(t: *Telemetry) Io.Cancelable!void {
+        while (true) {
+            try net.durationMs(t.cfg.interval_ms).sleep(t.io);
+            try t.flush();
+        }
+    }
+
+    fn flush(t: *Telemetry) Io.Cancelable!void {
+        net.withDeadline(t.io, net.durationMs(export_timeout_ms), exportAll, .{t}) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => t.say("microagent: otel: export stopped ({s})\n", .{@errorName(err)}),
+        };
+    }
+
+    fn exportAll(t: *Telemetry) Io.Cancelable!void {
+        var metrics: Io.Writer.Allocating = .init(t.gpa);
+        defer metrics.deinit();
+        t.mutex.lockUncancelable(t.io);
+        var spans = t.spans;
+        t.spans = .empty;
+        const dropped = t.dropped;
+        t.dropped = 0;
+        if (t.points.items.len != 0) t.writeMetrics(&metrics.writer) catch {
+            metrics.clearRetainingCapacity();
+            t.say("microagent: otel: the metrics could not be encoded (OutOfMemory)\n", .{});
+        };
+        t.mutex.unlock(t.io);
+        defer spans.deinit(t.gpa);
+        if (dropped != 0) t.say("microagent: otel: the export buffer was full; {d} span(s) or measurement(s) dropped\n", .{dropped});
+        if (spans.items.len != 0) {
+            var body: Io.Writer.Allocating = .init(t.gpa);
+            defer body.deinit();
+            if (body.writer.print("{{\"resourceSpans\":[{{\"resource\":{{\"attributes\":{s}}},\"scopeSpans\":[{{\"scope\":{{\"name\":\"microagent\",\"version\":\"{s}\"}},\"spans\":[{s}]}}]}}]}}", .{ t.cfg.resource, version, spans.items })) |_|
+                try t.post("trace", t.cfg.traces_url, body.written())
+            else |_|
+                t.say("microagent: otel: the spans could not be encoded (OutOfMemory)\n", .{});
+        }
+        if (metrics.written().len != 0) try t.post("metric", t.cfg.metrics_url, metrics.written());
+    }
+
+    /// One POST, no retry. The note names the signal, never the url or a header.
+    fn post(t: *Telemetry, signal: []const u8, url: []const u8, body: []const u8) Io.Cancelable!void {
+        const answer = t.client.fetch(.{
+            .location = .{ .url = url },
+            .method = .POST,
+            .payload = body,
+            .redirect_behavior = .unhandled,
+            .headers = .{ .content_type = .{ .override = "application/json" }, .user_agent = .{ .override = net.user_agent } },
+            .extra_headers = t.cfg.headers,
+        }) catch |err| {
+            const any: anyerror = err;
+            if (any == error.Canceled) return error.Canceled;
+            return t.say("microagent: otel: {s} export failed ({s})\n", .{ signal, @errorName(err) });
+        };
+        if (answer.status.class() != .success)
+            t.say("microagent: otel: {s} export failed (HTTP {d})\n", .{ signal, @backingInt(answer.status) });
+    }
+
+    fn say(t: *Telemetry, comptime fmt: []const u8, args: anytype) void {
+        var buf: [256]u8 = undefined;
+        net.writeErr(t.io, std.fmt.bufPrint(&buf, fmt, args) catch return);
+    }
+};
+
+test "the exporter reads its variables and refuses what it cannot use" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var env: std.process.Environ.Map = .init(arena);
+    var problem: []const u8 = "";
+
+    // No endpoint is no export, whatever else is set.
+    try env.put(service_var, "svc");
+    try std.testing.expectEqual(@as(?Config, null), try fromEnv(arena, &env, &problem));
+
+    try env.put(endpoint_var, "http://localhost:4318/");
+    try env.put(headers_var, " x-key = a%20b%2Cc , empty= ,");
+    try env.put(resource_var, "service.name=ignored,deployment.environment=ci%2F1");
+    try env.put(interval_var, "500");
+    const cfg = (try fromEnv(arena, &env, &problem)).?;
+    try std.testing.expectEqualStrings("http://localhost:4318/v1/traces", cfg.traces_url);
+    try std.testing.expectEqualStrings("http://localhost:4318/v1/metrics", cfg.metrics_url);
+    try std.testing.expectEqual(@as(usize, 2), cfg.headers.len);
+    try std.testing.expectEqualStrings("x-key", cfg.headers[0].name);
+    try std.testing.expectEqualStrings("a b,c", cfg.headers[0].value);
+    try std.testing.expectEqualStrings("", cfg.headers[1].value);
+    try std.testing.expectEqual(@as(u64, 500), cfg.interval_ms);
+    try std.testing.expect(std.mem.indexOf(u8, cfg.resource, "\"svc\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg.resource, "ignored") == null);
+    try std.testing.expect(std.mem.indexOf(u8, cfg.resource, "\"ci/1\"") != null);
+
+    try env.put(disabled_var, "TRUE");
+    try std.testing.expectEqual(@as(?Config, null), try fromEnv(arena, &env, &problem));
+    _ = env.swapRemove(disabled_var);
+
+    const Refusal = struct { name: []const u8, value: []const u8, says: []const u8 };
+    for ([_]Refusal{
+        .{ .name = protocol_var, .value = "grpc", .says = "only http/json" },
+        .{ .name = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", .value = "http://x", .says = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is not supported" },
+        .{ .name = "OTEL_TRACES_EXPORTER", .value = "none", .says = "OTEL_TRACES_EXPORTER is not supported" },
+        .{ .name = disabled_var, .value = "yes", .says = "true or false" },
+        .{ .name = interval_var, .value = "0", .says = interval_var },
+        .{ .name = headers_var, .value = "secret-token", .says = "entry 1 has no '='" },
+        .{ .name = endpoint_var, .value = "ftp://collector", .says = endpoint_var },
+        .{ .name = endpoint_var, .value = "http://[::1]:4318", .says = "IP literal" },
+        .{ .name = endpoint_var, .value = "http://collector:4318", .says = "in the clear" },
+    }) |r| {
+        var bad = try env.clone(arena);
+        try bad.put(r.name, r.value);
+        try std.testing.expectError(error.Invalid, fromEnv(arena, &bad, &problem));
+        try std.testing.expect(std.mem.indexOf(u8, problem, r.says) != null);
+        // A header value is a secret and never reaches the message.
+        try std.testing.expect(std.mem.indexOf(u8, problem, "secret-token") == null);
+    }
+}
+
+test "a traceparent is taken only when the W3C spec says it is valid" {
+    const p = traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01").?;
+    try std.testing.expectEqualStrings("0af7651916cd43dd8448eb211c80319c", &std.fmt.bytesToHex(p.trace_id, .lower));
+    try std.testing.expectEqualStrings("b7ad6b7169203331", &std.fmt.bytesToHex(p.span_id, .lower));
+    try std.testing.expect(p.sampled);
+    try std.testing.expect(!traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00").?.sampled);
+    // A later version may append fields after a dash.
+    try std.testing.expect(traceparent("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra") != null);
+    for ([_][]const u8{
+        "",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra",
+        "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+        "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01",
+        "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+        "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b716920333g-01",
+        "00_0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+    }) |bad| try std.testing.expect(traceparent(bad) == null);
+}
+
+test "providers are named by host, and any other OpenAI-compatible host as openai" {
+    try std.testing.expectEqualStrings("openrouter", providerName("openrouter.ai"));
+    try std.testing.expectEqualStrings("deepseek", providerName("api.deepseek.com"));
+    try std.testing.expectEqualStrings("openai", providerName("api.openai.com"));
+    try std.testing.expectEqualStrings("openai", providerName("127.0.0.1"));
+    try std.testing.expectEqualStrings("openai", providerName("notopenrouter.ai"));
+}

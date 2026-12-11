@@ -1546,6 +1546,149 @@ def check_compressed_error(binary: Path, root: Path) -> None:
             thread.join()
 
 
+class Collector(BaseHTTPRequestHandler):
+    """The loopback OTLP/HTTP receiver: every POST as its path, lower-cased headers and parsed body."""
+
+    posts: ClassVar[list[tuple[str, dict[str, str], Any]]] = []
+
+    def do_POST(self) -> None:
+        raw = self.rfile.read(int(self.headers["content-length"]))
+        Collector.posts.append((self.path, {k.lower(): v for k, v in self.headers.items()}, json.loads(raw)))
+        self.send_response(200)
+        self.send_header("content-length", "0")
+        self.end_headers()
+
+    # because: BaseHTTPRequestHandler declares this parameter name
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+        """Keep the check's output free of access logs."""
+
+
+def otlp_attrs(items: list[dict[str, Any]]) -> dict[str, Any]:
+    """OTLP JSON attributes as key to value, the value's type wrapper removed."""
+    return {a["key"]: next(iter(a["value"].values())) for a in items}
+
+
+TRACE_ID = "0af7651916cd43dd8448eb211c80319c"
+PARENT_SPAN_ID = "b7ad6b7169203331"
+
+
+def check_otel_export(binary: Path, root: Path, url: str, endpoint: str) -> None:
+    """Two tool turns exported: spans under the TRACEPARENT parent, token and duration histograms."""
+    Provider.reset()
+    Provider.tool_call_args = json.dumps({"command": "env"})
+    Collector.posts.clear()
+    result = invoke(
+        binary,
+        root,
+        url,
+        ["--max-turns", "2", "run it"],
+        "",
+        OTEL_EXPORTER_OTLP_ENDPOINT=endpoint + "/",
+        OTEL_EXPORTER_OTLP_HEADERS="x-token=a%20b",
+        OTEL_RESOURCE_ATTRIBUTES="deployment.environment=ci",
+        TRACEPARENT=f"00-{TRACE_ID}-{PARENT_SPAN_ID}-01",
+        TRACESTATE="k=v",
+    )
+    Provider.tool_call_args = ""
+    expect(result.returncode == 3 and "otel" not in result.stderr, result.stderr)
+    # Neither the export credential nor the caller's span reaches a tool.
+    tool_output = Provider.seen[-1]["messages"][-1]["content"]
+    expect("OTEL_EXPORTER_OTLP_ENDPOINT=" in tool_output, tool_output)
+    expect("x-token" not in tool_output and "TRACEPARENT" not in tool_output, tool_output)
+    posts = {path: (headers, body) for path, headers, body in Collector.posts}
+    expect(sorted(posts) == ["/v1/metrics", "/v1/traces"] and len(Collector.posts) == 2, Collector.posts)
+    for headers, _ in posts.values():
+        expect(headers.get("x-token") == "a b" and headers.get("content-type") == "application/json", headers)
+
+    traces = posts["/v1/traces"][1]["resourceSpans"][0]
+    resource = otlp_attrs(traces["resource"]["attributes"])
+    expect(resource["service.name"] == "microagent" and resource["deployment.environment"] == "ci", resource)
+    expect(resource["service.version"], resource)
+    spans = traces["scopeSpans"][0]["spans"]
+    names = [s["name"] for s in spans]
+    model = "chat deepseek/deepseek-v4-flash"
+    expect(sorted(names) == [model] * 2 + ["execute_tool bash"] * 2 + ["invoke_agent microagent"], names)
+    root_span = spans[names.index("invoke_agent microagent")]
+    expect(root_span["parentSpanId"] == PARENT_SPAN_ID and root_span["traceState"] == "k=v", root_span)
+    expect(otlp_attrs(root_span["attributes"])["gen_ai.agent.name"] == "microagent", root_span)
+    for span in spans:
+        expect(span["traceId"] == TRACE_ID and "status" not in span, span)
+        expect(span is root_span or span["parentSpanId"] == root_span["spanId"], span)
+    chat = spans[names.index(model)]
+    expect(chat["kind"] == 3, chat)
+    expect(
+        otlp_attrs(chat["attributes"])
+        == {
+            "gen_ai.operation.name": "chat",
+            "gen_ai.provider.name": "openai",
+            "gen_ai.request.model": "deepseek/deepseek-v4-flash",
+            "server.address": "127.0.0.1",
+            "server.port": url.split(":")[2].split("/", maxsplit=1)[0],
+            "gen_ai.response.finish_reasons": {"values": [{"stringValue": "tool_calls"}]},
+            "gen_ai.usage.input_tokens": "10",
+            "gen_ai.usage.output_tokens": "1",
+        },
+        chat,
+    )
+    tool = otlp_attrs(spans[names.index("execute_tool bash")]["attributes"])
+    expect(tool == {"gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "bash"}, tool)
+
+    metrics = {m["name"]: m for m in posts["/v1/metrics"][1]["resourceMetrics"][0]["scopeMetrics"][0]["metrics"]}
+    expect(metrics["gen_ai.client.token.usage"]["unit"] == "{token}", metrics)
+    expect(metrics["gen_ai.client.operation.duration"]["unit"] == "s", metrics)
+    sums = {}
+    for metric in metrics.values():
+        expect(metric["histogram"]["aggregationTemporality"] == 2, metric)
+        for point in metric["histogram"]["dataPoints"]:
+            expect(len(point["bucketCounts"]) == len(point["explicitBounds"]) + 1 and point["count"] == "2", point)
+            attributes = otlp_attrs(point["attributes"])
+            sums[metric["name"], attributes.get("gen_ai.token.type")] = point["sum"]
+    expect(
+        sums.keys()
+        == {
+            ("gen_ai.client.token.usage", "input"),
+            ("gen_ai.client.token.usage", "output"),
+            ("gen_ai.client.operation.duration", None),
+        },
+        sums,
+    )
+    expect(sums["gen_ai.client.token.usage", "input"] == 20 and sums["gen_ai.client.token.usage", "output"] == 2, sums)
+
+
+def check_otel_config(binary: Path, root: Path, url: str, endpoint: str) -> None:
+    """An invalid TRACEPARENT is ignored, no endpoint exports nothing, and what cannot be used exits 2."""
+    Provider.reset()
+    Collector.posts.clear()
+    result = invoke(binary, root, url, ["hi"], "", OTEL_EXPORTER_OTLP_ENDPOINT=endpoint, TRACEPARENT="00-bogus")
+    expect(result.returncode == 0, result.stderr)
+    traces = next(body for path, _, body in Collector.posts if path == "/v1/traces")
+    (root_span,) = (s for s in traces["resourceSpans"][0]["scopeSpans"][0]["spans"] if s["name"].startswith("invoke"))
+    expect("parentSpanId" not in root_span and root_span["traceId"] != TRACE_ID, root_span)
+
+    Collector.posts.clear()
+    result = invoke(binary, root, url, ["hi"], "", TRACEPARENT=f"00-{TRACE_ID}-{PARENT_SPAN_ID}-01")
+    expect(result.returncode == 0 and not Collector.posts, (result.stderr, Collector.posts))
+
+    for name, value, says in (
+        ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc", "only http/json is supported"),
+        ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is not supported"),
+    ):
+        result = invoke(binary, root, url, ["hi"], "", OTEL_EXPORTER_OTLP_ENDPOINT=endpoint, **{name: value})
+        expect(result.returncode == 2 and says in result.stderr and not Provider.seen, result.stderr)
+
+
+def check_otel(binary: Path, root: Path, url: str) -> None:
+    with ThreadingHTTPServer(("127.0.0.1", 0), Collector) as collector:
+        thread = Thread(target=collector.serve_forever, daemon=True)
+        thread.start()
+        try:
+            check_otel_export(binary, root, url, f"http://127.0.0.1:{collector.server_port}")
+            check_otel_config(binary, root, url, f"http://127.0.0.1:{collector.server_port}")
+        finally:
+            collector.shutdown()
+            thread.join()
+
+
 def load_harbor() -> ModuleType:
     # Exercise the actual readers without installing Harbor or starting a container.
     base = ModuleType("harbor.agents.base")
@@ -1805,6 +1948,7 @@ if __name__ == "__main__":
             check_acp_envelopes(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_acp_session_paths(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_tool_table_keys(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_otel(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_compressed_error(binary, Path(temp))
             check_harbor_numbers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_harbor_connection_values(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

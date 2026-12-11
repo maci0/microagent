@@ -339,6 +339,10 @@ pub const ChatResult = struct {
     calls: std.ArrayList(ToolCall) = .empty,
     prompt_tokens: u64 = 0,
     completion_tokens: u64 = 0,
+    /// Whether a frame carried `prompt_tokens` or `completion_tokens`, so a
+    /// count the provider never sent is not read as zero.
+    prompt_reported: bool = false,
+    completion_reported: bool = false,
     reasoning_tokens: u64 = 0,
     total_tokens: u64 = 0,
     cached_tokens: u64 = 0,

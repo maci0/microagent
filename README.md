@@ -145,13 +145,33 @@ prints one either way); the model's stdout stays text. [docs/usage.md](docs/usag
 environment variables, the config file, the tools and their credential guards, the stdout and
 session-log formats, exit codes, retries, gauntlet and ACP clients, and self-update.
 
+## OpenTelemetry
+
+Export is off until an endpoint is named, unlike the spec's localhost default, so a run makes no
+connection nobody asked for:
+
+```sh
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318     # OTLP/HTTP JSON, the only protocol
+export OTEL_EXPORTER_OTLP_HEADERS="authorization=Bearer%20$TOKEN"
+TRACEPARENT=00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01 microagent "fix the test"
+```
+
+A run exports an `invoke_agent microagent` root span (parented by a valid `TRACEPARENT`), a
+`chat {model}` span per model request and an `execute_tool {tool}` span per tool call, with GenAI
+semantic-convention attributes, plus cumulative `gen_ai.client.token.usage` and
+`gen_ai.client.operation.duration` histograms. Prompts, file contents, tool arguments and results
+are never exported. `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_METRIC_EXPORT_INTERVAL`
+and `OTEL_SDK_DISABLED` work as the spec says; any other `OTEL_EXPORTER_OTLP_*` or `OTEL_*_EXPORTER`
+variable exits 2. A collector that is down costs a line on stderr, never the run. Details are in
+[docs/usage.md](docs/usage.md#opentelemetry).
+
 ## Status
 
 Version 0.41.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; an interactive session with `--repl`; repository instructions read
 from `AGENTS.md`; skills; MCP servers over stdio and over HTTP; the Agent Client Protocol
-(`microagent acp`) for editor and harness clients; the session log; verified self-update;
-reproducible release builds for Linux and macOS.
+(`microagent acp`) for editor and harness clients; the session log; OpenTelemetry export;
+verified self-update; reproducible release builds for Linux and macOS.
 
 Deliberately absent: session restoration across process restarts, parallel tool calls, a TUI and
 Windows builds. ACP can resume sessions retained by the current connection; gauntlet's `--retries`
