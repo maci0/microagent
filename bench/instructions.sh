@@ -194,6 +194,69 @@ ranged read of a 512 KB line|main.test.a ranged read of a long line|1
 ROWS
 rows="$work/rows"
 
+# Exact decimal products for the band checks below, in awk functions over
+# the spellings (appended with the check each runs, since mawk runs no
+# command-line END after a functions-only `-f` file): neither shell
+# `$(( ))` (a signed long that wraps past
+# 2^63, which turned a sys.maxsize tolerance's band negative) nor an awk
+# double (which cannot spell every integer past 2^53, so per
+# 9097271247288401 against want 9007199254740991 at a 1% tolerance read
+# ratio 101 and no verdict where the exact cross-product is past the
+# band) decides a comparison whose products pass either bound. The
+# helpers multiply and add decimal spellings digit by digit and compare
+# them by length then digits, so every input spelling the checks admit
+# -- a sample count, a recorded baseline, a tolerance up to the largest
+# signed spelling -- is compared exactly, with no bound a wider spelling
+# could pass.
+cat >"$work/bigint.awk" <<'BIGINT'
+function norm(s) { while (length(s) > 1 && substr(s, 1, 1) == "0") s = substr(s, 2); return s }
+function addstr(a, b,    i, j, carry, t, out) {
+	a = norm(a); b = norm(b); i = length(a); j = length(b); carry = 0; out = ""
+	while (i > 0 || j > 0 || carry) {
+		t = carry + (i > 0 ? substr(a, i, 1) + 0 : 0) + (j > 0 ? substr(b, j, 1) + 0 : 0)
+		out = (t % 10) out; carry = int(t / 10); i--; j--
+	}
+	return out == "" ? "0" : out
+}
+function mulstr(a, b,    n, i, j, da, carry, t, out, s) {
+	a = norm(a); b = norm(b)
+	if (a == "0" || b == "0") return "0"
+	n = length(a) + length(b)
+	for (i = 1; i <= n; i++) out[i] = 0
+	for (i = length(a); i >= 1; i--) {
+		da = substr(a, i, 1) + 0; carry = 0
+		for (j = length(b); j >= 1; j--) {
+			t = out[i+j] + da * (substr(b, j, 1) + 0) + carry
+			out[i+j] = t % 10; carry = int(t / 10)
+		}
+		out[i] += carry
+	}
+	s = ""
+	for (i = 1; i <= n; i++) if (out[i] != 0 || s != "") s = s out[i]
+	return s == "" ? "0" : s
+}
+function subdec(a, b,    i, da, db, borrow, t, out) {
+	a = norm(a); b = norm(b); out = ""; borrow = 0
+	for (i = 0; i < length(a); i++) {
+		da = substr(a, length(a) - i, 1) + 0
+		db = i < length(b) ? substr(b, length(b) - i, 1) + 0 : 0
+		t = da - db - borrow
+		if (t < 0) { t += 10; borrow = 1 } else borrow = 0
+		out = (t % 10) out
+	}
+	return norm(out)
+}
+function cmpstr(a, b,    i, da, db) {
+	a = norm(a); b = norm(b)
+	if (length(a) != length(b)) return length(a) > length(b) ? 1 : -1
+	for (i = 1; i <= length(a); i++) {
+		da = substr(a, i, 1); db = substr(b, i, 1)
+		if (da != db) return da > db ? 1 : -1
+	}
+	return 0
+}
+BIGINT
+
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$root/.zig-cache/global}"
 # Where a full `zig build test` leaves its build_options: zig 0.17 writes
 # `.zig-cache/o/<hash>/options.zig`; older caches spell `.zig-cache/c/...`.
@@ -292,6 +355,58 @@ if [ -z "$lib" ] || [ ! -d "$lib" ]; then
 	}
 	lib=$(dirname "$std")
 fi
+
+# Median of the sorted sample spellings in file $1, $2 lines of it, in shell
+# integers. The file is sorted with `sort -n` by the caller, so the middle
+# spelling or pair is read off in one pass that stores only those two: an
+# even count's mean as a + (b - a) / 2 (a <= b, so the difference is
+# non-negative and shell division truncates toward zero, which is the floor
+# the median has always taken), an odd count's middle spelling printed as
+# spelled rather than through a number. A spelling that is not plain decimal
+# digits refuses the row instead of spelling a median over it.
+sample_median() {
+	_median_file=$1
+	_median_lines=$2
+	_median_lo=
+	_median_hi=
+	_median_n=0
+	while IFS= read -r _median_line || [ -n "$_median_line" ]; do
+		_median_n=$((_median_n + 1))
+		case "$_median_line" in
+		'' | *[!0-9]*)
+			printf 'bench/instructions.sh: a sample spelling %s is not a plain decimal count, so no median can be taken over it\n' "$_median_line" >&2
+			return 1
+			;;
+		esac
+		# Normalise leading zeros once: an all-zero spelling rides on the
+		# single digit 0 below, and a padded spelling reads decimal in
+		# `$(( ))` rather than as octal (the RUNS/TOLERANCE strip above).
+		_median_line=${_median_line#"${_median_line%%[!0]*}"}
+		_median_line=${_median_line:-0}
+		# Position the middle: for an even count the pair is at n/2 and
+		# n/2 + 1, for an odd count the single middle at (n + 1) / 2. Both
+		# are reached by testing this line's place against the line
+		# count, so no other spelling is kept.
+		if [ $((_median_lines % 2)) -eq 1 ] && [ "$_median_n" -eq $(((_median_lines + 1) / 2)) ]; then
+			_median_lo=$_median_line
+		fi
+		if [ $((_median_lines % 2)) -eq 0 ] && [ "$_median_n" -eq $((_median_lines / 2)) ]; then
+			_median_lo=$_median_line
+		fi
+		if [ $((_median_lines % 2)) -eq 0 ] && [ "$_median_n" -eq $((_median_lines / 2 + 1)) ]; then
+			_median_hi=$_median_line
+		fi
+	done <"$_median_file"
+	[ "$_median_n" -eq "$_median_lines" ] && [ -n "$_median_lo" ] || {
+		printf 'bench/instructions.sh: %s lines were read where %s samples were counted, so the median would be over a different run than the row measured\n' "$_median_n" "$_median_lines" >&2
+		return 1
+	}
+	if [ $((_median_lines % 2)) -eq 1 ]; then
+		printf '%s\n' "$_median_lo"
+	else
+		printf '%s\n' $((_median_lo + (_median_hi - _median_lo) / 2))
+	fi
+}
 
 # Median of $runs samples of one binary. The median, not the mean, because the
 # first run pays for the page faults on a binary that was just written and the
@@ -494,22 +609,19 @@ measure() {
 	# it, which the caller compares against the band the row is judged in. A
 	# run whose samples move by as much as the band has no verdict to give,
 	# whatever its median says.
-	# The even median is taken off the lower middle sample rather than as
-	# (a + b) / 2, so the sum never has to be spelled: a pair whose sum
-	# passes what an awk double holds exactly loses its low digits to the
-	# spelling before the division, and printed back below 2^53 the median
-	# reads a count neither sample retired. Counts here stay far under
-	# that, but the form that cannot spell the sum is the one that stays
-	# right if a row's samples ever reach it.
-	median=$(awk '{ v[NR] = $1 } END {
-		if (NR % 2) print v[(NR + 1) / 2]
-		else print int(v[NR / 2] + (v[NR / 2 + 1] - v[NR / 2]) / 2)
-	}' "$samples")
+	# The median is spelled out in shell integers and the even case taken
+	# as a + (b - a) / 2, not in an awk double: a double cannot spell every
+	# integer past 2^53, so two samples there lose their middle --
+	# 9007199254740992 and 9007199254740994 averaged in a double to
+	# 9007199254740992, where the mean is 9007199254740993. The shell form
+	# keeps every digit either sample spelling holds, and (b - a) cannot
+	# grow past either sample, so no sum has to be spelled either.
+	median=$(sample_median "$samples" "$sample_lines") || return 3
 	cycle_median=-
 	cycle_lines=$sample_lines
 	if [ "$cycles_ok" -eq 1 ] && [ -s "$cycle_samples" ] && [ "$cycle_lines" -eq "$runs" ]; then
 		sort -n -o "$cycle_samples" "$cycle_samples"
-		cycle_median=$(awk '{ v[NR] = $1 } END { if (NR % 2) print v[(NR + 1) / 2]; else print int(v[NR / 2] + (v[NR / 2 + 1] - v[NR / 2]) / 2) }' "$cycle_samples")
+		cycle_median=$(sample_median "$cycle_samples" "$cycle_lines") || cycle_median=-
 	fi
 	printf '%s %s %s\n' "$median" "$warm_spread" "$cycle_median"
 }
@@ -607,14 +719,16 @@ while IFS='|' read -r name filter units; do
 	# to prevent. With `RUNS=1` there is no repeat to compare, and the row is
 	# judged on the one sample the caller asked for.
 	if [ "$per" != - ] && [ "$per" -gt 0 ] && [ "$spread" -gt 0 ]; then
-		# spread/units > per*tol/100, cross-multiplied. Done in awk, not
-		# shell arithmetic: shell `$(( ))` is a signed long that wraps, so
-		# `per * tolerance * units` with tolerance at sys.maxsize went
-		# negative and a spread the band plainly covers read as wider than
-		# it. Awk doubles lose exactness past 2^53 in the same way, but
-		# only far past any plausible count here, and only in the last
-		# digits -- never the sign, which is what the wrap flipped.
-		spread_wide=$(awk -v spread="$spread" -v per="$per" -v tol="$tolerance" -v units="$units" 'BEGIN { print (spread * 100 > per * tol * units) }') || exit 2
+		# spread/units > per*tol/100, cross-multiplied as spread*100 >
+		# per*tol*units. Done over the spellings by the bigint helpers
+		# above ($work/bigint.awk), not in shell arithmetic or an awk
+		# double, either of which a wide spelling passes: shell `$(( ))`
+		# is a signed long that wraps, so `per * tolerance * units` with
+		# tolerance at sys.maxsize went negative and a spread the band
+		# plainly covers read as wider than it, and an awk double cannot
+		# spell the products past 2^53 exactly. The spelling form decides
+		# each of those at its exact value.
+		spread_wide=$( { cat "$work/bigint.awk"; printf '%s\n' 'END { print (cmpstr(mulstr(spread, "100"), mulstr(mulstr(per, tol), units)) > 0) }'; } | awk -f - -v spread="$spread" -v per="$per" -v tol="$tolerance" -v units="$units" /dev/null) || exit 2
 		if [ "$spread_wide" = 1 ]; then
 			printf 'bench/instructions.sh: row %s repeats by %s instructions over %s units, which is a wider spread than the +/-%s%% band it is judged in (%s per unit): the machine moved the number, so this run has no verdict to give\n' \
 				"$name" "$spread" "$units" "$tolerance" "$per" >&2
@@ -647,13 +761,17 @@ while IFS='|' read -r name filter units; do
 			exit 2
 		}
 
-		# Keep ratios and tolerance arithmetic in awk so a large count
-		# or percentage cannot wrap a shell integer.
-		direction=$(awk -v per="$per" -v want="$want" -v tol="$tolerance" 'BEGIN {
-			ratio = per * 100 / want
-			if (ratio > 100 + tol) print "regressed"
-			else if (ratio < 100 - tol) print "improved"
-		}') || exit 2
+		# Keep the band comparison over the spellings by the bigint
+		# helpers above ($work/bigint.awk), cross-multiplied so no ratio
+		# is formed: regressed is per*100 > want*(100+tol) and improved
+		# is per*100 < want*(100-tol) when tol <= 100, and nothing when
+		# tol > 100, where 100-tol would go negative and every
+		# non-negative per is inside the band on the low side (the
+		# `100 - tol` an awk double formed at a sys.maxsize tolerance
+		# spelled -9.2e18 and read every row improved). Spellings past
+		# either arithmetic's bound -- a recorded baseline, a tolerance
+		# at the signed ceiling -- are decided at their exact values.
+		direction=$( { cat "$work/bigint.awk"; printf '%s\n' 'END { lo = mulstr(per, "100"); if (cmpstr(lo, mulstr(want, addstr("100", tol))) > 0) print "regressed"; else if (cmpstr(tol, "100") <= 0 && cmpstr(lo, mulstr(want, subdec("100", tol))) < 0) print "improved" }'; } | awk -f - -v per="$per" -v want="$want" -v tol="$tolerance" /dev/null) || exit 2
 		if [ "$direction" = regressed ]; then
 			printf '  REGRESSION: %s is %s per unit, baseline %s (band +/-%s%%): fix the code that retired more\n' \
 				"$name" "$per" "$want" "$tolerance"
