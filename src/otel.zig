@@ -871,6 +871,45 @@ test "a non-finite or negative observation is dropped, never persisted" {
     try std.testing.expectEqual(@as(u64, 1), t.points.items[0].count);
     try std.testing.expectEqual(@as(f64, 0), t.points.items[0].sum);
     try std.testing.expectEqual(@as(f64, 0), t.points.items[0].min);
+    // The fold keeps +0.0 bits (sign clear), not -0.0, in sum and min.
+    try std.testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(t.points.items[0].sum)));
+    try std.testing.expectEqual(@as(u64, 0), @as(u64, @bitCast(t.points.items[0].min)));
+}
+
+test "histogram buckets, sum and extremes keep the scalar bits at the edges" {
+    var t: Telemetry = .{ .gpa = std.testing.allocator, .io = std.testing.io, .cfg = undefined, .client = undefined, .started_ns = 0 };
+    defer {
+        for (t.points.items) |p| {
+            t.gpa.free(p.model);
+            t.gpa.free(p.provider);
+        }
+        t.points.deinit(t.gpa);
+    }
+    // A value on a bound lands in that bound's bucket (v <= b); the next
+    // f64 past it lands in the next bucket; the smallest subnormal lands
+    // in bucket 0. Durations are f64-native, so none of these is refused.
+    t.observe(.duration, "", "model", "provider", "", 0.01);
+    t.observe(.duration, "", "model", "provider", "", std.math.nextAfter(f64, 0.01, std.math.inf(f64)));
+    t.observe(.duration, "", "model", "provider", "", 5e-324);
+    try std.testing.expectEqual(@as(usize, 1), t.points.items.len);
+    try std.testing.expectEqual(@as(u64, 3), t.points.items[0].count);
+    try std.testing.expectEqual(@as(u64, 2), t.points.items[0].counts[0]);
+    try std.testing.expectEqual(@as(u64, 1), t.points.items[0].counts[1]);
+    // Sequential scalar sum (no reassociation): ((0.01 + next) + 5e-324).
+    // 5e-324 is far below one ulp of the partial sum, so the third add
+    // changes no bit; a regrouped or fused form would land elsewhere.
+    try std.testing.expectEqual(0.01 + std.math.nextAfter(f64, 0.01, std.math.inf(f64)), t.points.items[0].sum);
+    try std.testing.expectEqual(5e-324, t.points.items[0].min);
+    try std.testing.expectEqual(std.math.nextAfter(f64, 0.01, std.math.inf(f64)), t.points.items[0].max);
+    // Past the last duration bound lands in the overflow bucket, and a
+    // second near-max observation saturates the sum at floatMax (never
+    // inf, which is not a JSON number) while count and bucket still move.
+    t.observe(.duration, "", "model", "provider", "", std.math.floatMax(f64));
+    t.observe(.duration, "", "model", "provider", "", std.math.floatMax(f64));
+    try std.testing.expectEqual(@as(u64, 5), t.points.items[0].count);
+    try std.testing.expectEqual(@as(u64, 2), t.points.items[0].counts[duration_bounds.len]);
+    try std.testing.expectEqual(std.math.floatMax(f64), t.points.items[0].sum);
+    try std.testing.expectEqual(std.math.floatMax(f64), t.points.items[0].max);
 }
 
 test "a token count past exact f64 range is dropped, and a huge sum saturates" {
