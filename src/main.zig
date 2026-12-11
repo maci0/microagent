@@ -4510,12 +4510,19 @@ const CallHistory = struct {
     /// next turn's first call look new: a run that only writes has nothing to
     /// loop on, and the count is not raised against a turn that was never
     /// compared with anything.
-    fn record(self: *CallHistory, calls: []const chat_mod.ToolCall) !void {
+    ///
+    /// `repeatable` aligns with `calls`: the judgement `repeatedTurn` already
+    /// made for this turn (see there). A shorter slice, or an empty one from a
+    /// caller that made no judgement, leaves the tail to be judged here, so a
+    /// slice past the stream's call cap is still entered exactly. Re-deriving
+    /// the whole turn here parsed an `ast` call's arguments a second time for
+    /// every recorded call.
+    fn record(self: *CallHistory, calls: []const chat_mod.ToolCall, repeatable: []const bool) !void {
         var it = self.set.keyIterator();
         while (it.next()) |key| self.arena.free(key.*);
         self.set.clearRetainingCapacity();
-        for (calls) |call| {
-            if (!isRepeatable(call.name, call.args.items)) continue;
+        for (calls, 0..) |call, i| {
+            if (!(if (i < repeatable.len) repeatable[i] else isRepeatable(call.name, call.args.items))) continue;
             const key = try callKey(self.arena, call.name, call.args.items);
             errdefer self.arena.free(key);
             try self.set.put(self.arena, key, {});
@@ -4574,20 +4581,29 @@ fn isRepeatable(call_name: []const u8, args: []const u8) bool {
 /// raising it: there is no evidence a run that only writes is stuck, and
 /// `stuck_repeat_turns` rounds of nothing would otherwise stop every run that
 /// makes its changes in one turn, which is most of them.
-fn repeatedTurn(calls: []const chat_mod.ToolCall, history: *CallHistory, rounds: *usize) bool {
-    // One judgement per call for the whole turn, on the stack: at most
-    // `max_tool_calls` calls reach here, so the buffer is fixed-size and the
-    // turn spends no allocation to avoid re-parsing an `ast` call's arguments
-    // in both `hasRepeatableCall` and `madeProgress` below.
-    var repeatable: [stream_mod.max_tool_calls]bool = undefined;
+fn repeatableJudgements(calls: []const chat_mod.ToolCall, buf: *[stream_mod.max_tool_calls]bool) []const bool {
+    // One judgement per call for the whole turn, on the caller's stack: at
+    // most `max_tool_calls` calls reach the loop detector, so the buffer is
+    // fixed-size and the turn spends no allocation. Beyond the cap a longer
+    // slice is judged by its readers here, per call, and still exactly.
+    const n = @min(calls.len, buf.len);
+    for (calls[0..n], 0..) |call, i| buf[i] = isRepeatable(call.name, call.args.items);
+    return buf[0..n];
+}
+
+fn repeatedTurn(calls: []const chat_mod.ToolCall, history: *CallHistory, rounds: *usize, repeatable: []const bool) bool {
     var n_repeatable: usize = 0;
-    for (calls, 0..) |call, i| {
-        const rep = isRepeatable(call.name, call.args.items);
-        if (i < repeatable.len) repeatable[i] = rep;
-        if (rep) n_repeatable += 1;
-    }
+    for (repeatable) |rep| if (rep) {
+        n_repeatable += 1;
+    };
+    // Past the judgement buffer (past the stream's call cap) the judgement is
+    // made once here for the count, and by `madeProgress` per lookup below;
+    // within it, `repeatable` is that judgement and nothing is re-derived.
+    for (calls[repeatable.len..]) |call| if (isRepeatable(call.name, call.args.items)) {
+        n_repeatable += 1;
+    };
     if (n_repeatable != 0) {
-        if (history.madeProgress(calls, repeatable[0..@min(calls.len, repeatable.len)])) {
+        if (history.madeProgress(calls, repeatable)) {
             rounds.* = 0;
         } else {
             rounds.* += 1;
@@ -4751,8 +4767,15 @@ fn runTurn(
         // than the ones before it. A run that is about to be stopped has no
         // next turn, so recording after the check would only ever be the path
         // that returns `.wants_tools`.
-        const stuck = repeatedTurn(result.calls.items, history, rounds);
-        history.record(result.calls.items) catch |err| switch (err) {
+        // One `isRepeatable` judgement per call serves both the check and
+        // the recording below: an `ast` call's arguments are parsed once for
+        // the turn, not once per reader. The buffer is on the stack and
+        // fixed-size, as in `repeatableJudgements`; a slice past the stream's
+        // call cap is judged per call by each reader, still exactly.
+        var judgement_buf: [stream_mod.max_tool_calls]bool = undefined;
+        const judgement = repeatableJudgements(result.calls.items, &judgement_buf);
+        const stuck = repeatedTurn(result.calls.items, history, rounds, judgement);
+        history.record(result.calls.items, judgement) catch |err| switch (err) {
             // The history is a diagnostic: a run that cannot afford the
             // bookkeeping still runs, and loses only the loop bound.
             error.OutOfMemory => net.note(io, arena, "microagent: the turn's tool calls could not be recorded for loop detection (OutOfMemory); a stuck run will stop at the turn ceiling instead\n", .{}),
@@ -7437,28 +7460,31 @@ test "a model that asks the same tool call over and over is stopped before the t
     var history = CallHistory.init(std.testing.allocator);
     defer history.deinit();
     var rounds: usize = 0;
+    var judgement_buf: [stream_mod.max_tool_calls]bool = undefined;
 
     var calls = [_]chat_mod.ToolCall{try newCall(arena, "call_0", "read", "{\"path\":\"src/main.zig\"}")};
 
     // The first turn has nothing to be judged against -- the set is empty, so
     // every call in it is new -- and it is recorded. A run is allowed one look
-    // before the bound means anything.
-    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds));
-    try history.record(&calls);
+    // before the bound means anything. One judgement serves the check and
+    // the recording, as it does in `runTurn`.
+    const judgement = repeatableJudgements(&calls, &judgement_buf);
+    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds, judgement));
+    try history.record(&calls, judgement);
 
     // The next three are the same question, and a round or two of that is not
     // a stuck model: a run that re-reads a file it has just written, or reruns
     // a test it has just run, is doing what it was asked.
-    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds));
-    try history.record(&calls);
-    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds));
-    try history.record(&calls);
+    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds, judgement));
+    try history.record(&calls, judgement);
+    try std.testing.expect(!repeatedTurn(&calls, &history, &rounds, judgement));
+    try history.record(&calls, judgement);
     try std.testing.expectEqual(@as(usize, 2), rounds);
 
     // The third round of it is the bound, and the run stops there rather than
     // at the turn ceiling, which at its default is a thousand billed requests
     // away.
-    try std.testing.expect(repeatedTurn(&calls, &history, &rounds));
+    try std.testing.expect(repeatedTurn(&calls, &history, &rounds, judgement));
     try std.testing.expectEqual(@as(usize, stuck_repeat_turns), rounds);
 
     // A turn that asks for something new clears the count, so a run that loops,
@@ -7466,9 +7492,10 @@ test "a model that asks the same tool call over and over is stopped before the t
     // the strength of a loop it has already come out of.
     rounds = 0;
     var other = [_]chat_mod.ToolCall{try newCall(arena, "call_1", "read", "{\"path\":\"src/chat.zig\"}")};
-    try std.testing.expect(!repeatedTurn(&other, &history, &rounds));
+    const other_judgement = repeatableJudgements(&other, &judgement_buf);
+    try std.testing.expect(!repeatedTurn(&other, &history, &rounds, other_judgement));
     try std.testing.expectEqual(@as(usize, 0), rounds);
-    try history.record(&other);
+    try history.record(&other, other_judgement);
 }
 
 test "the loop detector counts the calls that only look, and leaves the ones that write alone" {
@@ -7478,14 +7505,16 @@ test "the loop detector counts the calls that only look, and leaves the ones tha
     var history = CallHistory.init(std.testing.allocator);
     defer history.deinit();
     var rounds: usize = 0;
+    var judgement_buf: [stream_mod.max_tool_calls]bool = undefined;
 
     // A turn of nothing but writes has nothing to compare, so it must not be
     // counted as a round: a model that makes its whole change in one turn is
     // working, and three such turns is most runs.
     var write = [_]chat_mod.ToolCall{try newCall(arena, "w0", "write", "{\"path\":\"a\",\"content\":\"b\"}")};
     for (0..stuck_repeat_turns + 3) |_| {
-        try std.testing.expect(!repeatedTurn(&write, &history, &rounds));
-        try history.record(&write);
+        const judgement = repeatableJudgements(&write, &judgement_buf);
+        try std.testing.expect(!repeatedTurn(&write, &history, &rounds, judgement));
+        try history.record(&write, judgement);
     }
     try std.testing.expectEqual(@as(usize, 0), rounds);
 
@@ -7494,8 +7523,9 @@ test "the loop detector counts the calls that only look, and leaves the ones tha
     // repeating.
     var refused = [_]chat_mod.ToolCall{try newCall(arena, "x0", "deploy", "{}")};
     for (0..stuck_repeat_turns + 3) |_| {
-        try std.testing.expect(!repeatedTurn(&refused, &history, &rounds));
-        try history.record(&refused);
+        const judgement = repeatableJudgements(&refused, &judgement_buf);
+        try std.testing.expect(!repeatedTurn(&refused, &history, &rounds, judgement));
+        try history.record(&refused, judgement);
     }
     try std.testing.expectEqual(@as(usize, 0), rounds);
 
@@ -7504,8 +7534,9 @@ test "the loop detector counts the calls that only look, and leaves the ones tha
     // than the model asking for the same answer again.
     var rewrite = [_]chat_mod.ToolCall{try newCall(arena, "a0", "ast", "{\"lang\":\"rust\",\"pattern\":\"$A == $A\",\"rewrite\":\"$B\",\"path\":\"src/main.zig\"}")};
     for (0..stuck_repeat_turns + 3) |_| {
-        try std.testing.expect(!repeatedTurn(&rewrite, &history, &rounds));
-        try history.record(&rewrite);
+        const judgement = repeatableJudgements(&rewrite, &judgement_buf);
+        try std.testing.expect(!repeatedTurn(&rewrite, &history, &rounds, judgement));
+        try history.record(&rewrite, judgement);
     }
     try std.testing.expectEqual(@as(usize, 0), rounds);
 
@@ -7513,10 +7544,14 @@ test "the loop detector counts the calls that only look, and leaves the ones tha
     // third round of it is the bound.
     var search = [_]chat_mod.ToolCall{try newCall(arena, "a1", "ast", "{\"lang\":\"rust\",\"pattern\":\"$A == $A\",\"path\":\"src/main.zig\"}")};
     for (0..stuck_repeat_turns) |_| {
-        try std.testing.expect(!repeatedTurn(&search, &history, &rounds));
-        try history.record(&search);
+        const judgement = repeatableJudgements(&search, &judgement_buf);
+        try std.testing.expect(!repeatedTurn(&search, &history, &rounds, judgement));
+        try history.record(&search, judgement);
     }
-    try std.testing.expect(repeatedTurn(&search, &history, &rounds));
+    {
+        const judgement = repeatableJudgements(&search, &judgement_buf);
+        try std.testing.expect(repeatedTurn(&search, &history, &rounds, judgement));
+    }
 }
 
 test "two calls are the same call only when the name and the arguments both match" {
@@ -7543,11 +7578,11 @@ test "two calls are the same call only when the name and the arguments both matc
     // The same arguments under a different tool are a different question.
     var third = [_]chat_mod.ToolCall{try newCall(arena, "c2", "read", "{}")};
     var fourth = [_]chat_mod.ToolCall{try newCall(arena, "c3", "search", "{}")};
-    try history.record(&third);
+    try history.record(&third, &.{});
     try std.testing.expect(history.madeProgress(&fourth, &.{true}));
 
     // Identical name and identical arguments is the same call.
-    try history.record(&third);
+    try history.record(&third, &.{});
     try std.testing.expect(!history.madeProgress(&third, &.{true}));
 
     // One argument different is a different call: a `read` of another path is
