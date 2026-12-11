@@ -221,6 +221,7 @@ pub fn build(b: *std.Build) void {
         "src/main.zig",
         "src/mcp.zig",
         "src/net.zig",
+        "src/otel.zig",
         "src/sandbox.zig",
         "src/session.zig",
         "src/setup.zig",
@@ -228,11 +229,15 @@ pub fn build(b: *std.Build) void {
         "src/stream.zig",
         "src/tool.zig",
         "src/update.zig",
+        "bench/instructions.baseline",
+        "bench/instructions.sh",
         "docs/usage.md",
         "docs/microagent.1",
         "config.example.toml",
         "integrations/harbor/microagent_agent.py",
         "integrations/harbor/README.md",
+        "scripts/check-refs-self-test.sh",
+        "scripts/lint-versions-selftest.sh",
     };
     for (fixed_inputs) |path| {
         run_tests.addFileInput(b.path(path));

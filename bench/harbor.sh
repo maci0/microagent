@@ -330,9 +330,11 @@ mkdir -p "$jobs_dir" || exit 2
 # still launched four containers on two cores and the timing read as
 # machine load, not harness work. `taskset -pc $$` names this shell's
 # affinity list (`1,3-5`, for example); count the CPUs it lists. A host
-# without taskset, or a list that does not parse, keeps the default 4:
-# naming a wrong cap is worse than none, and an explicit HARBOR_JOBS is
-# the operator's own count and is never capped here.
+# without taskset, or a list that does not parse, keeps the default 4,
+# but says so on stderr: launching the default on a mask nobody counted
+# is load the row reads as harness work, so the uncapped count must not
+# be silent. An explicit HARBOR_JOBS is the operator's own count and is
+# never capped here.
 if [ -z "${HARBOR_JOBS:-}" ]; then
 	# Each stage is invoked on its own line of assignments joined by `&&`, so a
 	# failed stage reaches the `||` rather than being masked by the last
@@ -379,7 +381,9 @@ if [ -z "${HARBOR_JOBS:-}" ]; then
 	case "$affinity_jobs" in
 	''|*[!0-9]*|0) affinity_jobs= ;;
 	esac
-	if [ -n "$affinity_jobs" ] && [ "$affinity_jobs" -lt "$jobs" ]; then
+	if [ -z "$affinity_jobs" ]; then
+		printf '%s: no CPU-affinity cap could be read (taskset missing or its list did not parse), so HARBOR_JOBS=%s launches uncapped on an uncounted mask; its timings read as machine load, not harness work\n' "$0" "$jobs" >&2
+	elif [ "$affinity_jobs" -lt "$jobs" ]; then
 		jobs=$affinity_jobs
 	fi
 fi

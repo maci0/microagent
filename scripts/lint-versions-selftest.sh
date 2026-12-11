@@ -341,6 +341,12 @@ drop_shellcheck_version() {
     grep -q "shellcheck 0.0.1, the gate runs" "$work/out" || { cat "$work/out" >&2; bad=1; }
     echo "the installed shellcheck version: refused, as it should"
   fi
+  # Removed whichever way the case went, as the ruff and yamllint fakes
+  # below are: a fake left on $work's PATH by a case the gate refused
+  # correctly, then dropped by a later failure, would answer every
+  # subsequent case's version reads and turn its refusal into this
+  # one's, so the verdict would name the wrong drift.
+  rm -f "$work/shellcheck"
 }
 drop_shellcheck_version
 
