@@ -235,6 +235,16 @@ else
 fi
 test ! -e "$work/tree" || fail "the scratch tree survived its removal after case 10"
 
+# Fewer gate runs than the cases above is a truncated selftest, not a
+# pass: a case deleted or skipped past its `run` left `$cases` short
+# while every remaining case still passed, and the line below then
+# reported that short count as the whole suite. Cases 1-9 run the gate
+# once each, and the clean-tree re-reads after cases 7, 8 and 9 run it
+# once more each: twelve runs. Case 10 never reaches `run`.
+if [ "$cases" -ne 12 ]; then
+	fail "the selftest ran $cases gate runs, not the 12 its cases issue: a case was deleted or stopped before asking"
+fi
+
 if [ "$case10_skipped" -eq 1 ]; then
 	echo "check-changelog-entry-selftest: $cases gate runs passed, case 10 skipped on this host (decides nothing here)"
 else

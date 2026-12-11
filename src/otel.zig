@@ -435,18 +435,24 @@ pub const Telemetry = struct {
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         // The real clock can step backwards (NTP, a manual set): a negative
-        // gap is no duration. Clamp it to zero rather than persisting a
-        // negative histogram value -- sum/min below zero, in the first bucket
-        // because `-5 <= 0.01` -- which no collector can read as a duration.
-        // `@max(0, ...)` also folds a NaN gap to 0, and `observe` refuses any
-        // non-finite value that remains. The subtraction is widened first,
-        // like `session.elapsedMs`: stamps at opposite ends of `i96` would
-        // overflow it (a checked build traps, a release build wraps to a
-        // bogus sign), and a gap neither clock reading a run can produce
-        // is no duration either -- `observe` drops the non-finite result.
+        // gap is no duration, and recording it as 0s would book an
+        // unmeasured request as an instant one -- a backwards step lowers
+        // the histogram's mean and min exactly as a regression gate reads
+        // them. Drop it and count it, as `observe` drops a non-finite
+        // value, rather than persisting a value no run measured. The
+        // subtraction is widened first, like `session.elapsedMs`: stamps
+        // at opposite ends of `i96` would overflow it (a checked build
+        // traps, a release build wraps to a bogus sign), and a gap
+        // neither clock reading a run can produce is no duration either
+        // -- `observe` drops the non-finite result. A gap still past
+        // f64's exact range converts non-finite and drops the same way.
         const gap_ns: i128 = @as(i128, ended) - @as(i128, started);
-        const seconds = @max(0, @as(f64, @floatFromInt(gap_ns)) / std.time.ns_per_s);
-        t.observe(.duration, "", model, provider, failure orelse "", seconds);
+        if (gap_ns < 0) {
+            t.dropped += 1;
+        } else {
+            const seconds = @as(f64, @floatFromInt(gap_ns)) / std.time.ns_per_s;
+            t.observe(.duration, "", model, provider, failure orelse "", seconds);
+        }
         if (result) |r| {
             // The counts are the histogram's only token inputs, and a count
             // past 2^53 has no exact f64 spelling: converting first would
@@ -902,6 +908,31 @@ test "a reported token count past 2^53 never reaches the histogram as its rounde
         }
     }
     try std.testing.expect(found);
+}
+
+test "a backwards clock step drops the duration instead of booking 0s" {
+    var t: Telemetry = .{ .gpa = std.testing.allocator, .io = std.testing.io, .cfg = .{
+        .traces_url = "", .metrics_url = "", .headers = &.{}, .interval_ms = 0, .resource = "", .parent = null, .traces = false, .metrics = true,
+    }, .client = undefined, .started_ns = 0 };
+    defer {
+        for (t.points.items) |p| {
+            t.gpa.free(p.model);
+            t.gpa.free(p.provider);
+        }
+        t.points.deinit(t.gpa);
+    }
+    const uri = std.Uri.parse("https://example.test/v1") catch unreachable;
+    // A stamp at the far end of the real clock's range, after any `now`
+    // a run reaches: the gap is negative whatever the host clock reads.
+    // The old clamp recorded this as a 0s duration, indistinguishable
+    // from an instant reply; dropping it leaves no duration point and
+    // counts the loss where a reader of the export can see it.
+    const far_future: i96 = @as(i96, 1) << 94;
+    var result: chat.ChatResult = .{};
+    defer result.deinit(std.testing.allocator);
+    t.chatRequest(far_future, "model", uri, &result, null);
+    try std.testing.expectEqual(@as(usize, 0), t.points.items.len);
+    try std.testing.expectEqual(@as(usize, 1), t.dropped);
 }
 
 test "providers are named by a known host, and any other host as itself" {
