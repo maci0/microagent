@@ -447,7 +447,10 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
     defer threaded.deinit();
     const io = threaded.io();
     const cpu_count = std.Thread.getCpuCount() catch 1;
-    if (cpu_count < 2) return error.SkipZigTest;
+    if (cpu_count < 2) {
+        std.debug.print("\nskipped: one CPU, so no threaded overlap to prove here\n", .{});
+        return error.SkipZigTest;
+    }
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     // The concurrent calls below grow this arena from worker threads, so
@@ -528,7 +531,10 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
     // The overlap proof the compact test cannot give: without two jobs in
     // flight at once this compared one thread with itself. Skip rather
     // than pass, so a single-worker host never reads as threaded proof.
-    if (max_in_flight.load(.acquire) < 2) return error.SkipZigTest;
+    if (max_in_flight.load(.acquire) < 2) {
+        std.debug.print("\nskipped: no two jobs overlapped, so this compared one thread with itself\n", .{});
+        return error.SkipZigTest;
+    }
     try std.testing.expectEqualSlices(u8, inline_setup_one, setup_one_slot.?);
     try std.testing.expectEqualSlices(u8, inline_setup_two, setup_two_slot.?);
     try std.testing.expectEqualSlices(u8, inline_status_one, status_one_slot.?);
@@ -548,7 +554,10 @@ test "every threaded job runs exactly once, at odd and short batch sizes" {
     defer threaded.deinit();
     const io = threaded.io();
     const cpu_count = std.Thread.getCpuCount() catch 1;
-    if (cpu_count < 2) return error.SkipZigTest;
+    if (cpu_count < 2) {
+        std.debug.print("\nskipped: one CPU, so the threaded jobs have no second thread to run on here\n", .{});
+        return error.SkipZigTest;
+    }
     const gpa = std.testing.allocator;
     const Job = struct {
         fn run(marker: u8, runs_: *std.atomic.Value(u32), out: *[64]u8) void {

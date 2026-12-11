@@ -90,6 +90,18 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 - `check-changelog-entry` now names the skip or the entry it read on every
   pass, so a green gate line shows the question was asked rather than an
   empty diff being mistaken for one.
+- The three threaded tests in `src/clispec.zig` that skip on a one-CPU host
+  or when no two jobs overlapped now print the reason they ran nothing,
+  matching every other skip in the tree, so a skipped threaded proof is
+  visible in the log rather than a silent pass.
+- The workflow self-test now checks that the project cache key in
+  `setup-zig` hashes exactly the non-`src/` inputs `build.zig` names for
+  its test run steps (and `src/**` for the rest), so a path added to one
+  list and not the other fails the gate instead of silently restoring a
+  stale cache or missing every push.
+- `bench/limit.py`'s one `type: ignore` now carries the `# because:` line
+  `lint-python` asks for, so the gate reaches the ruff checks behind it
+  on this tree instead of stopping at the marker pre-check.
 
 - A response that failed after the provider reported usage (an error frame
   after the usage frame) now adds those counts to the stdout usage line and its

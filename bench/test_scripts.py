@@ -6,6 +6,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -1209,6 +1210,51 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
             env=env,
         )
         expect(result.returncode == 0, f"{name}: {result}")
+
+    check_cache_key_inputs()
+
+
+def check_cache_key_inputs() -> None:
+    # The project cache key hashes what the build reads and where its run
+    # steps declare their inputs. Complete by file or a stale restore wins
+    # a push: but the hash list in setup-zig and the input list in build.zig
+    # live in different forms, and a path added to one and not the other
+    # turns every push touching it into a miss the same way, so the two
+    # must agree. The non-src members are the five fixed inputs build.zig
+    # names by addFileInput (plus the config it embeds, which is among
+    # them), and src/** covers every src/*.zig file the directory walk
+    # names, including one no fixed list has caught up with yet; the two
+    # spellings are checked against their source lists rather than
+    # restated a third time.
+    setup_zig = (ROOT / ".github/actions/setup-zig/action.yml").read_text(encoding="utf-8")
+    hash_list = setup_zig.split("hashFiles(", 1)[1].split(")", 1)[0]
+    hashed = set(re.findall(r"'([^']+)'", hash_list))
+    build_zig = (ROOT / "build.zig").read_text(encoding="utf-8")
+    fixed = re.search(r"const fixed_inputs = \[_\]\[\]const u8\{(.*?)\};", build_zig, re.DOTALL)
+    expect(
+        fixed is not None,
+        "build.zig no longer names its fixed test inputs in a fixed_inputs list",
+    )
+    build_inputs = {p for p in re.findall(r'"([^"]+)"', fixed.group(1)) if not p.startswith("src/")}
+    expect(
+        {"docs/usage.md", "docs/microagent.1", "config.example.toml"} <= hashed,
+        f"the cache key no longer hashes the embedded config and two tracked docs: {sorted(hashed)}",
+    )
+    expect(
+        "src/**" in hashed,
+        "the cache key no longer hashes src/**, so a new module under src/ would restore a stale "
+        f"cache: {sorted(hashed)}",
+    )
+    expect(
+        hashed <= build_inputs | {"build.zig", "build.zig.zon", "src/**"},
+        "the cache key hashes a path no build input names, so it buys misses with no coverage: "
+        f"{sorted(hashed - build_inputs - {'build.zig', 'build.zig.zon', 'src/**'})}",
+    )
+    expect(
+        build_inputs <= hashed,
+        "a build input is not hashed by the cache key, so a push touching only it restores the previous "
+        f"commit's cache as an exact hit: {sorted(build_inputs - hashed)}",
+    )
 
 
 def check_instructions(directory: Path, env: dict[str, str]) -> None:
