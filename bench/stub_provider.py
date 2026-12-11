@@ -133,8 +133,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         # One write for the whole body: the word frames, the stop frame, and
         # [DONE] are all fixed once the count is, so they are shelled together
-        # rather than written frame by frame.
-        self.wfile.write(_frames_for(self.frames) + _tail_for(self.frames))
+        # rather than written frame by frame. The count is read once into a
+        # local: Handler.frames is class state read here on a request thread,
+        # so two reads can straddle a reassignment and pair one count's frames
+        # with another's stop tail.
+        frames = self.frames
+        self.wfile.write(_frames_for(frames) + _tail_for(frames))
         self.wfile.flush()
 
     # because: the name is the one BaseHTTPRequestHandler.log_message declares

@@ -2174,12 +2174,14 @@ test "update: an installer blocked on the lock re-resolves the symlink once it h
     try tmp.dir.symLink(io, "other_bin", "microagent", .{});
     held.close(io);
 
-    var waited_ms: u64 = 0;
-    while (!done.load(.acquire) and waited_ms < 5000) : (waited_ms += 25) {
-        try net.durationMs(25).sleep(io);
-    }
-    try std.testing.expect(done.load(.acquire));
+    // Join, do not poll: `future.await` blocks until `run` returns, and `run`
+    // stores `done` before returning, so the flag read after the join is the
+    // synchronizing read the poll loop only approximated with sleeps — a load
+    // under load could spin past the old 5s bound on a merely slow installer
+    // and fail a correct run, and a 25ms poll quantum could also read `done`
+    // before `run` had finished publishing anything after the store.
     _ = future.await(io);
+    try std.testing.expect(done.load(.acquire));
 
     try expectFile(tmp.dir, "other_bin", "new-bytes");
     try expectFile(tmp.dir, "other_bin.prev", "old-other");
