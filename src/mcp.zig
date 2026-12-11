@@ -252,6 +252,14 @@ pub const Server = struct {
         };
         if (stdio.reaped) return;
         stdio.reaped = true;
+        // The child is stopped next, and a call that started before this reap
+        // may still be parked reading its stdout: mark the server dead first,
+        // so when that call unwinds it reads a server that is gone rather
+        // than one whose pipes `kill` is about to close under it. Every
+        // other death site sets `dead` before retiring; `reap` reached from
+        // `shutdown` on a live server is the one path that did not, and the
+        // next `call` would then write a fresh frame to a killed child.
+        self.dead = true;
         tool_mod.retireChildGroup(stdio.pgid);
         // Detach the stderr pipe before the kill: `Child.kill` cleanup closes
         // every non-null pipe handle it finds, this one included, while the
@@ -279,6 +287,13 @@ pub const Server = struct {
     /// the process a dead server left behind.
     fn retireIfDead(self: *Server, io: Io) void {
         if (!self.dead) return;
+        // No lock here, deliberately: every caller either holds `call_mutex`
+        // already (`Servers.call`, and `request`/`post` reached from it --
+        // the mutex is not recursive, so acquiring it here would deadlock
+        // against itself) or owns the server outright (a `connect`
+        // handshake task, one server per task, before the server is
+        // published). The one caller that arrives with neither guarantee,
+        // `shutdown`, takes `call_mutex` itself before reaping (see there).
         self.reap(io);
     }
 
@@ -1203,6 +1218,17 @@ pub const Servers = struct {
     /// holds nothing between requests, so there is nothing to close.
     pub fn shutdown(self: *Servers, io: Io) void {
         for (self.items) |*server| {
+            // A call in flight holds `call_mutex` across its round trip (see
+            // `call`): reaping underneath it would free the read-ahead buffer
+            // and kill the child while `request` is still reading through
+            // them, and closing stdin would hand that call a write on a closed
+            // descriptor. Take the same mutex, so shutdown waits for the call
+            // to finish -- or, for a waiter still queued on the mutex, runs
+            // first and that call then reads `dead` set below and refuses.
+            // Uncancelable for the same reason `call` waits uncancelably: a
+            // cancelled shutdown must not leave a server half-closed.
+            server.call_mutex.lockUncancelable(io);
+            defer server.call_mutex.unlock(io);
             // The child's own cleanup closes stdin as well, so the handle is
             // handed over by clearing the field rather than closed twice: a
             // second close of the same descriptor is a use-after-free the
@@ -2099,9 +2125,14 @@ pub fn connect(
     @memset(ready, false);
     // One thread fills the shared client's trust store before the parallel
     // handshakes below race its first TLS request (see `ensureCaBundle`).
-    // Skipped when no remote server will actually be spoken to now.
+    // Skipped when no remote server will actually be spoken to now. A lazy
+    // preset counts as spoken-to later: its first call handshakes over this
+    // same client, and `call` runs inline on the dispatch thread where the
+    // stdlib's own first-fill handles the timestamp unsynchronized, so
+    // pre-warming for it here too keeps that later handshake on the locked
+    // fast path rather than in the racing fill.
     for (spawned.items) |*server| {
-        if (server.transport == .http and !server.lazy) {
+        if (server.transport == .http) {
             ensureCaBundle(io, client);
             break;
         }
