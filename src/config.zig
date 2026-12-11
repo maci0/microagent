@@ -1464,7 +1464,6 @@ fn completedValue(arena: std.mem.Allocator, lines: *Lines, first: []const u8) ?[
     // resuming from the stripped state needs no comment fallback there.
     var balance = first_step.depth;
     var quote = first_step.quote;
-    var line_start = joined.items.len;
     while (true) {
         const peeked = lines.nextPeeked() orelse return null;
         if (peeked.opens_table) return null;
@@ -1478,11 +1477,12 @@ fn completedValue(arena: std.mem.Allocator, lines: *Lines, first: []const u8) ?[
         // N lines cost O(N^2) on its way to the 64K cap.
         // `#` outside quotes ends this line for the balance scan (the rest
         // is comment text), which is exactly where the scan resumes on the
-        // next line: no whole-value rescan on either path.
-        const step = bracketStep(balance, quote, joined.items[line_start..]);
+        // next line: no whole-value rescan on either path. The scan reads
+        // `next` itself, the slice just joined, rather than the joined
+        // buffer from the `\n` before it.
+        const step = bracketStep(balance, quote, next);
         balance = step.depth;
         quote = step.quote;
-        line_start = joined.items.len;
         if (balance <= 0) return joined.items;
     }
 }
@@ -1656,9 +1656,9 @@ fn stripComment(raw: []const u8) []const u8 {
 /// commented line were not read, and the key was refused over a comment.
 ///
 /// The newlines the comments sat on go with them, so an element carries no
-/// line break of its own. Text with no comment is returned as written.
+/// line break of its own. Text with no comment is returned as written: the
+/// scan moving no run is the scan that found none, so `raw` goes back uncopied.
 fn stripComments(arena: std.mem.Allocator, raw: []const u8) ?[]const u8 {
-    if (indexOutsideQuotes(raw, '#') == null) return raw;
     var out: std.ArrayList(u8) = .empty;
     var quote: u8 = 0;
     var i: usize = 0;
@@ -1691,6 +1691,8 @@ fn stripComments(arena: std.mem.Allocator, raw: []const u8) ?[]const u8 {
             continue;
         }
     }
+    // No comment outside quotes anywhere: `start` never moved.
+    if (start == 0) return raw;
     out.appendSlice(arena, raw[start..]) catch return null;
     return out.items;
 }
