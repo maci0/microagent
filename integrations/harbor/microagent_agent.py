@@ -315,7 +315,15 @@ def working_budget(agent_timeout: int) -> int:
     cannot disagree about which timeouts are workable.
     """
     room = agent_timeout - FINAL_TURN_ROOM_S
-    return min(int_env("MICROAGENT_BUDGET_SECONDS", DEFAULT_BUDGET_SECONDS), max(1, room))
+    return min(asked_budget(), max(1, room))
+
+
+def asked_budget() -> int:
+    """The budget the operator asked for, read once wherever the run compares
+    it against the room the timeout leaves: `working_budget` and the warning
+    that names a cut budget each read it for themselves before, so one run
+    parsed (and strip-checked) the same variable twice."""
+    return int_env("MICROAGENT_BUDGET_SECONDS", DEFAULT_BUDGET_SECONDS)
 
 
 def validate_env() -> None:
@@ -560,13 +568,17 @@ class Microagent(BaseAgent):
         # `working_budget` is the derivation `validate_env` checked, so the
         # budget refused at the command line is the one this run is given.
         agent_timeout = int_env("MICROAGENT_AGENT_TIMEOUT_SEC", DEFAULT_AGENT_TIMEOUT_SEC)
-        budget = str(working_budget(agent_timeout))
+        # The asked budget is read once and compared against the room here,
+        # which used to re-read the same variable in `working_budget` and again
+        # for the warning below.
+        asked_for = asked_budget()
+        working = min(asked_for, max(1, agent_timeout - FINAL_TURN_ROOM_S))
+        budget = str(working)
         # The cap is in this directory's README, but a benchmark is read from
         # the job log and a budget the operator set and did not get is a run
         # scored under working time nobody chose. Named here, once, with both
         # numbers, so the log says which knob was cut and to what.
-        asked_for = int_env("MICROAGENT_BUDGET_SECONDS", DEFAULT_BUDGET_SECONDS)
-        if int(budget) < asked_for:
+        if working < asked_for:
             self.logger.warning(
                 "MICROAGENT_BUDGET_SECONDS=%d exceeds the working time the %ds agent timeout "
                 "leaves after the %ds last-turn room: running with %ss",

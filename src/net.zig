@@ -471,10 +471,15 @@ fn flagDistance(w: []const u8, w_len: usize, candidate: []const u8) ?usize {
 fn codepointCount(s: []const u8) usize {
     var n: usize = 0;
     var i: usize = 0;
+    // An ASCII byte spelling a whole codepoint needs no decode to count it,
+    // which is what a flag name is in the overwhelming case: `utf8SequenceLen`
+    // validates (byte length, then decode) for every byte otherwise. Only a
+    // byte at or above 0x80 reaches the decode.
+    while (i < s.len and s[i] < 0x80) : (i += 1) n += 1;
     while (i < s.len) {
         // Bytes that are not a valid sequence are one byte each, so a run of
         // bytes that is not text still has to be walked to the end.
-        const want = chat.utf8SequenceLen(s, i);
+        const want = if (s[i] < 0x80) 1 else chat.utf8SequenceLen(s, i);
         i += if (want == 0) 1 else want;
         n += 1;
     }
@@ -506,6 +511,21 @@ fn editDistance(a: []const u8, a_len: usize, b: []const u8, b_len: usize) ?usize
     var prev_row = prev[0 .. b_len + 1];
     var cur_row = cur[0 .. b_len + 1];
     for (0..b_len + 1) |j| prev_row[j] = @intCast(j);
+    // The codepoints of `b` are cut once, here, rather than re-decoded on
+    // every row of `a`: the row loop walked `b` from the front for each
+    // codepoint of `a`, paying a `utf8SequenceLen` decode per cell for a
+    // boundary that never changes between rows. The slices below are the
+    // same ones that walk produced, in the same order.
+    var b_starts: [std.math.maxInt(u8)]usize = undefined;
+    {
+        var bj: usize = 0;
+        var j: usize = 0;
+        while (bj < b.len) : (j += 1) {
+            b_starts[j] = bj;
+            const raw_b = chat.utf8SequenceLen(b, bj);
+            bj += @max(raw_b, 1);
+        }
+    }
     var i: usize = 0;
     var at: usize = 0;
     while (i < a.len) {
@@ -514,15 +534,12 @@ fn editDistance(a: []const u8, a_len: usize, b: []const u8, b_len: usize) ?usize
         i += ca.len;
         at += 1;
         cur_row[0] = @intCast(at);
-        var j: usize = 0;
-        var bj: usize = 0;
-        while (bj < b.len) {
-            const raw_b = chat.utf8SequenceLen(b, bj);
-            const cb = b[bj .. bj + @max(raw_b, 1)];
-            bj += cb.len;
-            j += 1;
+        for (0..b_len) |j| {
+            const start = b_starts[j];
+            const end = if (j + 1 < b_len) b_starts[j + 1] else b.len;
+            const cb = b[start..end];
             const cost: u8 = if (std.mem.eql(u8, ca, cb)) 0 else 1;
-            cur_row[j] = @min(@min(cur_row[j - 1] + 1, prev_row[j] + 1), prev_row[j - 1] + cost);
+            cur_row[j + 1] = @min(@min(cur_row[j] + 1, prev_row[j + 1] + 1), prev_row[j] + cost);
         }
         // Swap the rows rather than copying the finished one over the
         // other: the copy is another O(b_len) pass per codepoint of `a`.
@@ -1262,8 +1279,10 @@ pub fn asciiLabelSuffix(host: []const u8, name: []const u8) bool {
     // nearly every host this is asked about -- is refused on it alone,
     // without scanning the labels in front of it for a byte above ASCII.
     if (!std.ascii.eqlIgnoreCase(suffix, name)) return false;
+    // The suffix already passed `eqlIgnoreCase` against `name`, whose bytes
+    // are ASCII here (`localhost`), so it carries no byte above 0x7f to find:
+    // only the labels in front of it can hold one.
     for (host[0 .. host.len - name.len - 1]) |c| if (c > 0x7f) return false;
-    for (suffix) |c| if (c > 0x7f) return false;
     return true;
 }
 
@@ -1634,6 +1653,10 @@ const http_date_year_digits = 4;
 
 /// The month a header's three-letter name names, 1 through 12, or null.
 fn monthFromName(name: []const u8) ?u32 {
+    // A month name is three letters whatever its case, so a name of any other
+    // width names none: refusing it here skips the twelve case-insensitive
+    // compares a `Sept` or an empty field used to pay.
+    if (name.len != 3) return null;
     for (calendar_months, 1..) |candidate, number| {
         if (std.ascii.eqlIgnoreCase(name, candidate)) return @intCast(number);
     }
