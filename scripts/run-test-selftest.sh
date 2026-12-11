@@ -44,7 +44,11 @@ case "$out" in
 *) fail "a skipped failing run printed no skip count: $out" ;;
 esac
 case "$out" in
-*'skipped: rg is not on PATH'*) ;;
+# The repeat is indented two spaces (run-test.sh prints '  %s'); the raw
+# line the inner command printed starts in column zero and is echoed by
+# the gate either way, so an unindented pattern matched the raw line and
+# passed with the repeat block removed.
+*'  skipped: rg is not on PATH'*) ;;
 *) fail "the skip reason was not repeated beside the count: $out" ;;
 esac
 

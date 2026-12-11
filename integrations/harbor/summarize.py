@@ -148,18 +148,38 @@ def load_job(job: Path) -> tuple[dict, list[Path]] | None:
     # harbor wrote beside the trial's other files is in it), so a job with
     # many trials costs one stat per trial rather than two, and the sort
     # keeps the row order the print below has always had.
+    #
+    # A directory with no result in it is a case that never reached a
+    # result, not a non-case: harbor writes one trial directory per task
+    # (bench/harbor.sh), so a stopped job leaves the directory behind
+    # without the result, and reading only the directories that carry one
+    # scored the trials that landed as the whole sample whenever neither
+    # an expected count nor a stats claim happened to contradict it.
+    # Refused here, named, rather than dropped from the denominator.
     try:
         with os.scandir(job) as entries:
-            trials = sorted(
-                (
-                    Path(entry.path)
-                    for entry in entries
-                    if entry.is_dir() and (Path(entry.path) / "result.json").is_file()
-                ),
-                key=lambda trial: trial.name,
-            )
+            # Materialized once: a scandir iterator is spent by the first
+            # pass over it, so a second scan of the same iterator would
+            # read an empty job and refuse nothing.
+            dirs = [Path(entry.path) for entry in entries if entry.is_dir()]
+        trials = sorted(
+            (trial for trial in dirs if (trial / "result.json").is_file()),
+            key=lambda trial: trial.name,
+        )
+        unresulted = sorted(
+            (trial for trial in dirs if not (trial / "result.json").is_file()),
+            key=lambda trial: trial.name,
+        )
     except OSError:
         refuse(f"summarize.py: {job} could not be listed, so there is no run to summarize")
+        return None
+    if unresulted:
+        refuse(
+            f"summarize.py: {job.name} holds {len(unresulted)} trial director"
+            f"{'y' if len(unresulted) == 1 else 'ies'} with no result, "
+            f"the first {unresulted[0].name}: a mean over the trials that landed "
+            "is a score for those trials, not for the sample"
+        )
         return None
     # A stats block that is not an object is not an empty one: harbor writes
     # an object, so anything else means the job file is truncated or is not
