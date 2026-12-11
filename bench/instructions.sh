@@ -195,9 +195,85 @@ ROWS
 rows="$work/rows"
 
 export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$root/.zig-cache/global}"
-opts=$(find "$root/.zig-cache/c" -maxdepth 2 -name options.zig -type f -print -quit 2>/dev/null)
-[ -f "$opts" ] || {
-	printf '%s\n' "bench/instructions.sh: run 'zig build test' once first" >&2
+# Where a full `zig build test` leaves its build_options: zig 0.17 writes
+# `.zig-cache/o/<hash>/options.zig`; older caches spell `.zig-cache/c/...`.
+# Naming only the old layout made the gate refuse every measurement on a
+# current toolchain, while its stand-in fixture in bench/test_scripts.py
+# laid the file at the old path and the gate's own check stayed green.
+# Search both, newest first (`-printf '%T@ %p'` sorted), then refuse a
+# pick that cannot be the build_options of this tree: its `version` and
+# its embedded `config_template` are the two fields build.zig derives from
+# build.zig.zon and config.example.toml, and a stale cache entry from an
+# older tree is otherwise measured as this tree's work. Two candidates
+# matching this tree are one build_options spelled twice; differing ones
+# are refused rather than guessed between.
+opts_candidates=$({
+	for cache_dir in "$root/.zig-cache/o" "$root/.zig-cache/c"; do
+		[ -d "$cache_dir" ] || continue
+		find "$cache_dir" -maxdepth 2 -name options.zig -type f -printf '%T@ %p\n' 2>/dev/null || true
+	done
+} | sort -rn)
+# Fingerprint sources build.zig derives the options from. When they are
+# present (every real checkout) a candidate must match them; a stand-in
+# tree without them falls back to the newest candidate, as before.
+want_version=
+[ -f "$root/build.zig.zon" ] && want_version=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p' "$root/build.zig.zon" | head -n 1)
+have_fingerprint=0
+if [ -n "$want_version" ] && [ -f "$root/config.example.toml" ]; then
+	have_fingerprint=1
+fi
+opts=
+opts_seen_version=
+opts_seen_template=
+while IFS=' ' read -r _mtime candidate; do
+	[ -n "$candidate" ] || continue
+	[ -f "$candidate" ] || continue
+	if [ "$have_fingerprint" -eq 0 ]; then
+		[ -n "$opts" ] || opts=$candidate
+		continue
+	fi
+	cand_version=$(sed -n 's/^pub const version: \[\]const u8 = "\([^"]*\)".*/\1/p' "$candidate" | head -n 1)
+	[ "$cand_version" = "$want_version" ] || continue
+	# The template is embedded as one escaped string literal. Decode it with
+	# awk's own escapes (`\n`, `\"`, `\\` are the forms zig emits for this
+	# file: ASCII, no tabs) and compare bytes with config.example.toml.
+	cand_template=$(awk '
+		/^pub const config_template: / {
+			line = $0
+			sub(/^pub const config_template: \[\]const u8 = "/, "", line)
+			sub(/";[[:space:]]*$/, "", line)
+			# `\\\\` first, held as \001 (a byte the template cannot carry),
+			# so a prose `\n` in the template -- backslash, n -- decodes
+			# to those two bytes and not to a newline.
+			gsub(/\\\\/, "\001", line)
+			gsub(/\\n/, "\n", line)
+			gsub(/\\"/, "\"", line)
+			gsub(/\001/, "\\", line)
+			printf "%s", line
+			exit
+		}' "$candidate")
+	[ -n "$cand_template" ] || continue
+	printf '%s' "$cand_template" >"$work/candidate-template"
+	cmp -s "$work/candidate-template" "$root/config.example.toml" || continue
+	if [ -z "$opts" ]; then
+		opts=$candidate
+		opts_seen_version=$cand_version
+		opts_seen_template=$cand_template
+	else
+		# A second match for this tree must be the same build_options: same
+		# version and same template bytes. Anything else is two different
+		# options files claiming to be this tree's, and picking the newest
+		# would measure whichever cache entry mtime favoured.
+		if [ "$cand_version" != "$opts_seen_version" ] || [ "$cand_template" != "$opts_seen_template" ]; then
+			printf 'bench/instructions.sh: two cached options.zig files match this tree but differ (%s and %s), so neither can be picked as the build_options this tree was measured with; run %s\n' "$opts" "$candidate" "'zig build test' once first" >&2
+			exit 2
+		fi
+	fi
+done <<EOF
+$opts_candidates
+EOF
+[ -n "$opts" ] || {
+	printf '%s\n' "bench/instructions.sh: run 'zig build test' once first (no cached options.zig matches build.zig.zon's version and config.example.toml's template)" >&2
 	exit 2
 }
 # `zig env` knows where its own lib is; guessing from the binary path breaks
