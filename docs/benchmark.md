@@ -15,7 +15,7 @@ installed, and only a Linux host without perl falls back to `/proc/uptime`. `/pr
 time spent in suspend and `CLOCK_MONOTONIC` does not, so a fallback reading on a laptop that
 suspended mid-run includes the suspend and is not comparable with a `CLOCK_MONOTONIC` reading. A host with neither source reports
 no-clock rather than a wall-clock figure. The run ceiling, process-group cleanup and JSON result
-records require Python 3. Cleanup uses the same standard-library runner on both platforms. An
+records require the Python floor `make python-floor` reads from `ruff.toml`. Cleanup uses the same standard-library runner on both platforms. An
 interrupted command receives the signal and has up to five seconds to flush its logs before group
 cleanup. Overhead rows whose prompt failed report the exit status instead of a timing. Task and
 gauntlet runs keep their logs in separate directories, printed on stderr at startup.
@@ -895,7 +895,7 @@ exception column.
 ## Reproducing
 
 ```sh
-make OPT=ReleaseFast install      # needs exactly the Zig build.zig.zon names
+make install                        # ReleaseSmall (install pins it), exactly the Zig build.zig.zon names
 export MICROAGENT_API_KEY=...
 export MICROAGENT_BASE_URL=https://openrouter.ai/api/v1
 export MICROAGENT_MODEL=deepseek/deepseek-v4-flash
