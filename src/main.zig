@@ -4094,6 +4094,19 @@ fn spendAlarmThreshold(limit: u64) u64 {
     return @intCast((@as(u128, limit) * spend_alarm_percent) / 100);
 }
 
+/// Ratio of `window` tokens, floored, on a widened integer product. The
+/// float cast truncated the exact product's last token whenever it landed
+/// a fraction below a whole number (100 at 0.29 read 28.999… and answered
+/// 28; 200000 at 0.29 answered 57999). The ratio arrives from config in
+/// (0, 1], where the nearest f64 scaled by 10^15 keeps every representable
+/// step past the last whole token. A ratio past the range is clamped.
+fn compactionTrigger(window: u32, ratio: f64) u32 {
+    const scaled_scale: u64 = 1_000_000_000_000_000;
+    const clamped = @min(@max(ratio, 0), 1);
+    const ratio_scaled: u64 = @intFromFloat(clamped * @as(f64, @floatFromInt(scaled_scale)));
+    return @intCast((@as(u128, window) * ratio_scaled) / scaled_scale);
+}
+
 /// Why a run stopped at its spend ceiling, in the words the operator reads, and
 /// the announcement that precedes the stop. Null for a run with no ceiling, and
 /// for a run that has not reached the announcement yet.
@@ -4628,7 +4641,7 @@ fn runTurn(
     if (opts.context_window) |window| {
         const margin = @min(window / 100, 16_384);
         const reserved = @min(request_opts.max_tokens, window / 2);
-        const trigger: u32 = @intFromFloat(@as(f64, @floatFromInt(window)) * opts.compaction_ratio);
+        const trigger: u32 = compactionTrigger(window, opts.compaction_ratio);
         const input_budget = @min(trigger, window - reserved - margin);
         const estimate = context.estimate(framing_bytes, msgs.items.len);
         if (estimate > input_budget and hasToolHistory(msgs.items)) {
@@ -7378,6 +7391,16 @@ test "a run stops at the spend ceiling, and announces itself before it does" {
     try std.testing.expectEqual(@as(u64, 99), spendAlarmThreshold(124));
     try std.testing.expect(!spendAlarmDue(98, 124));
     try std.testing.expect(spendAlarmDue(99, 124));
+}
+
+test "the compaction trigger is the exact product, floored" {
+    try std.testing.expectEqual(@as(u32, 29), compactionTrigger(100, 0.29));
+    try std.testing.expectEqual(@as(u32, 58_000), compactionTrigger(200_000, 0.29));
+    try std.testing.expectEqual(@as(u32, 57), compactionTrigger(100, 0.57));
+    try std.testing.expectEqual(@as(u32, 58), compactionTrigger(100, 0.58));
+    try std.testing.expectEqual(@as(u32, 102_400), compactionTrigger(128_000, 0.80));
+    try std.testing.expectEqual(@as(u32, 8820), compactionTrigger(9000, 0.98));
+    try std.testing.expectEqual(@as(u32, 3_400_000), compactionTrigger(4_000_000, 0.85));
 }
 
 /// One tool call for a test to judge, built the way a stream builds it: the id
