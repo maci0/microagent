@@ -2612,6 +2612,49 @@ fn writeFailed(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, p
         "error: cannot write the file";
 }
 
+/// The refusal a rewriting tool gets when its target is not a regular file,
+/// or null when the target is one. `edit` and `multi_edit` rewrite by
+/// renaming a replacement over the name, which is a fine way to replace a
+/// file's bytes and a way to destroy almost anything else at that name: a
+/// directory is replaced only to fail, a symbolic link is replaced by a
+/// regular file that severs the link the caller meant to follow, and a
+/// device or socket is replaced by a plain file. The read that came first
+/// already refuses the pipe and socket by name, because opening one waits;
+/// this is the same refusal for the rest of the non-regular kinds, checked
+/// where the write is about to happen rather than where the bytes were
+/// fetched, so a name swapped for a non-file between the read and the
+/// rename is refused on the later check instead of replaced. A stat that
+/// fails is left to the write that follows, so a missing file keeps saying
+/// the words `writeFailed` has always given it.
+fn nonRegularPathAt(io: Io, arena: std.mem.Allocator, path: []const u8, env: ?*const std.process.Environ.Map) ?[]const u8 {
+    // Symlinks are followed by default, which would call a link to a
+    // regular file one: the rename below does not follow it, it replaces
+    // the link itself, so the name is stat'd without following.
+    const kind = (std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch return null).kind;
+    if (kind == .file) return null;
+    return arena.print(
+        "error: cannot write {s}: it is a {s}, not a regular file, and a rewrite there would replace it rather than its contents",
+        .{ shownPath(arena, env, path), @tagName(kind) },
+    ) catch "error: cannot write a path that is not a regular file";
+}
+
+/// What `edit` and `multi_edit` say when the bytes they read are no longer
+/// the bytes on disk. The replacement is computed from a snapshot and then
+/// renamed over the name, so another writer landing between the read and
+/// the rename would have its change overwritten by text computed without
+/// it, and nothing in the result would say so. The reread is the check: a
+/// file whose bytes differ from the snapshot was changed under the edit,
+/// and the edit refuses rather than publishing over it, leaving the other
+/// writer's text intact for a retry to read fresh.
+fn changedSinceRead(io: Io, arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, snapshot: []const u8) ?[]const u8 {
+    const current = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch return null;
+    if (std.mem.eql(u8, current, snapshot)) return null;
+    return arena.print(
+        "error: cannot write {s}: it changed since it was read, so this edit was not applied; read it again and retry",
+        .{shownPath(arena, env, path)},
+    ) catch "error: cannot write the file: it changed since it was read";
+}
+
 /// Bytes one read of a streamed file brings in.
 const read_chunk = 8 * 1024;
 
@@ -2805,6 +2848,10 @@ fn toolWrite(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writabl
     // `applyEdit` refuses a replacement that would grow the file.
     if (content.len > max_edited_bytes)
         return arena.print("error: content is {d} bytes, over the {d}-byte limit; write it in pieces, or use `bash` if the file is a generated artifact", .{ content.len, max_edited_bytes });
+    // A path the target already holds as a non-file is refused rather
+    // than replaced (see `nonRegularPathAt`): the `write` tool creates
+    // files, it does not swap whatever sits at a name for one.
+    if (nonRegularPathAt(io, arena, path, env)) |refused| return refused;
     net.writeFileAtomic(io, std.Io.Dir.cwd(), path, content) catch |err|
         return writeFailed(arena, env, path, err);
     return arena.print("wrote {d} bytes to {s}", .{ content.len, shownPath(arena, env, path) });
@@ -2830,11 +2877,19 @@ fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable
     if (alreadyApplied(arena, raw, old, new, all)) |done| {
         return arena.print("already applied {d} occurrence(s) in {s}", .{ done, shownPath(arena, env, path) });
     }
+    // The bytes this edit was computed from, kept beside the result: the
+    // write below renames over the name, so a writer that landed between
+    // the read above and that rename would be overwritten by text that
+    // never saw its change. `applyEdit` rewrites its buffer in place, so
+    // the snapshot is a copy, and the copy is what the reread compares.
+    const snapshot = try arena.dupe(u8, raw);
     const edited = try applyEdit(arena, env, path, raw, old, new, all);
     const done = switch (edited) {
         .refused => |message| return message,
         .text => |text| text,
     };
+    if (nonRegularPathAt(io, arena, path, env)) |refused| return refused;
+    if (changedSinceRead(io, arena, env, path, snapshot)) |refused| return refused;
     net.writeFileAtomic(io, std.Io.Dir.cwd(), path, done.bytes) catch |err|
         return writeFailed(arena, env, path, err);
     return arena.print("replaced {d} occurrence(s) in {s}", .{ done.count, shownPath(arena, env, path) });
@@ -3001,6 +3056,12 @@ const max_multi_edits: usize = 64;
 /// one path share an entry by their resolved path, so a later edit sees an earlier one's result
 /// and the file is written once.
 const PendingFile = struct {
+    /// The bytes as first read, kept beside the working text: the write
+    /// loop renames over the name, so a writer that landed between the
+    /// read and that rename would be overwritten by text that never saw
+    /// its change. The working text is rewritten in place by `applyEdit`,
+    /// so this is a copy, and it is what the reread compares.
+    snapshot: []u8,
     key: []const u8,
     path: []const u8,
     text: []u8,
@@ -3149,7 +3210,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
         var file: *PendingFile = seen orelse blk: {
             const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch |err|
                 return refusedAt(arena, n, list.len, readFailed(arena, env, path, err));
-            try files.append(arena, .{ .key = key, .path = path, .text = raw });
+            try files.append(arena, .{ .snapshot = try arena.dupe(u8, raw), .key = key, .path = path, .text = raw });
             break :blk &files.items[files.items.len - 1];
         };
         // The resume point. A batch whose earlier run wrote this file and then
@@ -3182,6 +3243,16 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
     var wrote: usize = 0;
     for (files.items) |file| {
         if (file.resumed == file.edits) continue;
+        if (nonRegularPathAt(io, arena, file.path, env)) |refused| {
+            return arena.print("{s}; {d} of {d} file(s) had already been written", .{
+                refused, wrote, files.items.len,
+            });
+        }
+        if (changedSinceRead(io, arena, env, file.path, file.snapshot)) |refused| {
+            return arena.print("{s}; {d} of {d} file(s) had already been written", .{
+                refused, wrote, files.items.len,
+            });
+        }
         net.writeFileAtomic(io, std.Io.Dir.cwd(), file.path, file.text) catch |err| {
             return arena.print("{s}; {d} of {d} file(s) had already been written", .{
                 writeFailed(arena, env, file.path, err), wrote, files.items.len,
@@ -8935,6 +9006,77 @@ test "write and edit refuse paths outside sandbox writable roots" {
         error.FileNotFound,
         std.Io.Dir.cwd().statFile(io, "/etc/notallowed.txt", .{}),
     );
+}
+
+// `edit`, `multi_edit` and `write` rewrite by renaming over the name, which
+// replaces whatever sits at that name rather than the contents of a file:
+// a directory, a symbolic link, a device. The refusal names the kind and
+// leaves the node at the name alone, and a regular file is still written,
+// so the check is the kind and not a refusal of every path. The link case
+// is the one that matters: renaming over it severs the link and leaves a
+// plain file where the caller pointed at its target.
+test "a rewriting tool refuses a target that is not a regular file" {
+    var cwd = try CwdFixture.init();
+    defer cwd.deinit();
+    const arena = cwd.arena();
+    const io = std.testing.io;
+
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = "real.txt", .data = "one two\n" });
+    try cwd.tmp.dir.symLink(io, "real.txt", "link.txt", .{});
+
+    const edit_link = try dispatch(arena, "edit",
+        \\{"path":"link.txt","old_string":"two","new_string":"2"}
+    );
+    try std.testing.expect(std.mem.indexOf(u8, edit_link, "not a regular file") != null);
+    try std.testing.expectEqualStrings("one two\n", try cwd.tmp.dir.readFileAlloc(io, "real.txt", arena, .limited(64)));
+
+    const multi_link = try dispatch(arena, "multi_edit",
+        \\{"edits":[{"path":"link.txt","old_string":"two","new_string":"2"}]}
+    );
+    try std.testing.expect(std.mem.indexOf(u8, multi_link, "not a regular file") != null);
+    try std.testing.expectEqualStrings("one two\n", try cwd.tmp.dir.readFileAlloc(io, "real.txt", arena, .limited(64)));
+
+    const write_link = try dispatch(arena, "write",
+        \\{"path":"link.txt","content":"replaced\n"}
+    );
+    try std.testing.expect(std.mem.indexOf(u8, write_link, "not a regular file") != null);
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const link_len = try cwd.tmp.dir.readLink(io, "link.txt", &link_buf);
+    try std.testing.expectEqualStrings("real.txt", link_buf[0..link_len]);
+
+    const edit_dir = try dispatch(arena, "edit",
+        \\{"path":".","old_string":"two","new_string":"2"}
+    );
+    // A directory is refused at the read, which fails before the write
+    // check is reached: the refusal is the same either way, the node is
+    // left alone, and no rename is attempted over it.
+    try std.testing.expect(std.mem.indexOf(u8, edit_dir, "IsDir") != null);
+
+    // The regular file itself is still written by all three.
+    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in real.txt", try dispatch(arena, "edit",
+        \\{"path":"real.txt","old_string":"two","new_string":"2"}
+    ));
+    try std.testing.expectEqualStrings("one 2\n", try cwd.tmp.dir.readFileAlloc(io, "real.txt", arena, .limited(64)));
+}
+
+// An edit is computed from the bytes it read and then renamed over the
+// name, so a writer landing between the read and the rename would be
+// overwritten by text that never saw its change. The reread before the
+// rename is the check: bytes that differ from the snapshot refuse the
+// edit, and the other writer's text is what stays on disk.
+test "an edit whose file changed since it was read is refused rather than overwriting" {
+    var cwd = try CwdFixture.init();
+    defer cwd.deinit();
+    const arena = cwd.arena();
+    const io = std.testing.io;
+
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one two\n" });
+    const snapshot: []const u8 = "one two\n";
+    try std.testing.expect(changedSinceRead(io, arena, null, "a.txt", snapshot) == null);
+
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "one two three\n" });
+    const refused = changedSinceRead(io, arena, null, "a.txt", snapshot) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(std.mem.indexOf(u8, refused, "changed since it was read") != null);
 }
 
 test "multi_edit applies every edit, across files, each on what the earlier ones left" {

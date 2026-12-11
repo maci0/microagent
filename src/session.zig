@@ -742,7 +742,9 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     while (i < found.items.len) : (i += 1) {
         // `i + keep` rather than `found.items.len - keep`, so a `keep` past the
         // size of the store underflows into a window that deletes all of it.
-        const over_count = i + keep < found.items.len;
+        // The addition saturates: `i + keep` wrapping at maxInt would compare
+        // as the smallest window and mark the whole store over-count.
+        const over_count = i +| keep < found.items.len;
         const expired = stampExpired(found.items[i].key.stamp, now_ns);
         if (!over_count and !expired) break;
         // Stop at the age cap: the prefix stays valid, the rest is left for a
@@ -2228,6 +2230,30 @@ const store_name_corpus = [_][]const u8{
     "1.jsonl\n\u{65e5}\u{8a00}.jsonl\n2.jsonl\n3.jsonl",
     "1.jsonl\n2.jsonl\n3.jsonl\n4.jsonl\n5.jsonl\n6.jsonl\n7.jsonl\n8.jsonl",
 };
+
+// The count window adds `keep` to the index rather than subtracting it from
+// the store size, so a window past the size of the store deletes nothing.
+// The addition saturates: a plain `+` at maxInt wraps to the smallest
+// window, and every log in the store reads as over-count and is deleted.
+test "a prune window past the size of the store deletes nothing" {
+    var store = try StoreFixture.init(std.testing.allocator);
+    defer store.deinit();
+    const io = store.io();
+    const arena = store.arena();
+    const dir_path = try store.path();
+
+    var i: usize = 0;
+    while (i < 5) : (i += 1) {
+        const name = try arena.print("{d}.jsonl", .{i + 1});
+        try store.tmp.dir.writeFile(io, .{ .sub_path = name, .data = "{}" });
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), pruneSessionsTo(io, arena, dir_path, std.math.maxInt(usize), 0));
+    var n: usize = 0;
+    while (n < 5) : (n += 1) {
+        try store.tmp.dir.access(io, try arena.print("{d}.jsonl", .{n + 1}), .{});
+    }
+}
 
 test "a fuzzed store name is deleted only when the pruner wrote it" {
     try std.testing.fuzz({}, fuzzStoreNames, .{ .corpus = &store_name_corpus });
