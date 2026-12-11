@@ -553,6 +553,7 @@ def check() -> None:
         # front of the command won over the environment silently, and the trial
         # ran under a ceiling nobody chose.
         check_harbor_ceilings(ROOT, env, record, ceilings)
+        check_harbor_jobs(ROOT, env, record)
         check_summarize(directory)
         check_sbom(directory, env)
         check_rows(directory, env)
@@ -597,6 +598,37 @@ def check_harbor_ceilings(root: Path, env: dict[str, str], record: Path, ceiling
     record.unlink(missing_ok=True)
 
 
+def check_harbor_jobs(root: Path, env: dict[str, str], record: Path) -> None:
+    """The parallel-job count reaches harbor only as an exact positive count.
+
+    `bench/harbor.sh` passes `HARBOR_JOBS` to harbor as `-n`, the number of
+    trials run at a time. A count that is not a positive whole number -- `0`
+    (harbor reads it as no parallelism), `00`, a word, a sign, or a spelling
+    past 2**53-1 that no double reader of the rows can hold exactly -- must
+    be refused at the variable rather than forwarded, where `0` disables the
+    limit silently and an over-long spelling wraps in shell arithmetic.
+    Leading zeros are the one tolerated spelling: `04` reaches harbor as `4`.
+    This pins the count harbor actually receives, not only the refusal.
+    """
+    for spelling, wanted in (("1", "1"), ("04", "4"), ("4", "4"), ("9007199254740991", "9007199254740991")):
+        result = run(root / "bench/harbor.sh", "deepswe", "microagent", env=env, HARBOR_JOBS=spelling)
+        expect(result.returncode == 0, result)
+        argv = json.loads(record.read_text())
+        expect(
+            argv[argv.index("-n") + 1] == wanted,
+            f"HARBOR_JOBS={spelling!r} reached harbor as {argv}: wanted -n {wanted}",
+        )
+        record.unlink(missing_ok=True)
+    for refused in ("0", "00", "-1", "+4", "four", "4.0", " 4", "4 ", "9007199254740992", "9007199254741000"):
+        result = run(root / "bench/harbor.sh", "deepswe", "microagent", env=env, HARBOR_JOBS=refused)
+        expect(
+            result.returncode == 2
+            and "HARBOR_JOBS must be a positive whole number" in result.stderr
+            and not record.exists(),
+            f"HARBOR_JOBS={refused!r} was not refused before harbor ran: {result}",
+        )
+
+
 def check_summarize(directory: Path) -> None:
     """A job holding fewer trial results than tasks asked for has no score.
 
@@ -609,8 +641,11 @@ def check_summarize(directory: Path) -> None:
     """
     job = directory / "harbor-job"
     job.mkdir()
+    # The stats agree with the two trials on disk: completed is the trial
+    # count, and errored never exceeds it, so the sample refusals below are
+    # the ones under test rather than a stats mismatch refusing first.
     (job / "result.json").write_text(
-        json.dumps({"stats": {"n_completed_trials": 3, "n_errored_trials": 1}}), encoding="utf-8"
+        json.dumps({"stats": {"n_completed_trials": 2, "n_errored_trials": 1}}), encoding="utf-8"
     )
     for index, reward in enumerate((1.0, 0.0)):
         trial = job / f"trial-{index}"
