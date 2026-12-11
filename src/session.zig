@@ -3115,6 +3115,18 @@ test "a jumped-forward clock prunes at most the age cap in one pass" {
 // exact-output contract `openAt` states (a store it can spell out in
 // advance, from its name to its last record) is what makes byte equality
 // the right compare, not a tolerance.
+//
+// The two writers carry different responses -- different token counts,
+// elapsed times, statuses and attempts -- because identical payloads would
+// let the byte compare pass on a line built from the other writer's
+// result: only `turn` differs between byte-identical replies, and a slot
+// shared between writers (the `line_scratch` a hand-built store carries,
+// say) that kept one writer's line under the other's turn would still
+// match the next turn's expectation wherever the two payloads agreed.
+// With the payloads apart, every expected line is distinct in its counters
+// as well as its turn, and a line carrying the wrong writer's reply fails
+// whichever turn it lands on. Which writer wrote a given turn is the race
+// itself, so the expectation is the two inline spellings per turn, not one.
 test "threaded session records equal the inline records byte for byte" {
     const cpu_count = runnableCpus();
     if (cpu_count < 2) {
@@ -3155,30 +3167,43 @@ test "threaded session records equal the inline records byte for byte" {
                 waited_ns += std.time.ns_per_ms;
             }
         }
-        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, count: usize, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
-            var result: chat.ChatResult = .{ .completion_tokens = 1 };
+        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, count: usize, elapsed_ms: u64, result: *const chat.ChatResult, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
             enter(io_, active, high);
             defer _ = active.fetchSub(1, .acq_rel);
             var i: usize = 0;
-            while (i < count) : (i += 1) writeRecord(io_, arena_, slot, 1, &result);
+            while (i < count) : (i += 1) writeRecord(io_, arena_, slot, elapsed_ms, result);
         }
     };
+    // The two writers' replies, apart in every counted field a record
+    // carries. `writeRecord` reads its counters out of the reply and the
+    // elapsed beside it, so varying both keeps a line built from the other
+    // writer's reply distinct from its own at every turn -- the property
+    // the two-spellings expectation below compares against.
+    var one_result: chat.ChatResult = .{ .completion_tokens = 1, .prompt_tokens = 11, .http_status = 200, .attempts = 1 };
+    var two_result: chat.ChatResult = .{ .completion_tokens = 2, .prompt_tokens = 22, .http_status = 500, .attempts = 3 };
     var tasks: std.Io.Group = .init;
     defer tasks.cancel(io);
-    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total / 2, &in_flight, &max_in_flight });
-    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total - total / 2, &in_flight, &max_in_flight });
+    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total / 2, 1, &one_result, &in_flight, &max_in_flight });
+    try tasks.concurrent(io, Writers.run, .{ io, arena, &session, total - total / 2, 2, &two_result, &in_flight, &max_in_flight });
     try tasks.await(io);
     try std.testing.expect(max_in_flight.load(.acquire) >= 2);
     close(io, &session);
-    var one_result: chat.ChatResult = .{ .completion_tokens = 1 };
     const ts_ms = recordStampMs(pinned);
     var expected: std.ArrayList([]const u8) = .empty;
     defer expected.deinit(arena);
+    var expected_two: std.ArrayList([]const u8) = .empty;
+    defer expected_two.deinit(arena);
     var want_turn: u64 = 1;
     while (want_turn <= total) : (want_turn += 1) {
-        const line = try sessionRecord(arena, ts_ms, want_turn, cwd_json, model_json, .{ .elapsed_ms = 1, .response = &one_result, .http_status = one_result.http_status, .attempts = one_result.attempts, .tool_calls = one_result.tool_records.items });
-        try expected.append(arena, try arena.dupe(u8, line));
+        const one_line = try sessionRecord(arena, ts_ms, want_turn, cwd_json, model_json, .{ .elapsed_ms = 1, .response = &one_result, .http_status = one_result.http_status, .attempts = one_result.attempts, .tool_calls = one_result.tool_records.items });
+        try expected.append(arena, try arena.dupe(u8, one_line));
+        const two_line = try sessionRecord(arena, ts_ms, want_turn, cwd_json, model_json, .{ .elapsed_ms = 2, .response = &two_result, .http_status = two_result.http_status, .attempts = two_result.attempts, .tool_calls = two_result.tool_records.items });
+        try expected_two.append(arena, try arena.dupe(u8, two_line));
     }
+    // Both spellings at every turn, and no two of the pair equal: an
+    // expectation that cannot tell the writers apart would pass a line
+    // carrying the other writer's counters under its own turn.
+    for (expected.items, expected_two.items) |line, other_line| try std.testing.expect(!std.mem.eql(u8, line, other_line));
     for (expected.items, 0..) |line, at| {
         for (expected.items[at + 1 ..]) |other| try std.testing.expect(!std.mem.eql(u8, line, other));
     }
@@ -3195,7 +3220,14 @@ test "threaded session records equal the inline records byte for byte" {
         try std.testing.expect(got_turn >= 1 and got_turn <= total);
         try std.testing.expect(!seen[@intCast(got_turn)]);
         seen[@intCast(got_turn)] = true;
-        try std.testing.expectEqualSlices(u8, expected.items[@intCast(got_turn - 1)], with_newline);
+        // Either writer's inline bytes for this turn: which one the race
+        // gave the turn to is not this test's to predict, but a line built
+        // from anything else -- swapped counters, a stale spelling, the
+        // other writer's reply under a turn neither spelling covers --
+        // matches neither and fails.
+        const want_one = expected.items[@intCast(got_turn - 1)];
+        const want_two = expected_two.items[@intCast(got_turn - 1)];
+        try std.testing.expect(std.mem.eql(u8, want_one, with_newline) or std.mem.eql(u8, want_two, with_newline));
     }
     for (seen[1..]) |was_seen| try std.testing.expect(was_seen);
 }
