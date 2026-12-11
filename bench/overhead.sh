@@ -99,6 +99,8 @@ for agent in $agents; do
 	# A microagent built in another mode times in that mode: its --version
 	# names the mode, and a figure without it reads as the shipped mode's.
 	# Only microagent's line is read; another harness's version text is its own.
+	# A wrong-mode figure fails the run, not only the stderr line: a caller
+	# gating on the exit read a Debug startup time as shipped anyway.
 	if [ "$agent" = microagent ]; then
 		mode_line=$(run_bounded 30 "$work" "$agent" --version 2>/dev/null || true)
 		case "$mode_line" in
@@ -111,6 +113,7 @@ for agent in $agents; do
 			printf '%s: %s built %s, not ReleaseSmall; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$agent" "$mode_line" >&2
 			printf '%-14s %10s %10s %10s %10s\n' "$agent" - - - -
 			failed=1
+			measured=1
 			rm -rf "$work"
 			continue
 			;;

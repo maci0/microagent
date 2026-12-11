@@ -195,7 +195,7 @@ for filename in sys.argv[1:]:
         for step in steps_of(fields(composite_runs)):
             step_fields = fields(step)
             uses = step_fields.get("uses")
-            if not isinstance(uses, yaml.ScalarNode) or not uses.value.startswith("actions/checkout@"):
+            if not isinstance(uses, yaml.ScalarNode) or not (uses.value.startswith("actions/checkout@") or uses.value.startswith("actions/checkout/")):
                 continue
             options = step_fields.get("with")
             option_fields = fields(options) if isinstance(options, yaml.MappingNode) else {}
@@ -216,7 +216,7 @@ for filename in sys.argv[1:]:
     workflow_permissions = root.get("permissions")
     if workflow_permissions is None:
         workflow_message(jobs_node, "the workflow declares no permissions:, so every job holds the repository's default token scope rather than contents: read")
-    elif text_of(workflow_permissions) == "write-all":
+    elif isinstance(workflow_permissions, yaml.ScalarNode) and text_of(workflow_permissions).lower() in ("write-all", "", "null", "~"):
         workflow_message(workflow_permissions, "permissions: write-all grants every scope; name the ones the workflow needs")
 
     for job_key, job_node in jobs_node.value:
@@ -225,7 +225,7 @@ for filename in sys.argv[1:]:
         if "timeout-minutes" not in job:
             workflow_message(job_key, f"job {label} declares no timeout-minutes:, so a step that hangs runs until the workflow's ceiling and reports no failure")
         job_permissions = job.get("permissions")
-        if text_of(job_permissions) == "write-all":
+        if isinstance(job_permissions, yaml.ScalarNode) and text_of(job_permissions).lower() in ("write-all", "", "null", "~"):
             workflow_message(job_permissions, f"job {label} requests permissions: write-all; name the scopes it needs")
         # A job that calls a reusable workflow runs that workflow, not its
         # own steps: Actions has no steps of its own to run on a caller, so
@@ -241,7 +241,7 @@ for filename in sys.argv[1:]:
         for step in steps.value:
             step_fields = fields(step)
             uses = step_fields.get("uses")
-            if not isinstance(uses, yaml.ScalarNode) or not uses.value.startswith("actions/checkout@"):
+            if not isinstance(uses, yaml.ScalarNode) or not (uses.value.startswith("actions/checkout@") or uses.value.startswith("actions/checkout/")):
                 continue
             options = step_fields.get("with")
             option_fields = fields(options) if isinstance(options, yaml.MappingNode) else {}

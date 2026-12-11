@@ -158,11 +158,15 @@ def check_overhead_no_answer() -> None:
             "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
             'destination.write_text(\'{"results":[{"mean":0.001}]}\')\n',
         )
-        # A microagent --version naming another mode warns on stderr, so a
-        # direct overhead run cannot read a Debug figure as shipped.
-        executable(commands / "microagent", "import sys\nprint('microagent 0.0.0 (Debug)')\n")
+        # A microagent --version naming another mode fails the run, so a
+        # direct overhead run cannot read a Debug figure as shipped: the
+        # row is still printed, but the exit is the measured failure.
+        executable(
+            commands / "microagent",
+            "import sys\nprint('pong')\nif '--version' in sys.argv: print('microagent 0.0.0 (Debug)')\n",
+        )
         debug = run(ROOT / "bench/overhead.sh", "microagent", env=env)
-        expect("not ReleaseSmall" in debug.stderr, debug)
+        expect(debug.returncode == 1 and "not ReleaseSmall" in debug.stderr, debug)
         # Names portable.sh's harness_argv knows, or overhead.sh skips the
         # agent as unmeasurable before the pong prompt is ever run.
         executable(commands / "microagent", "import sys\nsys.exit(0)\n")
@@ -685,6 +689,20 @@ def check_summarize(directory: Path) -> None:
         result.returncode == 1 and "only 1 carry a" in result.stderr and "mean reward" not in result.stdout,
         result,
     )
+    # A stats record whose completed count disagrees with the trial results
+    # on disk describes another job: refused, with no mean printed, rather
+    # than scored over trials the record does not count.
+    (job / "trial-0" / "result.json").write_text(
+        json.dumps({"verifier_result": {"rewards": {"reward": 1.0}}, "task_name": "task-0"}), encoding="utf-8"
+    )
+    (job / "result.json").write_text(
+        json.dumps({"stats": {"n_completed_trials": 3, "n_errored_trials": 1}}), encoding="utf-8"
+    )
+    result = summarize(job, "2")
+    expect(
+        result.returncode == 1 and "holds 2 trial results but" in result.stderr and "mean reward" not in result.stdout,
+        result,
+    )
     # A job that recorded no trial at all is an absence of a score, not a zero.
     empty = directory / "harbor-empty"
     empty.mkdir()
@@ -1049,11 +1067,16 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
     composite = directory / "action.yml"
     record = directory / "shell-bodies.json"
     checker = directory / "bin/shellcheck"
+    # The fake records only its first call: lint-ci-shell.sh calls the checker
+    # again through lint-shell-stale.sh, over a find-ordered copy list, and
+    # that second call would overwrite the bodies in an order no reader owns.
     executable(
         checker,
         "import json,os,pathlib,sys\n"
-        "bodies = [pathlib.Path(arg).read_text() for arg in sys.argv[1:] if arg.endswith('.sh')]\n"
-        "pathlib.Path(os.environ['SHELL_BODIES']).write_text(json.dumps(bodies))\n",
+        "record = pathlib.Path(os.environ['SHELL_BODIES'])\n"
+        "if not record.exists():\n"
+        " bodies = [pathlib.Path(arg).read_text() for arg in sys.argv[1:] if arg.endswith('.sh')]\n"
+        " record.write_text(json.dumps(bodies))\n",
     )
     values = (
         ("'printf \"%s\\n\" ok'", 'printf "%s\\n" ok'),
@@ -1183,8 +1206,27 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
             "write-all",
         ),
         (
+            "empty permissions at the workflow",
+            "permissions:\nconcurrency:\n  group: g\njobs:\n" + job + "      - run: echo ok\n",
+            "write-all",
+        ),
+        (
+            "empty permissions in a job",
+            (
+                "permissions:\n  contents: read\nconcurrency:\n  group: g\n"
+                "jobs:\n  lint:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 5\n"
+                "    permissions:\n    steps:\n      - run: echo ok\n"
+            ),
+            "write-all",
+        ),
+        (
             "a checkout that keeps its credentials",
             header + "jobs:\n" + job + "      - uses: actions/checkout@" + "a" * 40 + " # v7.0.1\n",
+            "persist-credentials",
+        ),
+        (
+            "a subpath checkout that keeps its credentials",
+            header + "jobs:\n" + job + "      - uses: actions/checkout/foo@" + "a" * 40 + " # v7.0.1\n",
             "persist-credentials",
         ),
         (
