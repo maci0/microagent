@@ -106,19 +106,25 @@ for agent in $agents; do
 		# refuse a `%ymm`/`%zmm` in the resolved binary the same way
 		# bench/harbor.sh does; objdump absent or another arch leaves
 		# the badge check alone, as harbor's scan does.
-		case "$(uname -m 2>/dev/null || echo x86_64)" in
+		host_arch=$(uname -m 2>/dev/null || echo x86_64)
+		case "$host_arch" in
 		amd64) host_arch=x86_64 ;;
 		arm64) host_arch=aarch64 ;;
-		*) host_arch=$(uname -m 2>/dev/null || echo x86_64) ;;
 		esac
 		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
 			microagent_binary=$(command -v "$agent" 2>/dev/null || echo "$agent")
-			# Separate line, not a pipeline in the `if`: objdump's own
-			# failure (an unreadable binary) must not read as grep's
-			# no-match, and `|| true` keeps that failure from failing
-			# the row over a scan that could not run.
-			objdump -d "$microagent_binary" >"$work/disasm" 2>/dev/null || true
-			if grep -q '%ymm\|%zmm' "$work/disasm" 2>/dev/null; then
+			# Streamed through grep rather than written to $work/disasm
+			# first: the disassembly of a shipped binary is tens of
+			# megabytes written to the scratch disk and read back by a
+			# second process, for a scan that only ever asks whether one
+			# pattern occurs. bench/harbor.sh scans the same way. An
+			# objdump failure (an unreadable binary) leaves grep an
+			# empty stream, whose no-match reads the same as the file
+			# form's empty file did: the row is not failed over a scan
+			# that could not run.
+			# because: a masked objdump failure reads as grep's no-match, the refusal this scan is not allowed to make
+			# shellcheck disable=SC2312
+			if objdump -d "$microagent_binary" 2>/dev/null | grep -q '%ymm\|%zmm'; then
 				printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
 				printf '%-14s %10s %10s %10s %10s\n' "$agent" - - - -
 				failed=1
