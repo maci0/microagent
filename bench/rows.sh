@@ -95,6 +95,27 @@ def lock(handle):
     # refuses the row (exit 2) rather than appending unlocked: on it, the
     # read-then-write below can append a second row for one measurement,
     # and a duplicate a reader counts as a sample is worse than no row.
+    #
+    # The wait is bounded by an alarm, because an unbounded blocking flock has
+    # no way out but the holder finishing: a holder stopped or wedged
+    # mid-append holds the lock with its descriptor and every later copy waits
+    # behind it forever, a bench hung on a recorder that takes microseconds.
+    # Timing out refuses the row exactly as an unanswerable flock does (a
+    # TimeoutError is an OSError, so the one refusal below covers both), so
+    # the bound costs a failed recording on a wedged host and never a duplicate
+    # on a slow one: 30 seconds is past the turn of any one copy under the
+    # lock (a read and a flush of this file) by orders of magnitude, and well
+    # inside the timeouts of a bench run beside it. The call keeps its
+    # blocking spelling so the stand-in in bench/test_scripts.py still
+    # replaces this one line; no apostrophe may appear anywhere in this
+    # program, because the shell quoting it ends at the first one.
+    import signal
+
+    def timed_out(signum, frame):
+        raise TimeoutError("timed out waiting for the results-file lock")
+
+    previous = signal.signal(signal.SIGALRM, timed_out)
+    signal.setitimer(signal.ITIMER_REAL, 30)
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
     except OSError:
@@ -104,6 +125,9 @@ def lock(handle):
             file=sys.stderr,
         )
         raise SystemExit(2) from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 existing = []

@@ -101,10 +101,40 @@ def kill_traced(pid: int) -> None:
             return
 
 
+def _raise(signum: int, _frame: object) -> NoReturn:
+    raise OSError(signum, signal.Signals(signum).name)
+
+
 def peak_rss_kb(argv: list[str]) -> int:
     exe = shutil.which(argv[0])
     if exe is None:
         raise SystemExit(f"maxrss.py: {argv[0]}: not found")
+    # A signal the default action would end this process on (SIGTERM above all:
+    # a timeout or an orchestrator stopping the bench) must still reach the
+    # `finally` below, or the traced child is orphaned stopped-or-running with
+    # nothing left to reap it. Raising turns the signal into the exception the
+    # cleanup already handles; SIGINT needs no handler, as the KeyboardInterrupt
+    # it raises by default reaches the same `finally`. The previous handlers are
+    # restored as the measurement ends, so a caller measuring many commands
+    # keeps the dispositions it had.
+    # Handlers install only on the main thread, the one place signal.signal
+    # works; a caller measuring from a worker thread keeps the plain path and
+    # its own signal handling, as it had before.
+    import threading
+
+    previous = (
+        {signum: signal.signal(signum, _raise) for signum in (signal.SIGTERM, signal.SIGHUP)}
+        if threading.current_thread() is threading.main_thread()
+        else {}
+    )
+    try:
+        return _peak_rss_kb(exe, argv)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _peak_rss_kb(exe: str, argv: list[str]) -> int:
     pid = os.fork()
     if pid == 0:
         exec_traced(exe, argv)
