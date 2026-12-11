@@ -161,6 +161,15 @@ pub const Server = struct {
     /// uncancelable so a cancelled waiter cannot skip its turn half-way
     /// through that sequence.
     call_mutex: Io.Mutex = .init,
+    /// Guards `tools` publication. `call_mutex` serializes writers among
+    /// themselves and `shutdown`, but `resolve`/`toolCount`/`toolsJson`
+    /// take no `io` mutex (they have no `io`), and a lazy handshake
+    /// publishes a fresh table inside `call` while the dispatch thread
+    /// may resolve another call or build the next request's schema on a
+    /// second thread. A brief atomic spinlock: held only to swap or copy
+    /// the slice header, never across a round trip. Readers copy the
+    /// header under it, then walk the immutable published array.
+    tools_lock: std.atomic.Value(bool) = .init(false),
     next_id: u64 = 1,
     tools: []const Tool,
     /// Why the last request failed, when it did. Set and read by `request`
@@ -1079,8 +1088,40 @@ fn fuzzSessionId(_: void, smith: *std.testing.Smith) !void {
 /// replaced by the server's own answer at its first call, so the tool the model
 /// named is looked up again there rather than trusted from the table it was
 /// advertised out of.
-fn findTool(server: *const Server, exposed: []const u8) ?*const Tool {
-    for (server.tools) |*tool| {
+/// The published tool table, copied under `tools_lock`. The array it
+/// names is never mutated after publication (a lazy handshake builds a
+/// fresh one), so callers walk it lock-free once they hold the header.
+fn lockTools(server: *Server) void {
+    // Brief spinlock for the header swap/copy only: no allocation, no
+    // callout, so the holder always releases promptly. `std.Thread` in
+    // this Zig has no Mutex and these readers have no `io` for
+    // `Io.Mutex`, hence the atomic.
+    while (server.tools_lock.cmpxchgWeak(false, true, .acquire, .monotonic)) |_| {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn unlockTools(server: *Server) void {
+    server.tools_lock.store(false, .release);
+}
+
+fn publishedTools(server: *Server) []const Tool {
+    lockTools(server);
+    defer unlockTools(server);
+    return server.tools;
+}
+
+/// Publishes a built table atomically under `tools_lock`: a concurrent
+/// `resolve`/`toolsJson` sees the whole old table or the whole new one,
+/// never a torn slice header.
+fn publishTools(server: *Server, tools: []const Tool) void {
+    lockTools(server);
+    defer unlockTools(server);
+    server.tools = tools;
+}
+
+fn findTool(server: *Server, exposed: []const u8) ?*const Tool {
+    for (publishedTools(server)) |*tool| {
         if (std.mem.eql(u8, tool.exposed, exposed)) return tool;
     }
     return null;
@@ -1107,7 +1148,7 @@ pub const Servers = struct {
         const server_name = rest[0..at];
         for (self.items) |*server| {
             if (!std.mem.eql(u8, server.name, server_name)) continue;
-            for (server.tools) |*tool| {
+            for (publishedTools(server)) |*tool| {
                 if (std.mem.eql(u8, tool.exposed, exposed)) return .{ .server = server, .tool = tool };
             }
             // The named server does not offer it; scanning the other
@@ -1121,7 +1162,7 @@ pub const Servers = struct {
     /// How many tools the servers offer, which is what the schema adds.
     pub fn toolCount(self: Servers) usize {
         var n: usize = 0;
-        for (self.items) |server| n += server.tools.len;
+        for (self.items) |*server| n += publishedTools(server).len;
         return n;
     }
 
@@ -1149,8 +1190,8 @@ pub const Servers = struct {
         // server whose `inputSchema` runs to a megabyte made the buffer walk
         // that ladder twenty times and keep all twenty copies.
         var size: usize = 0;
-        for (self.items) |server| {
-            for (server.tools) |tool| {
+        for (self.items) |*server| {
+            for (publishedTools(server)) |tool| {
                 size += tool.exposed.len + tool.description.len + tool.schema.len + mcp_tool_entry_bytes;
             }
         }
@@ -1168,8 +1209,8 @@ pub const Servers = struct {
         // loop counter already knows. Same bytes: the first entry is still
         // comma-less and every later one still gets exactly one.
         var first = true;
-        for (self.items) |server| {
-            for (server.tools) |tool| {
+        for (self.items) |*server| {
+            for (publishedTools(server)) |tool| {
                 if (!first) try aw.writer.writeByte(',');
                 first = false;
                 try aw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
@@ -1945,7 +1986,7 @@ fn fillPresetTools(io: Io, arena: std.mem.Allocator, server: *Server, client_ver
             .schema = entry.schema,
         });
     }
-    server.tools = tools.items;
+    publishTools(server, tools.items);
     server.lazy = true;
     server.client_version = client_version;
     return true;
@@ -2780,7 +2821,7 @@ fn handshake(io: Io, arena: std.mem.Allocator, server: *Server, client_version: 
     // schema, so it is built from the run's allocator rather than from the
     // arena this handshake was handed: on a preset that first call arrives
     // with a turn's arena, and that arena is reset at the top of the next turn.
-    server.tools = readTools(io, scratch, server, timeout) catch |err| {
+    publishTools(server, readTools(io, scratch, server, timeout) catch |err| {
         switch (err) {
             error.InvalidToolCatalog, error.InvalidToolCursor, error.RepeatedToolCursor, error.ToolCatalogTooLarge => server.last_error = @errorName(err),
             else => if (server.last_error.len == 0) {
@@ -2788,7 +2829,7 @@ fn handshake(io: Io, arena: std.mem.Allocator, server: *Server, client_version: 
             },
         }
         return false;
-    };
+    });
     return true;
 }
 

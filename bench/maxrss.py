@@ -39,7 +39,6 @@ import sys
 import threading
 import time
 from contextlib import suppress
-from functools import cache
 from pathlib import Path
 from typing import NoReturn
 
@@ -94,8 +93,36 @@ libc = ctypes.CDLL(None, use_errno=True)
 _measure_lock = threading.Lock()
 
 
-@cache
+# No `@cache`: `functools.cache` holds its lock across the first (miss)
+# call, and `os.fork()` in `_peak_rss_kb` copies only the forking thread.
+# A fork landing while another thread is inside that first call leaves
+# the child waiting on a lock whose holder does not exist there, so it
+# hangs before it can exec or exit. Warming at the fork site does not
+# close it: a first `ptrace()` on any other thread (not only a
+# measurement) can still be inside the miss when the fork lands.
+# Resolve once under a plain lock the fork site also takes, publish to a
+# plain holder, and let later calls read the holder lock-free: a fork
+# after publication needs no lock, and a fork during resolution is
+# serialized by the same lock the resolver holds.
+_ptrace_unset = object()
+_ptrace_holder: list = [_ptrace_unset]
+_ptrace_lock = threading.Lock()
+
+
 def _libc_ptrace() -> object:
+    cached = _ptrace_holder[0]
+    if cached is not _ptrace_unset:
+        return cached
+    with _ptrace_lock:
+        cached = _ptrace_holder[0]
+        if cached is not _ptrace_unset:
+            return cached
+        resolved = _resolve_libc_ptrace()
+        _ptrace_holder[0] = resolved
+        return resolved
+
+
+def _resolve_libc_ptrace() -> object:
     """libc's `ptrace`, or False where libc has no such symbol.
 
     The lookup is the first call rather than three module-level lines because a
@@ -567,13 +594,12 @@ def _refuse_unfinished(argv0: str, root_exit: int | None, live: set[int], deadli
 
 
 def _peak_rss_kb(exe: str, argv: list[str]) -> int:
-    # Warm the ptrace cache here, under `_measure_lock`, before the fork:
-    # the child reaches `ptrace` (through `exec_traced`) before it execs,
-    # and a cold cache there resolves libc under `functools.cache`'s lock
-    # in the child. A fork landing while another thread holds that lock
-    # (a concurrent first `ptrace` call) leaves the child waiting on a
-    # lock whose holder does not exist in the child, so it hangs instead
-    # of execing or exiting. Warmed, the child's call is a cache hit.
+    # Resolve (or read back) the ptrace symbol here, under
+    # `_measure_lock`, before the fork: the child reaches `ptrace`
+    # (through `exec_traced`) before it execs, and after publication
+    # that is a lock-free holder read, safe in the child. Resolving
+    # here also serializes the fork against a concurrent first
+    # resolution on another thread (see `_ptrace_lock`).
     _libc_ptrace()
     pid = os.fork()
     if pid == 0:
