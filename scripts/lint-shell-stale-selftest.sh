@@ -92,10 +92,21 @@ expect() {
   # over a directive nobody planted. A refusal over nothing is the false
   # green this self-test exists to close, so the planted directive has to
   # be on disk, naming the code the case is about, before the gate runs.
-  if [ ! -f "$work/case.sh" ]; then
+  # Naming is checked, not only existence: a plant that wrote the wrong
+  # code (or a code the gate refuses for another reason) leaves a file
+  # the gate refuses too, and existence alone would read that as the
+  # case passing over a directive nobody planted.
+  if [ ! -f "$work/case.sh" ] || ! grep -q 'shellcheck disable=' "$work/case.sh"; then
     echo "$label: the planted case file was never written, so the refusal below would say nothing" >&2
     exit 1
   fi
+  case "$(cat "$work/case.sh")" in
+  *"disable=SC2154"* | *"disable=SC2086,SC2154"*) ;;
+  *)
+    echo "$label: the planted case file names no planted code, so the refusal below would say nothing" >&2
+    exit 1
+    ;;
+  esac
   run_stale "$work/live.sh" "$work/case.sh"
   if [ "$refused" = yes ]; then
     echo "$label: refused, as it should"

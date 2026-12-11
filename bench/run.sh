@@ -89,7 +89,8 @@ skipped=0
 # refused, so an empty task set cannot read as a completed benchmark.
 found_task=0
 for task_dir in "$tasks_dir"/*; do
-	[ -d "$task_dir" ] && found_task=1
+	[ -d "$task_dir" ] || continue
+	found_task=1
 	break
 done
 if [ "$found_task" -eq 0 ]; then
@@ -112,6 +113,11 @@ for agent in $agents; do
 		continue
 	fi
 	for task_dir in "$tasks_dir"/*; do
+		# Only a directory is a case: a stray file in tasks/ sorted into the
+		# loop ran its (missing) setup.sh, wrote a setup-error row for a
+		# case nobody defined, and inflated the row count a reader groups.
+		# The found_task scan above already counts directories only.
+		[ -d "$task_dir" ] || continue
 		task=$(basename "$task_dir")
 		work="$work_root/$task/$agent"
 		rm -rf "$work"

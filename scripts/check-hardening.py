@@ -94,7 +94,12 @@ def program_headers(path: Path) -> list[tuple[int, int]]:
                 raise RefusedError("is truncated inside its program headers")
             handle.seek(phoff)
             table = handle.read(phentsize * phnum)
-    except OSError as err:
+    except (OSError, ValueError) as err:
+        # ValueError beside OSError: a header can spell an e_shoff past
+        # what a Python file offset holds, and seek() then raises it
+        # (not OSError) out of program_header_count. Left uncaught it
+        # reached the caller as a traceback naming no file, exit 1 by
+        # accident rather than as the refusal this reader exists to give.
         raise RefusedError(f"cannot be read: {err}") from err
     if len(table) < phentsize * phnum:
         raise RefusedError("is truncated inside its program headers")
