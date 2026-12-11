@@ -542,12 +542,24 @@ fn messageUpdateJson(allocator: std.mem.Allocator, session_id: []const u8, kind:
     return aw.toOwnedSlice();
 }
 
+/// A JSON string whose bytes need no escape, quoted directly. Only for
+/// spellings this file fixes at compile time -- an enum tag here or a
+/// `toolKind` arm -- which carry no quote, backslash or control byte, so
+/// the bytes are the ones `chat.writeJsonString` writes for them without
+/// scanning the string to prove it. The streaming path writes one such
+/// tag per chunk, and the frame-equality test below pins the bytes.
+fn writeQuotedLiteral(w: *std.Io.Writer, s: []const u8) !void {
+    try w.writeByte('"');
+    try w.writeAll(s);
+    try w.writeByte('"');
+}
+
 /// The `session/update` params for a message chunk, into the caller's writer.
 fn writeMessageUpdate(w: *std.Io.Writer, session_id: []const u8, kind: MessageKind, text: []const u8) !void {
     try w.writeAll("{\"sessionId\":");
     try chat.writeJsonString(w, session_id);
     try w.writeAll(",\"update\":{\"sessionUpdate\":");
-    try chat.writeJsonString(w, @tagName(kind));
+    try writeQuotedLiteral(w, @tagName(kind));
     try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
     try chat.writeJsonString(w, text);
     try w.writeAll("}}}");
@@ -605,7 +617,7 @@ fn writeToolUpdate(
         try w.writeAll(",\"name\":");
         try chat.writeJsonString(w, name);
         try w.writeAll(",\"kind\":");
-        try chat.writeJsonString(w, toolKind(name));
+        try writeQuotedLiteral(w, toolKind(name));
         // The one frame the arguments travel on, and the one place they are
         // validated: a `rawInput` that is not JSON is left out rather than
         // written into the notification, and a later status has nothing to
@@ -616,7 +628,7 @@ fn writeToolUpdate(
         }
     }
     try w.writeAll(",\"status\":");
-    try chat.writeJsonString(w, @tagName(status));
+    try writeQuotedLiteral(w, @tagName(status));
     if (output.len != 0) {
         try w.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
         try chat.writeJsonString(w, output);

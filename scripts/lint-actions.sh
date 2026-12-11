@@ -95,6 +95,9 @@ def text_of(node):
 # pays a compile-cache lookup on every call, and this runs per uses: ref.
 SHA_PIN = re.compile(r"[0-9a-f]{40}")
 VERSION_COMMENT = re.compile(r"#[ \t]*v[ \t]*$")
+# The pattern is fixed for every file, so it is compiled with the other two
+# rather than once per file before its step loop.
+UNTRUSTED = re.compile(r"\$\{\{[^}]*\b(?:github\.event\b|github\.head_ref\b|github\.base_ref\b|github\.ref\b|github\.ref_name\b|inputs\.)")
 
 
 bad = False
@@ -151,11 +154,10 @@ for filename in sys.argv[1:]:
     # composite action alike. Substitution happens before the shell parses,
     # so the quoting around the expression is not a defence the checker can
     # credit; the defence is the `env:` block, read quoted by the script.
-    untrusted = re.compile(r"\$\{\{[^}]*\b(?:github\.event\b|github\.head_ref\b|github\.base_ref\b|github\.ref\b|github\.ref_name\b|inputs\.)")
     for owner in owners:
         for step in steps_of(owner):
             body = fields(step).get("run")
-            if isinstance(body, yaml.ScalarNode) and untrusted.search(body.value):
+            if isinstance(body, yaml.ScalarNode) and UNTRUSTED.search(body.value):
                 refuse(
                     f"{body.start_mark.line + 1}: a run: body interpolates an attacker-writable context, "
                     "and Actions substitutes before the shell parses, so quoting it does not quote the value; "
