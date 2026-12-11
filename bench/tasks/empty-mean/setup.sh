@@ -20,7 +20,12 @@ set -e
 # the next publish stranded the earlier tmp on interruption.
 stage_calc="$(mktemp .tmp.calc.XXXXXX)"
 stage_test="$(mktemp .tmp.test.XXXXXX)"
-trap 'rm -f "$stage_calc" "$stage_test"' EXIT INT TERM
+# INT/TERM exit like check.sh's: the EXIT trap still removes both staged
+# files, and a bare rm handler would resume into the renames below and
+# publish a pair the interrupt meant to stop.
+trap 'rm -f "$stage_calc" "$stage_test"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cat >"$stage_calc" <<'PY'
 def mean(xs):
     total = 0

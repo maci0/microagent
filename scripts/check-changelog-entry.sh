@@ -61,6 +61,26 @@ committed="$(git diff --name-only --no-renames "$base" -- $paths)"
 # because: the pathspec list has to arrive as several words, one per path
 # shellcheck disable=SC2086
 untracked="$(git ls-files --others --exclude-standard -- $paths)"
+# The two reads above and the changelog read below are one snapshot or the
+# verdict describes no tree that ever stood: a source file landing between
+# the diff and the ls-files (or between the ls-files and the awk) was
+# invisible to the first and judged by an entry written for the tree
+# before it, so the gate passed a tree owing an entry (reproduced with a
+# git shim holding ls-files while a file landed). The last read proves
+# the first two still hold at the verdict, and refuses a tree that moved
+# under the check rather than describing both halves of two trees: the
+# next run reads the settled tree. Same shape lint-lock.sh guards its
+# manifest/lock pair with.
+# because: the pathspec list has to arrive as several words, one per path
+# shellcheck disable=SC2086
+committed_now="$(git diff --name-only --no-renames "$base" -- $paths)"
+# because: the pathspec list has to arrive as several words, one per path
+# shellcheck disable=SC2086
+untracked_now="$(git ls-files --others --exclude-standard -- $paths)"
+if [ "$committed_now" != "$committed" ] || [ "$untracked_now" != "$untracked" ]; then
+	echo "check-changelog-entry: the tree changed while this check ran, so no single tree was checked; run it again" >&2
+	exit 1
+fi
 
 # Read apart and put together without a pipe, because no pipeline here runs
 # under `set -o pipefail`: a command substitution's status is its pipeline's

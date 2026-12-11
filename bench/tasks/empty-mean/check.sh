@@ -11,7 +11,13 @@ set -e
 # truncated test for an interrupted check to read as the whole file.
 tmp="$(mktemp .tmp.test.XXXXXX)"
 pub="$(mktemp .tmp.pub.XXXXXX)"
-trap 'rm -f "$tmp" "$pub"' EXIT INT TERM
+# INT/TERM exit (the EXIT trap still cleans up): a bare rm handler resumes
+# the script after the trap, deleting the staged files under a following
+# cp/cat and refusing or publishing on a half-torn state (reproduced by
+# SIGINT during the test run: rm ran, then cat read the deleted out_file).
+trap 'rm -f "$tmp" "$pub"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 cat >"$tmp" <<'PY'
 from calc import mean
 
@@ -67,7 +73,9 @@ mv -f "$pub" test_calc.py
 # under `set +e` so a failing test still fails here with its own
 # output shown, then require both the status and that line.
 out_file="$(mktemp .tmp.out.XXXXXX)"
-trap 'rm -f "$tmp" "$pub" "$out_file"' EXIT INT TERM
+trap 'rm -f "$tmp" "$pub" "$out_file"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 set +e
 python3 "$tmp" >"$out_file" 2>&1
 rc=$?

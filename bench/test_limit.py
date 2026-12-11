@@ -17,6 +17,57 @@ def expect(condition: object, detail: object) -> None:
         raise AssertionError(detail)
 
 
+def cleanup_process_group(pid: int) -> None:
+    # Kill the process group `pid` leads: the supervisor bench/limit.py
+    # forks and setsid's, whose group holds the leader and its descendant.
+    # cleanup_descendant reaches the same group through the descendant's
+    # marker pid, but a failure before the descendant writes that marker
+    # (a slow start under load reaching the ready timeout in
+    # check_interrupt) left the supervisor -- pause()ing forever, its
+    # helper killed by the finally below -- leaked (reproduced with a
+    # leader stalled before its descendant; the helper pid leads no
+    # group of its own, so the child is found first). Killing the group
+    # through the supervisor this test's own helper spawned needs no
+    # marker. A pid that does not lead its group, or leads this test's
+    # own, is not that supervisor and is left alone, and a leader
+    # already gone between getpgid and killpg is suppressed.
+    if pid <= 0 or pid > sys.maxsize:
+        return
+    with suppress(ProcessLookupError, PermissionError):
+        if os.getpgid(pid) == pid and pid != os.getpgrp():
+            os.killpg(pid, signal.SIGKILL)
+
+
+def cleanup_child_groups(pid: int) -> None:
+    # cleanup_process_group on every direct child of `pid`: the supervisor
+    # is limit.py's forked child, and the helper this test spawned leads
+    # no group itself. `ps` spells pid/ppid the same on Linux and macOS;
+    # this runs only on a failure path, so one listing is not a hot cost.
+    # A ps that fails or spells nothing leaves nothing found, which is
+    # the pre-fix behaviour on that path, never a kill at a guessed pid.
+    try:
+        # because: the system ps, fixed argv, no shell
+        listing = subprocess.run(
+            ["ps", "-eo", "pid=,ppid="],  # noqa: S607
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) != 2:
+            continue
+        try:
+            child, parent = int(fields[0]), int(fields[1])
+        except ValueError:
+            continue
+        if parent == pid:
+            cleanup_process_group(child)
+
+
 def cleanup_descendant(marker: Path) -> None:
     # Read the marker once, by opening it: a exists() check then a second
     # open to read is a check-then-act the marker's own removal (check_deadline's
@@ -187,6 +238,7 @@ def check_interrupt(directory: Path, temp: str, leader: Path) -> None:
                 process.send_signal(signum)
                 _, errors = process.communicate(timeout=9)
                 expect(process.returncode == 128 + signum, errors)
+
                 # Read once, by opening: exists() then read_text() is check-then-act
                 # a concurrent unlink/flush-write on this marker can interleave,
                 # raising FileNotFoundError or reading a torn signum after the
@@ -206,6 +258,13 @@ def check_interrupt(directory: Path, temp: str, leader: Path) -> None:
                 cleanup_descendant(marker)
                 raise
             finally:
+                # The supervisor is limit.py's setsid'd child, not the
+                # helper: killing only the helper orphans it in pause()
+                # with the leader and descendant in its group (see
+                # cleanup_process_group). Kill the group first, through
+                # the helper pid read before the helper is reaped, then
+                # the helper itself; the with-block waits for it.
+                cleanup_child_groups(process.pid)
                 if process.poll() is None:
                     process.kill()
 
@@ -218,7 +277,10 @@ def check() -> None:
     # between the two is a verdict over work never done.
     wired = {"check_argv", "check_deadline", "check_interrupt"}
     defined = {name for name, fn in globals().items() if name.startswith("check_") and callable(fn)}
-    expect(defined == wired, f"checks defined but not wired (or wired but gone): defined={sorted(defined)} wired={sorted(wired)}")
+    expect(
+        defined == wired,
+        f"checks defined but not wired (or wired but gone): defined={sorted(defined)} wired={sorted(wired)}",
+    )
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         check_argv(directory, temp)
