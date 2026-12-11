@@ -738,12 +738,21 @@ fn logName(name: []const u8) ?LogName {
     const stamp_text = if (dash) |at| stem[0..at] else stem;
     const attempt_text = if (dash) |at| stem[at + 1 ..] else "";
     if (!allDigits(stamp_text)) return null;
+    // The spellings are the ones `{d}` writes: no leading zero on either
+    // number, and no `-0` suffix, because attempt zero is the plain name.
+    // Without that, `00012.jsonl` and `12-0.jsonl` both parsed as the plain
+    // stamp-12 log this program wrote, so a foreign name sharing the key
+    // occupied a window slot beside it and the tie broke on the path --
+    // the retention window could delete the foreign file, or the real log,
+    // whichever sorted first.
+    if (stamp_text.len > 1 and stamp_text[0] == '0') return null;
     // A dash is the start of an attempt number, so it is only a dash this
     // program wrote when a number follows it: `createSessionLog` never writes
     // a trailing dash. Without that, `5-.jsonl` parsed as the plain log for
     // stamp 5 and the retention window deleted it, and a name this program
     // never wrote is not the pruner's to delete however old it looks.
     if (dash != null and !allDigits(attempt_text)) return null;
+    if (dash != null and (attempt_text[0] == '0')) return null;
     return .{
         .stamp = std.fmt.parseInt(u128, stamp_text, 10) catch return null,
         .attempt = if (attempt_text.len == 0) 0 else std.fmt.parseInt(usize, attempt_text, 10) catch return null,
@@ -2409,6 +2418,20 @@ test "a log named from a clock before 1970 is still one the pruner counts" {
     // The name a negative stamp would have produced is one the pruner does not
     // recognise, which is the whole reason the stamp is clamped.
     try std.testing.expect(logName("-1000000000.jsonl") == null);
+    // The spellings `{d}` never writes are not this program's either: a
+    // zero-padded stamp, a `-0` suffix, and a zero-padded attempt each parse
+    // to a key a real log here carries, so all three would take a window
+    // slot from the log that key belongs to.
+    try std.testing.expect(logName("00012.jsonl") == null);
+    try std.testing.expect(logName("12-0.jsonl") == null);
+    try std.testing.expect(logName("12-01.jsonl") == null);
+    try std.testing.expect(logName("0-0.jsonl") == null);
+    try std.testing.expect(logName("00.jsonl") == null);
+    // And the canonical spellings still parse: stamp zero alone, stamp and
+    // suffix, and a multi-digit attempt.
+    try std.testing.expect(logName("0.jsonl") != null);
+    try std.testing.expect(logName("12-1.jsonl") != null);
+    try std.testing.expect(logName("12-10.jsonl") != null);
 
     var i: usize = 0;
     while (i < max_session_logs) : (i += 1) {

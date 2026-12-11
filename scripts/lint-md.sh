@@ -106,7 +106,18 @@ awk '
         # after it went unchecked inside a fence the gate thought was open.
         if (substr(stripped, 1, 1) == fence_char && run == length(core) && run >= fence_n) { infence = 0; is_fence = 1 }
       } else {
-        fence_char = substr(stripped, 1, 1); fence_n = run; infence = 1; is_fence = 1
+        # A backtick fence whose info string carries a backtick is no fence
+        # at all (CommonMark): the line is prose, so the tabs and trailing
+        # space on it are checked like prose and the lines after it are not
+        # hidden inside a block the renderer never opened. A tilde fence
+        # carries no such ban, so only the backtick run is refused here. The
+        # inline code span such a line opens is not tracked, so a lone fence
+        # line after it reads as an opening fence rather than a span close:
+        # a false unclosed report on that stray shape, preferred to
+        # hiding prose tabs inside a block no renderer opened.
+        if (!(substr(stripped, 1, 1) == "`" && index(substr(stripped, run + 1), "`") > 0)) {
+          fence_char = substr(stripped, 1, 1); fence_n = run; infence = 1; is_fence = 1
+        }
       }
     }
     if (is_fence) blanks = 0
