@@ -401,19 +401,25 @@ pub fn publishChildGroup(pgid: std.posix.pid_t) bool {
 /// a pid the operating system may have handed to something else. The swap is
 /// what makes the check and the clearing one step: a caller retiring the group
 /// it just published always finds it, and never clears a slot another child has
-/// since taken.
+/// since taken. seq_cst, for the same reason `publishChildGroup` is: the
+/// handler's walk loads these slots seq_cst, and a relaxed clearing could
+/// still be sitting in a store buffer while the reaped leader's pid is reused
+/// and the walk reads the stale group back, signalling an unrelated group.
 pub fn retireChildGroup(pgid: std.posix.pid_t) void {
     if (pgid == 0) return;
     for (&child_groups) |*slot| {
-        if (slot.cmpxchgStrong(pgid, 0, .monotonic, .monotonic) == null) return;
+        if (slot.cmpxchgStrong(pgid, 0, .seq_cst, .seq_cst) == null) return;
     }
 }
 
 /// How many children are published, which is zero once every one is reaped.
+/// seq_cst to match the publish CAS: a relaxed load could read a slot a
+/// publisher on another core has already claimed as still free, and a caller
+/// polling this count (the interrupt test does) waits on a stale zero.
 pub fn liveChildGroups() usize {
     var n: usize = 0;
     for (&child_groups) |*slot| {
-        if (slot.load(.monotonic) != 0) n += 1;
+        if (slot.load(.seq_cst) != 0) n += 1;
     }
     return n;
 }
