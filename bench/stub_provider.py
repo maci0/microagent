@@ -19,12 +19,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DEFAULT_FRAMES = 5000
 
-# ThreadingHTTPServer serves every request on its own thread, and this counter
-# is the only mutable state here, so the read-modify-write that spends a
-# failure takes a lock. CPython's GIL happens not to switch inside this
-# sequence, so no run was observed going short; the lock is here because the
-# flag promises the first K requests are refused and that promise should hold
-# by construction rather than by accident of a language implementation.
+# ThreadingHTTPServer serves every request on its own thread, so the two
+# pieces of shared mutable state here guard their read-modify-writes with
+# this lock: the failure counter, and the frames cache below. CPython's GIL
+# happens not to switch inside the counter's sequence, so no run was observed
+# going short there; the lock is here because the flag promises the first K
+# requests are refused and that promise should hold by construction rather
+# than by accident of a language implementation. The cache needs it for a
+# different reason: two threads racing to build the same frames are merely
+# wasteful, but a thread that reads the cache count, switches, and then
+# reads the frames after another thread replaced them can serve frames for
+# the wrong count.
 _failure_lock = threading.Lock()
 
 
@@ -72,9 +77,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "text/event-stream")
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
-        if Handler._frames_cache[0] != self.frames:
-            Handler._frames_cache = (self.frames, _word_frames(self.frames))
-        for frame in Handler._frames_cache[1]:
+        with _failure_lock:
+            if Handler._frames_cache[0] != self.frames:
+                Handler._frames_cache = (self.frames, _word_frames(self.frames))
+            frames = Handler._frames_cache[1]
+        for frame in frames:
             self.wfile.write(frame)
         self.chunk(
             {

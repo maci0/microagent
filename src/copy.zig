@@ -113,6 +113,42 @@ test "memmoveWords with a zero length accepts null pointers, as the C contract d
     try std.testing.expectEqual(@as(?[*]u8, null), memmoveWords(null, null, 0));
 }
 
+test "memmoveWords copies disjoint ranges in both directions" {
+    // The overlapping test above never moves a range wholly clear of the
+    // other: there a wrong direction choice still copies the right bytes by
+    // accident of overlap ordering, while a disjoint move exposes it, and
+    // the bytes outside the destination range must survive untouched.
+    var src: [128]u8 = undefined;
+    for (&src, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
+    for (0..word + 1) |dest_offset| {
+        for (0..word + 1) |src_offset| {
+            for (0..40) |len| {
+                var dest: [128]u8 = @splat(0xaa);
+                const got = memmoveWords(dest[dest_offset..].ptr, src[src_offset..].ptr, len);
+                try std.testing.expectEqual(@as(?[*]u8, dest[dest_offset..].ptr), got);
+                try std.testing.expectEqualSlices(u8, src[src_offset..][0..len], dest[dest_offset..][0..len]);
+                for (dest[0..dest_offset]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+                for (dest[dest_offset + len ..]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+            }
+        }
+    }
+    // A destination ahead of the source inside one buffer, clear of it.
+    for ([_]struct { dest_at: usize, src_at: usize }{
+        .{ .dest_at = 64, .src_at = 0 },
+        .{ .dest_at = 9, .src_at = 0 },
+        .{ .dest_at = 0, .src_at = 9 },
+        .{ .dest_at = 100, .src_at = 0 },
+    }) |pair| {
+        for (0..28) |len| {
+            var buf: [128]u8 = @splat(0xaa);
+            @memcpy(buf[pair.src_at..][0..len], src[0..len]);
+            const got = memmoveWords(buf[pair.dest_at..].ptr, buf[pair.src_at..].ptr, len);
+            try std.testing.expectEqual(@as(?[*]u8, buf[pair.dest_at..].ptr), got);
+            try std.testing.expectEqualSlices(u8, src[0..len], buf[pair.dest_at..][0..len]);
+        }
+    }
+}
+
 test "memmoveWords with a zero length accepts a null source, as the C contract does" {
     var dest: [4]u8 = undefined;
     try std.testing.expectEqual(@as(?[*]u8, dest[0..].ptr), memmoveWords(dest[0..].ptr, null, 0));
