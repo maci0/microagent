@@ -397,7 +397,12 @@ job_log=""
 # `child_pid` and `stop_child` come from bench/portable.sh, sourced above.
 trap 'stop_child INT; exit 130' INT
 trap 'stop_child TERM; exit 143' TERM
-trap '[ -z "$job_log" ] || rm -f "$job_log"' EXIT
+# scan_rc_file beside job_log: the objdump scan below creates it before its
+# pipeline and removes it after, so a signal exit inside that pipeline
+# would otherwise leave it in $jobs_dir forever (the EXIT trap removed
+# only job_log). Both are removed here on the way out.
+scan_rc_file=""
+trap '[ -z "$job_log" ] || rm -f "$job_log"; [ -z "$scan_rc_file" ] || rm -f "$scan_rc_file"' EXIT
 
 # Preserve the measured command's status while showing only its final lines.
 run_tail() {
@@ -416,7 +421,10 @@ run_tail() {
 	# clears `child_pid` when it reaps the child; a trap that returns leaves
 	# it set, and the poll below waits for the child itself to finish --
 	# the shell reaps a finished child, so `kill -0` then fails -- before
-	# the one reap that takes its real status.
+	# the one reap that takes its real status. A direct second `wait`
+	# cannot do this: dash reports 0 for a still-running child there, and
+	# repeats the saved >128 status for a finished one, so a wait-only
+	# rejoin either loses the status or spins on it forever.
 	case "$run_status" in
 	129|130|131|132|133|134|135|136|137|138|139|140|141|142|143|144|145|146|147|148|149|150|151|152|153|154|155|156|157|158|159|160|161|162|163|164|165)
 		if [ -n "$child_pid" ]; then
@@ -550,6 +558,7 @@ for harness in $harnesses; do
 				fi
 				scan_rc=$(cat "$scan_rc_file" 2>/dev/null || printf '1')
 				rm -f "$scan_rc_file"
+				scan_rc_file=""
 				if [ "$scan_rc" != 0 ] && [ "$scan_is_binary" -eq 0 ]; then
 					scan_rc=0
 					scan_wide=0

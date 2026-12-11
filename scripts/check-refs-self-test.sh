@@ -18,7 +18,7 @@ set -eu
 
 # because: CDPATH= is a per-command environment prefix, not an assignment
 # shellcheck disable=SC1007
-repo="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+repo="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
 gate="$repo/scripts/check-refs.sh"
 # A scratch directory outside the repository, where every other script in the
 # gate puts its temporary files. This one wrote into the checkout root, which
@@ -43,18 +43,32 @@ trap 'rm -rf "$tmp"' EXIT
 # file `git ls-files --cached --others --exclude-standard` hands the very
 # gate (and lint-md, over MD_SOURCES) this test runs, so the lock itself
 # became a spurious finding or lint error and a run cut short left it
-# behind. Keyed on the tree's own name under the temp dir, so two runs on
-# this tree contend for one file; two checkouts sharing a basename
-# over-serialize (safe, never under), and differing basenames do not.
+# behind. Keyed on a hash of the canonical tree path under the temp dir,
+# not its basename: the same tree reached through a symlinked spelling
+# (or from two checkouts sharing a basename) must contend for one lock --
+# a basename key split the first case into two locks that never
+# contended, so two runs on one tree interleaved.
 # Opening it there (never in the tree, and never via a predictable
 # mktemp -u name another local user could pre-create) is the lock; the
 # second trap only removes this run's scratch dir, and the lock file in
 # $TMPDIR is left for the next run -- removing it while another run holds
-# it would let a third run lock a fresh inode underneath both.
-lock_file="${TMPDIR:-/tmp}/microagent-check-refs-self-test.$(basename "$repo").lock"
-exec 9>"$lock_file"
-if ! flock 9; then
-    echo "check-refs-self-test: could not lock $lock_file" >&2
+# it would let a third run lock a fresh inode underneath both. Opened
+# append-only, never truncating: `9>` on a predictable name in a shared
+# $TMPDIR follows a pre-planted symlink and empties its target before
+# flock is even asked. A symlink already at the lock path is refused
+# outright, and the wait is bounded: a wedged holder (stopped, or hung in
+# the gate) must fail closed with this message, not hang every later run
+# forever behind it.
+lock_key="$(printf '%s' "$repo" | cksum)"
+lock_key=${lock_key%% *}
+lock_file="${TMPDIR:-/tmp}/microagent-check-refs-self-test.$lock_key.lock"
+if [ -L "$lock_file" ]; then
+    echo "check-refs-self-test: $lock_file is a symlink, refusing to lock through it" >&2
+    exit 1
+fi
+exec 9>>"$lock_file"
+if ! flock -w "${MICROAGENT_LOCK_TIMEOUT:-120}" 9; then
+    echo "check-refs-self-test: could not lock $lock_file within ${MICROAGENT_LOCK_TIMEOUT:-120}s" >&2
     exit 1
 fi
 

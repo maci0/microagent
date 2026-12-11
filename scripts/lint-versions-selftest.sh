@@ -47,11 +47,27 @@ set -eu
 # holder.
 # because: CDPATH= is a per-command environment prefix, not an assignment
 # shellcheck disable=SC1007
-repo="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-lock_file="${TMPDIR:-/tmp}/microagent-lint-versions-selftest.$(basename "$repo").lock"
-exec 9>"$lock_file"
-if ! flock 9; then
-    echo "lint-versions-selftest.sh: could not lock $lock_file" >&2
+repo="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
+# Keyed on a hash of the canonical tree path, not its basename: the same
+# tree reached through a symlinked spelling (or from two checkouts sharing
+# a basename) must contend for one lock -- a basename key split the first
+# case into two locks that never contended, so two runs on one tree
+# interleaved. Opened append-only, never truncating: `9>` on a predictable
+# name in a shared $TMPDIR follows a pre-planted symlink and empties its
+# target before flock is even asked. A symlink already at the lock path is
+# refused outright. The wait is bounded: a wedged holder (stopped, or hung
+# in the gate) must fail closed with this message, not hang every later
+# run forever behind it.
+lock_key="$(printf '%s' "$repo" | cksum)"
+lock_key=${lock_key%% *}
+lock_file="${TMPDIR:-/tmp}/microagent-lint-versions-selftest.$lock_key.lock"
+if [ -L "$lock_file" ]; then
+    echo "lint-versions-selftest.sh: $lock_file is a symlink, refusing to lock through it" >&2
+    exit 1
+fi
+exec 9>>"$lock_file"
+if ! flock -w "${MICROAGENT_LOCK_TIMEOUT:-120}" 9; then
+    echo "lint-versions-selftest.sh: could not lock $lock_file within ${MICROAGENT_LOCK_TIMEOUT:-120}s" >&2
     exit 1
 fi
 
