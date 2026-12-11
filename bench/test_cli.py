@@ -732,7 +732,7 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
 
     Provider.reset()
     with ThreadingHTTPServer(("127.0.0.1", 0), DropHead) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}/v1"
@@ -803,7 +803,7 @@ def check_request_write_retry(binary: Path, root: Path) -> None:
     )
     task = "x" * (8 * 1024 * 1024)
     with ThreadingHTTPServer(("127.0.0.1", 0), DropUpload) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             url = f"http://127.0.0.1:{server.server_port}/v1"
@@ -886,7 +886,7 @@ def check_timeouts(binary: Path, root: Path, url: str) -> None:
     Provider.hang_body = False
     Provider.hang = False
     with ThreadingTCPServer(("127.0.0.1", 0), SilentTLS) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             tls_url = f"https://127.0.0.1:{server.server_address[1]}/v1"
@@ -1539,7 +1539,7 @@ class CompressedError(Provider):
 
 def check_compressed_error(binary: Path, root: Path) -> None:
     with ThreadingHTTPServer(("127.0.0.1", 0), CompressedError) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             result = invoke(binary, root, f"http://127.0.0.1:{server.server_port}/v1", ["compressed error"], "")
@@ -1800,7 +1800,7 @@ def check_acp_session_paths(binary: Path, root: Path, url: str) -> None:
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     with tempfile.TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Provider) as server:
-        thread = Thread(target=server.serve_forever, daemon=True)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         try:
             if sys.argv[2:] == ["--retry-check"]:

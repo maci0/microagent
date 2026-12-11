@@ -1073,15 +1073,10 @@ fn defuseFences(arena: std.mem.Allocator, text: []const u8, marked: *usize) ![]c
 
 fn readAgentsFile(io: Io, arena: std.mem.Allocator, dir: std.Io.Dir, path: []const u8, named: bool) ?[]const u8 {
     if (path.len == 0) return null;
-    if (dir.statFile(io, path, .{})) |stat| {
-        if (stat.kind != .file) {
-            reportAgentsUnreadable(io, arena, path, error.NotFile);
-            return null;
-        }
-    } else |err| {
-        if (named or err != error.FileNotFound) reportAgentsUnreadable(io, arena, path, err);
-        return null;
-    }
+    // One open, then the kind from the opened handle: a statFile first
+    // named the same path again for the same answer, so a startup with
+    // several instruction files paid two lookups (and a TOCTOU window)
+    // per file where one open plus its fstat pays for both.
     var file = dir.openFile(io, path, .{}) catch |err| {
         // A named file that is not there is the operator's own spelling of a
         // setting that did nothing, and the run says so. The default name is
@@ -1091,6 +1086,15 @@ fn readAgentsFile(io: Io, arena: std.mem.Allocator, dir: std.Io.Dir, path: []con
         return null;
     };
     defer file.close(io);
+    if (file.stat(io)) |stat| {
+        if (stat.kind != .file) {
+            reportAgentsUnreadable(io, arena, path, error.NotFile);
+            return null;
+        }
+    } else |err| {
+        reportAgentsUnreadable(io, arena, path, err);
+        return null;
+    }
     // One byte past the cap is what says the file is longer than the run
     // follows: the read stops there, so a repository cannot hand the prompt a
     // megabyte by naming the file.
@@ -5909,6 +5913,9 @@ fn streamChatOnce(
     var scanned: usize = 0;
     var done = false;
     var unparsable: usize = 0;
+    // Sampled once for the stream: stdout does not change kind mid-turn,
+    // and every chunk flush used to pay an isatty syscall to relearn it.
+    const stdout_tty = opts.acp_sink == null and (std.Io.File.stdout().isTty(io) catch false);
     while (!done and !result.dropped) {
         // A client that cancelled the prompt must not wait for the whole
         // billable completion. The check sits beside the budget check for the
@@ -5977,7 +5984,7 @@ fn streamChatOnce(
         // nothing waits on it that would not have waited on the next read
         // anyway, and the run's last flush holds the same tail back.
         const held = chat_mod.partialTailLen(out_buf.items);
-        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - held, shown_url);
+        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - held, shown_url, stdout_tty);
     }
 
     if (unparsable > 0)
@@ -5986,11 +5993,11 @@ fn streamChatOnce(
     // Discard every call from the incomplete turn. `dropped` preserves exact
     // cap answers and UTF-8 cuts just below the cap.
     if (result.dropped) {
-        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - chat_mod.partialTailLen(out_buf.items), shown_url);
+        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - chat_mod.partialTailLen(out_buf.items), shown_url, stdout_tty);
         out_buf.clearRetainingCapacity();
         if (result.content.items.len != 0) {
             try out_buf.append(gpa, '\n');
-            try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len, shown_url);
+            try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len, shown_url, stdout_tty);
         }
         net.note(io, arena, "microagent: the completion stream from {s} passed the {d} byte ceiling for one turn with {d} tool call(s); the turn is discarded, its calls are not dispatched, and what is on stdout is a prefix of the answer\n", .{
             shown_url, stream_mod.max_response_bytes, calls.items.len,
@@ -6052,7 +6059,7 @@ fn streamChatOnce(
             // The same terminal rule as `writeOutPrefix`: the tail of an
             // answer is model text too, and it reaches the operator's screen
             // by this flush rather than by the streaming writes.
-            const shown = if (std.Io.File.stdout().isTty(itself.io) catch false)
+            const shown = if (itself.stdout_tty)
                 chat_mod.terminalSafeAnswer(itself.arena, bytes) catch bytes
             else
                 bytes;
@@ -6061,8 +6068,9 @@ fn streamChatOnce(
         io: Io,
         arena: std.mem.Allocator,
         sink: ?*acp_mod.Sink,
+        stdout_tty: bool,
     };
-    var emit: Emit = .{ .io = io, .arena = arena, .sink = opts.acp_sink };
+    var emit: Emit = .{ .io = io, .arena = arena, .sink = opts.acp_sink, .stdout_tty = stdout_tty };
     flushAnswer(arena, &out_buf, result.content.items.len > 0, &emit) catch |err| {
         net.note(io, arena, "microagent: the text streamed from {s} could not be written to stdout ({s}); the rest of this run's output is not on it either, and the run fails rather than finishing with a partial answer\n", .{ shown_url, @errorName(err) });
         return err;
@@ -6209,6 +6217,7 @@ fn writeOutPrefix(
     out_buf: *std.ArrayList(u8),
     len: usize,
     shown_url: []const u8,
+    stdout_tty: bool,
 ) !void {
     if (len == 0) return;
     if (sink) |s| {
@@ -6219,7 +6228,10 @@ fn writeOutPrefix(
         // back) that streams an ESC hyperlink or CSI sequence must not act
         // on the operator's terminal. Piped stdout keeps the bytes exactly,
         // so a caller parsing the answer sees what the model sent.
-        const shown = if (std.Io.File.stdout().isTty(io) catch false)
+        // `stdout_tty` is sampled once per stream by the caller: this runs
+        // per read chunk, and an isatty syscall per chunk is work the
+        // stream's own lifetime makes redundant.
+        const shown = if (stdout_tty)
             chat_mod.terminalSafeAnswer(arena, out_buf.items[0..len]) catch out_buf.items[0..len]
         else
             out_buf.items[0..len];
@@ -12148,6 +12160,12 @@ const AcpSession = struct {
     msgs: std.ArrayList(u8) = .empty,
     context: ContextEstimate = .{},
     log: ?session_mod.Session = null,
+    /// The request prefix for this session's current opts, built once in
+    /// the session arena and reused by every later prompt. Null until the
+    /// first prompt; cleared when set_config_option changes the model,
+    /// which is the one opts field a client can change between prompts
+    /// that the prefix spells. Freed with the session arena.
+    cached_prefix: ?[]const u8 = null,
 };
 
 /// One completed `session/new` or `session/prompt` request and the result
@@ -13673,7 +13691,12 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                     acpError(&conn, request.id, acp_mod.ErrorCode.invalid_params, "Invalid params");
                     continue;
                 };
-                if (!std.mem.eql(u8, session.opts.model, chosen)) session.context = .{};
+                if (!std.mem.eql(u8, session.opts.model, chosen)) {
+                    session.context = .{};
+                    // The cached prefix spells the old model; the next
+                    // prompt rebuilds it for the chosen one.
+                    session.cached_prefix = null;
+                }
                 selectModel(&session.opts, chosen);
             } else if (std.mem.eql(u8, config_id, "mode")) {
                 session.mode = acp_mod.parseMode(value.string) orelse {
@@ -14293,20 +14316,25 @@ fn acpPromptTurn(
         }
     };
 
-    // The prefix and the endpoint are one prompt's, and they are built from
-    // this prompt's arena rather than the connection's. `conn.arena` is the
-    // process's and is never freed, and an ACP connection serves prompt after
-    // prompt for as long as the editor keeps it open: the prefix is the tool
-    // schema, a few kilobytes before any MCP server adds its own, so building
-    // it per prompt on the connection's arena was that many bytes retained for
-    // every prompt the connection ever answered. Nothing outside `run` reads
-    // either one, and the endpoint's refusal memory is already per prompt under
-    // ACP, which is the lifetime this arena has.
+    // The prefix is constant for a session's opts: the model, the tool
+    // schema and the framing fields do not change between prompts (the one
+    // client-visible change, set_config_option's model, clears the cache
+    // below), so it is built once into the session arena -- freed with the
+    // session, never retained per prompt -- and every later prompt reuses
+    // those bytes instead of re-serializing the schema and re-joining the
+    // MCP tools. The endpoint stays per prompt: it mints the provider
+    // session id and carries the refusal ledger, both this prompt's.
     var prompt_arena_state = std.heap.ArenaAllocator.init(conn.gpa);
     defer prompt_arena_state.deinit();
     var usage: chat_mod.Usage = .{};
     const prompt_arena = prompt_arena_state.allocator();
-    const prefix = try bodyPrefix(prompt_arena, session.opts);
+    const prefix = if (session.cached_prefix) |cached|
+        cached
+    else blk: {
+        const built = try bodyPrefix(session.arena_state.allocator(), session.opts);
+        session.cached_prefix = built;
+        break :blk built;
+    };
     const ep = try endpoint(io, prompt_arena, &session.opts);
     const ended = run(client, io, conn.gpa, prompt_arena, session.opts, &session.msgs, environ, &session.opts.mcp, prefix, ep, &session.log, &usage, &session.context) catch |err| {
         if (prompt.cancel.load(.acquire) or err == error.Cancelled or err == error.Canceled)
