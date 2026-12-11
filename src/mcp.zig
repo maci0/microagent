@@ -2144,43 +2144,76 @@ test "concurrent jobs run exactly once and match the inline result byte for byte
     // exactly once, and bytes identical to the one-thread form, read back in
     // the order the jobs were submitted, not completion order. A job dropped
     // or run twice shows up as a wrong count; a slot written from the wrong
-    // job shows up as bytes that differ from the inline reference.
+    // job shows up as bytes that differ from the inline reference. Batch
+    // sizes cover fewer jobs than workers (1), a pair, and more jobs than
+    // workers (17), so a pool that drops or repeats the tail of a batch
+    // fails here rather than in a run. Each job holds itself "active" for a
+    // few milliseconds, so a multi-job batch on a multi-CPU machine must
+    // show two jobs active at once: without that, every assertion below
+    // would also pass if the pool silently fell back to running the jobs
+    // one at a time on this thread, comparing the one-thread code with
+    // itself.
     const gpa = std.testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
     const io = threaded.io();
+    const cpu_count = std.Thread.getCpuCount() catch 1;
 
     const Job = struct {
-        fn run(io_: Io, gate_: *Io.Event, m: u8, runs_: *std.atomic.Value(u32), out: []u8) void {
+        fn run(io_: Io, gate_: *Io.Event, m: u8, runs_: *std.atomic.Value(u32), active: *std.atomic.Value(u32), max_active: *std.atomic.Value(u32), out: []u8) void {
             gate_.wait(io_) catch return;
             _ = runs_.fetchAdd(1, .acq_rel);
+            const now = active.fetchAdd(1, .acq_rel) + 1;
+            var seen = max_active.load(.acquire);
+            while (now > seen) {
+                if (max_active.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
+                    seen = prev;
+                    continue;
+                }
+                break;
+            }
+            net.durationMs(20).sleep(io_) catch {};
+            _ = active.fetchSub(1, .acq_rel);
             for (out, 0..) |*byte, at| byte.* = m +% @as(u8, @intCast(at % 251));
         }
     };
-    var gate: Io.Event = .unset;
-    var runs: [5]std.atomic.Value(u32) = @splat(.init(0));
-    var threaded_out: [5][64]u8 = undefined;
-    for (&threaded_out) |*slot| @memset(slot, 0xaa);
-    var group: Io.Group = .init;
-    defer group.cancel(io);
-    for (&threaded_out, &runs, 0..) |*out, *counter, index| {
-        try group.concurrent(io, Job.run, .{ io, &gate, @as(u8, @intCast(index + 1)), counter, out });
-    }
-    gate.set(io);
-    try group.await(io);
-    for (&runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+    for ([_]usize{ 1, 2, 5, 17 }) |count| {
+        var gate: Io.Event = .unset;
+        const runs = try gpa.alloc(std.atomic.Value(u32), count);
+        defer gpa.free(runs);
+        for (runs) |*counter| counter.* = .init(0);
+        var active: std.atomic.Value(u32) = .init(0);
+        var max_active: std.atomic.Value(u32) = .init(0);
+        const threaded_out = try gpa.alloc([64]u8, count);
+        defer gpa.free(threaded_out);
+        for (threaded_out) |*slot| @memset(slot, 0xaa);
+        var group: Io.Group = .init;
+        defer group.cancel(io);
+        for (threaded_out, runs, 0..) |*out, *counter, index| {
+            try group.concurrent(io, Job.run, .{ io, &gate, @as(u8, @intCast(index + 1)), counter, &active, &max_active, out });
+        }
+        gate.set(io);
+        try group.await(io);
+        for (runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+        if (count > 1 and cpu_count > 1)
+            try std.testing.expect(max_active.load(.acquire) >= 2);
 
-    // Inline reference: the same job body on this thread, no pool. Threaded
-    // slots were pre-filled with 0xaa, so a slot no job wrote, or a write
-    // past its slot, shows as bytes that differ from this reference.
-    var inline_out: [5][64]u8 = undefined;
-    for (&inline_out) |*slot| @memset(slot, 0xaa);
-    var inline_runs: [5]std.atomic.Value(u32) = @splat(.init(0));
-    for (&inline_out, &inline_runs, 0..) |*out, *counter, index| {
-        Job.run(io, &gate, @as(u8, @intCast(index + 1)), counter, out);
+        // Inline reference: the same job body on this thread, no pool.
+        // Threaded slots were pre-filled with 0xaa, so a slot no job wrote,
+        // or a write past its slot, shows as bytes that differ from this
+        // reference.
+        const inline_out = try gpa.alloc([64]u8, count);
+        defer gpa.free(inline_out);
+        for (inline_out) |*slot| @memset(slot, 0xaa);
+        const inline_runs = try gpa.alloc(std.atomic.Value(u32), count);
+        defer gpa.free(inline_runs);
+        for (inline_runs) |*counter| counter.* = .init(0);
+        for (inline_out, inline_runs, 0..) |*out, *counter, index| {
+            Job.run(io, &gate, @as(u8, @intCast(index + 1)), counter, &active, &max_active, out);
+        }
+        for (inline_runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+        for (threaded_out, inline_out) |*got_slot, *want_slot| try std.testing.expectEqualSlices(u8, want_slot, got_slot);
     }
-    for (&inline_runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
-    for (&threaded_out, &inline_out) |*got_slot, *want_slot| try std.testing.expectEqualSlices(u8, want_slot, got_slot);
 }
 
 test "concurrent handshakes each keep their own tool table on the shared run arena" {
