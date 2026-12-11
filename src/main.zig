@@ -4458,6 +4458,17 @@ fn isTestRun(call_name: []const u8, args: []const u8) bool {
 /// search as an edit made a read-only investigation ask for a verification turn
 /// on changes that were never made. The key is read as a string, which is the
 /// only shape `runTool` dispatches a rewrite from.
+///
+/// `known` is the answer for a call this turn already judged: `finishTurn`
+/// judges each call once for `Progress`, and the loop detector judges the
+/// same `ast` call again for repeatability (`isRepeatable` is its negation
+/// for a non-writing call), so the JSON parse below runs once per turn per
+/// `ast` call instead of once per reader. Null judges here.
+fn isEditKnown(call_name: []const u8, args: []const u8, known: ?bool) bool {
+    if (known) |edit| return edit;
+    return isEdit(call_name, args);
+}
+
 fn isEdit(call_name: []const u8, args: []const u8) bool {
     const tool = chat_mod.Tool.fromName(call_name) orelse return false;
     if (tool.writes()) return true;
@@ -4614,10 +4625,18 @@ const CallHistory = struct {
 /// twice, and whether the model meant to is not something a byte comparison can
 /// read; the refusal to repeat stays with the calls that only look.
 fn isRepeatable(call_name: []const u8, args: []const u8) bool {
+    return isRepeatableKnown(call_name, args, null);
+}
+
+/// `known` is `isEdit`'s answer for this call, judged once by `finishTurn`
+/// for `Progress` this turn; the `ast` branch is then its negation rather
+/// than a second parse of the same arguments. For every other tool the
+/// answer does not decide repeatability, so it is read only on that branch.
+fn isRepeatableKnown(call_name: []const u8, args: []const u8, known: ?bool) bool {
     const tool = chat_mod.Tool.fromName(call_name) orelse return false;
     if (tool.writes()) return false;
     if (tool != .ast) return true;
-    return !isEdit(call_name, args);
+    return !isEditKnown(call_name, args, known);
 }
 
 /// Whether this turn is one more round of the same question, and holds the
@@ -4631,12 +4650,18 @@ fn isRepeatable(call_name: []const u8, args: []const u8) bool {
 /// `stuck_repeat_turns` rounds of nothing would otherwise stop every run that
 /// makes its changes in one turn, which is most of them.
 fn repeatableJudgements(calls: []const chat_mod.ToolCall, buf: *[stream_mod.max_tool_calls]bool) []const bool {
+    return repeatableJudgementsKnown(calls, buf, &.{});
+}
+
+/// `known` aligns with `calls`: `isEdit`'s answer where `finishTurn`
+/// judged the call, absent past its length. Only an `ast` call reads it.
+fn repeatableJudgementsKnown(calls: []const chat_mod.ToolCall, buf: *[stream_mod.max_tool_calls]bool, known: []const bool) []const bool {
     // One judgement per call for the whole turn, on the caller's stack: at
     // most `max_tool_calls` calls reach the loop detector, so the buffer is
     // fixed-size and the turn spends no allocation. Beyond the cap a longer
     // slice is judged by its readers here, per call, and still exactly.
     const n = @min(calls.len, buf.len);
-    for (calls[0..n], 0..) |call, i| buf[i] = isRepeatable(call.name, call.args.items);
+    for (calls[0..n], 0..) |call, i| buf[i] = isRepeatableKnown(call.name, call.args.items, if (i < known.len) known[i] else null);
     return buf[0..n];
 }
 
@@ -4816,7 +4841,12 @@ fn runTurn(
     // a ceiling fed zeros never fires (`msgs` here is still the request as
     // sent, before `finishTurn` appends this turn to it).
     spent.* +|= chat_mod.Usage.billedTokens(&result, msgs.items.len);
-    try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink, opts.session_pinned_ns != null, opts.otel);
+    // `finishTurn` judges each call's edit-ness once for `Progress`; the
+    // slice it fills is the loop detector's `known` below, so an `ast`
+    // call's arguments are parsed once for the turn, not once per reader.
+    var known_edit_buf: [stream_mod.max_tool_calls]bool = undefined;
+    var known_edit_count: usize = 0;
+    try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink, opts.session_pinned_ns != null, opts.otel, &known_edit_buf, &known_edit_count);
     for (result.tool_records.items) |rec| if (rec.outcome == .failed) {
         failed_tools.* +|= 1;
     };
@@ -4845,7 +4875,7 @@ fn runTurn(
         // fixed-size, as in `repeatableJudgements`; a slice past the stream's
         // call cap is judged per call by each reader, still exactly.
         var judgement_buf: [stream_mod.max_tool_calls]bool = undefined;
-        const judgement = repeatableJudgements(result.calls.items, &judgement_buf);
+        const judgement = repeatableJudgementsKnown(result.calls.items, &judgement_buf, known_edit_buf[0..known_edit_count]);
         const stuck = repeatedTurn(result.calls.items, history, rounds, judgement);
         history.record(result.calls.items, judgement) catch |err| switch (err) {
             // The history is a diagnostic: a run that cannot afford the
@@ -6566,6 +6596,8 @@ fn finishTurn(
     acp_sink: ?*acp_mod.Sink,
     pinned: bool,
     telemetry: ?*otel_mod.Telemetry,
+    known_edits: []bool,
+    known_edit_count: *usize,
 ) !void {
     try msgs.appendSlice(gpa, ",");
     try msgs.appendSlice(gpa, try assistantMessage(arena, result));
@@ -6579,6 +6611,25 @@ fn finishTurn(
     // below, rather than once per call in a turn a memory failure emptied.
     var record_dropped_said = false;
     for (result.calls.items) |call| {
+        // The loop detector reads this slice by call index for its `ast`
+        // branch only, and `Progress.edited` below reads it only until the
+        // latch sets. Judge where either reader needs it: an `ast` call
+        // always (its parse is the cost being shared), any other call only
+        // until `edited` latches, so calls after the latch and after the
+        // turn's `ast` calls pay no judgement at all. A slot nobody judged
+        // holds false, which the detector reads only on the `ast` branch
+        // where a judgement was made. Past the caller's buffer the call is
+        // judged for the latch and left unrecorded; the detector re-judges
+        // it there, as it did before this slice existed. `isEdit` is pure
+        // over the call's name and arguments, which do not change under
+        // dispatch, so sharing it changes no output.
+        const call_index = known_edit_count.*;
+        const is_ast = std.mem.eql(u8, call.name, "ast");
+        const edit = if (is_ast or !progress.edited) isEdit(call.name, call.args.items) else false;
+        if (call_index < known_edits.len) {
+            known_edits[call_index] = edit;
+            known_edit_count.* += 1;
+        }
         // A call the budget will not pay for still gets a tool message. An
         // assistant turn that names calls the conversation never answers is one
         // the next request rejects, so the loop below would spend a turn on a
@@ -6602,7 +6653,7 @@ fn finishTurn(
             // ever go false to true, so once one is set nothing later in the
             // turn can change it, and the check that would record it is skipped
             // rather than repeated over the remaining calls' arguments.
-            if (!progress.edited and isEdit(call.name, call.args.items)) progress.edited = true;
+            if (!progress.edited and edit) progress.edited = true;
             if (!progress.tested and isTestRun(call.name, call.args.items)) progress.tested = true;
             // The ceiling is read here rather than once for the turn, because a
             // turn's calls run in sequence: a reading taken before the first of
