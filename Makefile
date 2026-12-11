@@ -15,6 +15,17 @@ BIN := zig-out/bin/microagent
 export LC_ALL := C
 export TZ := UTC
 
+# SOURCE_DATE_EPOCH is the reproducible-builds.org timestamp every build
+# here honors: `sbom` already defaults it to the commit's author date, and
+# `check-reproducible` varies it between builds expecting no byte to move.
+# Defaulting it once, here, means a plain `make`, `make musl` and
+# `make release-assets` stamp that same source-derived time rather than
+# the wall clock on the machine that happened to build them, so a laptop
+# rehearsal and the tag publish byte-identical assets even if a future
+# toolchain or codegen starts embedding a build timestamp. A caller that
+# sets SOURCE_DATE_EPOCH still decides, the same way `sbom` lets it.
+export SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%at 2>/dev/null)
+
 .PHONY: test-cli
 
 .PHONY: default help preflight lintenv version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
@@ -200,7 +211,7 @@ preflight:
 LINTENV := .scratch/lintenv
 lintenv:
 	@command -v uv >/dev/null 2>&1 || { \
-	  echo "uv is not on PATH: 'make lintenv' needs it to build $(LINTENV); install uv $(UV_VERSION) (the version required-uv-version names and CI installs), e.g. 'curl -LsSf https://astral.sh/uv/$(UV_VERSION)/install.sh | sh'" >&2; \
+	  echo "uv is not on PATH: 'make lintenv' needs it to build $(LINTENV); install uv $(UV_VERSION) (the version required-uv-version names and CI installs) from its pinned release at https://github.com/astral-sh/uv/releases/tag/$(UV_VERSION) and verify it before running it; do not pipe an installer into a shell" >&2; \
 	  exit 1; }
 	uv venv $(LINTENV) --python $(PYTHON_FLOOR) --clear --allow-existing
 	uv pip install --python $(LINTENV)/bin/python --require-hashes -r lint-requirements.txt

@@ -278,7 +278,7 @@ measure() {
 			# 99.9x is >= 99.9 for any x, and 99.89x is below only if the
 			# first digit is below 9. One digit decides, as the numeric
 			# compare in awk did.
-			enabled_tenths=${enabled_frac%${enabled_frac#?}}
+			enabled_tenths=${enabled_frac%"${enabled_frac#?}"}
 			case "$enabled_tenths" in
 			'' | *[!0-9]*) enabled_tenths=0 ;;
 			esac
@@ -354,7 +354,8 @@ measure() {
 		else print int(v[NR / 2] + (v[NR / 2 + 1] - v[NR / 2]) / 2)
 	}' "$samples")
 	cycle_median=-
-	if [ "$cycles_ok" -eq 1 ] && [ -s "$cycle_samples" ] && [ "$(wc -l <"$cycle_samples")" -eq "$runs" ]; then
+	cycle_lines=$(wc -l <"$cycle_samples") || cycle_lines=0
+	if [ "$cycles_ok" -eq 1 ] && [ -s "$cycle_samples" ] && [ "$cycle_lines" -eq "$runs" ]; then
 		sort -n -o "$cycle_samples" "$cycle_samples"
 		cycle_median=$(awk '{ v[NR] = $1 } END { if (NR % 2) print v[(NR + 1) / 2]; else print int(v[NR / 2] + (v[NR / 2 + 1] - v[NR / 2]) / 2) }' "$cycle_samples")
 	fi

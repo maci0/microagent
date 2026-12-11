@@ -5,6 +5,18 @@
 #
 #   run_limited SECS DIR CMD.. -> run CMD in DIR, TERM it after SECS, KILL any
 #                               remaining processes before returning
+#
+# Locale, timezone and SOURCE_DATE_EPOCH are pinned here, as scripts/sbom.sh
+# and scripts/check-targets.sh pin them, because these scripts are also run
+# directly (`sh bench/run.sh`) outside the Makefile that exports the same
+# pair: a direct run under a host locale sorts rows differently and a build
+# it spawns stamps the wall clock, so two measurements of one tree disagree
+# for reasons no row records.
+LC_ALL=C
+TZ=UTC
+export LC_ALL TZ
+: "${SOURCE_DATE_EPOCH:=$(git -C "${root:-.}" log -1 --format=%at 2>/dev/null || true)}"
+[ -n "${SOURCE_DATE_EPOCH:-}" ] && export SOURCE_DATE_EPOCH || true
 command -v python3 >/dev/null 2>&1 || {
 	printf '%s\n' 'bench/portable.sh: python3 is required for benchmark deadlines; no measurement was run' >&2
 	exit 2

@@ -28,6 +28,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   from `lint-requirements.txt`, the local spelling of CI's setup-linters step.
   `make preflight` now names it as the remedy for a missing `ruff`, `yamllint`
   or PyYAML instead of a global `uv tool install`.
+- The Makefile now defaults `SOURCE_DATE_EPOCH` to the commit's author date
+  for every build (not only `make sbom`), and `bench/portable.sh` pins
+  `LC_ALL`, `TZ` and `SOURCE_DATE_EPOCH` for direct bench runs, so a build
+  or measurement is a function of the source rather than the host clock
+  and locale. The missing-`uv` remedy in `make lintenv` no longer suggests
+  piping an installer into a shell.
 - Text-only runs: a config that disables every built-in tool, with no skill or
   MCP tool, now runs instead of stopping with exit status 2. The request carries
   no `tools` member and the system message is `system_prompt_extra` (plus any
