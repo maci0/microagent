@@ -1498,16 +1498,28 @@ pub fn retryAfterMs(head_bytes: []const u8, now_seconds: i64) ?u64 {
 /// agent run spends its backoff there, so a gateway whose clock runs ahead of
 /// the run's does not talk it into three refusals in a row.
 fn retryAfterValueMs(raw: []const u8, now_seconds: i64) ?u64 {
-    if (std.fmt.parseInt(u64, raw, 10)) |seconds| {
-        // Saturating, so a count too large for milliseconds is the ceiling
-        // rather than an unreadable header. The count is unbounded in RFC 9110
-        // and a sender's is not always sane (`retry-after: 99999999999` is a
-        // gateway that divided milliseconds by the wrong constant); reading
-        // that as unreadable drops the caller onto the 1 s, 2 s, 4 s backoff, so
-        // it comes back while the server is still refusing, which is the
-        // failure the header exists to prevent.
-        return @min(seconds *| std.time.ms_per_s, max_retry_after_ms);
-    } else |_| {}
+    // A count of seconds is plain decimal digits, the same spelling
+    // `counts.counted` holds a shell field to: `parseInt` alone also reads
+    // `+8` and `1_0`, spellings RFC 9110's delay-seconds does not give a
+    // sender, so `retry-after: +120` or `1_20` named a wait the grammar's
+    // `120` also names, through a door the date form below then never gets
+    // to refuse. Digits only here, before the parse.
+    const is_count = raw.len != 0 and blk: {
+        for (raw) |c| if (!std.ascii.isDigit(c)) break :blk false;
+        break :blk true;
+    };
+    if (is_count) {
+        if (std.fmt.parseInt(u64, raw, 10)) |seconds| {
+            // Saturating, so a count too large for milliseconds is the ceiling
+            // rather than an unreadable header. The count is unbounded in RFC 9110
+            // and a sender's is not always sane (`retry-after: 99999999999` is a
+            // gateway that divided milliseconds by the wrong constant); reading
+            // that as unreadable drops the caller onto the 1 s, 2 s, 4 s backoff, so
+            // it comes back while the server is still refusing, which is the
+            // failure the header exists to prevent.
+            return @min(seconds *| std.time.ms_per_s, max_retry_after_ms);
+        } else |_| {}
+    }
     const target = httpDateEpochSeconds(raw) orelse return null;
     // A date already past is a wait of none, and a date so far ahead that the
     // gap is not representable is a wait past the cap, which is what comes
@@ -2849,6 +2861,11 @@ test "a fuzzed Retry-After head waits for the header it names, and never past th
     // a counted wait and a head with no header on it.
     try std.testing.expectEqual(@as(?u64, 30_000), retryAfterMs("HTTP/1.1 429\r\nretry-after: 30\r\n\r\n", 0));
     try std.testing.expectEqual(@as(?u64, null), retryAfterMs("HTTP/1.1 429\r\ncontent-length: 0\r\n\r\n", 0));
+    // `parseInt`'s wider spelling is no count either: `+30` and `1_0` are
+    // not the digits delay-seconds spells, so both read as unreadable
+    // rather than as the waits their digits name.
+    try std.testing.expectEqual(@as(?u64, null), retryAfterMs("HTTP/1.1 429\r\nretry-after: +30\r\n\r\n", 0));
+    try std.testing.expectEqual(@as(?u64, null), retryAfterMs("HTTP/1.1 429\r\nretry-after: 1_0\r\n\r\n", 0));
 }
 
 fn fuzzRetryAfter(_: void, smith: *std.testing.Smith) !void {
@@ -2891,10 +2908,17 @@ fn fuzzRetryAfter(_: void, smith: *std.testing.Smith) !void {
     // reader that reads a body or a different name.
     if (firstRetryAfterLine(head)) |value| {
         // What the first header names is what the caller waits for, and no
-        // later header changes it.
-        if (std.fmt.parseInt(u64, value, 10)) |seconds| {
-            try std.testing.expectEqual(@min(seconds *| std.time.ms_per_s, max_retry_after_ms), got);
-        } else |_| {}
+        // later header changes it. The count is digits only, as the reader
+        // holds it: `parseInt` alone reads `+30`, which is no count here.
+        const is_count = value.len != 0 and blk: {
+            for (value) |c| if (!std.ascii.isDigit(c)) break :blk false;
+            break :blk true;
+        };
+        if (is_count) {
+            if (std.fmt.parseInt(u64, value, 10)) |seconds| {
+                try std.testing.expectEqual(@min(seconds *| std.time.ms_per_s, max_retry_after_ms), got);
+            } else |_| {}
+        }
     } else {
         try std.testing.expectEqual(@as(?u64, null), got);
     }
