@@ -1288,8 +1288,16 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             }
             at += 1;
             while (at + word_bytes <= s.len) {
-                if (!allPrintable(std.mem.readInt(u64, s[at..][0..word_bytes], .little))) break;
+                if (!wordAllPrintable(s, at)) break;
                 at += word_bytes;
+            }
+            // The word test refuses a whole word for one byte, so the
+            // remaining bytes before it would be re-tested a word at a time at
+            // every offset: walk them byte by byte to that byte, exactly as
+            // the word step's tail does in `terminalSafe`.
+            while (at < s.len) : (at += 1) {
+                const d = s[at];
+                if (d < 0x20 or d >= 0x7f) break;
             }
         }
         if (clean) return arena.dupe(u8, s) catch return s;
@@ -1436,7 +1444,7 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             // below is what decides DEL, so the word test must refuse it.
             i += 1;
             while (i + word_bytes <= s.len) {
-                if (!allPrintable(std.mem.readInt(u64, s[i..][0..word_bytes], .little))) break;
+                if (!wordAllPrintable(s, i)) break;
                 i += word_bytes;
             }
             // Same tail as `terminalSafe`: a word refused for one byte would
