@@ -138,7 +138,20 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 path = Path(tmp) / "log.txt"
                 try:
                     task = asyncio.create_task(agent.write_log(path, "cancelled"))
-                    await asyncio.sleep(0.05)
+                    # Cancel only once the writer is in flight in its worker:
+                    # a fixed sleep race loses on a loaded machine, where the
+                    # task is cancelled before the thread ever runs, no
+                    # writer exists to be gated, and the assertions below
+                    # pass over a case that never reached the gate -- the
+                    # vacuous pass a broken gate needs. Polling for the
+                    # fsync entry proves the compared work started; the
+                    # deadline refuses rather than publishing a verdict
+                    # over a writer that never arrived.
+                    loop = asyncio.get_running_loop()
+                    reached = loop.time() + 5.0
+                    while calls == 0:
+                        expect(loop.time() < reached, "cancelled writer never reached its fsync")
+                        await asyncio.sleep(0.005)
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task
@@ -184,7 +197,11 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 agent = agent_mod.Microagent(logs_dir=Path(tmp))
                 original = agent_mod.os.fsync
 
+                fsyncs = 0
+
                 def slow_fsync(_fd: int) -> None:
+                    nonlocal fsyncs
+                    fsyncs += 1
                     time.sleep(0.4)
 
                 # because: agent_mod.os is the stdlib os module; patching its fsync is the test subject
@@ -194,7 +211,19 @@ class WriteAtomicConcurrency(unittest.TestCase):
                     # because: _Env and _Context here are the local stand-ins for
                     # Harbor's BaseEnvironment and AgentContext that `run` takes
                     task = asyncio.create_task(agent.run("instruction", _Env(), context))  # type: ignore[arg-type]
-                    await asyncio.sleep(0.1)
+                    # Cancel only once the context is published and a log
+                    # write is suspended in its worker. A fixed sleep race
+                    # loses both ways on a loaded machine: cancelling before
+                    # the publish fails an unchanged build for a race it did
+                    # not lose, and cancelling before any write suspends
+                    # passes a build whose publish sits after the write.
+                    # Polling for both facts proves the compared state was
+                    # reached; the deadline refuses rather than guessing.
+                    loop = asyncio.get_running_loop()
+                    reached = loop.time() + 5.0
+                    while context.n_input_tokens is None or fsyncs == 0:
+                        expect(loop.time() < reached, "context never published behind a suspended log write")
+                        await asyncio.sleep(0.005)
                     task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await task

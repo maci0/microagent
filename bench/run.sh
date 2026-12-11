@@ -195,7 +195,21 @@ for agent in $agents; do
 				skipped=2
 				continue
 			fi
-			if grep -q '%ymm\|%zmm' "$disasm" 2>/dev/null; then
+			# The scan's own status is held, not tested in the `if` alone:
+			# grep exits 1 on no match and 2 on an error (an unreadable
+			# disassembly), and only the first is a clean scan. Testing
+			# the grep in the branch read an error as "no YMM/ZMM found",
+			# so a wide binary measured beside shipped rows on the mode
+			# badge alone -- the same false clean scan the objdump status
+			# above was split out to refuse. An error refuses the same way.
+			grep -q '%ymm\|%zmm' "$disasm" 2>/dev/null
+			grep_rc=$?
+			if [ "$grep_rc" -gt 1 ]; then
+				printf '%s: grep could not scan %s for YMM/ZMM registers, so its CPU level was not checked and no shipped-level figure is recorded\n' "$0" "$disasm" >&2
+				skipped=2
+				continue
+			fi
+			if [ "$grep_rc" -eq 0 ]; then
 				printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
 				skipped=2
 				continue
@@ -390,7 +404,17 @@ else:
 		# echoed tool result) must not outvote it: prefer the last usage line,
 		# and fall back to the last bare match only for a harness whose output
 		# has no usage line at all.
-		tokens=$(awk '{ v = ""; s = $0; u = ($0 ~ /^\{"type":"usage"/); while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } if (v != "") { if (u) uv = v; av = v } } END { print (uv != "" ? uv : av) }' "$work/.out" 2>/dev/null)
+		# The extraction's own status is held the way the lines count's is:
+		# an awk that failed printed nothing, and the empty result read
+		# below as a harness that reported no tokens -- a null token count
+		# beside measured counts, indistinguishable from a harness whose
+		# output carried none. A failed extraction is said on stderr so
+		# the row's null is read as this tool's failure, deciding nothing
+		# about tokens, rather than as the harness's answer.
+		if ! tokens=$(awk '{ v = ""; s = $0; u = ($0 ~ /^\{"type":"usage"/); while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } if (v != "") { if (u) uv = v; av = v } } END { print (uv != "" ? uv : av) }' "$work/.out" 2>/dev/null); then
+			printf '%s: the token count for %s could not be extracted (awk failed), so the row records no tokens and decides nothing about them\n' "$0" "$agent/$task" >&2
+			tokens=
+		fi
 		[ -z "$tokens" ] && tokens=-
 		# The JSONL column is a number or null, and `-` is this script's spelling
 		# of a harness that reported none. Deciding it here rather than inside a

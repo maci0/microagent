@@ -129,6 +129,16 @@ for filename in sys.argv[1:]:
     # Split once per file, not once per `uses:` ref: indexing a fresh
     # `splitlines()` list per ref re-splits the whole document per ref.
     lines = text.splitlines()
+    if not isinstance(document, yaml.MappingNode):
+        # A document that is a list or a bare scalar has no keys for any
+        # rule below to read, so each pass found nothing and passed it --
+        # the same zero-checks green as an empty document, spelled as
+        # content. Neither a workflow, a composite action nor a Dependabot
+        # schedule is a sequence or a scalar at the root, so refusing it
+        # cannot refuse a document one of those kinds really takes.
+        print(f"{filename}:{line_of(document)}: the document is not a mapping, so it is neither a workflow nor a composite action and no rule below has anything to check", file=sys.stderr)
+        bad = True
+        continue
     root = fields(document)
     owners = [*fields(root.get("jobs")).values(), root.get("runs")]
     # `fields(owner)` once per owner, not once per pass below: the refs loop,
@@ -216,6 +226,33 @@ for filename in sys.argv[1:]:
                 bad = True
 
     jobs_node = root.get("jobs")
+    if jobs_node is not None and not isinstance(jobs_node, yaml.MappingNode):
+        # A `jobs:` that is present but not a mapping -- a scalar, a list, a
+        # valueless key -- has no jobs to ask the rules below of, and the
+        # composite branch this used to fall into read that absence as
+        # "nothing to ask" and passed it: a workflow whose job list was
+        # replaced by one wrong line gated green over zero jobs, the same
+        # fewer-results-than-cases pass the empty document above refuses.
+        # A composite action carries no `jobs:` key at all, so presence
+        # with the wrong shape is never one.
+        print(
+            f"{filename}:{line_of(jobs_node)}: jobs: is not a mapping of job definitions, so no job in this workflow can be checked for a timeout, permissions or a checkout",
+            file=sys.stderr,
+        )
+        bad = True
+        continue
+    if isinstance(jobs_node, yaml.MappingNode) and not jobs_node.value:
+        # `jobs: {}` names zero jobs: the rules below iterate an empty
+        # mapping, find nothing to refuse, and pass a workflow that runs
+        # no jobs at all -- with its concurrency and permissions present,
+        # the file reads in review as a gated workflow while gating
+        # nothing. A workflow the runner accepts has at least one job.
+        print(
+            f"{filename}:{line_of(jobs_node)}: jobs: names no jobs, so every workflow rule below has nothing to check and the file gates nothing",
+            file=sys.stderr,
+        )
+        bad = True
+        continue
     if not isinstance(jobs_node, yaml.MappingNode):
         # A composite action's steps run in the calling job, so its checkout
         # is asked the persist-credentials question here rather than skipped
@@ -293,6 +330,18 @@ for filename in sys.argv[1:]:
         # the runner reports. Refuse the combination here.
         if "uses" in job and "steps" in job:
             workflow_message(job_key, f"job {label} declares both uses: and steps:, so its steps never run: a reusable-workflow caller has no steps of its own")
+        # A job with neither `steps:` nor a job-level `uses:` runs nothing:
+        # the steps pass below skips it as a reusable-workflow caller, but
+        # it calls nothing either, so a job whose steps were deleted in an
+        # edit gates green over zero steps -- the dropped-scenario pass
+        # again, one level down. A `steps:` that is present but holds no
+        # steps (a scalar, an empty list) is the same empty job spelled
+        # with the key kept. A reusable-workflow caller's `uses:` is the
+        # work, so it is exempt.
+        if "uses" not in job and "steps" not in job:
+            workflow_message(job_key, f"job {label} declares neither steps: nor a reusable-workflow uses:, so it runs no steps and this file gates a job that does nothing")
+        elif "uses" not in job and not (isinstance(job.get("steps"), yaml.SequenceNode) and job["steps"].value):
+            workflow_message(job_key, f"job {label} declares steps: with no steps in it, so it runs nothing and this file gates a job that does nothing")
         steps = job.get("steps")
         if not isinstance(steps, yaml.SequenceNode):
             continue

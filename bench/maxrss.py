@@ -261,7 +261,26 @@ def _reap_traced_pass(pids: set[int]) -> None:
             pids.discard(seen)
 
 
+def _drop_cached_marks() -> None:
+    """Forget the cached marks and bump the generation, as an exit stop does.
+
+    Cleanup kills tracees without delivering their exit stops through
+    `_on_stop` (the reap pass below continues them and discards their
+    pids), so without this the cache outlives the measurement that filled
+    it: a later process reusing the pid would be answered with the dead
+    process's marks, and the peak read from that answer would pass a
+    regression or fail an unchanged build. Clearing here is safe in every
+    direction: the cache is one deep and only ever served the back-to-back
+    pair at an exit stop, which cleanup never performs.
+    """
+    global _marks_generation
+    with _marks_lock:
+        _last_marks.clear()
+        _marks_generation += 1
+
+
 def kill_traced(pids: set[int]) -> None:
+    _drop_cached_marks()
     # Every process known to still be running, root first. Killing one at a
     # time and letting the tracer resume it is what keeps a stopped child
     # from holding the signal until it is continued; the wait below ends

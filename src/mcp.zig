@@ -364,7 +364,19 @@ pub const Server = struct {
             batch.addAt(0, .{ .file_read_streaming = .{ .file = file, .data = &.{&buf} } });
             batch.awaitConcurrent(io, .none) catch |err| switch (err) {
                 error.ConcurrencyUnavailable => {
-                    const n = file.readStreaming(io, &.{&buf}) catch return;
+                    const n = file.readStreaming(io, &.{&buf}) catch |read_err| {
+                        // The drain dying is said, not silent: a server whose
+                        // diagnostics stop draining blocks on its full pipe
+                        // and reads as a handshake or call timeout, so the
+                        // verdict would blame the server's answers for the
+                        // measuring tool's own death. The spawn failure in
+                        // `spawnOne` already refuses the server for this; a
+                        // mid-run read failure leaves the process running
+                        // with nobody reading, which is the same block with
+                        // no line naming it.
+                        net.note(io, arena, "microagent: an MCP server's diagnostics could not be drained further ({s}); its stderr is no longer read and it may block on its own logging\n", .{@errorName(read_err)});
+                        return;
+                    };
                     if (n == 0) return;
                     net.writeErr(io, chat.terminalSafe(arena, buf[0..n]));
                     _ = state.reset(.retain_capacity);
@@ -374,11 +386,17 @@ pub const Server = struct {
                     batch.cancel(io);
                     continue;
                 },
-                else => return,
+                else => {
+                    net.note(io, arena, "microagent: an MCP server's diagnostics could not be drained further ({s}); its stderr is no longer read and it may block on its own logging\n", .{@errorName(err)});
+                    return;
+                }
             };
             const completion = batch.next() orelse return;
             batch.cancel(io);
-            const n = completion.result.file_read_streaming catch return;
+            const n = completion.result.file_read_streaming catch |read_err| {
+                net.note(io, arena, "microagent: an MCP server's diagnostics could not be drained further ({s}); its stderr is no longer read and it may block on its own logging\n", .{@errorName(read_err)});
+                return;
+            };
             if (n == 0) return;
             net.writeErr(io, chat.terminalSafe(arena, buf[0..n]));
             _ = state.reset(.retain_capacity);
