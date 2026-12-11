@@ -503,7 +503,7 @@ first run and every run after it send the same system prompt. A path named by `-
 `MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr: at the default path the run continues on the
 defaults, but a path named by flag or environment stops the run before the first request rather than
-silently falling back (`namedConfigError`, `src/main.zig:3554`). A
+silently falling back (`namedConfigError`, `src/main.zig:3592`). A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
@@ -1302,9 +1302,9 @@ inside the process: the [sandbox](#sandbox) confines writes only, and export gra
 - **Retry settings apply to all of those failures.** `rate_limit_attempts` defaults to 16
   attempts including the original request. `rate_limit_backoff_ms` sets the Fibonacci step
   and defaults to 1000 ms. The delay follows 1, 1, 2, 3, 5, 8 and successive steps, capped
-  at 60 s before jitter. A longer `Retry-After` replaces that delay, up to 120 s before jitter.
-  Up to half the resulting delay is added at random. Each retry reports the delay and attempt
-  number. A retry stops if the wait would exceed `--budget`.
+  at 60 s before jitter. A longer `Retry-After` wins over that delay (the wait is the longer of
+  the two), up to 120 s before jitter. Up to half the resulting delay is added at random. Each
+  retry reports the delay and attempt number. A retry stops if the wait would exceed `--budget`.
 - **Other failures end the turn.** This includes authentication errors, HTTP 408, 409
   and 425, a stalled or truncated response head, and a stream failure after output or
   reported billing.
@@ -1486,8 +1486,8 @@ holding a control character cannot go in a header, so it is named on stderr and 
 fetched anonymously rather than with the token dropped in silence.
 A download that fails the way a later one could answer differently is attempted up to three times:
 a `408`, `425`, `429`, any `5xx`, or a connection that dies before the answer. A `409` is not
-retried. `Retry-After` is honored up to 30 s; without it, the request uses the agent run's backoff
-under the same cap.
+retried. A named `Retry-After` takes the place of the wait, clamped to 30 s; with none (or one
+naming no wait), the wait doubles from 1 s under the same 30 s cap.
 Exit 1 means the check or the install failed, 2 is a usage error; `microagent update --help`, or
 `microagent help update`, has the rest.
 

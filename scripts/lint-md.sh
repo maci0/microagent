@@ -1,7 +1,7 @@
 #!/bin/sh
 # The Markdown is the largest surface in the tree and the only one no linter
 # reads: zig fmt has no opinion on a prose file, and ruff, shellcheck and
-# yamllint each cover one language that is not this one. Fourteen files carry
+# yamllint each cover one language that is not this one. These files carry
 # the install command, the configuration surface, the threat model and every
 # claim a contributor checks a change against, and a defect in one of them is
 # a wrong instruction rather than a red test.
