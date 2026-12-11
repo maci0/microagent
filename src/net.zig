@@ -774,6 +774,41 @@ pub fn syncDir(dir: Io.Dir, sub_path: []const u8) Io.File.SyncError!void {
 /// leaving it out.
 pub const permission_bits: std.posix.mode_t = 0o777;
 
+/// The parent directory of `target` under `dir`, opened read-only and flocked
+/// exclusively, blocking until a holder releases it. The caller closes the
+/// returned file, which releases the lock. `writeFileAtomic` holds it across
+/// its re-validation and its rename so a cooperating writer cannot publish,
+/// swap a symlink, or replace the destination in between: the flock is on the
+/// directory inode, so it serializes the directory-entry operations a rename
+/// is, where a lock on the destination file would follow the replaced inode
+/// and serialize nothing. Blocking rather than failing, because the holder is
+/// a writer from this same program finishing its own rename in the same
+/// milliseconds, and refusing would turn every concurrent pair of writes into
+/// a spurious failure the operator must retry. A crash drops the lock with
+/// the descriptor, so no later writer wedges on a dead holder.
+///
+/// Unsupported on Windows and WASI, whose directory handles carry no flock
+/// this `Io` will grant (`error.FileLocksUnsupported`): the caller then
+/// publishes under the bare re-validation, as it did before this lock
+/// existed, rather than failing writes a platform cannot guard. Every other
+/// open or lock failure propagates: publishing unlocked when the guard
+/// itself failed is the window without the narrowing that made it
+/// acceptable.
+fn parentDirLock(io: Io, dir: std.Io.Dir, target: []const u8) !?Io.File {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi)
+        return error.FileLocksUnsupported;
+    const parent = std.fs.path.dirname(target) orelse ".";
+    const parent_file = dir.openFile(io, parent, .{
+        .mode = .read_only,
+        .allow_directory = true,
+        .lock = .exclusive,
+    }) catch |err| switch (err) {
+        error.FileLocksUnsupported => return error.FileLocksUnsupported,
+        else => |e| return e,
+    };
+    return parent_file;
+}
+
 /// Writes `bytes` over `path` so a write that does not finish cannot leave half
 /// a file where a whole one was.
 ///
@@ -807,6 +842,11 @@ pub const permission_bits: std.posix.mode_t = 0o777;
 /// destination: before the rename the destination holds whatever it held before,
 /// so syncing it would promise durability for bytes this write is not
 /// responsible for.
+///
+/// The rename is published under an exclusive flock on the parent directory
+/// (see `parentDirLock`), held across the re-validation that refuses a
+/// destination changed under this write, so a cooperating writer cannot land
+/// between that check and the rename.
 pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const u8) !void {
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
@@ -835,15 +875,30 @@ pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const
     // report and the model can act on, rather than a file that is half a
     // source file.
     try af.file.sync(io);
-    // Re-validate the destination immediately before the rename. The resolve
+    // Re-validate the destination immediately before the rename, under an
+    // exclusive flock on its parent directory, so the check and the rename
+    // are one critical section for every writer that takes the same lock --
+    // which every `writeFileAtomic` caller now does, and which the session
+    // prune and the update install already do on their own files. The resolve
     // and stat above ran before the write and sync, so a concurrent writer
     // (another run, an editor, a build) landing in between would otherwise be
     // silently clobbered, or a swapped symlink would redirect these bytes to
-    // a file this write never named. The rename itself is still the atomic
-    // publish; this check only narrows the window to the rename, it does not
-    // close it (closing it needs a no-replace rename plus a directory lock,
-    // which `createFileAtomic`/`replace` do not offer). Fail closed: abort
-    // rather than publish over a destination that changed under us.
+    // a file this write never named. Without the lock this check only narrows
+    // the window to the rename: a writer landing between the stat and the
+    // rename was silently clobbered, and a symlink swapped in that window
+    // redirected the publish. The lock is advisory -- a writer using plain
+    // `mv` never takes it -- so this closes the window against cooperating
+    // writers (the ones this program spawns) and leaves the check as the
+    // narrowing for the rest. Fail closed: abort rather than publish over a
+    // destination that changed under us, and rather than publish unlocked
+    // when the lock cannot be taken at all.
+    const parent_locked = parentDirLock(io, dir, target) catch |err| switch (err) {
+        error.FileLocksUnsupported => null,
+        else => |e| return e,
+    };
+    defer {
+        if (parent_locked) |locked| locked.close(io);
+    }
     {
         var link2: [std.fs.max_path_bytes]u8 = undefined;
         var cur2: [2 * std.fs.max_path_bytes]u8 = undefined;
@@ -883,6 +938,45 @@ test "syncDir pushes an existing directory and reports a missing one" {
     defer missing.close(io);
     try std.testing.expectError(error.Unexpected, syncDir(missing, "no/such/dir/file.txt"));
     try syncDir(std.Io.Dir.cwd(), "src/main.zig");
+}
+
+// Two writers publishing to one directory serialize on the parent flock
+// `writeFileAtomic` holds across its re-validation and rename: while a
+// holder keeps the directory locked, a non-blocking attempt at the same
+// lock is refused, and once released the lock is taken again and a write
+// through the public writer lands whole. Before the lock, the
+// re-validation only narrowed the window to the rename, so a writer
+// landing between the stat and the rename was silently clobbered and a
+// symlink swapped in that window redirected the publish.
+test "a held parent directory lock refuses a second writer until released" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        std.debug.print("\nskipped: parentDirLock reports FileLocksUnsupported there, so the serialization is not asserted here\n", .{});
+        return error.SkipZigTest;
+    }
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    try dir.writeFile(io, .{ .sub_path = "a.txt", .data = "old" });
+
+    var held = dir.openFile(io, ".", .{ .mode = .read_only, .allow_directory = true, .lock = .exclusive }) catch |err| switch (err) {
+        error.FileLocksUnsupported => {
+            std.debug.print("\nskipped: this filesystem refuses the parent flock, so the serialization is not asserted here\n", .{});
+            return error.SkipZigTest;
+        },
+        else => |e| return e,
+    };
+    var blocked = try dir.openFile(io, ".", .{ .mode = .read_only, .allow_directory = true });
+    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+    held.close(io);
+    try std.testing.expect(try blocked.tryLock(io, .exclusive));
+    blocked.unlock(io);
+    blocked.close(io);
+
+    try writeFileAtomic(io, dir, "a.txt", "new");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings("new", try dir.readFileAlloc(io, "a.txt", arena_state.allocator(), .limited(64)));
 }
 
 /// Closes a descriptor this module opened for itself.
