@@ -351,8 +351,7 @@ pub fn resultFailed(output: []const u8) bool {
     }
     // A server that answered and marked its own result an error is a failure
     // whose text says so, in the spelling the MCP module writes it.
-    if (std.mem.startsWith(u8, output, "(the MCP server marked this result an error)")) return true;
-    return false;
+    return std.mem.startsWith(u8, output, "(the MCP server marked this result an error)");
 }
 
 /// The room the note below is held back from the cap before the cut rather

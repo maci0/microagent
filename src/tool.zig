@@ -1834,8 +1834,7 @@ fn wordGlobsCredential(word: []const u8) bool {
     }
     // The three spellings `isCredentialName` reads as one family.
     if (globsIntersect(pattern, ".env*")) return true;
-    if (globsIntersect(pattern, "*.env")) return true;
-    return false;
+    return globsIntersect(pattern, "*.env");
 }
 
 /// True when `word` matches `entry`, checking case-insensitive equality or
@@ -2203,8 +2202,7 @@ fn isCredentialName(name: []const u8) bool {
     // them: a template that was committed with a real value in it is exactly
     // the file a name-based rule must not wave through.
     if (startsWithIgnoreCase(name, ".env")) return true;
-    if (endsWithIgnoreCase(name, ".env")) return true;
-    return false;
+    return endsWithIgnoreCase(name, ".env");
 }
 
 /// The same names, as the ignore globs `search` and `ast` hand their backends
@@ -5742,7 +5740,7 @@ test "the two procfs files that carry this run's own credentials are refused" {
     for (refused) |path| {
         try std.testing.expect(isProcfsCredential(path));
     }
-    try std.testing.expect(isCredentialPath("/proc/self/environ") == false);
+    try std.testing.expect(!isCredentialPath("/proc/self/environ"));
 
     // The rest of `/proc` is a process's own diagnostics, and a coding run has
     // ordinary use for it, so the rule takes the two leaves and nothing else.
@@ -8476,9 +8474,9 @@ test "a failed spawn leaves the spawn gate at zero" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try std.testing.expect(spawn_gate.isClosing() == false);
+    try std.testing.expect(!spawn_gate.isClosing());
     try std.testing.expectError(error.FileNotFound, runCapped(std.testing.io, arena, &.{"microagent-no-such-program"}, 1024, net.durationMs(1000), null, null));
-    try std.testing.expect(spawn_gate.isClosing() == false);
+    try std.testing.expect(!spawn_gate.isClosing());
     try std.testing.expectEqual(@as(u32, 0), spawn_gate.closing.load(.seq_cst));
 }
 

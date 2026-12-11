@@ -35,6 +35,8 @@ export LC_ALL TZ
 [ -n "${SOURCE_DATE_EPOCH:-}" ] && export SOURCE_DATE_EPOCH || true
 
 root=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=bench/portable.sh
+. "$root/bench/portable.sh"
 bench=${1:-tb2}
 if [ "$#" -gt 1 ]; then
 	shift
@@ -329,25 +331,7 @@ job_log=""
 # may run for hours while the trap that would stop it never runs. The child
 # is therefore backgrounded and joined with `wait`, which a trapped signal
 # interrupts, and the trap forwards the signal to it before exiting.
-child_pid=""
-# because: stop_child is invoked only from the trap strings below, which
-# the linter does not follow, so it reads as a dead function (SC2329)
-# shellcheck disable=SC2329
-stop_child() {
-	trap '' INT TERM
-	[ -n "$child_pid" ] || return 0
-	# Forward the signal that arrived rather than always INT: a background
-	# child starts with INT ignored, and whatever keeps that disposition
-	# would sit out the grace below, while TERM is not ignored that way and
-	# reaches it at once. The grace is for a child that catches the forwarded
-	# signal and needs a moment to stop its own work.
-	kill -"$1" "$child_pid" 2>/dev/null || true
-	n=0
-	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
-	kill -KILL "$child_pid" 2>/dev/null || true
-	wait "$child_pid" 2>/dev/null || true
-	child_pid=
-}
+# `child_pid` and `stop_child` come from bench/portable.sh, sourced above.
 trap 'stop_child INT; exit 130' INT
 trap 'stop_child TERM; exit 143' TERM
 trap '[ -z "$job_log" ] || rm -f "$job_log"' EXIT

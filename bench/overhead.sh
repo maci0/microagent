@@ -44,44 +44,9 @@ mkdir -p "$work_root" || exit 2
 # get a short deadline, because a `--version` that never returns is an
 # unmeasured startup (`-`), not a benchmark hung on that harness forever.
 work=
-child_pid=
-# because: stop_child is invoked only from the trap strings below, which
-# the linter does not follow, so it reads as a dead function (SC2329)
-# shellcheck disable=SC2329
-stop_child() {
-	trap '' INT TERM
-	[ -n "$child_pid" ] || return 0
-	# Forward the signal that arrived rather than always INT: a background
-	# child starts with INT ignored, and whatever keeps that disposition
-	# would sit out the grace below, while TERM is not ignored that way and
-	# reaches it at once. The grace is for a child that catches the forwarded
-	# signal and needs a moment to stop its own work.
-	kill -"$1" "$child_pid" 2>/dev/null || true
-	n=0
-	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
-	kill -KILL "$child_pid" 2>/dev/null || true
-	wait "$child_pid" 2>/dev/null || true
-	child_pid=
-}
 trap '[ -n "$work" ] && rm -rf "$work"' EXIT
 trap 'stop_child INT; exit 130' INT
 trap 'stop_child TERM; exit 143' TERM
-# Run CMD.. in DIR through `limit.py`, backgrounded so the trap above can
-# interrupt the join, and joined here. The exit status is the child's.
-# Output redirections stay at the call site, on this function. The supervisor
-# is exec'd directly rather than through the `run_limited` shell function:
-# backgrounding a function forks a subshell, so `$!` would name that subshell
-# and `stop_child`'s INT would never reach `limit.py`, leaving the agent
-# running until its bound fired.
-run_bounded() {
-	_bound_secs=$1; _bound_dir=$2; shift 2
-	python3 "${root:?benchmark checkout root is required}/bench/limit.py" "$_bound_secs" "$_bound_dir" "$@" &
-	child_pid=$!
-	wait "$child_pid"
-	_bound_rc=$?
-	child_pid=
-	return "$_bound_rc"
-}
 
 printf '%-14s %10s %10s %10s %10s\n' agent startup_ms peak_kb wall_s tokens
 printf '%s\n' "---------------------------------------------------------"

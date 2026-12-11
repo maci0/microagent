@@ -359,6 +359,19 @@ def without_measurements(text: str) -> str:
     )
 
 
+def cli_env(root: Path, url: str, **extra_env: str) -> dict[str, str]:
+    """A wholly synthetic environment, keeping user credentials and settings out."""
+    return {
+        "PATH": os.environ.get("PATH", ""),
+        "MICROAGENT_API_KEY": "test",
+        "MICROAGENT_BASE_URL": url,
+        "MICROAGENT_CONFIG": "",
+        "MICROAGENT_SKILLS": "",
+        "MICROAGENT_SESSION_DIR": str(root / "sessions"),
+        **extra_env,
+    }
+
+
 def invoke(
     binary: Path, root: Path, url: str, args: list[str], prompts: str, **extra_env: str
 ) -> subprocess.CompletedProcess[str]:
@@ -370,16 +383,7 @@ def invoke(
         Provider.paths.clear()
         Provider.post_headers.clear()
         Provider.get_headers.clear()
-    # A wholly synthetic environment keeps user credentials and settings out.
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "MICROAGENT_API_KEY": "test",
-        "MICROAGENT_BASE_URL": url,
-        "MICROAGENT_CONFIG": "",
-        "MICROAGENT_SKILLS": "",
-        "MICROAGENT_SESSION_DIR": str(root / "sessions"),
-    }
-    env.update(extra_env)
+    env = cli_env(root, url, **extra_env)
     # because: the explicitly supplied local binary is the program under test
     result = subprocess.run(  # noqa: S603
         [str(binary), *args],
@@ -1158,15 +1162,7 @@ class AcpClient:
     """`microagent acp` as a subprocess, one JSON-RPC frame per line."""
 
     def __init__(self, binary: Path, root: Path, url: str, *args: str, **extra_env: str) -> None:
-        env = {
-            "PATH": os.environ.get("PATH", ""),
-            "MICROAGENT_API_KEY": "test",
-            "MICROAGENT_BASE_URL": url,
-            "MICROAGENT_CONFIG": "",
-            "MICROAGENT_SKILLS": "",
-            "MICROAGENT_SESSION_DIR": str(root / "sessions"),
-            **extra_env,
-        }
+        env = cli_env(root, url, **extra_env)
         # because: the explicitly supplied local binary is the program under test
         self.proc = subprocess.Popen(  # noqa: S603
             [str(binary), "acp", *args],
@@ -1798,15 +1794,7 @@ def check_otel_signal(binary: Path, root: Path, url: str, endpoint: str) -> None
     with Collector.lock:
         Collector.posts.clear()
     Provider.hang = True
-    env = {
-        "PATH": os.environ.get("PATH", ""),
-        "MICROAGENT_API_KEY": "test",
-        "MICROAGENT_BASE_URL": url,
-        "MICROAGENT_CONFIG": "",
-        "MICROAGENT_SKILLS": "",
-        "MICROAGENT_SESSION_DIR": str(root / "sessions"),
-        "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
-    }
+    env = cli_env(root, url, OTEL_EXPORTER_OTLP_ENDPOINT=endpoint)
     with Provider.lock:
         Provider.seen.clear()
     # because: the explicitly supplied local binary is the program under test

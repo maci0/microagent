@@ -122,6 +122,18 @@ class Handler(BaseHTTPRequestHandler):
     # so the shelled bytes are built once per count rather than per request
     _body_cache: tuple[int, bytes] = (-1, b"")
 
+    def _send_json_error(self, status: int, payload: dict[str, str]) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        # The client drops the socket after an error answer, so a kept-alive
+        # read for the next request would only fail.
+        self.send_header("connection", "close")
+        self.close_connection = True
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self) -> None:
         try:
             self._serve_post()
@@ -158,14 +170,7 @@ class Handler(BaseHTTPRequestHandler):
         if not valid_length:
             length = -1
         if length < 0 or length > MAX_BODY_BYTES:
-            body = json.dumps({"error": "invalid content-length"}).encode()
-            self.send_response(400)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(body)))
-            self.send_header("connection", "close")
-            self.close_connection = True
-            self.end_headers()
-            self.wfile.write(body)
+            self._send_json_error(400, {"error": "invalid content-length"})
             return
         self.rfile.read(length)
         # Spend a failure under the lock and carry the answer out of it, so the
@@ -176,16 +181,9 @@ class Handler(BaseHTTPRequestHandler):
             if refuse:
                 Handler.failures_left -= 1
         if refuse:
-            body = json.dumps({"error": "busy"}).encode()
-            self.send_response(503)
-            self.send_header("content-type", "application/json")
-            self.send_header("content-length", str(len(body)))
-            # The client drops the socket after an error answer, so a
-            # kept-alive read for the next request would only fail.
-            self.send_header("connection", "close")
-            self.close_connection = True
-            self.end_headers()
-            self.wfile.write(body)
+            # The client drops the socket after an error answer, so the
+            # connection is closed in `_send_json_error` rather than kept alive.
+            self._send_json_error(503, {"error": "busy"})
             return
         self.send_response(200)
         self.send_header("content-type", "text/event-stream")

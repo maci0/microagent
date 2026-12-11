@@ -61,8 +61,6 @@ def wait_status(fd: int, seconds: int, interrupted: object = None) -> bool:
         if select.select([fd], [], [], min(remaining, 86400, slice_s))[0]:
             return True
         # because: interrupted is a zero-argument checker by contract, typed object so callers may pass None
-        # because: `interrupted` is the zero-argument checker `run` passes
-        # because: it is typed `object`, so the parameter stays narrow here
         if interrupted is not None and interrupted():  # type: ignore[operator]
             return False
     return False

@@ -115,47 +115,13 @@ print(total)
 	printf '%s: GAUNTLET_TIMEOUT=%s times GAUNTLET_MAX_REVIEWS=%s overflows the shell bound, so the ceiling cannot be set\n' "$0" "$timeout_per_review" "$max_reviews" >&2
 	exit 2
 }
-# The child this script is currently waiting on (a `run_limited`
-# supervisor), or empty. The trap forwards the signal to it, because
-# `limit.py` turns INT into a group kill and a bounded reap; reaping is
-# bounded (polling, then KILL) so a supervisor that ignores INT cannot
-# hold the trap open either.
-child_pid=
-# because: stop_child is invoked only from the trap strings below, which
-# the linter does not follow, so it reads as a dead function (SC2329)
-# shellcheck disable=SC2329
-stop_child() {
-	trap '' INT TERM
-	[ -n "$child_pid" ] || return 0
-	# Forward the signal that arrived rather than always INT: a background
-	# child starts with INT ignored, and whatever keeps that disposition
-	# would sit out the grace below, while TERM is not ignored that way and
-	# reaches it at once. The grace is for a child that catches the forwarded
-	# signal and needs a moment to stop its own work.
-	kill -"$1" "$child_pid" 2>/dev/null || true
-	n=0
-	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
-	kill -KILL "$child_pid" 2>/dev/null || true
-	wait "$child_pid" 2>/dev/null || true
-	child_pid=
-}
+# The trap forwards the signal to the child `run_bounded` is waiting on
+# (`child_pid` and `stop_child` come from bench/portable.sh, sourced
+# above), because `limit.py` turns INT into a group kill and a bounded
+# reap; reaping is bounded (polling, then KILL) so a supervisor that
+# ignores INT cannot hold the trap open either.
 trap 'stop_child INT; exit 130' INT
 trap 'stop_child TERM; exit 143' TERM
-# Run CMD.. in DIR through `limit.py`, backgrounded so the trap above can
-# interrupt the join, and joined here. The exit status is the child's. The
-# supervisor is exec'd directly rather than through the `run_limited` shell
-# function: backgrounding a function forks a subshell, so `$!` would name
-# that subshell and `stop_child`'s INT would never reach `limit.py`, leaving
-# the review running until its bound fired.
-run_bounded() {
-	_bound_secs=$1; _bound_dir=$2; shift 2
-	python3 "${root:?benchmark checkout root is required}/bench/limit.py" "$_bound_secs" "$_bound_dir" "$@" &
-	child_pid=$!
-	wait "$child_pid"
-	_bound_rc=$?
-	child_pid=
-	return "$_bound_rc"
-}
 # The tree's own gitignored .scratch/, as bench/run.sh and the Makefile's
 # `check-reproducible` use it, for the two reasons that tree's comment gives:
 # /tmp is a world-writable sticky shared by every account on the machine, so

@@ -5,6 +5,10 @@
 #
 #   run_limited SECS DIR CMD.. -> run CMD in DIR, TERM it after SECS, KILL any
 #                               remaining processes before returning
+#   run_bounded SECS DIR CMD.. -> the same, backgrounded and joined with
+#                               `wait`, so a signal trap can forward to the
+#                               supervisor; `child_pid` names the child in
+#                               flight, `stop_child` stops it
 #
 # Locale, timezone and SOURCE_DATE_EPOCH are pinned here, as scripts/sbom.sh
 # and scripts/check-targets.sh pin them, because these scripts are also run
@@ -24,6 +28,44 @@ command -v python3 >/dev/null 2>&1 || {
 
 run_limited() {
 	python3 "${root:?benchmark checkout root is required}/bench/limit.py" "$@"
+}
+
+# The child a caller is currently waiting on through `run_bounded`, or empty.
+# A foreground child defers the caller's traps until it exits, so the signal
+# traps forward to this pid (through `stop_child`) before exiting, and the
+# reap there is bounded (polling, then KILL) so a supervisor that ignores the
+# signal cannot hold the trap open.
+child_pid=
+stop_child() {
+	trap '' INT TERM
+	[ -n "$child_pid" ] || return 0
+	# Forward the signal that arrived rather than always INT: a background
+	# child starts with INT ignored, and whatever keeps that disposition
+	# would sit out the grace below, while TERM is not ignored that way and
+	# reaches it at once. The grace is for a child that catches the forwarded
+	# signal and needs a moment to stop its own work.
+	kill -"$1" "$child_pid" 2>/dev/null || true
+	n=0
+	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
+	kill -KILL "$child_pid" 2>/dev/null || true
+	wait "$child_pid" 2>/dev/null || true
+	child_pid=
+}
+
+# Run CMD.. in DIR through `limit.py`, backgrounded so the trap above can
+# interrupt the join, and joined here. The exit status is the child's. The
+# supervisor is exec'd directly rather than through `run_limited`: backgrounding
+# a function forks a subshell, so `$!` would name that subshell and
+# `stop_child`'s INT would never reach `limit.py`, leaving the child running
+# until its bound fired.
+run_bounded() {
+	_bound_secs=$1; _bound_dir=$2; shift 2
+	python3 "${root:?benchmark checkout root is required}/bench/limit.py" "$_bound_secs" "$_bound_dir" "$@" &
+	child_pid=$!
+	wait "$child_pid"
+	_bound_rc=$?
+	child_pid=
+	return "$_bound_rc"
 }
 
 # How each agent CLI takes one non-interactive prompt, as the words that come

@@ -2027,9 +2027,8 @@ fn temperatureFromEnv(
     problem: *?EnvProblem,
 ) void {
     const v = envValue(env, name) orelse return;
-    if (temperature(&.{}, name, v, out) != null) {
-        if (problem.* == null) problem.* = .{ .option = .temperature, .name = name, .value = v };
-    }
+    if (temperature(&.{}, name, v, out) != null and problem.* == null)
+        problem.* = .{ .option = .temperature, .name = name, .value = v };
 }
 
 /// A ceiling from a flag or a variable, checked the same way on both paths:
@@ -2095,9 +2094,8 @@ fn ceilingFromEnv(
     problem: *?EnvProblem,
 ) void {
     const v = envValue(env, name) orelse return;
-    if (ceiling(T, &.{}, name, v, out) != null) {
-        if (problem.* == null) problem.* = .{ .option = option, .name = name, .value = v };
-    }
+    if (ceiling(T, &.{}, name, v, out) != null and problem.* == null)
+        problem.* = .{ .option = option, .name = name, .value = v };
 }
 
 fn readMaxTokens(env: *const std.process.Environ.Map, opts: *Options, problem: *?EnvProblem) void {
@@ -2136,9 +2134,8 @@ fn optionalCeilingFromEnv(
     problem: *?EnvProblem,
 ) void {
     const v = envValue(env, name) orelse return;
-    if (optionalCeiling(&.{}, name, v, out) != null) {
-        if (problem.* == null) problem.* = .{ .option = option, .name = name, .value = v };
-    }
+    if (optionalCeiling(&.{}, name, v, out) != null and problem.* == null)
+        problem.* = .{ .option = option, .name = name, .value = v };
 }
 
 /// The reasoning level the environment named, checked where it is read and
@@ -2150,9 +2147,8 @@ fn reasoningEffortFromEnv(
     problem: *?EnvProblem,
 ) void {
     const v = envValue(env, name) orelse return;
-    if (reasoningEffort(&.{}, name, v, out) != null) {
-        if (problem.* == null) problem.* = .{ .option = .reasoning_effort, .name = name, .value = v };
-    }
+    if (reasoningEffort(&.{}, name, v, out) != null and problem.* == null)
+        problem.* = .{ .option = .reasoning_effort, .name = name, .value = v };
 }
 
 /// The line about a value the environment could not use, spelled by the reader
