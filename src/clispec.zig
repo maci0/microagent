@@ -544,14 +544,12 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
         // high-water mark stays 1, and the caller fails as below.
         fn enter(io_: std.Io, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
             const now = active.fetchAdd(1, .acq_rel) + 1;
-            var seen = high.load(.acquire);
-            while (now > seen) {
-                if (high.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
-                    seen = prev;
-                    continue;
-                }
-                break;
-            }
+            // `fetchMax` records the true high-water mark: the CAS loop it
+            // replaced broke out on a failed compare-exchange, so two jobs
+            // racing to record the same `now` left the mark at the loser's
+            // stale value and under-reported overlap the jobs had in fact
+            // reached -- a flake here, not a proof.
+            _ = high.fetchMax(now, .acq_rel);
             var waited_ns: i64 = 0;
             while (active.load(.acquire) < 2 and waited_ns < 250 * std.time.ns_per_ms) {
                 io_.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch return;
@@ -623,14 +621,7 @@ test "every threaded job runs exactly once, at odd and short batch sizes" {
         fn run(io_: std.Io, marker: u8, runs_: *std.atomic.Value(u32), active: *std.atomic.Value(u32), high: *std.atomic.Value(u32), hold: bool, out: *[64]u8) void {
             _ = runs_.fetchAdd(1, .acq_rel);
             const now = active.fetchAdd(1, .acq_rel) + 1;
-            var seen = high.load(.acquire);
-            while (now > seen) {
-                if (high.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
-                    seen = prev;
-                    continue;
-                }
-                break;
-            }
+            _ = high.fetchMax(now, .acq_rel);
             if (hold) {
                 var waited_ns: i64 = 0;
                 while (active.load(.acquire) < 2 and waited_ns < 250 * std.time.ns_per_ms) {

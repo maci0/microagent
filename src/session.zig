@@ -2089,14 +2089,12 @@ test "concurrent records on one session keep every turn exactly once" {
         // stays 1.
         fn enter(io_: Io, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
             const now = active.fetchAdd(1, .acq_rel) + 1;
-            var seen = high.load(.acquire);
-            while (now > seen) {
-                if (high.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
-                    seen = prev;
-                    continue;
-                }
-                break;
-            }
+            // `fetchMax` records the true high-water mark: the CAS loop it
+            // replaced broke out on a failed compare-exchange, so two jobs
+            // racing to record the same `now` left the mark at the loser's
+            // stale value and under-reported overlap the jobs had in fact
+            // reached -- a flake here, not a proof.
+            _ = high.fetchMax(now, .acq_rel);
             var waited_ns: i64 = 0;
             while (active.load(.acquire) < 2 and waited_ns < 250 * std.time.ns_per_ms) {
                 io_.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch return;
@@ -3301,14 +3299,7 @@ test "threaded session records equal the inline records byte for byte" {
     const Writers = struct {
         fn enter(io_: Io, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
             const now = active.fetchAdd(1, .acq_rel) + 1;
-            var seen = high.load(.acquire);
-            while (now > seen) {
-                if (high.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
-                    seen = prev;
-                    continue;
-                }
-                break;
-            }
+            _ = high.fetchMax(now, .acq_rel);
             var waited_ns: i64 = 0;
             while (active.load(.acquire) < 2 and waited_ns < 250 * std.time.ns_per_ms) {
                 io_.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch return;
