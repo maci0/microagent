@@ -98,12 +98,14 @@ its targets uses, and `zig fmt` reads only a file's layout.
 4. `test`, `test-sanitize`, `check-binary OPT=ReleaseSmall`.
 
 `lint` covers version pins and their self-tests, Python locks, the SPDX generator,
-ShellCheck over scripts and workflow `run:` bodies, Ruff checks and formatting,
-yamllint, Markdown and source citations. File lists include tracked files and
-untracked files not excluded by gitignore, so new files are checked before staging.
+the published target names, ShellCheck over scripts and workflow `run:` bodies,
+Ruff checks and formatting, yamllint, parsed TOML, Markdown and source citations.
+File lists include tracked files and untracked files not excluded by gitignore,
+so new files are checked before staging.
 
-The Markdown check rejects trailing spaces and hard tabs outside code fences,
-repeated blank lines, unclosed fences and missing final newlines. There is no
+The Markdown check rejects trailing whitespace, hard tabs outside code fences,
+CRLF line endings, two blank lines in a row, unclosed fences, a missing final
+newline and a blank line at the end of the file. There is no
 Markdown formatter. `lint-ci` also requires full commit SHAs with release comments
 for external actions, explicit shells in composite actions, job timeouts,
 workflow permissions and concurrency groups, no `write-all`, and checkout with

@@ -238,7 +238,7 @@ help:
 	  'check-zig             zig ast-check over every tracked .zig and .zon file, which needs no build' \
 	  'check                 preflight, zig-version, python-floor, check-unreleased, check-changelog-history, check-changelog-tags, check-readme, check-help, check-man, check-zig, fmt-check, the linters, the tests, an optimized build' \
 	  'python-floor          refuse a python3 older than the bench scripts need, naming the floor; test runs it first' \
-	  'lint                  the version and lock checks, the release inventory, the target names, then shellcheck, ruff, yamllint, the Markdown checks and the citations' \
+	  'lint                  the version and lock checks, the release inventory, the target names, then shellcheck, ruff, yamllint, toml parsing, the Markdown checks and the citations' \
 	  'lint-shell            shellcheck over every tracked .sh file, and refuse a directive that silences nothing' \
 	  'lint-ci               shellcheck over the run: steps, and the action pins and runner semantics, in the workflows and composite actions' \
 	  'lint-python           ruff check and ruff format --check over every tracked .py file' \
