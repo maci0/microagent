@@ -308,7 +308,12 @@ pub const Telemetry = struct {
     io: Io,
     cfg: Config,
     client: std.http.Client,
-    trace_id: [16]u8 = undefined,
+    /// The trace id as lowercase hex, spelled once at start: `writeSpan`
+    /// writes it for every span, so hexing the raw id per span would
+    /// repeat work whose input never changes after `start`. The raw id
+    /// itself is needed nowhere else, so it is not kept beside its
+    /// spelling.
+    trace_id_hex: [32]u8 = @splat(0),
     root_id: [8]u8 = undefined,
     started_ns: i96,
     /// An error name the root span ends with, set through `fail`.
@@ -333,7 +338,9 @@ pub const Telemetry = struct {
     pub fn start(t: *Telemetry, gpa: std.mem.Allocator, io: Io, cfg: Config, ca_bundle: []const u8, arena: std.mem.Allocator) void {
         t.* = .{ .gpa = gpa, .io = io, .cfg = cfg, .client = .{ .allocator = gpa, .io = io }, .started_ns = now(io) };
         io.random(&t.root_id);
-        if (cfg.parent) |p| t.trace_id = p.trace_id else io.random(&t.trace_id);
+        var trace_id: [16]u8 = undefined;
+        if (cfg.parent) |p| trace_id = p.trace_id else io.random(&trace_id);
+        _ = std.fmt.bytesToHex(trace_id, .lower, &t.trace_id_hex);
         net.loadCaBundle(&t.client, io, gpa, ca_bundle, arena);
         // Deferred before the ticker starts, not after it: the handler reads
         // this flag right after claiming the signal, so a signal landing
@@ -564,7 +571,7 @@ pub const Telemetry = struct {
     }
 
     fn writeSpan(t: *Telemetry, w: *Io.Writer, id: [8]u8, parent: ?[8]u8, name: []const u8, kind: Kind, started: i96, attrs: []const Attr, failure: ?[]const u8) Io.Writer.Error!void {
-        try w.print("{{\"traceId\":\"{s}\",\"spanId\":\"{s}\"", .{ &std.fmt.bytesToHex(t.trace_id, .lower), &std.fmt.bytesToHex(id, .lower) });
+        try w.print("{{\"traceId\":\"{s}\",\"spanId\":\"{s}\"", .{ &t.trace_id_hex, &std.fmt.bytesToHex(id, .lower) });
         if (parent) |p| try w.print(",\"parentSpanId\":\"{s}\"", .{&std.fmt.bytesToHex(p, .lower)});
         if (t.cfg.parent) |p| if (p.state.len != 0) {
             try w.writeAll(",\"traceState\":");
@@ -1025,6 +1032,33 @@ test "a backwards clock step drops the duration instead of booking 0s" {
     t.chatRequest(far_future, "model", uri, &result, null);
     try std.testing.expectEqual(@as(usize, 0), t.points.items.len);
     try std.testing.expectEqual(@as(usize, 1), t.dropped);
+}
+
+test "writeSpan spells the trace id start spelled, for every span" {
+    const alloc = std.testing.allocator;
+    var t: Telemetry = .{ .gpa = alloc, .io = std.testing.io, .cfg = .{
+        .traces_url = "",
+        .metrics_url = "",
+        .headers = &.{},
+        .interval_ms = 0,
+        .resource = "",
+        .parent = null,
+        .traces = true,
+        .metrics = false,
+    }, .client = undefined, .started_ns = 0, .root_id = .{ 1, 1, 1, 1, 1, 1, 1, 1 } };
+    defer t.spans.deinit(alloc);
+    defer t.span_scratch.deinit(alloc);
+    // Hand-built here, as the tests above build it, so `start` never ran:
+    // the hex is spelled the way `start` now spells it, and two spans must
+    // carry those same 32 bytes rather than a re-hex of an id nobody kept.
+    const spelling = "0af7651916cd43dd8448eb211c80319c";
+    try std.testing.expectEqual(@as(usize, 32), spelling.len);
+    @memcpy(t.trace_id_hex[0..spelling.len], spelling);
+    const id: [8]u8 = .{ 0xb7, 0xad, 0x6b, 0x71, 0x69, 0x20, 0x33, 0x31 };
+    t.record(id, t.root_id, "one", .internal, 0, &.{}, null);
+    t.record(id, t.root_id, "two", .internal, 0, &.{}, null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, t.spans.items, spelling));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, t.spans.items, "b7ad6b7169203331"));
 }
 
 test "the root span is recorded once, by whichever caller reaches it first" {
