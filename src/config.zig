@@ -885,16 +885,20 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
         // reader accepts, and the range check below is not a spelling check.
         if (!validDecimalRatio(value)) return false;
         const ratio = std.fmt.parseFloat(f64, value) catch return false;
-        // Normal and at least half of one scaled unit in the consumer:
-        // a subnormal ratio (1e-320, 5e-324) -- or a normal one below
-        // 5e-16 -- passes `> 0` but the consumer scales it by 10^15 and
-        // rounds to zero, so every window compacted at 0 -- the spelled
-        // ratio silently became no compaction trigger at all. A ratio
-        // too small to name a whole token in any window this reader
-        // accepts is refused here, where the config problem is named,
-        // not there. `5e-16` itself rounds half away from zero to one
-        // scaled unit, so it stands.
-        if (!(ratio >= 5e-16 and ratio <= 1) or !std.math.isNormal(ratio)) return false;
+        // Normal, and large enough to name a whole token in some window
+        // this reader accepts: a subnormal ratio (1e-320, 5e-324) -- or
+        // a normal one below the bound -- passes `> 0` but the consumer
+        // scales it by 10^15 and floors `window * scaled / 10^15`, so
+        // every window compacted at 0 -- the spelled ratio silently
+        // became no compaction trigger at all. The bound is the
+        // consumer's own arithmetic at the largest window accepted
+        // here: the smallest scaled value with
+        // `maxInt(u32) * scaled >= 10^15`, mirrored so the refusal is
+        // named here, where the config problem is named, not there.
+        // (Half of one scaled unit -- 5e-16 -- is not enough: it scales
+        // to 1, and `window * 1 / 10^15` floors to 0 at every window.)
+        const min_scaled: u64 = (1_000_000_000_000_000 + std.math.maxInt(u32) - 1) / std.math.maxInt(u32);
+        if (!(ratio <= 1) or !std.math.isNormal(ratio) or @round(ratio * 1e15) < @as(f64, @floatFromInt(min_scaled))) return false;
         limits.compaction_ratio = ratio;
         return true;
     }
@@ -2053,10 +2057,15 @@ test "model limits use quoted model ids and positive integer ceilings" {
         "compaction_ratio = 1e-320",
         "compaction_ratio = 5e-324",
         "compaction_ratio = 1e-400",
-        // Same scaled-to-zero fault at normal magnitudes: below 5e-16 the
-        // consumer's 10^15 scaling rounds to zero, so no window triggers.
+        // Same zero-trigger fault at normal magnitudes: below the bound
+        // the consumer's floored `window * scaled / 10^15` is 0 at every
+        // window this reader accepts, maxInt(u32) included -- 5e-16
+        // scales to 1, and 1 * maxInt(u32) / 10^15 still floors to 0.
         "compaction_ratio = 1e-16",
         "compaction_ratio = 4e-16",
+        "compaction_ratio = 5e-16",
+        "compaction_ratio = 1e-12",
+        "compaction_ratio = 2.3e-10",
         "unknown = 25",
         "max_tokens = 1\n[model_limits.'a']\nmax_tokens = 2",
     };
@@ -2069,7 +2078,7 @@ test "model limits use quoted model ids and positive integer ceilings" {
     for ([_]struct { body: []const u8, ratio: f64 }{
         .{ .body = "compaction_ratio = 10e-1", .ratio = 1.0 },
         .{ .body = "compaction_ratio = 25e-2", .ratio = 0.25 },
-        .{ .body = "compaction_ratio = 5e-16", .ratio = 5e-16 },
+        .{ .body = "compaction_ratio = 2.4e-10", .ratio = 2.4e-10 },
     }) |case| {
         const text = try std.mem.concat(arena, u8, &.{ "[model_limits.\"a\"]\n", case.body });
         const cfg = parse(arena, text);

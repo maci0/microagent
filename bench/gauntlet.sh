@@ -375,7 +375,7 @@ for agent in $agents; do
 	# durations.
 	elapsed=$(echo "$end $start" | awk '
 function strip0(x) { sub(/^0+/, "", x); return x == "" ? "0" : x }
-function cmpstr(a, b,   na, nb) { na = length(a); nb = length(b); if (na != nb) return na < nb ? -1 : 1; return a < b ? -1 : (a > b ? 1 : 0) }
+function cmpstr(a, b,   na, nb) { a = a ""; b = b ""; na = length(a); nb = length(b); if (na != nb) return na < nb ? -1 : 1; return a < b ? -1 : (a > b ? 1 : 0) }
 function substr_digits(a, b,   i, borrow, da, db, r, out) {
 	# Requires a >= b (checked by the caller).
 	out = ""; borrow = 0
@@ -406,7 +406,7 @@ function add1(x,   i, d, c) {
 	sec = length(d) > 9 ? substr(d, 1, length(d) - 9) : "0"
 	rem = length(d) > 9 ? substr(d, length(d) - 8) : ("000000000" substr(d, 1))
 	rem = substr("000000000" rem, length("000000000" rem) - 8)
-	if (rem >= "5" "00000000") sec = add1(sec)
+	if (cmpstr(rem, "5" "00000000") >= 0) sec = add1(sec)
 	printf "%s", sec
 }')
 	# A backwards pair records `wall_s: null` and decides nothing: the row
