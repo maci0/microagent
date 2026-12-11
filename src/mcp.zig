@@ -1289,17 +1289,32 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
     // whole text would have had is known.
     var total: usize = buf.items.len;
     var started = false;
+    // The note for a non-text block cannot reach the output once the buffer is
+    // at the cap -- the append below is gated on `buf.items.len < cap` -- but
+    // its length still counts into `total`, which the truncation note names.
+    // Count it without formatting it: the formatted length is the fixed frame
+    // around `kind` and `server_name`, so only the count is work per item here,
+    // and the bytes handed on are unchanged on both sides of the cap.
+    const non_text_note_len = "[ content from MCP server , not shown]".len;
     for (items) |item| {
         const entry = switch (item) {
             .object => |o| o,
             else => continue,
         };
         const kind = chat.str(entry.get("type")) orelse "";
-        const piece = if (std.mem.eql(u8, kind, "text"))
-            (chat.str(entry.get("text")) orelse continue)
-        else
-            try arena.print("[{s} content from MCP server {s}, not shown]", .{ kind, server_name });
-        total += piece.len + @intFromBool(started);
+        var piece: []const u8 = undefined;
+        var piece_len: usize = undefined;
+        if (std.mem.eql(u8, kind, "text")) {
+            piece = chat.str(entry.get("text")) orelse continue;
+            piece_len = piece.len;
+        } else if (buf.items.len < cap) {
+            piece = try arena.print("[{s} content from MCP server {s}, not shown]", .{ kind, server_name });
+            piece_len = piece.len;
+        } else {
+            piece = "";
+            piece_len = non_text_note_len + kind.len + server_name.len;
+        }
+        total += piece_len + @intFromBool(started);
         if (buf.items.len < cap) {
             if (started) try buf.append(arena, '\n');
             const room = cap - buf.items.len;
@@ -4106,6 +4121,28 @@ test "a non-text result block is named rather than dropped" {
     try std.testing.expect(std.mem.indexOf(u8, text, "one") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "[image content from MCP server srv, not shown]") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "marked this result an error") != null);
+
+    // Past the cap, a non-text block's note is not appended, but the size the
+    // truncation note names still counts it: the whole text here is `big`, a
+    // newline, and the note for `kind` from `server`, so the named total is
+    // that sum and not `big` plus the kept prefix. The frame length is spelled
+    // from the note the small case above shows, not from the constant the
+    // implementation counts with, so a miscount on either side is caught.
+    const big = chat.repeat(chat.max_tool_output, "a");
+    const over = try arena.print(
+        \\{{"content":[{{"type":"text","text":"{s}"}},{{"type":"kind"}}]}}
+    , .{big});
+    const cut = try resultText(arena, "server", try std.json.parseFromSliceLeaky(std.json.Value, arena, over, .{}));
+    try std.testing.expect(try checkTruncationNote(cut));
+    const marker = "... [tool output truncated at ";
+    const at = std.mem.indexOf(u8, cut, marker) orelse return error.TestUnexpectedResult;
+    const rest = cut[at + marker.len ..];
+    const of_at = std.mem.indexOf(u8, rest, " of ") orelse return error.TestUnexpectedResult;
+    const after = rest[of_at + " of ".len ..];
+    const bytes_at = std.mem.indexOfScalar(u8, after, ' ') orelse return error.TestUnexpectedResult;
+    const named_total = std.fmt.parseInt(u64, after[0..bytes_at], 10) catch return error.TestUnexpectedResult;
+    const want_total: u64 = big.len + 1 + "[kind content from MCP server server, not shown]".len;
+    try std.testing.expectEqual(want_total, named_total);
 
     const structured = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"structuredContent\":{\"n\":1}}", .{});
     try std.testing.expectEqualStrings("{\"n\":1}", try resultText(arena, "srv", structured));
