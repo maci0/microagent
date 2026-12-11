@@ -594,6 +594,25 @@ fn exchange(
 /// copy it spends is the one the bad deploy already proved broken.
 const prev_binary_suffix = ".prev";
 
+/// Two `microagent update` processes installing to the same binary race on
+/// more than the rename: each first deletes `<target>.prev` and links the
+/// current binary in its place, then renames its download over `target`
+/// through its own random temp. The renames are atomic, so `target` is never
+/// torn, but the pair is not: the later rename can land an older download
+/// over a newer one, and the `.prev` the loser linked (or the winner then
+/// deletes) leaves the rollback naming a binary two releases back rather
+/// than the one the installed bytes superseded. No ordering of the two
+/// processes' steps makes that pair come out right, so the
+/// resolve-to-rename section runs under an exclusive advisory lock on a file
+/// beside the target, held until the rename and its directory flush are
+/// done. Advisory only: a writer that never takes it can still rename, but
+/// every installer of this tool takes it, which is the race here. A crashed
+/// holder loses the lock with its file descriptor, so a later update is
+/// never wedged by a stale lock file; the file itself is left in place,
+/// since unlinking a lock file another process may already hold open would
+/// let a third process lock a fresh inode past it.
+const install_lock_suffix = ".update-lock";
+
 /// Links the file at `target` to `<target>.prev` beside it, replacing any copy
 /// an earlier install kept, and syncs the directory so the name is durable.
 /// A hard link where the filesystem allows it (no bytes copied, same inode);
@@ -668,6 +687,11 @@ fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     const target = try net.resolveSymlinkTarget(io, dir, std.fs.path.basename(exe), &link_buf, &cur_buf, &next_buf);
+
+    var lock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const lock_path = try std.mem.print(&lock_buf, "{s}{s}", .{ target, install_lock_suffix });
+    var install_lock = try dir.createFile(io, lock_path, .{ .read = true, .truncate = false, .lock = .exclusive });
+    defer install_lock.close(io);
 
     keepPreviousBinary(io, dir, target);
 
@@ -2043,6 +2067,24 @@ test "update: replacing the binary twice leaves the one install" {
     const n = try tmp.dir.readLink(io, "microagent", &link_buf);
     try std.testing.expectEqualStrings("real_bin", link_buf[0..n]);
     try expectFile(tmp.dir, "real_bin", "new-content");
+}
+
+// The lock `replaceBinary` holds from the resolve through the rename is
+// what serializes two installers: without it, keep-prev, keep-prev, rename,
+// rename interleavings delete the first installer's `.prev` link before
+// either rename lands, leaving the installed binary's rollback two releases
+// back. A non-blocking exclusive attempt is refused while one is held.
+test "update: a second installer is refused the install lock while one is held" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var held = try tmp.dir.createFile(io, "microagent" ++ install_lock_suffix, .{ .read = true, .truncate = false, .lock = .exclusive });
+    defer held.close(io);
+
+    var blocked = try tmp.dir.createFile(io, "microagent" ++ install_lock_suffix, .{ .read = true, .truncate = false, .lock_nonblocking = true });
+    defer blocked.close(io);
+    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
 }
 
 const asset_fixture = "{\"name\":\"" ++ asset_base ++
