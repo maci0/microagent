@@ -723,11 +723,29 @@ fn fieldValue(line: []const u8, colon: usize) []const u8 {
 /// already applied to the same file, so a skill whose file grew past the cap
 /// between the two reads is reported rather than loaded.
 fn load(io: Io, arena: std.mem.Allocator, skill: *const Skill) ![]const u8 {
-    const stat = std.Io.Dir.cwd().statFile(io, skill.path, .{}) catch |err|
+    // The stat judges the name, the fstat below judges the opened handle:
+    // a statFile alone judged a different file than the read that followed
+    // it, so a skill path swapped between the two lookups loaded whatever
+    // the second name pointed at -- a directory's error, or a file past
+    // the cap discovery refused -- instead of the NotFile or StreamTooLong
+    // this one names. The first stat also refuses a pipe without opening
+    // it; a FIFO swapped in after it is the one window left, and it blocks
+    // the open exactly as the stat-then-read pair did before.
+    const named = std.Io.Dir.cwd().statFile(io, skill.path, .{}) catch |err|
+        return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
+    if (named.kind != .file) return arena.print("error: cannot read skill {s}: NotFile", .{skill.name});
+    var file = std.Io.Dir.cwd().openFile(io, skill.path, .{}) catch |err|
+        return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
+    defer file.close(io);
+    const stat = file.stat(io) catch |err|
         return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
     if (stat.kind != .file) return arena.print("error: cannot read skill {s}: NotFile", .{skill.name});
-    const text = std.Io.Dir.cwd().readFileAlloc(io, skill.path, arena, .limited(max_skill_bytes)) catch |err|
-        return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
+    var reader = file.reader(io, &.{});
+    const text = reader.interface.allocRemaining(arena, .limited(max_skill_bytes)) catch |err| switch (err) {
+        error.OutOfMemory => return arena.print("error: cannot read skill {s}: OutOfMemory", .{skill.name}),
+        error.StreamTooLong => return arena.print("error: cannot read skill {s}: StreamTooLong", .{skill.name}),
+        error.ReadFailed => return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(reader.err.?) }),
+    };
     return splitFrontmatter(text).body;
 }
 

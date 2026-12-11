@@ -138,12 +138,35 @@ def _build_version_floor(fd: object, size: int, ncmds: int, sizeofcmds: int) -> 
     return found
 
 
-def stamped_floor(path: Path) -> tuple[tuple[int, int, int], int]:
+def stamped_floor(header: bytes, fd: object, size: int) -> tuple[tuple[int, int, int], int]:
     # Only the header and the load commands are read, at their offsets: the
     # asset body is never pulled in to answer a question about its header, so
     # the cost is the commands' size rather than the whole binary's. The file
     # size from fstat stands in for len(data) in the old whole-file checks, so
-    # every truncation refusal keeps its offset and its word.
+    # every truncation refusal keeps its offset and its word. The header and
+    # the descriptor arrive from `check`'s one open, so the floor and the PIE
+    # flag read beside it are verdicts about the same file: two opens of the
+    # path let a swapped asset pass on one file's floor and another's flags.
+    if len(header) < 32:
+        raise RefusedError("is truncated inside its Mach-O header")
+    if header[:4] != bytes((0xCF, 0xFA, 0xED, 0xFE)):
+        raise RefusedError("is not a 64-bit little-endian Mach-O, so its stamped floor cannot be checked here")
+    ncmds = struct.unpack_from("<I", header, 16)[0]
+    sizeofcmds = struct.unpack_from("<I", header, 20)[0]
+    try:
+        found = _build_version_floor(fd, size, ncmds, sizeofcmds)
+    except OSError as err:
+        raise RefusedError(f"cannot be read: {err}") from err
+    if found is not None:
+        return found, struct.unpack_from("<I", header, 24)[0]
+    raise RefusedError("has no LC_BUILD_VERSION load command, so no minimum macOS version is stamped")
+
+
+def check(path: Path, floor: str) -> None:
+    want = floor_tuple(floor)
+    # One open for both verdicts: the floor walk and the PIE flag below
+    # read the same descriptor, so an asset swapped between two opens
+    # cannot lend its floor to a file that never carried it.
     try:
         fd = path.open("rb")
     except OSError as err:
@@ -155,32 +178,19 @@ def stamped_floor(path: Path) -> tuple[tuple[int, int, int], int]:
             header = fd.read(32)
         except OSError as err:
             raise RefusedError(f"cannot be read: {err}") from err
-        if len(header) < 32:
-            raise RefusedError("is truncated inside its Mach-O header")
-        if header[:4] != bytes((0xCF, 0xFA, 0xED, 0xFE)):
-            raise RefusedError("is not a 64-bit little-endian Mach-O, so its stamped floor cannot be checked here")
-        ncmds = struct.unpack_from("<I", header, 16)[0]
-        sizeofcmds = struct.unpack_from("<I", header, 20)[0]
-        try:
-            found = _build_version_floor(fd, size, ncmds, sizeofcmds)
-        except OSError as err:
-            raise RefusedError(f"cannot be read: {err}") from err
-        if found is not None:
-            return found, struct.unpack_from("<I", header, 24)[0]
-    raise RefusedError("has no LC_BUILD_VERSION load command, so no minimum macOS version is stamped")
-
-
-def check(path: Path, floor: str) -> None:
-    want = floor_tuple(floor)
-    got, flags = stamped_floor(path)
-    if got != want:
-        raise RefusedError(f"stamps macOS {_dotted(got)} as its minimum, not the {floor} floor it was built for")
-    # The PIE flag rides in the same 32-byte header the floor read already
-    # holds, so it is checked from that read rather than a second open of
-    # the asset: one open and one header read answer both questions on the
-    # only check every macOS asset already passes through.
-    if not flags & MH_PIE:
-        raise RefusedError("is not a position-independent executable (MH_PIE clear in its Mach-O flags)")
+        got, flags = stamped_floor(header, fd, size)
+        if got != want:
+            raise RefusedError(f"stamps macOS {_dotted(got)} as its minimum, not the {floor} floor it was built for")
+        # The floor is agreed; the PIE flag rides in the same 32-byte header
+        # the floor read already holds, so it is checked from that read
+        # rather than a second open of the asset: one open and one header
+        # read answer both questions on the only check every macOS asset
+        # already passes through, rather than installed a second gate
+        # beside check-hardening (which reads ELF headers only).
+        # `stamped_floor` refused a short header first, so the flags word
+        # it returned comes from a full 32-byte header.
+        if not flags & MH_PIE:
+            raise RefusedError("is not a position-independent executable (MH_PIE clear in its Mach-O flags)")
 
 
 def main(argv: list[str]) -> int:

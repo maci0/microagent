@@ -943,13 +943,19 @@ def elf_asset(phdrs: list[tuple[int, int]]) -> bytes:
     return bytes(head) + body
 
 
-def macho_asset(minos: tuple[int, int, int], platform: int = 1) -> bytes:
-    """A Mach-O 64 header with one LC_BUILD_VERSION command, in test code's terms."""
+def macho_asset(minos: tuple[int, int, int], platform: int = 1, flags: int = 0x200000) -> bytes:
+    """A Mach-O 64 header with one LC_BUILD_VERSION command, in test code's terms.
+
+    `flags` defaults to MH_PIE, as the published macOS assets carry it and
+    `check-macos-floor.py` refuses a header without it; pass 0 for the
+    non-PIE refusal.
+    """
     word = (minos[0] << 16) | (minos[1] << 8) | minos[2]
     head = bytearray(32)
     head[:4] = bytes((0xCF, 0xFA, 0xED, 0xFE))
     struct.pack_into("<I", head, 16, 1)
     struct.pack_into("<I", head, 20, 24)
+    struct.pack_into("<I", head, 24, flags)
     command = struct.pack("<IIIIII", 0x32, 24, platform, word, 0, 0)
     return bytes(head) + command
 
@@ -963,7 +969,8 @@ def check_macos_floor(directory: Path) -> None:
     refuses the file at exec while the machine check passes. Without a check
     here the reader could accept any stamp -- or be bypassed by a make edit --
     and the floor would drift silently. A stand-in Mach-O names each refusal:
-    a newer stamp, another platform, no such command, and a truncated header.
+    a newer stamp, another platform, no such command, a truncated header, and
+    a header with MH_PIE clear.
     """
     fixture = directory / "macos-floor"
     fixture.mkdir()
@@ -972,6 +979,7 @@ def check_macos_floor(directory: Path) -> None:
         ("newer", macho_asset((15, 0, 0)), 1),
         ("wrong-platform", macho_asset((13, 0, 0), platform=2), 1),
         ("truncated", macho_asset((13, 0, 0))[:20], 1),
+        ("non-pie", macho_asset((13, 0, 0), flags=0), 1),
     )
     for name, data, want in cases:
         asset = fixture / f"{name}.macho"
