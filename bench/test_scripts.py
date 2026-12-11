@@ -621,10 +621,26 @@ def check_run_bounded_rejoins() -> None:
     running untracked until their bound -- and the next call overwrote
     `child_pid`, losing the first child for `stop_child` as well.
     """
-    log = Path(tempfile.mkdtemp()) / "log"
+    work = Path(tempfile.mkdtemp())
+    log = work / "log"
+    ready = work / "ready"
+    # The writer writes `ready` and then waits for a `go` file, so Python
+    # signals only after the outer shell has installed its trap and armed
+    # `wait` (the writer is a grandchild of that shell, not of `limit.py`):
+    # a fixed sleep raced trap installation, and signalling as soon as the
+    # bounded child started also reached `limit.py` in the same process
+    # group, whose interrupt path killed the child (`rc=137`) instead of
+    # exercising `run_bounded`'s rejoin. The `go` file, written after the
+    # signal, releases the writer so the bounded child's own `sleep 2`
+    # still decides the status.
     script = (
-        f'root="{ROOT}"\n. "$root/bench/portable.sh"\n'
+        f'root="{ROOT}"\n. "$root/bench/portable.sh"\nready="{ready}"\n'
         "trap 'echo trapped' TERM\n"
+        "(\n"
+        "  trap '' TERM INT\n"
+        '  printf ready >"$ready"\n'
+        '  while [ ! -e "$ready.go" ]; do sleep 0.05; done\n'
+        ") &\n"
         "run_bounded 30 \"$root\" sh -c 'sleep 2; exit 7'\n"
         'printf "rc=%s pid=[%s]\\n" "$?" "$child_pid"\n'
     )
@@ -637,8 +653,13 @@ def check_run_bounded_rejoins() -> None:
             stderr=subprocess.STDOUT,
         )
         try:
-            time.sleep(0.8)
+            deadline = time.monotonic() + 10
+            while not ready.exists():
+                expect(time.monotonic() < deadline, "run_bounded never armed its wait")
+                expect(process.poll() is None, "fixture exited before arming its wait")
+                time.sleep(0.01)
             process.send_signal(15)  # SIGTERM, to the waiting shell only
+            Path(f"{ready}.go").write_text("", encoding="utf-8")
             process.wait(timeout=15)
         finally:
             if process.poll() is None:
@@ -1232,6 +1253,9 @@ def check_man(directory: Path, env: dict[str, str]) -> None:
     shutil.copy2(ROOT / "Makefile", fixture / "Makefile")
     shutil.copy2(ROOT / "build.zig.zon", fixture / "build.zig.zon")
     shutil.copy2(ROOT / "CHANGELOG.md", fixture / "CHANGELOG.md")
+    # Makefile reads the Python floor out of ruff.toml at parse time; without
+    # it the fixture's make parse already emits errors unrelated to the target.
+    shutil.copy2(ROOT / "ruff.toml", fixture / "ruff.toml")
     (fixture / "docs").mkdir()
     shutil.copy2(ROOT / "docs/microagent.1", fixture / "docs/microagent.1")
     make = shutil.which("make")
@@ -1239,17 +1263,28 @@ def check_man(directory: Path, env: dict[str, str]) -> None:
     failing = directory / "failing-microagent"
     failing.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     failing.chmod(0o700)
+    # `-o build` skips the `build` prerequisite (which would invoke zig over a
+    # fixture with no build.zig and fail before `--help` is ever asked: the
+    # previous form passed on that build failure alone, never reaching the
+    # masking the docstring names), and `ZIG=/bin/true` keeps any other parse-
+    # time compiler probe inert. The failure must then name `check-man`
+    # itself, at the `--help` line, not `build`.
     # because: this repository's own target, over a synthetic tree in a temporary directory
     result = subprocess.run(  # noqa: S603
-        [make, "--no-print-directory", "check-man", f"BIN={failing}"],
+        [make, "--no-print-directory", "check-man", f"BIN={failing}", "-o", "build"],
         cwd=fixture,
-        env=env,
+        env=dict(env, ZIG="/bin/true"),
         capture_output=True,
         text=True,
         timeout=60,
         check=False,
     )
     expect(result.returncode != 0, result)
+    expect(re.search(r"\[Makefile:\d+: check-man\]", result.stderr) is not None, result.stderr)
+    expect(
+        re.search(r"\[Makefile:\d+: build\]", result.stderr) is None and "no build.zig" not in result.stderr,
+        result.stderr,
+    )
 
 
 def check_locks(directory: Path, env: dict[str, str]) -> None:
