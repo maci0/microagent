@@ -704,8 +704,11 @@ pub const Server = struct {
         // Directly configured headers. The key pair above is already in this
         // list when the caller described it that way; a client that sends an
         // Authorization header through `headers` must not have it sent twice.
+        // Whether a key rides in a header is fixed for every header here, so
+        // testing it once keeps the per-header loop to the name compare alone.
+        const has_key = http.key_value.len != 0;
         for (http.headers) |header| {
-            if (http.key_value.len != 0 and std.ascii.eqlIgnoreCase(header[0], http.key_header)) continue;
+            if (has_key and std.ascii.eqlIgnoreCase(header[0], http.key_header)) continue;
             try extra.append(scratch, .{ .name = header[0], .value = header[1] });
         }
 
@@ -1043,6 +1046,10 @@ pub const Servers = struct {
     /// `schema` is copied verbatim, so an inputSchema this client never
     /// understood still reaches the model as the server wrote it.
     pub fn toolsJson(self: Servers, arena: std.mem.Allocator) ![]const u8 {
+        // No tools is the empty entry list callers join: the walks below
+        // would add nothing and allocate nothing, so returning early saves
+        // them on every request of a run with no remote tool.
+        if (self.toolCount() == 0) return "";
         var buf: std.ArrayList(u8) = .empty;
         // Every byte an entry needs is one of its own strings or a fixed number
         // of bytes of punctuation, so the whole is known before the first
@@ -1237,9 +1244,12 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
         }
         return "error: MCP result carried no content";
     };
+    // A non-array content carries no items to walk: the loop below would
+    // add nothing, so the empty result is answered without entering it.
+    // `buf` here can hold only the error prefix, already counted in `total`.
     const items = switch (content) {
         .array => |a| a.items,
-        else => &[_]std.json.Value{},
+        else => return if (buf.items.len == 0) "(the MCP server returned no text)" else buf.items,
     };
     // The text stops at the ceiling the caller clamps a tool result to, while
     // it is built rather than after it: a server that answers with a megabyte
