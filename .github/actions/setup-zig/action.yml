@@ -20,9 +20,13 @@ runs:
         fi
         echo "version=$version" >> "$GITHUB_OUTPUT"
 
+    # use-cache: false, upstream default true. It restores .zig-cache under its
+    # own prefix keys and saves at job end, racing the two caches below which
+    # restore the same path under keys that carry the sources they hash.
     - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
         version: ${{ steps.zig.outputs.version }}
+        use-cache: false
 
     # A cold runner compiles the toolchain's own cache and std from scratch,
     # which is most of a job's wall clock, and the cross build of every
