@@ -337,6 +337,29 @@ def _on_stop(state: _TraceState, seen: int, status: int, argv0: str) -> None:
         _continue_traced(seen, pending, stopsig)
 
 
+def _poll_traced(state: _TraceState, seen: int, root: int, argv0: str) -> tuple[bool, int | None, float | None]:
+    """One wait on `seen`: whether it progressed, and the root's exit if it reaped it."""
+    live, pending = state.live, state.pending
+    try:
+        pid_got, status = os.waitpid(seen, os.WNOHANG | WALL)
+    except ChildProcessError:
+        live.discard(seen)
+        pending.discard(seen)
+        return True, None, None
+    if pid_got == 0:
+        return False, None, None
+    if os.WIFSTOPPED(status):
+        _on_stop(state, pid_got, status, argv0)
+    elif os.WIFEXITED(status) or os.WIFSIGNALED(status):
+        live.discard(pid_got)
+        pending.discard(pid_got)
+        if pid_got == root:
+            return True, os.waitstatus_to_exitcode(status), time.monotonic() + DESCENDANT_WAIT_S
+    else:  # pragma: no cover - no other shape
+        _continue_traced(pid_got, pending)
+    return True, None, None
+
+
 def _trace_tree(root: int, argv0: str, state: _TraceState) -> tuple[int, dict[int, int]]:
     """Trace the root and every descendant it starts, until none is left.
 
@@ -344,7 +367,7 @@ def _trace_tree(root: int, argv0: str, state: _TraceState) -> tuple[int, dict[in
     root leaves running is waited for up to `DESCENDANT_WAIT_S`; past that
     the measurement is refused rather than reported short.
     """
-    pending, peaks = state.pending, state.peaks
+    peaks = state.peaks
     live = state.live
     root_exit: int | None = None
     deadline: float | None = None
@@ -358,26 +381,10 @@ def _trace_tree(root: int, argv0: str, state: _TraceState) -> tuple[int, dict[in
         # keeps an unrelated child of the same process out of these reaps.
         progressed = False
         for seen in list(live):
-            try:
-                pid_got, status = os.waitpid(seen, os.WNOHANG | WALL)
-            except ChildProcessError:
-                live.discard(seen)
-                pending.discard(seen)
-                progressed = True
-                continue
-            if pid_got == 0:
-                continue
-            progressed = True
-            if os.WIFSTOPPED(status):
-                _on_stop(state, pid_got, status, argv0)
-            elif os.WIFEXITED(status) or os.WIFSIGNALED(status):
-                live.discard(pid_got)
-                pending.discard(pid_got)
-                if pid_got == root:
-                    root_exit = os.waitstatus_to_exitcode(status)
-                    deadline = time.monotonic() + DESCENDANT_WAIT_S
-            else:  # pragma: no cover - no other shape
-                _continue_traced(pid_got, pending)
+            made_progress, reaped_root, reaped_deadline = _poll_traced(state, seen, root, argv0)
+            progressed = progressed or made_progress
+            if reaped_root is not None:
+                root_exit, deadline = reaped_root, reaped_deadline
         if not live:
             break
         if root_exit is not None and not live:

@@ -43,7 +43,99 @@ GITHUB_EXPR = re.compile(r"\$\{\{(?:'(?:[^']|'')*'|\"(?:\\.|[^\"\\])*\"|[^'\"])*
 # A heredoc operator `<<WORD` or `<<-WORD`, the word optionally quoted. The
 # delimiter is what ends the body, so an apostrophe inside the body must not
 # be read as opening a single quote that swallows the rest of the body.
-HEREDOC_OPERATOR = re.compile(r"<<(-)?[ \t]*(?:\\('[^'\n]*'|\"[^\"\n]*\"|[A-Za-z_][A-Za-z0-9_]*)|'([^'\n]*)'|\"([^\"\n]*)\"|([A-Za-z_][A-Za-z0-9_]*))")
+HEREDOC_OPERATOR = re.compile(
+    r"<<(-)?[ \t]*(?:\\('[^'\n]*'|\"[^\"\n]*\"|[A-Za-z_][A-Za-z0-9_]*)|"
+    r"'([^'\n]*)'|\"([^\"\n]*)\"|([A-Za-z_][A-Za-z0-9_]*))"
+)
+
+
+def _body_line(value: str, out: list[str], start: int, index: int, active: list[tuple[str, bool]]) -> tuple[int, int]:
+    """Consume one heredoc body line at `index`, returning the new slice bounds."""
+    value_len = len(value)
+    delimiter, dash = active[0]
+    end = value.find("\n", index)
+    line = value[index:] if end < 0 else value[index:end]
+    body = line.lstrip("\t") if dash else line
+    if body.rstrip("\r") == delimiter:
+        # The terminator line stays in the pending slice, verbatim.
+        active.pop(0)
+        return (value_len if end < 0 else end), start
+    # One body line: verbatim except expressions, which take the
+    # plain-word stand-in. Flush the pending slice first so the
+    # replacement lands in order.
+    if start < index:
+        out.append(value[start:index])
+    pos = index
+    for match in GITHUB_EXPR.finditer(value, index, value_len if end < 0 else end):
+        out.append(value[pos : match.start()])
+        out.append("github_expr")
+        out.append("\\\n" * match.group().count("\n"))
+        pos = match.end()
+    out.append(value[pos:] if end < 0 else value[pos:end])
+    return (value_len if end < 0 else end), (value_len if end < 0 else end)
+
+
+def _expression(value: str, out: list[str], start: int, index: int, standin: str) -> tuple[int, int] | None:
+    """Replace the expression at `index`, or None when no expression starts there.
+
+    Inside double quotes the stand-in is the expansion alone:
+    `"$github_expr"` written there unquotes it (SC2027). Outside them it is
+    quoted, so a bare `TARGET=${{ ... }}` is not the unquoted expansion
+    SC2086 reports.
+    """
+    match = GITHUB_EXPR.match(value, index)
+    if match is None:
+        return None
+    if start < index:
+        out.append(value[start:index])
+    out.append(standin)
+    out.append("\\\n" * match.group().count("\n"))
+    return match.end(), match.end()
+
+
+def _heredoc_at(value: str, index: int) -> tuple[tuple[str, bool], int] | None:
+    """The `(delimiter, quoted)` queued by a heredoc operator at `index`, and its end."""
+    operator = HEREDOC_OPERATOR.match(value, index)
+    if operator is None:
+        return None
+    delimiter = next(group for group in operator.groups()[1:] if group is not None)
+    return (delimiter, operator.group(1) is not None), operator.end()
+
+
+def _pending_heredoc(
+    value: str, index: int, *, in_single: bool, in_double: bool, arith: int
+) -> tuple[tuple[str, bool], int] | None:
+    """The heredoc queued at `index` when one starts there in ordinary shell text."""
+    if (
+        value[index] != "<"
+        or in_single
+        or in_double
+        or arith
+        or value[index + 1 : index + 2] != "<"
+        or value[index + 2 : index + 3] == "<"
+    ):
+        return None
+    return _heredoc_at(value, index)
+
+
+def _step_tail(
+    value: str, index: int, value_len: int, *, in_single: bool, in_double: bool
+) -> tuple[int, bool, bool, bool]:
+    """One comment, escape, or quote step at `index`; the last flag says one fired."""
+    char = value[index]
+    if char == "#" and not in_single and not in_double and (index == 0 or value[index - 1] in " \t\n;|&()"):
+        end = value.find("\n", index)
+        return (value_len if end < 0 else end), in_single, in_double, True
+    if char == "\\" and not in_single:
+        # The escaped character cannot flip a quote or open a comment, so
+        # it stays in the pending slice; running past the end is a step
+        # of one, as before.
+        return index + (2 if index + 1 < value_len else 1), in_single, in_double, True
+    if char == "'" and not in_double:
+        return index + 1, not in_single, in_double, True
+    if char == '"' and not in_single:
+        return index + 1, in_single, not in_double, True
+    return index + 1, in_single, in_double, True
 
 
 def substitute_expressions(value: str) -> str:
@@ -90,45 +182,17 @@ def substitute_expressions(value: str) -> str:
     arith = 0
     while index < value_len:
         if active and (index == 0 or value[index - 1] == "\n"):
-            delimiter, dash = active[0]
-            end = value.find("\n", index)
-            line = value[index:] if end < 0 else value[index:end]
-            body = line.lstrip("\t") if dash else line
-            if body.rstrip("\r") == delimiter:
-                # The terminator line stays in the pending slice, verbatim.
-                active.pop(0)
-                index = value_len if end < 0 else end
-                continue
-            # One body line: verbatim except expressions, which take the
-            # plain-word stand-in. Flush the pending slice first so the
-            # replacement lands in order.
-            if start < index:
-                out.append(value[start:index])
-            pos = index
-            for match in GITHUB_EXPR.finditer(value, index, value_len if end < 0 else end):
-                out.append(value[pos : match.start()])
-                out.append("github_expr")
-                out.append("\\\n" * match.group().count("\n"))
-                pos = match.end()
-            out.append(value[pos:] if end < 0 else value[pos:end])
-            index = start = value_len if end < 0 else end
+            index, start = _body_line(value, out, start, index, active)
             continue
         if value[index] == "$":
             if not in_single and value[index : index + 3] == "$((":
                 arith += 1
                 index += 3
                 continue
-            match = GITHUB_EXPR.match(value, index)
-            if match is not None:
-                if start < index:
-                    out.append(value[start:index])
-                # Inside double quotes the stand-in is the expansion alone:
-                # `"$github_expr"` written there unquotes it (SC2027). Outside
-                # them it is quoted, so a bare `TARGET=${{ ... }}` is not the
-                # unquoted expansion SC2086 reports.
-                out.append("github_expr" if in_single else "$github_expr" if in_double else '"$github_expr"')
-                out.append("\\\n" * match.group().count("\n"))
-                index = start = match.end()
+            standin = "github_expr" if in_single else "$github_expr" if in_double else '"$github_expr"'
+            replaced = _expression(value, out, start, index, standin)
+            if replaced is not None:
+                index, start = replaced
                 continue
         char = value[index]
         if char == ")" and arith and not in_single and value[index : index + 2] == "))":
@@ -138,35 +202,12 @@ def substitute_expressions(value: str) -> str:
         if char == "\n" and not in_single and not in_double and pending:
             active.extend(pending)
             pending.clear()
-        if (
-            char == "<"
-            and not in_single
-            and not in_double
-            and not arith
-            and value[index + 1 : index + 2] == "<"
-            and value[index + 2 : index + 3] != "<"
-        ):
-            operator = HEREDOC_OPERATOR.match(value, index)
-            if operator is not None:
-                delimiter = next(group for group in operator.groups()[1:] if group is not None)
-                pending.append((delimiter, operator.group(1) is not None))
-                index = operator.end()
-                continue
-        if char == "#" and not in_single and not in_double and (index == 0 or value[index - 1] in " \t\n;|&()"):
-            end = value.find("\n", index)
-            index = value_len if end < 0 else end
+        queued = _pending_heredoc(value, index, in_single=in_single, in_double=in_double, arith=arith)
+        if queued is not None:
+            pending.append(queued[0])
+            index = queued[1]
             continue
-        if char == "\\" and not in_single:
-            # The escaped character cannot flip a quote or open a comment, so
-            # it stays in the pending slice; running past the end is a step
-            # of one, as before.
-            index += 2 if index + 1 < value_len else 1
-            continue
-        if char == "'" and not in_double:
-            in_single = not in_single
-        elif char == '"' and not in_single:
-            in_double = not in_double
-        index += 1
+        index, in_single, in_double, _ = _step_tail(value, index, value_len, in_single=in_single, in_double=in_double)
     if start < value_len:
         out.append(value[start:])
     return "".join(out)

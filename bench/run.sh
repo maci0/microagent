@@ -64,6 +64,7 @@ while [ "${timeout_s#0}" != "$timeout_s" ]; do timeout_s="${timeout_s#0}"; done
 # failure under a deadline no agent ran against -- the outcome the check
 # above exists to keep out of the rows. The bound is compared on the
 # spelling, leading zeros aside, as scripts/sbom.sh compares its epoch.
+# because: equal-length digit strings compare lexically exactly as they compare numerically, and POSIX test has no string-greater form shellcheck admits
 # shellcheck disable=SC2071,SC3012
 if [ "${#timeout_s}" -gt 19 ] || { [ "${#timeout_s}" -eq 19 ] && [ "$timeout_s" '>' "9223372036854775807" ]; }; then
 	printf '%s\n' "bench/run.sh: BENCH_TIMEOUT must be a positive integer number of seconds, got '$timeout_s'" >&2

@@ -60,9 +60,31 @@ def wait_status(fd: int, seconds: int, interrupted: object = None) -> bool:
         slice_s = 0.05 if interrupted is not None else remaining
         if select.select([fd], [], [], min(remaining, 86400, slice_s))[0]:
             return True
+        # because: interrupted is a zero-argument checker by contract, typed object so callers may pass None
         if interrupted is not None and interrupted():  # type: ignore[operator]
             return False
     return False
+
+
+def _stop_for_interrupt(pid: int, status_fd: int, interrupted: int) -> None:
+    """Stop the supervisor's group for `interrupted` and wait out its status."""
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    ignore_interrupts()
+    signal_group(pid, interrupted)
+    wait_status(status_fd, 5)
+
+
+def _run_result(interrupted: int, *, expired: bool, result: bytes) -> int:
+    """The exit code `run` returns for an interrupt, a deadline, or a status."""
+    if interrupted:
+        return 128 + interrupted
+    if expired:
+        return 124
+    if not result:
+        print("run_limited: supervisor exited without a command status", file=sys.stderr)
+        return 1
+    code = int(result)
+    return code if code >= 0 else 128 - code
 
 
 def run(seconds: int, directory: str, argv: list[str]) -> int:
@@ -104,19 +126,13 @@ def run(seconds: int, directory: str, argv: list[str]) -> int:
         signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         ready = wait_status(status_fd, seconds, lambda: interrupted)
         if interrupted:
-            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
-            ignore_interrupts()
-            signal_group(pid, interrupted)
-            wait_status(status_fd, 5)
+            _stop_for_interrupt(pid, status_fd, interrupted)
         elif not ready:
             expired = True
             signal_group(pid, signal.SIGTERM)
             ready = wait_status(status_fd, 5, lambda: interrupted)
             if interrupted:
-                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
-                ignore_interrupts()
-                signal_group(pid, interrupted)
-                wait_status(status_fd, 5)
+                _stop_for_interrupt(pid, status_fd, interrupted)
             elif ready:
                 result = os.read(status_fd, 16)
         elif ready:
@@ -129,15 +145,7 @@ def run(seconds: int, directory: str, argv: list[str]) -> int:
         signal_group(pid, signal.SIGKILL)
         os.close(status_fd)
         os.waitpid(pid, 0)
-    if interrupted:
-        return 128 + interrupted
-    if expired:
-        return 124
-    if not result:
-        print("run_limited: supervisor exited without a command status", file=sys.stderr)
-        return 1
-    code = int(result)
-    return code if code >= 0 else 128 - code
+    return _run_result(interrupted, expired=expired, result=result)
 
 
 def main() -> int:

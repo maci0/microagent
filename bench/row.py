@@ -23,6 +23,23 @@ from counts import MAX_EXACT, counted
 _MAX_EXACT_SPELLING = str(MAX_EXACT)
 
 
+def _is_plain_duration_spelling(value: str) -> bool:
+    """Whether `value` is a plain ASCII duration spelling inside the exact bound."""
+    if value in ("null", "-") or not value.isascii():
+        return False
+    body = value.removeprefix("-")
+    whole, dot, fraction = body.partition(".")
+    whole_digits = whole.lstrip("0") or "0"
+    oversized = len(whole_digits) > len(_MAX_EXACT_SPELLING) or (
+        len(whole_digits) == len(_MAX_EXACT_SPELLING) and whole_digits > _MAX_EXACT_SPELLING
+    )
+    # A whole part longer than 309 digits overflows a double whatever the
+    # fraction holds, so the parse in `seconds` would only spell `inf` to
+    # reject: 10**309 is already past the largest finite double, and a
+    # longer spelling is larger still. It reads as absent without it.
+    return not (not whole.isdigit() or oversized or (dot and not fraction.isdigit()) or len(whole_digits) > 309)
+
+
 def seconds(value: str) -> float | None:
     """A duration the run measured, as a float, or None when it measured none.
 
@@ -53,23 +70,7 @@ def seconds(value: str) -> float | None:
     `9007199254740991.5` spells a whole part inside it and parses to
     `9007199254740992.0`, past it, which is absent for the same reason.
     """
-    if value in ("null", "-"):
-        return None
-    if not value.isascii():
-        return None
-    body = value.removeprefix("-")
-    whole, dot, fraction = body.partition(".")
-    whole_digits = whole.lstrip("0") or "0"
-    oversized = len(whole_digits) > len(_MAX_EXACT_SPELLING) or (
-        len(whole_digits) == len(_MAX_EXACT_SPELLING) and whole_digits > _MAX_EXACT_SPELLING
-    )
-    if not whole.isdigit() or oversized or (dot and not fraction.isdigit()):
-        return None
-    # A whole part longer than 309 digits overflows a double whatever the
-    # fraction holds, so the parse below would only spell `inf` to reject:
-    # 10**309 is already past the largest finite double, and a longer
-    # spelling is larger still. It reads as absent without the conversion.
-    if len(whole_digits) > 309:
+    if not _is_plain_duration_spelling(value):
         return None
     try:
         parsed = float(value)

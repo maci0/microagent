@@ -1236,7 +1236,8 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
         # in zig and measure at the native level while this checked only
         # that baseline appeared somewhere in argv.
         "mcpu = [a for a in args if a.startswith('-mcpu=')]\n"
-        "if mcpu != ['-mcpu=baseline']: print(f'fake zig: expected exactly -mcpu=baseline, got {mcpu}', file=sys.stderr); sys.exit(9)\n"
+        "if mcpu != ['-mcpu=baseline']:\n"
+        "    print(f'fake zig: expected exactly -mcpu=baseline, got {mcpu}', file=sys.stderr); sys.exit(9)\n"
         "output = pathlib.Path(next(a.split('=', 1)[1] for a in args if a.startswith('-femit-bin=')))\n"
         "count = 1 if args[args.index('--test-filter') + 1] == 'zzzz_no_such_test' else 2\n"
         "code = os.environ.get('TEST_EXIT', '0') if count == 2 else '0'\n"
@@ -1777,7 +1778,7 @@ def check_parallel(fixture: Path, env: dict[str, str]) -> None:
                     # fixture interpreter, or merely lost a 5s race on a
                     # loaded machine (observed under parallel CI).
                     _, errors = processes[-1].communicate(timeout=15)
-                    expect(False, f"{name} exited {processes[-1].returncode} before starting: {errors}")
+                    raise AssertionError(f"{name} exited {processes[-1].returncode} before starting: {errors}")
             directories = calls.read_text().splitlines()
             release.touch()
             for process in processes:

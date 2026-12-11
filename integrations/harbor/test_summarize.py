@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Numeric-edge checks for summarize.py, runnable on its own:
+"""Numeric-edge checks for summarize.py, runnable on its own.
 
     python3 integrations/harbor/test_summarize.py
 
@@ -23,6 +23,11 @@ summarize = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(summarize)
 
 
+def expect(condition: object, detail: object) -> None:
+    if not condition:
+        raise AssertionError(detail)
+
+
 def summarize_job(stats: object, rows: list[str]) -> subprocess.CompletedProcess:
     with tempfile.TemporaryDirectory() as tmp:
         job = Path(tmp) / "job"
@@ -32,7 +37,8 @@ def summarize_job(stats: object, rows: list[str]) -> subprocess.CompletedProcess
             trial = job / f"trial{index}"
             trial.mkdir()
             (trial / "result.json").write_text(row, encoding="utf-8")
-        return subprocess.run(
+        # because: this test runs only the repository's own summarizer over a synthetic job directory
+        return subprocess.run(  # noqa: S603
             [sys.executable, str(HERE / "summarize.py"), str(job)],
             capture_output=True,
             text=True,
@@ -43,50 +49,56 @@ def summarize_job(stats: object, rows: list[str]) -> subprocess.CompletedProcess
 class WallTime(unittest.TestCase):
     def test_half_seconds_round_up_not_to_even(self) -> None:
         # Binary-float formatting read 0.5s as 0s and 2.5s as 2s (half-even).
-        self.assertEqual("1s", summarize.seconds_between("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.5Z"))
-        self.assertEqual("3s", summarize.seconds_between("2026-01-01T00:00:00Z", "2026-01-01T00:00:02.5Z"))
-        self.assertEqual("1s", summarize.seconds_between("2026-01-01T00:00:00Z", "2026-01-01T00:00:01.4Z"))
+        expect(
+            summarize.seconds_between("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.5Z") == "1s", "0.5s rounds up to 1s"
+        )
+        expect(
+            summarize.seconds_between("2026-01-01T00:00:00Z", "2026-01-01T00:00:02.5Z") == "3s", "2.5s rounds up to 3s"
+        )
+        expect(summarize.seconds_between("2026-01-01T00:00:00Z", "2026-01-01T00:00:01.4Z") == "1s", "1.4s rounds to 1s")
 
     def test_far_apart_stamps_keep_their_fraction(self) -> None:
         # Past 2**53 microseconds a float delta drops the half second.
-        self.assertEqual(
-            "315537897600s",
-            summarize.seconds_between("0001-01-01T00:00:00Z", "9999-12-31T23:59:59.5Z"),
+        expect(
+            summarize.seconds_between("0001-01-01T00:00:00Z", "9999-12-31T23:59:59.5Z") == "315537897600s",
+            "far-apart stamps keep their fraction",
         )
 
     def test_out_of_range_stamp_is_no_time_not_a_traceback(self) -> None:
         # `astimezone` past the datetime ceiling raises OverflowError.
-        self.assertEqual(
-            "-",
-            summarize.seconds_between("9999-12-31T23:59:59+00:00", "9999-12-31T23:59:59-14:00"),
+        expect(
+            summarize.seconds_between("9999-12-31T23:59:59+00:00", "9999-12-31T23:59:59-14:00") == "-",
+            "out-of-range stamp is no time",
         )
 
     def test_finish_before_start_is_no_time(self) -> None:
-        self.assertEqual(
-            "-",
-            summarize.seconds_between("2026-01-01T00:00:01Z", "2026-01-01T00:00:00.5Z"),
+        expect(
+            summarize.seconds_between("2026-01-01T00:00:01Z", "2026-01-01T00:00:00.5Z") == "-",
+            "finish before start is no time",
         )
 
 
 class Counts(unittest.TestCase):
     def test_only_a_non_negative_int_is_a_count(self) -> None:
-        self.assertEqual(7, summarize.count_of(7))
+        expect(summarize.count_of(7) == 7, "7 is a count")
         for not_a_count in (True, 1.5, -5, None, "7"):
-            self.assertEqual(0, summarize.count_of(not_a_count))
+            expect(summarize.count_of(not_a_count) == 0, not_a_count)
 
     def test_header_and_rows_print_counts_not_raw_values(self) -> None:
         result = summarize_job(
             {"n_completed_trials": 1.5, "n_errored_trials": True, "n_input_tokens": 1e20, "n_output_tokens": -3},
             [
-                '{"task_name":"a","agent_result":{"n_input_tokens":1.5,'
-                '"n_output_tokens":true},"verifier_result":{"rewards":{"reward":1}}}'
+                (
+                    '{"task_name":"a","agent_result":{"n_input_tokens":1.5,'
+                    '"n_output_tokens":true},"verifier_result":{"rewards":{"reward":1}}}'
+                )
             ],
         )
-        self.assertEqual("", result.stderr)
-        self.assertEqual(0, result.returncode)
-        self.assertIn("job: 0 trials, 0 errored", result.stdout)
-        self.assertIn("in=0 out=0 tokens", result.stdout)
-        self.assertIn("0/0", result.stdout)
+        expect(result.stderr == "", result.stderr)
+        expect(result.returncode == 0, result.stdout)
+        expect("job: 0 trials, 0 errored" in result.stdout, result.stdout)
+        expect("in=0 out=0 tokens" in result.stdout, result.stdout)
+        expect("0/0" in result.stdout, result.stdout)
 
 
 class TaskNames(unittest.TestCase):
@@ -98,11 +110,11 @@ class TaskNames(unittest.TestCase):
                 '{"task_name":{"x":1},"verifier_result":{"rewards":{"reward":0}}}',
             ],
         )
-        self.assertEqual("", result.stderr)
-        self.assertEqual(0, result.returncode)
-        self.assertIn("trial0", result.stdout)
-        self.assertIn("trial1", result.stdout)
-        self.assertIn("mean reward over 2 scored: 0.500", result.stdout)
+        expect(result.stderr == "", result.stderr)
+        expect(result.returncode == 0, result.stdout)
+        expect("trial0" in result.stdout, result.stdout)
+        expect("trial1" in result.stdout, result.stdout)
+        expect("mean reward over 2 scored: 0.500" in result.stdout, result.stdout)
 
 
 if __name__ == "__main__":

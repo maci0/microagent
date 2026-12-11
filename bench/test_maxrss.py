@@ -100,9 +100,7 @@ def check_descendant(big: int) -> None:
         ]
     )
     if descendant <= big:
-        raise AssertionError(
-            f"a child allocating 32MiB was not charged to its root: descendant={descendant} big={big}"
-        )
+        raise AssertionError(f"a child allocating 32MiB was not charged to its root: descendant={descendant} big={big}")
 
 
 def check() -> None:
