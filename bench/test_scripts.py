@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import fcntl
 import hashlib
 import json
@@ -934,7 +935,9 @@ def assert_checks_wired(ran: list[str]) -> None:
     # second execution of those two is the fixture shape, not a repeat.
     defined = {name for name, fn in globals().items() if name.startswith("check_") and callable(fn)}
     repeated = {"check_rows_rewritten_once", "check_rows_distinct_runs_kept"}
-    counts = {name: ran.count(name) for name in set(ran)}
+    # One Counter pass, not a rescan per distinct name: ran.count(name)
+    # per distinct check is O(len(ran) * distinct).
+    counts = collections.Counter(ran)
     expect(
         all(count == 1 or name in repeated for name, count in counts.items()),
         f"a check ran more than once: ran={sorted(ran)}",
@@ -948,6 +951,8 @@ def assert_checks_wired(ran: list[str]) -> None:
                 "check_cache_key_inputs",
                 "check_run_bounded_rejoins",
                 "check_row_counts",
+                "check_row_keys_and_verdicts",
+                "check_overhead_grep_failed",
                 "check_gauntlet_elapsed_rounding",
                 "check_overhead_no_answer",
                 "check_bench_mode_refused",

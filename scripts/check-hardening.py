@@ -111,12 +111,14 @@ def program_headers(path: Path) -> Iterator[tuple[int, int]]:
             # refused, spelled by the read instead.
             per_block = max(1, 65536 // phentsize)
             remaining = phnum
+            # Hoisted out of the block loop: constructing a Struct per block
+            # re-parses the format on every 64 KiB chunk of a claimed table.
+            unpack_entry = struct.Struct("<II").unpack_from
             while remaining:
                 take = min(remaining, per_block)
                 block = handle.read(take * phentsize)
                 if len(block) < take * phentsize:
                     raise RefusedError("is truncated inside its program headers")
-                unpack_entry = struct.Struct("<II").unpack_from
                 for at in range(0, len(block), phentsize):
                     yield unpack_entry(block, at)
                 remaining -= take

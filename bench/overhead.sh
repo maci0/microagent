@@ -165,7 +165,10 @@ for agent in $agents; do
 			elif [ "$grep_rc" -gt 1 ]; then
 				level_unscanned=1
 			fi
-			objdump_rc=$(cat "$work/objdump-rc" 2>/dev/null || printf '1')
+			# Builtin read, not a forked cat (as the peak read below): a
+			# missing file leaves objdump_rc at the unscanned default.
+			objdump_rc=1
+			IFS= read -r objdump_rc <"$work/objdump-rc" 2>/dev/null || objdump_rc=${objdump_rc:-1}
 			if [ "$objdump_rc" != 0 ]; then
 				level_unscanned=1
 			fi

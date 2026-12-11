@@ -145,12 +145,14 @@ fn run(
     args: []const []const u8,
     env: *const std.process.Environ.Map,
 ) !std.process.RunResult {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.append(gpa, bin);
-    try argv.appendSlice(gpa, args);
-    defer argv.deinit(gpa);
+    // One allocation sized for bin+args, instead of append/appendSlice
+    // growing (and reallocating) from empty on every spawned check.
+    const argv = try gpa.alloc([]const u8, args.len + 1);
+    defer gpa.free(argv);
+    argv[0] = bin;
+    @memcpy(argv[1..], args);
     return std.process.run(gpa, io, .{
-        .argv = argv.items,
+        .argv = argv,
         .environ_map = env,
     });
 }
