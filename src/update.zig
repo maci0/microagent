@@ -857,7 +857,7 @@ pub fn run(
     // It is separate from `current` because that one compares the two names
     // themselves, and a name `parseVersion` cannot read reaches `.eq` without
     // anything to say about the release but that it could not be compared.
-    const same_version = order == .eq and parseVersion(version) != null and parseVersion(rel.tag) != null;
+    const same_version = order == .eq and parseVersion(version) != null and tag_is_version;
     switch (order) {
         .eq => if (current or same_version)
             say(io, "{s} {s} is current (latest release: {s})", .{ tool_name, version, tag })

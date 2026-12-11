@@ -28,10 +28,28 @@ DEFAULT_FRAMES = 5000
 _failure_lock = threading.Lock()
 
 
+def _word_frames(count: int) -> tuple[bytes, ...]:
+    # Every frame is the same bytes on every request, so shelled once here the
+    # per-request loop below writes them instead of rebuilding each frame's
+    # JSON and chunk header 5000 times over (once per request, not once per frame).
+    shelled = []
+    for i in range(count):
+        payload = (
+            b"data: "
+            + json.dumps({"choices": [{"delta": {"content": f"word{i} "}}]}).encode()
+            + b"\n\n"
+        )
+        shelled.append(b"%x\r\n" % len(payload) + payload + b"\r\n")
+    return tuple(shelled)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     frames = DEFAULT_FRAMES
     failures_left = 0
+    # because: the frames every request answers are pure functions of their index,
+    # so the shelled bytes are built once per count rather than per request
+    _frames_cache: tuple[int, tuple[bytes, ...]] = (-1, ())
 
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers.get("content-length", "0")))
@@ -58,8 +76,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("content-type", "text/event-stream")
         self.send_header("transfer-encoding", "chunked")
         self.end_headers()
-        for i in range(self.frames):
-            self.chunk({"choices": [{"delta": {"content": f"word{i} "}}]})
+        if Handler._frames_cache[0] != self.frames:
+            Handler._frames_cache = (self.frames, _word_frames(self.frames))
+        for frame in Handler._frames_cache[1]:
+            self.wfile.write(frame)
         self.chunk(
             {
                 "choices": [{"delta": {}, "finish_reason": "stop"}],

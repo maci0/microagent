@@ -5,11 +5,11 @@ import sys
 
 def count(text, unique=False):
     words = text.split()
-    return len(words)
+    return len(set(words)) if unique else len(words)
 
 def main(argv):
     text = sys.stdin.read()
-    print(count(text))
+    print(count(text, "--unique" in argv))
 
 if __name__ == "__main__":
     main(sys.argv[1:])
