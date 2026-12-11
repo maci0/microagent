@@ -1386,9 +1386,16 @@ fn unescape(arena: std.mem.Allocator, body: []const u8) ?[]const u8 {
 /// file. A value with no closing bracket, or one past the cap, is null and the
 /// key is named.
 fn completedValue(arena: std.mem.Allocator, lines: *Lines, first: []const u8) ?[]const u8 {
-    if (bracketBalance(stripComment(first)) <= 0) return first;
+    const first_step = bracketStep(0, 0, stripComment(first));
+    if (first_step.depth <= 0) return first;
     var joined: std.ArrayList(u8) = .empty;
     joined.appendSlice(arena, first) catch return null;
+    // State after the first line, for the incremental scan in the loop below.
+    // A comment on the first line already cut its tail in `stripComment`, so
+    // resuming from the stripped state needs no comment fallback there.
+    var balance = first_step.depth;
+    var quote = first_step.quote;
+    var line_start = joined.items.len;
     while (true) {
         const next = std.mem.trim(u8, lines.peek() orelse return null, " \t\r");
         if (next.len != 0 and next[0] == '[') return null;
@@ -1396,16 +1403,35 @@ fn completedValue(arena: std.mem.Allocator, lines: *Lines, first: []const u8) ?[
         joined.append(arena, '\n') catch return null;
         joined.appendSlice(arena, next) catch return null;
         if (joined.items.len > max_value_bytes) return null;
-        const whole = stripComments(arena, joined.items) orelse return null;
-        if (bracketBalance(whole) <= 0) return joined.items;
+        // Balance the new line only, continuing where the joined value left
+        // off: rescanning the whole joined value per line made a value over
+        // N lines cost O(N^2) on its way to the 64K cap.
+        // `#` outside quotes ends this line for the balance scan (the rest
+        // is comment text), which is exactly where the scan resumes on the
+        // next line: no whole-value rescan on either path.
+        const step = bracketStep(balance, quote, joined.items[line_start..]);
+        balance = step.depth;
+        quote = step.quote;
+        line_start = joined.items.len;
+        if (balance <= 0) return joined.items;
     }
 }
 
 /// How far the brackets of a value open, counted outside quotes so a bracket in
 /// a string is text. Zero is a value that closes on the line it started on.
 fn bracketBalance(text: []const u8) i32 {
-    var depth: i32 = 0;
-    var quote: u8 = 0;
+    return bracketStep(0, 0, text).depth;
+}
+
+const BracketStep = struct { depth: i32, quote: u8 };
+
+/// One line of the incremental balance `completedValue` carries across the
+/// lines of a multi-line value: the depth and open quote a previous line
+/// left, continued over `text`. A `#` outside quotes ends the scan of the
+/// line, because the rest of it is a comment the balance does not read.
+fn bracketStep(depth_in: i32, quote_in: u8, text: []const u8) BracketStep {
+    var depth = depth_in;
+    var quote = quote_in;
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
         const c = text[i];
@@ -1417,10 +1443,11 @@ fn bracketBalance(text: []const u8) i32 {
             '"', '\'' => quote = c,
             '[', '{' => depth += 1,
             ']', '}' => depth -= 1,
+            '#' => return .{ .depth = depth, .quote = quote },
             else => {},
         }
     }
-    return depth;
+    return .{ .depth = depth, .quote = quote };
 }
 
 /// An array of strings, or null when the text is not one. A bare `[]` is an

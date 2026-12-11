@@ -130,38 +130,51 @@ def lock(handle):
         signal.signal(signal.SIGALRM, previous)
 
 
-existing = []
-with open(path, "a+", encoding="utf-8") as handle:
+with open(path, "a+b") as handle:
     # The one descriptor is opened for append and read back from the start, so
     # the check and the append below are one step no other copy can interleave
     # with: a caller that opened for reading and then for appending would have
-    # to take the lock twice, and the row could land between them.
+    # to take the lock twice, and the row could land between them. Binary, so
+    # line offsets are byte counts and the file is scanned one line at a time:
+    # the results files are append-only and never shrink, so reading one whole
+    # per recorded row made every row cost the bytes of all rows before it.
     lock(handle)
-    handle.seek(0)
-    content = handle.read()
+    size = os.fstat(handle.fileno()).st_size
     # A crashed append left no newline after the last row it wrote, so the tail
     # is repaired before this call compares or writes anything: see the comment
     # above about what an append onto that fragment would cost. A tail that is a
     # whole row is the one a run recorded before it died, and terminating it is
     # what lets the comparison below find that row instead of writing a second.
-    if content and not content.endswith("\n"):
-        cut = content.rfind("\n") + 1
-        tail = content[cut:]
-        try:
-            whole = json.loads(tail)
-        except json.JSONDecodeError:
-            whole = None
-        if isinstance(whole, dict):
-            handle.write("\n")
-            content += "\n"
-        else:
-            # The offset is a byte count, which is what `ftruncate` takes, and
-            # the text layer above counted characters.
-            os.ftruncate(handle.fileno(), len(content[:cut].encode("utf-8")))
-            content = content[:cut]
-    for line in content.splitlines():
-        if not line.strip():
+    # Only the tail is read here: scan back from the end for its newline
+    # instead of holding the file to find one line.
+    if size:
+        handle.seek(size - 1)
+        if handle.read(1) != bytes([10]):
+            cut = 0
+            pos = size
+            while pos > 0:
+                start = max(0, pos - 8192)
+                handle.seek(start)
+                at = handle.read(pos - start).rfind(bytes([10]))
+                if at != -1:
+                    cut = start + at + 1
+                    break
+                pos = start
+            handle.seek(cut)
+            try:
+                whole = json.loads(handle.read())
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                whole = None
+            if isinstance(whole, dict):
+                handle.seek(0, os.SEEK_END)
+                handle.write(bytes([10]))
+            else:
+                os.ftruncate(handle.fileno(), cut)
+    handle.seek(0)
+    for raw_line in handle:
+        if not raw_line.strip():
             continue
+        line = raw_line.decode("utf-8", errors="replace")
         # A line from another run cannot be this run row, so most lines of a
         # long results file are never this row. The gate reads the run off
         # the raw text before any parse: a line carrying neither spelling
@@ -188,14 +201,16 @@ with open(path, "a+", encoding="utf-8") as handle:
             row_ = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(row_, dict):
-            existing.append(row_)
-    if any(
-        other.get("run") == run and tuple(other.get(name) for name in fields) == key
-        for other in existing
-    ):
-        sys.exit(0)
-    handle.write(row_text + "\n")
+        # Compared as found rather than collected: a matching row ends the
+        # scan, and rows after it cost nothing, where collecting first read
+        # the whole file however early the row of this run sat in it.
+        if (
+            isinstance(row_, dict)
+            and row_.get("run") == run
+            and tuple(row_.get(name) for name in fields) == key
+        ):
+            sys.exit(0)
+    handle.write((row_text + chr(10)).encode("utf-8"))
     handle.flush()
 ' "$@"
 }
