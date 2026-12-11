@@ -299,7 +299,17 @@ def substitute_expressions(value: str) -> str:
         # only change at a newline, which is among the specials, so quote
         # state carries across the jump unchanged and no heredoc body is
         # entered by crossing one.
-        index, in_single, in_double = _run_step(value, index, value_len, in_single=in_single, in_double=in_double)
+        # `_run_step`'s decision spelled here, so a step does not pay that
+        # call on top of `_ordinary_run_end`'s: a special at `index` steps
+        # through `_step_tail` exactly as `_run_step` did, and a run lands
+        # where `_ordinary_run_end` stopped, quote state carried unchanged.
+        plain_end = _ordinary_run_end(value, index, value_len)
+        stepped = (
+            _step_tail(value, index, value_len, in_single=in_single, in_double=in_double)
+            if plain_end == index
+            else (plain_end, in_single, in_double, False)
+        )
+        index, in_single, in_double = stepped[0], stepped[1], stepped[2]
     if start < value_len:
         out.append(value[start:])
     return "".join(out)
