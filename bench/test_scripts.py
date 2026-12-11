@@ -70,8 +70,44 @@ def check_row_counts() -> None:
             expect(row[field] is None, (name, args, row))
 
 
+def check_gauntlet_elapsed_rounding() -> None:
+    """`bench/gauntlet.sh` rounds nanoseconds to whole seconds once.
+
+    The elapsed line added half a second and then formatted with `%.0f`,
+    which rounds a second time: 17.4 s recorded 18 and 0.4 s recorded 1, so
+    every sub-second review was billed a whole second it did not take. The
+    conversion is read out of the script itself and run over synthetic
+    readings, so a spelling that rounds twice -- or that loses a backwards
+    clock as a plausible 0 -- fails here rather than in the results file.
+    """
+    source = (ROOT / "bench/gauntlet.sh").read_text(encoding="utf-8")
+    needle = 'elapsed=$(echo "$end $start" | awk \''
+    expect(needle in source, "the elapsed conversion this check runs is not in gauntlet.sh")
+    program = source.split(needle, 1)[1].split("')", 1)[0]
+    expect("500000000" not in program, "gauntlet.sh adds a half-second before rounding to whole seconds")
+    cases = (
+        ("400000000 0", "0"),
+        ("1400000000 0", "1"),
+        ("17400000000 0", "17"),
+        ("0 400000000", "-"),
+        ("0 0", "0"),
+    )
+    for readings, want in cases:
+        # because: this repository's own elapsed conversion, over synthetic clock readings
+        result = subprocess.run(  # noqa: S603
+            [shutil.which("awk") or "awk", program],
+            input=readings + "\n",
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        expect(result.returncode == 0 and result.stdout == want, (readings, want, result))
+
+
 def check() -> None:
     check_row_counts()
+    check_gauntlet_elapsed_rounding()
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         commands = directory / "bin"

@@ -143,8 +143,14 @@ for agent in $agents; do
 	# required to be as wide as `long`, so a 32-bit shell wraps a nanosecond
 	# reading of a long-uptime host and records a nonsense elapsed time; awk's
 	# double carries the value and the two scripts cannot disagree about how a
-	# duration is turned into seconds.
-	elapsed=$(echo "$end $start" | awk '{printf "%.0f", ($1-$2+500000000)/1000000000}')
+	# duration is turned into seconds. No half-second is added before the
+	# conversion: `%.0f` already rounds the seconds value to whole seconds,
+	# so adding 0.5 s first rounded twice -- a 17.4 s review recorded 18 and
+	# a 0.4 s review recorded 1. A backwards reading (end before start) is
+	# no duration either: `review_row.py` reads a negative whole-second
+	# value as absent, so it is recorded that way at the source rather than
+	# as a negative `wall_s` beside real durations.
+	elapsed=$(echo "$end $start" | awk '{ d = $1 - $2; printf "%s", d < 0 ? "-" : sprintf("%.0f", d / 1000000000) }')
 
 	passed=$(awk '/^  Passed:/ { v = $2 } END { print v }' "$dir/.gauntlet.log")
 	failed=$(awk '/^  Failed:/ { v = $2 } END { print v }' "$dir/.gauntlet.log")
