@@ -361,8 +361,24 @@ print(ms, end="")
 		failed=1
 		;;
 	*)
-		peak_digits=$peak
-		while [ "${peak_digits#0}" != "$peak_digits" ] && [ -n "${peak_digits#0}" ]; do peak_digits=${peak_digits#0}; done
+		# Length first, zeros aside, as counts.counted does: more than
+		# sixteen digits after any strip is already refused below, and
+		# the strip itself is one awk pass over the digits already in
+		# hand rather than the one-zero-at-a-time loop above, whose
+		# prefix copy copied the whole remaining spelling per zero --
+		# quadratic on a padded total, and the digits are a transcript's.
+		# At most sixteen digits the loop is at most fifteen copies of
+		# at most sixteen bytes, with no fork beside the probe.
+		case ${#peak} in
+		0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 | 16)
+			peak_digits=$peak
+			while [ "${peak_digits#0}" != "$peak_digits" ] && [ -n "${peak_digits#0}" ]; do peak_digits=${peak_digits#0}; done
+			;;
+		*)
+			# because: the long spelling is one awk pass over the digits already in hand, not a cat of it into a second scan
+			peak_digits=$(printf %s "$peak" | awk '{ sub(/^0+/, ""); print ($0 == "" ? "0" : $0) }')
+			;;
+		esac
 		case ${#peak_digits} in
 		16)
 			if [ "$peak_digits" -gt 9007199254740991 ]; then
