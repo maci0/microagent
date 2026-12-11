@@ -10,6 +10,17 @@ than a row the reader believes.
 A field the run did not measure is JSON null rather than a 0 a reader would
 charge a harness for. The `lines` column is text rather than a number, because
 git's numstat answer is `+12/-3 (1 binary)`.
+
+A spelling that is neither a measurement nor one of the two absent spellings
+(`null`, `-`) -- `abc`, `+5`, `1e3`, an empty field, a count or duration past
+`2**53 - 1` -- names no measurement either, and it is also not the absent field
+the two spellings above name: written as absent beside measured rows it would
+be dropped from every total without a reader seeing why, so this script names
+it on stderr as deciding nothing while writing the field as absent, rather
+than refusing a row whose other fields were measured. A row with no run id or
+no agent names no measurement at all -- it would land in the file beside
+measured rows and a reader grouping by run or agent would silently drop it
+from every total -- so it is refused whole, as `review_row.py` refuses one.
 """
 
 from __future__ import annotations
@@ -92,16 +103,63 @@ def seconds(value: str) -> float | None:
     return 0.0 if parsed == 0 else parsed
 
 
+def held_duration(value: str) -> float | None:
+    """`seconds`, naming a spelling that is neither a duration nor absent.
+
+    `null` and `-` name a field nobody measured, and a duration `seconds`
+    reads names the time it holds. Any other spelling (`abc`, `1e3`, `+5`, an
+    empty field, a duration past `2**53 - 1`) is a caller that moved spellings
+    upstream: `seconds` alone reads it as absent, which lands this row beside
+    measured rows with the field silently dropped from every total. Named on
+    stderr as deciding nothing, while still written absent: the row's other
+    fields were measured, and refusing the whole row for one field would cost
+    those beside a verdict nobody can classify.
+    """
+    if value in ("null", "-"):
+        return None
+    held = seconds(value)
+    if held is not None:
+        return held
+    print(
+        f"row.py: wall_s {value!r} is not a duration, -, or null, so it decides nothing and is written as absent",
+        file=sys.stderr,
+    )
+    return None
+
+
+def held_count(field: str, value: str) -> int | None:
+    """`counted`, naming a spelling that is neither a count nor absent."""
+    if value in ("null", "-"):
+        return None
+    held = counted(value)
+    if held is not None:
+        return held
+    print(
+        f"row.py: {field} {value!r} is not a count, -, or null, so it decides nothing and is written as absent",
+        file=sys.stderr,
+    )
+    return None
+
+
 def main() -> None:
     if len(sys.argv) != 8:
         sys.exit("usage: row.py <run-id> <agent> <task> <wall-s> <tokens> <lines> <result>")
     run_id, agent, task, wall, tokens, lines, result = sys.argv[1:]
+    # A row with no run id or no agent names no measurement: it would land in
+    # the file beside measured rows and a reader grouping by run or agent
+    # would silently drop it from every total, the same drop an unrecognized
+    # `result` spelling would cause in a reader grouping by it. The caller
+    # passes a real id (`run_id` is stamped before any agent runs) and an
+    # agent name from its own list, so an absent or blank one is a caller bug,
+    # not an absent count.
+    if not run_id.strip() or not agent.strip():
+        sys.exit("row.py: run id and agent must both be named")
     row = {
         "run": run_id,
         "agent": agent,
         "task": task,
-        "wall_s": seconds(wall),
-        "tokens": counted(tokens),
+        "wall_s": held_duration(wall),
+        "tokens": held_count("tokens", tokens),
         "lines": lines,
         "result": result,
     }

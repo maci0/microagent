@@ -413,9 +413,16 @@ sample_median() {
 	fi
 }
 
-# Median of $runs samples of one binary. The median, not the mean, because the
+# Median of the warm samples of one binary. The median, not the mean, because the
 # first run pays for the page faults on a binary that was just written and the
-# rest do not. An even count takes the mean of the two middle samples, since one
+# rest do not -- and with at least three samples the first is dropped from the
+# median as well as from the spread below, so the judged figure and its noise
+# floor cover the same warm samples: a median taken over the first sample
+# while the spread excluded it could pass a row whose cold sample moved the
+# verdict past the band the warm spread never saw. With `RUNS=1` or `RUNS=2`
+# there is no warm-only median a caller asked for that still has a repeat to
+# judge, so all samples are kept and the row is judged as asked. An even count
+# takes the mean of the two middle samples, since one
 # of them alone is not the median: `RUNS=4` on samples 100 200 300 400 answered
 # 200, a whole sample below the middle, and that sample lands in
 # `instr_per_unit` and in the band check below. The mean is floored rather than
@@ -472,6 +479,7 @@ measure() {
 	cycles_ok=1
 	: >"$samples"
 	: >"$cycle_samples"
+	: >"$work/warm-samples"
 	while [ "$i" -lt "$runs" ]; do
 		if ! perf stat -e instructions,cycles "$bin" </dev/null >"$work/perf.log" 2>&1; then
 			printf 'bench/instructions.sh: perf failed for filter %s\n' "$filter" >&2
@@ -590,8 +598,12 @@ measure() {
 		# one that pays for the page faults on a binary that was just written
 		# (see the median below), so it is the warm samples after it that say
 		# how far the machine moves a number this script treats as a property
-		# of the code. With one sample there is no spread to judge.
+		# of the code, and they are the samples the median below is taken over
+		# when `RUNS` leaves at least two of them (`RUNS` at least 3). With
+		# one sample there is no spread to judge, and with two the caller
+		# asked for both samples to judge.
 		if [ "$i" -gt 0 ]; then
+			printf '%s\n' "$sample" >>"$work/warm-samples"
 			if [ -z "${warm_low:-}" ] || [ "$sample" -lt "$warm_low" ]; then warm_low=$sample; fi
 			if [ -z "${warm_high:-}" ] || [ "$sample" -gt "$warm_high" ]; then warm_high=$sample; fi
 		fi
@@ -604,16 +616,29 @@ measure() {
 		return 3
 	}
 	sort -n -o "$samples" "$samples"
-	# The sample count is already known without a `wc` spawn: the loop appends
-	# exactly one line per run, warm samples included, so the line count is
-	# the run count whenever the loop completed -- which the non-empty check
-	# below has just refused to skip past.
-	sample_lines=$runs
+	# The judged samples: warm only when dropping the first still leaves a
+	# repeat to judge (`RUNS` at least 3), all samples otherwise. The first
+	# sample is the cold one the spread below already excludes (see the
+	# tracking in the loop), so excluding it here too makes the median and
+	# its noise floor cover the same run. Dropping it by its sorted place
+	# would need to know which sorted line the first sample became, so the
+	# warm samples are kept in a second file in run order -- the loop writes
+	# them there -- and sorted here instead. With one or two samples the
+	# caller asked for every sample they get, so the sorted file is judged.
+	warm_samples="$work/warm-samples"
+	if [ "$runs" -ge 3 ]; then
+		sort -n -o "$warm_samples" "$warm_samples"
+		sample_lines=$((runs - 1))
+		sorted_samples=$warm_samples
+	else
+		sample_lines=$runs
+		sorted_samples=$samples
+	fi
 	# The median, and the spread of the warm samples beside it. The median is
-	# the row's number; the spread is the noise floor of the machine that took
-	# it, which the caller compares against the band the row is judged in. A
-	# run whose samples move by as much as the band has no verdict to give,
-	# whatever its median says.
+	# the judged samples' number; the spread is the noise floor of the machine
+	# that took it, which the caller compares against the band the row is
+	# judged in. A run whose samples move by as much as the band has no verdict
+	# to give, whatever its median says.
 	# The median is spelled out in shell integers and the even case taken
 	# as a + (b - a) / 2, not in an awk double: a double cannot spell every
 	# integer past 2^53, so two samples there lose their middle --
@@ -621,7 +646,7 @@ measure() {
 	# 9007199254740992, where the mean is 9007199254740993. The shell form
 	# keeps every digit either sample spelling holds, and (b - a) cannot
 	# grow past either sample, so no sum has to be spelled either.
-	median=$(sample_median "$samples" "$sample_lines") || return 3
+	median=$(sample_median "$sorted_samples" "$sample_lines") || return 3
 	cycle_median=-
 	cycle_lines=$sample_lines
 	if [ "$cycles_ok" -eq 1 ] && [ -s "$cycle_samples" ] && [ "$cycle_lines" -eq "$runs" ]; then
