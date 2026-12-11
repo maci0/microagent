@@ -119,7 +119,6 @@ done < "$tmp/copies"
 if shellcheck $SHELLCHECK_OPTS $dialect -f gcc $copies > "$tmp/report" 2> "$tmp/report.err"; then status=0; else status=$?; fi
 [ "$status" -le 1 ] || { cat "$tmp/report.err" >&2; echo "lint-shell-stale: shellcheck exited $status over the stripped copies, so which checks fire was never asked" >&2; exit 1; }
 [ ! -s "$tmp/report.err" ] || { cat "$tmp/report.err" >&2; echo "lint-shell-stale: shellcheck wrote to stderr over the stripped copies, so which checks fire was never cleanly asked" >&2; exit 1; }
-: > "$tmp/raised"
 grep -o 'SC[0-9][0-9]*' "$tmp/report" | sort -u > "$tmp/raised" || true
 
 # One awk pass over every file, with the raised set loaded once: the loop

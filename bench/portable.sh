@@ -59,8 +59,12 @@ stop_child() {
 	kill -"$1" "$child_pid" 2>/dev/null || true
 	grace=30
 	[ "$1" != INT ] || grace=3
+	# Poll at 50 ms, as `run_bounded` below already does for its re-join: a
+	# `sleep 1` step held every signalled stop open for up to a second past
+	# the child's exit (3 s grace read as 3-4 s, 30 s as 30-31 s), and a
+	# bench interrupted by TERM paid that overshoot on the way out.
 	n=0
-	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt "$grace" ]; do sleep 1; n=$((n + 1)); done
+	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt $((grace * 20)) ]; do sleep 0.05; n=$((n + 1)); done
 	kill -KILL "$child_pid" 2>/dev/null || true
 	wait "$child_pid" 2>/dev/null || true
 	child_pid=
