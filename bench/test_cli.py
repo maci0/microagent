@@ -20,7 +20,7 @@ import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from socketserver import BaseRequestHandler, ThreadingTCPServer
-from threading import Thread
+from threading import RLock, Thread
 from types import ModuleType
 from typing import IO, Any, ClassVar
 from unittest.mock import patch
@@ -35,6 +35,11 @@ class Provider(BaseHTTPRequestHandler):
     response whatever the one before it left behind.
     """
 
+    # Serializes recording a request and reading `len(seen)` back as the count
+    # that decides the answer: ThreadingHTTPServer runs each request on its own
+    # thread, so append and the count read must be one atomic step or two
+    # concurrent requests both take the same count and both get the same refusal.
+    lock: ClassVar[RLock] = RLock()
     seen: ClassVar[list[dict[str, Any]]] = []
     # The raw body of each POST, byte for byte and in arrival order. `seen`
     # answers what a run asked; this answers whether two runs asked with the
@@ -94,13 +99,15 @@ class Provider(BaseHTTPRequestHandler):
         cls.rate_limited = 0
         cls.retry_after = "3"
         cls.server_errors = 0
-        cls.get_headers = []
+        with cls.lock:
+            cls.get_headers = []
         cls.models_body = None
 
     def do_GET(self) -> None:
         expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
-        Provider.paths.append(self.path)
-        Provider.get_headers.append({k.lower(): v for k, v in self.headers.items()})
+        with Provider.lock:
+            Provider.paths.append(self.path)
+            Provider.get_headers.append({k.lower(): v for k, v in self.headers.items()})
         body = Provider.models_body
         if body is None or not self.path.endswith("/models"):
             self.send_response(404)
@@ -114,19 +121,21 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     @staticmethod
-    def refusal_status() -> int:
-        """The status refusing the request just recorded, or 0 to answer it:
-        400 to the cache marker `refuse_cache` names, 429 for each of the
-        first `rate_limited` requests, then 503 for the next `server_errors`.
-        Its own method because `do_POST` is at the lint limit.
+    def refusal_status(body: dict[str, Any], count: int) -> int:
+        """The status refusing the request `body` recorded as request `count`,
+        or 0 to answer it: 400 to the cache marker `refuse_cache` names, 429
+        for each of the first `rate_limited` requests, then 503 for the next
+        `server_errors`. Its own method because `do_POST` is at the lint limit.
+        `body` and `count` are this request's, taken under the lock at record
+        time, so a handler thread arriving later cannot change which request
+        this decision was about.
         """
-        body = Provider.seen[-1]
         refused = {"": False, "top": "cache_control" in body, "any": "cache_control" in json.dumps(body)}
-        if refused[Provider.refuse_cache] or len(Provider.seen) <= Provider.context_rejections:
+        if refused[Provider.refuse_cache] or count <= Provider.context_rejections:
             return 400
-        if len(Provider.seen) <= Provider.rate_limited:
+        if count <= Provider.rate_limited:
             return 429
-        if len(Provider.seen) <= Provider.rate_limited + Provider.server_errors:
+        if count <= Provider.rate_limited + Provider.server_errors:
             return 503
         return 0
 
@@ -174,30 +183,51 @@ class Provider(BaseHTTPRequestHandler):
         call = {"index": 0, "id": "call", "function": {"name": "bash", "arguments": Provider.tool_call_args}}
         return {"delta": {"content": "working", "tool_calls": [call]}, "finish_reason": "tool_calls"}
 
+    def record(self, raw: bytes) -> tuple[dict[str, Any], int]:
+        """Record one request body and return it with its 1-based count.
+
+        The append and the count are one step under the lock, so the count a
+        refusal or a drop decision is taken on is this request's own: without
+        it two handler threads interleave append/count and both decide as
+        request 1. Subclasses with their own drop counting claim their number
+        the same way, by recording first and responding second.
+        """
+        parsed = json.loads(raw)
+        with Provider.lock:
+            Provider.paths.append(self.path)
+            Provider.post_headers.append({k.lower(): v for k, v in self.headers.items()})
+            Provider.bodies.append(raw)
+            Provider.seen.append(parsed)
+            return parsed, len(Provider.seen)
+
     def do_POST(self) -> None:
         expect(len(self.headers.get_all("user-agent", [])) == 1, self.headers)
-        Provider.paths.append(self.path)
-        Provider.post_headers.append({k.lower(): v for k, v in self.headers.items()})
         raw = self.rfile.read(int(self.headers["content-length"]))
-        Provider.bodies.append(raw)
-        Provider.seen.append(json.loads(raw))
+        parsed, count = self.record(raw)
         if Provider.response_bytes:
             self.bulk_response()
             return
-        status = self.refusal_status()
+        status = Provider.refusal_status(parsed, count)
         if status:
             self.send_response(status)
             if status == 429 and Provider.retry_after:
                 self.send_header("retry-after", Provider.retry_after)
             body = (
                 b'{"error":{"code":"context_length_exceeded"}}'
-                if status == 400 and len(Provider.seen) <= Provider.context_rejections
+                if status == 400 and count <= Provider.context_rejections
                 else b""
             )
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
             return
+        self.stream_answer(parsed)
+
+    def stream_answer(self, parsed: dict[str, Any]) -> None:
+        """Stream the ordinary answer to a recorded request. Split from
+        `do_POST` so `respond_recorded` can answer a counted request without
+        recording it a second time.
+        """
         if Provider.hang:
             if Provider.hang_body:
                 self.send_response(200)
@@ -209,15 +239,18 @@ class Provider(BaseHTTPRequestHandler):
         choice = (
             self.tool_call_frame()
             if Provider.tool_call_args
-            and (Provider.reasoning_content is None or Provider.seen[-1]["messages"][-1]["role"] != "tool")
+            and (Provider.reasoning_content is None or parsed["messages"][-1]["role"] != "tool")
             else ({"delta": {"content": "" if Provider.empty else "answer"}, "finish_reason": "stop"})
         )
         frame = {
             "choices": [choice],
             "usage": {"prompt_tokens": 10, "completion_tokens": 1, "total_tokens": 11},
         }
-        if Provider.bad_call:
-            Provider.bad_call = False
+        with Provider.lock:
+            bad_call = Provider.bad_call
+            if bad_call:
+                Provider.bad_call = False
+        if bad_call:
             frame["choices"] = [
                 {
                     "delta": {
@@ -256,6 +289,24 @@ class Provider(BaseHTTPRequestHandler):
         self.send_header("content-length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def respond_recorded(self, count: int) -> None:
+        """Answer a request `record` already logged, without logging it again.
+
+        `count` is the number `record` returned for it, so the refusal this
+        request gets is decided on its own body and number even if another
+        handler thread has recorded since. Only the refusal half of `do_POST`
+        runs here; the streamed answer is `stream_answer`'s.
+        """
+        status = Provider.refusal_status(Provider.seen[count - 1], count)
+        if status:
+            self.send_response(status)
+            if status == 429 and Provider.retry_after:
+                self.send_header("retry-after", Provider.retry_after)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        self.stream_answer(Provider.seen[count - 1])
 
     # because: BaseHTTPRequestHandler declares this parameter name
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
@@ -306,11 +357,14 @@ def without_measurements(text: str) -> str:
 def invoke(
     binary: Path, root: Path, url: str, args: list[str], prompts: str, **extra_env: str
 ) -> subprocess.CompletedProcess[str]:
-    Provider.seen.clear()
-    Provider.bodies.clear()
-    Provider.paths.clear()
-    Provider.post_headers.clear()
-    Provider.get_headers.clear()
+    # Clear under the lock: a handler thread from the previous server must
+    # not append into the fresh lists after the clear missed it.
+    with Provider.lock:
+        Provider.seen.clear()
+        Provider.bodies.clear()
+        Provider.paths.clear()
+        Provider.post_headers.clear()
+        Provider.get_headers.clear()
     # A wholly synthetic environment keeps user credentials and settings out.
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -655,11 +709,14 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
         stream_failure_at = 0
 
         def do_POST(self) -> None:
-            count = len(Provider.seen) + 1
+            # Record first, then decide on this request's own count: the count
+            # and the append are one locked step in `record`, so two handler
+            # threads cannot both decide as request 1. A dropped request was
+            # still recorded, exactly as the count measured it before.
+            _, count = self.record(self.rfile.read(int(self.headers["content-length"])))
             if count > self.drops and count != self.stream_failure_at:
-                super().do_POST()
+                self.respond_recorded(count)
                 return
-            Provider.seen.append(json.loads(self.rfile.read(int(self.headers["content-length"]))))
             if count == self.stream_failure_at:
                 body = b'data: {"error":{"message":"provider unavailable"}}\n\n'
                 self.send_response(200)
@@ -722,13 +779,18 @@ def check_request_write_retry(binary: Path, root: Path) -> None:
         dropped = False
 
         def do_POST(self) -> None:
-            if type(self).dropped:
+            # Claim the one drop under the lock: two handler threads must not
+            # both see `dropped` false and both reset their uploads.
+            with Provider.lock:
+                drop = not type(self).dropped
+                if drop:
+                    type(self).dropped = True
+            if not drop:
                 super().do_POST()
                 return
             self.rfile.read(4096)
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             self.close_connection = True
-            type(self).dropped = True
 
     Provider.reset()
     path = root / "write-retry.toml"

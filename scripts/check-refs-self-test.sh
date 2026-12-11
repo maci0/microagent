@@ -34,6 +34,18 @@ gate="$repo/scripts/check-refs.sh"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
+# This self-test writes fixtures into the real tree and resolves citations
+# against it, and a concurrent `make check-refs` (or a second self-test) on
+# the same tree interleaves fixture writes with the gate's read: serialize
+# whole runs with an advisory lock beside the tree, failing closed if flock
+# is unavailable rather than running unlocked on shared files.
+lock_file="$repo/.check-refs-self-test.lock"
+exec 9>"$lock_file"
+if ! flock 9; then
+    echo "check-refs-self-test: could not lock $lock_file" >&2
+    exit 1
+fi
+
 fail() { echo "check-refs-self-test: $1" >&2; exit 1; }
 # The status and the words are kept apart, and the cases below read both. The
 # message alone cannot tell a gate that reports a finding from a gate that

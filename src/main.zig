@@ -12716,6 +12716,13 @@ const AcpMailbox = struct {
     /// before the frame after the prompt's, so a slice into it would dangle
     /// by the time a later cancel compared against it.
     prompt_pending_id: ?[]u8 = null,
+    /// Set by `acpRun` once it has stopped touching the mailbox and is about
+    /// to detach the reader. The reader checks it only as it exits: a
+    /// detached reader that outlives `acpRun` (blocked on stdin) frees the
+    /// heap mailbox itself then, instead of leaving the storage to be
+    /// reused under a live thread. The joined path never sets it and is
+    /// freed by `runAcp` after `join`.
+    owner_gone: std.atomic.Value(bool) = .init(false),
 
     fn push(self: *AcpMailbox, frame: []u8) !void {
         self.mutex.lockUncancelable(self.io);
@@ -12857,6 +12864,12 @@ const AcpMailbox = struct {
                 if (std.mem.eql(u8, id, session_id)) flag.store(true, .release);
             } else flag.store(true, .release);
         }
+    }
+
+    fn releaseIfDetached(self: *AcpMailbox) void {
+        if (!self.owner_gone.load(.acquire)) return;
+        self.deinit();
+        self.gpa.destroy(self);
     }
 
     fn deinit(self: *AcpMailbox) void {
@@ -13047,6 +13060,17 @@ test "the ACP mailbox byte band admits every frame once, in order, across two th
 }
 
 fn acpReaderThread(mailbox: *AcpMailbox) void {
+    // The mailbox is heap-owned (see `runAcp`): on the detached path nobody
+    // joins this thread, so it frees the mailbox itself when its read
+    // returns, instead of leaving storage a returned frame has reused under
+    // a live thread. `owner_gone` is set by `runAcp` before detaching, and
+    // only this thread's own exit reaches `releaseIfDetached` check it; a
+    // joined reader never has it set and is freed by `runAcp` after `join`.
+    defer mailbox.releaseIfDetached();
+    acpReaderThreadInner(mailbox);
+}
+
+fn acpReaderThreadInner(mailbox: *AcpMailbox) void {
     var input_storage: [64 * 1024]u8 = undefined;
     var input = std.Io.File.stdin().readerStreaming(mailbox.io, &input_storage);
     var pending: std.ArrayList(u8) = .empty;
@@ -13178,27 +13202,37 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
         conn.completed.deinit(gpa);
     }
 
-    var mailbox: AcpMailbox = .{ .io = io, .gpa = gpa };
-    conn.mailbox = &mailbox;
-    const reader = std.Thread.spawn(.{}, acpReaderThread, .{&mailbox}) catch {
+    // The reader thread owns the mailbox for its whole life and may still be
+    // blocked on stdin when this function returns (a cancelled wait, an
+    // error). Stack storage would end under it, so the mailbox is heap-owned:
+    // a finished reader is joined and freed here, an unfinished one is
+    // detached and frees itself when the read finally returns, and no frame
+    // is ever pushed into storage this frame has handed back.
+    const mailbox = gpa.create(AcpMailbox) catch {
+        net.note(io, arena, "microagent: acp: could not start the stdin reader\n", .{});
+        if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not start the ACP stdin reader", "");
+        return 1;
+    };
+    mailbox.* = .{ .io = io, .gpa = gpa };
+    conn.mailbox = mailbox;
+    const reader = std.Thread.spawn(.{}, acpReaderThread, .{mailbox}) catch {
         net.note(io, arena, "microagent: acp: could not start the stdin reader\n", .{});
         if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not start the ACP stdin reader", "");
         mailbox.deinit();
+        gpa.destroy(mailbox);
         return 1;
     };
-    // The reader frees its buffers after `finish`, so a reader that has
-    // returned is joined and then `mailbox` is handed back, which checks for
-    // leaks under it. A reader still blocked on stdin (a cancelled wait, an
-    // error) is left to process exit, and its mailbox with it: it owns the
-    // frame list and may `push` into it after this function returns, so
-    // freeing the list here would hand a live thread memory the allocator has
-    // already taken back. Nothing of it is lost but the frames it queued, and
-    // the process is on its way out either way.
     var reader_finished = false;
     defer if (reader_finished) {
         reader.join();
         mailbox.deinit();
-    } else reader.detach();
+        gpa.destroy(mailbox);
+    } else {
+        // Ownership passes to the reader: it frees the heap mailbox when
+        // its blocked read returns (see `acpReaderThread`).
+        mailbox.owner_gone.store(true, .release);
+        reader.detach();
+    };
     var initialized = false;
     // Completed prompt responses, oldest first, for redelivered frames.
     // Freed with the loop's other per-connection state at return.
@@ -13216,6 +13250,11 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     while (true) {
         const frame = mailbox.pop() orelse {
             reader_finished = mailbox.done.load(.acquire);
+            // A reader left blocked owns the heap mailbox and frees it when
+            // its read returns; stop naming it so no later frame can reach a
+            // mailbox this loop has handed back. The reader never reads
+            // `conn`, so clearing the pointer needs no lock.
+            if (!reader_finished) conn.mailbox = null;
             return 0;
         };
         defer gpa.free(frame);

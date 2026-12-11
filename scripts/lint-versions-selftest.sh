@@ -26,6 +26,19 @@
 # reason: one spelling of each, in the one file that has it.
 set -eu
 
+# Serialize against a concurrent run on this tree: every case below rewrites
+# shared files in place and restores them, so two runs interleaved restore
+# each other's backups and can leave a moved pin behind (or pass on a tree
+# the other run moved). The lock file lives beside the tree, not in it, and
+# exits only when this run finishes; a missing flock fails closed, never
+# silently unlocked.
+lock_file=".lint-versions-selftest.lock"
+exec 9>"$lock_file"
+if ! flock 9; then
+    echo "lint-versions-selftest.sh: could not lock $lock_file" >&2
+    exit 1
+fi
+
 : "${1:?usage: lint-versions-selftest.sh <path to the Harbor requirements.txt>}"
 : "${RUFF_VERSION:?RUFF_VERSION is required}"
 : "${YAMLLINT_VERSION:?YAMLLINT_VERSION is required}"
