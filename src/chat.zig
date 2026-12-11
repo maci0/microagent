@@ -2878,6 +2878,66 @@ test "a quoted value never exceeds its budget" {
     try std.testing.expectEqualStrings("plain", safeText(arena, "plain", 5));
 }
 
+// The budget test above holds the word-stepped `safeText` path only to its
+// length and prefix properties: a word step that runs one lane too far past
+// `limit` would copy a special byte whole yet stay inside `max`, and the
+// property checks would pass it. Held here byte for byte against the scalar
+// twin the lane test spells for `safeTextAll` (the same escaping, cut whole
+// at the budget), over a special at every offset of a multi-word run and
+// every budget, so the word step bounded by `limit` and the budget cut
+// `room` are one decision rather than a length beside the code that sets it.
+test "a budgeted quote matches the scalar escape cut at its budget, word step included" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const specials = [_]u8{ 0x00, 0x1f, 0x7f, '"', '\\', 0x80, 0xff };
+    const spans = [_]usize{ 9, 16, 17, 25 };
+    for (spans) |span| {
+        for (specials) |special| {
+            for (0..span) |at| {
+                var text: [25]u8 = undefined;
+                @memset(&text, 'a');
+                text[at] = special;
+                const input = text[0..span];
+                // The scalar twin: `safeTextAll`'s escaping spelled a byte
+                // at a time, then cut whole at the budget exactly as
+                // `safeText` cuts it -- a control's four-byte escape, a
+                // replacement, or a printable byte that no longer fits
+                // ends the quote rather than a partial escape surviving.
+                var want: std.ArrayList(u8) = .empty;
+                defer want.deinit(std.testing.allocator);
+                for (input) |c| {
+                    if (c >= 0x20 and c < 0x7f) {
+                        try want.append(std.testing.allocator, c);
+                    } else if (c < 0x80) {
+                        try want.appendSlice(std.testing.allocator, &.{ '\\', 'x', hex_digits[c >> 4], hex_digits[c & 0x0f] });
+                    } else {
+                        try want.appendSlice(std.testing.allocator, "\u{fffd}");
+                    }
+                }
+                for (0..want.items.len + 1) |max| {
+                    // Cut only at a whole escape: every append above is one
+                    // unit, so the wanted prefix is the longest whole-unit
+                    // prefix inside `max`, rebuilt from the units themselves.
+                    var cut: usize = 0;
+                    var used: usize = 0;
+                    for (input) |c| {
+                        const unit_len: usize = if (c >= 0x20 and c < 0x7f) 1 else if (c < 0x80) 4 else 3;
+                        if (used + unit_len > max) break;
+                        used += unit_len;
+                        cut += unit_len;
+                    }
+                    const got = safeText(arena, input, max);
+                    std.testing.expectEqualStrings(want.items[0..cut], got) catch |err| {
+                        std.debug.print("safeText span {d} byte {x:0>2} at {d} budget {d}\n", .{ span, special, at, max });
+                        return err;
+                    };
+                }
+            }
+        }
+    }
+}
+
 // Every value a diagnostic quotes back came from outside the process: an
 // `argv` entry, a config key, a config path. `safeText` is what makes those
 // bytes printable, so it is the last thing between a repository's bytes and the
