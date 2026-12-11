@@ -840,13 +840,16 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
         // reader accepts, and the range check below is not a spelling check.
         if (!validDecimalRatio(value)) return false;
         const ratio = std.fmt.parseFloat(f64, value) catch return false;
-        // Normal only: a subnormal ratio (1e-320, 5e-324) passes `> 0`
-        // but the consumer scales it by 10^15 and rounds to zero, so
-        // every window compacted at 0 -- the spelled ratio silently
-        // became no compaction trigger at all. A ratio too small to
-        // name a whole token in any window this reader accepts is
-        // refused here, where the config problem is named, not there.
-        if (!(ratio > 0 and ratio <= 1) or !std.math.isNormal(ratio)) return false;
+        // Normal and at least half of one scaled unit in the consumer:
+        // a subnormal ratio (1e-320, 5e-324) -- or a normal one below
+        // 5e-16 -- passes `> 0` but the consumer scales it by 10^15 and
+        // rounds to zero, so every window compacted at 0 -- the spelled
+        // ratio silently became no compaction trigger at all. A ratio
+        // too small to name a whole token in any window this reader
+        // accepts is refused here, where the config problem is named,
+        // not there. `5e-16` itself rounds half away from zero to one
+        // scaled unit, so it stands.
+        if (!(ratio >= 5e-16 and ratio <= 1) or !std.math.isNormal(ratio)) return false;
         limits.compaction_ratio = ratio;
         return true;
     }
@@ -880,8 +883,9 @@ fn validDecimalRatio(text: []const u8) bool {
         int_digits += 1;
     }
     if (int_digits == 0) return false;
-    // The caller checks the value is in (0, 1], so a bare integer part is 0 or 1.
-    if (int_digits > 1) return false;
+    // No early bound on the integer part's width: `10e-1` is 1 and
+    // `25e-2` is 0.25, and the caller's range check on the parsed value
+    // refuses a mantissa-plus-exponent that lands outside (0, 1].
     if (leading_zero and int_digits != 1) return false;
     var mantissa_nonzero = text[0] != '0';
     if (i < text.len and text[i] == '.') {
@@ -1966,12 +1970,28 @@ test "model limits use quoted model ids and positive integer ceilings" {
         "compaction_ratio = 1e-320",
         "compaction_ratio = 5e-324",
         "compaction_ratio = 1e-400",
+        // Same scaled-to-zero fault at normal magnitudes: below 5e-16 the
+        // consumer's 10^15 scaling rounds to zero, so no window triggers.
+        "compaction_ratio = 1e-16",
+        "compaction_ratio = 4e-16",
         "unknown = 25",
         "max_tokens = 1\n[model_limits.'a']\nmax_tokens = 2",
     };
     for (invalid) |body| {
         const text = try std.mem.concat(arena, u8, &.{ "[model_limits.\"a\"]\n", body });
         try std.testing.expect(parse(arena, text).model_limits_problem != null);
+    }
+    // A multi-digit integer part brought back into range by the exponent
+    // is the ratio it spells: 10e-1 is 1, 25e-2 is 0.25.
+    for ([_]struct { body: []const u8, ratio: f64 }{
+        .{ .body = "compaction_ratio = 10e-1", .ratio = 1.0 },
+        .{ .body = "compaction_ratio = 25e-2", .ratio = 0.25 },
+        .{ .body = "compaction_ratio = 5e-16", .ratio = 5e-16 },
+    }) |case| {
+        const text = try std.mem.concat(arena, u8, &.{ "[model_limits.\"a\"]\n", case.body });
+        const cfg = parse(arena, text);
+        try std.testing.expect(cfg.model_limits_problem == null and cfg.problem == null);
+        try std.testing.expectEqual(@as(?f64, case.ratio), cfg.model_limits[0].compaction_ratio);
     }
     try std.testing.expect(parse(arena, "[[model_limits.\"a\"]]\nmax_tokens = 8").model_limits_problem != null);
     for ([_][]const u8{ "[model_limits.vendor/model]", "[model_limits.a.b]", "[model_limits.]", "[model_limits.a]\nmax_tokens = 1\n[model_limits.\"a\"]" }) |text| {
