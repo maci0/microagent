@@ -227,6 +227,13 @@ with open(path, "a+b") as handle:
     # a finite list of spacings, where a hand-spaced row (several spaces
     # before the colon, say) gated past the comparison and its repeat
     # was appended beside it as a second sample of one measurement.
+    # A spelling of the value outside these forms still reaches the
+    # comparison: the scan below also parses a gated-out line carrying
+    # a unicode or solidus escape, which is the only other spelling a
+    # JSON writer can choose for a value or a key (a hex escape in
+    # either case, an escaped solidus, a key spelled with an escape in
+    # it). Without that fallback such a row gated past the comparison
+    # and its repeat was appended beside it as a second sample.
     # Quotes are chr(34) because no apostrophe may appear in this program
     # (see the lock above).
     run_forms = None
@@ -267,13 +274,29 @@ with open(path, "a+b") as handle:
     for raw_line in handle:
         if not raw_line.strip():
             continue
-        line = raw_line.decode("utf-8", errors="replace")
+        # utf-8-sig: a byte order mark at the head of the file decodes
+        # away rather than staying prefixed to the first row, where it
+        # made that row unparseable below and its repeat was appended
+        # beside it as a second sample of one measurement. A mark
+        # anywhere else is data and is left alone, as sig leaves it.
+        line = raw_line.decode("utf-8-sig", errors="replace")
         # A line from another run cannot be this run row, so most lines of a
         # long results file are never this row and never parsed. The gate
         # reads the run off the raw text before any parse: a line that does
         # not spell this run as a run value, at any separator spacing, is
         # another run, and a line that does is parsed and compared below.
-        if run_forms is not None and not carries_run(line):
+        # A gated-out line carrying a unicode or solidus escape is parsed
+        # anyway: those are the spellings the gate cannot enumerate (a
+        # hex escape in either case, an escaped solidus, an escaped key),
+        # and such lines are rare beside rows the in-tree writers spell
+        # plainly, so the parse costs a line a long file holds few of and
+        # buys the comparison for every spelling a writer can emit.
+        if (
+            run_forms is not None
+            and not carries_run(line)
+            and chr(92) + "u" not in line
+            and chr(92) + "/" not in line
+        ):
             continue
         try:
             row_ = json.loads(line)

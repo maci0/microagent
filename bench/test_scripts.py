@@ -1609,6 +1609,7 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
         check_rows_distinct_runs_kept(bench / name, bench / results, env, agent)
     check_rows_concurrent(fixture, env)
     check_rows_partial_append(fixture, env)
+    check_rows_spellings(fixture, env)
     check_rows_synced(fixture, env)
     check_parallel(fixture, env)
     check_missing_harness_refused(bench, env)
@@ -1831,6 +1832,35 @@ def check_rows_partial_append(fixture: Path, env: dict[str, str]) -> None:
     result = record(results, env, '{"run":"unterminated","agent":"row-agent"}', "agent")
     expect(result.returncode == 0, result)
     expect(results.read_text(encoding="utf-8") == whole + "\n", "a rerun of the repaired row appended a second one")
+
+
+def check_rows_spellings(fixture: Path, env: dict[str, str]) -> None:
+    """A row spelled any way JSON allows is found, so its rerun stays one row.
+
+    The dedup scan gates on the raw text before it parses, and the gate spells
+    the run value the way the in-tree writers do. A row a writer spelled with a
+    unicode or solidus escape, or behind a byte order mark an editor left at
+    the head of the file, gated past the comparison, so the rerun appended a
+    second sample of one measurement beside the first. Each shape below is
+    the row its rerun records, so the file must still hold the one row.
+    """
+    results = fixture / "bench" / "spelled-results.jsonl"
+    for body, row in (
+        ('{"run":"caf\\u00E9","agent":"row-agent"}\n', '{"run":"café","agent":"row-agent"}'),
+        ('{"run":"a\\/b","agent":"row-agent"}\n', '{"run":"a/b","agent":"row-agent"}'),
+        ('{"r\\u0075n":"spelled","agent":"row-agent"}\n', '{"run":"spelled","agent":"row-agent"}'),
+    ):
+        results.write_text(body, encoding="utf-8")
+        result = record(results, env, row, "agent")
+        expect(result.returncode == 0, result)
+        expect(results.read_text(encoding="utf-8") == body, f"rerun of a row spelled {body!r} appended a second row")
+    results.write_bytes(b'\xef\xbb\xbf{"run":"marked","agent":"row-agent"}\n')
+    result = record(results, env, '{"run":"marked","agent":"row-agent"}', "agent")
+    expect(result.returncode == 0, result)
+    expect(
+        results.read_bytes() == b'\xef\xbb\xbf{"run":"marked","agent":"row-agent"}\n',
+        "rerun of a byte-marked row appended a second row",
+    )
 
 
 def check_rows_synced(fixture: Path, env: dict[str, str]) -> None:
