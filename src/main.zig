@@ -103,7 +103,8 @@ test {
     _ = @import("acp.zig");
     // `copy` is imported by name above so its exports link, but that does not
     // collect its tests in a filtered run of this binary: it needs its own
-    // reference here, or its six tests run only in the standalone binary.
+    // reference here, or its tests run nowhere, since no standalone binary
+    // over the copy module remains beside this one.
     _ = @import("copy");
 }
 
@@ -11760,13 +11761,13 @@ test "the import graph is a DAG with no edge from a module to one above it" {
     // above (its import is by module name, for the exports, not a `.zig`
     // import), so neither check reaches it. Its tests must still be
     // collected by the main test binary: a filtered run naming one of them
-    // passes while running none here, and only the standalone copy binary
-    // would catch it. Pin the reference itself.
+    // passes while running none here, and no other binary runs them.
+    // Pin the reference itself.
     {
         const text = try src_dir.readFileAlloc(io, "main.zig", gpa, .limited(1024 * 1024));
         defer gpa.free(text);
         if (std.mem.indexOf(u8, text, "_ = @import(\"copy\");") == null) {
-            std.debug.print("\nmain.zig does not reference copy in its test collection block, so a filtered run of the main test binary collects no tests from copy.zig; add `_ = @import(\"copy\");` there\n", .{});
+            std.debug.print("\nmain.zig does not reference copy in its test collection block, so a filtered run of the main test binary collects no tests from copy.zig and they run nowhere; add `_ = @import(\"copy\");` there\n", .{});
             return error.TestUnexpectedResult;
         }
     }

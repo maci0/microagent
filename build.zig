@@ -126,17 +126,13 @@ pub fn build(b: *std.Build) void {
         }
     }.pin;
     pin_test_env(run_tests);
-    // The copy module's own run gets it too, for the reason the safety runs
-    // below do: `pin_test_env` exists so a child a test spawns cannot answer
-    // differently because of the host's settings, and the one function that
-    // applies it is the only way a run step gets that guarantee. A run added
-    // beside these and left unpinned reads as covered by the comment above
-    // `pin_test_env` and is not.
-    const run_copy_tests = b.addRunArtifact(b.addTest(.{ .root_module = copy_module, .filters = test_filters, .zig_lib_dir = zig_lib }));
-    pin_test_env(run_copy_tests);
+    // No standalone binary over `copy_module`: the main test binary collects
+    // its tests through the `_ = @import("copy");` test block in main.zig
+    // (pinned by the import-graph test), so a second binary over the same
+    // root paid a second compile and link to run the same tests again on
+    // every `test` and `test-sanitize` run.
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
-    test_step.dependOn(&run_copy_tests.step);
     // Compiling the program, not just running the tests. Zig analyzes a
     // function body only when something calls it, and the test binary calls
     // none of `main`'s: a change to the entry point that no test reaches is
@@ -197,17 +193,10 @@ pub fn build(b: *std.Build) void {
     });
     const run_safety = b.addRunArtifact(safety_tests);
     pin_test_env(run_safety);
-    const run_safe_copy = b.addRunArtifact(b.addTest(.{
-        .root_module = safe_copy_module,
-        .filters = test_filters,
-        .zig_lib_dir = zig_lib,
-    }));
-    pin_test_env(run_safe_copy);
 
     // These tests read tracked files directly from the build root.
-    // Every Run step above gets them, not only the two main binaries: the copy
-    // runs are test binaries over `src/copy.zig` beside whatever else the main
-    // suite reads, and clispec runs the built binary, whose bytes already carry
+    // Every Run step above gets them, not only the two main binaries:
+    // clispec runs the built binary, whose bytes already carry
     // its sources. A run step with no file inputs is hashed on its artifact
     // alone, so Zig may reuse its recorded pass after an input its tests read
     // has changed, and the gate reports a suite that did not execute on the
@@ -238,8 +227,6 @@ pub fn build(b: *std.Build) void {
     for (fixed_inputs) |path| {
         run_tests.addFileInput(b.path(path));
         run_safety.addFileInput(b.path(path));
-        run_copy_tests.addFileInput(b.path(path));
-        run_safe_copy.addFileInput(b.path(path));
         run_clispec.addFileInput(b.path(path));
     }
 
@@ -278,15 +265,12 @@ pub fn build(b: *std.Build) void {
             if (listed) continue;
             run_tests.addFileInput(b.path(path));
             run_safety.addFileInput(b.path(path));
-            run_copy_tests.addFileInput(b.path(path));
-            run_safe_copy.addFileInput(b.path(path));
             run_clispec.addFileInput(b.path(path));
         }
     }
 
     const safety_step = b.step("test-sanitize", "Run unit tests optimized with runtime safety checks");
     safety_step.dependOn(&run_safety.step);
-    safety_step.dependOn(&run_safe_copy.step);
 }
 
 /// Zig loses the pipes and PID when a POSIX child reports an exec error.

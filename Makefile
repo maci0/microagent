@@ -463,9 +463,10 @@ watch:
 	@$(REFUSE_UNKNOWN_FILTER); \
 	sh scripts/run-test.sh $(ZIG) build test --watch $(if $(FILTER),-Dtest-filter="$(FILTER)") --summary all
 
-# The same tests in ReleaseSafe, including the copy module: optimizations and
-# Zig runtime safety checks together. The command keeps its original name;
-# C sanitization alone adds no coverage to a program with no C sources.
+# The same tests in ReleaseSafe: optimizations and runtime safety checks
+# together (the copy module's tests run inside the main binary). The
+# command keeps its original name; C sanitization alone adds no coverage
+# to a program with no C sources.
 test-sanitize:
 	sh scripts/run-test.sh $(ZIG) build test-sanitize --summary all
 
