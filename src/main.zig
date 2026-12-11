@@ -5061,8 +5061,26 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
     // rounds `1.9999999` up to the out-of-range `2.000000` and `0.0000004` down
     // to a zero the operator did not ask for, and either is a number the run
     // checks one way and the provider reads another. `{d}` spells `0` as `0`,
-    // which is a JSON number on every spelling the parser accepts.
-    if (opts.temperature) |t| try w.print(",\"temperature\":{d}", .{t});
+    // which is a JSON number on every spelling the parser accepts. A tiny
+    // normal the parser keeps (`1e-300`) is the same trap at the other end:
+    // `{d}` spells it positionally, three hundred digits, which a JSON
+    // reader with a digit budget or a float32 store reads back as a different
+    // value than the range check accepted -- the subnormal case `temperature`
+    // already collapses for the same reason. `{e}` spells the same value in
+    // a handful of digits every JSON reader carries, so past a positional
+    // spelling longer than any ordinary temperature's (nineteen digits at
+    // most in [0, 2]) the exponent spelling goes on the wire instead.
+    if (opts.temperature) |t| {
+        var spelled: [400]u8 = undefined;
+        const positional = std.mem.print(&spelled, "{d}", .{t}) catch unreachable;
+        try w.writeAll(",\"temperature\":");
+        if (positional.len > 32) {
+            var exponent: [64]u8 = undefined;
+            try w.writeAll(std.mem.print(&exponent, "{e}", .{t}) catch unreachable);
+        } else {
+            try w.writeAll(positional);
+        }
+    }
     // OpenAI prompt cache routing key and 24h retention for models that honor them.
     if (sendsOpenAiCache(opts)) {
         const key = if (opts.prompt_cache_key.len != 0) opts.prompt_cache_key else try derivePromptCacheKey(arena, opts.model, "");
@@ -9236,6 +9254,13 @@ test "the sampling field is sent only when asked for, and as a JSON number" {
     try std.testing.expect(std.mem.indexOf(u8, try buildBody(gpa, near_top, msgs.items), "\"temperature\":1.9999999") != null);
     const near_zero: Options = .{ .model = "m", .temperature = 0.0000004 };
     try std.testing.expect(std.mem.indexOf(u8, try buildBody(gpa, near_zero, msgs.items), "\"temperature\":0.0000004") != null);
+    // A tiny normal the parser keeps: `{d}` alone would spell `1e-300` as
+    // three hundred positional digits, which a reader with a digit budget
+    // reads back as a different value than the range check accepted. The
+    // exponent spelling carries the same value in a few digits.
+    const tiny: Options = .{ .model = "m", .temperature = 1e-300 };
+    const tiny_body = try buildBody(gpa, tiny, msgs.items);
+    try std.testing.expect(std.mem.indexOf(u8, tiny_body, "\"temperature\":1e-300") != null);
 
     // A provider that refuses the field answers 400 for the whole request, so
     // the retry is keyed on a run that sent one.
