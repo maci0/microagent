@@ -334,8 +334,12 @@ EOF_COUNTS
 	# review that ran nothing as a completed measurement. The row still
 	# lands, with its nulls; the exit is the measured failure. A nonzero
 	# gauntlet rc is likewise a failed measurement even when a summary was
-	# parsed out of a partial log -- the row already carries `rc`.
-	if [ "$passed" = - ] || [ "$failed" = - ] || [ "$rc" -ne 0 ]; then
+	# parsed out of a partial log -- the row already carries `rc`. The zero
+	# total is the same shape with both fields present: Passed: 0 and
+	# Failed: 0 beside rc=0 read as a completed measurement of no review
+	# at all, and a reader grouping the row counted a sample nobody took.
+	if [ "$passed" = - ] || [ "$failed" = - ] || [ "$rc" -ne 0 ] ||
+		{ [ "$passed" = 0 ] && [ "$failed" = 0 ]; }; then
 		any_failed=1
 		printf '%s: %s: gauntlet did not report a complete Passed/Failed summary (passed=%s failed=%s rc=%s), so this row measures nothing\n' "$0" "$agent" "$passed" "$failed" "$rc" >&2
 	fi
