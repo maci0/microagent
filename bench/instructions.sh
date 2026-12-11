@@ -88,6 +88,16 @@ for value in "$runs" "$tolerance"; do
 	'' | *[!0-9]*) echo 'bench/instructions.sh: RUNS and TOLERANCE must be decimal integers' >&2; exit 2 ;;
 	esac
 done
+# Strip leading zeros before any arithmetic: `$((08))` is "Illegal number"
+# in dash and `$((010))` is octal 8, so `TOLERANCE=08` crashed the gate
+# mid-run and `TOLERANCE=010` silently judged against an 8% band. The
+# `[ -gt ]` checks below parse decimal either way; the `$(( ))` uses do
+# not, so the spellings are normalized here, once. An all-zero spelling
+# becomes the single digit 0, which the positive check then refuses.
+runs=$(printf '%s' "$runs" | sed 's/^0*//')
+tolerance=$(printf '%s' "$tolerance" | sed 's/^0*//')
+runs=${runs:-0}
+tolerance=${tolerance:-0}
 [ "$runs" -gt 0 ] 2>/dev/null || {
 	echo 'bench/instructions.sh: RUNS must be a positive platform integer' >&2
 	exit 2
@@ -417,12 +427,14 @@ while IFS='|' read -r name filter units; do
 	# to prevent. With `RUNS=1` there is no repeat to compare, and the row is
 	# judged on the one sample the caller asked for.
 	if [ "$per" != - ] && [ "$per" -gt 0 ] && [ "$spread" -gt 0 ]; then
-		# spread/units > per*tol/100, cross-multiplied so no awk spawn is
-		# needed per row. Counts here stay far below 2^63 (the comment on
-		# the median below keeps the sum under 2^53 for the same reason),
-		# so the products cannot wrap a shell integer; the tolerance is
-		# capped by the decimal check at the top of the script.
-		if [ $((spread * 100)) -gt $((per * tolerance * units)) ]; then
+		# spread/units > per*tol/100, cross-multiplied. Done in awk, not
+		# shell arithmetic: shell `$(( ))` is a signed long that wraps, so
+		# `per * tolerance * units` with tolerance at sys.maxsize went
+		# negative and a spread the band plainly covers read as wider than
+		# it. Awk doubles lose exactness past 2^53 in the same way, but
+		# only far past any plausible count here, and only in the last
+		# digits -- never the sign, which is what the wrap flipped.
+		if [ "$(awk -v spread="$spread" -v per="$per" -v tol="$tolerance" -v units="$units" 'BEGIN { print (spread * 100 > per * tol * units) }')" = 1 ]; then
 			printf 'bench/instructions.sh: row %s repeats by %s instructions over %s units, which is a wider spread than the +/-%s%% band it is judged in (%s per unit): the machine moved the number, so this run has no verdict to give\n' \
 				"$name" "$spread" "$units" "$tolerance" "$per" >&2
 			exit 2
