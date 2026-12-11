@@ -40,6 +40,31 @@ def run(script: Path, *args: str, env: dict[str, str], **changes: str) -> subpro
     )
 
 
+def commit_fixture(fixture: Path, detail: str) -> None:
+    git = shutil.which("git")
+    expect(git is not None, detail)
+    # because: initialize only this private temporary checkout for the real benchmark clone
+    subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
+    # because: stage the synthetic checkout, without touching this project's index
+    subprocess.run([git, "-C", str(fixture), "add", "-A"], check=True)  # noqa: S603
+    # because: record the fixture commit that gauntlet.sh checks out
+    subprocess.run(  # noqa: S603
+        [
+            git,
+            "-C",
+            str(fixture),
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "user.name=fixture",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        check=True,
+    )
+
+
 def check_row_counts() -> None:
     """A negative or fractional count is absent, never a negative measurement.
 
@@ -219,28 +244,7 @@ def check_gauntlet_verify_failed(directory: Path, env: dict[str, str]) -> None:
     for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py"):
         (bench / name).write_bytes((ROOT / "bench" / name).read_bytes())
     (bench / "gauntlet.sh").write_bytes((ROOT / "bench/gauntlet.sh").read_bytes())
-    git = shutil.which("git")
-    expect(git is not None, "Git is required for the gauntlet verify fixture")
-    # because: initialize only this private temporary checkout for the real benchmark clone
-    subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
-    # because: stage the synthetic checkout, without touching this project's index
-    subprocess.run([git, "-C", str(fixture), "add", "-A"], check=True)  # noqa: S603
-    # because: record the fixture commit that gauntlet.sh checks out
-    subprocess.run(  # noqa: S603
-        [
-            git,
-            "-C",
-            str(fixture),
-            "-c",
-            "user.email=fixture@example.test",
-            "-c",
-            "user.name=fixture",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        check=True,
-    )
+    commit_fixture(fixture, "Git is required for the gauntlet verify fixture")
     commands = directory / "bin"
     executable(commands / "gauntlet", "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 1')\n")
     executable(commands / "verify-agent", "pass\n")
@@ -1303,28 +1307,7 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
     (task / "setup.sh").write_text("printf '%s\\n' fixture > answer.txt\n")
     (task / "check.sh").write_text("exit 0\n")
     (task / "prompt.txt").write_text("Synthetic fixture\n")
-    git = shutil.which("git")
-    expect(git is not None, "Git is required for the benchmark fixture")
-    # because: initialize only this private temporary checkout for the real benchmark clone
-    subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
-    # because: stage the synthetic checkout, without touching this project's index
-    subprocess.run([git, "-C", str(fixture), "add", "-A"], check=True)  # noqa: S603
-    # because: record the fixture commit that gauntlet.sh checks out
-    subprocess.run(  # noqa: S603
-        [
-            git,
-            "-C",
-            str(fixture),
-            "-c",
-            "user.email=fixture@example.test",
-            "-c",
-            "user.name=fixture",
-            "commit",
-            "-qm",
-            "fixture",
-        ],
-        check=True,
-    )
+    commit_fixture(fixture, "Git is required for the benchmark fixture")
     body = (
         "import os,shutil\n"
         "if os.environ.get('GIT_FAIL'): shutil.rmtree('.git')\n"
@@ -1408,17 +1391,13 @@ def check_monotonic_clocks(directory: Path, env: dict[str, str]) -> None:
     result = subprocess.run(  # noqa: S603
         ["/bin/sh", "-c", script],
         cwd=ROOT,
-        env=dict(env, MONOTONIC=str(bench_monotonic()), PATH=f"{commands}:{env['PATH']}"),
+        env=dict(env, MONOTONIC=str(ROOT / "bench/monotonic.sh"), PATH=f"{commands}:{env['PATH']}"),
         capture_output=True,
         text=True,
         timeout=30,
         check=False,
     )
     expect(result.returncode == 1 and "refusing rather than subtracting a different clock" in result.stderr, result)
-
-
-def bench_monotonic() -> Path:
-    return ROOT / "bench/monotonic.sh"
 
 
 def check_rows_lock_refused(fixture: Path, env: dict[str, str]) -> None:

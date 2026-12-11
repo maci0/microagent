@@ -598,7 +598,7 @@ fn jsonNeedsEscape(c: u8) bool {
 
 /// The most bytes one UTF-8 character is made of, which bounds how far back
 /// from the end of a string the search for an unfinished character looks.
-pub const utf8_max_sequence_bytes = 4;
+const utf8_max_sequence_bytes = 4;
 
 /// The length of the UTF-8 sequence starting at `i`, or 0 where the bytes are
 /// not one: a bad lead byte, a truncated tail, or an overlong or surrogate

@@ -1419,12 +1419,6 @@ fn completedValue(arena: std.mem.Allocator, lines: *Lines, first: []const u8) ?[
     }
 }
 
-/// How far the brackets of a value open, counted outside quotes so a bracket in
-/// a string is text. Zero is a value that closes on the line it started on.
-fn bracketBalance(text: []const u8) i32 {
-    return bracketStep(0, 0, text).depth;
-}
-
 const BracketStep = struct { depth: i32, quote: u8 };
 
 /// One line of the incremental balance `completedValue` carries across the
