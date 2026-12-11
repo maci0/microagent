@@ -4097,13 +4097,19 @@ fn spendAlarmThreshold(limit: u64) u64 {
 /// Ratio of `window` tokens, floored, on a widened integer product. The
 /// float cast truncated the exact product's last token whenever it landed
 /// a fraction below a whole number (100 at 0.29 read 28.999… and answered
-/// 28; 200000 at 0.29 answered 57999). The ratio arrives from config in
-/// (0, 1], where the nearest f64 scaled by 10^15 keeps every representable
-/// step past the last whole token. A ratio past the range is clamped.
+/// 28; 200000 at 0.29 answered 57999). Scaling by 10^15 and truncating the
+/// scaled float lost the same token the other way for ratios whose nearest
+/// f64 sits a fraction below the decimal spelled in config (10000 at
+/// 0.0021 answered 20, not 21): the scaled product landed just under a
+/// whole scaled unit and `@intFromFloat` dropped it. Rounding the scaled
+/// product to nearest recovers the spelled decimal, whose error is far
+/// below one scaled unit, and the widened integer product then floors
+/// exactly. A ratio past the range is clamped; `NaN` clamps to 0 through
+/// `@max`.
 fn compactionTrigger(window: u32, ratio: f64) u32 {
     const scaled_scale: u64 = 1_000_000_000_000_000;
     const clamped = @min(@max(ratio, 0), 1);
-    const ratio_scaled: u64 = @intFromFloat(clamped * @as(f64, @floatFromInt(scaled_scale)));
+    const ratio_scaled: u64 = @intFromFloat(@round(clamped * @as(f64, @floatFromInt(scaled_scale))));
     return @intCast((@as(u128, window) * ratio_scaled) / scaled_scale);
 }
 
@@ -7401,6 +7407,12 @@ test "the compaction trigger is the exact product, floored" {
     try std.testing.expectEqual(@as(u32, 102_400), compactionTrigger(128_000, 0.80));
     try std.testing.expectEqual(@as(u32, 8820), compactionTrigger(9000, 0.98));
     try std.testing.expectEqual(@as(u32, 3_400_000), compactionTrigger(4_000_000, 0.85));
+    // A ratio whose nearest f64 scaled by 10^15 lands just under a whole
+    // scaled unit (0.0021 * 10^15 truncates to one less): truncating the
+    // scaled product answered 20 here, rounding answers the spelled 21.
+    try std.testing.expectEqual(@as(u32, 21), compactionTrigger(10_000, 0.0021));
+    try std.testing.expectEqual(@as(u32, 210), compactionTrigger(100_000, 0.0021));
+    try std.testing.expectEqual(@as(u32, 0), compactionTrigger(100, std.math.nan(f64)));
 }
 
 /// One tool call for a test to judge, built the way a stream builds it: the id
