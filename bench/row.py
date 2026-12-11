@@ -22,18 +22,28 @@ agent, or task names no measurement at all -- it would land in the file beside
 measured rows and a reader grouping by run, agent, or task would silently drop it
 from every total -- so it is refused whole, as `review_row.py` refuses one, as
 is a `result` outside the verdict spellings `run.sh` passes (`pass`,
-`fail(check=…,agent=…)`, and its harness errors), for the same reason.
+`fail(check=…,agent=…)`, and its harness errors), for the same reason. The
+`lines` diff column is refused whole for the same reason: only run.sh's own
+spellings (`+<added>/-<deleted>` with an optional ` (<n> binary)`, or `n/a`
+when it could not count) may land, since any other spelling beside measured
+rows is a diff no reader can total.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import re
 import sys
 
 from counts import MAX_EXACT, counted
 
 _MAX_EXACT_SPELLING = str(MAX_EXACT)
+_LINES_RE = re.compile(r"\+([0-9]+)/-([0-9]+)(?: \(([0-9]+) binary\))?")
+
+
+def _count_ok(value: str) -> bool:
+    return counted(value) is not None
 
 
 def _is_plain_duration_spelling(value: str) -> bool:
@@ -177,13 +187,39 @@ def main() -> None:
         )
     ):
         sys.exit(f"row.py: result {result!r} is not pass, fail(...), or a known harness error")
+    # `lines` is the row's diff column, grouped on by readers of
+    # results.jsonl beside `result`: run.sh writes only `+<added>/-<deleted>`
+    # (with ` (<n> binary)` for binary files) or `n/a` when it could not
+    # count. Any other spelling (`garbage`, an empty field, a count past
+    # `2**53 - 1` whose exact value a JSON double reader cannot spell)
+    # would land beside measured rows as a diff nobody can total or
+    # classify -- the same silent drop the run/agent/task and `result`
+    # checks above refuse. Refusing costs the caller the row rather than
+    # a diff figure that decides nothing.
+    held_lines = None
+    if lines == "n/a":
+        held_lines = lines
+    else:
+        match = _LINES_RE.fullmatch(lines)
+        if match is not None:
+            added, deleted, binary = match.groups()
+            if (
+                _count_ok(added)
+                and _count_ok(deleted)
+                and (binary is None or _count_ok(binary))
+            ):
+                held_lines = lines
+    if held_lines is None:
+        sys.exit(
+            f"row.py: lines {lines!r} is not +<added>/-<deleted>[( <binary> binary)] or n/a"
+        )
     row = {
         "run": run_id,
         "agent": agent,
         "task": task,
         "wall_s": held_duration(wall),
         "tokens": held_count("tokens", tokens),
-        "lines": lines,
+        "lines": held_lines,
         "result": result,
     }
     # because: a NaN or an infinity is a number JSON cannot spell, and a row the
