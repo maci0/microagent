@@ -37,6 +37,12 @@ def measured() -> None:
     )
     if big <= small + 8 * 1024:
         raise AssertionError(f"a 32MiB child was measured like an empty one: big={big} small={small}")
+    check_exec(big)
+    check_failed_children()
+    check_unreadable_hwm()
+
+
+def check_exec(big: int) -> None:
     execed = maxrss.peak_rss_kb(["/bin/sh", "-c", "exec /bin/true"])
     if execed <= 0:
         raise AssertionError("an exec in the measured command was not measured")
@@ -49,12 +55,18 @@ def measured() -> None:
 
 def check() -> None:
     measured()
+
+
+def check_failed_children() -> None:
     for command in (
         ["/bin/false"],
         ["/bin/sh", "-c", "kill -TERM $$"],
         ["/bin/sh", "-c", "ulimit -c 0; kill -TRAP $$"],
     ):
         refused(command, RuntimeError, "a failed child was reported as a valid measurement")
+
+
+def check_unreadable_hwm() -> None:
     with patch.object(maxrss, "hwm_kb", side_effect=OSError("unreadable /proc")):
         refused(["/bin/true"], OSError, "an unreadable high-water mark was accepted")
     expect_no_child_left("a traced child was left behind")

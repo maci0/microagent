@@ -183,7 +183,7 @@ make            # ReleaseSmall build, the smallest resident memory
 make test       # the whole suite
 make test FILTER="usage counters"  # one test, while you are mid-edit
 make watch      # the suite again on every source change, until Ctrl-C
-make check      # the CI gate: format, linters, Debug and ReleaseSafe tests, ReleaseSmall build
+make check      # the local gate CI splits across jobs: changelog, docs, format, linters, Debug and ReleaseSafe tests, ReleaseSmall build
 make help       # every target
 ```
 
