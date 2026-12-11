@@ -432,6 +432,39 @@ else:
 			tokens=
 		fi
 		[ -z "$tokens" ] && tokens=-
+		# A tokens spelling past 2**53-1 reads as the unmeasured `-`, as
+		# bench/overhead.sh reads it: digits only here (the awk match spells
+		# nothing else and the empty case is `-` above), and the JSON readers
+		# of these rows spell integers only to that bound, so two different
+		# totals past it would read back as one. Checked on the spelling,
+		# leading zeros aside, as bench/counts.py checks it, so the printed
+		# table and the JSONL row name the same absence.
+		case "$tokens" in
+		- | *[!0-9]*)
+			tokens=-
+			;;
+		*)
+			tokens_digits=$(printf '%s' "$tokens" | awk '{ s = $0; sub(/^0+/, "", s); if (s == "") s = "0"; print s }')
+			case ${#tokens_digits} in
+			16)
+				if [ "$tokens_digits" -gt 9007199254740991 ]; then
+					tokens=-
+				else
+					tokens=$tokens_digits
+				fi
+				;;
+			*[!0-9]*)
+				tokens=-
+				;;
+			0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15)
+				tokens=$tokens_digits
+				;;
+			*)
+				tokens=-
+				;;
+			esac
+			;;
+		esac
 		# The JSONL column is a number or null, and `-` is this script's spelling
 		# of a harness that reported none. Deciding it here rather than inside a
 		# command substitution on the printf line is what makes a substitution
