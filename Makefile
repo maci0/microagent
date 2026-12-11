@@ -221,10 +221,10 @@ help:
 	  'check-targets         the published targets are the asset names update asks for, and the Harbor adapter names the same binary' \
 	  'zig-version           refuse a zig older than build.zig.zon requires, and name a newer one' \
 	  'zig-release-version  refuse a zig other than the one the release assets are built with' \
-	  'bench AGENTS=...      three coding tasks through each harness' \
-	  'gauntlet AGENTS=...   the same gauntlet review on a fresh clone, per harness' \
+	  'bench AGENTS=...      three coding tasks through each harness, on the ReleaseSmall (shipped) build' \
+	  'gauntlet AGENTS=...   the same gauntlet review on a fresh clone, per harness, on the ReleaseSmall build' \
 	  'instructions [CHECK=--check]  retired instructions per unit, against bench/instructions.baseline' \
-	  'overhead              startup and first-request cost per harness' \
+	  'overhead              startup and first-request cost per harness, on the ReleaseSmall build' \
 	  'install               install the binary, man page and license into ~/.local, or PREFIX= and DESTDIR= elsewhere' \
 	  'release-assets        cross-build every published target into dist/' \
 	  'release-assets TAG=vX.Y.Z  the same, named as release.yml publishes them' \
@@ -887,17 +887,29 @@ BIN_DIR := $(dir $(abspath $(BIN)))
 
 # Three coding tasks through the selected harnesses; see bench/run.sh.
 #   make bench AGENTS="microagent kimi"
-bench: build
+#
+# These three build ReleaseSmall, the shipped mode, whatever OPT names, and
+# say so by building it themselves rather than inheriting $(OPT): each one
+# takes a figure a record reads (a wall time, a startup mean, a scored run),
+# and an ambient OPT=Debug or OPT=ReleaseFast would put that figure in a
+# mode nothing ships, with no sign on the row that it did. check-binary and
+# check-asset-run pin the same mode for the same reason. A comparator who
+# wants another mode builds it and runs the bench script directly, as
+# "Reproducing" in docs/benchmark.md does with ReleaseFast.
+bench:
+	$(MAKE) --no-print-directory build OPT=ReleaseSmall
 	PATH="$(BIN_DIR):$$PATH" sh bench/run.sh $(or $(AGENTS),microagent)
 
 # Startup latency and first-request cost per installed harness.
-overhead: build
+overhead:
+	$(MAKE) --no-print-directory build OPT=ReleaseSmall
 	PATH="$(BIN_DIR):$$PATH" sh bench/overhead.sh
 
 # The same gauntlet review on a pristine clone, once per harness, scored on what
 # landed rather than on plumbing; see bench/gauntlet.sh.
 #   make gauntlet AGENTS="microagent kimi"
-gauntlet: build
+gauntlet:
+	$(MAKE) --no-print-directory build OPT=ReleaseSmall
 	PATH="$(BIN_DIR):$$PATH" sh bench/gauntlet.sh $(or $(AGENTS),microagent)
 
 # Retired instructions per unit of work, per path a run walks. Not in `check`:

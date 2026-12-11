@@ -904,7 +904,8 @@ sh bench/overhead.sh
 GAUNTLET_TIMEOUT=12m GAUNTLET_VERIFY='zig build test' sh bench/gauntlet.sh microagent kimi
 ```
 
-`make bench`, `make overhead` and `make gauntlet` wrap those three, each building the binary and
+`make bench`, `make overhead` and `make gauntlet` wrap those three, each building the binary
+(`ReleaseSmall`, the shipped build, whatever `OPT` names) and
 putting it on PATH first. `make instructions CHECK=--check` checks retired instructions against
 `bench/instructions.baseline`. Harbor runs are driven by `bench/harbor.sh`; see
 [integrations/harbor/README.md](../integrations/harbor/README.md).

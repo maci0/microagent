@@ -22,6 +22,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   repository instructions) without the coding-agent prompt, which described
   tools such a run does not have.
 
+### Changed
+
+- `make bench`, `make overhead` and `make gauntlet` now build `ReleaseSmall`,
+  the shipped mode, instead of inheriting `OPT`, so an ambient
+  `OPT=Debug` or `OPT=ReleaseFast` cannot put an unshipped mode's figures
+  into a bench record with no sign on the row. A filtered
+  `zig build test -Dtest-filter=...` (the edit loop) no longer compiles the
+  program or runs `clispec_check`; the unfiltered run still does both.
+
 ## [0.41.0] - 2026-12-09
 
 ### Fixed

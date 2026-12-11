@@ -134,7 +134,15 @@ pub fn build(b: *std.Build) void {
     // sources behind the tests are unchanged, so it costs a run that edited
     // the test fixtures nothing and a run that touched main the seconds an
     // optimizing-less build of one file costs.
-    test_step.dependOn(&exe.step);
+    //
+    // A filtered run is the edit loop and names the tests it runs, so it
+    // brings neither the compile above nor the clispec run below into the
+    // test step, and pays for neither on every iteration. The unfiltered
+    // run keeps both, because it is the one that has to say the entry
+    // point compiles, and CONTRIBUTING.md already says a green filtered
+    // run is not the gate. The safety step below keeps its filter either
+    // way: it compiles no program, so there is nothing to skip there.
+    if (test_filter == null) test_step.dependOn(&exe.step);
 
     // The suite cannot call `main` with a real argv. This runs the binary the
     // test step just compiled and checks schema, `-o json`, and a JSON failure.
@@ -151,7 +159,7 @@ pub fn build(b: *std.Build) void {
     const run_clispec = b.addRunArtifact(clispec_check);
     run_clispec.addArtifactArg2(exe, .{});
     pin_test_env(run_clispec);
-    test_step.dependOn(&run_clispec.step);
+    if (test_filter == null) test_step.dependOn(&run_clispec.step);
 
     // Keep the existing test-sanitize command, but use Zig's optimized safety
     // checks: sanitize_c only instruments C, and this program has no C sources.
