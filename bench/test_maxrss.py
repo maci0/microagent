@@ -54,7 +54,14 @@ def check_exec(big: int) -> None:
 
 
 def check() -> None:
+    # Every check this file holds, not only `measured`'s: the tracing-failure
+    # and libc checks below were called only from `__main__`, so a caller
+    # importing `check()` -- the file's own entry point, and the one a
+    # runner that imports rather than executes would use -- ran a suite
+    # silently missing them and reported the same pass line.
     measured()
+    check_tracing_failure()
+    check_libc_without_ptrace()
 
 
 def check_failed_children() -> None:
@@ -127,8 +134,6 @@ def check_libc_without_ptrace() -> None:
 if __name__ == "__main__":
     if sys.platform.startswith("linux"):
         check()
-        check_tracing_failure()
-        check_libc_without_ptrace()
         print("Memory benchmark checks passed")
     else:
         print("Memory benchmark checks skipped: Linux only")
