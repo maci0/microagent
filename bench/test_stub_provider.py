@@ -45,7 +45,9 @@ def hammer(port: int, requests: int) -> dict[int, int]:
     # above and `stub_provider` promise N content deltas then a stop frame
     # with usage, and a handler that returned 200 with an empty or garbled
     # body would pass a refusal-only count while the client under profile
-    # measured a provider that never streamed anything.
+    # measured a provider that never streamed anything. Guarded by
+    # counts_lock: every writer and every snapshot below takes it, so a
+    # record never snapshots a count a racing increment is mid-flight on.
     malformed = 0
     # A thread that escapes `one()` without counting (a non-`OSError`
     # transport error, say) must fail the run, not quietly shrink the
@@ -112,6 +114,11 @@ def hammer(port: int, requests: int) -> dict[int, int]:
                 if not shapes_ok:
                     with counts_lock:
                         malformed += 1
+                        # Snapshot under the same lock as the increment: a
+                        # record() that raced this increment could only save
+                        # a stale lower count, and a later record of a
+                        # well-formed answer would then overwrite it.
+                        counts["malformed"] = max(counts.get("malformed", 0), malformed)
                 break
             except urllib.error.HTTPError as err:
                 status = err.code
