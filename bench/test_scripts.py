@@ -1569,19 +1569,38 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
         # pass a stand-in that ignored argv, so refuse it here. Exactly one
         # -mcpu, and it baseline: a second -mcpu=native after it would win
         # in zig and measure at the native level while this checked only
-        # that baseline appeared somewhere in argv.
-        "mcpu = [a for a in args if a.startswith('-mcpu=')]\n"
-        "if mcpu != ['-mcpu=baseline']:\n"
-        "    print(f'fake zig: expected exactly -mcpu=baseline, got {mcpu}', file=sys.stderr); sys.exit(9)\n"
+        # that baseline appeared somewhere in argv. Both spellings zig
+        # takes (`-mcpu=baseline` and `-mcpu baseline`), read in order:
+        # the joined-only list missed the space form entirely, so a
+        # `-mcpu baseline -mcpu=native` pair read as one wrong entry to
+        # refuse for the spelling, and a duplicate `-mcpu=baseline`
+        # passed while naming a second claimant the real zig resolves
+        # last-wins.
+        "mcpu = [\n"
+        "    a.split('=', 1)[1] if a.startswith('-mcpu=') else args[i + 1]\n"
+        "    for i, a in enumerate(args)\n"
+        "    if a == '-mcpu' or a.startswith('-mcpu=')\n"
+        "]\n"
+        "if mcpu != ['baseline']:\n"
+        "    print(f'fake zig: expected exactly one baseline -mcpu, got {mcpu}', file=sys.stderr); sys.exit(9)\n"
         # The optimize mode is half the level too: bench/instructions.baseline
         # is recorded at -OReleaseFast (its header, and docs/performance.md:
         # ReleaseSmall retires about 1.3x as many), so a build at any other
         # -O* would be compared against that snapshot at a different mode
         # while a stand-in checking only -mcpu still passed. Exactly one
         # -OReleaseFast, as with -mcpu above: a second -O after it wins in zig.
-        "opt = [a for a in args if a.startswith('-O')]\n"
-        "if opt != ['-OReleaseFast']:\n"
-        "    print(f'fake zig: expected exactly -OReleaseFast, got {opt}', file=sys.stderr); sys.exit(9)\n"
+        # Read like -mcpu (both `-OReleaseFast` and `-O ReleaseFast`), for
+        # the same reason: a bare `-O` took the next word as its mode, so
+        # a lone `-O` passed the joined check as an optimize flag it
+        # never was, and a duplicate `-OReleaseFast` passed while zig
+        # resolved the pair last-wins to whatever followed.
+        "opt = [\n"
+        "    a[2:] if a.startswith('-O') and a != '-O' else args[i + 1]\n"
+        "    for i, a in enumerate(args)\n"
+        "    if a == '-O' or (a.startswith('-O') and a != '-o')\n"
+        "]\n"
+        "if opt != ['ReleaseFast']:\n"
+        "    print(f'fake zig: expected exactly one -OReleaseFast, got {opt}', file=sys.stderr); sys.exit(9)\n"
         "output = pathlib.Path(next(a.split('=', 1)[1] for a in args if a.startswith('-femit-bin=')))\n"
         "count = 1 if args[args.index('--test-filter') + 1] == 'zzzz_no_such_test' else 2\n"
         "code = os.environ.get('TEST_EXIT', '0') if count == 2 else '0'\n"
