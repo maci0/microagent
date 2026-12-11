@@ -498,21 +498,28 @@ pub const Server = struct {
     /// parse opened before that point is outside a string here and counted.
     fn exceedsFrameDepth(frame: []const u8) bool {
         var depth: usize = 0;
-        var in_string = false;
-        var escaped = false;
-        for (frame) |c| {
-            if (in_string) {
-                if (escaped) {
-                    escaped = false;
-                } else if (c == '\\') {
-                    escaped = true;
-                } else if (c == '"') {
-                    in_string = false;
-                }
-                continue;
-            }
+        var at: usize = 0;
+        while (at < frame.len) {
+            const c = frame[at];
+            at += 1;
             switch (c) {
-                '"' => in_string = true,
+                '"' => {
+                    // Inside a string only a backslash or the closing quote
+                    // can change the read, so the next such byte is found as
+                    // one span rather than tested byte by byte: a long
+                    // `tools/list` string cost one iteration per ordinary
+                    // byte to learn it held no quote. A backslash skips the
+                    // byte after it, which cannot close the string.
+                    while (at < frame.len) {
+                        const next = std.mem.indexOfAny(u8, frame[at..], "\"\\") orelse {
+                            at = frame.len;
+                            break;
+                        };
+                        const sc = frame[at + next];
+                        at += next + 1;
+                        if (sc == '\\') at += 1 else break;
+                    }
+                },
                 '{', '[' => {
                     depth += 1;
                     if (depth > max_frame_depth) return true;
@@ -1835,7 +1842,14 @@ pub fn validEnvName(name: []const u8) bool {
 pub fn validHeaderName(name: []const u8) bool {
     if (name.len == 0 or name.len > max_name_bytes) return false;
     for (name) |c| {
-        const ok = std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "!#$%&'*+-.^_`|~", c) != null;
+        // The token set as a switch, not a scan of it per byte: the scan
+        // tested up to fifteen bytes for every character of a name that is
+        // read once per configured header, and a character outside the set
+        // paid the whole scan before the refusal.
+        const ok = std.ascii.isAlphanumeric(c) or switch (c) {
+            '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => true,
+            else => false,
+        };
         if (!ok) return false;
     }
     return true;

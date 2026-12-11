@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections import Counter
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
@@ -130,8 +131,12 @@ def sample_refusal(job: Path, trials: list[Path], scored: list[object], rows: li
             f"summarize.py: {job.name} holds {len(trials)} trial results but only {len(scored)} carry a "
             "reward: a mean over the scored ones is a score for those trials, not for the sample"
         )
-    if len({row[3] for row in rows}) != len(rows):
-        duplicate = next(row[3] for row in rows if [r[3] for r in rows].count(row[3]) > 1)
+    counts = Counter(row[3] for row in rows)
+    if len(counts) != len(rows):
+        # One count per task, taken once: rebuilding the name list and
+        # counting it per row was quadratic in the trial count to name the
+        # first duplicate in row order, which is the name `next` reads.
+        duplicate = next(row[3] for row in rows if counts[row[3]] > 1)
         return (
             f"summarize.py: {job.name} holds two trials for task {duplicate!s}: "
             "a mean over a duplicated task is a score for that task counted twice"
