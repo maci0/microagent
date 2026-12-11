@@ -624,10 +624,15 @@ test "a schema filter matches a command whole or as a path prefix, not inside a 
 }
 
 pub fn schemaJson(arena: std.mem.Allocator, filter: []const u8, pretty: bool) ![]u8 {
-    if (!matchesAny(filter)) return error.NoMatch;
+    // No `matchesAny` pre-scan: `writeDocument` re-tests `wanted` for every
+    // command as it writes, so a separate scan here classified the same
+    // six names twice before a byte landed. The refusal for a filter that
+    // keeps nothing moves below, after the document is built: it is then
+    // the absence of every command, read off the count the writer kept,
+    // with the same `error.NoMatch` and no partial document handed back.
     var aw: std.Io.Writer.Allocating = .init(arena);
     var doc: Doc = .{ .w = &aw.writer, .pretty = pretty };
-    try writeDocument(&doc, filter);
+    if (!try writeDocument(&doc, filter)) return error.NoMatch;
     return aw.written();
 }
 
@@ -636,7 +641,9 @@ pub fn writeSchema(io: std.Io, arena: std.mem.Allocator, filter: []const u8) !vo
     try net.writeOut(io, bytes);
 }
 
-fn writeDocument(doc: *Doc, filter: []const u8) !void {
+/// Returns whether any command survived the filter, so `schemaJson` refuses
+/// a filter that keeps nothing without scanning the table a second time.
+fn writeDocument(doc: *Doc, filter: []const u8) !bool {
     try doc.beginRoot();
     try doc.fieldStr("clispec", "0.3");
     try doc.fieldStr("name", "microagent");
@@ -653,8 +660,10 @@ fn writeDocument(doc: *Doc, filter: []const u8) !void {
     try doc.endArr();
     try doc.field("commands");
     try doc.beginArr();
+    var kept_any = false;
     for (commands) |command| {
         if (!wanted(filter, command.name)) continue;
+        kept_any = true;
         switch (command.kind) {
             .schema => try writeSchemaCommand(doc),
             .help => try writeHelpCommand(doc),
@@ -674,6 +683,7 @@ fn writeDocument(doc: *Doc, filter: []const u8) !void {
     try writeErr(doc, "interrupted", 130, false, "Interrupted (Ctrl+C or kill). The signal handler exits 130 and does not write the envelope.");
     try doc.endArr();
     try doc.endRoot();
+    return kept_any;
 }
 
 fn writeOutputArg(doc: *Doc) !void {
@@ -901,37 +911,17 @@ pub fn stripOutput(
     takes_value: *const fn ([]const u8) bool,
 ) !Stripped {
     var mode: OutputMode = .auto;
-    // Fast path: no `-o`/`--output` before a bare `--` (and no failure
-    // spelling) means the input is already the output, so hand it back
-    // without allocating a copy that is byte-for-byte the same list. The
-    // scan below is the same walk the copying loop makes, minus the
-    // appends; a present `-o` falls through to the copy that drops it.
-    {
-        var probe_ended = false;
-        var probe: usize = 1;
-        var found_output = false;
-        while (probe < argv.len) {
-            const probe_arg = argv[probe];
-            if (!probe_ended and std.mem.eql(u8, probe_arg, "--")) {
-                probe_ended = true;
-                probe += 1;
-                continue;
-            }
-            if (probe_ended) break;
-            if (outputSpec(probe_arg) != null) {
-                found_output = true;
-                break;
-            }
-            const probe_name = flagName(probe_arg);
-            if (takes_value(probe_name) and !valueJoined(probe_arg)) {
-                probe += 2;
-                continue;
-            }
-            probe += 1;
-        }
-        if (!found_output) return .{ .mode = mode, .argv = argv };
-    }
+    // Every run walks argv once, appending as it goes. The copy is handed
+    // back only when an output flag was actually dropped (or a failure was
+    // reported); a walk that dropped nothing returns the caller's list
+    // borrowed, without allocating. That keeps the no-`-o` fast path intact
+    // -- the common case for an ordinary task -- while classifying each
+    // argument once instead of probing the whole list and then re-walking
+    // it to copy. `dropped` is the only state the borrowed return needs:
+    // with no drop the appends are exactly argv's own entries in order, so
+    // discarding the copy changes nothing the caller can observe.
     var out: std.ArrayList([]const u8) = .empty;
+    var dropped = false;
     errdefer out.deinit(gpa);
     if (argv.len == 0) return .{ .mode = mode, .argv = argv };
     try out.append(gpa, argv[0]);
@@ -970,6 +960,7 @@ pub fn stripOutput(
                 return .{ .mode = mode, .argv = argv, .failure = msg };
             };
             mode = parsed;
+            dropped = true;
             i += 1;
             continue;
         }
@@ -985,6 +976,10 @@ pub fn stripOutput(
         }
         try out.append(gpa, arg);
         i += 1;
+    }
+    if (!dropped) {
+        out.deinit(gpa);
+        return .{ .mode = mode, .argv = argv };
     }
     return .{ .mode = mode, .argv = try out.toOwnedSlice(gpa) };
 }

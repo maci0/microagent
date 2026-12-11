@@ -20,28 +20,7 @@ from __future__ import annotations
 import json
 import sys
 
-from counts import counted as _counted
-
-
-def counted(value: str) -> int | None:
-    """The count a shell field holds, or None when it holds no count.
-
-    Delegates to `counts.counted`, the definition both row scripts share,
-    after checking the `2**53 - 1` bound on the digit spelling, leading
-    zeros aside. `counts.py` applies that bound after `int()`, so a digit
-    string longer than `int()`'s own conversion limit (4300 digits by
-    default) -- or a long run of leading zeros -- raised there instead of
-    reading as absent and cost the whole row; checking the bound first, on
-    a spelling of at most 16 digits, keeps every length on the
-    absent-or-counted path. `-`, `null`, a negative or fractional spelling
-    are no count either, as `counts.counted` reads them.
-    """
-    if not value.isascii() or not value.isdigit():
-        return None
-    digits = value.lstrip("0") or "0"
-    if len(digits) > 16 or (len(digits) == 16 and digits > "9007199254740991"):
-        return None
-    return _counted(digits)
+from counts import counted
 
 
 def main() -> None:

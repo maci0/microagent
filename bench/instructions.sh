@@ -145,6 +145,11 @@ command -v perf >/dev/null 2>&1 || {
 # tree so `rm -rf` in the harness leaves nothing to sweep up by hand, and it is
 # still the tree's, not a path two accounts on a shared machine share.
 # BENCH_WORK overrides it for a contributor who names a scratch disk.
+# The tab that separates the recorded baselines' fields, named once: the
+# per-row lookup below splits on it for every row, and spelling it with a
+# command substitution there spawned a `printf` process per row for a value
+# that never changes in a run.
+tab=$(printf '\t')
 work_root="${BENCH_WORK:-$root/.scratch/instructions}"
 # mktemp inside that root rather than at a fixed name: two runs on one host
 # would otherwise share one directory, and each would delete the other's binary.
@@ -372,6 +377,11 @@ measure() {
 		return 3
 	}
 	sort -n -o "$samples" "$samples"
+	# The sample count is already known without a `wc` spawn: the loop appends
+	# exactly one line per run, warm samples included, so the line count is
+	# the run count whenever the loop completed -- which the non-empty check
+	# below has just refused to skip past.
+	sample_lines=$runs
 	# The median, and the spread of the warm samples beside it. The median is
 	# the row's number; the spread is the noise floor of the machine that took
 	# it, which the caller compares against the band the row is judged in. A
@@ -389,7 +399,7 @@ measure() {
 		else print int(v[NR / 2] + (v[NR / 2 + 1] - v[NR / 2]) / 2)
 	}' "$samples")
 	cycle_median=-
-	cycle_lines=$(wc -l <"$cycle_samples") || cycle_lines=0
+	cycle_lines=$sample_lines
 	if [ "$cycles_ok" -eq 1 ] && [ -s "$cycle_samples" ] && [ "$cycle_lines" -eq "$runs" ]; then
 		sort -n -o "$cycle_samples" "$cycle_samples"
 		cycle_median=$(awk '{ v[NR] = $1 } END { if (NR % 2) print v[(NR + 1) / 2]; else print int(v[NR / 2] + (v[NR / 2 + 1] - v[NR / 2]) / 2) }' "$cycle_samples")
@@ -474,12 +484,19 @@ while IFS='|' read -r name filter units; do
 			printf 'bench/instructions.sh: no measurement for %s, so its band cannot be checked\n' "$name" >&2
 			exit 2
 		}
-		want=$(while IFS="$(printf '\t')" read -r baseline_name baseline_value; do
+		# The baselines table is read once above into `$work/baselines`; this
+		# row's entry is a keyed read of that table in the current shell, not
+		# a subshell scanning it again for every row. The name is the whole
+		# first field, matched exactly, so a row whose name is a prefix of
+		# another's cannot take the other's value, and the first exact match
+		# wins, as the scan it replaces did.
+		want=
+		while IFS=$tab read -r baseline_name baseline_value; do
 			if [ "$baseline_name" = "$name" ]; then
-				printf '%s\n' "$baseline_value"
+				want=$baseline_value
 				break
 			fi
-		done <"$work/baselines") || exit 2
+		done <"$work/baselines"
 		[ "$want" -gt 0 ] 2>/dev/null || {
 			printf 'bench/instructions.sh: no positive baseline for %s\n' "$name" >&2
 			exit 2
