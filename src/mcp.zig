@@ -1036,10 +1036,24 @@ pub const Servers = struct {
     pub const Call = struct { server: *Server, tool: *const Tool };
 
     pub fn resolve(self: *Servers, exposed: []const u8) ?Call {
+        // The name between the prefix and the first `__` is the server's:
+        // neither half may spell that pair (`validName`), so the split is
+        // unambiguous and the search need not compare every tool of every
+        // server. A name without the prefix, or without a second separator,
+        // names no server and resolves to null as the full scan did.
+        if (!std.mem.startsWith(u8, exposed, tool_prefix)) return null;
+        const rest = exposed[tool_prefix.len..];
+        const at = std.mem.indexOf(u8, rest, "__") orelse return null;
+        const server_name = rest[0..at];
         for (self.items) |*server| {
+            if (!std.mem.eql(u8, server.name, server_name)) continue;
             for (server.tools) |*tool| {
                 if (std.mem.eql(u8, tool.exposed, exposed)) return .{ .server = server, .tool = tool };
             }
+            // The named server does not offer it; scanning the other
+            // servers cannot find this exposed name under another server's
+            // half, so the answer is null here rather than after the rest.
+            return null;
         }
         return null;
     }
@@ -1839,18 +1853,33 @@ fn fillPresetTools(io: Io, arena: std.mem.Allocator, server: *Server, client_ver
 /// machine, with a host and no `user:password@` in front of it (the client
 /// would send that as basic authorization, beside the entry's own key).
 pub fn validUrl(url: []const u8) bool {
+    return validUrlParsed(url, std.Uri.parse(url) catch return false);
+}
+
+/// `validUrl` over a URI the caller already parsed, so `openRemote` does not
+/// parse the same url six times (once for itself, once here, and once in each
+/// of the three `net` guards below, each of which re-parses). One parse here,
+/// with the host checks read off that parse, keeps the same refusals: a
+/// control byte, a missing host or userinfo, a space or empty host, a
+/// bracketed IP literal, and a scheme that does not carry the key.
+fn validUrlParsed(url: []const u8, uri: std.Uri) bool {
     // The url goes into the request line as parsed, so a control byte in one
     // ends that line and the rest of the value is a request line of the
     // config's own making. `std.Uri.parse` keeps such a byte in the path.
     if (net.hasHeaderControlBytes(url)) return false;
-    const uri = std.Uri.parse(url) catch return false;
     if (uri.host == null or uri.user != null or uri.password != null) return false;
-    if (!net.hasUsableHost(url)) return false;
+    if (std.mem.indexOfScalar(u8, url, ' ') != null) return false;
+    const host_comp = uri.host orelse return false;
+    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const host = host_comp.toRaw(&host_buf) catch return false;
+    if (host.len == 0) return false;
     // A bracketed IP literal parses and is loopback, but the http client
     // cannot dial one (see `net.hasIpLiteralHost`): the server would be
     // skipped a turn later, mid-tool-call, instead of here.
-    if (net.hasIpLiteralHost(url)) return false;
-    return net.urlCarriesKey(url);
+    if (host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']') return false;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    return net.isLoopbackHost(host);
 }
 
 /// Whether text can name an environment variable. The key is looked up by
@@ -2333,7 +2362,7 @@ fn openRemote(
 ) void {
     const shown = chat.safeTextAll(arena, entry.name);
     const uri = std.Uri.parse(entry.url) catch null;
-    if (uri == null or !validUrl(entry.url)) {
+    if (uri == null or !validUrlParsed(entry.url, uri.?)) {
         net.note(io, arena, "microagent: MCP server {s}: the url is not https, or http on this machine; it is skipped\n", .{shown});
         return;
     }

@@ -454,7 +454,9 @@ def _trace_tree(root: int, argv0: str, state: _TraceState) -> tuple[int, dict[in
         # two measurements from interleaving here at all; the per-pid wait
         # keeps an unrelated child of the same process out of these reaps.
         progressed = False
-        for seen in list(live):
+        # Iterate a snapshot: `_poll_traced` discards reaped pids from
+        # `live` as it goes, and walking the set itself would raise.
+        for seen in tuple(live):
             made_progress, reaped_root, reaped_deadline = _poll_traced(state, seen, root, argv0)
             progressed = progressed or made_progress
             if reaped_root is not None:
