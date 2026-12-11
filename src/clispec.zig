@@ -938,6 +938,34 @@ pub const Stripped = struct {
     failure: ?[]const u8 = null,
 };
 
+/// One classification of an argument for `stripOutput`'s walk, answering
+/// in its single `=` scan what a separate output-spec test (compare
+/// `-o`/`--output`, then a nine-byte `--output=` prefix) and a valued-flag
+/// test (the same `=` scan for its name cut) answered with two scans of
+/// the same bytes per argument on the startup path every run takes. The
+/// `--` guard answers both at once: only a long flag can be joined, so a
+/// positional argument needs neither scan, and a long flag's `=` -- when
+/// it has one -- names both the joined value and the flag's name, while
+/// its absence leaves the separate forms (`-o`, `--output`) to compare
+/// against the whole argument. The oracle helpers below keep their own
+/// scans: `fuzzStripOutput` checks the walk against them, and a check
+/// that shared the walk's classifier would agree with its own bug.
+fn argSpec(arg: []const u8) union(enum) {
+    output_separate,
+    output_joined: []const u8,
+    other: struct { name: []const u8, joined: bool },
+} {
+    if (std.mem.eql(u8, arg, "-o")) return .output_separate;
+    if (!std.mem.startsWith(u8, arg, "--")) return .{ .other = .{ .name = arg, .joined = false } };
+    if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+        const name = arg[0..eq];
+        if (std.mem.eql(u8, name, "--output")) return .{ .output_joined = arg[eq + 1 ..] };
+        return .{ .other = .{ .name = name, .joined = true } };
+    }
+    if (std.mem.eql(u8, arg, "--output")) return .output_separate;
+    return .{ .other = .{ .name = arg, .joined = false } };
+}
+
 fn outputSpec(arg: []const u8) ?union(enum) { joined: []const u8, separate } {
     if (std.mem.eql(u8, arg, "-o") or std.mem.eql(u8, arg, "--output")) return .separate;
     const prefix = "--output=";
@@ -1000,11 +1028,12 @@ pub fn stripOutput(
             i += 1;
             continue;
         }
-        if (outputSpec(arg)) |spec| {
+        const spec = argSpec(arg);
+        if (spec == .output_separate or spec == .output_joined) {
             const flag_at = i;
             const value = switch (spec) {
-                .joined => |joined| joined,
-                .separate => blk: {
+                .output_joined => |joined| joined,
+                .output_separate => blk: {
                     if (i + 1 >= argv.len) {
                         if (out) |*list| list.deinit(gpa);
                         return .{ .mode = mode, .argv = argv, .failure = "-o needs a format: auto, text, or json" };
@@ -1012,6 +1041,7 @@ pub fn stripOutput(
                     i += 1;
                     break :blk argv[i];
                 },
+                .other => unreachable,
             };
             const parsed = parseMode(value) orelse {
                 if (out) |*list| list.deinit(gpa);
@@ -1035,7 +1065,7 @@ pub fn stripOutput(
             i += 1;
             continue;
         }
-        const flag = flagArg(arg);
+        const flag = spec.other;
         if (takes_value(flag.name) and !flag.joined) {
             if (out) |*list| {
                 try list.append(gpa, arg);

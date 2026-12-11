@@ -75,14 +75,24 @@ awk '
     # again for the run -- two whole-line copies and the same bytes
     # scanned twice on every line of every Markdown file. `stripped` is
     # the same slice the copy held, taken once at the end here.
+    # The copy itself is taken only for a fence candidate now: the caller
+    # reads `stripped` only to test its first three bytes for ```/~~~
+    # (and, past that test, its first byte and the bytes after the run),
+    # and reads `run`/`core` only inside that test, so a prose line --
+    # the bulk of every file -- needs neither the whole-line slice nor
+    # the run walk over its first character. Its first byte past the
+    # indent answers the candidate test alone, and the slice and the
+    # walk are taken, on `line` itself rather than on a copy, only when
+    # that byte is a fence character.
     n = 0
     while (substr(line, n + 1, 1) == " " && n < 4) n++
     if (n == 4) { stripped = ""; run = 0; core = ""; return }
+    c = substr(line, n + 1, 1)
+    if (c == "") { stripped = ""; run = 0; core = ""; return }
+    if (c != "`" && c != "~") { stripped = c; run = 1; core = c; return }
     s = substr(line, n + 1)
     stripped = s
     run = 0
-    if (s == "") { core = ""; return }
-    c = substr(s, 1, 1)
     i = 1
     while (substr(s, i, 1) == c) { run++; i++ }
     # A closing fence may carry trailing spaces or tabs and nothing else
@@ -180,16 +190,22 @@ awk '
 # in ARGV are walked in order so an empty file -- no record at all -- is still
 # named: its last line is blank, as `tail -n 1` of it read.
 awk '
-  function emit(file, rec,   n, parts, ends_nl) {
+  function emit(file, rec,   len, ends_nl, blank) {
     if (file == "") return
-    ends_nl = (length(rec) > 0 && substr(rec, length(rec), 1) == "\n")
-    if (length(rec) > 0 && !ends_nl)
+    len = length(rec)
+    ends_nl = (len > 0 && substr(rec, len, 1) == "\n")
+    if (len > 0 && !ends_nl)
       printf "%s: no newline at the end of the file; the next diff reports the last line as changed\n", file
-    if (length(rec) == 0) { printf "%s: a blank line at the end of the file\n", file; return }
-    n = split(rec, parts, "\n")
-    if (ends_nl) {
-      if (n >= 2 && parts[n - 1] == "") printf "%s: a blank line at the end of the file\n", file
-    } else if (parts[n] == "") printf "%s: a blank line at the end of the file\n", file
+    if (len == 0) { printf "%s: a blank line at the end of the file\n", file; return }
+    # The last line alone decides the blank check, and it is blank exactly
+    # when the body (the record minus its trailing newline) is empty or
+    # ends with a newline: two single-byte reads at the tail. The split
+    # this replaced allocated one array element per line of every
+    # Markdown file to answer a two-byte question about its tail, and
+    # kept only the last two elements it built.
+    blank = (len == ends_nl)
+    if (!blank && substr(rec, len - ends_nl, 1) == "\n") blank = 1
+    if (blank) printf "%s: a blank line at the end of the file\n", file
   }
   BEGIN {
     RS = sprintf("%c", 1)
