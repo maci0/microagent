@@ -324,6 +324,28 @@ new_job() {
 }
 
 mkdir -p "$jobs_dir" || exit 2
+# Cap an unset HARBOR_JOBS by the CPUs this process may run on, not the
+# machine's total: `nproc` (os.sysconf _SC_NPROCESSORS_ONLN) reports every
+# online CPU, so on a 2-CPU affinity mask of a large host the default 4
+# still launched four containers on two cores and the timing read as
+# machine load, not harness work. `taskset -pc $$` names this shell's
+# affinity list (`1,3-5`, for example); count the CPUs it lists. A host
+# without taskset, or a list that does not parse, keeps the default 4:
+# naming a wrong cap is worse than none, and an explicit HARBOR_JOBS is
+# the operator's own count and is never capped here.
+if [ -z "${HARBOR_JOBS:-}" ]; then
+	affinity_jobs=$(taskset -pc $$ 2>/dev/null | sed -n 's/.*: //p' | tr ',' '\n' | awk '
+		BEGIN { n = 0 }
+		/^[0-9]+-[0-9]+$/ { split($0, r, "-"); n += r[2] - r[1] + 1; next }
+		/^[0-9]+$/ { n += 1 }
+		END { print n }')
+	case "$affinity_jobs" in
+	''|*[!0-9]*|0) affinity_jobs= ;;
+	esac
+	if [ -n "$affinity_jobs" ] && [ "$affinity_jobs" -lt "$jobs" ]; then
+		jobs=$affinity_jobs
+	fi
+fi
 job_log=""
 # The child `run_tail` is currently waiting on, or empty. A foreground child
 # defers this shell's traps until it exits, so a TERM sent to this script
