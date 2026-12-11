@@ -2097,29 +2097,38 @@ test "isPinned reads safely while records write and the log closes" {
     var stop: std.atomic.Value(bool) = .init(false);
     var saw_unpinned: std.atomic.Value(bool) = .init(false);
     var closing: std.atomic.Value(bool) = .init(false);
+    var reads: std.atomic.Value(u32) = .init(0);
     const Worker = struct {
-        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, done: *std.atomic.Value(bool), bad: *std.atomic.Value(bool), is_closing: *std.atomic.Value(bool)) void {
+        fn run(io_: Io, arena_: std.mem.Allocator, slot: *?Session, done: *std.atomic.Value(bool), bad: *std.atomic.Value(bool), is_closing: *std.atomic.Value(bool), reads_: *std.atomic.Value(u32)) void {
             var result: chat.ChatResult = .{ .completion_tokens = 1 };
             while (!done.load(.acquire)) {
                 // A false here is only a torn read while the store is
                 // certainly open: once `closing` is set the null slot
                 // answers false rightly, and that answer is not the bug.
                 if (!isPinned(slot) and !is_closing.load(.acquire)) bad.store(true, .release);
+                _ = reads_.fetchAdd(1, .acq_rel);
                 writeRecord(io_, arena_, slot, 1, &result);
             }
         }
     };
     var tasks: std.Io.Group = .init;
     defer tasks.cancel(io);
-    try tasks.concurrent(io, Worker.run, .{ io, arena, &session, &stop, &saw_unpinned, &closing });
-    try tasks.concurrent(io, Worker.run, .{ io, arena, &session, &stop, &saw_unpinned, &closing });
+    try tasks.concurrent(io, Worker.run, .{ io, arena, &session, &stop, &saw_unpinned, &closing, &reads });
+    try tasks.concurrent(io, Worker.run, .{ io, arena, &session, &stop, &saw_unpinned, &closing, &reads });
     // Let both workers run under the reader, then close under them: the
     // closer takes `write_mutex`, so it waits out any record in flight and
-    // later records read the null slot and write nothing.
+    // later records read the null slot and write nothing. Waiting on the
+    // read count rather than a fixed fifty milliseconds: the fixed wait
+    // passed vacuously when neither worker was scheduled inside it and
+    // `stop` then silenced both before their first read, so no read ever
+    // raced a write and the torn-read answer below was never exercised.
+    // The bound stays generous, and two reads expiring unused means the
+    // threaded pool never ran the workers here, which the assert refuses.
     var waited_ns: i64 = 0;
-    while (waited_ns < 50 * std.time.ns_per_ms) : (waited_ns += std.time.ns_per_ms) {
+    while (reads.load(.acquire) < 2 and waited_ns < 5 * std.time.ns_per_s) : (waited_ns += std.time.ns_per_ms) {
         io.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch break;
     }
+    try std.testing.expect(reads.load(.acquire) >= 2);
     closing.store(true, .release);
     close(io, &session);
     stop.store(true, .release);

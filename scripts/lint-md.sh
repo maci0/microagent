@@ -29,6 +29,13 @@ test "${1:-}" != "" || { echo "usage: lint-md.sh <file.md> [file.md ...]" >&2; e
 # named beside real files aborts the pass before the rest are checked.
 for file in "$@"; do
   test -f "$file" || { echo "lint-md.sh: $file: not a regular file" >&2; exit 1; }
+  # A regular file this user cannot read (`test -f` passes on it) died in
+  # awk with a bare "cannot open" and exit 2: no finding named it, the
+  # rest of the set was never checked, and findings the first pass had
+  # already written sat unprinted in the temp that `set -e` abandoned.
+  # Refusing here names the file and the reason in this script's own
+  # words, before either pass starts, as the not-a-file refusal above.
+  test -r "$file" || { echo "lint-md.sh: $file: not readable, so no line of it was checked" >&2; exit 1; }
 done
 
 tmp="$(mktemp)"
@@ -181,8 +188,17 @@ awk '
   BEGIN {
     RS = sprintf("%c", 1)
     SOH = RS
-    for (i = 1; i < ARGC; i++) files[i] = ARGV[i]
-    nfiles = ARGC - 1
+    # A name passed twice is walked once: the second occurrence has no
+    # record of its own (awk hands its bytes to the first), so the walk
+    # below emitted it from an empty record and reported a blank line at
+    # its end over a file that ends in a newline. The set the Makefile passes has
+    # no duplicates, so this shapes only a hand-passed list.
+    nfiles = 0
+    for (i = 1; i < ARGC; i++) {
+      dup = 0
+      for (j = 1; j <= nfiles; j++) if (files[j] == ARGV[i]) dup = 1
+      if (!dup) files[++nfiles] = ARGV[i]
+    }
     idx = 1; cur = ""; rec = ""
   }
   {
