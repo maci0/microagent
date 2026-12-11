@@ -220,6 +220,14 @@ for filename in sys.argv[1:]:
         job_permissions = job.get("permissions")
         if text_of(job_permissions) == "write-all":
             workflow_message(job_permissions, f"job {label} requests permissions: write-all; name the scopes it needs")
+        # A job that calls a reusable workflow runs that workflow, not its
+        # own steps: Actions has no steps of its own to run on a caller, so
+        # a `steps:` beside a job-level `uses:` is never executed. It reads
+        # in review as the check that ran while the caller shipped nothing,
+        # the same silent pass as a dropped scenario, rather than an error
+        # the runner reports. Refuse the combination here.
+        if "uses" in job and "steps" in job:
+            workflow_message(job_key, f"job {label} declares both uses: and steps:, so its steps never run: a reusable-workflow caller has no steps of its own")
         steps = job.get("steps")
         if not isinstance(steps, yaml.SequenceNode):
             continue

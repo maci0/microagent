@@ -177,6 +177,16 @@ for agent in $agents; do
 	# Only microagent prints a machine-readable cumulative total.
 	tokens=$(awk '{ s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v }' "$work/out" 2>/dev/null)
 	[ -z "$tokens" ] && tokens=-
+	# The prompt asks for exactly "pong" and this row claims a one-shot wall
+	# time for answering it. A harness that exits 0 without the word did no
+	# such work -- a no-op or a stub that prints nothing reads here as the
+	# fastest measured row -- so the row is a measured failure, not a result.
+	if [ "$rc" -eq 0 ] && ! grep -q pong "$work/out" 2>/dev/null; then
+		printf '%s: %s exited 0 without answering the pong prompt, so its wall time below measures no request\n' "$0" "$agent" >&2
+		wall="no-answer"
+		tokens=-
+		failed=1
+	fi
 	if [ "$rc" -ne 0 ]; then
 		wall="fail($rc)"
 		tokens=-

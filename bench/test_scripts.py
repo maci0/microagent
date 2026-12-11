@@ -107,9 +107,93 @@ def check_gauntlet_elapsed_rounding() -> None:
         expect(result.returncode == 0 and result.stdout == want, (readings, want, result))
 
 
+def check_overhead_no_answer() -> None:
+    """A one-shot run that never answered is not the fastest measured row.
+
+    `bench/overhead.sh` asks for exactly pong and reports the wall time of
+    running it. A harness that exits 0 printing nothing else did no such
+    work, so its near-zero wall time read as a measured startup beside real
+    answers and the run exited 0. The row is `no-answer` and the run fails,
+    the same measured-failure exit a nonzero rc takes here. A stand-in that
+    answers pong is the control: it still measures.
+    """
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        commands = directory / "bin"
+        commands.mkdir()
+        env = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}", BENCH_WORK=str(directory / "work"))
+        # Names portable.sh's harness_argv knows, or overhead.sh skips the
+        # agent as unmeasurable before the pong prompt is ever run.
+        executable(commands / "microagent", "import sys\nsys.exit(0)\n")
+        executable(commands / "claude", "import sys\nprint('pong')\n")
+        executable(
+            commands / "hyperfine",
+            "import pathlib,sys\n"
+            "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
+            'destination.write_text(\'{"results":[{"mean":0.001}]}\')\n',
+        )
+        silent = run(ROOT / "bench/overhead.sh", "microagent", env=env)
+        expect(silent.returncode == 1 and "no-answer" in silent.stdout and "without answering" in silent.stderr, silent)
+        answered = run(ROOT / "bench/overhead.sh", "claude", env=env)
+        expect(answered.returncode == 0 and "no-answer" not in answered.stdout, answered)
+
+
+def check_gauntlet_verify_failed(directory: Path, env: dict[str, str]) -> None:
+    """A gauntlet row whose verify failed fails the run, not only the row.
+
+    `bench/gauntlet.sh` records `verify: FAILED` for a patched tree its own
+    check refused, but the script's exit was the missing-harness refusal
+    alone, so it exited 0 over a broken diff: a caller gating on the exit
+    merged what the row said not to. The row is kept and the exit is the
+    measured failure, `1`, the code `bench/overhead.sh` gives a failed run.
+    """
+    fixture = directory / "verify-failed"
+    bench = fixture / "bench"
+    bench.mkdir(parents=True)
+    for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py"):
+        (bench / name).write_bytes((ROOT / "bench" / name).read_bytes())
+    (bench / "gauntlet.sh").write_bytes((ROOT / "bench/gauntlet.sh").read_bytes())
+    git = shutil.which("git")
+    expect(git is not None, "Git is required for the gauntlet verify fixture")
+    # because: initialize only this private temporary checkout for the real benchmark clone
+    subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
+    # because: stage the synthetic checkout, without touching this project's index
+    subprocess.run([git, "-C", str(fixture), "add", "-A"], check=True)  # noqa: S603
+    # because: record the fixture commit that gauntlet.sh checks out
+    subprocess.run(  # noqa: S603
+        [
+            git,
+            "-C",
+            str(fixture),
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "user.name=fixture",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        check=True,
+    )
+    commands = directory / "bin"
+    executable(commands / "gauntlet", "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 1')\n")
+    executable(commands / "verify-agent", "pass\n")
+    verify_env = dict(env, GAUNTLET_WORK=str(directory / "verify-work"), GAUNTLET_VERIFY="false")
+    result = run(bench / "gauntlet.sh", "verify-agent", env=verify_env)
+    expect(result.returncode == 1 and "FAILED" in result.stdout, result)
+    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    expect(row["verify"] == "FAILED", row)
+    ok_env = dict(
+        env, GAUNTLET_WORK=str(directory / "verify-work-ok"), GAUNTLET_VERIFY="true", GAUNTLET_RUN_ID="verify-ok-run"
+    )
+    result = run(bench / "gauntlet.sh", "verify-agent", env=ok_env)
+    expect(result.returncode == 0 and "FAILED" not in result.stdout, result)
+
+
 def check() -> None:
     check_row_counts()
     check_gauntlet_elapsed_rounding()
+    check_overhead_no_answer()
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         commands = directory / "bin"
@@ -119,14 +203,15 @@ def check() -> None:
             check_workflows(directory, env)
             return
 
-        executable(commands / "broken-bench-agent", "import sys\nsys.exit(0 if sys.argv[1] == '--version' else 7)\n")
+        # A harness_argv name, or overhead.sh skips it before the failing call.
+        executable(commands / "gemini", "import sys\nsys.exit(0 if sys.argv[1] == '--version' else 7)\n")
         executable(
             commands / "hyperfine",
             "import pathlib,sys\n"
             "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
             'destination.write_text(\'{"results":[{"mean":0.001}]}\')\n',
         )
-        result = run(ROOT / "bench/overhead.sh", "broken-bench-agent", env=env)
+        result = run(ROOT / "bench/overhead.sh", "gemini", env=env)
         expect(result.returncode == 1 and "fail(7)" in result.stdout, result)
 
         check_instructions(directory, env)
@@ -219,6 +304,7 @@ def check() -> None:
         check_hardening(directory)
         check_macos_floor(directory)
         check_man(directory, env)
+        check_gauntlet_verify_failed(directory, env)
 
 
 def check_harbor_ceilings(root: Path, env: dict[str, str], record: Path, ceilings: Path) -> None:
@@ -1077,13 +1163,15 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
         "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 12,345')\n"
         "print('{\"total_tokens\":123}')\n"
     )
-    for name in ("row-agent", "gauntlet"):
+    # kimi, not row-agent: portable.sh's harness_argv knows it, so run.sh
+    # actually runs it instead of recording argv-error.
+    for name in ("kimi", "gauntlet"):
         executable(directory / "bin" / name, body)
     run_id = 'fixture"\\\nrun'
     env = dict(env, BENCH_RUN_ID=run_id, GAUNTLET_RUN_ID=run_id, GAUNTLET_WORK=str(directory / "reviews"))
     for name, results, agent in (
-        ("run.sh", "results.jsonl", "row-agent"),
-        ("gauntlet.sh", "gauntlet-results.jsonl", 'row-agent:model"\\tag'),
+        ("run.sh", "results.jsonl", "kimi"),
+        ("gauntlet.sh", "gauntlet-results.jsonl", 'kimi:model"\\tag'),
     ):
         # One run id per variant, because a run records each measurement once: the
         # error row below is a second measurement of the same (agent, task) under
@@ -1100,8 +1188,8 @@ def check_rows(directory: Path, env: dict[str, str]) -> None:
                 expect(row.get("lines") == "n/a" if name == "run.sh" else row["changed_files"] is None, row)
         check_rows_rewritten_once(bench / name, bench / results, env, variant, agent)
     for name, results, agent in (
-        ("run.sh", "results.jsonl", "row-agent"),
-        ("gauntlet.sh", "gauntlet-results.jsonl", 'row-agent:model"\\tag'),
+        ("run.sh", "results.jsonl", "kimi"),
+        ("gauntlet.sh", "gauntlet-results.jsonl", 'kimi:model"\\tag'),
     ):
         check_rows_distinct_runs_kept(bench / name, bench / results, env, agent)
     check_rows_concurrent(fixture, env)
@@ -1357,7 +1445,7 @@ def check_parallel(fixture: Path, env: dict[str, str]) -> None:
         "while not pathlib.Path(os.environ['RELEASE']).exists(): time.sleep(0.01)\n"
         "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 123')\n"
     )
-    for name in ("row-agent", "gauntlet"):
+    for name in ("kimi", "gauntlet"):
         executable(commands / name, body)
     for name in ("run.sh", "gauntlet.sh"):
         calls = fixture / "calls"
@@ -1370,7 +1458,7 @@ def check_parallel(fixture: Path, env: dict[str, str]) -> None:
                 processes.append(
                     # because: overlapping actual scripts run only the local waiting fixture
                     subprocess.Popen(  # noqa: S603
-                        ["/bin/sh", str(fixture / "bench" / name), "row-agent"],
+                        ["/bin/sh", str(fixture / "bench" / name), "kimi"],
                         env=dict(env, CALLS=str(calls), RELEASE=str(release)),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,

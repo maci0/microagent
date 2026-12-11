@@ -152,6 +152,11 @@ printf '%s: work saved in %s\n' "$0" "$work_root" >&2
 # gives a row it could not measure, so a missing harness cannot read as a
 # completed review and leaves no row a reader could mistake for a zero.
 skipped=0
+# A verify the project's own check failed is a measured failure, never a
+# silent one: the row below records FAILED, but the exit that follows it must
+# say a patched tree did not verify, or this script exits 0 over a broken
+# diff and a caller gating on it merges one.
+any_failed=0
 printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' agent passed failed files wall_s tokens verify rc
 printf '%s\n' "-------------------------------------------------------------------------------------------------------"
 
@@ -266,7 +271,7 @@ EOF_COUNTS
 	# ceiling reserves for it.
 	verify=-
 	if [ -n "$verify_cmd" ]; then
-		if run_bounded 600 "$dir" sh -c "$verify_cmd" >"$dir/.verify.log" 2>&1; then verify=ok; else verify=FAILED; fi
+		if run_bounded 600 "$dir" sh -c "$verify_cmd" >"$dir/.verify.log" 2>&1; then verify=ok; else verify=FAILED; any_failed=1; fi
 	fi
 
 	printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" "$passed" "$failed" "$changed" "$elapsed" "$tokens" "$verify" "$rc"
@@ -274,5 +279,10 @@ EOF_COUNTS
 done
 
 # Every harness named above ran, or this run says so with the refusal code
-# bench/instructions.sh uses for a measurement it could not take.
-exit "$skipped"
+# bench/instructions.sh uses for a measurement it could not take. A verify
+# failure is the measured failure bench/overhead.sh exits 1 for; the refusal
+# above stays the stronger answer when both hold.
+if [ "$skipped" -ne 0 ]; then
+	exit "$skipped"
+fi
+exit "$any_failed"
