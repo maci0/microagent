@@ -262,6 +262,36 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
     const blocks = params.object.get("prompt") orelse return error.InvalidParams;
     if (blocks != .array) return error.InvalidParams;
     var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    // Reserving the text the blocks already carry (over-counting only the
+    // fixed per-resource framing) makes the parse one allocation instead
+    // of doubling from empty on every block append, capped at the prompt
+    // ceiling so a frame cannot reserve past what is accepted. The scan
+    // only sizes the reserve; the fill below still validates every field.
+    {
+        var total: usize = 0;
+        for (blocks.array.items) |block| {
+            if (block != .object) continue;
+            const kind = block.object.get("type") orelse continue;
+            if (kind != .string) continue;
+            if (std.mem.eql(u8, kind.string, "text")) {
+                const text = block.object.get("text") orelse continue;
+                if (text == .string) total +|= text.string.len;
+            } else if (std.mem.eql(u8, kind.string, "resource")) {
+                const resource = block.object.get("resource") orelse continue;
+                if (resource != .object) continue;
+                const uri = resource.object.get("uri") orelse continue;
+                if (uri == .string) total +|= uri.string.len +| 32;
+                if (resource.object.get("text")) |text_value| {
+                    if (text_value == .string) total +|= text_value.string.len +| 1;
+                }
+            } else if (std.mem.eql(u8, kind.string, "resource_link")) {
+                const uri = block.object.get("uri") orelse continue;
+                if (uri == .string) total +|= uri.string.len * 2 +| 32;
+            }
+        }
+        try out.ensureTotalCapacity(allocator, @min(total, max_prompt_bytes));
+    }
     for (blocks.array.items) |block| {
         if (block != .object) return error.InvalidParams;
         const kind = try stringField(block, "type");

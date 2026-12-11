@@ -375,6 +375,11 @@ MEASURED_ACP_PROMPT = re.compile(r"(prompt (?:finished in|failed after) )\d+(ms)
 # carries and the model time beside it. Every other byte of the line is what the
 # run did, and a replay has to reproduce it.
 MEASURED_RECORD = re.compile(r'"(ts|elapsed_ms)":\d+')
+# The retry waits the two retry cases read out of a run's stderr. Compiled
+# once beside the other patterns above rather than per call, so the check
+# does not recompile the same pattern on every run it inspects.
+RETRY_WAITS_3 = re.compile(r"HttpConnectionClosing\), retrying in (\d+)ms \(attempt ([23])/3\)")
+RETRY_WAITS_4 = re.compile(r"retrying in (\d+)ms \(attempt ([234])/4\)")
 
 
 def without_measurements(text: str) -> str:
@@ -800,7 +805,7 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             DropHead.drops = 3
             result = invoke(binary, root, url, ["stop at the retry cap"], "", **env)
             expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 3, result)
-            waits = re.findall(r"HttpConnectionClosing\), retrying in (\d+)ms \(attempt ([23])/3\)", result.stderr)
+            waits = RETRY_WAITS_3.findall(result.stderr)
             expect([attempt for _, attempt in waits] == ["2", "3"], result.stderr)
             expect(all(1000 <= int(wait) <= 1500 for wait, _ in waits), result.stderr)
             expect("will not be sent again" in result.stderr, result)
@@ -815,7 +820,7 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             path.write_text("rate_limit_attempts = 4\nrate_limit_backoff_ms = 20\n")
             result = invoke(binary, root, url, ["retry mixed failures"], "", **env)
             expect(result.returncode == 0 and len(Provider.seen) == 4, result)
-            waits = re.findall(r"retrying in (\d+)ms \(attempt ([234])/4\)", result.stderr)
+            waits = RETRY_WAITS_4.findall(result.stderr)
             expect([attempt for _, attempt in waits] == ["2", "3", "4"], result.stderr)
             expect(all(n <= int(wait) <= n + n // 2 for (wait, _), n in zip(waits, (20, 20, 40), strict=True)), result)
             expect(all(req == Provider.seen[0] for req in Provider.seen), Provider.seen)
@@ -1558,12 +1563,16 @@ def check_acp_duplicate_prompt(binary: Path, root: Path, url: str) -> None:
         }
         # `seen` is never cleared between checks; count from here.
         before = len(Provider.seen)
-        client.stdin.write((json.dumps(frame) + "\n").encode())
+        # Serialised once: the retry below resends the exact bytes, so a
+        # second dumps(frame) here would redo the same walk for the same
+        # string (and could not differ anyway, frame being unmutated).
+        frame_bytes = (json.dumps(frame) + "\n").encode()
+        client.stdin.write(frame_bytes)
         client.stdin.flush()
         first = reply_line(client, dup_id)
         expect(len(Provider.seen) == before + 1, Provider.seen[before:])
         # The exact bytes again, as a retry after a lost reply sends them.
-        client.stdin.write((json.dumps(frame) + "\n").encode())
+        client.stdin.write(frame_bytes)
         client.stdin.flush()
         second = reply_line(client, dup_id)
         expect(second == first, (first, second))

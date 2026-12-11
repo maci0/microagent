@@ -316,6 +316,11 @@ pub const Telemetry = struct {
     mutex: Io.Mutex = .init,
     /// Finished spans, comma-joined OTLP JSON objects.
     spans: std.ArrayList(u8) = .empty,
+    /// Scratch for the span being encoded, reused across `record` calls
+    /// instead of allocated and freed per span. Held under `mutex` while
+    /// it is written and drained into `spans`, so concurrent callers share
+    /// one buffer without racing it.
+    span_scratch: std.ArrayList(u8) = .empty,
     points: std.ArrayList(Point) = .empty,
     /// Spans and observations lost to a full buffer since the last export.
     dropped: usize = 0,
@@ -343,6 +348,7 @@ pub const Telemetry = struct {
         // Only `ticker`'s task is ever cancelled, and it has been joined.
         t.flush() catch {};
         t.client.deinit();
+        t.span_scratch.deinit(t.gpa);
         t.spans.deinit(t.gpa);
         for (t.points.items) |p| {
             t.gpa.free(p.model);
@@ -476,18 +482,27 @@ pub const Telemetry = struct {
         if (!t.cfg.traces) return;
         // A parent that was not sampled asks for no spans below it.
         if (t.cfg.parent) |p| if (!p.sampled) return;
-        var span: Io.Writer.Allocating = .init(t.gpa);
-        defer span.deinit();
+        // One scratch buffer for every span, grown only when a larger span
+        // arrives and held across calls: allocating a fresh writer per
+        // span freed and reallocated the same few hundred bytes on every
+        // chat and tool span. The lock is held for the whole encode+drain
+        // so no concurrent caller writes into the buffer mid-span.
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        // Adoption keeps the previous span's bytes at the front of the
+        // writer buffer (`fromArrayList` sets `end` to the old length), so
+        // hand the scratch back empty first: `clearRetainingCapacity`
+        // resets the length while keeping the allocation the next span
+        // reuses, grown only when a span needs more than the last did.
+        t.span_scratch.clearRetainingCapacity();
+        var span = std.Io.Writer.Allocating.fromArrayList(t.gpa, &t.span_scratch);
+        defer t.span_scratch = span.toArrayList();
         t.writeSpan(&span.writer, id, parent, name, kind, started, attrs, failure) catch {
-            t.mutex.lockUncancelable(t.io);
-            defer t.mutex.unlock(t.io);
             t.dropped += 1;
             return;
         };
-        t.mutex.lockUncancelable(t.io);
-        defer t.mutex.unlock(t.io);
         const json = span.written();
-        if (t.spans.items.len + json.len + 1 > max_pending_span_bytes) {
+        if (json.len > max_pending_span_bytes or t.spans.items.len + json.len + 1 > max_pending_span_bytes) {
             t.dropped += 1;
             return;
         }
