@@ -1059,6 +1059,10 @@ fn defuseFences(arena: std.mem.Allocator, text: []const u8, marked: *usize) ![]c
     if (std.mem.indexOf(u8, text, "repository instructions") == null) return text;
 
     var out: std.ArrayList(u8) = .empty;
+    // The output is the input plus one byte per marked fence, so reserving the
+    // input's length once keeps the copy to a single allocation at the cap
+    // rather than the doubling ladder's repeated copies of a 128 KiB file.
+    try out.ensureTotalCapacity(arena, text.len);
     var at: usize = 0;
     while (at < text.len) {
         // A line ends at a newline or at a bare carriage return. Instructions
@@ -1270,6 +1274,10 @@ fn systemText(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, cw
     // answer format that uses those words as a call to them.
     if (!offers_tools) return std.mem.trimStart(u8, try std.mem.concat(arena, u8, &.{ extra, agents_block }), "\n");
     var text: std.ArrayList(u8) = .empty;
+    // Every piece below is appended whole, so the total is known before the
+    // first append: reserve it once rather than copying the growing prompt
+    // through the doubling ladder on every startup.
+    try text.ensureTotalCapacity(arena, conversation_mod.system_prompt.len + extra.len + skill_block.len + agents_block.len + 256);
     try text.appendSlice(arena, conversation_mod.system_prompt);
     // Keep operator-global sections ahead of directory-specific ones (`cwd`
     // and `AGENTS.md`) so the shared prefix across repositories and worktrees
@@ -5089,6 +5097,10 @@ const tool_entry_prefix = "{\"type\":\"function\",\"function\":{\"name\":\"";
 /// line, `[` first and `]` last, so what a run adds is appended the same way.
 fn builtinToolsJson(arena: std.mem.Allocator, disabled: std.EnumSet(chat_mod.Tool)) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    // The output is at most the constant it filters, so reserving that length
+    // once keeps a disabled-tools run to one allocation instead of the
+    // doubling ladder's repeated copies of the whole schema.
+    try out.ensureTotalCapacity(arena, tools_json.len);
     try out.appendSlice(arena, "[\n");
     var lines = std.mem.splitScalar(u8, tools_json, '\n');
     while (lines.next()) |line| {
