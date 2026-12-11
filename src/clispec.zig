@@ -101,9 +101,9 @@ const Doc = struct {
         if (!self.pretty) return;
         try self.w.writeByte('\n');
         // One write for the whole indent rather than one per level. The
-        // depth cannot reach `first`'s length (12) without indexing past
-        // it in `beginObj`/`beginArr` first, so twice the depth never
-        // exceeds the spaces held here.
+        // depth is refused past `first`'s length (12) by `beginObj` and
+        // `beginArr` before it can index past it, and twice a depth of 11
+        // never exceeds the spaces held here.
         const spaces = "                        ";
         try self.w.writeAll(spaces[0 .. self.depth * 2]);
     }
@@ -152,6 +152,11 @@ const Doc = struct {
     }
 
     fn beginObj(self: *Doc) !void {
+        // `first` holds one flag per depth and the indent holds twice the
+        // deepest depth of spaces; past depth 11 both would index out of
+        // bounds. The schema nests four deep, so refusing the twelfth
+        // level costs no document this writer emits.
+        if (self.depth >= self.first.len - 1) return error.TooDeep;
         try self.w.writeByte('{');
         self.depth += 1;
         self.first[self.depth] = true;
@@ -165,6 +170,7 @@ const Doc = struct {
     }
 
     fn beginArr(self: *Doc) !void {
+        if (self.depth >= self.first.len - 1) return error.TooDeep;
         try self.w.writeByte('[');
         self.depth += 1;
         self.first[self.depth] = true;
@@ -204,17 +210,26 @@ fn stdoutPretty(io: std.Io) bool {
 /// program already does at every other budget.
 const max_message_bytes = 800;
 const max_hint_bytes = 400;
+/// The kind field's own budget, clamped like the other two: every kind this
+/// program writes is a short literal (`failure`, `incomplete`, ...), so 32
+/// bytes is ample for any of them, and bounding it is what lets the buffer
+/// below reserve its worst-case escapes instead of discovering them at
+/// write time. A kind past the budget reads back truncated to a whole
+/// character at the cut, the same cut `message` and `hint` take.
+const max_kind_bytes = 32;
 
 /// The envelope's storage, sized for the worst case of what it holds: every
-/// byte of both fields is a C0 control, and `writeJsonString` writes each of
-/// those as a six-byte `\u00XX` escape. A buffer sized for the raw bytes
-/// instead makes `writeError` fail its own write and return with nothing on
-/// stderr at all, which is a run that exits 2 with no diagnostic.
-const error_envelope_bytes = 6 * (max_message_bytes + max_hint_bytes) + 64;
+/// byte of all three fields is a C0 control, and `writeJsonString` writes
+/// each of those as a six-byte `\u00XX` escape. A buffer sized for the raw
+/// bytes -- or for two of the three fields, as this was when `kind` took
+/// the spare bytes the fixed 64 allowed -- makes `writeError` fail its own
+/// write and return with nothing on stderr at all, which is a run that
+/// exits 2 with no diagnostic.
+const error_envelope_bytes = 6 * (max_kind_bytes + max_message_bytes + max_hint_bytes) + 64;
 
 fn writeErrorJson(w: *std.Io.Writer, kind: []const u8, message: []const u8, hint: []const u8) !void {
     try w.writeAll("{\"error\":{\"kind\":");
-    try chat.writeJsonString(w, kind);
+    try chat.writeJsonString(w, chat.clamp(kind, max_kind_bytes));
     try w.writeAll(",\"message\":");
     try chat.writeJsonString(w, chat.clamp(message, max_message_bytes));
     try w.writeAll(",\"hint\":");
@@ -1309,6 +1324,54 @@ test "the error envelope holds its whole message in escapes" {
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, w.buffered(), .{});
     const got = parsed.value.object.get("error").?.object.get("message").?.string;
     try std.testing.expectEqualSlices(u8, controls, got);
+}
+
+// The envelope buffer must hold the kind field too, at its worst escape:
+// the buffer above was sized for message+hint escapes plus 64 fixed bytes,
+// so a kind whose escapes exceed the spare made `writeErrorJson` fail its
+// own fixed-buffer write and `writeError` returned with nothing on stderr.
+// Clamping the kind to the same escape budget the buffer reserves keeps
+// every kind the callers pass writable, however long or control-heavy.
+test "the error envelope holds its kind at the escape budget" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const controls = try arena.alloc(u8, max_message_bytes);
+    @memset(controls, 0x01);
+    const hint_controls = try arena.alloc(u8, max_hint_bytes);
+    @memset(hint_controls, 0x01);
+    // A kind of pure C0 controls is the worst escape per byte (six bytes
+    // each); at the reserved budget it must still fit beside maxed fields.
+    const kind = try arena.alloc(u8, max_kind_bytes);
+    @memset(kind, 0x01);
+    var storage: [error_envelope_bytes]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&storage);
+    try writeErrorJson(&w, kind, controls, hint_controls);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, w.buffered(), .{});
+    const err = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualSlices(u8, kind, err.get("kind").?.string);
+    try std.testing.expectEqualSlices(u8, controls, err.get("message").?.string);
+    try std.testing.expectEqualSlices(u8, hint_controls, err.get("hint").?.string);
+}
+
+// `Doc` tracks first-per-depth in a fixed `[12]bool` and indents from a
+// fixed 24-space string, so nesting past depth 11 indexed both past their
+// ends (a panic in safe builds, memory corruption where safety checks are
+// off). The schema this writer emits nests four deep; the guard refuses
+// entering depth 12 as an error instead of writing past the arrays.
+test "Doc refuses nesting past its first-flag table" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    var doc: Doc = .{ .w = &aw.writer, .pretty = true };
+    try doc.beginRoot();
+    // Root is depth 1; arrays to depth 11 fit the table.
+    var depth: usize = 1;
+    while (depth < 11) : (depth += 1) try doc.beginArr();
+    try std.testing.expectError(error.TooDeep, doc.beginArr());
 }
 
 // The byte-packed shapes stay byte-sized: `PackedStruct` below is the owner
