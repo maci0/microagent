@@ -12258,6 +12258,30 @@ test "cstrlen agrees with std.mem.len at every alignment and length" {
     try std.testing.expectEqual(@as(usize, tricky.len), cstrlen(&tricky));
 }
 
+test "cstrlen stops at the first zero lane when later lanes are also zero" {
+    // Every case above puts exactly one zero in the terminator word, so a
+    // scan that reported the highest (or last) zero lane instead of the
+    // lowest (@ctz) passed them all. A real environment block can hold
+    // zero bytes after the terminator in the same word (an empty next
+    // entry), so fill past the terminator with zeros at every alignment
+    // and length and hold the scalar `std.mem.len` exact result.
+    const gpa = std.testing.allocator;
+    for (0..word_bytes) |offset| {
+        for (0..2 * word_bytes + 1) |len| {
+            const cap = offset + len + 2 * word_bytes + 1;
+            const buf = try gpa.alloc(u8, cap);
+            defer gpa.free(buf);
+            @memset(buf, 'a');
+            // Only the terminator and the bytes after it in its word are
+            // zero; the rest of the buffer keeps the nonzero fill.
+            for (buf[offset + len .. offset + len + word_bytes]) |*byte| byte.* = 0;
+            const s: [*:0]const u8 = @ptrCast(buf.ptr + offset);
+            try std.testing.expectEqual(len, cstrlen(s));
+            try std.testing.expectEqual(std.mem.len(s), cstrlen(s));
+        }
+    }
+}
+
 test "cstrlen agrees with std.mem.len on every byte value before the terminator" {
     // The word-at-a-time scan decides a whole word with one subtraction, so
     // the byte before the terminator can borrow into it: a 0x01 there makes
