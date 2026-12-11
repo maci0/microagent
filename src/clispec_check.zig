@@ -3,6 +3,7 @@
 //! go through the entry point.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub fn main(minimal: std.process.Init.Minimal) !void {
     const gpa = std.heap.smp_allocator;
@@ -67,7 +68,15 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
 
     const version_text = try run(gpa, io, bin, &.{ "-o", "text", "--version" }, &env);
     try expectExit(version_text, 0);
-    const want = try arena.print("microagent {s}\n", .{version});
+    // The text line names the build mode: a figure taken from this binary is
+    // comparable only once the mode that produced it travels with it.
+    const mode_text = switch (builtin.mode) {
+        .debug => "Debug",
+        .small => "ReleaseSmall",
+        .safe => "ReleaseSafe",
+        .fast => "ReleaseFast",
+    };
+    const want = try arena.print("microagent {s} ({s})\n", .{ version, mode_text });
     if (!std.mem.eql(u8, version_text.stdout, want)) return error.TextVersion;
     if (startsJson(version_text.stdout)) return error.TextModeWasJson;
 
@@ -76,6 +85,7 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     const ver = try parseObject(arena, version_json.stdout);
     try expectStr(ver, "name", "microagent");
     try expectStr(ver, "version", version);
+    try expectStr(ver, "optimize", mode_text);
     if (ver.get("items") != null) return error.VersionWasCollection;
 
     const acp_help = try run(gpa, io, bin, &.{ "acp", "--help" }, &env);

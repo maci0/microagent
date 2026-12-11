@@ -96,6 +96,17 @@ for agent in $agents; do
 	# machine-wide path is written by two runs at once and read by the other,
 	# so each row's startup number is the other row's measurement.
 	work=$(mktemp -d "$work_root/agent-XXXXXX")
+	# A microagent built in another mode times in that mode: its --version
+	# names the mode, and a figure without it reads as the shipped mode's.
+	# Only microagent's line is read; another harness's version text is its own.
+	if [ "$agent" = microagent ]; then
+		mode_line=$(run_bounded 30 "$work" "$agent" --version 2>/dev/null || true)
+		case "$mode_line" in
+		*"(Debug)"*|*"ReleaseFast"*|*"ReleaseSafe"*)
+			printf '%s: %s built %s, not ReleaseSmall; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$agent" "$mode_line" >&2
+			;;
+		esac
+	fi
 	# The mean is read by the key it is written under, not by its column: a
 	# field position is only right for one layout, and hyperfine's export is
 	# pretty-printed on some releases and a single line on others. Read as a

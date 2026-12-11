@@ -879,7 +879,7 @@ pub fn run(
                     return fail(io, "could not write the version", .{});
                 };
             } else {
-                if (!net.writeOutBestEffort(io, tool_name ++ " " ++ version ++ "\n"))
+                if (!net.writeOutBestEffort(io, clispec.version_line))
                     return fail(io, "could not write the version", .{});
             }
             return 0;

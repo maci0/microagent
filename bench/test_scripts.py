@@ -157,6 +157,14 @@ def check_overhead_no_answer() -> None:
             "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
             'destination.write_text(\'{"results":[{"mean":0.001}]}\')\n',
         )
+        # A microagent --version naming another mode warns on stderr, so a
+        # direct overhead run cannot read a Debug figure as shipped.
+        executable(commands / "microagent", "import sys\nprint('microagent 0.0.0 (Debug)')\n")
+        debug = run(ROOT / "bench/overhead.sh", "microagent", env=env)
+        expect("not ReleaseSmall" in debug.stderr, debug)
+        # Names portable.sh's harness_argv knows, or overhead.sh skips the
+        # agent as unmeasurable before the pong prompt is ever run.
+        executable(commands / "microagent", "import sys\nsys.exit(0)\n")
         silent = run(ROOT / "bench/overhead.sh", "microagent", env=env)
         expect(silent.returncode == 1 and "no-answer" in silent.stdout and "without answering" in silent.stderr, silent)
         answered = run(ROOT / "bench/overhead.sh", "claude", env=env)

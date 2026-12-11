@@ -1591,9 +1591,11 @@ check-hardening:
 # a clean tree, and `check-asset-run` asks the same two questions of the
 # cross-built asset, so the host build and the published one are never checked
 # by different commands.
+check-binary: override OPT := ReleaseSmall
 check-binary: build
 	./$(BIN) --version
 	./$(BIN) update --help >/dev/null
+	@test "$$(./$(BIN) --version)" = "microagent $$($(MAKE) --no-print-directory version) (ReleaseSmall)" || { echo "check-binary: the binary does not name the shipped mode" >&2; exit 1; }
 
 # The published asset for this host, cross-built and started. ci.yml runs it on
 # every push, once per runner that has a published target, and it was the one

@@ -51,6 +51,17 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   inheriting `OPT`, for the same reason, and `make check-hardening` now
   refuses a dynamically linked Linux asset, whose partial RELRO would
   otherwise pass as the full RELRO the fully static assets carry.
+- `microagent --version` now names the build mode in its text line and in
+  its JSON document (`optimize`), and `make check-binary` pins the shipped
+  `ReleaseSmall` spelling, so a timing, benchmark or profile figure records
+  the mode that produced it instead of reading as the shipped mode's whatever
+  mode was on PATH. The direct-script reproductions in `docs/benchmark.md`
+  and the Harbor adapter's `MICROAGENT_BINARY` row now say to build
+  `ReleaseSmall`, and `bench/overhead.sh` warns when a `microagent` on PATH
+  names another mode. The packed mode shape and its line buffer carry
+  compile-time size checks, so the byte-packed form cannot widen back to a
+  word-wide backing integer whose every access is a whole-width load, shift
+  and truncate.
 
 ### Fixed
 

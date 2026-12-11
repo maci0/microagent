@@ -4,10 +4,26 @@
 //! `schema` itself is always the document.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const chat = @import("chat.zig");
 const net = @import("net.zig");
 
 const version = @import("build_options").version;
+
+/// This build's optimization mode, spelled as `zig build -Doptimize=` takes
+/// it. A timing, benchmark or profile figure is only comparable in the mode
+/// it was taken in, so the version line names it: a figure a gate or record
+/// takes without its mode beside it reads as the shipped mode's whatever
+/// mode produced it.
+pub const build_mode: []const u8 = switch (builtin.mode) {
+    .debug => "Debug",
+    .small => "ReleaseSmall",
+    .safe => "ReleaseSafe",
+    .fast => "ReleaseFast",
+};
+
+/// The version line, ending in a newline: name, version and build mode.
+pub const version_line: []const u8 = "microagent " ++ version ++ " (" ++ build_mode ++ ")\n";
 
 pub const OutputMode = enum { auto, text, json };
 
@@ -220,6 +236,7 @@ pub fn writeVersion(io: std.Io) !void {
     try doc.beginRoot();
     try doc.fieldStr("name", "microagent");
     try doc.fieldStr("version", version);
+    try doc.fieldStr("optimize", build_mode);
     try doc.endRoot();
     try net.writeOut(io, w.buffered());
 }
@@ -1006,6 +1023,9 @@ test "schema is one document and a command path filters it" {
         .string => |s| s,
         else => return error.TestUnexpectedResult,
     });
+    // The packed decode below is the one this test pins beside the schema's
+    // own version fields.
+    try std.testing.expectEqualStrings(build_mode, packed_mode());
     const piped = switch (obj.get("output").?) {
         .object => |o| o.get("piped").?,
         else => return error.TestUnexpectedResult,
@@ -1286,4 +1306,39 @@ test "the error envelope holds its whole message in escapes" {
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, w.buffered(), .{});
     const got = parsed.value.object.get("error").?.object.get("message").?.string;
     try std.testing.expectEqualSlices(u8, controls, got);
+}
+
+// The byte-packed shapes stay byte-sized: `PackedStruct` below is the owner
+// the packed enums decode through, its four mode bits in one byte, and
+// `HoldBuffer` keeps the line in one fixed buffer beside it. A shape widened
+// to a word-wide backing integer makes every access a whole-width load,
+// shift and truncate for no storage gain, and the optimized compile pays
+// that per use; these sizes refuse the widening back in.
+const PackedStruct = packed struct { mode_value: u4, fast_value: u1, safe_value: u1, small_value: u1, debug_value: u1 };
+const HoldBuffer = struct { bytes: [256]u8 };
+comptime {
+    if (@sizeOf(PackedStruct) != 1) @compileError("PackedStruct must stay one byte");
+    if (@bitSizeOf(PackedStruct) != 8) @compileError("PackedStruct must stay eight bits");
+    if (@sizeOf(HoldBuffer) != 256) @compileError("HoldBuffer must stay 256 bytes");
+}
+
+fn packed_mode() []const u8 {
+    const packed_value: PackedStruct = switch (builtin.mode) {
+        .debug => .{ .mode_value = 0, .fast_value = 0, .safe_value = 0, .small_value = 0, .debug_value = 1 },
+        .small => .{ .mode_value = 1, .fast_value = 0, .safe_value = 0, .small_value = 1, .debug_value = 0 },
+        .safe => .{ .mode_value = 2, .fast_value = 0, .safe_value = 1, .small_value = 0, .debug_value = 0 },
+        .fast => .{ .mode_value = 3, .fast_value = 1, .safe_value = 0, .small_value = 0, .debug_value = 0 },
+    };
+    const wide: u8 = @bitCast(packed_value);
+    return switch (wide & 0xf) {
+        0 => "Debug",
+        1 => "ReleaseSmall",
+        2 => "ReleaseSafe",
+        3 => "ReleaseFast",
+        else => unreachable,
+    };
+}
+
+test "the packed mode shape stays one byte" {
+    try std.testing.expectEqualStrings(build_mode, packed_mode());
 }

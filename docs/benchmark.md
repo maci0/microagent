@@ -896,17 +896,20 @@ exception column.
 
 ```sh
 make install                        # ReleaseSmall (install pins it), exactly the Zig build.zig.zon names
+zig build -Doptimize=ReleaseSmall # the shipped mode, for the direct scripts below
 export MICROAGENT_API_KEY=...
 export MICROAGENT_BASE_URL=https://openrouter.ai/api/v1
 export MICROAGENT_MODEL=deepseek/deepseek-v4-flash
-sh bench/run.sh microagent kimi opencode
-sh bench/overhead.sh
-GAUNTLET_TIMEOUT=12m GAUNTLET_VERIFY='zig build test' sh bench/gauntlet.sh microagent kimi
+PATH="$PWD/zig-out/bin:$PATH" sh bench/run.sh microagent kimi opencode
+PATH="$PWD/zig-out/bin:$PATH" sh bench/overhead.sh
+GAUNTLET_TIMEOUT=12m GAUNTLET_VERIFY='zig build test' PATH="$PWD/zig-out/bin:$PATH" sh bench/gauntlet.sh microagent kimi
 ```
 
 `make bench`, `make overhead` and `make gauntlet` wrap those three, each building the binary
 (`ReleaseSmall`, the shipped build, whatever `OPT` names) and
-putting it on PATH first. `make instructions CHECK=--check` checks retired instructions against
+putting it on PATH first. A direct script run takes whatever `microagent` PATH names, so the
+`zig build -Doptimize=ReleaseSmall` line above is what keeps its figures in the shipped mode;
+`microagent --version` names the mode the binary was built in. `make instructions CHECK=--check` checks retired instructions against
 `bench/instructions.baseline`. Harbor runs are driven by `bench/harbor.sh`; see
 [integrations/harbor/README.md](../integrations/harbor/README.md).
 

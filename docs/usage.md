@@ -126,8 +126,8 @@ usage: microagent [options] "<prompt>"
                          line is an error envelope with the same exit
                          status. The API key is never printed
   -h, --help             this text ("help" as the only argument too)
-  -V, --version          version. With -o json, one document of name and
-                         version
+  -V, --version          version and build mode. With -o json, one
+                         document of name, version and build mode
 
 every long flag taking a value also takes --flag=value. A flag wins over the environment
 variable for the same option, and wins over one the run could not use:
