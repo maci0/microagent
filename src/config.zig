@@ -189,10 +189,14 @@ pub fn setValue(arena: std.mem.Allocator, text: []const u8, table: []const u8, k
                 // The line's own ending, so a CRLF file stays CRLF throughout
                 // rather than gaining one LF line per rewrite.
                 const ending = if (std.mem.endsWith(u8, before[0 .. before.len - lines.rest.len], "\r\n")) "\r\n" else "\n";
-                if (trailing_comment.len != 0)
-                    try out.appendSlice(arena, try arena.print("{s} = {s} {s}{s}", .{ key, v, trailing_comment, ending }))
-                else
-                    try out.appendSlice(arena, try arena.print("{s} = {s}{s}", .{ key, v, ending }));
+                try out.appendSlice(arena, key);
+                try out.appendSlice(arena, " = ");
+                try out.appendSlice(arena, v);
+                if (trailing_comment.len != 0) {
+                    try out.appendSlice(arena, " ");
+                    try out.appendSlice(arena, trailing_comment);
+                }
+                try out.appendSlice(arena, ending);
             };
             replaced = true;
         } else {
@@ -200,11 +204,27 @@ pub fn setValue(arena: std.mem.Allocator, text: []const u8, table: []const u8, k
         }
     }
     if (!replaced) if (value) |v| {
-        const setting = try arena.print("{s} = {s}\n", .{ key, v });
+        // The setting line goes into `out` (or a fresh buffer for the
+        // splice) with appends rather than a printed copy: the print
+        // allocated the line only for the next call to copy it again.
         if (insertion) |at| {
-            return arena.print("{s}{s}{s}{s}", .{ out.items[0..at], if (table.len != 0 and at != 0 and out.items[at - 1] != '\n') "\n" else "", setting, out.items[at..] });
+            var joined: std.ArrayList(u8) = .empty;
+            try joined.appendSlice(arena, out.items[0..at]);
+            if (table.len != 0 and at != 0 and out.items[at - 1] != '\n') try joined.append(arena, '\n');
+            try joined.appendSlice(arena, key);
+            try joined.appendSlice(arena, " = ");
+            try joined.appendSlice(arena, v);
+            try joined.append(arena, '\n');
+            try joined.appendSlice(arena, out.items[at..]);
+            return joined.items;
         }
-        try out.appendSlice(arena, try arena.print("\n[{s}]\n{s}", .{ table, setting }));
+        try out.appendSlice(arena, "\n[");
+        try out.appendSlice(arena, table);
+        try out.appendSlice(arena, "]\n");
+        try out.appendSlice(arena, key);
+        try out.appendSlice(arena, " = ");
+        try out.appendSlice(arena, v);
+        try out.append(arena, '\n');
     };
     return out.items;
 }

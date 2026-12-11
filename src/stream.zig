@@ -273,7 +273,7 @@ fn applyDeclared(
     // failures leave the run in very different states. Leaky, because the
     // caller resets `scratch` after every frame: the arena `parseFromSlice`
     // wraps around it was one more allocator per frame and nothing freed it.
-    const frame = std.json.parseFromSliceLeaky(StreamFrame, scratch, payload, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const frame = std.json.parseFromSliceLeaky(StreamFrame, scratch, chat_mod.stripBom(payload), .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -678,12 +678,11 @@ pub fn applyFrame(
     // this is a speedup and not a narrowing of what is accepted.
     if (try applyDeclared(scratch, gpa, payload, result, calls, out_buf, unparsable)) return;
 
-    // A provider that writes its stream through a BOM-emitting writer puts the
-    // mark ahead of the first frame, and the parser refuses it there, so the
-    // first chunk read as unparsable and its text was lost. The mark is not
-    // content; one mid-stream stays unparsable, as it should.
-    const clean_payload = chat_mod.stripBom(payload);
-    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, clean_payload, .{}) catch |err| switch (err) {
+    // A BOM ahead of the first frame is stripped before the declared parse
+    // above (see `applyDeclared`), so a frame with the mark takes the fast
+    // path instead of paying a failed declared parse here as well. One
+    // mid-stream still fails both parses and is counted, as it should.
+    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, payload, .{}) catch |err| switch (err) {
         // Counted as unreadable only when it really was: a frame that would not
         // parse is the provider's, and an allocation that failed is this
         // machine's, and telling the operator to look at the provider for the
