@@ -2327,6 +2327,20 @@ fn isCredentialName(name: []const u8) bool {
     // them: a template that was committed with a real value in it is exactly
     // the file a name-based rule must not wave through.
     if (startsWithIgnoreCase(name, ".env")) return true;
+    // Exact prefilter for the suffix walk, as for the extensions above:
+    // `endsWithIgnoreCase(name, ".env")` can only hold when the name's last
+    // folded code point folds to `v`. A non-ASCII tail can fold to `v` only
+    // via a code point past ASCII -- none folds to `v` (`folded_to_ascii`
+    // carries only the long s and the Kelvin sign, to `s` and `k`), so for a
+    // name of at most three folded code points the suffix cannot fit, and
+    // any longer name ending in a byte at or above 0x80 folds to something
+    // other than `v` or to an invalid-byte fold past ASCII. Only an ASCII
+    // tail lowered to `v` passes to the walk; every other tail is exact
+    // false, not a guess.
+    if (name.len < 4) return false;
+    const env_last = name[name.len - 1];
+    if (env_last >= 0x80) return false;
+    if (std.ascii.toLower(env_last) != 'v') return false;
     return endsWithIgnoreCase(name, ".env");
 }
 

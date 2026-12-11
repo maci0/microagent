@@ -370,6 +370,9 @@ sample_median() {
 	_median_lo=
 	_median_hi=
 	_median_n=0
+	_median_odd=$((_median_lines % 2))
+	_median_mid=$(((_median_lines + 1) / 2))
+	_median_hi_at=$((_median_lines / 2 + 1))
 	while IFS= read -r _median_line || [ -n "$_median_line" ]; do
 		_median_n=$((_median_n + 1))
 		case "$_median_line" in
@@ -386,14 +389,16 @@ sample_median() {
 		# Position the middle: for an even count the pair is at n/2 and
 		# n/2 + 1, for an odd count the single middle at (n + 1) / 2. Both
 		# are reached by testing this line's place against the line
-		# count, so no other spelling is kept.
-		if [ $((_median_lines % 2)) -eq 1 ] && [ "$_median_n" -eq $(((_median_lines + 1) / 2)) ]; then
+		# count, so no other spelling is kept. Parity and middle places are
+		# fixed for the call (`_median_odd`, `_median_mid`, `_median_hi_at`
+		# above), so they are not recomputed per sample.
+		if [ "$_median_odd" -eq 1 ] && [ "$_median_n" -eq "$_median_mid" ]; then
 			_median_lo=$_median_line
 		fi
-		if [ $((_median_lines % 2)) -eq 0 ] && [ "$_median_n" -eq $((_median_lines / 2)) ]; then
+		if [ "$_median_odd" -eq 0 ] && [ "$_median_n" -eq "$_median_mid" ]; then
 			_median_lo=$_median_line
 		fi
-		if [ $((_median_lines % 2)) -eq 0 ] && [ "$_median_n" -eq $((_median_lines / 2 + 1)) ]; then
+		if [ "$_median_odd" -eq 0 ] && [ "$_median_n" -eq "$_median_hi_at" ]; then
 			_median_hi=$_median_line
 		fi
 	done <"$_median_file"
@@ -401,7 +406,7 @@ sample_median() {
 		printf 'bench/instructions.sh: %s lines were read where %s samples were counted, so the median would be over a different run than the row measured\n' "$_median_n" "$_median_lines" >&2
 		return 1
 	}
-	if [ $((_median_lines % 2)) -eq 1 ]; then
+	if [ "$_median_odd" -eq 1 ]; then
 		printf '%s\n' "$_median_lo"
 	else
 		printf '%s\n' $((_median_lo + (_median_hi - _median_lo) / 2))

@@ -468,8 +468,7 @@ for file in "$@"; do
     # function the line belongs to now. Pair the citation and the check covers
     # it from then on.
     if [ -z "$sym" ]; then
-      end="${span##*-}"
-      body="$(awk -v a="$want" -v b="$end" 'BEGIN { code = 0 } FNR >= a && FNR <= b { line = $0; sub(/^[ \t]+/, "", line); if (line != "" && line !~ /^\/\//) code = 1 } END { print code }' "$path")"
+      body="$(awk -v a="$want" -v b="$end_span" 'BEGIN { code = 0 } FNR >= a && FNR <= b { line = $0; sub(/^[ \t]+/, "", line); if (line != "" && line !~ /^\/\//) code = 1 } END { print code }' "$path")"
       if [ "$body" != 1 ]; then
         # because: the backticks are literal Markdown in the message, not a command substitution
         # shellcheck disable=SC2016
