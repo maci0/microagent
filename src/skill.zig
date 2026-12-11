@@ -333,7 +333,13 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             net.note(io, arena, "microagent: skills directory {s} holds more than the {d} skills this run retains; the rest are not read\n", .{ chat.safeTextAll(arena, root_path), max_skills });
             break;
         }
-        _ = scratch_state.reset(.free_all);
+        // Retain the one page-sized chunk a head read needs instead of
+        // freeing every page per entry: freed pages go back to the OS and
+        // the next head re-mmaps them, so a root holding many directories
+        // paid a syscall pair per entry for a buffer that is reused at once.
+        // The retained capacity is bounded by the scratch arena's own high
+        // water mark (one head, one joined path), freed at the root's end.
+        _ = scratch_state.reset(.retain_capacity);
         // `Dir.iterate` reports a symlinked directory as a link, so an
         // operator who linked a skill into the root had it dropped in
         // silence: a skill installed and never offered. The link is
