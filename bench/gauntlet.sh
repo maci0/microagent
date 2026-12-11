@@ -316,7 +316,15 @@ for agent in $agents; do
 					is_binary=0
 					;;
 				esac
-				if objdump -d "$microagent_binary" >"$work_root/.ymm-scan" 2>/dev/null; then
+				# Bound through run_bounded, like the --version probe above
+				# and overhead.sh's scan: a foreground objdump is waited on
+				# directly, so INT/TERM traps defer behind the whole
+				# disassembly and a hung objdump holds the run open with no
+				# deadline -- a LEVEL verdict that never arrives must not
+				# block the gate forever. 30s is past a scan of the shipped
+				# binary; past it (124) a real binary reads unscanned below,
+				# a script stand-in's failed/timed-out scan stands alone.
+				if run_bounded 30 "$work_root" objdump -d "$microagent_binary" >"$work_root/.ymm-scan" 2>/dev/null; then
 					scan_rc=0
 					scan=$(grep -c '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm' "$work_root/.ymm-scan" 2>/dev/null) || scan_rc=$?
 					[ "$scan_rc" -le 1 ] || scan_failed=1
