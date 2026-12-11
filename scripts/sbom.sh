@@ -182,8 +182,22 @@ test -n "$copyright" || { echo "LICENSE names no copyright line, so the inventor
 # the truncated-document shape the staging rename below exists to refuse,
 # reached without any truncation. Escaped here, beside the word the role
 # loop escapes the same two bytes for, at the one reading of the line.
+# Tab and CR get the same spelling: a JSON string cannot carry them
+# literally either. Any other C0 byte is refused rather than published.
+json_sanitize() {
+	case "$1" in
+	*"$(printf '\001')"* | *"$(printf '\002')"* | *"$(printf '\003')"* | *"$(printf '\004')"* | *"$(printf '\005')"* | *"$(printf '\006')"* | *"$(printf '\007')"* | *"$(printf '\010')"* | *"$(printf '\013')"* | *"$(printf '\014')"* | *"$(printf '\016')"* | *"$(printf '\017')"* | *"$(printf '\020')"* | *"$(printf '\021')"* | *"$(printf '\022')"* | *"$(printf '\023')"* | *"$(printf '\024')"* | *"$(printf '\025')"* | *"$(printf '\026')"* | *"$(printf '\027')"* | *"$(printf '\030')"* | *"$(printf '\031')"* | *"$(printf '\032')"* | *"$(printf '\033')"* | *"$(printf '\034')"* | *"$(printf '\035')"* | *"$(printf '\036')"* | *"$(printf '\037')"*)
+		echo "a string this inventory writes into JSON carries a control byte no JSON string can carry, so the document would not be JSON" >&2
+		exit 1
+		;;
+	esac
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\t/\\t/g; s/\r/\\r/g'
+}
 case "$copyright" in
-*\\* | *\"*) copyright="$(printf '%s' "$copyright" | sed 's/\\/\\\\/g; s/"/\\"/g')" ;;
+*\\* | *\"* | *"$(printf '\t')"* | *"$(printf '\r')"*) copyright="$(json_sanitize "$copyright")" ;;
+*"$(printf '\001')"* | *"$(printf '\002')"* | *"$(printf '\003')"* | *"$(printf '\004')"* | *"$(printf '\005')"* | *"$(printf '\006')"* | *"$(printf '\007')"* | *"$(printf '\010')"* | *"$(printf '\013')"* | *"$(printf '\014')"* | *"$(printf '\016')"* | *"$(printf '\017')"* | *"$(printf '\020')"* | *"$(printf '\021')"* | *"$(printf '\022')"* | *"$(printf '\023')"* | *"$(printf '\024')"* | *"$(printf '\025')"* | *"$(printf '\026')"* | *"$(printf '\027')"* | *"$(printf '\030')"* | *"$(printf '\031')"* | *"$(printf '\032')"* | *"$(printf '\033')"* | *"$(printf '\034')"* | *"$(printf '\035')"* | *"$(printf '\036')"* | *"$(printf '\037')"*)
+	json_sanitize "$copyright" >/dev/null
+	;;
 esac
 # The grant, as the SPDX identifier the document records, read out of LICENSE
 # rather than written here: an inventory that claims MIT over a relicensed tree
@@ -471,7 +485,10 @@ trap 'rm -f "$staging"' EXIT
 		# Absent both bytes the sed spawn is a fork that cannot change the
 		# string; only a role carrying one pays it (~90 pins per run).
 		case "$role" in
-		*\\* | *\"*) role="$(printf '%s' "$role" | sed 's/\\/\\\\/g; s/"/\\"/g')" ;;
+		*\\* | *\"* | *"$(printf '\t')"* | *"$(printf '\r')"*) role="$(json_sanitize "$role")" ;;
+		*"$(printf '\001')"* | *"$(printf '\002')"* | *"$(printf '\003')"* | *"$(printf '\004')"* | *"$(printf '\005')"* | *"$(printf '\006')"* | *"$(printf '\007')"* | *"$(printf '\010')"* | *"$(printf '\013')"* | *"$(printf '\014')"* | *"$(printf '\016')"* | *"$(printf '\017')"* | *"$(printf '\020')"* | *"$(printf '\021')"* | *"$(printf '\022')"* | *"$(printf '\023')"* | *"$(printf '\024')"* | *"$(printf '\025')"* | *"$(printf '\026')"* | *"$(printf '\027')"* | *"$(printf '\030')"* | *"$(printf '\031')"* | *"$(printf '\032')"* | *"$(printf '\033')"* | *"$(printf '\034')"* | *"$(printf '\035')"* | *"$(printf '\036')"* | *"$(printf '\037')"*)
+			json_sanitize "$role" >/dev/null
+			;;
 		esac
 		printf ',\n'
 		printf '    {\n'

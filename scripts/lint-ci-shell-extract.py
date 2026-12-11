@@ -119,6 +119,12 @@ def _pending_heredoc(
         or arith
         or value[index + 1 : index + 2] != "<"
         or value[index + 2 : index + 3] == "<"
+        # A herestring `<<<WORD`: the third `<` is part of this operator, so
+        # the `<<` starting at its second `<` is not a heredoc either. Without
+        # this, `cat <<<EOF` queued a heredoc named EOF, every following line
+        # read as literal body text (plain-word stand-in, quotes frozen), and
+        # an unquoted-expansion finding on such a line was hidden.
+        or value[index - 1 : index] == "<"
     ):
         return None
     return _heredoc_at(value, index)

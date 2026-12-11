@@ -289,8 +289,15 @@ def main() -> None:
     # the way the port is checked below rather than by the first request.
     if args.frames > MAX_FRAMES:
         parser.error(f"--frames must be at most {MAX_FRAMES}")
-    if not 0 <= args.port <= 65535:
-        parser.error("port must be between 0 and 65535")
+    # Zero frames serves the stop tail alone: a completion with no content
+    # deltas is a stream that never reached the work a profiler is timing,
+    # so it is refused here as the argument error it is, like the cap above.
+    if args.frames == 0:
+        parser.error("--frames must be at least 1")
+    # Port 0 binds an ephemeral port this process never prints, so no caller
+    # can reach the stub it started: refused for the same reason.
+    if not 1 <= args.port <= 65535:
+        parser.error("port must be between 1 and 65535")
     Handler.frames = args.frames
     Handler.failures_left = args.fail_first
     ThreadingHTTPServer(("127.0.0.1", args.port), Handler).serve_forever()
