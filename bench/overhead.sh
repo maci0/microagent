@@ -130,13 +130,21 @@ for agent in $agents; do
 			# long disassembly cannot SIGPIPE objdump into a spurious
 			# failure beside the match; the recorded status decides
 			# first, so a %ymm printed before objdump failed reads
-			# unscanned, never proven wide.
+			# unscanned, never proven wide. grep's own status is kept
+			# the same way: exit 1 is the no-match count of 0, but an
+			# exit past 1 is grep failing over a scan that completed,
+			# and read as no-match it passed the level unproven in
+			# silence -- the empty scan bench/gauntlet.sh refuses.
 			level_unscanned=0
 			wide=0
 			# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
 			# shellcheck disable=SC2312
-			if ( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$work/objdump-rc" ) | grep '%ymm\|%zmm' >/dev/null 2>&1; then
+			( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$work/objdump-rc" ) | grep '%ymm\|%zmm' >/dev/null 2>&1
+			grep_rc=$?
+			if [ "$grep_rc" -eq 0 ]; then
 				wide=1
+			elif [ "$grep_rc" -gt 1 ]; then
+				level_unscanned=1
 			fi
 			objdump_rc=$(cat "$work/objdump-rc" 2>/dev/null || printf '1')
 			if [ "$objdump_rc" != 0 ]; then
@@ -151,7 +159,7 @@ for agent in $agents; do
 				continue
 			fi
 			if [ "$level_unscanned" -ne 0 ]; then
-				printf '%s: %s binary could not be scanned for its CPU level (objdump failed); its figure below is mode-proven but level-unscanned, not proven baseline\n' "$0" "$microagent_binary" >&2
+				printf '%s: %s binary could not be scanned for its CPU level (the scan decides nothing: objdump or grep failed); its figure below is mode-proven but level-unscanned, not proven baseline\n' "$0" "$microagent_binary" >&2
 			fi
 		fi
 	fi

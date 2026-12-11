@@ -145,7 +145,11 @@ expect "a live and a dead name on one directive" "$work/case.sh" plant_mixed
 expect_stale_first() {
   rm -f "$work/case.sh"
   plant_stale
-  if [ ! -s "$work/case.sh" ]; then
+  # Naming, not only presence, as in expect above: a plant that wrote a
+  # live code or no directive at all leaves a file the gate refuses for
+  # another reason (or accepts for the live one), and presence alone
+  # would read that refusal as this case passing.
+  if [ ! -s "$work/case.sh" ] || ! grep -q 'disable=SC2154' "$work/case.sh"; then
     echo "a stale directive planted first: the planted case file was never written, so the refusal below would say nothing" >&2
     exit 1
   fi

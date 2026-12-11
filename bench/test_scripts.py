@@ -133,6 +133,23 @@ def check_gauntlet_elapsed_rounding() -> None:
         expect(result.returncode == 0 and result.stdout == want, (readings, want, result))
 
 
+def check_overhead_grep_failed(commands: Path, env: dict[str, str]) -> None:
+    """A grep failing over a completed scan leaves the level unproven, and says so.
+
+    Exit 2 is past grep's no-match 1: read as no-match it passed a
+    baseline-only disassembly with no warning while no register search
+    had run, so the row must say `level-unscanned` here too.
+    """
+    executable(commands / "objdump", "print(' 123: movdqa %xmm0, %xmm1')\n")
+    executable(commands / "grep", "import sys; sys.exit(2)\n")
+    try:
+        grep_failed = run(ROOT / "bench/overhead.sh", "microagent", env=env)
+        expect("level-unscanned" in grep_failed.stderr and "decides nothing" in grep_failed.stderr, grep_failed)
+    finally:
+        (commands / "grep").unlink()
+        (commands / "objdump").unlink()
+
+
 def check_overhead_no_answer() -> None:
     """A one-shot run that never answered is not the fastest measured row.
 
@@ -219,6 +236,7 @@ def check_overhead_no_answer() -> None:
         unscanned = run(ROOT / "bench/overhead.sh", "microagent", env=env)
         expect("level-unscanned" in unscanned.stderr and "YMM/ZMM" not in unscanned.stderr, unscanned)
         (commands / "objdump").unlink()
+        check_overhead_grep_failed(commands, env)
         # Names portable.sh's harness_argv knows, or overhead.sh skips the
         # agent as unmeasurable before the pong prompt is ever run. The
         # stand-in must badge itself ReleaseSmall or the mode guard refuses
