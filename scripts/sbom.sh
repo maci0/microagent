@@ -108,7 +108,10 @@ test -n "$assets" || {
 # because: assets is a space-separated list and each name is one word
 # shellcheck disable=SC2086
 assets="$(printf '%s\n' $assets | sort)"
-first="$(printf '%s\n' "$assets" | head -n 1)"
+# The first sorted name, cut off the sorted list in-process rather than by
+# piping the list through `head` for its first line alone.
+first="${assets%%"
+"*}"
 tag="${first#microagent-}"
 tag="${tag%%-*}"
 # The tag names the document and the version below, so it has to be the
@@ -277,16 +280,18 @@ test -n "$pins" || { echo "no manifest names a package, so the inventory would c
 # back, or as invalid JSON beside the assets it describes. Refused here,
 # before the document block opens its output: the manifests uv writes carry
 # none, and one that does is a manifest this inventory cannot carry.
+# The count is the loop's own tally: taken here, before the document block
+# opens its output, rather than by rereading $pins through a `wc` pipeline
+# in the closing report -- a second pass over the pins and two more process
+# starts to recount what this loop already walked.
+pin_count=0
 while IFS='|' read -r pin _; do
 	case "${pin%%==*}" in *[!A-Za-z0-9._-]*) echo "${pin%%==*} is not a package name this inventory can carry verbatim" >&2; exit 1 ;; esac
 	case "${pin#*==}" in *[!A-Za-z0-9._-]* | '') echo "${pin#*==} is not a version this inventory can carry verbatim for ${pin%%==*}" >&2; exit 1 ;; esac
+	pin_count=$((pin_count + 1))
 done <<EOF
 $pins
 EOF
-# The count is taken here rather than in the closing report, where a pipeline
-# inside a command substitution hides whether either half of it failed.
-pin_count="$(printf '%s\n' "$pins" | wc -l)"
-pin_count="${pin_count#"${pin_count%%[![:space:]]*}"}"
 
 # The digest of one file, through the command the sidecars beside these assets
 # were written with. SHA256_CMD is that command, which the Makefile resolved
