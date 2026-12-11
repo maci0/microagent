@@ -628,6 +628,36 @@ pub fn stripOutput(
     takes_value: *const fn ([]const u8) bool,
 ) !Stripped {
     var mode: OutputMode = .auto;
+    // Fast path: no `-o`/`--output` before a bare `--` (and no failure
+    // spelling) means the input is already the output, so hand it back
+    // without allocating a copy that is byte-for-byte the same list. The
+    // scan below is the same walk the copying loop makes, minus the
+    // appends; a present `-o` falls through to the copy that drops it.
+    {
+        var probe_ended = false;
+        var probe: usize = 1;
+        var found_output = false;
+        while (probe < argv.len) {
+            const probe_arg = argv[probe];
+            if (!probe_ended and std.mem.eql(u8, probe_arg, "--")) {
+                probe_ended = true;
+                probe += 1;
+                continue;
+            }
+            if (probe_ended) break;
+            if (outputSpec(probe_arg) != null) {
+                found_output = true;
+                break;
+            }
+            const probe_name = flagName(probe_arg);
+            if (takes_value(probe_name) and !valueJoined(probe_arg)) {
+                probe += 2;
+                continue;
+            }
+            probe += 1;
+        }
+        if (!found_output) return .{ .mode = mode, .argv = argv };
+    }
     var out: std.ArrayList([]const u8) = .empty;
     errdefer out.deinit(gpa);
     if (argv.len == 0) return .{ .mode = mode, .argv = argv };
@@ -801,7 +831,10 @@ test "-o is stripped before a subcommand and stops at --" {
     };
     for (cases) |case| {
         const stripped = try stripOutput(gpa, case.argv, takesValue);
-        defer if (stripped.failure == null) gpa.free(stripped.argv);
+        // The no-`-o` fast path hands the caller's list back borrowed, so
+        // only the copied list is freed -- the same pointer test `main`
+        // makes before freeing what `stripOutput` returns.
+        defer if (stripped.failure == null and stripped.argv.ptr != case.argv.ptr) gpa.free(stripped.argv);
         defer if (stripped.failure) |msg| {
             if (std.mem.indexOf(u8, msg, "unknown output format '") != null) gpa.free(msg);
         };

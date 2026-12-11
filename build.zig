@@ -237,7 +237,11 @@ fn fixedSpawnLibrary(b: *std.Build) std.Build.LazyPath {
     const lib_dir = library.path orelse cwd;
     const threaded_path = b.pathJoin(&.{ lib_dir, "std/Io/Threaded.zig" });
     b.dependOnFileContents(b.graph.cwdRelativePath(threaded_path));
-    const source = std.Io.Dir.cwd().readFileAlloc(b.graph.io, threaded_path, b.allocator, .unlimited) catch
+    // Bounded, not `.unlimited`: the pinned file is 829,113 bytes on 0.17.1.
+    // A larger bound that still refuses a runaway read (a replaced lib dir
+    // handing back something else) without refusing the pinned toolchain;
+    // the `count != 1` check below proves the content is the expected one.
+    const source = std.Io.Dir.cwd().readFileAlloc(b.graph.io, threaded_path, b.allocator, .limited(4 * 1024 * 1024)) catch
         @panic("cannot read Zig's process spawn implementation");
     const old =
         \\        const child_err: process.SpawnError = @errorCast(@errorFromInt(child_err_int));

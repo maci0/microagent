@@ -229,8 +229,38 @@ measure() {
 		# figure is scaled, and a scaled count is not comparable to the
 		# recorded baseline or to another row.
 		if [ -n "$enabled" ]; then
-			whole=$(awk -v e="$enabled" 'BEGIN { sub(/%$/, "", e); print (e >= 99.9) ? "yes" : "no" }')
-			if [ "$whole" != yes ]; then
+			# Shell comparison, not an awk spawn per sample: strip the one
+			# trailing '%' and compare integer tenths (99.9% is 999 tenths),
+			# so 99.95 (1000 tenths when rounded by the digit compare below
+			# via the first decimal) keeps the same verdict awk gave. The
+			# spelling awk reads after `sub` is `99.9`; splitting it here
+			# keeps the threshold exact without a process per sample.
+			enabled_num=${enabled%\%}
+			case "$enabled_num" in
+			*.*)
+				enabled_int=${enabled_num%%.*}
+				enabled_frac=${enabled_num#*.}
+				;;
+			*)
+				enabled_int=$enabled_num
+				enabled_frac=0
+				;;
+			esac
+			# Fractional part beyond one digit cannot move the verdict:
+			# 99.9x is >= 99.9 for any x, and 99.89x is below only if the
+			# first digit is below 9. One digit decides, as the numeric
+			# compare in awk did.
+			enabled_tenths=${enabled_frac%${enabled_frac#?}}
+			case "$enabled_tenths" in
+			'' | *[!0-9]*) enabled_tenths=0 ;;
+			esac
+			# Normalise an empty integer part (`.9%` never prints from perf,
+			# but an empty word must not become a syntax error below).
+			[ -n "$enabled_int" ] || enabled_int=0
+			if ! {
+				[ "$enabled_int" -gt 99 ] ||
+					{ [ "$enabled_int" -eq 99 ] && [ "$enabled_tenths" -ge 9 ]; }
+			} 2>/dev/null; then
 				printf 'bench/instructions.sh: the counter was enabled for only %s of the run on filter %s, so perf reported a scaled estimate rather than the instructions the path retired; run it on a machine that can count the whole run\n' \
 					"$enabled" "$filter" >&2
 				return 3
@@ -288,6 +318,15 @@ printf '%-36s %14s %14s\n' baseline "$baseline" -
 # against the file below, and a row dropped from this list took its own guard
 # with it while nothing said so: the gate got smaller and stayed green.
 : >"$work/measured"
+# The recorded baselines, read once up front instead of one awk scan of the
+# whole file per row: the lookup in the loop is then a table read, and the
+# recorded-names pass after the loop reuses the same file. A missing or
+# unreadable baseline still fails here, before any row is measured, rather
+# than midway through the rows.
+if [ "${1:-}" = --check ]; then
+	awk -F'\t' '!/^#/ && NF >= 2 && $1 !~ /^[[:space:]]*$/ { print $1 "\t" $2 }' \
+		"$root/bench/instructions.baseline" >"$work/baselines" || exit 2
+fi
 
 regressed=0
 improved=0
@@ -316,7 +355,12 @@ while IFS='|' read -r name filter units; do
 	# to prevent. With `RUNS=1` there is no repeat to compare, and the row is
 	# judged on the one sample the caller asked for.
 	if [ "$per" != - ] && [ "$per" -gt 0 ] && [ "$spread" -gt 0 ]; then
-		if awk -v s="$spread" -v u="$units" -v per="$per" -v tol="$tolerance" 'BEGIN { exit !(s / u > per * tol / 100) }'; then
+		# spread/units > per*tol/100, cross-multiplied so no awk spawn is
+		# needed per row. Counts here stay far below 2^63 (the comment on
+		# the median below keeps the sum under 2^53 for the same reason),
+		# so the products cannot wrap a shell integer; the tolerance is
+		# capped by the decimal check at the top of the script.
+		if [ $((spread * 100)) -gt $((per * tolerance * units)) ]; then
 			printf 'bench/instructions.sh: row %s repeats by %s instructions over %s units, which is a wider spread than the +/-%s%% band it is judged in (%s per unit): the machine moved the number, so this run has no verdict to give\n' \
 				"$name" "$spread" "$units" "$tolerance" "$per" >&2
 			exit 2
@@ -330,7 +374,12 @@ while IFS='|' read -r name filter units; do
 			printf 'bench/instructions.sh: no measurement for %s, so its band cannot be checked\n' "$name" >&2
 			exit 2
 		}
-		want=$(awk -F'\t' -v n="$name" '$1 == n { print $2 }' "$root/bench/instructions.baseline") || exit 2
+		want=$(while IFS="$(printf '\t')" read -r baseline_name baseline_value; do
+			if [ "$baseline_name" = "$name" ]; then
+				printf '%s\n' "$baseline_value"
+				break
+			fi
+		done <"$work/baselines") || exit 2
 		[ "$want" -gt 0 ] 2>/dev/null || {
 			printf 'bench/instructions.sh: no positive baseline for %s\n' "$name" >&2
 			exit 2
@@ -364,8 +413,9 @@ done <"$rows"
 # to catch. The fix is one edit, in the same change: whatever retires a row
 # deletes its line here too, and says why in the baseline's header.
 if [ "${1:-}" = --check ]; then
-	awk -F'\t' '!/^#/ && NF >= 2 && $1 !~ /^[[:space:]]*$/ { print $1 }' \
-		"$root/bench/instructions.baseline" >"$work/recorded"
+	# The names are the first field of the table read once above, so the
+	# reverse check needs no second scan of the baseline file.
+	cut -f1 "$work/baselines" >"$work/recorded"
 	while IFS= read -r recorded; do
 		grep -Fxq -- "$recorded" "$work/measured" && continue
 		printf 'bench/instructions.sh: bench/instructions.baseline records %s, and no row here measures it: that path is unguarded, so delete its baseline line in the change that stops measuring it, or name the row that still does\n' \
