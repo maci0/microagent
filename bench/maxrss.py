@@ -135,9 +135,13 @@ def tgid_kb(pid: int) -> int:
     rather than by the thread's own id: summing per thread charged one
     process's resident set once per thread.
     """
-    for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
-        if line.startswith("Tgid:"):
-            return int(line.split()[1])
+    # Streamed and stopped at the mark, as `hwm_kb` above: `read_text` plus
+    # `splitlines` built a list of every line in the file to throw away all
+    # but the third, once per traced process at its exit stop.
+    with Path(f"/proc/{pid}/status").open(encoding="utf-8") as status:
+        for line in status:
+            if line.startswith("Tgid:"):
+                return int(line.split()[1])
     raise RuntimeError(f"no Tgid for traced process {pid}")
 
 

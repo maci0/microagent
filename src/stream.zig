@@ -147,8 +147,9 @@ fn heldIsWholeObject(held: []const u8) bool {
     // last byte is not `}` cannot end a whole object after trimming trailing
     // space, and the common held case is a whole object ending in `}`.
     if (held.len == 0 or held[held.len - 1] != '}') return false;
-    const trimmed = std.mem.trimEnd(u8, held, " \t\r\n");
-    return trimmed.len != 0 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}';
+    // Ending in `}` already settles the trimmed tail: the trim above could
+    // only trim trailing space, and there is none past a final `}`.
+    return held[0] == '{';
 }
 
 /// The frame shapes `applyFrame` reads, declared so the common frame parses

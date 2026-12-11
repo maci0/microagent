@@ -132,6 +132,22 @@ const Lines = struct {
         const at = std.mem.indexOfScalar(u8, self.rest, '\n') orelse return if (self.rest.len == 0) null else self.rest;
         return self.rest[0..at];
     }
+
+    /// Advance past the line `peek` just returned, without rescanning for
+    /// its newline: callers that peeked already paid for that scan.
+    fn skipPeeked(self: *Lines, line: []const u8) void {
+        // `line` is the head of `rest` by construction of `peek`.
+        self.rest = if (line.len == self.rest.len) "" else self.rest[line.len + 1 ..];
+    }
+
+    /// The next line and whether it opens a table, from the one newline scan
+    /// `completedValue` needs both answers from: `peek` then `next` scanned
+    /// to the same newline twice for every continuation line of a value.
+    fn nextPeeked(self: *Lines) ?struct { line: []const u8, opens_table: bool } {
+        const line = self.peek() orelse return null;
+        const trimmed = std.mem.trimStart(u8, line, " \t\r");
+        return .{ .line = line, .opens_table = trimmed.len != 0 and trimmed[0] == '[' };
+    }
 };
 
 /// Change one setting without serializing away comments, MCP tables or lists.
@@ -1399,9 +1415,10 @@ fn completedValue(arena: std.mem.Allocator, lines: *Lines, first: []const u8) ?[
     var quote = first_step.quote;
     var line_start = joined.items.len;
     while (true) {
-        const next = std.mem.trim(u8, lines.peek() orelse return null, " \t\r");
-        if (next.len != 0 and next[0] == '[') return null;
-        _ = lines.next();
+        const peeked = lines.nextPeeked() orelse return null;
+        if (peeked.opens_table) return null;
+        lines.skipPeeked(peeked.line);
+        const next = std.mem.trim(u8, peeked.line, " \t\r");
         joined.append(arena, '\n') catch return null;
         joined.appendSlice(arena, next) catch return null;
         if (joined.items.len > max_value_bytes) return null;
