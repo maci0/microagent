@@ -123,7 +123,21 @@ def _run_result(interrupted: int, *, expired: bool, result: bytes) -> int:
     if not body or not body.isdigit() or not result.isascii():
         print("run_limited: supervisor answered a status that is not a decimal exit code", file=sys.stderr)
         return 1
-    code = int(result)
+    # The range check stays on the spelling, stripped of leading zeros
+    # as in `main`: `int()` on a status padded past its digit limit
+    # (4300 digits by default) raises `ValueError` out of here after the
+    # group was already killed, where a padded spelling of a small
+    # status is still that status and a long nonzero one is still
+    # outside the range below. Three digits bound the magnitude at
+    # 999, past 255 either way, so the conversion that remains is
+    # short whatever the padding was.
+    magnitude = body.lstrip(b"0")
+    if len(magnitude) > 3:
+        print("run_limited: supervisor answered a status outside the exit-code range", file=sys.stderr)
+        return 127
+    code = int(magnitude or b"0")
+    if result[:1] == b"-":
+        code = -code
     # The supervisor spells only a wait status it observed: exits in
     # 0..255, or a signal as its negative. Anything outside that range
     # cannot be spelled the same way -- 256 returned to a shell is exit
