@@ -187,8 +187,19 @@ def check_interrupt(directory: Path, temp: str, leader: Path) -> None:
                 process.send_signal(signum)
                 _, errors = process.communicate(timeout=9)
                 expect(process.returncode == 128 + signum, errors)
+                # Read once, by opening: exists() then read_text() is check-then-act
+                # a concurrent unlink/flush-write on this marker can interleave,
+                # raising FileNotFoundError or reading a torn signum after the
+                # flush handler's in-place write. One open maps missing/torn to
+                # a failed expectation, not an exception masking the verdict.
+                def flushed_text() -> str:
+                    try:
+                        return flushed.read_text()
+                    except (FileNotFoundError, UnicodeDecodeError, ValueError, OSError):
+                        return ""
+
                 expect(
-                    mode != "flush" or (flushed.exists() and flushed.read_text() == str(signum)),
+                    mode != "flush" or flushed_text() == str(signum),
                     "the command could not flush on interruption",
                 )
             except BaseException:

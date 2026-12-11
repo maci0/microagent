@@ -10,7 +10,8 @@ set -e
 # and removing the file first then writing in place left an empty or
 # truncated test for an interrupted check to read as the whole file.
 tmp="$(mktemp .tmp.test.XXXXXX)"
-trap 'rm -f "$tmp"' EXIT INT TERM
+pub="$(mktemp .tmp.pub.XXXXXX)"
+trap 'rm -f "$tmp" "$pub"' EXIT INT TERM
 cat >"$tmp" <<'PY'
 from calc import mean
 
@@ -36,6 +37,21 @@ else:
     raise SystemExit("mean([]) must raise ValueError")
 print("ok")
 PY
-mv -f "$tmp" test_calc.py
+# Publish a copy by atomic rename for any reader of test_calc.py, then judge
+# the private tmp inode itself -- never by reopening the test_calc.py name.
+# A concurrent setup/check renaming its own test over that path between a
+# publish-rename and an exec-by-name would judge calc.py by whichever file
+# landed last; the tmp name is unique to this process (mktemp), so no other
+# publisher can rename over it, and the verdict runs exactly the bytes above.
+cp "$tmp" "$pub"
+mv -f "$pub" test_calc.py
+# Not `exec`: replacing the shell would skip the EXIT trap and strand the
+# private tmp in the tree. Run it and let the trap remove it, preserving
+# the verdict's exit status.
+set +e
+python3 "$tmp"
+rc=$?
+set -e
+rm -f "$tmp"
 trap - EXIT INT TERM
-exec python3 test_calc.py
+exit "$rc"

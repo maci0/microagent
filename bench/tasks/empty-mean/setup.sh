@@ -10,21 +10,25 @@ set -e
 # whole file, and a truncated test that still prints ok would pass a
 # broken mean. `set -e` plus the rename makes a failed write refuse
 # rather than judge the tree by a partial file.
-publish() {
-  tmp="$(mktemp .tmp.XXXXXX)"
-  trap 'rm -f "$tmp"' EXIT INT TERM
-  cat >"$tmp"
-  mv -f "$tmp" "$1"
-  trap - EXIT INT TERM
-}
-publish calc.py <<'PY'
+# Stage both files first, publish second: publishing calc.py before its
+# test is staged lets a concurrent check/read see the new module against
+# the previous test (or a torn pair if a second setup interleaves its two
+# renames). Staging all tmps, then renaming back-to-back, narrows that
+# window to the two renames themselves -- POSIX cannot rename two paths
+# atomically, so this is the smallest race-free ordering available in sh.
+# The trap names every staged tmp at once: a per-publish trap replaced by
+# the next publish stranded the earlier tmp on interruption.
+stage_calc="$(mktemp .tmp.calc.XXXXXX)"
+stage_test="$(mktemp .tmp.test.XXXXXX)"
+trap 'rm -f "$stage_calc" "$stage_test"' EXIT INT TERM
+cat >"$stage_calc" <<'PY'
 def mean(xs):
     total = 0
     for x in xs:
         total += x
     return total / len(xs)
 PY
-publish test_calc.py <<'PY'
+cat >"$stage_test" <<'PY'
 from calc import mean
 
 cases = [([1, 2, 3], 2), ([5], 5), ([1, 2], 1.5), ([2, 4], 3), ([-1, 1], 0), ([1.5, 2.5], 2.0)]
@@ -49,3 +53,7 @@ else:
     raise SystemExit("mean([]) must raise ValueError")
 print("ok")
 PY
+
+mv -f "$stage_calc" calc.py
+mv -f "$stage_test" test_calc.py
+trap - EXIT INT TERM
