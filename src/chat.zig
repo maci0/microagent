@@ -649,6 +649,11 @@ pub fn writeJsonString(w: *Io.Writer, s: []const u8) !void {
             // Text runs long between escapes, so a word at a time is checked once a byte has
             // proved this is one. Mostly-escaped or non-ASCII text never gets here.
             while (i + word_bytes <= s.len and allLiteral(std.mem.readInt(u64, s[i..][0..word_bytes], .little))) i += word_bytes;
+            // The word test refuses a whole word for one special byte, so the
+            // remaining bytes before it would be re-tested a word at a time at
+            // every offset: walk them byte by byte to that special, exactly
+            // as the word step's tail does in `terminalSafe`.
+            while (i < s.len and json_literal_byte[s[i]]) i += 1;
             continue;
         }
         if (jsonNeedsEscape(c)) {
@@ -1433,6 +1438,12 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             while (i + word_bytes <= s.len) {
                 if (!allPrintable(std.mem.readInt(u64, s[i..][0..word_bytes], .little))) break;
                 i += word_bytes;
+            }
+            // Same tail as `terminalSafe`: a word refused for one byte would
+            // otherwise be re-tested a word at a time at every offset in it.
+            while (i < s.len) : (i += 1) {
+                const d = s[i];
+                if (d < 0x20 or d >= 0x7f) break;
             }
             continue;
         }

@@ -425,13 +425,10 @@ fn seatbeltProfile(arena: std.mem.Allocator, roots: []const []const u8) std.mem.
         // this is one slice append where the byte loop appended the whole
         // root. The output is the same either way, byte for byte.
         var run_start: usize = 0;
-        var at: usize = 0;
-        while (at < root.len) : (at += 1) {
-            const c = root[at];
-            if (c != '"' and c != '\\') continue;
+        while (std.mem.indexOfAnyPos(u8, root, run_start, "\"\\")) |at| {
             try out.appendSlice(arena, root[run_start..at]);
             try out.appendSlice(arena, "\\");
-            try out.append(arena, c);
+            try out.append(arena, root[at]);
             run_start = at + 1;
         }
         try out.appendSlice(arena, root[run_start..]);
