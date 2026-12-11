@@ -422,11 +422,12 @@ function add1(x,   i, d, c) {
 	# END block prints the three last-seen values in order, with the same
 	# comma-strip on tokens; an absent field is an empty line, which the
 	# case checks below read as `-` exactly as before.
-	counts=$(awk '/^  Passed:/ { p = $2 } /^  Failed:/ { f = $2 } /^Tokens:/ { t = $2 } END { gsub(/,/, "", p); gsub(/,/, "", f); gsub(/,/, "", t); print p; print f; print t }' "$dir/.gauntlet.log") || counts=''
+	counts=$(awk '/^  Passed:/ { p = $2 } /^  Failed:/ { f = $2 } /^Tokens:/ { t = $2 } /^Total reviews run:/ { r = $4 } END { gsub(/,/, "", p); gsub(/,/, "", f); gsub(/,/, "", t); gsub(/,/, "", r); print p; print f; print t; print r }' "$dir/.gauntlet.log") || counts=''
 	{
 		IFS= read -r passed || passed=''
 		IFS= read -r failed || failed=''
 		IFS= read -r tokens || tokens=''
+		IFS= read -r reviews_run || reviews_run=''
 	} <<EOF_COUNTS
 $counts
 EOF_COUNTS
@@ -444,6 +445,7 @@ EOF_COUNTS
 	case "$passed" in '' | *[!0-9]*) passed=- ;; esac
 	case "$failed" in '' | *[!0-9]*) failed=- ;; esac
 	case "$tokens" in '' | *[!0-9]*) tokens=- ;; esac
+	case "$reviews_run" in '' | *[!0-9]*) reviews_run=- ;; esac
 	# The JSONL column is a number or null, and `-` is this script's spelling
 	# of a harness that reported none. Deciding it here rather than inside a
 	# command substitution on the printf line is what makes a substitution that
@@ -461,10 +463,37 @@ EOF_COUNTS
 	# total is the same shape with both fields present: Passed: 0 and
 	# Failed: 0 beside rc=0 read as a completed measurement of no review
 	# at all, and a reader grouping the row counted a sample nobody took.
+	# The same refusal, by the log's own arithmetic: gauntlet prints
+	# "Total reviews run: N" beside Passed/Failed, and a summary whose
+	# Passed + Failed does not reach it (or whose N is 0 or absent on a
+	# real log) reported fewer results than cases -- a partial or split
+	# summary read here as a completed measurement of the reviews it
+	# named. A log with no Total line at all is not refused on this arm
+	# alone (reviews_run=-): older stand-ins print only Passed/Failed/
+	# Tokens, and their three fields still decide above. Only a stated
+	# total that disagrees, or states zero, refuses. The sum is compared
+	# on spellings (leading zeros aside, length then lexically) rather
+	# than shell arithmetic: `$((08))` is an octal error and a count past
+	# a signed long wraps, so a padded or huge summary would refuse or
+	# pass on spelling instead of value.
+	counts_incomplete=0
+	case "$reviews_run" in
+	-)
+		counts_incomplete=0
+		;;
+	*)
+		if [ "$passed" != - ] && [ "$failed" != - ]; then
+			want=$(python3 -c 'import sys; print(sys.argv[1].lstrip("0") or "0")' "$reviews_run")
+			got=$(python3 -c 'import sys; print(int(sys.argv[1].lstrip("0") or "0") + int(sys.argv[2].lstrip("0") or "0"))' "$passed" "$failed" 2>/dev/null || printf '-')
+			[ "$got" = "$want" ] || counts_incomplete=1
+		fi
+		;;
+	esac
 	if [ "$passed" = - ] || [ "$failed" = - ] || [ "$rc" -ne 0 ] ||
-		{ [ "$passed" = 0 ] && [ "$failed" = 0 ]; }; then
+		{ [ "$passed" = 0 ] && [ "$failed" = 0 ]; } ||
+		[ "$counts_incomplete" -ne 0 ]; then
 		any_failed=1
-		printf '%s: %s: gauntlet did not report a complete Passed/Failed summary (passed=%s failed=%s rc=%s), so this row measures nothing\n' "$0" "$agent" "$passed" "$failed" "$rc" >&2
+		printf '%s: %s: gauntlet did not report a complete Passed/Failed summary (passed=%s failed=%s rc=%s reviews_run=%s), so this row measures nothing\n' "$0" "$agent" "$passed" "$failed" "$rc" "$reviews_run" >&2
 	fi
 
 	# A diff is not the same as a working diff: run the project's own check.
