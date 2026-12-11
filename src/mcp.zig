@@ -249,8 +249,8 @@ pub const Server = struct {
         // an fd under a blocked reader races reuse of the number. Detached,
         // the handle is this function's to close exactly once, after the
         // join; the child's death closes the pipe's write end, which is the
-        // drain's end of stream.
-        const stderr_file = stdio.child.stderr;
+        // drain's end of stream. The drain owns and closes the handle itself
+        // on every exit path, so nothing here closes it.
         stdio.child.stderr = null;
         std.posix.kill(-stdio.pgid, .KILL) catch {};
         stdio.child.kill(io);
@@ -258,7 +258,6 @@ pub const Server = struct {
             thread.join();
             stdio.stderr_thread = null;
         }
-        if (stderr_file) |err_file| err_file.close(io);
         // The buffer is this allocator's, not the arena's, so it is handed
         // back here rather than with the run.
         stdio.pending.deinit(pending_allocator);
@@ -319,16 +318,42 @@ pub const Server = struct {
     /// Reads until the pipe closes -- the child exits, or `reap` kills it --
     /// and a read error ends the drain the same way, because there is
     /// nothing left to forward. The scratch arena is this thread's own and
-    /// is handed back when it ends; the pipe handle stays the child's and
-    /// is closed by `reap` after the join, so nothing here closes a handle
-    /// another thread still reads.
+    /// is handed back when it ends. This thread owns the pipe handle and
+    /// closes it on every exit path: `reap` joins before it hands the
+    /// number back to the operating system, so no other thread ever reads
+    /// a descriptor this one still holds, and a read interrupted by the
+    /// io's cancelation (a batch or group cancel that reaches this thread)
+    /// is retried rather than taken as end of stream, since the pipe is
+    /// still open. Where the io cannot cancel a thread it did not spawn
+    /// (`ConcurrencyUnavailable`), the read runs without a cancel point
+    /// and the child's death remains the only way out, as before.
     fn drainStderr(io: Io, file: Io.File) void {
+        defer file.close(io);
         var state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer state.deinit();
         const arena = state.allocator();
         var buf: [4096]u8 = undefined;
+        var storage: [1]Io.Operation.Storage = undefined;
         while (true) {
-            const n = file.readStreaming(io, &.{&buf}) catch return;
+            var batch: Io.Batch = .init(&storage);
+            batch.addAt(0, .{ .file_read_streaming = .{ .file = file, .data = &.{&buf} } });
+            batch.awaitConcurrent(io, .none) catch |err| switch (err) {
+                error.ConcurrencyUnavailable => {
+                    const n = file.readStreaming(io, &.{&buf}) catch return;
+                    if (n == 0) return;
+                    net.writeErr(io, chat.terminalSafe(arena, buf[0..n]));
+                    _ = state.reset(.retain_capacity);
+                    continue;
+                },
+                error.Canceled => {
+                    batch.cancel(io);
+                    continue;
+                },
+                else => return,
+            };
+            const completion = batch.next() orelse return;
+            batch.cancel(io);
+            const n = completion.result.file_read_streaming catch return;
             if (n == 0) return;
             net.writeErr(io, chat.terminalSafe(arena, buf[0..n]));
             _ = state.reset(.retain_capacity);
@@ -5109,8 +5134,8 @@ test "a stdio server stderr drain escapes terminal bytes" {
     child.stderr = null;
     const thread = try std.Thread.spawn(.{}, Server.drainStderr, .{ io, stderr_file });
     _ = child.wait(io) catch {};
+    // The drain owns and has closed the handle by the time the join returns.
     thread.join();
-    stderr_file.close(io);
     const shown = chat.terminalSafe(arena, "diag\x1b]8;;http://evil\x07before\x1b[2J after\u{009b}31m\nplain line\n");
     try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x1b) == null);
     try std.testing.expect(std.mem.indexOfScalar(u8, shown, 0x07) == null);
