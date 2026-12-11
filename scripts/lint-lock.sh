@@ -46,13 +46,19 @@ bad=0
 # marker or an unparsed line. A wildcard is not one either, so the version the
 # pin pattern accepts carries no `*`: `ruff==0.16.*` is a range uv re-resolves
 # at install time, and reading it as a pin would ask the lock for a version no
-# manifest states. The two seds share one line set because they must read the
-# same lines, and they are separate because a versionless line is not an error
+# manifest states. The manifest is read once into a snapshot and both seds
+# run over that snapshot, because two reads of the path are two reads of
+# whatever is there at two moments: a manifest rewritten between them (an
+# editor saving, a concurrent checkout or regeneration) answers the exactness
+# question from one file and the pin question from another, so the gate can
+# pass a pair no single manifest ever described, or refuse a pair that matches.
+# The two seds stay separate because a versionless line is not an error
 # here: the version of a line nobody can parse is a pin whose lock entry is then
 # neither verified against a pin nor reachable from a root, and the orphan check
 # below reports that.
-pinned_lines="$(sed -n 's/^\([A-Za-z0-9_.-]*==[A-Za-z0-9_.!+-]*\)\(.*\)/\1\2/p' "$manifest")"
-requirement_lines="$(sed -n 's/^[^#][ \t]*\([A-Za-z0-9_.-]*\)\(.*\)/\1\2/p' "$manifest")"
+manifest_text="$(cat "$manifest")"
+pinned_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^\([A-Za-z0-9_.-]*==[A-Za-z0-9_.!+-]*\)\(.*\)/\1\2/p')"
+requirement_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^[^#][ \t]*\([A-Za-z0-9_.-]*\)\(.*\)/\1\2/p')"
 unexact="$(printf '%s\n' "$requirement_lines" | grep -vE '^[A-Za-z0-9_.-]+==[A-Za-z0-9_.!+-]*$' || true)"
 if [ -n "$unexact" ]; then
   echo "$manifest does not pin every requirement to an exact version:" >&2;
