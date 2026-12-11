@@ -20,17 +20,26 @@ for text, want in cases.items():
 # check the loop above runs zero cases on a broken parse_duration and
 # still prints ok, so the verdict would say the work was done when none ran.
 assert ran == len(cases) == 5, f"ran {ran} of {len(cases)} cases"
-print("ok")
+# The verdict line carries the count the loop just proved, and is printed
+# only after it: an `ok` printed by the code under repair at import, then
+# an exit before any case ran, carries no count and refuses below, where a
+# bare `ok` matched it and passed a forge over zero cases.
+print(f"ok {ran}")
 PY
 mv -f "$tmp" test_duration.py
 trap - EXIT INT TERM
-# The verdict is the test's own `ok` line beside its exit status, not the
+# The verdict is the test's own `ok 5` line beside its exit status, not the
 # status alone: code under repair that exits the interpreter at import
 # (`sys.exit(0)`, `os._exit(0)`) or returns from a case without printing
 # would otherwise read as a pass over zero cases run, which is the same
 # unrun-work verdict the count assert above refuses in the other shape.
+# `ok` alone did not bind it: code printing `ok` (flushed) at import and
+# exiting before the loop left exactly that line and a 0 status, so the
+# bare word passed a forge over zero cases. The count is printed only
+# after the loop proved it, so an import-time exit must at least forge
+# `ok 5` rather than the bare word the test itself printed throughout.
 # Capture under `set +e` so a failing test still fails here with its own
-# output shown, then require both: exit 0 and an `ok` line of its own.
+# output shown, then require both: exit 0 and that line.
 out_file="$(mktemp .tmp.out.XXXXXX)"
 trap 'rm -f "$out_file"' EXIT INT TERM
 set +e
@@ -43,7 +52,7 @@ if test "$rc" -ne 0; then
   rm -f "$out_file"
   exit "$rc"
 fi
-if grep -qx ok "$out_file"; then
+if grep -qx 'ok 5' "$out_file"; then
   rm -f "$out_file"
 else
   rm -f "$out_file"

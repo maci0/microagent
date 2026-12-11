@@ -41,6 +41,7 @@ def measured() -> None:
     check_exec(big)
     check_threaded(big)
     check_descendant(big)
+    check_peak_not_final(big)
     check_failed_children()
     check_unreadable_hwm()
 
@@ -146,6 +147,32 @@ def check_refusals() -> None:
         signal.signal(signal.SIGINT, previous)
 
 
+def check_peak_not_final(big: int) -> None:
+    # Every child above holds its allocation to exit, where a peak and a
+    # final resident set are the same number: a measurement reading the
+    # final set (VmRSS at the exit stop, or a getrusage figure for a later
+    # moment) passes them all while missing every peak a run frees before
+    # it ends -- exactly the spike an overhead gate exists to catch, read
+    # as the small settled size beside it. This child peaks at the same
+    # 32 MiB, frees it, and idles, so its final set is the small band while
+    # its VmHWM stays at `big`: only a high-water read stays in `big`'s band.
+    freed = maxrss.peak_rss_kb(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import gc, time\n"
+                "blob = bytearray(32 * 1024 * 1024); blob[0] = 1; blob[-1] = 1\n"
+                "del blob; gc.collect(); time.sleep(0.3); print('done')"
+            ),
+        ]
+    )
+    if freed < big - 8 * 1024:
+        raise AssertionError(
+            f"a child that freed its 32MiB peak before exiting was measured at its final size: freed={freed} big={big}"
+        )
+
+
 def check() -> None:
     # Every check this file holds, not only `measured`'s: the tracing-failure
     # and libc checks below were called only from `__main__`, so a caller
@@ -160,6 +187,7 @@ def check() -> None:
         "check_exec",
         "check_threaded",
         "check_descendant",
+        "check_peak_not_final",
         "check_refusals",
         "check_failed_children",
         "check_unreadable_hwm",

@@ -75,7 +75,12 @@ for tool in rg ast-grep; do
   waited=0
   while kill -0 "$probe" 2>/dev/null; do
     if test "$waited" -ge 50; then
-      kill "$probe" 2>/dev/null || true
+      # KILL, not TERM: a probe that ignores TERM (or a shim whose exec'd
+      # child inherits SIG_IGN) survives `kill` and the `wait` below then
+      # blocks for its life, so the five-second bound refused nothing and
+      # the gate hung reading as flake. KILL cannot be ignored; the wait
+      # then reaps it at once and the verdict below is this probe's.
+      kill -KILL "$probe" 2>/dev/null || true
       break
     fi
     # Count tenths, not polls: a host whose sleep refuses the fraction
