@@ -817,6 +817,13 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
     const value = std.mem.trim(u8, stripComment(line[eq + 1 ..]), " \t");
     if (std.mem.eql(u8, key, "compaction_ratio")) {
         if (limits.compaction_ratio != null) return false;
+        // TOML floats carry no `0x` prefix: `0x1p-1` is a hex float to the
+        // generic parser and would be read as 0.5 here, a spelling no TOML
+        // reader accepts. The range check already refuses the `inf` and
+        // `nan` spellings that parser also takes.
+        if (std.mem.startsWith(u8, value, "0x") or std.mem.startsWith(u8, value, "0X") or
+            std.mem.startsWith(u8, value, "+0x") or std.mem.startsWith(u8, value, "-0x") or
+            std.mem.startsWith(u8, value, "+0X") or std.mem.startsWith(u8, value, "-0X")) return false;
         const ratio = std.fmt.parseFloat(f64, value) catch return false;
         if (!(ratio > 0 and ratio <= 1)) return false;
         limits.compaction_ratio = ratio;
@@ -829,7 +836,7 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
     else
         return false;
     if (target.* != null) return false;
-    const number = std.fmt.parseInt(u32, value, 10) catch return false;
+    const number = parseDecimalU32(value) orelse return false;
     if (number == 0) return false;
     target.* = number;
     return true;
@@ -928,7 +935,7 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     else
         null;
     if (rate_limit_target) |target| {
-        const number = std.fmt.parseInt(u32, std.mem.trim(u8, stripComment(value_text), " \t"), 10) catch
+        const number = parseDecimalU32(std.mem.trim(u8, stripComment(value_text), " \t")) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
         if (number == 0) return config.note(.{ .key = key, .kind = .bad_value });
         target.* = number;
@@ -1030,6 +1037,28 @@ fn addToList(
     return merged.items;
 }
 
+/// A TOML decimal integer in the file's grammar, read as `u32`: an optional
+/// sign, then digits with single underscores between them, and no leading
+/// zero. The generic parser takes `010` as decimal 10, a spelling the
+/// file's grammar does not hold, so both halves are settled here, where
+/// every decimal key in the file goes through the one spelling. Null is a
+/// value this reader cannot use.
+fn parseDecimalU32(raw: []const u8) ?u32 {
+    const digits = if (raw.len != 0 and (raw[0] == '+' or raw[0] == '-')) raw[1..] else raw;
+    if (digits.len == 0 or digits.len > 1 and digits[0] == '0') return null;
+    // One underscore at most between digits: not first, not last, not doubled.
+    var prev_underscore = true;
+    for (digits, 0..) |byte, i| {
+        if (byte == '_') {
+            if (prev_underscore or i + 1 == digits.len) return null;
+        } else if (!std.ascii.isDigit(byte)) {
+            return null;
+        }
+        prev_underscore = byte == '_';
+    }
+    return std.fmt.parseInt(u32, raw, 10) catch null;
+}
+
 /// The TOML booleans, `true` and `false`, and nothing else.
 fn parseBool(raw: []const u8) ?bool {
     const text = std.mem.trim(u8, stripComment(raw), " \t\r\n");
@@ -1113,7 +1142,7 @@ fn remoteOption(arena: std.mem.Allocator, api_key_env: *[]const u8, api_key_head
         api_key_header.* = value;
         return true;
     }
-    const seconds = std.fmt.parseInt(u32, value, 10) catch return false;
+    const seconds = parseDecimalU32(value) orelse return false;
     if (seconds == 0 or seconds > mcp_mod.max_timeout_s) return false;
     timeout_s.* = seconds;
     return true;
@@ -1676,7 +1705,7 @@ test "rate_limit_attempts and rate_limit_backoff_ms are positive integers, 16 an
     try std.testing.expectEqual(@as(u32, 30), set.rate_limit_attempts);
     try std.testing.expectEqual(@as(u32, 500), set.rate_limit_backoff_ms);
     try std.testing.expectEqual(@as(u32, 1), parse(arena, "rate_limit_attempts = 1\n").rate_limit_attempts);
-    for ([_][]const u8{ "0", "-1", "2.5", "\"16\"", "", "4294967296" }) |value| {
+    for ([_][]const u8{ "0", "-1", "2.5", "\"16\"", "", "4294967296", "016", "0_16" }) |value| {
         for ([_][]const u8{ "rate_limit_attempts", "rate_limit_backoff_ms" }) |key| {
             const config = parse(arena, try std.fmt.allocPrint(arena, "{s} = {s}\n", .{ key, value }));
             try std.testing.expectEqualStrings(key, config.problem.?.key);
@@ -1826,12 +1855,16 @@ test "model limits use quoted model ids and positive integer ceilings" {
         "max_tokens = 0",
         "max_tokens = \"8192\"",
         "max_tokens = 4294967296",
+        "max_tokens = 010",
+        "max_tokens = 0_8",
         "max_tokens = 1\nmax_tokens = 2",
         "max_tokens = 16\ncontext_window = 16",
         "context_window = 1",
         "compaction_ratio = 0",
         "compaction_ratio = 1.1",
         "compaction_ratio = nan",
+        "compaction_ratio = 0x1p-1",
+        "compaction_ratio = -0x1p-1",
         "compaction_ratio = 0.8\ncompaction_ratio = 0.9",
         "unknown = 25",
         "max_tokens = 1\n[model_limits.'a']\nmax_tokens = 2",
@@ -3028,6 +3061,7 @@ test "a preset is one more remote server once it is enabled, with its options va
         .{ .line = "url = \"nonsense\"", .key = "url" },
         .{ .line = "timeout = 0", .key = "timeout" },
         .{ .line = "timeout = 601", .key = "timeout" },
+        .{ .line = "timeout = 030", .key = "timeout" },
         .{ .line = "timeout = 30s", .key = "timeout" },
         .{ .line = "timeout = -1", .key = "timeout" },
         .{ .line = "api_key_env = \"A=B\"", .key = "api_key_env" },
