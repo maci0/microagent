@@ -94,8 +94,12 @@ test -n "$adapter_shape" || {
 }
 # Every occurrence, not the first: the placeholder is spelled once today, and
 # a second one left standing made its shape read as a rename that never
-# happened, failing a tree whose two spellings agree.
-adapter_shape="$(printf '%s\n' "$adapter_shape" | sed 's/{HOST_ARCH}/%s/g')"
+# happened, failing a tree whose two spellings agree. Deduped before the
+# compare, as the asked-for list is above: a repeated line spelling the same
+# shape twice asks for that one shape, and the compare read the repeat as a
+# second shape nothing publishes, failing a tree whose spellings agree. Two
+# different shapes still compare as two and refuse below.
+adapter_shape="$(printf '%s\n' "$adapter_shape" | sed 's/{HOST_ARCH}/%s/g' | sort -u)"
 test "$musl_shape" = "$adapter_shape" || {
 	echo "the Harbor adapter uploads '$adapter_shape', and 'make musl' writes '$musl_shape':" >&2
 	echo "one of the two was renamed and the other was not, so the adapter cannot find the binary beside it" >&2

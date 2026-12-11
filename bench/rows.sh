@@ -412,7 +412,15 @@ with open(path, "a+b") as handle:
                 colon = tail.find(":")
                 if colon == -1:
                     continue
-                if chr(92) not in tail[:colon + 1] and chr(92) not in tail[colon + 1:colon + 65]:
+                # The window after the colon covers a whole spelling of this
+                # run, not a fixed 64 chars: a run id past that (clock-and-pid
+                # ids and caller BENCH_RUN_IDs both pass 64 here) spelled with
+                # an escape beyond char 64 gated past the parse below, so its
+                # rerun appended a second sample of one measurement. One code
+                # point spells at most 12 chars (a surrogate pair), so this
+                # run spelled with escapes is at most 12 * len(run) plus its
+                # quotes; an escape past the window cannot be part of it.
+                if chr(92) not in tail[:colon + 1] and chr(92) not in tail[colon + 1:colon + 13 + 12 * len(run)]:
                     continue
         try:
             row_ = json.loads(line)
