@@ -89,7 +89,11 @@ harbor_readme="$(dirname "$manifest")/README.md"
 # two paths are later added.
 project_readme="README.md"
 project_contributing="CONTRIBUTING.md"
-files="$linter_manifest $linter_lock $ruff_config $manifest $linter_action $harbor_readme $project_readme $project_contributing"
+# The mise/asdf spelling of both pins, a ninth file lint-versions.sh reads:
+# nothing perturbed it, so a check that stopped reading it stayed green on a
+# drifted toolchain a contributor would have installed from it.
+tool_versions=".tool-versions"
+files="$linter_manifest $linter_lock $ruff_config $manifest $linter_action $harbor_readme $project_readme $project_contributing $tool_versions"
 for file in $files; do
   test -f "$file" || { echo "no $file, so there is nothing to perturb" >&2; exit 1; }
 done
@@ -290,6 +294,14 @@ expect "the lint venv's interpreter" "$linter_action" drop_venv_floor
 # PATH.
 drop_harbor_venv_floor() { edit_in_place "$harbor_readme" 's/uv venv --python 3\.12/uv venv --python 3.11/'; }
 expect "the benchmark venv's interpreter" "$harbor_readme" drop_harbor_venv_floor
+# The sixth record of the same floor, and the other pin beside it: the
+# python and zig lines .tool-versions hands a mise/asdf contributor. Each
+# moves on its own, because checking one line and not the other leaves the
+# unobserved one free to drift exactly as the two manifests above did.
+drop_tool_versions_python() { edit_in_place "$tool_versions" 's/^python 3\.12/python 3.11/'; }
+expect "the .tool-versions python" "$tool_versions" drop_tool_versions_python
+drop_tool_versions_zig() { edit_in_place "$tool_versions" "s/^zig $ZIG_VERSION/zig 0.0.1/"; }
+expect "the .tool-versions zig" "$tool_versions" drop_tool_versions_zig
 
 # The ShellCheck pin CI installs, read out of the same action the venv floor
 # above is read out of. The action reads the Makefile pin and builds its URL
@@ -397,6 +409,6 @@ drop_contributing_zig() { edit_in_place "$project_contributing" "s/Zig $contribu
 expect "the Zig version in CONTRIBUTING.md" "$project_contributing" drop_contributing_zig
 
 test "$bad" -eq 0
-# Refuse a shrinkage: the twelve expect cases above plus the three foreign-tool cases (shellcheck, ruff, yamllint fed from PATH fakes) are the refusals this verdict claims, so a dropped case must fail the run rather than shorten it silently.
-test "$expect_ran" -eq 12 || { echo "lint-versions-selftest: ran $expect_ran expect cases, expected 12, so a case was dropped" >&2; exit 1; }
+# Refuse a shrinkage: the fourteen expect cases above plus the three foreign-tool cases (shellcheck, ruff, yamllint fed from PATH fakes) are the refusals this verdict claims, so a dropped case must fail the run rather than shorten it silently.
+test "$expect_ran" -eq 14 || { echo "lint-versions-selftest: ran $expect_ran expect cases, expected 14, so a case was dropped" >&2; exit 1; }
 echo "lint-versions refuses every tree it is asked to refuse ($expect_ran expect cases plus the shellcheck, ruff and yamllint foreign-version cases), and accepts the one it should"

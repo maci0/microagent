@@ -206,6 +206,26 @@ harbor_venv_py="$(python_py "$harbor_venv_target")"
 { [ -n "$ruff_target" ] && [ -n "$harbor_venv_target" ] && [ "$ruff_target" = "$harbor_venv_py" ]; } || {
   echo "ruff.toml checks against $ruff_target and $harbor_readme creates its venv for ${harbor_venv_target:-no interpreter at all}: a benchmark is then measured in whatever interpreter uv finds on PATH rather than the one its lock resolves for" >&2;
   echo "a bump to the floor has to bump the 'uv venv --python' there with ruff.toml, the 'uv pip compile' in each manifest, and setup-linters" >&2; bad=1; }
+# The mise/asdf spelling of the same two pins, in .tool-versions: a
+# contributor who installs through either gets the interpreter that file
+# names, so a bump to build.zig.zon or to ruff.toml's target that missed it
+# left `mise install` handing out a compiler build.zig refuses for optimized
+# builds, or an interpreter below the floor the locks resolve for, with the
+# gate green. Nothing read the file back, though its own header says this
+# target checks it. Read by the same sed shape, so a reworded or duplicated
+# pin is reported rather than skipped.
+test -f .tool-versions || { echo "no .tool-versions, so the mise/asdf toolchain pins cannot be checked" >&2; exit 1; }
+tool_zig_raw="$(sed -n 's/^zig[[:space:]]\{1,\}\([^[:space:]#]*\).*/\1/p' .tool-versions)"
+tool_zig="$(single_line "$tool_zig_raw")"
+[ "$tool_zig" = "$ZIG_VERSION" ] || {
+  echo ".tool-versions installs zig ${tool_zig:-none}, not $ZIG_VERSION, the version build.zig.zon declares and setup-zig installs: a contributor following it builds with a compiler no release was built with, and nothing else in the gate reads the line" >&2;
+  echo "a bump to .minimum_zig_version has to bump the zig line in .tool-versions with it" >&2; bad=1; }
+tool_py_raw="$(sed -n 's/^python[[:space:]]\{1,\}\([^[:space:]#]*\).*/\1/p' .tool-versions)"
+tool_py_target="$(single_line "$tool_py_raw")"
+tool_py="$(python_py "$tool_py_target")"
+{ [ -n "$ruff_target" ] && [ -n "$tool_py_target" ] && [ "$ruff_target" = "$tool_py" ]; } || {
+  echo "ruff.toml checks against $ruff_target and .tool-versions installs python ${tool_py_target:-none}: a contributor following it builds the lint venv for an interpreter the locks do not resolve for" >&2;
+  echo "a bump to the floor has to bump the python line in .tool-versions with ruff.toml, the 'uv pip compile' in each manifest, and setup-linters" >&2; bad=1; }
 # The uv setup-linters installs the linters with. It is the only pin in that
 # action nothing read back, and the one an install can move on its own: a step
 # that names no `version:` makes setup-uv install the newest release it can
