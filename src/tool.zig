@@ -1193,6 +1193,13 @@ fn gitArgv(
         // out of the output for the reason the `show` format above is asked
         // for rather than left at its default.
         try argv.append(arena, "blame");
+        // Bound the walk at the source: `blameOutput` cuts to `limit` lines
+        // after the fact, but git still annotates every line of the file and
+        // the capture still drains a whole history into memory to throw most
+        // of it away. `-L 1,N` is the same cut spelled for git, so the bytes
+        // and the annotation work stop where the answer stops. `blameOutput`
+        // stays as the backstop for a capture already cut at its cap.
+        try argv.appendSlice(arena, &.{ "-L", try arena.print("1,{d}", .{@max(limit, 1)}) });
         if (rev) |r| try argv.append(arena, r);
     } else {
         return error.UnknownCmd;
@@ -2827,7 +2834,7 @@ fn changedSinceRead(io: Io, arena: std.mem.Allocator, env: ?*const std.process.E
 }
 
 /// Bytes one read of a streamed file brings in.
-const read_chunk = 8 * 1024;
+const read_chunk = 64 * 1024;
 
 /// The lines of a file in `[offset, offset + limit)`, each with the newline the
 /// model reads them back with.

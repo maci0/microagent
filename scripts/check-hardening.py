@@ -96,19 +96,26 @@ def program_headers(path: Path) -> Iterator[tuple[int, int]]:
             if handle.seek(0, 2) < phoff + phentsize * phnum:
                 raise RefusedError("is truncated inside its program headers")
             handle.seek(phoff)
-            # One entry at a time rather than the table whole: the count
-            # is the header's own word (past 0xFFFF of them spelled by
-            # PN_XNUM's sh_info), so reading the claimed extent in one
-            # call sizes the allocation from untrusted arithmetic -- a
-            # sparse file spells a table past four billion bytes that
-            # the size check above admits and the read then tries to
-            # hold. A short entry is the truncation the size check
-            # already refused, spelled by the read instead.
-            for _index in range(phnum):
-                entry = handle.read(phentsize)
-                if len(entry) < phentsize:
+            # Chunked rather than the table whole (one capped block) or one
+            # entry at a time (a syscall per header): the count is the
+            # header's own word (past 0xFFFF of them spelled by PN_XNUM's
+            # sh_info), so reading the claimed extent in one call sizes the
+            # allocation from untrusted arithmetic -- a sparse file spells a
+            # table past four billion bytes that the size check above admits
+            # and the read then tries to hold. A block capped at 64 KiB
+            # bounds the allocation whatever the claim, and a block short
+            # of its span is the truncation the size check above already
+            # refused, spelled by the read instead.
+            per_block = max(1, 65536 // phentsize)
+            remaining = phnum
+            while remaining:
+                take = min(remaining, per_block)
+                block = handle.read(take * phentsize)
+                if len(block) < take * phentsize:
                     raise RefusedError("is truncated inside its program headers")
-                yield struct.unpack_from("<II", entry, 0)
+                for at in range(0, len(block), phentsize):
+                    yield struct.unpack_from("<II", block, at)
+                remaining -= take
     except (OSError, ValueError) as err:
         # ValueError beside OSError: a header can spell an e_shoff past
         # what a Python file offset holds, and seek() then raises it
