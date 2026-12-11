@@ -89,7 +89,13 @@ def _expression(value: str, out: list[str], start: int, index: int, standin: str
     if start < index:
         out.append(value[start:index])
     out.append(standin)
-    out.append("\\\n" * match.group().count("\n"))
+    # `match.end()` is where the scan resumes: a newline inside the replaced
+    # span is already past it, and the stand-in re-emits one continuation per
+    # such newline to keep later lines aligned. Counting them in the span
+    # `value[index:match.end()]` only, rather than in the whole match text,
+    # keeps a match that starts past `index` — there is none here, the match
+    # is anchored at `index` — from double-counting.
+    out.append("\\\n" * value.count("\n", index, match.end()))
     return match.end(), match.end()
 
 
@@ -143,6 +149,7 @@ def _step_tail(
 # newline may activate one, `#` may open a comment, `\` escapes the next
 # character, and `'`/`"` flip quote state. An ordinary run holds none of them.
 SPECIALS = re.compile(r"[$)<\n#\\'\"]")
+SPECIALS_CHARS = frozenset("$)<\n#\\'\"")
 
 
 def _ordinary_run_end(value: str, index: int, value_len: int) -> int:
@@ -156,8 +163,19 @@ def _ordinary_run_end(value: str, index: int, value_len: int) -> int:
     it in their original order, rather than stepping its tail here past
     those checks — stepping in the same iteration would flip a quote before
     a following expression was seen, so one right after a quote was missed.
+
+    A special sitting at `index` is the common case in quote-dense text, and
+    it needs no search at all: the run is empty there unless the special is a
+    `#` no word boundary precedes, which is ordinary text the run extends
+    past. Testing the one character before searching keeps the regex — one
+    C scan for the run that actually has length — off every empty run, where
+    the match object it builds was the whole cost.
     """
-    nxt = SPECIALS.search(value, index)
+    first = value[index]
+    if first in SPECIALS_CHARS and not (first == "#" and index > 0 and value[index - 1] not in " \t\n;|&()"):
+        return index
+    search_from = index + 1 if first == "#" else index
+    nxt = SPECIALS.search(value, search_from)
     plain_end = value_len if nxt is None else nxt.start()
     while (
         plain_end < value_len and value[plain_end] == "#" and plain_end > 0 and value[plain_end - 1] not in " \t\n;|&()"
