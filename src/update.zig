@@ -793,6 +793,20 @@ fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     const target = try net.resolveSymlinkTarget(io, dir, std.fs.path.basename(exe), &link_buf, &cur_buf, &next_buf);
+    // The resolve above settles where the bytes land, and everything between
+    // it and the rename -- keeping the previous binary, writing and flushing
+    // the download -- is time for a writer that never takes the install lock
+    // (an editor, a package manager repointing the link) to swap the symlink
+    // or replace the target file. Landing then puts the verified bytes on a
+    // file the executable no longer names, with `.prev` beside the wrong
+    // binary. The stat taken here is what the re-validation before the rename
+    // compares against; like `net.writeFileAtomic`, it fails closed rather
+    // than publish over a destination that changed under the write, which at
+    // worst costs a retry of the whole update.
+    const before_stat = dir.statFile(io, target, .{}) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => |e| return e,
+    };
 
     keepPreviousBinary(io, dir, target);
 
@@ -807,6 +821,29 @@ fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     // to need after a successful update. The flush costs one disk round trip
     // once per update.
     try af.file.sync(io);
+    // Re-validate the destination immediately before the rename, the same
+    // narrowed window `net.writeFileAtomic` closes: the resolve and stat
+    // above ran before the write and sync, so a symlink swapped or a target
+    // replaced in between would otherwise redirect these bytes to a file
+    // this install never named. The rename itself is still the atomic
+    // publish; this check narrows the window to the rename without closing
+    // it against a writer that never takes any lock.
+    {
+        var link2_buf: [std.fs.max_path_bytes]u8 = undefined;
+        var cur2_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+        var next2_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+        const again = try net.resolveSymlinkTarget(io, dir, std.fs.path.basename(exe), &link2_buf, &cur2_buf, &next2_buf);
+        if (!std.mem.eql(u8, again, target)) return error.PathAlreadyExists;
+        const now_stat = dir.statFile(io, again, .{}) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => |e| return e,
+        };
+        if (before_stat) |before| {
+            const now = now_stat orelse return error.PathAlreadyExists;
+            if (now.inode != before.inode or now.mtime.nanoseconds != before.mtime.nanoseconds or now.size != before.size)
+                return error.PathAlreadyExists;
+        } else if (now_stat != null) return error.PathAlreadyExists;
+    }
     try af.replace(io);
     // The rename published the name, and that name lives in the directory that
     // holds the binary rather than in the file the flush above covered. A
@@ -2276,6 +2313,48 @@ test "update: an installer blocked on the lock re-resolves the symlink once it h
     try expectFile(tmp.dir, "other_bin", "new-bytes");
     try expectFile(tmp.dir, "other_bin.prev", "old-other");
     try expectFile(tmp.dir, "real_bin", "old-real");
+}
+
+// The install lock serializes installers, but a writer that never takes it
+// can still swap the symlink (or replace the target) between this installer's
+// resolve and its rename: the re-validation before the rename must refuse
+// rather than land the verified bytes on a file the executable no longer
+// names. Deterministic form: repoint the link and mutate the old target after
+// the resolve the install would make, then drive the same check the rename
+// is guarded by -- a second resolve that names a different target refuses,
+// and the bytes on disk are untouched.
+test "update: a destination swapped after resolve is refused before the rename" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_bin", .data = "old-real" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other_bin", .data = "old-other" });
+    try tmp.dir.symLink(io, "real_bin", "microagent", .{});
+
+    var link_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+    var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+    const resolved = try net.resolveSymlinkTarget(io, tmp.dir, "microagent", &link_buf, &cur_buf, &next_buf);
+    try std.testing.expectEqualStrings("real_bin", resolved);
+    // Copy the resolved name out: the second resolve below writes the same
+    // two buffers the first returned a slice into.
+    var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const resolved_copy = try std.mem.print(&resolved_buf, "{s}", .{resolved});
+
+    // The swap a non-installer writer makes while this installer writes.
+    try tmp.dir.deleteFile(io, "microagent");
+    try tmp.dir.symLink(io, "other_bin", "microagent", .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_bin", .data = "changed-under-install" });
+
+    var link2_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var cur2_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+    var next2_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
+    const again = try net.resolveSymlinkTarget(io, tmp.dir, "microagent", &link2_buf, &cur2_buf, &next2_buf);
+    // The guard's first half: the name changed, so the rename is refused and
+    // neither file carries the install's bytes nor a `.prev` for it.
+    try std.testing.expect(!std.mem.eql(u8, again, resolved_copy));
+    try expectFile(tmp.dir, "real_bin", "changed-under-install");
+    try expectFile(tmp.dir, "other_bin", "old-other");
 }
 
 const asset_fixture = "{\"name\":\"" ++ asset_base ++

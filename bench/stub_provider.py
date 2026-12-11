@@ -26,25 +26,33 @@ MAX_BODY_BYTES = 16 * 1024 * 1024
 # its hex-length header, widest at a six-digit index), so 250000 frames cache
 # under 16 MiB beside the stop tail. Past this, a typo'd `--frames` with
 # extra zeros was accepted at startup and the first request wedged building
-# the body -- under `_failure_lock`, so every other request wedged with it --
+# the body -- under the cache lock, so every other cache miss wedged with it --
 # instead of being refused as the argument error it is. The port gets the
 # same refusal in `main` for the same reason: a count outside its field is
 # named there rather than discovered by the first caller.
 MAX_FRAMES = 250_000
 
 # ThreadingHTTPServer serves every request on its own thread, so the two
-# pieces of shared mutable state here guard their read-modify-writes with
-# this lock: the failure counter, and the body cache build below. CPython's
-# GIL happens not to switch inside the counter's sequence, so no run was
-# observed going short there; the lock is here because the flag promises the
-# first K requests are refused and that promise should hold by construction
-# rather than by accident of a language implementation. The cache needs it
-# for a different reason: two threads racing to build the same frames are
-# merely wasteful, but a thread that reads the cache count, switches, and
-# then reads the body after another thread replaced it can serve bytes
-# for the wrong count. Readers take the whole cached tuple in one load (see
-# `_body_for`), so the per-request hit path takes no lock at all.
+# pieces of shared mutable state here each guard their read-modify-writes
+# with a lock: the failure counter with `_failure_lock`, and the body cache
+# build below with `_cache_lock`. Separate locks, because the cache build is
+# the slow step (a 250k-frame body takes long enough to measure) and holding
+# the counter's lock across it wedged every other request's failure spend
+# behind the build -- the very wedge the `MAX_FRAMES` bound was added to
+# keep from being unbounded, now removed by construction instead. Neither
+# path ever holds both locks, so no acquisition order exists to invert.
+# CPython's GIL happens not to switch inside the counter's sequence, so no
+# run was observed going short there; the lock is here because the flag
+# promises the first K requests are refused and that promise should hold by
+# construction rather than by accident of a language implementation. The
+# cache needs its lock for a different reason: two threads racing to build
+# the same frames are merely wasteful, but a thread that reads the cache
+# count, switches, and then reads the body after another thread replaced it
+# can serve bytes for the wrong count. Readers take the whole cached tuple
+# in one load (see `_body_for`), so the per-request hit path takes no lock
+# at all.
 _failure_lock = threading.Lock()
+_cache_lock = threading.Lock()
 
 
 def _word_stream(count: int) -> bytes:
@@ -101,7 +109,7 @@ def _body_for(count: int) -> bytes:
     cached = Handler._body_cache  # noqa: SLF001
     if cached[0] == count:
         return cached[1]
-    with _failure_lock:
+    with _cache_lock:
         # because: _body_cache is Handler's own cache, written by this helper for
         # the class that owns it; there is no public alias for it to use instead
         cached = Handler._body_cache  # noqa: SLF001
