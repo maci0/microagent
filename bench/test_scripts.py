@@ -175,6 +175,17 @@ def check_overhead_no_answer() -> None:
         executable(commands / "microagent", "import sys\nprint('pong')\n")
         unbadged = run(ROOT / "bench/overhead.sh", "microagent", env=env)
         expect(unbadged.returncode == 1 and "not ReleaseSmall" in unbadged.stderr, unbadged)
+        # A multi-line capture whose last line ends in the badge is not the
+        # one version line `microagent --version` prints: matched over the
+        # whole capture, the badge pattern passed a banner over a garbled
+        # first line, so a direct run read that figure as shipped.
+        executable(
+            commands / "microagent",
+            "import sys\nprint('pong')\n"
+            "if '--version' in sys.argv:\n print('garbled'); print('microagent 0.0.0 (ReleaseSmall)')\n",
+        )
+        multiline = run(ROOT / "bench/overhead.sh", "microagent", env=env)
+        expect(multiline.returncode == 1 and "not ReleaseSmall" in multiline.stderr, multiline)
         # Names portable.sh's harness_argv knows, or overhead.sh skips the
         # agent as unmeasurable before the pong prompt is ever run. The
         # stand-in must badge itself ReleaseSmall or the mode guard refuses
@@ -245,13 +256,19 @@ def check_harbor_mode(root: Path, env: dict[str, str], commands: Path, record: P
     """
     record.unlink(missing_ok=True)
     executable(commands / "microagent", "import sys\nprint('microagent 0.0.0 (Debug)')\n")
-    result = run(root / "bench/harbor.sh", "deepswe", "microagent", env=env, MICROAGENT_BINARY=str(commands / "microagent"))
+    result = run(
+        root / "bench/harbor.sh", "deepswe", "microagent", env=env, MICROAGENT_BINARY=str(commands / "microagent")
+    )
     expect(result.returncode == 2 and "not ReleaseSmall" in result.stderr and not record.exists(), result)
     executable(commands / "microagent", "import sys\nprint('garbled with no mode')\n")
-    result = run(root / "bench/harbor.sh", "deepswe", "microagent", env=env, MICROAGENT_BINARY=str(commands / "microagent"))
+    result = run(
+        root / "bench/harbor.sh", "deepswe", "microagent", env=env, MICROAGENT_BINARY=str(commands / "microagent")
+    )
     expect(result.returncode == 2 and "not ReleaseSmall" in result.stderr and not record.exists(), result)
     executable(commands / "microagent", "import sys\nprint('microagent 0.0.0 (ReleaseSmall)')\n")
-    result = run(root / "bench/harbor.sh", "deepswe", "microagent", env=env, MICROAGENT_BINARY=str(commands / "microagent"))
+    result = run(
+        root / "bench/harbor.sh", "deepswe", "microagent", env=env, MICROAGENT_BINARY=str(commands / "microagent")
+    )
     expect(result.returncode == 0 and record.exists(), result)
     record.unlink(missing_ok=True)
     (commands / "microagent").unlink()
@@ -967,16 +984,32 @@ def check_python_floor(directory: Path, env: dict[str, str]) -> None:
     expect(result.returncode != 0 and "names no Python floor" in result.stderr, result)
 
 
-def elf_asset(phdrs: list[tuple[int, int]]) -> bytes:
+def elf_asset(phdrs: list[tuple[int, int]], **shape: int | bool) -> bytes:
     """An ELF64 little-endian header with `phdrs` at offset 64, in test code's terms."""
     head = bytearray(64)
     head[:4] = bytes((0x7F, 0x45, 0x4C, 0x46))
-    head[4] = 2
-    head[5] = 1
-    struct.pack_into("<Q", head, 32, 64)
-    struct.pack_into("<HH", head, 54, 56, len(phdrs))
+    head[4] = int(shape.get("ei_class", 2))
+    head[5] = int(shape.get("ei_data", 1))
+    phoff = int(shape.get("phoff", 64))
+    phentsize = int(shape.get("phentsize", 56))
+    phnum = shape.get("phnum")
+    sh_info = shape.get("sh_info")
+    shentsize = int(shape.get("shentsize", 64))
+    section0 = bool(shape.get("section0", True))
+    unk = set(shape) - {"ei_class", "ei_data", "phoff", "phentsize", "phnum", "sh_info", "shentsize", "section0"}
+    if unk:
+        raise TypeError(f"elf_asset: unknown shape {sorted(unk)}")
+    shoff = phoff + 56 * len(phdrs) if section0 else 0
+    struct.pack_into("<Q", head, 32, phoff)
+    struct.pack_into("<Q", head, 40, shoff)
+    struct.pack_into("<HH", head, 54, phentsize, len(phdrs) if phnum is None else phnum)
+    struct.pack_into("<H", head, 58, shentsize)
     body = b"".join(struct.pack("<IIQQQQQQ", p_type, flags, 0, 0, 0, 0, 0, 0) for p_type, flags in phdrs)
-    return bytes(head) + body
+    if not section0:
+        return bytes(head) + body
+    section = bytearray(64)
+    struct.pack_into("<I", section, 44, len(phdrs) if sh_info is None else sh_info)
+    return bytes(head) + body + bytes(section)
 
 
 def macho_asset(minos: tuple[int, int, int], platform: int = 1, flags: int = 0x200000) -> bytes:
@@ -1089,6 +1122,35 @@ def check_hardening(directory: Path) -> None:
         check=False,
     )
     expect(result.returncode == 1 and "truncated" in result.stderr, result)
+    # The PN_XNUM escape (e_phnum == 0xFFFF, true count in section 0's
+    # sh_info) and the malformed headers around it: without these the escape
+    # path could be dropped and an executable stack at a high program-header
+    # index would read as absent rather than refused, and a short entry size
+    # or non-ELF64 header would be scanned at the wrong stride or encoding.
+    pn_xnum = (
+        ("pn-xnum-sound", elf_asset([(relro, 4), (stack, 6)], phnum=0xFFFF), 0),
+        ("pn-xnum-exec-stack", elf_asset([(relro, 4), (stack, 7)], phnum=0xFFFF), 1),
+        ("dup-stack-one-exec", elf_asset([(relro, 4), (stack, 6), (stack, 7)]), 1),
+        ("pn-xnum-no-section0", elf_asset([(relro, 4), (stack, 6)], phnum=0xFFFF, section0=False), 1),
+        ("pn-xnum-zero-count", elf_asset([(relro, 4), (stack, 6)], phnum=0xFFFF, sh_info=0), 1),
+        ("pn-xnum-short-section", elf_asset([(relro, 4), (stack, 6)], phnum=0xFFFF, shentsize=32), 1),
+        ("short-phentsize", elf_asset([(relro, 4), (stack, 6)], phentsize=8), 1),
+        ("elf32", elf_asset([(relro, 4), (stack, 6)], ei_class=1), 1),
+        ("big-endian", elf_asset([(relro, 4), (stack, 6)], ei_data=2), 1),
+        ("no-phoff", elf_asset([(relro, 4), (stack, 6)], phoff=0), 1),
+    )
+    for name, data, want in pn_xnum:
+        asset = fixture / f"{name}.elf"
+        asset.write_bytes(data)
+        # because: the repository's own hardening reader, over a PN_XNUM-escape stand-in
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, str(ROOT / "scripts/check-hardening.py"), str(asset)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        expect(result.returncode == want, (name, result))
 
 
 def check_man(directory: Path, env: dict[str, str]) -> None:
@@ -1510,6 +1572,15 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
         "mcpu = [a for a in args if a.startswith('-mcpu=')]\n"
         "if mcpu != ['-mcpu=baseline']:\n"
         "    print(f'fake zig: expected exactly -mcpu=baseline, got {mcpu}', file=sys.stderr); sys.exit(9)\n"
+        # The optimize mode is half the level too: bench/instructions.baseline
+        # is recorded at -OReleaseFast (its header, and docs/performance.md:
+        # ReleaseSmall retires about 1.3x as many), so a build at any other
+        # -O* would be compared against that snapshot at a different mode
+        # while a stand-in checking only -mcpu still passed. Exactly one
+        # -OReleaseFast, as with -mcpu above: a second -O after it wins in zig.
+        "opt = [a for a in args if a.startswith('-O')]\n"
+        "if opt != ['-OReleaseFast']:\n"
+        "    print(f'fake zig: expected exactly -OReleaseFast, got {opt}', file=sys.stderr); sys.exit(9)\n"
         "output = pathlib.Path(next(a.split('=', 1)[1] for a in args if a.startswith('-femit-bin=')))\n"
         "count = 1 if args[args.index('--test-filter') + 1] == 'zzzz_no_such_test' else 2\n"
         "code = os.environ.get('TEST_EXIT', '0') if count == 2 else '0'\n"
@@ -1520,6 +1591,17 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
     executable(
         commands / "perf",
         "import os,pathlib,sys\n"
+        # Both events in one invocation, beside any thread-inheritance flag:
+        # instructions.sh reads cycles beside instructions from the same log
+        # (a candidate retiring fewer, slower instructions must not read as
+        # IMPROVED), and perf stat counts every thread of the test binary
+        # only while inheritance is on -- its default, which an explicit
+        # --no-inherit would turn off and make moved work read as a cut.
+        # Refuse any other argv here, as the fake zig refuses a wrong -mcpu:
+        # a stand-in reading only sys.argv[-1] passed a perf line that had
+        # dropped cycles or inheritance without either being noticed.
+        "if len(sys.argv) != 5 or sys.argv[1:4] != ['stat', '-e', 'instructions,cycles']:\n"
+        "    print('fake perf: bad argv', sys.argv[1:], file=sys.stderr); sys.exit(9)\n"
         "count = 20000 if 'All 2' in pathlib.Path(sys.argv[-1]).read_text() else 10000\n"
         "if count == 20000 and os.environ.get('LOW_COUNT'): count = 9999\n"
         # A counter the kernel could not schedule for the whole run: perf prints
