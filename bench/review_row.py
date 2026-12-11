@@ -37,6 +37,13 @@ def counted(value: str) -> int | None:
     """
     if value in ("null", "-") or not value.isascii() or not value.isdigit():
         return None
+    # Only the shell's own spelling is a count. `int()` also reads `+5`, a
+    # padded or grouped or non-ASCII spelling (` 5`, `1_0`, full-width
+    # digits) as a number, so a field that moved spellings upstream would
+    # land in the file as a measured count beside the counts the shells
+    # spelled in plain decimal digits.
+    if not value or any(c < "0" or c > "9" for c in value):
+        return None
     return int(value)
 
 

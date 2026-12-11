@@ -249,9 +249,16 @@ measure() {
 	# it, which the caller compares against the band the row is judged in. A
 	# run whose samples move by as much as the band has no verdict to give,
 	# whatever its median says.
+	# The even median is taken off the lower middle sample rather than as
+	# (a + b) / 2, so the sum never has to be spelled: a pair whose sum
+	# passes what an awk double holds exactly loses its low digits to the
+	# spelling before the division, and printed back below 2^53 the median
+	# reads a count neither sample retired. Counts here stay far under
+	# that, but the form that cannot spell the sum is the one that stays
+	# right if a row's samples ever reach it.
 	median=$(awk '{ v[NR] = $1 } END {
 		if (NR % 2) print v[(NR + 1) / 2]
-		else print int((v[NR / 2] + v[NR / 2 + 1]) / 2)
+		else print int(v[NR / 2] + (v[NR / 2 + 1] - v[NR / 2]) / 2)
 	}' "$samples")
 	printf '%s %s\n' "$median" "$warm_spread"
 }
