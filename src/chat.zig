@@ -22,7 +22,12 @@ pub fn repeat(comptime count: usize, comptime value: []const u8) *const [count *
     const S = struct {
         const out: [count * value.len]u8 = blk: {
             var buf: [count * value.len]u8 = undefined;
-            if (value.len == 1) {
+            if (buf.len == 0) {
+                // No copies or an empty pattern: nothing to fill. Without
+                // this the multi-byte arm copied a whole pattern into a
+                // shorter buffer, and the doubling loop never advanced off
+                // a zero-length pattern.
+            } else if (value.len == 1) {
                 @memset(&buf, value[0]);
             } else {
                 // Doubling copies the pattern in log(count) steps, which stays inside
