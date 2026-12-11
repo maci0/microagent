@@ -1214,7 +1214,14 @@ pub const Servers = struct {
                 if (!first) try aw.writer.writeByte(',');
                 first = false;
                 try aw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-                try chat.writeJsonString(&aw.writer, tool.exposed);
+                // `exposed` is built only from `validName`-held halves
+                // (the server's and the tool's) behind `tool_prefix`: no
+                // byte of it needs a JSON escape, so quoting it directly
+                // is byte for byte what `writeJsonString` emits, without
+                // its per-byte scan on every tool of every turn.
+                try aw.writer.writeByte('"');
+                try aw.writer.writeAll(tool.exposed);
+                try aw.writer.writeByte('"');
                 try aw.writer.writeAll(",\"description\":");
                 try chat.writeJsonString(&aw.writer, tool.description);
                 try aw.writer.writeAll(",\"parameters\":");
@@ -2905,8 +2912,13 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
     var names: std.StringHashMap(void) = .init(scratch);
     defer names.deinit();
     // Invariant across the loop below: one server, one uri. Hoisting it
-    // verbatim keeps every per-tool answer byte-identical.
+    // verbatim keeps every per-tool answer byte-identical. The escaped
+    // server name is the same invariant: `server.name` does not change in
+    // the loop, so its `safeTextAll` walk and copy are made once, not on
+    // every skipped name and again at the cap. The bytes are the same
+    // ones each call made; only the repeat is gone.
     const server_preset = presetForServer(server);
+    const shown_server = chat.safeTextAll(arena, server.name);
     for (tools) |item| {
         const entry = switch (item) {
             .object => |o| o,
@@ -2916,7 +2928,7 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
         // is copied out of the arena the answer is parsed in.
         const name = chat.str(entry.get("name")) orelse continue;
         if (!validName(name)) {
-            net.note(io, arena, "microagent: MCP server {s} offers a tool named {s}, which cannot be spelled in a tool name; it is skipped\n", .{ chat.safeTextAll(arena, server.name), chat.safeText(arena, name, net.shown_name_bytes) });
+            net.note(io, arena, "microagent: MCP server {s} offers a tool named {s}, which cannot be spelled in a tool name; it is skipped\n", .{ shown_server, chat.safeText(arena, name, net.shown_name_bytes) });
             continue;
         }
         // The exposed name is the server's name behind the prefix, so two
@@ -2927,7 +2939,7 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
         // spells twice under different schemas.
         if ((names.getOrPut(name) catch return null).found_existing) continue;
         if (found.items.len >= max_tools_per_server) {
-            net.note(io, arena, "microagent: MCP server {s} offers more than {d} tools; the rest past {d} are skipped\n", .{ chat.safeTextAll(arena, server.name), max_tools_per_server, max_tools_per_server });
+            net.note(io, arena, "microagent: MCP server {s} offers more than {d} tools; the rest past {d} are skipped\n", .{ shown_server, max_tools_per_server, max_tools_per_server });
             break;
         }
         const kept_name = arena.dupe(u8, name) catch return null;

@@ -246,6 +246,12 @@ for agent in $agents; do
 			fi
 		fi
 	fi
+	# The agent's command line does not depend on the task: `harness_argv`
+	# is a pure table read per agent name, so spelling it once here replaces
+	# a fork per task. The per-task check below keeps its own failure path
+	# (an argv-error row per task), so a failed spelling still records one
+	# row per task exactly as before; only the repeated successes collapse.
+	agent_cmd=$(argv_for "$agent") && agent_cmd_ok=1 || agent_cmd_ok=0
 	for task_dir in "$tasks_dir"/*; do
 		# Only a directory is a case: a stray file in tasks/ sorted into the
 		# loop ran its (missing) setup.sh, wrote a setup-error row for a
@@ -308,11 +314,12 @@ for agent in $agents; do
 		# invocation could not be spelled would be recorded as a run that
 		# passed, with no output and no tokens, and the check would read an
 		# empty tree.
-		if ! cmd=$(argv_for "$agent"); then
+		if [ "$agent_cmd_ok" -ne 1 ]; then
 			printf '%-10s %-14s %8s %10s %8s  %s\n' "$agent" "$task" - - - argv-error
 			record_row "$agent" "$task" null null "n/a" "argv-error" || exit 2
 			continue
 		fi
+		cmd=$agent_cmd
 		# No clock, no number. A duration measured off a wall clock is
 		# recorded in results.jsonl beside durations that were not, and nothing
 		# downstream can tell them apart.
