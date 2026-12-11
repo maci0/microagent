@@ -115,6 +115,21 @@ pub const Skills = struct {
             // length before any of it lands, so a skill past the cap pays no
             // copy at all, and a kept one pays one. The bytes are the same
             // ones `print` wrote, in the same order.
+            //
+            // The gate needs the escaped length, which costs at most four
+            // bytes a byte, so a name and a raw description that already
+            // overflow at one byte a byte overflow escaped too, without
+            // paying `safeText`'s copy for a line that is never appended.
+            // Only the skill the cap actually cuts is escaped whole: every
+            // one after it was escaped before this gate existed, up to
+            // `max_skills` copies the run arena kept for its life.
+            const raw_shown_len = @min(skill.description.len, max_skill_description_bytes);
+            if (buf.items.len + 2 + skill.name.len + 2 + raw_shown_len + 1 > max_prompt_bytes) {
+                // Past the cap at the raw length: escaped is only longer,
+                // so this is the cut, with no escape paid for it.
+                if (i > 0) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));
+                break;
+            }
             const shown = chat.safeText(arena, skill.description, max_skill_description_bytes);
             if (buf.items.len + 2 + skill.name.len + 2 + shown.len + 1 > max_prompt_bytes) {
                 if (i > 0) try buf.appendSlice(arena, try arena.print("- and {d} more not listed\n", .{self.items.len - i}));

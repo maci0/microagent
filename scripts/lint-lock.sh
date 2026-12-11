@@ -83,6 +83,13 @@ lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
       }
       nr = split(roots, r, " ")
       for (i = 1; i <= nr; i++) rootset[norm(r[i])] = 1
+      # Index the pins by normalized name, so finding the pin a lock entry
+      # answers is one hash lookup per entry rather than a scan of every pin
+      # for it (entries * pins string compares, which was seconds on a lock
+      # with thousands of either). A manifest naming one package twice at
+      # different versions keeps every such pin: the scan below is over the
+      # short list the name actually carries.
+      for (i = 1; i <= npins; i++) pinidx[wantname[i]] = pinidx[wantname[i]] " " i
     }
     /^[A-Za-z0-9_.-]+==/ {
       finish()
@@ -90,7 +97,8 @@ lock_scan="$(awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
       cur = norm(name); names[cur] = 1; seq[++nseq] = cur; multi = 0
       if (split($1, actual, "==") == 2) {
         an = norm(actual[1])
-        for (i = 1; i <= npins; i++) if (!found[i] && an == wantname[i] && actual[2] == wantver[i]) found[i] = 1
+        nc = split(pinidx[an], cand, " ")
+        for (ci = 1; ci <= nc; ci++) if (cand[ci] != "" && !found[cand[ci]] && actual[2] == wantver[cand[ci]]) found[cand[ci]] = 1
       }
       next
     }
