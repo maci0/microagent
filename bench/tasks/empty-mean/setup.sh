@@ -51,7 +51,9 @@ except ValueError:
     pass
 else:
     raise SystemExit("mean([]) must raise ValueError")
-print("ok")
+# Counts beside the verdict, as check.sh's pristine copy prints its
+# own: a bare "ok" is forgeable at import over zero cases run.
+print(f"ok {ran} 1")
 PY
 
 mv -f "$stage_calc" calc.py

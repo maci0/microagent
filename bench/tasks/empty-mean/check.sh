@@ -39,7 +39,13 @@ except ValueError:
     pass
 else:
     raise SystemExit("mean([]) must raise ValueError")
-print("ok")
+# The verdict line carries the counts the asserts just proved (9 cases
+# plus the empty-input case), printed only here: a mean that exits the
+# interpreter at import after printing a bare "ok" carries no counts
+# and refuses in check.sh below, where reporting only its exit status
+# passed a forge over zero cases run -- the same unrun-work verdict
+# parse-bug's check refuses with its "ok 5".
+print(f"ok {ran} 1")
 PY
 # Publish a copy by atomic rename for any reader of test_calc.py, then judge
 # the private tmp inode itself -- never by reopening the test_calc.py name.
@@ -50,12 +56,34 @@ PY
 cp "$tmp" "$pub"
 mv -f "$pub" test_calc.py
 # Not `exec`: replacing the shell would skip the EXIT trap and strand the
-# private tmp in the tree. Run it and let the trap remove it, preserving
-# the verdict's exit status.
+# private tmp in the tree. Run it and let the trap/publish below remove
+# the tmps, preserving the verdict's exit status.
+#
+# The verdict is the test's own "ok 9 1" line beside a 0 status, not
+# the status alone: calc.py that prints "ok" at import and then exits
+# (`sys.exit(0)`, `os._exit(0)`) or returns without printing would
+# otherwise read as a pass over zero cases run, which is the unrun-work
+# verdict the count assert above refuses in the other shape. Capture
+# under `set +e` so a failing test still fails here with its own
+# output shown, then require both the status and that line.
+out_file="$(mktemp .tmp.out.XXXXXX)"
+trap 'rm -f "$tmp" "$pub" "$out_file"' EXIT INT TERM
 set +e
-python3 "$tmp"
+python3 "$tmp" >"$out_file" 2>&1
 rc=$?
 set -e
-rm -f "$tmp"
+cat "$out_file"
+if test "$rc" -ne 0; then
+	rm -f "$tmp" "$out_file"
+	trap - EXIT INT TERM
+	exit "$rc"
+fi
+if grep -qx 'ok 9 1' "$out_file"; then
+	rm -f "$tmp" "$out_file"
+	trap - EXIT INT TERM
+	exit 0
+fi
+rm -f "$tmp" "$out_file"
 trap - EXIT INT TERM
-exit "$rc"
+echo "check.sh: test_calc.py exited 0 without printing ok 9 1, so no case verdict was reached" >&2
+exit 1
