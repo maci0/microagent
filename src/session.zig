@@ -269,6 +269,10 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         return null;
     };
     const stamp = logStamp(now_ns);
+    // The comment ahead of this call is where the lock a prune takes is
+    // described; the create and the prune are not one locked section: two
+    // runs may interleave create/prune, and the lock only stops a prune
+    // deleting from a walk another prune has overtaken.
     // The store is pruned once, with this run's own log already in place, so
     // the count window counts the log the run is writing rather than leaving the
     // store one past it. Pruning before the open as well cost a second full
@@ -656,6 +660,13 @@ fn partialList(io: Io, arena: std.mem.Allocator, shown: []const u8, seen: usize,
 /// tests read: a run that reports a delete it did not make, and one that makes
 /// a delete it cannot report, both leave the same directory behind, so the
 /// note text cannot tell them apart.
+/// The file whose flock serializes prunes of one store. Not a `.jsonl` name,
+/// so neither the pruner nor a monitor reads it as a log. Left in place when
+/// released rather than unlinked: unlinking a lock file another process may
+/// already hold open would let a third process lock a fresh inode past it,
+/// the same reason the update lock file is kept (see `install_lock_suffix`).
+const prune_lock_name = ".prune.lock";
+
 fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, keep: usize, now_ns: i128) usize {
     // Escaped once for the two notes below, for the reason `createSessionLog`
     // gives: the directory is a variable or a path under `$HOME`.
@@ -665,6 +676,23 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
         return 0;
     };
     defer dir.close(io);
+
+    // Two runs starting together prune from the same walk: each lists the
+    // store, settles on the same oldest prefix, and unlinks it, so the second
+    // counts failures for names the first already took, and a name deleted
+    // and re-created between one run's walk and its delete loop (a clamped
+    // clock reuses stamps, so a later run takes a freed name) is unlinked
+    // from under the run now writing it. Holding one flock from the walk
+    // through the deletes makes the list a prune actually deletes from, and
+    // a store whose lock cannot be taken is left unpruned, as a partial
+    // walk is: pruning from an unlocked snapshot is the failure above.
+    // Advisory only, and every pruner of this store takes it. A crashed
+    // holder loses the lock with its descriptor, so no later run wedges.
+    var prune_lock = dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock = .exclusive, .permissions = log_file_mode }) catch |err| {
+        net.note(io, arena, "microagent: the session store under {s} could not be locked for pruning ({s}); it is not pruned and is left as it stands\n", .{ shown, @errorName(err) });
+        return 0;
+    };
+    defer prune_lock.close(io);
 
     const Found = struct { path: []u8, key: LogName };
     var found: std.ArrayList(Found) = .empty;
@@ -1469,6 +1497,8 @@ test "a session directory that cannot be used is named, and keeps no log" {
     var it = logs.iterate();
     var lines: std.ArrayList([]const u8) = .empty;
     while (try it.next(io)) |entry| {
+        // Only logs are records; the prune lock beside them is not one.
+        if (logName(entry.name) == null) continue;
         const text = try logs.readFileAlloc(io, entry.name, arena, .unlimited);
         try lines.append(arena, text);
     }
@@ -1827,6 +1857,8 @@ test "a session log is readable by its owner alone" {
     var checked: usize = 0;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file) continue;
+        // The prune lock is not a log, so its mode is not this claim.
+        if (logName(entry.basename) == null) continue;
         checked += 1;
         // Joined by the path API rather than with a `/` between the two, which
         // is the separator of one family of hosts and a name character on
@@ -2109,6 +2141,27 @@ test "a store that cannot be opened is named, and deletes nothing" {
     // not be walked has no window to prune against.
     try std.testing.expectEqual(@as(usize, 0), pruneSessions(io, arena, missing, test_now_ns));
     try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "not-a-store", .{}));
+}
+
+// Two prunes of one store serialize on the flock `pruneSessionsTo` holds
+// from its walk through its deletes: without it both settle on the same
+// oldest prefix, and a name freed and re-created between one walk and its
+// deletes (a clamped clock reuses stamps) is unlinked from under the run
+// now writing it. A non-blocking exclusive attempt is refused while one
+// holder keeps the lock, the same shape the update install lock is tested.
+test "a prune lock is held while a prune runs" {
+    var store = try StoreFixture.init(std.testing.allocator);
+    defer store.deinit();
+    const io = store.io();
+
+    var held = try store.tmp.dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock = .exclusive });
+    defer held.close(io);
+
+    var blocked = try store.tmp.dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock_nonblocking = true });
+    defer blocked.close(io);
+    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+    // The lock file is not a log name, so the count window never sees it.
+    try std.testing.expect(logName(prune_lock_name) == null);
 }
 
 // A run whose store cannot be created records nothing, and from outside a
