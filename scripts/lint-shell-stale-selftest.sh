@@ -34,7 +34,14 @@ work="$(mktemp -d)"
 cleanup() {
   rm -rf "$work"
 }
-trap cleanup EXIT INT TERM
+# One trap per signal, not one trap for all three: a trap on INT or TERM that
+# only cleans up and returns lets the signal handler finish and the script
+# resume at the next command, so a killed self-test keeps running its (now
+# deleted fixtures') cases and can even exit 0 after cleanup has run once.
+# `cleanup` on EXIT still runs when the signal trap exits.
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # A script that trips one check the gate can see, so the file below has
 # something for a directive to silence. SC2086 fires on an unquoted expansion,

@@ -94,6 +94,16 @@ const ToolChild = struct {
         // POSIX argv is NUL-terminated; an interior NUL would execute a
         // different command from the model argument we checked.
         for (argv) |arg| if (std.mem.indexOfScalar(u8, arg, 0) != null) return error.InvalidArguments;
+        // The window the signal handler must not walk across: from the fork
+        // until the caller publishes the group. runCapped publishes right
+        // after this returns and drops the gate there; the MCP launcher
+        // spawns raw (no gate) and covers its own window with the
+        // post-CAS signal in `publishChildGroup`. Refused once a signal is
+        // being handled, so no child starts behind an exiting handler; a
+        // spawn failure clears the gate here via `errdefer`.
+        spawn_gate.begin();
+        errdefer spawn_gate.end();
+        if (spawn_gate.wasInterrupted()) return error.Interrupted;
         const child = try std.process.spawn(io, .{
             .argv = argv,
             .pgid = 0, // its own group leader, so the group signal stays ours
@@ -267,8 +277,62 @@ fn signalGroup(pgid: std.posix.pid_t) void {
 /// of them reaching the same free slot between its load and its store left one
 /// group outside the table -- the exact child Ctrl+C then leaves running. `0` is
 /// the free marker, never a pid, so it can stay the initial value.
+///
+/// Publication only reaches one of the two consumers of this table: the signal
+/// handler. A signal delivered to the process between `spawn` and
+/// `publishChildGroup` finds no slot yet, the handler signals the groups that
+/// are published and exits 130, and the just-spawned child -- which leads its
+/// own group precisely so the terminal's Ctrl+C never reaches it -- is left
+/// running behind the exiting parent. `spawn_gate` closes that window with
+/// the Dekker-flag pair the handler and the publisher both observe: the
+/// publisher stores `closing` before it forks, the handler stores
+/// `interrupted` before it walks the table, and the seq_cst fences the two
+/// stores order against each other's load, so exactly one of them sees the
+/// other first. A handler that saw `closing` stops and re-walks once
+/// `publishChildGroup` clears it (or the spawn fails and clears it itself), so
+/// the child is signalled before the exit on whichever thread the kernel
+/// picked; a publisher that saw `interrupted` never forks at all. Neither side
+/// waits on a lock a signal can interrupt while held, and neither side's mask
+/// reaches the forked child: a blocked mask would be inherited across `exec`
+/// (std's spawn has no option to clear it), leaving the tool itself unable to
+/// receive SIGINT/SIGTERM. `closing` is a counter, not a flag, because two
+/// spawns can be in the window at once on two io workers, and one finishing
+/// must not clear the other's cover.
 const max_child_groups: usize = 64;
 var child_groups: [max_child_groups]std.atomic.Value(std.posix.pid_t) = @splat(.init(0));
+
+const spawn_gate = struct {
+    var closing: std.atomic.Value(u32) = .init(0);
+    var interrupted: std.atomic.Value(bool) = .init(false);
+
+    fn begin() void {
+        _ = closing.fetchAdd(1, .seq_cst);
+        std.atomic.spinLoopHint();
+    }
+
+    fn end() void {
+        _ = closing.fetchSub(1, .seq_cst);
+    }
+
+    /// Whether a signal is being handled. The publisher's fork is refused
+    /// while this is set: the handler is already walking (or is about to
+    /// walk) the table and will exit, so no new child may start behind it.
+    fn wasInterrupted() bool {
+        return interrupted.load(.seq_cst);
+    }
+
+    fn markInterrupted() void {
+        interrupted.store(true, .seq_cst);
+    }
+
+    /// Whether a spawn is still inside its window. The handler's re-walk
+    /// waits on this: once it reaches zero every in-flight spawn has either
+    /// published (and its slot is visible to the re-walk's loads) or failed
+    ///.
+    fn isClosing() bool {
+        return closing.load(.seq_cst) != 0;
+    }
+};
 
 /// Publishes a child's group so `onInterrupt` can signal it. False when the
 /// table is full, and the caller stops the child rather than start one the
@@ -276,7 +340,20 @@ var child_groups: [max_child_groups]std.atomic.Value(std.posix.pid_t) = @splat(.
 pub fn publishChildGroup(pgid: std.posix.pid_t) bool {
     std.debug.assert(pgid > 0);
     for (&child_groups) |*slot| {
-        if (slot.cmpxchgStrong(0, pgid, .monotonic, .monotonic) == null) return true;
+        if (slot.cmpxchgStrong(0, pgid, .monotonic, .monotonic) == null) {
+            // A handler that walked while this group was still unpublished
+            // (the raw-spawn MCP path takes no gate) has set `interrupted`
+            // and is re-walking only for gated spawns. Signal this group
+            // here, before returning, so the exit that follows still kills
+            // it; the handler's walk may signal it a second time, which
+            // `kill` on a dying group absorbs. The seq_cst load orders
+            // against the handler's store: a walk that has not yet stored
+            // cannot have missed this CAS, because the CAS precedes the
+            // load and the handler's walk follows its store, so either the
+            // walk sees the slot or this signal does.
+            if (spawn_gate.wasInterrupted()) signalGroup(pgid);
+            return true;
+        }
     }
     return false;
 }
@@ -307,6 +384,23 @@ pub fn liveChildGroups() usize {
 /// holds, so the shutdown that would have stopped an MCP server never runs, and
 /// `kill(2)` is the whole of what a handler may do to another process.
 fn onInterrupt(_: std.posix.SIG) callconv(.c) void {
+    // Dekker partner of `spawn_gate.begin`: this store orders (seq_cst)
+    // against the publisher's increment, so a spawn in flight either sees
+    // `interrupted` and never forks, or is seen by `isClosing` here and its
+    // group is on the re-walk below before the exit. The spin waits only for
+    // a spawn already inside the window to publish or fail -- a bounded
+    // CAS loop plus, on the MCP path, one thread spawn -- never for a lock
+    // the interrupted thread holds, which is the hang this handler must not
+    // introduce. Signals arriving during the spin stay blocked by the
+    // handler's own mask (sigaction with an empty mask blocks the delivered
+    // signal for the handler's duration), so the walk runs once.
+    spawn_gate.markInterrupted();
+    while (spawn_gate.isClosing()) {
+        // Yield, not only a pause hint: on a single-core host the publisher
+        // is another thread, and a handler that only spins never lets it run
+        // to the publish that drops the gate.
+        std.Thread.yield() catch std.atomic.spinLoopHint();
+    }
     for (&child_groups) |*slot| {
         const group = slot.load(.monotonic);
         if (group > 0) signalGroup(group);
@@ -3660,6 +3754,11 @@ fn runCapped(
     environ_map: ?*const std.process.Environ.Map,
     partial: ?*Partial,
 ) !Captured {
+    // `ToolChild.spawn` opened the gate before the fork; this call closes it
+    // once the group is in the table (or the table is full and the child is
+    // reaped below), so a handler spinning in `isClosing` either finds the
+    // slot on its walk or `spawn`'s own `errdefer` already dropped the gate.
+    defer spawn_gate.end();
     var spawned = try ToolChild.spawn(io, argv, environ_map);
     // The group is published while the call runs, so an interrupt reaches it,
     // and retired on the way out, so a later signal does not hit a dead group.
