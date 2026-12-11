@@ -537,14 +537,21 @@ const Section = enum { top, sandbox, mcp, tool, model_limits, other };
 /// when it was not. `[[mcp]]` is an array of tables and is not asked about
 /// here; a key written twice is not a table written twice, and two lines for
 /// one key stay the last-one-wins the reader has always done.
-fn writtenBefore(config: *Config, list: *std.ArrayList([]const u8), arena: std.mem.Allocator, name: []const u8) bool {
-    for (list.items) |seen| if (std.mem.eql(u8, seen, name)) return true;
-    list.append(arena, name) catch {
+///
+/// A hash set, not a scan: a file may declare many tables, and rescanning
+/// every earlier header per header made parsing quadratic in the header
+/// count over a 64K config. `getOrPut` answers both questions in one probe:
+/// a found entry is the repetition, a new one is recorded. When the put
+/// fails nothing is recorded, so the repetition is named untracked exactly
+/// as the failed append named it.
+fn writtenBefore(config: *Config, seen: *std.StringHashMap(void), name: []const u8) bool {
+    const entry = seen.getOrPut(name) catch {
         // Unrecorded, a later declaration of this table reads as a first
         // one and the repetition is never named, so the loss is named here.
         config.note(.{ .key = name, .kind = .duplicate_untracked });
+        return false;
     };
-    return false;
+    return entry.found_existing;
 }
 
 /// Reads the document. Never fails: a document this reader cannot follow
@@ -560,8 +567,9 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     // `section:key` for every key already read in the table it belongs to,
     // so a repetition is named (see `duplicate_key`) while the later value
     // still applies as it always has.
-    var seen_keys: std.ArrayList([]const u8) = .empty;
+    var seen_keys: std.StringHashMap(void) = .init(arena);
     var limits: std.ArrayList(ModelLimits) = .empty;
+    var limit_models: std.StringHashMap(void) = .init(arena);
     var open_limits: ?*ModelLimits = null;
     // The tables the file has already declared. A table written twice is two
     // values for one setting and only the last of them is in force, which is
@@ -570,7 +578,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     // saying `true` is a tool they meant to switch off and a run where it is
     // on. A key is not this. Two lines for one key in one table are read as the
     // last of them, which is what this reader has always done.
-    var written_tables: std.ArrayList([]const u8) = .empty;
+    var written_tables: std.StringHashMap(void) = .init(arena);
 
     var lines: Lines = .{ .rest = chat.stripBom(text) };
     while (lines.next()) |raw| {
@@ -602,7 +610,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             // servers with one name are caught where the servers are read; a
             // `model_limits` table is held to one per model in the same place.
             if (!header.array and !std.mem.startsWith(u8, header.name, "model_limits")) {
-                if (writtenBefore(&config, &written_tables, arena, header.name)) {
+                if (writtenBefore(&config, &written_tables, header.name)) {
                     if (is_sandbox) {
                         config.sandboxRefusal(.{ .key = line, .kind = .duplicate_table });
                     } else if (std.mem.startsWith(u8, header.name, "tools.") and toolTarget(header.name["tools.".len..]) != null) {
@@ -617,7 +625,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             } else if (is_model_limits) {
                 open = null;
                 section = .other;
-                open_limits = openModelLimits(arena, &limits, header) catch null;
+                open_limits = openModelLimits(arena, &limits, &limit_models, header) catch null;
                 if (open_limits == null) {
                     if (config.model_limits_problem == null) config.model_limits_problem = header.name;
                 } else {
@@ -696,27 +704,27 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
         };
         {
             // Only a top-level repetition is named (see below), so only a
-            // top-level key is recorded or printed into its qualified name:
-            // the qualified strings for the other sections are read by no
-            // comparison, and a key in one of them owes one allocation less
-            // per line. The `seen_keys` append failing for a top-level key
-            // is what `duplicate_untracked` names below.
+            // top-level key is recorded: keys in other sections are read by
+            // no comparison and owe no probe. One hash probe answers both
+            // questions: a found entry is the repetition, and the put that
+            // records a new key is the allocation whose failure
+            // `duplicate_untracked` names. The qualified `:{key}` spelling
+            // is gone: the top is always one table, so the bare key is the
+            // whole identity, and printing it per line paid an allocation
+            // (retained in the run arena) for a prefix nothing compared.
+            // On that print's failure the bare key was recorded instead,
+            // which collides only with a key literally spelled `:{key}`;
+            // recording the bare key always makes the common case exact.
             if (section == .top) {
-                // The qualified name for the file top, which is always one
-                // table: `:{key}` beside the bare key the fallback spelled.
-                const qualified = arena.print(":{s}", .{key}) catch key;
-                for (seen_keys.items) |seen| {
-                    if (std.mem.eql(u8, seen, qualified)) {
-                        config.note(.{ .key = key, .kind = .duplicate_key });
-                        break;
-                    }
-                }
-                seen_keys.append(arena, qualified) catch {
+                const entry = seen_keys.getOrPut(key) catch blk: {
                     // Unrecorded, a later line for this key reads as a first
                     // one and the repetition is never named, so the loss is
                     // named here (beyond a first problem).
                     config.note(.{ .key = key, .kind = .duplicate_untracked });
+                    break :blk null;
                 };
+                if (entry) |e| if (e.found_existing)
+                    config.note(.{ .key = key, .kind = .duplicate_key });
             }
         }
 
@@ -750,6 +758,10 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     }
 
     var entries: std.ArrayList(mcp_mod.Entry) = .empty;
+    // Kept server names, for the duplicate check below: one probe per
+    // server rather than a scan of every kept entry, which made a file
+    // with many `[[mcp]]` tables quadratic in the table count.
+    var kept_names: std.StringHashMap(void) = .init(arena);
     for (servers.items) |server| {
         // The name is half of every exposed tool name, so it is held to the
         // rule the server's own tool names are held to: `mcp__<server>__<tool>`
@@ -796,14 +808,17 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             config.note(.{ .key = named, .kind = .mixed_server });
             continue;
         }
-        var duplicate = false;
-        for (entries.items) |kept| {
-            if (std.mem.eql(u8, kept.name, e.name)) {
-                duplicate = true;
-                break;
-            }
-        }
-        if (duplicate) {
+        // One probe names a duplicate; recording the name here, before the
+        // append below, is what makes the next table the duplicate. A
+        // failed record leaves the name unrecorded, so a later namesake
+        // reads as first -- the same loss the failed append named
+        // `server_dropped` for this table, and no worse: the entry below
+        // still fails on the same allocation.
+        const name_entry = kept_names.getOrPut(e.name) catch {
+            config.note(.{ .key = e.name, .kind = .server_dropped });
+            break;
+        };
+        if (name_entry.found_existing) {
             config.note(.{ .key = e.name, .kind = .duplicate_server });
             continue;
         }
@@ -829,7 +844,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
     return config;
 }
 
-fn openModelLimits(arena: std.mem.Allocator, limits: *std.ArrayList(ModelLimits), header: Header) error{OutOfMemory}!?*ModelLimits {
+fn openModelLimits(arena: std.mem.Allocator, limits: *std.ArrayList(ModelLimits), limit_models: *std.StringHashMap(void), header: Header) error{OutOfMemory}!?*ModelLimits {
     if (header.array or !std.mem.startsWith(u8, header.name, "model_limits.")) return null;
     const name = std.mem.trim(u8, header.name["model_limits.".len..], " \t");
     if (name.len == 0) return null;
@@ -848,9 +863,11 @@ fn openModelLimits(arena: std.mem.Allocator, limits: *std.ArrayList(ModelLimits)
     for (model) |byte| {
         if (byte <= ' ' or byte == 0x7f) return null;
     }
-    for (limits.items) |entry| {
-        if (std.mem.eql(u8, entry.model, model)) return null;
-    }
+    // One probe for the one-per-model rule, rather than a scan of every
+    // limit opened so far. A failed record refuses the table the way the
+    // failed append below refused it: the caller names the header.
+    const entry = limit_models.getOrPut(model) catch return null;
+    if (entry.found_existing) return null;
     try limits.append(arena, .{ .model = model });
     return &limits.items[limits.items.len - 1];
 }
@@ -971,8 +988,14 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
         const ids = arena.dupe([]const u8, raw_ids) catch return config.note(.{ .key = key, .kind = .bad_value });
         for (ids) |*id| id.* = std.mem.trim(u8, id.*, " \t\r\n");
         for (ids) |id| if (id.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
-        for (ids, 0..) |id, i| {
-            for (ids[0..i]) |earlier| if (std.mem.eql(u8, earlier, id)) return config.note(.{ .key = key, .kind = .bad_value });
+        // One probe per id rather than a scan of every earlier id: a long
+        // `models` list made the duplicate check quadratic. A failed probe
+        // refuses the value, as the bad-value return above refuses any id
+        // this reader cannot hold whole.
+        var seen_ids: std.StringHashMap(void) = .init(arena);
+        for (ids) |id| {
+            const entry = seen_ids.getOrPut(id) catch return config.note(.{ .key = key, .kind = .bad_value });
+            if (entry.found_existing) return config.note(.{ .key = key, .kind = .bad_value });
         }
         config.models = ids;
         return;
@@ -1600,7 +1623,18 @@ const reserved_provider_headers = [_][]const u8{
 /// the header line), a name is reserved, or a name repeats in another case.
 fn providerHeaders(arena: std.mem.Allocator, raw: []const u8) ?[]const [2][]const u8 {
     const pairs = inlineTableOf(arena, raw, mcp_mod.validHeaderName) orelse return null;
-    for (pairs, 0..) |pair, i| {
+    // Lowercased names seen so far, for the repeat check below: one probe
+    // per header rather than a case-insensitive scan of every earlier pair,
+    // which made a long `headers` table quadratic. The key is a copy
+    // because the probe must not fold the stored header name in place.
+    var seen_names: std.StringHashMap(void) = .init(arena);
+    for (pairs) |pair| {
+        const lowered = arena.dupe(u8, pair[0]) catch return null;
+        for (lowered) |*c| c.* = std.ascii.toLower(c.*);
+        const entry = seen_names.getOrPut(lowered) catch return null;
+        if (entry.found_existing) return null;
+    }
+    for (pairs) |pair| {
         // A C0 control other than tab, DEL, and the C1 range: UTF-8 spells
         // U+0080..U+009F as `C2 80..9F`, above every byte test here, and a
         // terminal acts on U+009B (CSI) exactly as on ESC. A value carrying
@@ -1613,7 +1647,6 @@ fn providerHeaders(arena: std.mem.Allocator, raw: []const u8) ?[]const [2][]cons
             at += 1;
         }
         for (reserved_provider_headers) |name| if (std.ascii.eqlIgnoreCase(pair[0], name)) return null;
-        for (pairs[0..i]) |earlier| if (std.ascii.eqlIgnoreCase(pair[0], earlier[0])) return null;
     }
     return pairs;
 }
