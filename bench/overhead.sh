@@ -146,7 +146,12 @@ for agent in $agents; do
 	# returns), so INT during this probe hung until the probe's own
 	# deadline. The number is read back from the file afterwards.
 	if run_bounded 30 "$work" python3 "$root/bench/maxrss.py" "$agent" --version >"$work/peak" 2>/dev/null; then
-		peak=$(cat "$work/peak")
+		# Read by the shell itself rather than through a forked cat per
+		# agent: the file holds one number on one line, which a builtin
+		# read takes without a second process beside the probe's own.
+		# An empty or unterminated file leaves peak empty (the `-` case
+		# below) exactly as the substitution did.
+		IFS= read -r peak <"$work/peak" || peak=${peak:-}
 	else
 		peak=-
 		# A `-` is a measurement not taken, not a column a reader may skip

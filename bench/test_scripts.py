@@ -2069,12 +2069,19 @@ def check_parallel(fixture: Path, env: dict[str, str]) -> None:
                 # trip: the loop wakes every 10ms for up to 15s, and each
                 # trip re-read and re-split the whole calls file to count
                 # its lines. A missing file reads as no lines yet.
+                seen = 0
                 while time.monotonic() < deadline:
-                    seen = len(calls.read_text().splitlines()) if calls.exists() else 0
+                    # The read itself names a missing file: an exists() stat
+                    # before it paid a second syscall per 10ms trip to learn
+                    # what the failed open already says.
+                    try:
+                        seen = len(calls.read_text().splitlines())
+                    except FileNotFoundError:
+                        seen = 0
                     if seen >= count or processes[-1].poll() is not None:
                         break
                     time.sleep(0.01)
-                if not (calls.exists() and len(calls.read_text().splitlines()) == count):
+                if seen != count:
                     # Name the child's own exit and stderr: a bare "did not
                     # start" hides whether the script died on PATH, on the
                     # fixture interpreter, or merely lost a 5s race on a
