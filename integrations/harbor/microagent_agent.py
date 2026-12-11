@@ -731,30 +731,38 @@ class Microagent(BaseAgent):
             if "timed out" not in str(error).lower():
                 raise
             self.logger.warning("microagent hit the %ss agent timeout; scoring the tree as it stands", agent_timeout)
-            await self.write_log(self.logs_dir / "microagent-timeout.txt", str(error))
             # The timeout still spent tokens, so they are reported rather
             # than left unset: harbor records no tokens for a context that
             # never got them, and the job summary then reads a run that
             # burned its whole budget as a free one. The exception carries
             # the partial stdout when the environment attaches it; without
             # one there is nothing to read, and the absent counters stand
-            # as the record that none were recovered.
+            # as the record that none were recovered. Published before the
+            # log write below suspends: a cancellation landing in that write
+            # (harbor ending the trial on its own deadline) must not take
+            # the counters with it, since harbor reads the context after the
+            # cancelled task unwinds.
             partial = getattr(error, "stdout", None) or ""
             usage = last_usage(partial)
             context.n_input_tokens = usage.get("prompt_tokens")
             context.n_output_tokens = usage.get("completion_tokens")
             context.metadata = {"agent": "microagent", "model": model, "return_code": "timeout"}
+            await self.write_log(self.logs_dir / "microagent-timeout.txt", str(error))
             return
+        # The counters are published before either log write suspends, for
+        # the same reason as the timeout branch: the values come from the
+        # finished result already in hand, and harbor reads them after this
+        # task ends however it ends. A cancellation in a log write then
+        # loses the log, never the accounting.
+        usage = last_usage(result.stdout or "")
+        context.n_input_tokens = usage.get("prompt_tokens")
+        context.n_output_tokens = usage.get("completion_tokens")
+        context.metadata = {"agent": "microagent", "model": model, "return_code": result.return_code}
         # UTF-8 named rather than left to the locale: a host running under
         # LANG=C or a legacy code page raises on a non-ASCII byte, and the run's
         # own transcript is the one log that must always land.
         await self.write_log(started, result.stdout or "")
         await self.write_log(self.logs_dir / "microagent-stderr.txt", result.stderr or "")
-
-        usage = last_usage(result.stdout or "")
-        context.n_input_tokens = usage.get("prompt_tokens")
-        context.n_output_tokens = usage.get("completion_tokens")
-        context.metadata = {"agent": "microagent", "model": model, "return_code": result.return_code}
         self.logger.info(
             "microagent exit=%s tokens in/out=%s/%s log=%s",
             result.return_code,

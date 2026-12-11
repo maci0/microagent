@@ -20,6 +20,7 @@ import tempfile
 import time
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -110,6 +111,69 @@ class WriteAtomicConcurrency(unittest.TestCase):
 
     def test_write_log_is_async(self) -> None:
         expect(inspect.iscoroutinefunction(agent_mod.Microagent.write_log), "write_log is a coroutine function")
+
+    def test_run_publishes_context_before_log_writes_suspend(self) -> None:
+        # Harbor reads the context after run() ends, however it ends. A
+        # cancellation landing while a log write is suspended in its worker
+        # thread must not take the token accounting with it: run() publishes
+        # the context from the finished result before the first write awaits.
+        usage_line = '{"type":"usage","usage":{"prompt_tokens":10,"completion_tokens":3}}\n'
+
+        class _Result:
+            stdout = usage_line + "hello\n"
+            stderr = ""
+            return_code = 0
+
+        class _Env:
+            async def exec(self, **_kwargs: object) -> _Result:
+                return _Result()
+
+        class _Context:
+            n_input_tokens: object = None
+            n_output_tokens: object = None
+            metadata: object = None
+
+        async def run() -> _Context:
+            with tempfile.TemporaryDirectory() as tmp:
+                agent = agent_mod.Microagent(logs_dir=Path(tmp))
+                original = agent_mod.os.fsync
+
+                def slow_fsync(_fd: int) -> None:
+                    time.sleep(0.4)
+
+                # because: agent_mod.os is the stdlib os module; patching its fsync is the test subject
+                agent_mod.os.fsync = slow_fsync  # type: ignore[misc]
+                context = _Context()
+                try:
+                    task = asyncio.create_task(agent.run("instruction", _Env(), context))  # type: ignore[arg-type]
+                    await asyncio.sleep(0.1)
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                finally:
+                    # because: agent_mod.os is the stdlib os module; restoring the patched fsync is the test subject
+                    agent_mod.os.fsync = original  # type: ignore[misc]
+                return context
+
+        # run() reads the provider key and base URL from the host environment;
+        # pin both so the check does not depend on the invoking shell.
+        with unittest.mock.patch.dict(
+            agent_mod.os.environ,
+            {"MICROAGENT_API_KEY": "test-key", "MICROAGENT_BASE_URL": "https://example.invalid"},
+        ):
+            context = asyncio.run(run())
+        expect(
+            context.n_input_tokens == 10,
+            f"input tokens published before the cancelled write (got {context.n_input_tokens!r})",
+        )
+        expect(
+            context.n_output_tokens == 3,
+            f"output tokens published before the cancelled write (got {context.n_output_tokens!r})",
+        )
+        expect(
+            isinstance(context.metadata, dict) and context.metadata.get("return_code") == 0,
+            f"metadata published before the cancelled write (got {context.metadata!r})",
+        )
 
     def test_shipped_mode_guard(self) -> None:
         # Only a version line ending in the shipped mode passes: Debug and
