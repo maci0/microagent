@@ -109,6 +109,46 @@ class WriteAtomicConcurrency(unittest.TestCase):
         expect(ticks >= 5, f"event loop kept ticking during write_log (ticks={ticks})")
         expect(text == "transcript", "log landed whole")
 
+    def test_cancelled_write_log_does_not_clobber_newer_write(self) -> None:
+        # `asyncio.to_thread` cannot cancel a thread already running: the
+        # cancelled writer keeps staging in its worker. Without the same-path
+        # gate it renames its stale text over the newer write that landed
+        # after the cancellation, so the file ends with the cancelled
+        # transcript rather than the finished run's.
+        async def run() -> str:
+            with tempfile.TemporaryDirectory() as tmp:
+                agent = agent_mod.Microagent(logs_dir=Path(tmp))
+                original = agent_mod.os.fsync
+                calls = 0
+
+                def slow_first_fsync(_fd: int) -> None:
+                    nonlocal calls
+                    calls += 1
+                    if calls == 1:
+                        time.sleep(0.3)
+
+                # because: agent_mod.os is the stdlib os module; patching its fsync is the test subject
+                agent_mod.os.fsync = slow_first_fsync  # type: ignore[misc]
+                path = Path(tmp) / "log.txt"
+                try:
+                    task = asyncio.create_task(agent.write_log(path, "cancelled"))
+                    await asyncio.sleep(0.05)
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                finally:
+                    # because: agent_mod.os is the stdlib os module; restoring the patched fsync is the test subject
+                    agent_mod.os.fsync = original  # type: ignore[misc]
+                await agent.write_log(path, "finished")
+                # Let the orphaned worker thread reach its gate check.
+                await asyncio.sleep(0.5)
+                # because: the glob runs after every writer joined, so it blocks nothing
+                expect(list(Path(tmp).glob(".*.tmp")) == [], "no staging file left behind")  # noqa: ASYNC240
+                return path.read_text(encoding="utf-8")
+
+        landed = asyncio.run(run())
+        expect(landed == "finished", f"newer write stands, got {landed!r}")
+
     def test_write_log_is_async(self) -> None:
         expect(inspect.iscoroutinefunction(agent_mod.Microagent.write_log), "write_log is a coroutine function")
 

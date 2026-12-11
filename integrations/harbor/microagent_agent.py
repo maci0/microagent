@@ -29,7 +29,8 @@ import platform
 import shlex
 import subprocess
 import tempfile
-from contextlib import suppress
+import threading
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -37,6 +38,8 @@ from urllib.parse import urlsplit
 from harbor.agents.base import BaseAgent
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from harbor.environments.base import BaseEnvironment
     from harbor.models.agent.context import AgentContext
 
@@ -427,7 +430,9 @@ def normalize_model(model_name: str | None) -> str:
     return model_name
 
 
-def write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
+def write_atomic(
+    path: Path, text: str, mode: int = 0o600, aborted: threading.Event | None = None
+) -> None:
     """`text` at `path`, via a unique sibling staging file renamed into place.
 
     Never an in-place O_TRUNC write: two concurrent writers each keep their
@@ -452,6 +457,12 @@ def write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
+        # Cancelled while staging: drop the staging file rather than renaming
+        # stale text over a newer write.
+        if aborted is not None and aborted.is_set():
+            with suppress(OSError):
+                Path(staging).unlink()
+            return
         Path(staging).replace(path)
         try:
             dir_fd = os.open(path.parent, os.O_RDONLY)
@@ -470,9 +481,52 @@ def write_atomic(path: Path, text: str, mode: int = 0o600) -> None:
         raise
 
 
-def _write_log_sync(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(path, text)
+# One lock per destination path, so concurrent `write_log` calls to the same
+# file serialize their atomic renames in call order, while writes to different
+# files (other trials, other logs) still run in parallel on the worker pool.
+# `asyncio.to_thread` cannot cancel a thread already running: a cancelled
+# write would otherwise keep going past its cancelled awaiter and rename its
+# stale text over a newer write that landed after the cancellation, so the
+# cancelled transcript silently replaced the one the run actually finished
+# with. Serializing on the destination closes that: the stale thread blocks
+# until the newer write has renamed, and `_write_log_sync` then sees its abort
+# event set and drops its staging file instead of renaming. The registry is
+# itself locked; an entry is dropped when its last holder releases, so the
+# map does not grow with every path a long job ever wrote. Bounded by the
+# number of paths with a write in flight, never by history.
+_LOG_WRITE_LOCKS: dict[Path, list[threading.Lock]] = {}
+_LOG_WRITE_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _log_write_gate(path: Path) -> Iterator[threading.Lock]:
+    key = path.resolve() if path.is_absolute() else path
+    with _LOG_WRITE_LOCKS_GUARD:
+        slot = _LOG_WRITE_LOCKS.setdefault(key, [])
+        lock = threading.Lock()
+        slot.append(lock)
+    lock.acquire()
+    # Registered before acquiring, so a later writer to this path queues
+    # behind this lock rather than renaming ahead of it.
+    try:
+        yield lock
+    finally:
+        lock.release()
+        with _LOG_WRITE_LOCKS_GUARD:
+            slot.remove(lock)
+            if not slot:
+                del _LOG_WRITE_LOCKS[key]
+
+
+def _write_log_sync(path: Path, text: str, aborted: threading.Event | None = None) -> None:
+    with _log_write_gate(path):
+        if aborted is not None and aborted.is_set():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # A cancellation that landed while this thread waited for the gate (or
+        # while it was staging) sets `aborted`; refusing to rename then is what
+        # stops a stale write clobbering the newer one that superseded it.
+        write_atomic(path, text, aborted=aborted)
 
 
 class Microagent(BaseAgent):
@@ -648,9 +702,17 @@ class Microagent(BaseAgent):
         """
         # Both the mkdir and the write+fsync block; run them in a worker
         # thread so a full transcript does not stall the event loop shared
-        # by the other concurrent trials.
+        # by the other concurrent trials. Same-path writes serialize on a
+        # per-path gate inside the worker, so a cancellation here (which
+        # cannot stop a thread already running) sets `aborted` and the
+        # orphaned thread drops its staging file instead of renaming stale
+        # text over the newer write that follows it.
+        aborted = threading.Event()
         try:
-            await asyncio.to_thread(_write_log_sync, path, text)
+            await asyncio.to_thread(_write_log_sync, path, text, aborted)
+        except asyncio.CancelledError:
+            aborted.set()
+            raise
         except OSError as error:
             self.logger.warning("could not write %s (%s)", path, error)
 
