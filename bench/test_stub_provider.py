@@ -48,15 +48,32 @@ def hammer(port: int, requests: int) -> dict[int, int]:
     # measured a provider that never streamed anything.
     malformed = 0
 
-    def one() -> None:
-        nonlocal malformed
-        req = urllib.request.Request(
+    # Built before any thread starts, so nothing between a thread starting
+    # and its barrier wait can fail and leave the rest waiting forever: a
+    # barrier with no timeout turns one dead thread into a test that hangs
+    # instead of failing, and this wait is now bounded either way.
+    requests_list = [
+        urllib.request.Request(
             f"http://127.0.0.1:{port}/v1/chat/completions",
             data=BODY,
             headers={"content-type": "application/json"},
             method="POST",
         )
-        start.wait()
+        for _ in range(requests)
+    ]
+
+    def record(status: int) -> None:
+        with counts_lock:
+            counts[status] = counts.get(status, 0) + 1
+            counts["malformed"] = malformed
+
+    def one(req: urllib.request.Request) -> None:
+        nonlocal malformed
+        try:
+            start.wait(timeout=30)
+        except threading.BrokenBarrierError:
+            record(-1)
+            return
         # The listen backlog is small, so a thread can be turned away before it
         # is answered. That is this test's own load rather than the counter's
         # behavior, so it waits for a real answer rather than counting a refused
@@ -66,7 +83,7 @@ def hammer(port: int, requests: int) -> dict[int, int]:
                 # because: the URL is this test's own ThreadingHTTPServer on the
                 # loopback address, a literal built two lines above and never
                 # read from a request body or a header
-                with urllib.request.urlopen(req) as response:  # noqa: S310
+                with urllib.request.urlopen(req, timeout=10) as response:  # noqa: S310
                     status = response.status
                     body = response.read()
                 shapes_ok = (
@@ -89,16 +106,28 @@ def hammer(port: int, requests: int) -> dict[int, int]:
                 time.sleep(0.01)
         else:
             status = -1
-        with counts_lock:
-            counts[status] = counts.get(status, 0) + 1
-            counts["malformed"] = malformed
+        record(status)
 
-    threads = [threading.Thread(target=one) for _ in range(requests)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    threads = [threading.Thread(target=one, args=(req,)) for req in requests_list]
+    run_threads(threads, start)
     return counts
+
+
+def run_threads(threads: list[threading.Thread], start: threading.Barrier) -> None:
+    try:
+        for thread in threads:
+            thread.start()
+    except RuntimeError:
+        # A thread that never started never reaches the barrier; breaking it
+        # releases the rest into the counted failure in `one` rather than
+        # leaving them, and the joins below, waiting without bound.
+        start.abort()
+        raise
+    for thread in threads:
+        thread.join(timeout=60)
+    stuck = [thread for thread in threads if thread.is_alive()]
+    if stuck:
+        raise RuntimeError(f"{len(stuck)} hammer thread(s) did not finish")
 
 
 def main() -> int:

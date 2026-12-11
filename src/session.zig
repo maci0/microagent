@@ -214,13 +214,25 @@ fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, s
             net.note(io, arena, "microagent: a session log path under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             return null;
         };
-        return std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode }) catch |err| switch (err) {
+        var file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode }) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => |e| {
                 net.note(io, arena, "microagent: a session log under {s} could not be created ({s}); this run records no usage\n", .{ shown, @errorName(e) });
                 return null;
             },
         };
+        // Hold an exclusive flock on the live log for as long as it is open, so
+        // a concurrent pruner can tell a run still writing from a finished log:
+        // without it a pruner whose window reaches this name (a clamped clock
+        // reuses stamps, so a later run can hold a name an earlier run wrote)
+        // unlinks the name under the writer, whose later records land in an
+        // unlinked inode no monitor can read, and the freed name is then
+        // reused by a third log beside the first's lost tail. The file was
+        // just created exclusively, so no other holder can exist and this
+        // never waits. A lock the platform or filesystem refuses costs the
+        // log nothing: it is still written, merely unguarded against a prune.
+        _ = file.tryLock(io, .exclusive) catch {};
+        return file;
     }
     net.note(io, arena, "microagent: {d} session log names under {s} were already taken; this run records no usage\n", .{ session_name_attempts, shown });
     return null;
@@ -766,11 +778,38 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
 
     var failed: usize = 0;
     var first_err: ?anyerror = null;
+    // A candidate a live run still holds open is skipped, not deleted: the
+    // prune lock above serializes pruners against each other, but a writer
+    // never takes it, and unlinking its name sends its later records to an
+    // unlinked inode. `createSessionLog` flocks every log it opens, so a
+    // non-blocking exclusive attempt distinguishes the two states here, and
+    // the delete runs while this pass holds the candidate's lock, so a name
+    // cannot be re-created between the check and the unlink the way the
+    // prune lock alone once allowed. A skipped log is neither removed nor
+    // failed: it stays counted for the window and a later prune, after its
+    // writer closes it, takes it. The prefix is not extended past a skipped
+    // name, so a store whose oldest prefix is live stays over its window
+    // until those runs end rather than deleting newer logs to meet it.
+    var removed: usize = 0;
     for (found.items[0..deleting]) |f| {
+        var candidate = dir.openFile(io, f.path, .{ .mode = .read_only }) catch |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        defer candidate.close(io);
+        const acquired = candidate.tryLock(io, .exclusive) catch |err| {
+            failed += 1;
+            if (first_err == null) first_err = err;
+            continue;
+        };
+        if (!acquired) continue;
         dir.deleteFile(io, f.path) catch |err| {
             failed += 1;
             if (first_err == null) first_err = err;
+            continue;
         };
+        removed += 1;
     }
     if (failed != 0) net.note(io, arena, "microagent: {d} of {d} session logs under {s} could not be deleted ({s}); the store stays over its {d}-log limit and holds logs past the {d}-day age window until they can be\n", .{
         failed, deleting, shown, @errorName(first_err.?), keep, max_session_log_age_days,
@@ -781,7 +820,6 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     // the ordinary case a busy machine hits every run. Only a prune that
     // deleted something is named, so a pass that deleted nothing has no line
     // claiming two windows did work they did not.
-    const removed = deleting - failed;
     if (removed > 1 or (removed > 0 and stampExpired(found.items[0].key.stamp, now_ns))) {
         net.note(io, arena, "microagent: {d} of {d} session logs under {s} were pruned ({d}-log limit, {d}-day age window)\n", .{
             removed, found.items.len, shown, keep, max_session_log_age_days,
@@ -2178,6 +2216,37 @@ test "a prune lock is held while a prune runs" {
     try std.testing.expect(!try blocked.tryLock(io, .exclusive));
     // The lock file is not a log name, so the count window never sees it.
     try std.testing.expect(logName(prune_lock_name) == null);
+}
+
+// A log a run still holds open is live, and a prune whose window reaches it
+// must not unlink it from under the writer: the flock `createSessionLog`
+// takes is the only thing separating the two, because a writer never takes
+// the prune lock. With a stamp the window reaches (a clamped clock reuses
+// stamps, so the oldest name can be the live one), the held log survives
+// while the unlocked prefix behind it is pruned, and once its writer closes
+// it the next prune takes it.
+test "a prune does not delete a log a run still holds open" {
+    var store = try StoreFixture.init(std.testing.allocator);
+    defer store.deinit();
+    const io = store.io();
+    const arena = store.arena();
+    const dir_path = try store.path();
+
+    var live = createSessionLog(io, arena, dir_path, 1) orelse return error.TestUnexpectedResult;
+    for ([_]u128{ 2, 3 }) |stamp| {
+        const log = createSessionLog(io, arena, dir_path, stamp) orelse return error.TestUnexpectedResult;
+        log.close(io);
+    }
+
+    // A window of one names stamps 1 and 2: 2 goes, the live 1 stays.
+    try std.testing.expectEqual(@as(usize, 1), pruneSessionsTo(io, arena, dir_path, 1, 0));
+    try store.tmp.dir.access(io, "1.jsonl", .{});
+    try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "2.jsonl", .{}));
+    try store.tmp.dir.access(io, "3.jsonl", .{});
+
+    live.close(io);
+    try std.testing.expectEqual(@as(usize, 1), pruneSessionsTo(io, arena, dir_path, 1, 0));
+    try std.testing.expectError(error.FileNotFound, store.tmp.dir.access(io, "1.jsonl", .{}));
 }
 
 // A run whose store cannot be created records nothing, and from outside a

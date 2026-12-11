@@ -220,22 +220,59 @@ new_job() {
 		n=$((n + 1))
 		base="$1-$(date -u +%H%M%S)-$$-$n"
 	done
+	# A hundred collisions means the names above are being held by something
+	# that is not going away (a pre-created tree, a pid namespace that
+	# repeats), and printing the colliding name anyway would share the
+	# directory the comment above exists to keep separate. Refused, so the
+	# caller stops instead of running into a job it cannot tell apart.
+	if [ -e "$jobs_dir/$base" ]; then
+		echo "bench/harbor.sh: no free job name for '$1' under $jobs_dir" >&2
+		return 1
+	fi
 	printf '%s' "$base"
 }
 
 mkdir -p "$jobs_dir" || exit 2
 job_log=""
+# The child `run_tail` is currently waiting on, or empty. A foreground child
+# defers this shell's traps until it exits, so a TERM sent to this script
+# alone (a supervisor's timeout, `kill <pid>`) waits out a harbor trial that
+# may run for hours while the trap that would stop it never runs. The child
+# is therefore backgrounded and joined with `wait`, which a trapped signal
+# interrupts, and the trap forwards the signal to it before exiting.
+child_pid=""
+# because: stop_child is invoked only from the trap strings below, which
+# the linter does not follow, so it reads as a dead function (SC2329)
+# shellcheck disable=SC2329
+stop_child() {
+	trap '' INT TERM
+	[ -n "$child_pid" ] || return 0
+	# Forward the signal that arrived rather than always INT: a background
+	# child starts with INT ignored, and whatever keeps that disposition
+	# would sit out the grace below, while TERM is not ignored that way and
+	# reaches it at once. The grace is for a child that catches the forwarded
+	# signal and needs a moment to stop its own work.
+	kill -"$1" "$child_pid" 2>/dev/null || true
+	n=0
+	while kill -0 "$child_pid" 2>/dev/null && [ "$n" -lt 30 ]; do sleep 1; n=$((n + 1)); done
+	kill -KILL "$child_pid" 2>/dev/null || true
+	wait "$child_pid" 2>/dev/null || true
+	child_pid=
+}
+trap 'stop_child INT; exit 130' INT
+trap 'stop_child TERM; exit 143' TERM
 trap '[ -z "$job_log" ] || rm -f "$job_log"' EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
 
 # Preserve the measured command's status while showing only its final lines.
 run_tail() {
 	line_count=$1
 	shift
 	job_log=$(mktemp "$jobs_dir/.harbor-log-XXXXXX") || return 2
-	"$@" >"$job_log" 2>&1
+	"$@" >"$job_log" 2>&1 &
+	child_pid=$!
+	wait "$child_pid"
 	run_status=$?
+	child_pid=
 	tail -n "$line_count" "$job_log"
 	rm -f "$job_log"
 	job_log=""
@@ -243,7 +280,7 @@ run_tail() {
 }
 
 for harness in $harnesses; do
-	job=$(new_job "$harness-$bench")
+	job=$(new_job "$harness-$bench") || exit 2
 	echo "=== $job: $bench, ${jobs} at a time"
 	# The flags both harnesses share, held as positional parameters rather
 	# than in a string the shell splits and dequotes on the way in. The
