@@ -488,10 +488,16 @@ for harness in $harnesses; do
 			# trials are read at. Refused with the mode's own words
 			# (`not ReleaseSmall` stays out of it: the mode is right,
 			# the level is not, and the rebuild line names both).
-			if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
-				if objdump -d "$microagent_binary" 2>/dev/null | grep -q '%ymm\|%zmm'; then
-					printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with make musl or zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
-					exit 2
+			if [ "$host_arch" = x86_64 ]; then
+				if ! command -v objdump >/dev/null 2>&1; then
+					printf '%s: no objdump on PATH, so the CPU level of %s decides nothing here; its ReleaseSmall badge alone does not name the level its trials are read at\n' "$0" "$microagent_binary" >&2
+				elif objdump -d "$microagent_binary" >/dev/null 2>&1; then
+					if objdump -d "$microagent_binary" 2>/dev/null | grep -q '%ymm\|%zmm'; then
+						printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with make musl or zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
+						exit 2
+					fi
+				else
+					printf '%s: objdump could not disassemble %s, so its CPU level decides nothing here; the YMM/ZMM scan neither passed nor refused it\n' "$0" "$microagent_binary" >&2
 				fi
 			fi
 		fi

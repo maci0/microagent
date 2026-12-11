@@ -12,7 +12,13 @@ what the shell passes for a field it never measured, and `-` is the spelling the
 `case` statements above a call use for a value that is absent or not a number.
 Neither is 0, and reading either as 0 writes a review that found nothing into a
 file readers group and compare. `verify` is text (`ok`, `FAILED` or `-`), because
-it is a verdict rather than a count.
+it is a verdict rather than a count. A spelling that is neither a count nor
+one of those two absent spellings (`abc`, `1.5`, `+5`, an empty field, a count
+past `2**53 - 1`) names no measurement either, and it is also not the
+absent field the two spellings above name: written as absent beside measured
+rows it would be dropped from every total without a reader seeing why, so
+this script names it on stderr as deciding nothing while writing the field
+as absent, rather than refusing a row whose other fields were measured.
 """
 
 from __future__ import annotations
@@ -21,6 +27,32 @@ import json
 import sys
 
 from counts import counted
+
+
+def held_count(field: str, value: str) -> int | None:
+    """`counted`, naming a spelling that is neither a count nor absent.
+
+    `null` and `-` name a field nobody measured, and a plain decimal spelling
+    inside `2**53 - 1` names the count it holds. Any other spelling (`abc`,
+    `1.5`, `+5`, an empty field, a count past the bound) is a caller that
+    moved spellings upstream: `counted` alone reads it as absent, which
+    lands this row beside measured rows with the field silently dropped from
+    every total, the same drop an unrecognized `verify` spelling causes
+    below. Named on stderr as deciding nothing, while still written absent:
+    the row's other fields were measured, and refusing the whole row for one
+    field would cost those beside a verdict nobody can classify.
+    """
+    if value in ("null", "-"):
+        return None
+    if value.isascii() and value.isdigit():
+        count = counted(value)
+        if count is not None:
+            return count
+    print(
+        f"review_row.py: {field} {value!r} is not a count, -, or null, so it decides nothing and is written as absent",
+        file=sys.stderr,
+    )
+    return None
 
 
 def main() -> None:
@@ -40,11 +72,11 @@ def main() -> None:
     row = {
         "run": run_id,
         "agent": agent,
-        "passed": counted(passed),
-        "failed": counted(failed),
-        "changed_files": counted(changed),
-        "wall_s": counted(wall),
-        "tokens": counted(tokens),
+        "passed": held_count("passed", passed),
+        "failed": held_count("failed", failed),
+        "changed_files": held_count("changed_files", changed),
+        "wall_s": held_count("wall_s", wall),
+        "tokens": held_count("tokens", tokens),
         # `verify` is a verdict, not a count, and only the spellings the
         # caller writes (`ok`, `FAILED`) may land in the file as one: an
         # unrecognized spelling that passed through (a misspelled `ok`, a
@@ -58,7 +90,7 @@ def main() -> None:
         else verify
         if verify in ("ok", "FAILED")
         else sys.exit(f"review_row.py: verify {verify!r} is not ok, FAILED, -, or null"),
-        "rc": counted(rc),
+        "rc": held_count("rc", rc),
     }
     print(json.dumps(row))
 
