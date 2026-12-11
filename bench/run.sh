@@ -238,7 +238,9 @@ for agent in $agents; do
 		# case nobody defined, and inflated the row count a reader groups.
 		# The found_task scan above already counts directories only.
 		[ -d "$task_dir" ] || continue
-		task=$(basename "$task_dir")
+		# `${var##*/}` spans the same name in the shell rather than by a
+		# basename fork per task.
+		task=${task_dir##*/}
 		work="$work_root/$task/$agent"
 		rm -rf "$work"
 		mkdir -p "$work"
@@ -444,7 +446,16 @@ else:
 			tokens=-
 			;;
 		*)
-			tokens_digits=$(printf '%s' "$tokens" | awk '{ s = $0; sub(/^0+/, "", s); if (s == "") s = "0"; print s }')
+			# Stripped in the shell rather than by an awk fork per task: the
+			# strip is a prefix trim, which `${tokens#0}` spells directly,
+			# and a fork per (agent, task) beside a benchmark run is a
+			# process the measurement never asked for. An all-zeros
+			# spelling becomes empty and reads back as the one zero it is.
+			tokens_digits=$tokens
+			while [ "${tokens_digits#0}" != "$tokens_digits" ]; do
+				tokens_digits=${tokens_digits#0}
+			done
+			[ -n "$tokens_digits" ] || tokens_digits=0
 			case ${#tokens_digits} in
 			16)
 				if [ "$tokens_digits" -gt 9007199254740991 ]; then

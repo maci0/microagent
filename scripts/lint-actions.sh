@@ -288,7 +288,7 @@ for filename in sys.argv[1:]:
     elif isinstance(workflow_permissions, yaml.ScalarNode) and text_of(workflow_permissions).lower() in ("write-all", "", "null", "~"):
         workflow_message(workflow_permissions, "permissions: write-all grants every scope; name the ones the workflow needs")
 
-    for job_key, job_node in jobs_node.value:
+    for job_index, (job_key, job_node) in enumerate(jobs_node.value):
         job = fields(job_node)
         label = text_of(job_key)
         if "timeout-minutes" not in job:
@@ -342,8 +342,10 @@ for filename in sys.argv[1:]:
         steps = job.get("steps")
         if not isinstance(steps, yaml.SequenceNode):
             continue
-        for step in steps.value:
-            step_fields = fields(step)
+        # The step dicts `owner_steps` already fielded for this job, in the
+        # same order `jobs_node.value` lists them: re-fielding each step
+        # here rebuilt the same mapping a second time per step.
+        for step_fields in owner_steps[job_index]:
             uses = step_fields.get("uses")
             if not isinstance(uses, yaml.ScalarNode) or not (uses.value.startswith("actions/checkout@") or uses.value.startswith("actions/checkout/")):
                 continue

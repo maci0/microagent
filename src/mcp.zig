@@ -389,7 +389,7 @@ pub const Server = struct {
                 else => {
                     net.note(io, arena, "microagent: an MCP server's diagnostics could not be drained further ({s}); its stderr is no longer read and it may block on its own logging\n", .{@errorName(err)});
                     return;
-                }
+                },
             };
             const completion = batch.next() orelse return;
             batch.cancel(io);
@@ -446,7 +446,15 @@ pub const Server = struct {
                 // A read may return zero bytes without ending the stream, so
                 // the loop re-reads either way; a positive read is appended
                 // and the scan above runs again.
-                if (n > 0) try stdio.pending.appendSlice(pending_allocator, chunk[0..n]);
+                if (n > 0) {
+                    // A chunk's room is reserved before the append, as
+                    // `readAnswer` reserves before its read: appending
+                    // without it walks the doubling ladder an arena keeps
+                    // whole, so a megabyte line paid for every ladder
+                    // rung's copy beside the line itself.
+                    try stdio.pending.ensureUnusedCapacity(pending_allocator, n);
+                    stdio.pending.appendSliceAssumeCapacity(chunk[0..n]);
+                }
             }
         }
     }

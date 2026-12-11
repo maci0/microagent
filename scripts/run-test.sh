@@ -37,8 +37,11 @@ status=0
 if "$@" > "$tmp" 2>&1; then status=0; else status=$?; fi
 cat "$tmp"
 
-grep -c '^skipped: ' "$tmp" > "$tmp.count"
-grep_rc=$?
+# `|| grep_rc=$?` keeps the zero-match exit 1 from killing the script
+# under `set -e` before the count is read: a grep that finds nothing
+# still prints its zero, and only an exit past 1 is a failed count.
+grep_rc=0
+grep -c '^skipped: ' "$tmp" > "$tmp.count" || grep_rc=$?
 # grep exits 1 when the count is zero and still prints that zero, and 2 on
 # an error. Only the printed zero is a count: a failed grep that left the
 # file empty -- or, worse, a partial count from a grep that died midway --
@@ -78,8 +81,8 @@ fi
 # per test binary this invocation ran: the suite has several, and a binary
 # whose inputs all hit is cached while its neighbour re-ran and printed its
 # skips, so naming "cached" without how many hid which half was reused.
-grep -c 'run test cached' "$tmp" > "$tmp.cached"
-grep_rc=$?
+grep_rc=0
+grep -c 'run test cached' "$tmp" > "$tmp.cached" || grep_rc=$?
 if [ "$grep_rc" -gt 1 ] || [ ! -s "$tmp.cached" ]; then
   echo "tests: the cached count could not be taken (grep failed), so this run decides nothing about cache coverage" >&2
   exit 2
@@ -106,8 +109,8 @@ if grep -q 'steps succeeded' "$tmp"; then
   # is an empty file to walk, and one that failed is the same empty array, so
   # neither prints a timed line this run never had.
   timed="$tmp.timed"
-  grep -E '^[+|].*run test( |$)' "$tmp" > "$timed"
-  grep_rc=$?
+  grep_rc=0
+  grep -E '^[+|].*run test( |$)' "$tmp" > "$timed" || grep_rc=$?
   if [ "$grep_rc" -gt 1 ]; then
     echo "tests: the timed lines could not be read whole (grep failed), so this run decides nothing about step times" >&2
     exit 2

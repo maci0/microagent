@@ -141,6 +141,17 @@ _marks_lock = threading.Lock()
 _marks_generation = 0
 
 
+def _int_field(line: str) -> int | None:
+    """The integer second field of a status line, or None where it has none."""
+    parts = line.split()
+    if len(parts) < 2:
+        return None
+    try:
+        return int(parts[1])
+    except ValueError:
+        return None
+
+
 def _status_marks(pid: int) -> tuple[int, int]:
     """One streamed read of `/proc/<pid>/status` for its group and its mark.
 
@@ -158,25 +169,23 @@ def _status_marks(pid: int) -> tuple[int, int]:
     hwm: int | None = None
     with Path(f"/proc/{pid}/status").open(encoding="utf-8") as status:
         for line in status:
-            parts = line.split()
-            if not parts:
-                continue
-            # The value is the second field and its unit the third, where
-            # the line carries one: a mark line with no value, or in a unit
-            # other than the kB the caller reports, is no mark at all, so
-            # it stays absent and is refused below rather than read as a
-            # number in the wrong unit or crashing the read with an
-            # index error past the refusal the measurement exists to give.
-            if parts[0] == "Tgid:" and tgid is None and len(parts) >= 2:
-                try:
-                    tgid = int(parts[1])
-                except ValueError:
-                    tgid = None
-            elif parts[0] == "VmHWM:" and len(parts) >= 3 and parts[2] == "kB":
-                try:
-                    hwm = int(parts[1])
-                except ValueError:
-                    hwm = None
+            # The field names are matched before any split: most lines are
+            # neither, and splitting every line to learn that paid a list
+            # allocation per line to throw it away. Only the matching lines
+            # split, and only once each.
+            if line.startswith("Tgid:"):
+                if tgid is None:
+                    tgid = _int_field(line)
+            elif line.startswith("VmHWM:"):
+                # The value is the second field and its unit the third, where
+                # the line carries one: a mark line with no value, or in a unit
+                # other than the kB the caller reports, is no mark at all, so
+                # it stays absent and is refused below rather than read as a
+                # number in the wrong unit or crashing the read with an
+                # index error past the refusal the measurement exists to give.
+                parts = line.split()
+                if len(parts) >= 3 and parts[2] == "kB":
+                    hwm = _int_field(line)
                 break
     if tgid is None:
         raise RuntimeError(f"no Tgid for traced process {pid}")
@@ -299,7 +308,10 @@ def kill_traced(pids: set[int]) -> None:
     # not reap is not this function's to wait out. The bound is well past
     # a SIGKILLed process's exit stop by orders of magnitude.
     deadline = time.monotonic() + 30.0
-    for pid in sorted(pids, reverse=True):
+    # Kill order alone needs no sort: the signal reaches every pid either
+    # way, and sorting the set was O(n log n) work per cleanup for a
+    # root-first order nothing reads.
+    for pid in pids:
         with suppress(ProcessLookupError):
             os.kill(pid, signal.SIGKILL)
     while pids:
