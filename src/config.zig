@@ -868,9 +868,10 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     }
     if (std.mem.eql(u8, key, "model")) return topString(arena, config, key, value_text, &config.model);
     if (std.mem.eql(u8, key, "models")) {
-        const raw_ids = stringArray(arena, value_text) orelse
+        var quoted_empty = false;
+        const raw_ids = stringArrayMarked(arena, value_text, &quoted_empty) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
-        if (quotesEmptyString(arena, value_text)) return config.note(.{ .key = key, .kind = .bad_value });
+        if (quoted_empty) return config.note(.{ .key = key, .kind = .bad_value });
         // Each entry trimmed the way `model` is: `models = ["  a  "]` named
         // a padded id no provider answers to, and `[" "]` a run whose first
         // entry was one space.
@@ -914,9 +915,10 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
         return;
     }
     if (std.mem.eql(u8, key, "provider_order")) {
-        const raw_names = stringArray(arena, value_text) orelse
+        var quoted_empty = false;
+        const raw_names = stringArrayMarked(arena, value_text, &quoted_empty) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
-        if (quotesEmptyString(arena, value_text)) return config.note(.{ .key = key, .kind = .bad_value });
+        if (quoted_empty) return config.note(.{ .key = key, .kind = .bad_value });
         const names = arena.dupe([]const u8, raw_names) catch return config.note(.{ .key = key, .kind = .bad_value });
         for (names) |*name| name.* = std.mem.trim(u8, name.*, " \t\r\n");
         for (names) |name| if (name.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
@@ -1455,28 +1457,31 @@ fn bracketStep(depth_in: i32, quote_in: u8, text: []const u8) BracketStep {
 /// Elements may be quoted or bare, and a trailing comma is accepted, because
 /// the file is written by hand.
 fn stringArray(arena: std.mem.Allocator, raw: []const u8) ?[]const []const u8 {
+    return stringArrayMarked(arena, raw, null);
+}
+
+/// `stringArray`, also reporting whether an accepted array named a quoted
+/// empty string, which `stringArray` skips like the gap a trailing comma
+/// leaves. The flag is read off the same parts and the same `unquote` call,
+/// so a caller that needs it does not pay a second strip, split and unquote
+/// of the whole value for one boolean.
+fn stringArrayMarked(arena: std.mem.Allocator, raw: []const u8, quoted_empty: ?*bool) ?[]const []const u8 {
+    if (quoted_empty) |flag| flag.* = false;
     const text = std.mem.trim(u8, stripComments(arena, raw) orelse return null, " \t");
     if (text.len < 2 or text[0] != '[' or text[text.len - 1] != ']') return null;
     const parts = splitQuoted(arena, text[1 .. text.len - 1], ',') orelse return null;
     var out: std.ArrayList([]const u8) = .empty;
     for (parts) |part| {
         const item = unquote(arena, part) orelse return null;
-        if (item.len == 0) continue;
+        if (item.len == 0) {
+            if (quoted_empty) |flag| {
+                if (std.mem.trim(u8, part, " \t\r\n").len != 0) flag.* = true;
+            }
+            continue;
+        }
         out.append(arena, item) catch return null;
     }
     return out.items;
-}
-
-/// Whether an array `stringArray` accepts names a quoted empty string, which
-/// it skips like the gap a trailing comma leaves.
-fn quotesEmptyString(arena: std.mem.Allocator, raw: []const u8) bool {
-    const text = std.mem.trim(u8, stripComments(arena, raw) orelse return false, " \t");
-    const parts = splitQuoted(arena, text[1 .. text.len - 1], ',') orelse return false;
-    for (parts) |part| {
-        const item = unquote(arena, part) orelse return false;
-        if (item.len == 0 and std.mem.trim(u8, part, " \t\r\n").len != 0) return true;
-    }
-    return false;
 }
 
 /// An inline table of strings: `{ K = "v", J = "w" }`. Null when the text is

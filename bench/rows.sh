@@ -177,6 +177,15 @@ with open(path, "a+b") as handle:
                 handle.write(bytes([10]))
             else:
                 os.ftruncate(handle.fileno(), cut)
+    # The two needle spellings and whether the gate applies at all depend
+    # only on `run`, never on the line, so they are built once here instead
+    # of on every line of a long results file.
+    run_gate = None
+    if isinstance(run, str) and chr(34) not in run and chr(92) not in run:
+        run_gate = (
+            chr(34) + "run" + chr(34) + ":" + chr(34) + run + chr(34),
+            chr(34) + "run" + chr(34) + ": " + chr(34) + run + chr(34),
+        )
     handle.seek(0)
     for raw_line in handle:
         if not raw_line.strip():
@@ -197,11 +206,9 @@ with open(path, "a+b") as handle:
         # different spacing is the one shape the gate can miss: it reads
         # as another run here, and the comparison below never sees it.
         if (
-            isinstance(run, str)
-            and chr(34) not in run
-            and chr(92) not in run
-            and (chr(34) + "run" + chr(34) + ":" + chr(34) + run + chr(34)) not in line
-            and (chr(34) + "run" + chr(34) + ": " + chr(34) + run + chr(34)) not in line
+            run_gate
+            and run_gate[0] not in line
+            and run_gate[1] not in line
         ):
             continue
         try:
