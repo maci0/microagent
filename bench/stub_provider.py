@@ -100,6 +100,10 @@ def _word_stream(count: int) -> bytearray:
     for digits in range(1, len(str(count)) + 1):
         head = b"%x\r\n" % (fixed + digits) + prefix
         lo = 0 if digits == 1 else 10 ** (digits - 1)
+        # Header and prefix are the same bytes at every index in this run, so
+        # they enter the body as one extend per frame rather than two; the
+        # bytes written are the same ones, in the same order.
+        head = header + prefix
         for i in range(lo, min(count, 10**digits)):
             extend(head)
             extend(b"%d" % i)
