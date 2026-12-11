@@ -1144,6 +1144,22 @@ pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}
 /// goes in: a control character costs four bytes, so the same `max` holds fewer
 /// of them.
 pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 {
+    // Printable ASCII that fits is its own escaping: one copy replaces the
+    // growth ladder and the per-run appends below. This is the run branch's
+    // byte set, quoted by the same tests. The copy is kept even though the
+    // bytes are unchanged, because callers keep the result past the input:
+    // an MCP description read from a scratch arena outlives that arena, and
+    // returning the input slice aliased memory its owner had dropped.
+    if (s.len <= max) {
+        var clean = true;
+        for (s) |c| {
+            if (c < 0x20 or c >= 0x7f) {
+                clean = false;
+                break;
+            }
+        }
+        if (clean) return arena.dupe(u8, s) catch return s;
+    }
     var out: std.ArrayList(u8) = .empty;
     // Every byte that reaches the output costs at least one, so the input
     // length and the budget bound the result, and one reservation replaces the
@@ -1374,8 +1390,46 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
 /// way a C1 control's do rather than being named, because this pass keeps the
 /// length the caller's assertions are written against.
 pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
-    const out = arena.alloc(u8, s.len) catch return s[0..0];
+    // Clean text is its own escaping, so the common case copies nothing and
+    // allocates nothing. A first bad byte, if any, is where the copy starts.
+    var needs: ?usize = null;
     var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            if (c < 0x20 or c == 0x7f) {
+                needs = i;
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        const len = utf8SequenceLen(s, i);
+        if (len == 0) {
+            needs = i;
+            break;
+        }
+        // A C1 control is a valid two-byte sequence, so the byte test above
+        // cannot see it, and the lead byte alone does not say C1: C2 80..9F
+        // is the range, and C2 A0..BF is U+00A0..U+00BF, which is text.
+        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+            needs = i;
+            break;
+        }
+        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
+            needs = i;
+            break;
+        };
+        if (isInvisibleFormat(cp)) {
+            needs = i;
+            break;
+        }
+        i += len;
+    }
+    const start = needs orelse return s;
+    const out = arena.alloc(u8, s.len) catch return s[0..0];
+    @memcpy(out[0..start], s[0..start]);
+    i = start;
     while (i < s.len) {
         const c = s[i];
         if (c < 0x80) {

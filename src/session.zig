@@ -82,6 +82,11 @@ pub const Session = struct {
     /// The directory the log is in, so a record that cannot be written says
     /// which store went quiet rather than only why.
     dir: []const u8,
+    /// `dir` escaped for a diagnostic, built once when the store opens.
+    /// `write` runs once a turn and read it per record before this field
+    /// existed, escaping a value that never changes to reach only the
+    /// failure notes a turn almost never takes.
+    shown_dir: []const u8 = "",
     /// Nanoseconds the reading this store was opened from is pinned to, or
     /// null for a run that reads the wall clock at each write instead.
     ///
@@ -281,7 +286,7 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{shown});
         return null;
     };
-    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .pinned_ns = now_ns };
+    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .pinned_ns = now_ns };
 }
 
 /// The `cwd` a record carries, which is the resolved working directory with
@@ -908,9 +913,12 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     const s = session.* orelse return;
     session.*.?.turn += 1;
     const turn = session.*.?.turn;
-    // `s.dir` is the directory the run was given, escaped for the reason
-    // `createSessionLog` gives.
-    const shown = chat.safeTextAll(arena, s.dir);
+    // `shown_dir` is `s.dir` escaped once at open, for the reason
+    // `createSessionLog` gives: a hostile directory reaches a terminal as
+    // text. A store a test builds by hand carries no escaped copy, so it is
+    // escaped here once and kept for the next record.
+    if (session.*.?.shown_dir.len == 0) session.*.?.shown_dir = chat.safeTextAll(arena, s.dir);
+    const shown = session.*.?.shown_dir;
     // Read at the write, so a log opened from the wall clock says when each
     // response landed rather than when the file was created: a monitor
     // following a run while it is going deltas these against each other to
