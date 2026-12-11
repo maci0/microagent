@@ -870,6 +870,53 @@ fn gitLineLimit(args: std.json.ObjectMap) usize {
 /// a name the tools say rather than a second spelling of the same switch.
 const countArg = chat.countArg;
 
+/// The whole part of a fractional count spelled as a string, and whether
+/// anything past the point is non-zero, or null when the spelling is not a
+/// plain fractional decimal.
+///
+/// `countArg` reads a string count with `parseInt`, so `"60000.5"` and
+/// `"0.9"` answer null there while the same values spelled as JSON numbers
+/// answer 60000 and a truncated 0: the spelling a model writes numbers in
+/// (see the timeout tests) must not change the count it sent, or a `0.9`
+/// bounded at a millisecond just as surely in quotes -- the case
+/// `requestedTimeoutMs` already answers for the float spelling. The
+/// truncation is the float arm's (`lossyCast` drops the fraction), read
+/// off the whole-part digits exactly rather than through a binary float,
+/// so a whole part past `u64` answers null as the string arm answers null
+/// for an over-ceiling integer, never the saturating ceiling the float
+/// arm gives a JSON number that large. Only the plain `digits.digits`
+/// spelling is read: an exponent, a sign, or a missing side stays no
+/// count, as `parseInt` already leaves it.
+fn fractionalStringCount(v: ?std.json.Value) ?struct { whole: u64, positive_fraction: bool } {
+    const value = v orelse return null;
+    const s = switch (value) {
+        .number_string, .string => |text| std.mem.trim(u8, text, " \t\r\n"),
+        else => return null,
+    };
+    const dot = std.mem.indexOfScalar(u8, s, '.') orelse return null;
+    const whole_text = s[0..dot];
+    const fraction_text = s[dot + 1 ..];
+    if (whole_text.len == 0 or fraction_text.len == 0) return null;
+    for (whole_text) |w| {
+        if (!std.ascii.isDigit(w)) return null;
+    }
+    for (fraction_text) |f| {
+        if (!std.ascii.isDigit(f)) return null;
+    }
+    var whole_digits = whole_text;
+    while (whole_digits.len > 0 and whole_digits[0] == '0') whole_digits = whole_digits[1..];
+    if (whole_digits.len > 20) return null;
+    const whole = std.fmt.parseInt(u64, if (whole_digits.len == 0) "0" else whole_digits, 10) catch return null;
+    // A whole part of exactly `u64` max with a non-zero fraction spells a
+    // value past the ceiling the float arm saturates at; the count it
+    // truncates to is still the maximum, which `whole` already holds.
+    var positive_fraction = false;
+    for (fraction_text) |f| {
+        if (f != '0') positive_fraction = true;
+    }
+    return .{ .whole = whole, .positive_fraction = positive_fraction };
+}
+
 /// A line count the model sent, at least one. A count of zero is one line
 /// rather than no lines: a `limit` of `"3"` read as a limit of zero once, and
 /// the call came back empty and the model read that as a file with nothing in
@@ -881,7 +928,10 @@ const countArg = chat.countArg;
 /// it takes the default rather than one line: `-5` as a limit meant an
 /// unreadable count, and one line is a count nobody sent.
 fn lineCount(v: ?std.json.Value, default: usize) usize {
-    const n = countArg(v) orelse return default;
+    // A fractional count in quotes truncates to its whole part, as the
+    // float spelling does in `countArg`; `countArg` alone answers null
+    // for it and the default stands for a limit the model plainly sent.
+    const n = countArg(v) orelse (fractionalStringCount(v) orelse return default).whole;
     return @max(1, std.math.cast(usize, n) orelse std.math.maxInt(usize));
 }
 
@@ -1447,6 +1497,13 @@ fn requestedTimeoutMs(v: ?std.json.Value) ?u64 {
         .float => |f| if (f > 0 and f < 1) return 1,
         else => {},
     };
+    // The same sub-millisecond fraction spelled in quotes: `countArg`'s
+    // string arm takes no fraction, so `"0.9"` took the default above for
+    // exactly the bounded deadline the float arm answers.
+    if (fractionalStringCount(v)) |fraction| {
+        if (fraction.whole == 0 and fraction.positive_fraction) return 1;
+        return if (fraction.whole > 0) fraction.whole else null;
+    }
     const n = countArg(v) orelse return null;
     return if (n > 0) n else null;
 }
@@ -5537,6 +5594,14 @@ test "a bash timeout that is no number is the default, not no time at all" {
     // NaN and a negative fraction still take the default above.
     try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .float = 0.9 }), null));
     try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .float = 0.5 }), null));
+    // The same fraction spelled in quotes truncates the same way: a model
+    // writes numbers as strings, and `"60000.5"` bounded at 60 s just as
+    // surely as the bare number, where the string arm alone took the default.
+    try std.testing.expectEqual(@as(u64, 60_000), bashTimeoutMs(requestedTimeoutMs(.{ .string = "60000.5" }), null));
+    try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .string = "0.9" }), null));
+    try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .number_string = "0.5" }), null));
+    try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .string = "-0.5" }), null));
+    try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .string = "0.0" }), null));
     try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .float = std.math.nan(f64) }), null));
     try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .float = -0.5 }), null));
 }
@@ -6964,6 +7029,18 @@ test "a git line limit is a ceiling, so zero is one line and a huge one is no tr
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), gitLineLimit(huge));
     // A count sent as a float saturates the same way rather than truncating.
     try std.testing.expectEqual(@as(usize, std.math.maxInt(usize)), chat.numCount(.{ .float = 1e30 }));
+    // A fractional count in quotes truncates to its whole part, as the
+    // float spelling does; a whole part past `u64` still answers null
+    // (the default), as an over-ceiling integer string does.
+    var fractional: std.json.ObjectMap = .empty;
+    try fractional.put(arena, "limit", .{ .string = "2.9" });
+    try std.testing.expectEqual(@as(usize, 2), gitLineLimit(fractional));
+    var sub_one: std.json.ObjectMap = .empty;
+    try sub_one.put(arena, "limit", .{ .string = "0.9" });
+    try std.testing.expectEqual(@as(usize, 1), gitLineLimit(sub_one));
+    var over_ceiling: std.json.ObjectMap = .empty;
+    try over_ceiling.put(arena, "limit", .{ .string = "18446744073709551616.5" });
+    try std.testing.expectEqual(git_default_limit, gitLineLimit(over_ceiling));
 
     var lines: std.json.ObjectMap = .empty;
     try lines.put(arena, "limit", .{ .integer = 1 });
