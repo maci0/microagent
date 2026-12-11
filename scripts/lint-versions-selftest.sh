@@ -141,7 +141,18 @@ expect() {
   label="$1"
   file="$2"
   shift 2
-  "$@"
+  "$@" || { echo "$label: the perturbation itself failed, so the tree was never moved and a refusal here would prove nothing" >&2; bad=1; restore; return; }
+  # A perturbation that edited nothing proves nothing either: a sed matching
+  # no line (a floor since bumped past the literal this case spells) leaves
+  # the tree as it stood, lint-versions accepts it, and the case below would
+  # report the gate passing a tree it should refuse when in fact nothing was
+  # asked. The file has to differ from its backup before the verdict is read.
+  if cmp -s "$(backup_of "$file")" "$file"; then
+    echo "$label: $file was not changed by its perturbation, so nothing was asked of the gate" >&2
+    bad=1
+    restore
+    return
+  fi
   lint_versions
   if [ "$refused" = yes ]; then
     echo "$label: refused, as it should"

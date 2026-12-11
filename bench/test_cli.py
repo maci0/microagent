@@ -514,8 +514,14 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
             # A host with no pseudo-terminal (a container without /dev/ptmx, a
             # sandboxed runner) cannot exercise the terminal path at all, and
             # the checks after this one do not need a terminal: a traceback
-            # here stops the whole run before any of them has started.
-            print(f"no pseudo-terminal on this host ({err}): the setup terminal check is skipped", file=sys.stderr)
+            # here stops the whole run before any of them has started. Named
+            # as a skip rather than returned past: the run's own output says
+            # this check decided nothing on this host, so a reader does not
+            # take the green run for a terminal that was exercised.
+            print(
+                f"no pseudo-terminal on this host ({err}): the setup terminal check is skipped (decides nothing here)",
+                file=sys.stderr,
+            )
             return
         try:
             # because: the explicitly supplied local binary is the program under test
@@ -795,7 +801,10 @@ def check_timeouts(binary: Path, root: Path, url: str) -> None:
     result = invoke(binary, root, url, ["--budget", "1", "--stall-timeout", "120", "silent response"], "")
     expect(result.returncode == 3 and len(Provider.seen) == 1 and "budget" in result.stderr, result.stderr)
     result = invoke(binary, root, url, ["--stall-timeout", "1", "silent response without budget"], "")
-    expect(result.returncode == 1 and len(Provider.seen) == 1, result.stderr)
+    # The word is the verdict here, as it is for the silent-stream case below:
+    # rc 1 with one request sent is also what a refusal before the deadline
+    # reads, so without it this case passes a run that never timed out at all.
+    expect(result.returncode == 1 and len(Provider.seen) == 1 and "Timeout" in result.stderr, result.stderr)
     Provider.hang_body = True
     result = invoke(binary, root, url, ["--stall-timeout", "1", "silent stream"], "")
     expect(result.returncode == 1 and len(Provider.seen) == 1 and "Timeout" in result.stderr, result.stderr)
@@ -848,10 +857,12 @@ def check_tool_outcomes(binary: Path, root: Path, url: str) -> None:
         expect(result.returncode == 3, (command, result.stderr))
         outcomes = [line for line in result.stderr.splitlines() if line.startswith("  ")]
         expect(len(outcomes) == 1, (command, result.stderr))
-        expect(word in outcomes[0], (command, result.stderr))
-        # The duration is a number rather than a placeholder, so the line
-        # answers how long the call took and not only whether it worked.
-        expect(outcomes[0].endswith("ms"), (command, result.stderr))
+        # The whole line, not a substring of it: `word in line` passes a line
+        # naming the other outcome in its tool name, and `endswith("ms")`
+        # passes `in oms` with no duration at all, so neither says the line
+        # answers which call, whether it worked, and how long it took.
+        expect(MEASURED_OUTCOME.fullmatch(outcomes[0]) is not None, (command, result.stderr))
+        expect(outcomes[0].removeprefix("  ").split(" ", 1)[0] == word, (command, result.stderr))
     Provider.tool_call_args = ""
 
 

@@ -83,6 +83,8 @@ cat > "$tmp/bare.md" <<EOF
 A control is enforced at \`src/tool.zig:$doc_line\`, which is a comment.
 EOF
 run "$tmp/bare.md"
+test "$status" -eq 1 ||
+  fail "a bare citation on a comment exited $status, not 1: $out"
 printf '%s' "$out" | grep -q 'no code on it' ||
   fail "a bare citation on a comment was accepted, which is how a drift hides: $out"
 
@@ -114,6 +116,8 @@ cat > "$tmp/drift.md" <<EOF
 The control lives in \`safeText\`, \`src/chat.zig:1\`, which is not its line.
 EOF
 run "$tmp/drift.md"
+test "$status" -eq 1 ||
+  fail "a drifted pair exited $status, not 1: $out"
 printf '%s' "$out" | grep -q "cites safeText at src/chat.zig:1" ||
   fail "the report did not name the finding it reported, so the line to fix has to be found again by hand: $out"
 printf '%s' "$out" | grep -q 'toolCallLine' &&
@@ -128,6 +132,8 @@ The control lives in \`safeText\`,
 \`src/chat.zig:1\`, and nowhere else.
 EOF
 run "$tmp/wrapped.md"
+test "$status" -eq 1 ||
+  fail "a wrapped drifted pair exited $status, not 1: $out"
 printf '%s' "$out" | grep -q 'cites safeText at src/chat.zig:1' ||
   fail "a pair wrapped across a line break was not read, so a drifted one passed: $out"
 sh "$gate" -f "$tmp/wrapped.md" >/dev/null
