@@ -108,8 +108,25 @@ test -n "$aliases" || {
 	echo "$adapter declares no architecture alias, so the name it resolves cannot be checked" >&2
 	exit 1
 }
+# One scan of the published list for every alias, rather than a `grep` process
+# per alias: the list is respelled from "$@" once here, and each alias is a
+# shell test against it. Two aliases today, so the saving is two process
+# starts on a gate that runs on every push; the shape is the one that holds
+# when the alias table grows.
+published="$(printf '%s\n' "$@")"
 for arch in $aliases; do
-	if ! printf '%s\n' "$@" | grep -qx -- "$arch-linux-musl"; then
+	musl_target="$arch-linux-musl"
+	found=""
+	# A newline-delimited list needs no word splitting to test: the case is
+	# taken against the whole list with the target bracketed by newlines.
+	case "
+$published
+" in
+	*"
+$musl_target
+"*) found=1 ;;
+	esac
+	if [ -z "$found" ]; then
 		echo "the Harbor adapter resolves an alias to '$arch', and no published target is a linux-musl build of it" >&2
 		exit 1
 	fi

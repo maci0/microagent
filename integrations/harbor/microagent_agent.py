@@ -631,8 +631,20 @@ class Microagent(BaseAgent):
 
 
 def last_usage(stdout: str) -> dict[str, int]:
-    """microagent prints one cumulative usage JSON line per model response."""
-    for raw in reversed(stdout.splitlines()):
+    """microagent prints one cumulative usage JSON line per model response.
+
+    Walked backwards from the end with `rfind` rather than split into a list
+    of every line first: `stdout` is the whole transcript of a run (the
+    model's words and every tool result), and the usage line sought is the
+    last one the binary printed, so splitting the transcript copies every
+    line to find the one at its end. A usage line is one line; the scan
+    still walks line by line from the end, so an earlier usage line is
+    found exactly as before when the last line is not one."""
+    end = len(stdout)
+    while end > 0:
+        start = stdout.rfind("\n", 0, end)
+        raw = stdout[start + 1 : end] if start >= 0 else stdout[:end]
+        end = start if start >= 0 else 0
         line = raw.strip()
         if line.startswith('{"type":"usage"'):
             try:

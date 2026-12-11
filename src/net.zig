@@ -97,19 +97,23 @@ pub fn trimEnvValue(value: []const u8) []const u8 {
             continue;
         }
         var advanced = false;
-        for (unicode_spaces) |space| {
-            if (s[0] >= 0x80 and std.mem.startsWith(u8, s, space)) {
-                s = s[space.len..];
-                advanced = true;
-                break;
+        if (s[0] >= 0x80) {
+            for (unicode_spaces) |space| {
+                if (std.mem.startsWith(u8, s, space)) {
+                    s = s[space.len..];
+                    advanced = true;
+                    break;
+                }
             }
         }
         if (advanced) continue;
-        for (unicode_spaces) |space| {
-            if (s[s.len - 1] >= 0x80 and s.len >= space.len and std.mem.endsWith(u8, s, space)) {
-                s = s[0 .. s.len - space.len];
-                advanced = true;
-                break;
+        if (s[s.len - 1] >= 0x80) {
+            for (unicode_spaces) |space| {
+                if (s.len >= space.len and std.mem.endsWith(u8, s, space)) {
+                    s = s[0 .. s.len - space.len];
+                    advanced = true;
+                    break;
+                }
             }
         }
         if (!advanced) return s;
@@ -406,10 +410,15 @@ pub fn colorEnabled(env: *const std.process.Environ.Map) bool {
 /// does not have.
 pub fn nearestFlag(word: []const u8, candidates: []const []const u8) ?[]const u8 {
     if (word.len < 3) return null;
+    // The word's stripped form and codepoint count are measured once, here,
+    // rather than once per candidate: `flagDistance` used to recount the
+    // word for every flag in the list and again inside `editDistance`.
+    const w = if (std.mem.startsWith(u8, word, "--")) word[2..] else word;
+    const w_len = codepointCount(w);
     var best: ?[]const u8 = null;
     var best_distance: usize = 0;
     for (candidates) |candidate| {
-        const d = flagDistance(word, candidate) orelse continue;
+        const d = flagDistance(w, w_len, candidate) orelse continue;
         if (best == null or d < best_distance) {
             best_distance = d;
             best = candidate;
@@ -432,17 +441,22 @@ pub fn nearestFlag(word: []const u8, candidates: []const []const u8) ?[]const u8
 /// not. A short flag and a long one are both measured this way, so `-m` is
 /// suggested for `--m` and `--m` is suggested for `-m`, and neither is suggested
 /// for a word three letters away.
-fn flagDistance(word: []const u8, candidate: []const u8) ?usize {
+fn flagDistance(w: []const u8, w_len: usize, candidate: []const u8) ?usize {
     const c = if (std.mem.startsWith(u8, candidate, "--")) candidate[2..] else candidate;
-    const w = if (std.mem.startsWith(u8, word, "--")) word[2..] else word;
     if (c.len == 0 or w.len == 0) return null;
     // A word that starts a candidate and stops is a truncated flag, and costs
     // one edit whatever tail is missing: `--reasoning` is a prefix of exactly
     // one flag, and measuring the missing half would put it level with
     // `--config`, which is what it is not.
     if (std.mem.startsWith(u8, c, w)) return 1;
-    const d = editDistance(w, c) orelse return null;
-    const longer = @max(codepointCount(w), codepointCount(c));
+    const c_len = codepointCount(c);
+    // The edit distance is at least the difference in lengths, so a
+    // candidate more than two codepoints longer or shorter than the word
+    // cannot pass the two-edit budget below. Refusing it here skips the
+    // full distance table for every such candidate.
+    if (c_len > w_len + 2 or w_len > c_len + 2) return null;
+    const d = editDistance(w, w_len, c, c_len) orelse return null;
+    const longer = @max(w_len, c_len);
     if (d > 2 or d * 3 > longer) return null;
     return d;
 }
@@ -484,17 +498,13 @@ fn codepointCount(s: []const u8) usize {
 /// The rows are fixed-size buffers on the stack: `b_len` is under 255, so
 /// they fit. No allocator is reached, so a misspelling cannot pay a page
 /// mapping per candidate.
-fn editDistance(a: []const u8, b: []const u8) ?usize {
-    if (a.len == 0) return codepointCount(b);
-    if (b.len == 0) return codepointCount(a);
-    const a_len = codepointCount(a);
+fn editDistance(a: []const u8, a_len: usize, b: []const u8, b_len: usize) ?usize {
     if (a_len >= std.math.maxInt(u8)) return null;
-    const b_len = codepointCount(b);
     if (b_len >= std.math.maxInt(u8)) return null;
     var prev: [std.math.maxInt(u8)]u8 = undefined;
     var cur: [std.math.maxInt(u8)]u8 = undefined;
-    const prev_row = prev[0 .. b_len + 1];
-    const cur_row = cur[0 .. b_len + 1];
+    var prev_row = prev[0 .. b_len + 1];
+    var cur_row = cur[0 .. b_len + 1];
     for (0..b_len + 1) |j| prev_row[j] = @intCast(j);
     var i: usize = 0;
     var at: usize = 0;
@@ -514,7 +524,9 @@ fn editDistance(a: []const u8, b: []const u8) ?usize {
             const cost: u8 = if (std.mem.eql(u8, ca, cb)) 0 else 1;
             cur_row[j] = @min(@min(cur_row[j - 1] + 1, prev_row[j] + 1), prev_row[j - 1] + cost);
         }
-        @memcpy(prev_row, cur_row);
+        // Swap the rows rather than copying the finished one over the
+        // other: the copy is another O(b_len) pass per codepoint of `a`.
+        std.mem.swap([]u8, &prev_row, &cur_row);
     }
     return prev_row[b_len];
 }
@@ -579,13 +591,14 @@ pub fn expandHome(env: *const std.process.Environ.Map, arena: std.mem.Allocator,
 /// `expandHome`, cut only on a real boundary, and a path outside the home
 /// keeps its whole spelling.
 pub fn shownPath(env: *const std.process.Environ.Map, arena: std.mem.Allocator, path: []const u8) []const u8 {
-    const home = homeDir(env) orelse return path;
-    const root = trimEnvValue(home);
+    // `homeDir` already trimmed the value and took any trailing separator
+    // off it, so there is nothing left here for a second trim to take.
+    const root = homeDir(env) orelse return path;
     if (root.len == 0 or !std.fs.path.isAbsolute(root)) return path;
-    if (std.mem.eql(u8, path, root)) return "~";
     if (!std.mem.startsWith(u8, path, root)) return path;
     const tail = path[root.len..];
-    if (tail.len == 0 or tail[0] != std.fs.path.sep) return path;
+    if (tail.len == 0) return "~";
+    if (tail[0] != std.fs.path.sep) return path;
     return arena.print("~{s}", .{tail}) catch path;
 }
 
@@ -1244,8 +1257,14 @@ pub fn isLoopbackHost(host: []const u8) bool {
 /// neither is `gateÅway.localhost`.
 pub fn asciiLabelSuffix(host: []const u8, name: []const u8) bool {
     if (host.len <= name.len or host[host.len - name.len - 1] != '.') return false;
-    for (host) |c| if (c > 0x7f) return false;
-    return std.ascii.eqlIgnoreCase(host[host.len - name.len ..], name);
+    const suffix = host[host.len - name.len ..];
+    // The suffix compare first: a host that does not end with `name` --
+    // nearly every host this is asked about -- is refused on it alone,
+    // without scanning the labels in front of it for a byte above ASCII.
+    if (!std.ascii.eqlIgnoreCase(suffix, name)) return false;
+    for (host[0 .. host.len - name.len - 1]) |c| if (c > 0x7f) return false;
+    for (suffix) |c| if (c > 0x7f) return false;
+    return true;
 }
 
 const max_ipv4_octet: u16 = 255;

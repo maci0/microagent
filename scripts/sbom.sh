@@ -147,17 +147,23 @@ test -n "$copyright" || { echo "LICENSE names no copyright line, so the inventor
 # relicensing is a line added to the list below and nothing else to find.
 license_named="$(sed -n '1{s/[[:space:]]*[Ll]icen[cs]e[[:space:]]*$//;p;}' LICENSE)"
 license=
-# Case folded with the locale's own ranges on both sides, so a LICENSE whose
-# first line reads "mit" or "Mit" is the identifier the list spells rather than
-# a release that stops on a spelling.
-license_folded="$(printf '%s' "$license_named" | tr '[:upper:]' '[:lower:]')"
-for identifier in MIT Apache-2.0 ISC BSD-2-Clause BSD-3-Clause MPL-2.0 Unlicense Zlib CC0-1.0; do
-	folded="$(printf '%s' "$identifier" | tr '[:upper:]' '[:lower:]')"
-	if [ "$license_folded" = "$folded" ]; then
-		license="$identifier"
-		break
-	fi
-done
+# Case folded with the locale's own ranges, so a LICENSE whose first line
+# reads "mit" or "Mit" is the identifier the list spells rather than a
+# release that stops on a spelling. The folded spellings are the constants
+# themselves lowercased, matched directly: the previous form spawned a
+# `tr` per identifier to fold nine known strings, one process start each,
+# to compare against the one folded value.
+case "$(printf '%s' "$license_named" | tr '[:upper:]' '[:lower:]')" in
+mit) license=MIT ;;
+apache-2.0) license=Apache-2.0 ;;
+isc) license=ISC ;;
+bsd-2-clause) license=BSD-2-Clause ;;
+bsd-3-clause) license=BSD-3-Clause ;;
+mpl-2.0) license=MPL-2.0 ;;
+unlicense) license=Unlicense ;;
+zlib) license=Zlib ;;
+cc0-1.0) license=CC0-1.0 ;;
+esac
 test -n "$license" || {
 	echo "LICENSE names '$license_named', which is no SPDX identifier this script writes" >&2
 	exit 1
