@@ -33,15 +33,20 @@ def seconds(value: str) -> float | None:
 
     The spelling is plain ASCII, the form the shell producer emits
     (`%.1f`): `float()` alone also reads `1_0.5`, a leading `+` or spaces,
-    and non-ASCII decimal digits, none of which a duration field ever
-    held, so each reads as absent rather than as a measurement nobody
-    made. `-0.0` -- what `%.1f` prints for a gap under a twentieth of a
-    second read backwards -- is zero, and is written as `0.0` rather than
-    `-0.0`, a spelling no duration reader should have to special-case.
+    non-ASCII decimal digits, and spellings `%.1f` never emits (`1e3`,
+    `.5`, `5.`), none of which a duration field ever held, so each reads
+    as absent rather than as a measurement nobody made. `-0.0` -- what
+    `%.1f` prints for a gap under a twentieth of a second read backwards
+    -- is zero, and is written as `0.0` rather than `-0.0`, a spelling no
+    duration reader should have to special-case.
     """
     if value in ("null", "-"):
         return None
-    if not value.isascii() or "_" in value or value != value.strip() or value.startswith("+"):
+    if not value.isascii():
+        return None
+    body = value.removeprefix("-")
+    whole, dot, fraction = body.partition(".")
+    if not whole.isdigit() or (dot and not fraction.isdigit()):
         return None
     try:
         parsed = float(value)

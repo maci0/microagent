@@ -128,8 +128,10 @@ if [ -n "$missing_pins" ]; then
   done
   bad=1;
 fi
+nl='
+'
 case "$lock_scan" in
-  *$'\nnoroot='*|"noroot="*)
+  *"$nl"noroot=*|noroot=*)
     echo "$lock records no root from $manifest, so it was not generated from it" >&2;
     bad=1;
     ;;
