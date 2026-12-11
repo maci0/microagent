@@ -139,23 +139,7 @@ uv_asked=
 uv_ids=
 sc_asked=
 sc_url_raw=
-while IFS="$(printf '\t')" read -r _fact _value; do
-  case "$_fact" in
-    venv) venv_target_raw="${venv_target_raw:+$venv_target_raw
-}$_value" ;;
-    uvstep) uv_step_raw="${uv_step_raw:+$uv_step_raw
-}$_value" ;;
-    uvasked) uv_asked="${uv_asked:+$uv_asked
-}$_value" ;;
-    uvids) uv_ids="${uv_ids:+$uv_ids
-}$_value" ;;
-    scasked) sc_asked="${sc_asked:+$sc_asked
-}$_value" ;;
-    scurl) sc_url_raw="${sc_url_raw:+$sc_url_raw
-}$_value" ;;
-  esac
-done <<EOF
-$(awk '
+facts=$(awk '
   /uv venv --python[= ]["'"'"']*[0-9][0-9.]*/ {
     line = $0
     sub(/.*uv venv --python[= ]["'"'"']*/, "", line)
@@ -182,6 +166,28 @@ $(awk '
     printf "scurl\t%s\n", line
   }
 ' "$venv_action")
+# The awk pass runs on its own assignment line rather than inside the
+# heredoc below, so its failure is not masked by the last command of the
+# loop it feeds (SC2312): a missing or unreadable action fails here under
+# `set -e` instead of reading as an empty fact set the comparisons below
+# then refuse for the wrong reason.
+while IFS="$(printf '\t')" read -r _fact _value; do
+  case "$_fact" in
+    venv) venv_target_raw="${venv_target_raw:+$venv_target_raw
+}$_value" ;;
+    uvstep) uv_step_raw="${uv_step_raw:+$uv_step_raw
+}$_value" ;;
+    uvasked) uv_asked="${uv_asked:+$uv_asked
+}$_value" ;;
+    uvids) uv_ids="${uv_ids:+$uv_ids
+}$_value" ;;
+    scasked) sc_asked="${sc_asked:+$sc_asked
+}$_value" ;;
+    scurl) sc_url_raw="${sc_url_raw:+$sc_url_raw
+}$_value" ;;
+  esac
+done <<EOF
+$facts
 EOF
 venv_target="$(single_line "$venv_target_raw")"
 venv_py="$(python_py "$venv_target")"

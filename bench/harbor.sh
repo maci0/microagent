@@ -334,11 +334,17 @@ mkdir -p "$jobs_dir" || exit 2
 # naming a wrong cap is worse than none, and an explicit HARBOR_JOBS is
 # the operator's own count and is never capped here.
 if [ -z "${HARBOR_JOBS:-}" ]; then
-	affinity_jobs=$(taskset -pc $$ 2>/dev/null | sed -n 's/.*: //p' | tr ',' '\n' | awk '
+	# Each stage is invoked on its own line of assignments joined by `&&`, so a
+	# failed stage reaches the `||` rather than being masked by the last
+	# command of a pipeline (SC2312): a pipeline's failure is its last
+	# command's, and `taskset` missing must leave the cap unset, not read
+	# as a count of zero.
+	affinity_full=$(taskset -pc $$ 2>/dev/null) && affinity_list=$(printf '%s\n' "$affinity_full" | sed -n 's/.*: //p') || affinity_list=
+	affinity_lines=$(printf '%s\n' "$affinity_list" | tr ',' '\n') && affinity_jobs=$(printf '%s\n' "$affinity_lines" | awk '
 		BEGIN { n = 0 }
 		/^[0-9]+-[0-9]+$/ { split($0, r, "-"); n += r[2] - r[1] + 1; next }
 		/^[0-9]+$/ { n += 1 }
-		END { print n }')
+		END { print n }') || affinity_jobs=
 	case "$affinity_jobs" in
 	''|*[!0-9]*|0) affinity_jobs= ;;
 	esac

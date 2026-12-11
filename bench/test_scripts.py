@@ -562,10 +562,11 @@ def check_run_bounded_rejoins() -> None:
     script = (
         f'root="{ROOT}"\n. "$root/bench/portable.sh"\n'
         "trap 'echo trapped' TERM\n"
-        'run_bounded 30 "$root" sh -c \'sleep 2; exit 7\'\n'
+        "run_bounded 30 \"$root\" sh -c 'sleep 2; exit 7'\n"
         'printf "rc=%s pid=[%s]\\n" "$?" "$child_pid"\n'
     )
     with log.open("w", encoding="utf-8") as handle:
+        # because: this repository's own bounded-wait fixture, over a synthetic script
         process = subprocess.Popen(  # noqa: S603
             ["/bin/sh", "-c", script],
             cwd=ROOT,

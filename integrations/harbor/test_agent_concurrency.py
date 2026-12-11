@@ -111,7 +111,6 @@ class WriteAtomicConcurrency(unittest.TestCase):
     def test_write_log_is_async(self) -> None:
         expect(inspect.iscoroutinefunction(agent_mod.Microagent.write_log), "write_log is a coroutine function")
 
-
     def test_shipped_mode_guard(self) -> None:
         # Only a version line ending in the shipped mode passes: Debug and
         # ReleaseFast builds, an empty line and a garbled one all refuse,

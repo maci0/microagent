@@ -124,7 +124,8 @@ linter_action="$sandbox/$linter_action"
 harbor_readme="$sandbox/$harbor_readme"
 project_readme="$sandbox/$project_readme"
 project_contributing="$sandbox/$project_contributing"
-files="$linter_manifest $linter_lock $ruff_config $manifest $linter_action $harbor_readme $project_readme $project_contributing"
+tool_versions="$sandbox/$tool_versions"
+files="$linter_manifest $linter_lock $ruff_config $manifest $linter_action $harbor_readme $project_readme $project_contributing $tool_versions"
 # The backup copy of one file in $files, named by its position there rather
 # than its basename: two files in the list share a basename now, and a copy
 # keyed on that alone would restore one file's bytes over the other.
