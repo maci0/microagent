@@ -46,7 +46,10 @@ def seconds(value: str) -> float | None:
     `9007199254740993.0` read back as `9007199254740992.0` -- a duration a
     second shorter than the one spelled, beside real durations in every
     mean it joins. The bound is checked on the spelling, leading zeros
-    aside, before `float()` rounds it away.
+    aside, before `float()` rounds it away -- and on the parsed value
+    after, because a fraction at the bound rounds the other way:
+    `9007199254740991.5` spells a whole part inside it and parses to
+    `9007199254740992.0`, past it, which is absent for the same reason.
     """
     if value in ("null", "-"):
         return None
@@ -70,6 +73,13 @@ def seconds(value: str) -> float | None:
     except ValueError:
         return None
     if not math.isfinite(parsed) or parsed < 0 or abs(parsed) > MAX_EXACT:
+        return None
+    # A negative spelling too small for a double (`-0.` then 400 zeros
+    # and a `1`) parses to `-0.0`, which the `< 0` check above cannot
+    # see: without its spelling checked it would read as a measured
+    # `0.0`, beside the `-0.0` the `%.1f` producer spells for a gap under
+    # a twentieth of a second read backwards, which is genuinely zero.
+    if parsed == 0 and value.startswith("-") and any(c not in "0." for c in value[1:]):
         return None
     return 0.0 if parsed == 0 else parsed
 
