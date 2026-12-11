@@ -1135,8 +1135,12 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
         # release builds name only -Dtarget= with no -Dcpu= (baseline), while
         # a bare zig test resolves to the host native CPU. A build without
         # -mcpu=baseline would measure/compare at the wrong level and still
-        # pass a stand-in that ignored argv, so refuse it here.
-        "if '-mcpu=baseline' not in args: print('fake zig: missing -mcpu=baseline', file=sys.stderr); sys.exit(9)\n"
+        # pass a stand-in that ignored argv, so refuse it here. Exactly one
+        # -mcpu, and it baseline: a second -mcpu=native after it would win
+        # in zig and measure at the native level while this checked only
+        # that baseline appeared somewhere in argv.
+        "mcpu = [a for a in args if a.startswith('-mcpu=')]\n"
+        "if mcpu != ['-mcpu=baseline']: print(f'fake zig: expected exactly -mcpu=baseline, got {mcpu}', file=sys.stderr); sys.exit(9)\n"
         "output = pathlib.Path(next(a.split('=', 1)[1] for a in args if a.startswith('-femit-bin=')))\n"
         "count = 1 if args[args.index('--test-filter') + 1] == 'zzzz_no_such_test' else 2\n"
         "code = os.environ.get('TEST_EXIT', '0') if count == 2 else '0'\n"
