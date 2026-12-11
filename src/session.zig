@@ -111,6 +111,44 @@ test "the session directory is trimmed, and an empty one turns the log off" {
 // was never going to overlap.
 var write_mutex: Io.Mutex = .init;
 
+/// Guards only the `?Session` slot's tag (`session.* = null`) against
+/// `isPinned`'s lock-free read. `isPinned` takes no `Io`, so it cannot
+/// take `write_mutex`; without this second lock its read of the tag and
+/// `s.pinned` races every non-atomic null-store under `write_mutex`, and
+/// a `pinned` load can land on bytes `close` is overwriting with null.
+/// Every null-store to a slot copies the live payload out first, stores
+/// null under this lock, then closes the copy, so `isPinned` never reads
+/// inside a payload being overwritten. Acquisition order is always
+/// `write_mutex` then this lock (the error-path closes in `write`, and
+/// `close`, nest this lock inside `write_mutex`); `isPinned` takes this
+/// lock alone and never `write_mutex`, so no path inverts the order.
+/// Held for one tag read or one null-store only -- never over I/O.
+/// A spinlock, not an `Io.Mutex`: `isPinned` takes no `Io`, and
+/// `Io.Mutex.unlock` wakes a contender through it, so the Io-free reader
+/// cannot use it. Spinning is sound only because the critical section is
+/// a word's read/store with no call out; a section that grew one would
+/// need `isPinned` to take an `io` instead.
+var slot_mutex: std.atomic.Value(bool) = .init(false);
+
+fn slotLock() void {
+    while (slot_mutex.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
+        std.atomic.spinLoopHint();
+    }
+}
+
+fn slotUnlock() void {
+    slot_mutex.store(false, .release);
+}
+
+/// Nulls `session` under `slot_mutex`. The caller must already hold
+/// `write_mutex` (see its note above) and must have copied the live
+/// payload out to close itself: this only stores the null.
+fn nullSlot(session: *?Session) void {
+    slotLock();
+    defer slotUnlock();
+    session.* = null;
+}
+
 /// One session log per run; see the module header for what it is for.
 pub const Session = struct {
     file: Io.File,
@@ -164,9 +202,9 @@ pub const Session = struct {
     pinned_ns: ?i128 = null,
     /// Atomic mirror of `pinned_ns != null` for `isPinned`, which reads
     /// without `write_mutex` (it takes no `Io` to lock with, and its caller
-    /// in `main` holds no lock): the slot tag and this word are the only
-    /// fields a lock-free read may touch, because `close` nulls the slot
-    /// and `write` mutates the payload in place under the mutex, so any
+    /// in `main` holds no lock): `isPinned` reads this word and the slot
+    /// tag under `slot_mutex`, because `close` nulls the slot and `write`
+    /// mutates the payload in place under `write_mutex`, so any unlocked
     /// payload read raced one of those stores. Set once where `pinned_ns`
     /// is set (`openAt` sets it, `open` clears both), never written again.
     pinned: std.atomic.Value(bool) = .init(false),
@@ -1093,7 +1131,7 @@ pub fn close(io: Io, session: *?Session) void {
     write_mutex.lockUncancelable(io);
     defer write_mutex.unlock(io);
     const live = session.* orelse return;
-    session.* = null;
+    nullSlot(session);
     live.file.close(io);
 }
 
@@ -1125,13 +1163,15 @@ pub fn elapsedMs(io: Io, clock: Io.Clock, since: i96) u64 {
 /// the duration beside a pinned `ts` would be the one leak left in a log
 /// whose name and stamps are otherwise spelled in advance.
 pub fn isPinned(session: *const ?Session) bool {
-    // Only the slot tag and the atomic mirror: `close` stores null to the
-    // tag under `write_mutex` and `write` mutates the payload in place
-    // under the same lock, so reading any payload field here raced both
-    // (`pinned_ns` is set once at open, but the optional's tag beside it
-    // is the word `close` writes). This function takes no `Io`, so it
-    // cannot take `write_mutex`; the mirror is written once at open,
-    // before the slot is published, and needs no lock.
+    // Only the slot tag and the atomic mirror, read under `slot_mutex`:
+    // `close` and `write` null the slot under `write_mutex` + `slot_mutex`,
+    // and `write` mutates the payload in place under `write_mutex`, so an
+    // unlocked read of the tag raced the null-store and `s.pinned.load`
+    // could land on bytes being overwritten with null. Taking this lock
+    // alone (never `write_mutex`, in that acquisition order) makes the
+    // read see either the whole live payload or the null `close` left.
+    slotLock();
+    defer slotUnlock();
     if (session.*) |*s| return s.pinned.load(.acquire);
     return false;
 }
@@ -1262,13 +1302,13 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
         // Inline close under the lock held above: `close` would retake the
         // non-reentrant `write_mutex` and self-deadlock. Nulling the slot
         // first is what makes the handle close exactly once, as `close` does.
-        session.* = null;
+        nullSlot(session);
         s.file.close(io);
         return;
     };
     s.file.writeStreamingAll(io, line) catch |err| {
         net.note(io, arena, "microagent: the session log under {s} could not be written ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
-        session.* = null;
+        nullSlot(session);
         s.file.close(io);
         return;
     };
