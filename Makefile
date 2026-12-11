@@ -266,7 +266,7 @@ help:
 	  'check-assets TAG=...  the assets in dist/ are the ones the tag will publish' \
 	  'check-hardening       the linked ELF assets carry RELRO and a non-executable stack, and the Mach-O assets MH_PIE (via check-macos-floor)' \
 	  'check-asset-run [TARGET=...]  the published asset for this host, cross-built and started' \
-	  'check-binary [OPT=...]  the binary this tree builds, started (what check runs)' \
+	  'check-binary          the ReleaseSmall binary this tree builds, started (what check runs)' \
 	  'check-changelog [VERSION=...]  the changelog entry a tag would publish, its shape, and the 0.y policy on it' \
 	  'check-changelog-sections  the five Keep a Changelog headings, once each, in order' \
 	  'check-changelog-history  the 0.y bump policy over every released section, oldest first' \

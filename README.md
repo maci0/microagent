@@ -48,7 +48,7 @@ A fresh build on this machine (x86_64 Linux, Zig 0.17.1):
 ```console
 $ zig build -Doptimize=ReleaseSmall
 $ python3 bench/maxrss.py ./zig-out/bin/microagent --version    # peak resident kB
-632
+612
 $ hyperfine -N -w 5 -r 30 './zig-out/bin/microagent --version'
   Time (mean ± σ):     130.0 µs ±  64.5 µs    [User: 87.1 µs, System: 4.4 µs]
 ```

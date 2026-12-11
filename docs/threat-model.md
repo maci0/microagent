@@ -8,50 +8,50 @@ against this document. Flags, environment variables and the config file are docu
 Documentation checked: 2026-12-08 against `0.35.0`
 ([build.zig.zon](../build.zig.zon)), plus the unreleased fixes below. This pass
 re-verified the deltas since `0.33.0`: ACP sessions now also connect the
-config's and enabled presets' servers (`sessionServers`, `src/main.zig:14144`),
+config's and enabled presets' servers (`sessionServers`, `src/main.zig:14140`),
 provider identities are configurable (`Impersonate.headers`, `src/config.zig:73`),
-and `setup`/`--repl` prompts show only on a terminal (`answer`, `src/setup.zig:83`;
+and `setup`/`--repl` prompts show only on a terminal (`answer`, `src/setup.zig:102`;
 `replPrompt`, `src/main.zig:933`). Since that pass, an unreadable named config
-stops the run instead of falling back to the defaults (`namedConfigError`, `src/main.zig:3554`), ACP sessions and the reader queue are bounded
-(`max_acp_sessions`, `src/main.zig:3045`; `max_acp_queued_frames`, `src/main.zig:3071`),
+stops the run instead of falling back to the defaults (`namedConfigError`, `src/main.zig:3550`), ACP sessions and the reader queue are bounded
+(`max_acp_sessions`, `src/main.zig:3041`; `max_acp_queued_frames`, `src/main.zig:3067`),
 a `GITHUB_TOKEN` holding a control character is named and dropped rather than
 dropped in silence (`GithubBearer`, `src/update.zig:192`), and `--help`/`--version`
-are not answered over an earlier refused flag (`earlyAction`, `src/main.zig:2580`).
+are not answered over an earlier refused flag (`earlyAction`, `src/main.zig:2576`).
 This pass also re-verified the later unreleased fixes: a flattened ACP prompt
 over 32 MiB is refused, not truncated (`max_prompt_bytes`, `src/acp.zig:250`;
 enforced in `parsePrompt`, `src/acp.zig:252`); a redelivered ACP
 `session/new`/`session/prompt` frame replays its completed result within a
-bounded retention window instead of running again (`acpCompletedResult`, `src/main.zig:12289`; `max_acp_completed`, `src/main.zig:3060`,
-`max_acp_cached_result_bytes`, `src/main.zig:3065`; a duplicate prompt under
+bounded retention window instead of running again (`acpCompletedResult`, `src/main.zig:12285`; `max_acp_completed`, `src/main.zig:3056`,
+`max_acp_cached_result_bytes`, `src/main.zig:3061`; a duplicate prompt under
 the same JSON-RPC id replays the stored terminal response,
-`acpReplayFind`, `src/main.zig:12455`, within `max_acp_prompt_replays`, `src/main.zig:3081`); one MCP server may offer at most 128 tools
+`acpReplayFind`, `src/main.zig:12451`, within `max_acp_prompt_replays`, `src/main.zig:3077`); one MCP server may offer at most 128 tools
 (`max_tools_per_server`, `src/mcp.zig:103`); a provider sending no usage
 block is priced by bytes for the spend ceiling instead of counting zero
 (`billedTokens`, `src/chat.zig:217`); streamed model text to a terminal is
-escaped (`terminalSafeAnswer`, `src/chat.zig:1419`); text reads strip a
-leading BOM (`stripBom`, `src/chat.zig:1180`); and the ACP params and
+escaped (`terminalSafeAnswer`, `src/chat.zig:1414`); text reads strip a
+leading BOM (`stripBom`, `src/chat.zig:1179`); and the ACP params and
 model-list parsers are fuzzed (`fuzzParams`, `src/acp.zig:852`;
-`fuzzModelIds`, `src/main.zig:3372`).
+`fuzzModelIds`, `src/main.zig:3368`).
 Since `0.33.0`: `microagent upgrade` is an alias for `microagent update`
-(`isUpdateCommand`, `src/main.zig:2591`); a credential name split by shell
+(`isUpdateCommand`, `src/main.zig:2587`); a credential name split by shell
 quoting or an escape in a `bash` command (`.e''nv`, `.e\"nv`) is refused
-like the joined spelling (`credentialInCommand`, `src/tool.zig:1465`);
-MCP and ACP header values refuse control bytes (`validHeaderValue`, `src/mcp.zig:1870`); the MCP frame-depth guard and the ACP replay key are
-fuzzed (`fuzzFrameDepth`, `src/mcp.zig:3287`; `fuzzReplayKey`, `src/main.zig:12581`); and `make check-hardening` refuses a linked ELF
+like the joined spelling (`credentialInCommand`, `src/tool.zig:1491`);
+MCP and ACP header values refuse control bytes (`validHeaderValue`, `src/mcp.zig:1880`); the MCP frame-depth guard and the ACP replay key are
+fuzzed (`fuzzFrameDepth`, `src/mcp.zig:3297`; `fuzzReplayKey`, `src/main.zig:12577`); and `make check-hardening` refuses a linked ELF
 asset without full RELRO or with an executable stack. The `0.34.0`
 session-log fields (`turn`, `http_status`, `attempts`, `tool_calls`) were
 dropped by merge `4ddbfac` after `17c15df` added them and are restored in
-the unreleased fixes (`sessionRecord`, `src/session.zig:1166`).
+the unreleased fixes (`sessionRecord`, `src/session.zig:1197`).
 Since that pass, retry jitter and session elapsed times can be injected for a
 simulated run and fall back to OS randomness and the wall clock when none is
-handed in (`nextJitter`, `src/main.zig:5508`; `recordElapsedMs`, `src/main.zig:5524`); no flag or environment variable sets either pool, so a
+handed in (`nextJitter`, `src/main.zig:5504`; `recordElapsedMs`, `src/main.zig:5520`); no flag or environment variable sets either pool, so a
 production run keeps the spread and the clock it had. Since that pass, flag
 and environment values are trimmed of Unicode spaces as well as ASCII ones
 (`trimEnvValue`, `src/net.zig:83`), so a key, token, URL, model id or path
 copied out of a page cannot carry a no-break or ideographic space into a
 header where it rendered invisible and every request failed; `setup` keeps
 the config it replaces beside the save as `<path>.bak` at `0600`
-(`run`, `src/setup.zig:294`), and `update` syncs the directory entry of the
+(`run`, `src/setup.zig:313`), and `update` syncs the directory entry of the
 `<path>.prev` hard link it keeps (`keepPreviousBinary`, `src/update.zig:689`),
 so both rollback copies are durable as names, not only as bytes; and the
 `ReleaseSmall` Linux build exports a word-at-a-time `memmove` beside its
@@ -61,8 +61,8 @@ piped and drained through `chat.terminalSafe` (`drainStderr`, `src/mcp.zig:330`)
 instead of inherited raw onto the operator's terminal, closing former
 gap 15 (now the mitigations table; volume itself stays uncapped); doubled
 separators and `.` components spelling `/proc/<pid>/environ` or `cmdline`
-are refused like the plain spelling (`isProcfsCredential`, `src/tool.zig:2602`);
-and the signal boundary is stated as both signals (`onInterrupt`, `src/tool.zig:388`; `forwardInterruptsToToolGroup`, `src/tool.zig:420`,
+are refused like the plain spelling (`isProcfsCredential`, `src/tool.zig:2626`);
+and the signal boundary is stated as both signals (`onInterrupt`, `src/tool.zig:401`; `forwardInterruptsToToolGroup`, `src/tool.zig:446`,
 installing SIGINT and SIGTERM, signalling every live child group and
 exiting 130 without deferred MCP shutdown) beside the update redirect
 re-check on the final URI (`exchange`, `src/update.zig:596`).
@@ -90,25 +90,25 @@ No owner or review cadence is assigned in this repository.
 
 | # | Threat | Boundary | Exploitability | Impact | Control today |
 | --- | --- | --- | --- | --- | --- |
-| 1 | Repository content drives shell execution | repo → model → host | high: any content the model reads can carry an instruction | full compromise of the operator's account, files and keys | prompt wording (`system_prompt`, `src/conversation.zig:61`), a command filter that is empty unless the operator configures it (`deniedInCommand`, `src/tool.zig:1896`), and Landlock or Seatbelt write confinement when enabled and successfully applied (gap 1) |
-| 2 | The provider's reply drives shell execution | provider → host | medium: needs a hostile, coerced or MITM'd endpoint | same as 1 | redirect refused (`streamChat`, `src/main.zig:5686`), response caps, timeouts, `bash` timeout default and ceiling (`default_bash_timeout_ms`, `src/tool.zig:63`; `max_bash_timeout_ms`, `src/tool.zig:58`) |
-| 3 | The API key is sent to whatever host the environment names | agent → provider | medium: any `https` host is accepted | provider account takeover, bill abuse | plaintext `http` refused off loopback (`net.urlCarriesKey`, `src/net.zig:1253`, enforced at `src/main.zig:1600`) |
+| 1 | Repository content drives shell execution | repo → model → host | high: any content the model reads can carry an instruction | full compromise of the operator's account, files and keys | prompt wording (`system_prompt`, `src/conversation.zig:71`), a command filter that is empty unless the operator configures it (`deniedInCommand`, `src/tool.zig:1921`), and Landlock or Seatbelt write confinement when enabled and successfully applied (gap 1) |
+| 2 | The provider's reply drives shell execution | provider → host | medium: needs a hostile, coerced or MITM'd endpoint | same as 1 | redirect refused (`streamChat`, `src/main.zig:5682`), response caps, timeouts, `bash` timeout default and ceiling (`default_bash_timeout_ms`, `src/tool.zig:63`; `max_bash_timeout_ms`, `src/tool.zig:58`) |
+| 3 | The API key is sent to whatever host the environment names | agent → provider | medium: any `https` host is accepted | provider account takeover, bill abuse | plaintext `http` refused off loopback (`net.urlCarriesKey`, `src/net.zig:1347`, enforced at `src/main.zig:1600`) |
 | 4 | A named CA bundle replaces the trust store for every TLS connection of the run | environment/argv → agent, agent → provider and GitHub | medium: needs a write to the environment, or `--ca-bundle` on the command line | API-key theft and a substituted release asset with a matching checksum | replaces the system store when the bundle loads (`loadCaBundle`, `src/net.zig:280`); no policy on what a bundle may add (gap 3) |
-| 5 | Tools read and write outside the working tree | model → filesystem | high: `read`/`write`/`edit`/`multi_edit` take any path | overwrite `~/.ssh/authorized_keys`, a shell rc file, any file the operator can write | credential paths refused by name (`isCredentialPath`, `src/tool.zig:2532`); configurable sandbox (`[sandbox]` in config) enforces path checks and Landlock rules or a Seatbelt profile to confine writes to writable roots (gap 5) |
-| 6 | Tool output carries credentials to the model and on to the provider | host → model → provider | low: needs a credential under a name the rules do not know, or one reached through shell indirection | secret exfiltration through a routine run | eight of the nine tools refuse or exclude a known credential name: the seven that take a path (`read`, `write`, `edit`, `multi_edit`, `search`, `ast` and `git`) plus `bash`, which checks its command words; `todo` takes neither (`credential_globs`, `src/tool.zig:2226`; `credentialInCommand`, `src/tool.zig:1465`; `gitPathspecs`, `src/tool.zig:1197`; `runTool`, `src/tool.zig:1238`); the run's own keys are absent from a tool's environment (`scrubSecrets`, `src/main.zig:2835`) |
+| 5 | Tools read and write outside the working tree | model → filesystem | high: `read`/`write`/`edit`/`multi_edit` take any path | overwrite `~/.ssh/authorized_keys`, a shell rc file, any file the operator can write | credential paths refused by name (`isCredentialPath`, `src/tool.zig:2556`); configurable sandbox (`[sandbox]` in config) enforces path checks and Landlock rules or a Seatbelt profile to confine writes to writable roots (gap 5) |
+| 6 | Tool output carries credentials to the model and on to the provider | host → model → provider | low: needs a credential under a name the rules do not know, or one reached through shell indirection | secret exfiltration through a routine run | eight of the nine tools refuse or exclude a known credential name: the seven that take a path (`read`, `write`, `edit`, `multi_edit`, `search`, `ast` and `git`) plus `bash`, which checks its command words; `todo` takes neither (`credential_globs`, `src/tool.zig:2250`; `credentialInCommand`, `src/tool.zig:1491`; `gitPathspecs`, `src/tool.zig:1223`; `runTool`, `src/tool.zig:1264`); the run's own keys are absent from a tool's environment (`scrubSecrets`, `src/main.zig:2831`) |
 | 7 | A compromised release replaces the binary | GitHub → host | low: needs the release account or its token | persistent, silent code execution on every later run | sha256 sidecar, host allowlist (`checksumMatches`, `src/update.zig:228`; `hostTrusted`, `src/update.zig:126`) |
 | 8 | The API key is visible in the process table | operator → host | low: needs a local reader | key theft by any other process or user on the box | none |
 | 9 | A hostile or malformed provider response exhausts memory or CPU | provider → agent | medium | run killed, machine memory spent | per-response cap (`max_response_bytes`, `src/stream.zig:20`), frame cap (`max_frame_bytes`, `src/main.zig:214`), error-body cap (`max_error_body_bytes`, `src/main.zig:229`), timeouts, process-group kill |
-| 10 | A hostile repository writes escape sequences to the operator's terminal | repo → terminal | high: any file the model echoes | terminal spoofing, clipboard tricks | control bytes escaped in the gutter (`toolCallLine`, `src/tool.zig:1326`, through `chat.safeText`, `src/chat.zig:1259`) and scrubbed in error text (`terminalSafe`, `src/chat.zig:1561`); streamed model text to a terminal is escaped the same way (`terminalSafeAnswer`, `src/chat.zig:1419`, in `writeOutPrefix`, `src/main.zig:6299`), piped stdout keeps the bytes verbatim, and an escaping-allocation failure falls back to the raw bytes (`flushAnswer`, `src/main.zig:6193`, and `writeOutPrefix`, `src/main.zig:6299`); a stdio MCP server's stderr is piped and drained through the same escaping (`drainStderr`, `src/mcp.zig:330`) |
-| 11 | A hostile model result spends the operator's money | model → provider | medium: a runaway or looping run | unbounded bill on the provider account | per-request `max_tokens` (`buildBody`, `src/main.zig:5386`), turn and wall-clock ceilings, and an opt-in run-wide spend ceiling (`--max-spend-tokens`, `spendCeilingReached`, `src/main.zig:4119`); nothing bounds the spend of a run that set none (gap 8) |
-| 12 | An `[[mcp]]` table chooses a program the run executes | operator config → host | medium: needs a write to the config file, the environment or `--config` | arbitrary code execution as the operator; every tool result the server returns reaches the model | in ordinary CLI runs, servers are read only from the config file (`--config`, `MICROAGENT_CONFIG` or `$HOME/.microagent/config.toml`), never from the working tree (`config.parse`, `src/config.zig:533`; `connect`, `src/mcp.zig:1958`), so a repository under review cannot add one through automatic discovery; ACP clients can supply servers (boundary 14); the server's inherited environment is scrubbed of the provider key (`scrubSecrets`, `src/main.zig:2835`); it is trusted exactly as far as a `bash` command the operator wrote, and no further |
-| 13 | A remote MCP server, or an enabled preset, returns text the model reads and receives what the model sends it | remote server → model, agent → remote server | medium: needs a hostile or compromised endpoint, or an operator who switched one on; a public endpoint working as intended is the ordinary case | prompt injection through a result (as row 1, by a path that is not the repository), the model's queries and the key seen by a third party | a result is untrusted text like any tool output: the system prompt says so, it is capped at `max_tool_output` (`resultText`, `src/mcp.zig:1208`); presets are off until the config enables one (`toolKey`, `src/config.zig:1221`); `https`, or `http` on loopback, with no userinfo (`validUrl`, `src/mcp.zig:1816`); no redirect, a 4 MB response ceiling and a per-request timeout that cancels the whole exchange (`exchange`, `src/mcp.zig:673`; `readAnswer`, `src/mcp.zig:779`; `post`, `src/mcp.zig:604`); the key is named in the file by variable, read before the scrub and removed from every child's environment (`withKeys`, `src/mcp.zig:1883`; `scrubSecrets`, `src/main.zig:2835`), while an ACP client sends it inline in the server's headers (boundary 9); the sandbox does not confine this traffic (gap 13) |
-| 14 | A skill body is prompt text the model is told to follow | operator config → model | low: needs a write to a skills directory, the config file, or `MICROAGENT_SKILLS` | the run follows instructions the operator did not write, and the conversation is re-sent to the provider | skills are read only from the roots the config file or the variable names, else `$HOME/.microagent/skills`, never from the working tree (`roots`, `src/skill.zig:200`; `discover`, `src/skill.zig:274`), so a repository under review cannot install one; the listing escapes control bytes (`Skills.prompt`, `src/skill.zig:105`); a body reaches the conversation only when the model calls the tool, as a tool result under the same cap as any other |
-| 15 | `--repl` resets the money ceiling on every prompt, and one process serves them all | stdin → agent, model → provider | low: needs an operator who left the REPL open on a session nobody is watching | the spend ceiling the operator set bounds one prompt rather than the session, so a long session bills what a short one would have stopped | ceilings are read into `Options`, which `run` takes by value, so turn, time and spend all start again at each prompt (`run`, `src/main.zig:4199`); a REPL prompt over 32 MiB ends the run rather than being truncated (`max_prompt_bytes`, `src/main.zig:911`); a prompt past a ceiling ends the session with that run's own exit status (gap 14) |
+| 10 | A hostile repository writes escape sequences to the operator's terminal | repo → terminal | high: any file the model echoes | terminal spoofing, clipboard tricks | control bytes escaped in the gutter (`toolCallLine`, `src/tool.zig:1352`, through `chat.safeText`, `src/chat.zig:1258`) and scrubbed in error text (`terminalSafe`, `src/chat.zig:1556`); streamed model text to a terminal is escaped the same way (`terminalSafeAnswer`, `src/chat.zig:1414`, in `writeOutPrefix`, `src/main.zig:6295`), piped stdout keeps the bytes verbatim, and an escaping-allocation failure falls back to the raw bytes (`flushAnswer`, `src/main.zig:6189`, and `writeOutPrefix`, `src/main.zig:6295`); a stdio MCP server's stderr is piped and drained through the same escaping (`drainStderr`, `src/mcp.zig:330`) |
+| 11 | A hostile model result spends the operator's money | model → provider | medium: a runaway or looping run | unbounded bill on the provider account | per-request `max_tokens` (`buildBody`, `src/main.zig:5382`), turn and wall-clock ceilings, and an opt-in run-wide spend ceiling (`--max-spend-tokens`, `spendCeilingReached`, `src/main.zig:4115`); nothing bounds the spend of a run that set none (gap 8) |
+| 12 | An `[[mcp]]` table chooses a program the run executes | operator config → host | medium: needs a write to the config file, the environment or `--config` | arbitrary code execution as the operator; every tool result the server returns reaches the model | in ordinary CLI runs, servers are read only from the config file (`--config`, `MICROAGENT_CONFIG` or `$HOME/.microagent/config.toml`), never from the working tree (`config.parse`, `src/config.zig:553`; `connect`, `src/mcp.zig:1968`), so a repository under review cannot add one through automatic discovery; ACP clients can supply servers (boundary 14); the server's inherited environment is scrubbed of the provider key (`scrubSecrets`, `src/main.zig:2831`); it is trusted exactly as far as a `bash` command the operator wrote, and no further |
+| 13 | A remote MCP server, or an enabled preset, returns text the model reads and receives what the model sends it | remote server → model, agent → remote server | medium: needs a hostile or compromised endpoint, or an operator who switched one on; a public endpoint working as intended is the ordinary case | prompt injection through a result (as row 1, by a path that is not the repository), the model's queries and the key seen by a third party | a result is untrusted text like any tool output: the system prompt says so, it is capped at `max_tool_output` (`resultText`, `src/mcp.zig:1215`); presets are off until the config enables one (`toolKey`, `src/config.zig:1249`); `https`, or `http` on loopback, with no userinfo (`validUrl`, `src/mcp.zig:1826`); no redirect, a 4 MB response ceiling and a per-request timeout that cancels the whole exchange (`exchange`, `src/mcp.zig:673`; `readAnswer`, `src/mcp.zig:782`; `post`, `src/mcp.zig:604`); the key is named in the file by variable, read before the scrub and removed from every child's environment (`withKeys`, `src/mcp.zig:1893`; `scrubSecrets`, `src/main.zig:2831`), while an ACP client sends it inline in the server's headers (boundary 9); the sandbox does not confine this traffic (gap 13) |
+| 14 | A skill body is prompt text the model is told to follow | operator config → model | low: needs a write to a skills directory, the config file, or `MICROAGENT_SKILLS` | the run follows instructions the operator did not write, and the conversation is re-sent to the provider | skills are read only from the roots the config file or the variable names, else `$HOME/.microagent/skills`, never from the working tree (`roots`, `src/skill.zig:237`; `discover`, `src/skill.zig:311`), so a repository under review cannot install one; the listing escapes control bytes (`Skills.prompt`, `src/skill.zig:116`); a body reaches the conversation only when the model calls the tool, as a tool result under the same cap as any other |
+| 15 | `--repl` resets the money ceiling on every prompt, and one process serves them all | stdin → agent, model → provider | low: needs an operator who left the REPL open on a session nobody is watching | the spend ceiling the operator set bounds one prompt rather than the session, so a long session bills what a short one would have stopped | ceilings are read into `Options`, which `run` takes by value, so turn, time and spend all start again at each prompt (`run`, `src/main.zig:4195`); a REPL prompt over 32 MiB ends the run rather than being truncated (`max_prompt_bytes`, `src/main.zig:911`); a prompt past a ceiling ends the session with that run's own exit status (gap 14) |
 | 16 | A Harbor task container holds the provider key | task container → host credentials | medium: needs a task image written by a third party, which is the ordinary case for a benchmark run | the provider key read out of the container environment, a bill on the operator's account | the endpoint is checked on the host before a container starts (`base_url`, [microagent_agent.py:276](../integrations/harbor/microagent_agent.py)); nothing else about the task is, because executing a third-party task is what the adapter is for (boundary 13, and the abuse case "a poisoned task container") |
-| 17 | `setup` writes the config the next run trusts | stdin → config file | low: needs the operator piping a hostile line to the wizard, or a key answer read out of a shell history or a screen recording | a `base_url` pointed at a machine in the middle, which row 3 then makes the key theft; the key itself already on disk, as row 8 says | the answer is refused if it carries a control byte or is not UTF-8 (`answer`, `src/setup.zig:83`); a url answer is held to `https`-or-loopback and an `api_key_env` to a name a spawn can carry (`validUrl`, `src/mcp.zig:1816`; `validEnvName`, `src/mcp.zig:1834`); the wizard writes changed content atomically at `0600` after a final unchanged-file check (`run`, `src/setup.zig:294`); it writes no `[[mcp]]` table and no `deny_commands` entry, so its questions do not directly configure a child program (`setValue`, `src/config.zig:155`) |
-| 18 | A stuck model re-sends the whole conversation for an answer it already has | model → provider | medium: needs a provider or a model that loops, which takes no hostile input at all | a bill at the default thousand-turn ceiling, re-sending every earlier turn's tool output each time | three consecutive repeat rounds of built-in non-writing calls end the run with exit 3 (`stuck_repeat_turns`, `src/main.zig:4502`; `repeatedTurn`, `src/main.zig:4643`; the rule is in the mitigations table); the turn and response ceilings still stand behind it (gap 8) |
-| 19 | The provider keeps a cached copy of the conversation, by default, for an hour | agent → provider | none needed: it is the default for every model whose name starts with `claude` | the file contents and tool output the model read stay at a third party for at least the TTL after the request returns, and a cache write is billed above an uncached turn | the markers carry the TTL `prompt_cache` names, `1h` unless the file says otherwise (`CacheTtl`, `src/config.zig:64`), are sent to a Claude-named model only (`cacheTtl`, `src/main.zig:5117`; `namesCacheControlModel`, `src/main.zig:5124`), and `prompt_cache = "off"` sends neither marker; a provider that refuses one has it shed before the request is called wrong (`shedOptional`, `src/main.zig:5301`) |
+| 17 | `setup` writes the config the next run trusts | stdin → config file | low: needs the operator piping a hostile line to the wizard, or a key answer read out of a shell history or a screen recording | a `base_url` pointed at a machine in the middle, which row 3 then makes the key theft; the key itself already on disk, as row 8 says | the answer is refused if it carries a control byte or is not UTF-8 (`answer`, `src/setup.zig:102`); a url answer is held to `https`-or-loopback and an `api_key_env` to a name a spawn can carry (`validUrl`, `src/mcp.zig:1826`; `validEnvName`, `src/mcp.zig:1844`); the wizard writes changed content atomically at `0600` after a final unchanged-file check (`run`, `src/setup.zig:313`); it writes no `[[mcp]]` table and no `deny_commands` entry, so its questions do not directly configure a child program (`setValue`, `src/config.zig:155`) |
+| 18 | A stuck model re-sends the whole conversation for an answer it already has | model → provider | medium: needs a provider or a model that loops, which takes no hostile input at all | a bill at the default thousand-turn ceiling, re-sending every earlier turn's tool output each time | three consecutive repeat rounds of built-in non-writing calls end the run with exit 3 (`stuck_repeat_turns`, `src/main.zig:4498`; `repeatedTurn`, `src/main.zig:4639`; the rule is in the mitigations table); the turn and response ceilings still stand behind it (gap 8) |
+| 19 | The provider keeps a cached copy of the conversation, by default, for an hour | agent → provider | none needed: it is the default for every model whose name starts with `claude` | the file contents and tool output the model read stay at a third party for at least the TTL after the request returns, and a cache write is billed above an uncached turn | the markers carry the TTL `prompt_cache` names, `1h` unless the file says otherwise (`CacheTtl`, `src/config.zig:64`), are sent to a Claude-named model only (`cacheTtl`, `src/main.zig:5113`; `namesCacheControlModel`, `src/main.zig:5120`), and `prompt_cache = "off"` sends neither marker; a provider that refuses one has it shed before the request is called wrong (`shedOptional`, `src/main.zig:5297`) |
 
 `microagent` is a local CLI with no network listener or database. It stores
 configuration and session logs locally and exposes the operator's machine to
@@ -122,49 +122,49 @@ the API key from the environment, command line or config file;
 
 | Entry point | What arrives | Handled at |
 | --- | --- | --- |
-| Command line, agent mode | prompt, flags, API key in `argv` | `parseArgs`, `src/main.zig:2420`; `main`, `src/main.zig:572`; `valued_flags`, `src/main.zig:2313` holds every valued flag the run accepts: `-p/--print`, `--prompt-file`, `-m/--model`, `-b/--base-url`, `-k/--api-key`, `--ca-bundle`, `--config`, `--reasoning-effort`, `--temperature`, `--budget`, `--max-spend-tokens`, `--max-turns`, `--max-tokens`, `--stall-timeout`. `--repl` takes no value and is set in `parseArgs`. `runMain`, `src/main.zig:608`, strips the global `-o`/`--output` (`stripOutput`, `src/clispec.zig:884`) before dispatching `acp`, `update`, `setup` and `schema` ahead of the agent flags. `--help` and `--version` are answered from a parse into a scratch `Options` (`earlyAction`, `src/main.zig:2580`), so a refusal before the request (`--nope --help`) is reported with exit 2 rather than answered over (`writeAction`, `src/main.zig:274`); a refusal to write that text to stdout is exit 1, not 0 (`writeText`, `src/main.zig:266`) |
-| `microagent acp`, stdin JSON-RPC | client-selected directories, prompts, models and MCP servers; access carries operator authority (boundary 14) | `runAcp`, `src/main.zig:13303`; `acpReadFrame`, `src/main.zig:14042`; `parseNewSession`, `src/acp.zig:202`; `parsePrompt`, `src/acp.zig:252` |
+| Command line, agent mode | prompt, flags, API key in `argv` | `parseArgs`, `src/main.zig:2416`; `main`, `src/main.zig:572`; `valued_flags`, `src/main.zig:2309` holds every valued flag the run accepts: `-p/--print`, `--prompt-file`, `-m/--model`, `-b/--base-url`, `-k/--api-key`, `--ca-bundle`, `--config`, `--reasoning-effort`, `--temperature`, `--budget`, `--max-spend-tokens`, `--max-turns`, `--max-tokens`, `--stall-timeout`. `--repl` takes no value and is set in `parseArgs`. `runMain`, `src/main.zig:608`, strips the global `-o`/`--output` (`stripOutput`, `src/clispec.zig:907`) before dispatching `acp`, `update`, `setup` and `schema` ahead of the agent flags. `--help` and `--version` are answered from a parse into a scratch `Options` (`earlyAction`, `src/main.zig:2576`), so a refusal before the request (`--nope --help`) is reported with exit 2 rather than answered over (`writeAction`, `src/main.zig:274`); a refusal to write that text to stdout is exit 1, not 0 (`writeText`, `src/main.zig:266`) |
+| `microagent acp`, stdin JSON-RPC | client-selected directories, prompts, models and MCP servers; access carries operator authority (boundary 14) | `runAcp`, `src/main.zig:13299`; `acpReadFrame`, `src/main.zig:14038`; `parseNewSession`, `src/acp.zig:202`; `parsePrompt`, `src/acp.zig:252` |
 | `--repl`, and standard input with it | a second untrusted prompt channel, read a line at a time and kept in one conversation across the whole process, where an `argv` prompt is one prompt in one process | `replPrompt`, `src/main.zig:933`, called from the run loop in `runMain`, `src/main.zig:608`; line cap `max_prompt_bytes`, `src/main.zig:911` |
 | `--ca-bundle <file>` | the PEM file whose certificates vouch for the provider and for GitHub | `net.caBundlePath`, `src/net.zig:380`; `loadCaBundle`, `src/net.zig:280`; applied via `caBundlePath`, `src/net.zig:380`, and `run`, `src/update.zig:917` |
-| `--config <file>`, `MICROAGENT_CONFIG`, `~/.microagent/config.toml` | the provider settings (`model`, `base_url`, `api_key`, the last a credential in the clear), the `headers` table added to every provider request and the `impersonate` preset that merges ahead of it, the ACP model list (`models`, `discover_models`), the `reasoning_effort` level and `system_prompt_extra` text, skill roots, `[[mcp]]` and `[tools.<name>]` tables, denied shell commands, and sandbox settings: what the prompt says, what the run starts or contacts, which tools it offers, what shell execution refuses, and filesystem confinement. A named path that cannot be read stops the run instead of falling back to the defaults, so a typo'd `--config` cannot silently run with the built-in provider, no sandbox and no denied commands (`configReadWorthReporting`, `src/main.zig:3823`; `namedConfigError`, `src/main.zig:3554`; enforced in `runMain`, `src/main.zig:608`, after `loadConfig`) | `configSource`, `src/main.zig:3924`; `loadConfig`, `src/main.zig:3508`; `config.parse`, `src/config.zig:533`; cap `max_config_bytes`, `src/main.zig:224` (64 KB) |
-| `[[mcp]]` tables in that config | programs the run starts over stdio (`command`, `args`, and an `env` map copied onto the scrubbed environment the child would otherwise inherit, whose values are the second place in this file a secret is written in the clear after `api_key`), remote servers it sends POSTs to (`url`), and the tools they offer | `connect`, `src/mcp.zig:1958`; `spawnOne`, `src/mcp.zig:2380`; `handshake`, `src/mcp.zig:2478`; parsed in `serverKey`, `src/config.zig:1143`; a config whose mode another account can read is named on stderr for either secret it holds, `holdsConfigSecret`, `src/main.zig:3622` |
-| An MCP server's own stderr | its diagnostics, piped and drained by a thread through the same terminal escaping as every other untrusted byte, uncapped in volume (a server that logs without bound fills the terminal, not memory) | `spawnOne`, `src/mcp.zig:2380`; `drainStderr`, `src/mcp.zig:330`, started in `spawnOne` and joined in `reap`, `src/mcp.zig:238` |
-| The default config path, on a first run that finds nothing there | the commented template is written to `$HOME/.microagent/config.toml`, so the program creates a file the operator did not name; it is created exclusively at `0600` under a `0700` directory, so a second run racing the first keeps the first file, and it is synced before the run says it was written | `writeDefaultConfig`, `src/main.zig:3841`; called from `loadConfig`, `src/main.zig:3508`. A path somebody named with `--config` is never created for them |
-| `[tools.<name>]` tables in that config | which built-in tools the model is offered, and which of the public remote servers `web_search`, `context7`, `grep_app` and `deepwiki` are enabled (all four are off by default), with their url, key variable name and timeout | `toolKey`, `src/config.zig:1221`; `toolConfigError`, `src/main.zig:1318`; `builtinToolsJson`, `src/main.zig:4923`; refusal in `dispatchCall`, `src/main.zig:6462` |
-| The provider's `GET <base_url>/models` answer, with `discover_models = true` | model limits and ids added to the ACP model selector | `discoverModels`, `src/main.zig:3469`; `fetchModels`, `src/main.zig:3441`; `parseModelIds`, `src/main.zig:3100`; bounds in the mitigations table |
-| Responses of a remote MCP server (JSON body or event stream) | text that becomes a tool result, and the session id echoed on later requests | `exchange`, `src/mcp.zig:673`; `readAnswer`, `src/mcp.zig:779`; `sseLine`, `src/mcp.zig:854` |
-| `skills` in that config, `MICROAGENT_SKILLS`, `~/.microagent/skills` | `SKILL.md` bodies the model may load, as prompt text | `roots`, `src/skill.zig:200`; `discover`, `src/skill.zig:274`; `call`, `src/skill.zig:689`; cap `max_skill_bytes`, `src/skill.zig:40` |
+| `--config <file>`, `MICROAGENT_CONFIG`, `~/.microagent/config.toml` | the provider settings (`model`, `base_url`, `api_key`, the last a credential in the clear), the `headers` table added to every provider request and the `impersonate` preset that merges ahead of it, the ACP model list (`models`, `discover_models`), the `reasoning_effort` level and `system_prompt_extra` text, skill roots, `[[mcp]]` and `[tools.<name>]` tables, denied shell commands, and sandbox settings: what the prompt says, what the run starts or contacts, which tools it offers, what shell execution refuses, and filesystem confinement. A named path that cannot be read stops the run instead of falling back to the defaults, so a typo'd `--config` cannot silently run with the built-in provider, no sandbox and no denied commands (`configReadWorthReporting`, `src/main.zig:3819`; `namedConfigError`, `src/main.zig:3550`; enforced in `runMain`, `src/main.zig:608`, after `loadConfig`) | `configSource`, `src/main.zig:3920`; `loadConfig`, `src/main.zig:3504`; `config.parse`, `src/config.zig:553`; cap `max_config_bytes`, `src/main.zig:224` (64 KB) |
+| `[[mcp]]` tables in that config | programs the run starts over stdio (`command`, `args`, and an `env` map copied onto the scrubbed environment the child would otherwise inherit, whose values are the second place in this file a secret is written in the clear after `api_key`), remote servers it sends POSTs to (`url`), and the tools they offer | `connect`, `src/mcp.zig:1968`; `spawnOne`, `src/mcp.zig:2390`; `handshake`, `src/mcp.zig:2488`; parsed in `serverKey`, `src/config.zig:1171`; a config whose mode another account can read is named on stderr for either secret it holds, `holdsConfigSecret`, `src/main.zig:3618` |
+| An MCP server's own stderr | its diagnostics, piped and drained by a thread through the same terminal escaping as every other untrusted byte, uncapped in volume (a server that logs without bound fills the terminal, not memory) | `spawnOne`, `src/mcp.zig:2390`; `drainStderr`, `src/mcp.zig:330`, started in `spawnOne` and joined in `reap`, `src/mcp.zig:238` |
+| The default config path, on a first run that finds nothing there | the commented template is written to `$HOME/.microagent/config.toml`, so the program creates a file the operator did not name; it is created exclusively at `0600` under a `0700` directory, so a second run racing the first keeps the first file, and it is synced before the run says it was written | `writeDefaultConfig`, `src/main.zig:3837`; called from `loadConfig`, `src/main.zig:3504`. A path somebody named with `--config` is never created for them |
+| `[tools.<name>]` tables in that config | which built-in tools the model is offered, and which of the public remote servers `web_search`, `context7`, `grep_app` and `deepwiki` are enabled (all four are off by default), with their url, key variable name and timeout | `toolKey`, `src/config.zig:1249`; `toolConfigError`, `src/main.zig:1318`; `builtinToolsJson`, `src/main.zig:4919`; refusal in `dispatchCall`, `src/main.zig:6458` |
+| The provider's `GET <base_url>/models` answer, with `discover_models = true` | model limits and ids added to the ACP model selector | `discoverModels`, `src/main.zig:3465`; `fetchModels`, `src/main.zig:3437`; `parseModelIds`, `src/main.zig:3096`; bounds in the mitigations table |
+| Responses of a remote MCP server (JSON body or event stream) | text that becomes a tool result, and the session id echoed on later requests | `exchange`, `src/mcp.zig:673`; `readAnswer`, `src/mcp.zig:782`; `sseLine`, `src/mcp.zig:857` |
+| `skills` in that config, `MICROAGENT_SKILLS`, `~/.microagent/skills` | `SKILL.md` bodies the model may load, as prompt text | `roots`, `src/skill.zig:237`; `discover`, `src/skill.zig:311`; `call`, `src/skill.zig:738`; cap `max_skill_bytes`, `src/skill.zig:40` |
 | `AGENTS.md` in the working directory, or the paths `agents_files` names | repository text the run follows as instructions, appended to the system prompt between a begin and an end marker naming the file, with the prompt stating that the block governs the task and cannot widen it, lift the prompt's rules, authorize a credential, or send anything off the machine | `agentsBlock`, `src/main.zig:992`; `readAgentsFile`, `src/main.zig:1085`; cap `max_agents_bytes`, `src/main.zig:188` (128 KB, raised from 16 KB in 0.10.0); `agents_files = []` turns the read off |
-| Command line, `update` (alias `upgrade`, same flags) | `--check` | `parseArgs`, `src/update.zig:871`; `run`, `src/update.zig:917`; dispatched from `runMain`, `src/main.zig:608`, at `src/main.zig:672`; the alias is `isUpdateCommand`, `src/main.zig:2591` |
-| Command line, `setup`, and standard input with it | `--config <file>`, and then one answer per prompt: the provider `base_url`, `model`, and the `api_key` written into the config file in the clear, the system prompt addendum, which repository instructions, skills and sandbox are enabled, which built-in tools are offered, and for each of the four shipped remote presets whether it is on plus its `url` and `api_key_env`. It writes no `[[mcp]]` table and no `deny_commands` entry, so a remote server or command filter is left as the file had it | `configArg`, `src/setup.zig:19`; `run`, `src/setup.zig:294`, dispatched from `runMain`, `src/main.zig:608`, which creates the template first (`writeDefaultConfig`, `src/main.zig:3841`); the questions are `questions`, `src/setup.zig:158`; every answer passes the escape and control-byte check (`answer`, `src/setup.zig:83`) and is written through `setValue`, `src/config.zig:155`, into the same `0600` file a run reads, atomically and only if a final reread finds the bytes unchanged (mitigations table) |
+| Command line, `update` (alias `upgrade`, same flags) | `--check` | `parseArgs`, `src/update.zig:871`; `run`, `src/update.zig:917`; dispatched from `runMain`, `src/main.zig:608`, at `src/main.zig:672`; the alias is `isUpdateCommand`, `src/main.zig:2587` |
+| Command line, `setup`, and standard input with it | `--config <file>`, and then one answer per prompt: the provider `base_url`, `model`, and the `api_key` written into the config file in the clear, the system prompt addendum, which repository instructions, skills and sandbox are enabled, which built-in tools are offered, and for each of the four shipped remote presets whether it is on plus its `url` and `api_key_env`. It writes no `[[mcp]]` table and no `deny_commands` entry, so a remote server or command filter is left as the file had it | `configArg`, `src/setup.zig:38`; `run`, `src/setup.zig:313`, dispatched from `runMain`, `src/main.zig:608`, which creates the template first (`writeDefaultConfig`, `src/main.zig:3837`); the questions are `questions`, `src/setup.zig:177`; every answer passes the escape and control-byte check (`answer`, `src/setup.zig:102`) and is written through `setValue`, `src/config.zig:155`, into the same `0600` file a run reads, atomically and only if a final reread finds the bytes unchanged (mitigations table) |
 | `MICROAGENT_MODEL`, `MICROAGENT_BASE_URL`, `MICROAGENT_REASONING_EFFORT` | endpoint, model, response style | `envValue`, `src/main.zig:1932`; read in `runMain`, `src/main.zig:608`, through `envValue`, `src/main.zig:1932`; a run left with no endpoint is refused there too, `runMain`, `src/main.zig:608` |
-| `MICROAGENT_MAX_TURNS`, `MICROAGENT_MAX_TOKENS` | loop and response ceilings | `max_turns_default`, `src/main.zig:146` (1000 turns); `default_max_tokens`, `src/main.zig:161`; both through `ceiling`, `src/main.zig:2043` |
-| `--temperature <n>`, `MICROAGENT_TEMPERATURE` | the sampling the provider draws from, 0 to 2, sent in the request body when one is set | `temperature`, `src/main.zig:1982`; `temperatureFromEnv`, `src/main.zig:2023`; range `min_temperature`, `src/main.zig:177`; written by `bodyPrefix`, `src/main.zig:4966` |
-| `MICROAGENT_API_KEY` | provider credential | `key_var`, `src/main.zig:2696`; resolved in `resolveKey`, `src/main.zig:2688` |
-| `api_key` in the config file | provider credential, in the clear on disk | read by `config.parse`, `src/config.zig:533`; resolved in `resolveKey`, `src/main.zig:2688`; no key file is read |
+| `MICROAGENT_MAX_TURNS`, `MICROAGENT_MAX_TOKENS` | loop and response ceilings | `max_turns_default`, `src/main.zig:146` (1000 turns); `default_max_tokens`, `src/main.zig:161`; both through `ceiling`, `src/main.zig:2042` |
+| `--temperature <n>`, `MICROAGENT_TEMPERATURE` | the sampling the provider draws from, 0 to 2, sent in the request body when one is set | `temperature`, `src/main.zig:1982`; `temperatureFromEnv`, `src/main.zig:2023`; range `min_temperature`, `src/main.zig:177`; written by `bodyPrefix`, `src/main.zig:4962` |
+| `MICROAGENT_API_KEY` | provider credential | `key_var`, `src/main.zig:2692`; resolved in `resolveKey`, `src/main.zig:2684` |
+| `api_key` in the config file | provider credential, in the clear on disk | read by `config.parse`, `src/config.zig:553`; resolved in `resolveKey`, `src/main.zig:2684`; no key file is read |
 | `MICROAGENT_CA_BUNDLE`, `SSL_CERT_FILE` | trust anchors for the provider host and for GitHub | `caBundlePath`, `src/net.zig:380`, read in `runMain` at `src/main.zig:1679`; loaded via `loadCaBundle`, `src/net.zig:280`, and `run`, `src/update.zig:917` |
-| `MICROAGENT_BUDGET_SECONDS`, `--budget` | wall-clock ceiling on the run, suspended time included | `optionalCeiling`, `src/main.zig:2254`; carried by `Budget`, `src/main.zig:3985` |
-| `MICROAGENT_MAX_SPEND_TOKENS`, `--max-spend-tokens <n>` | run-wide token ceiling, counted before each turn | `optionalCeiling`, `src/main.zig:2254`; read in `runMain` by `optionalCeilingFromEnv`, `src/main.zig:2131`; checked by `spendCeilingReached`, `src/main.zig:4119`, in `run`, `src/main.zig:4199` |
-| `MICROAGENT_STALL_TIMEOUT`, `--stall-timeout <s>` | connection setup and request write/read deadline, 120 s by default | `default_stall_timeout_s`, `src/main.zig:164`; `openChatRequest`, `src/main.zig:5753`; `withStallTimeout`, `src/main.zig:5446` |
+| `MICROAGENT_BUDGET_SECONDS`, `--budget` | wall-clock ceiling on the run, suspended time included | `optionalCeiling`, `src/main.zig:2250`; carried by `Budget`, `src/main.zig:3981` |
+| `MICROAGENT_MAX_SPEND_TOKENS`, `--max-spend-tokens <n>` | run-wide token ceiling, counted before each turn | `optionalCeiling`, `src/main.zig:2250`; read in `runMain` by `optionalCeilingFromEnv`, `src/main.zig:2129`; checked by `spendCeilingReached`, `src/main.zig:4115`, in `run`, `src/main.zig:4195` |
+| `MICROAGENT_STALL_TIMEOUT`, `--stall-timeout <s>` | connection setup and request write/read deadline, 120 s by default | `default_stall_timeout_s`, `src/main.zig:164`; `openChatRequest`, `src/main.zig:5749`; `withStallTimeout`, `src/main.zig:5442` |
 | `MICROAGENT_SESSION_DIR` | where the JSONL run log is written | `sessionDir`, `src/session.zig:27`; read by `optionsFromEnv`, `src/main.zig:1672` |
-| `HOME` | the root of every default path: the config file, the session store, the skill roots, and the `~` a config value or `MICROAGENT_SKILLS` expands; it is trimmed, and an empty one is no home rather than a path off the root | `homeDir`, `src/net.zig:582`; `expandHome`, `src/net.zig:604`; held to one list in `env_vars`, `src/main.zig:2751` |
+| `HOME` | the root of every default path: the config file, the session store, the skill roots, and the `~` a config value or `MICROAGENT_SKILLS` expands; it is trimmed, and an empty one is no home rather than a path off the root | `homeDir`, `src/net.zig:582`; `expandHome`, `src/net.zig:604`; held to one list in `env_vars`, `src/main.zig:2747` |
 | `TMPDIR` | a directory a sandboxed run may write to, added to the writable roots when the value is absolute and no other root covers it | `resolveWritableRoots`, `src/sandbox.zig:61`; read at `src/sandbox.zig:116`; a value that is not absolute adds no root |
-| `MDEBUG` | protocol notes and the resolved configuration on stderr, never a key | `debugEnabled`, `src/main.zig:1940`; `traceConfig`, `src/main.zig:3749` |
-| `NO_COLOR`, `TERM` | whether the gutter draws a tool's name in bold; `NO_COLOR` is read for presence and trimmed, so `NO_COLOR=false` still turns colour off, and `TERM=dumb` does | `colorEnabled`, `src/net.zig:400`; consulted once per gutter line by `noteToolCall`, `src/tool.zig:1310`; both held in `env_vars`, `src/main.zig:2751` |
+| `MDEBUG` | protocol notes and the resolved configuration on stderr, never a key | `debugEnabled`, `src/main.zig:1940`; `traceConfig`, `src/main.zig:3745` |
+| `NO_COLOR`, `TERM` | whether the gutter draws a tool's name in bold; `NO_COLOR` is read for presence and trimmed, so `NO_COLOR=false` still turns colour off, and `TERM=dumb` does | `colorEnabled`, `src/net.zig:400`; consulted once per gutter line by `noteToolCall`, `src/tool.zig:1336`; both held in `env_vars`, `src/main.zig:2747` |
 | `GITHUB_TOKEN` | credential, presented only to `api.github.com`, and never to a tool subprocess | `githubBearer`, `src/update.zig:210`; narrowed by `bearerFor`, `src/update.zig:221`; applied per request at `exchange`, `src/update.zig:596` |
-| `OTEL_*`, `TRACEPARENT`, `TRACESTATE` | the OTLP collector the run exports spans and metrics to, the headers it is sent, and the parent span; an unusable value or an unread `OTEL_EXPORTER_OTLP_*` exits 2 | `fromEnv`, `src/otel.zig:78`; `telemetryConfig`, `src/main.zig:2846` |
+| `OTEL_*`, `TRACEPARENT`, `TRACESTATE` | the OTLP collector the run exports spans and metrics to, the headers it is sent, and the parent span; an unusable value or an unread `OTEL_EXPORTER_OTLP_*` exits 2 | `fromEnv`, `src/otel.zig:78`; `telemetryConfig`, `src/main.zig:2842` |
 | GitHub release JSON | tag, page URL, asset names, download URLs | `parseRelease`, `src/update.zig:245` |
 | Downloaded asset and `.sha256` sidecar | bytes that become the running executable | `fetch`, `src/update.zig:487`; gated by `installIfVerified`, `src/update.zig:822` |
-| Streamed provider response (SSE) | model text and tool calls | `streamChat`, `src/main.zig:5686`; `applyFrame`, `src/stream.zig:660` |
-| Tool call arguments | what the model wants done | `runTool`, `src/tool.zig:1238` |
-| A `todo` call's items | the model's own scratch list, echoed back into the conversation; the ninth tool is the only one that touches neither the filesystem nor a subprocess | `toolTodo`, `src/tool.zig:3509`; bounds `max_todo_items`, `src/tool.zig:3501` and `max_todo_text_bytes`, `src/tool.zig:3502`; the text is escaped by `chat.safeText`, `src/chat.zig:1259` |
-| Files in the working tree | the model's evidence, and its instructions | `toolRead`, `src/tool.zig:2700`; the instructions block assembled by `agentsBlock`, `src/main.zig:992` between `agents_fence_open`, `src/main.zig:195` and `agents_fence_close` |
+| Streamed provider response (SSE) | model text and tool calls | `streamChat`, `src/main.zig:5682`; `applyFrame`, `src/stream.zig:714` |
+| Tool call arguments | what the model wants done | `runTool`, `src/tool.zig:1264` |
+| A `todo` call's items | the model's own scratch list, echoed back into the conversation; the ninth tool is the only one that touches neither the filesystem nor a subprocess | `toolTodo`, `src/tool.zig:3533`; bounds `max_todo_items`, `src/tool.zig:3525` and `max_todo_text_bytes`, `src/tool.zig:3526`; the text is escaped by `chat.safeText`, `src/chat.zig:1258` |
+| Files in the working tree | the model's evidence, and its instructions | `toolRead`, `src/tool.zig:2724`; the instructions block assembled by `agentsBlock`, `src/main.zig:992` between `agents_fence_open`, `src/main.zig:195` and `agents_fence_close` |
 
 There is no network listener, webhook or scheduled job. ACP uses JSON-RPC over stdin/stdout. microagent
 itself talks to the provider's base URL, GitHub and remote MCP endpoints. In ordinary
 CLI runs the config names the MCP endpoints; an ACP session connects the config's
 `[[mcp]]` and enabled preset servers plus the client's, with a client server
-replacing a config server of the same name (`sessionServers`, `src/main.zig:14144`).
+replacing a config server of the same name (`sessionServers`, `src/main.zig:14140`).
 All four presets (web_search, context7, grep_app, deepwiki) are
 off by default. `enabled = true` under `[tools.<name>]` offers that preset's tools and a call
 sends its arguments to the configured endpoint. Disabled presets receive no requests.
@@ -177,9 +177,9 @@ Standard input serves three roles: setup answers, REPL prompts and ACP JSON-RPC.
 `setup` validates answers and hides the key at a terminal (boundary 12); this does
 not protect input from a wrapper or a process already controlling that terminal.
 Questions and prompts are shown only when stdin is a terminal
-(`interactive`, `src/setup.zig:302`; `interactive`, `src/main.zig:934`): a piped
+(`interactive`, `src/setup.zig:321`; `interactive`, `src/main.zig:934`): a piped
 `setup` stdin still supplies answers and a piped REPL still reads prompts,
-but neither prints its prompts, help, or current values (`answer`, `src/setup.zig:83`).
+but neither prints its prompts, help, or current values (`answer`, `src/setup.zig:102`).
 REPL lines append to the existing conversation and are limited to 32 MiB; an
 oversized line ends the run rather than sending a partial prompt
 (`max_prompt_bytes`, `src/main.zig:911`). ACP JSON-RPC carries more than
@@ -188,7 +188,7 @@ prompt text (boundary 14).
 ### Surface added by deployment
 
 - The binary resolves `rg`, `ast-grep` and `git` through `PATH`, and runs `/bin/sh`
-  (`toolSearch`, `src/tool.zig:3541`; `toolAst`, `src/tool.zig:3579`; `toolGit`, `src/tool.zig:857`; `toolBash`, `src/tool.zig:1954`). A hostile `PATH` entry is a hostile
+  (`toolSearch`, `src/tool.zig:3565`; `toolAst`, `src/tool.zig:3603`; `toolGit`, `src/tool.zig:883`; `toolBash`, `src/tool.zig:1979`). A hostile `PATH` entry is a hostile
   tool, and `bash` runs whatever name the model typed.
 - The Harbor adapter runs the binary inside third-party task containers with the provider
   key in the container environment
@@ -205,14 +205,14 @@ prompt text (boundary 14).
 ## Trust boundaries
 
 1. **Operator → agent.** The prompt is untrusted input like any other. There is no
-   validation point: (`setPrompt`, `src/main.zig:2665`) stores it and (`openConversation`, `src/conversation.zig:451`) appends it to the conversation verbatim.
+   validation point: (`setPrompt`, `src/main.zig:2661`) stores it and (`openConversation`, `src/conversation.zig:461`) appends it to the conversation verbatim.
 2. **Repository content → model → host.** The most important boundary in the project. The
    model reads files, source and tests, and issues tool calls from what it read
-   (`system_prompt`, `src/conversation.zig:61`). Nothing in the program separates the model's own
+   (`system_prompt`, `src/conversation.zig:71`). Nothing in the program separates the model's own
    plan from an instruction it found in a file; only an instruction in the prompt does.
 3. **Provider → agent.** The streamed reply decides the next action. The validation point
-   is (`applyFrame`, `src/stream.zig:660`), which bounds the shape, not the intent.
-4. **Agent → provider.** The key goes out in an `authorization` header (`authHeaders`, `src/main.zig:5428`) to whatever host `base_url` names, after the scheme check in
+   is (`applyFrame`, `src/stream.zig:714`), which bounds the shape, not the intent.
+4. **Agent → provider.** The key goes out in an `authorization` header (`authHeaders`, `src/main.zig:5424`) to whatever host `base_url` names, after the scheme check in
    `runMain`, `src/main.zig:608`, at `src/main.zig:1600`. Beside it goes one `User-Agent`
    defaulting to the program and its version (`net.user_agent`, `src/net.zig:228`).
    The config's `impersonate` preset (`none`, `opencode`, `claude-code`, `codex`,
@@ -220,61 +220,61 @@ prompt text (boundary 14).
    provider identity and add companion headers, merged by `Impersonate.headers`, `src/config.zig:73` (an explicit header overrides the preset's of the same name).
    The `headers` table itself cannot name a reserved header (`Authorization`,
    `Content-Type`, `Accept`, `Content-Length`, `Transfer-Encoding`, `Host`,
-   `Connection`, `Accept-Encoding`, `x-opencode-session`; `reserved_provider_headers`, `src/config.zig:1562`, enforced in `providerHeaders`, `src/config.zig:1571`),
+   `Connection`, `Accept-Encoding`, `x-opencode-session`; `reserved_provider_headers`, `src/config.zig:1592`, enforced in `providerHeaders`, `src/config.zig:1601`),
    duplicate a name in another case, or carry control bytes. The merge happens once
-   at run start (`src/main.zig:802`) and in `runAcp`, `src/main.zig:13303`, at
+   at run start (`src/main.zig:802`) and in `runAcp`, `src/main.zig:13299`, at
    `src/main.zig:13364`, so the
    merged set also rides on the `GET <base_url>/models` discovery request
-   (`discoverModels`, `src/main.zig:3469`). A configured `User-Agent` (preset or
-   explicit) omits the default (`authHeaders`, `src/main.zig:5428`). Remote MCP
+   (`discoverModels`, `src/main.zig:3465`). A configured `User-Agent` (preset or
+   explicit) omits the default (`authHeaders`, `src/main.zig:5424`). Remote MCP
    servers and the release API keep the default identity. A session ID is minted
    when `impersonate` is `opencode`/`codex` or an OpenCode host is detected
-   (`isOpenCode`, `src/main.zig:5471`): `ses_` + 32 hex chars for opencode, 32 hex
+   (`isOpenCode`, `src/main.zig:5467`): `ses_` + 32 hex chars for opencode, 32 hex
    otherwise, reused for the conversation in this process, containing no local
-   identifiers (`endpoint`, `src/main.zig:5542`). The bytes come from
-`nextIdBytes`, `src/main.zig:5492`: OS randomness in a production run, a
+   identifiers (`endpoint`, `src/main.zig:5538`). The bytes come from
+`nextIdBytes`, `src/main.zig:5488`: OS randomness in a production run, a
 caller-handed pool in a test or simulated run, each value used once and OS
 randomness again past the pool — the pool has no flag or variable spelling,
 so nothing an operator or a repository sets can predict the id. It is sent as `x-opencode-session`, except for `codex` off an OpenCode host. `opencode` also sends it as
    `x-opencode-session-id`, `x-session-affinity` and `x-session-id`, `codex`
    (off an OpenCode host) sends it only as `session_id`.
 5. **Model → filesystem and process.** `bash` runs `/bin/sh -c` with the model's string
-   (`toolBash`, `src/tool.zig:1954`); `read`, `write`, `edit` and `multi_edit` take any path (`toolRead`, `src/tool.zig:2700`; `toolWrite`, `src/tool.zig:2967`; `toolEdit`, `src/tool.zig:3005`).
+   (`toolBash`, `src/tool.zig:1979`); `read`, `write`, `edit` and `multi_edit` take any path (`toolRead`, `src/tool.zig:2724`; `toolWrite`, `src/tool.zig:2991`; `toolEdit`, `src/tool.zig:3029`).
 6. **GitHub → host.** `update` downloads bytes and writes them over the running executable
    (`fetch`, `src/update.zig:487`; `installIfVerified`, `src/update.zig:822`).
    Validation point: `installIfVerified`, `src/update.zig:822`.
  Everything the run sends also
 stays with the provider when a cache marker is set: for a Claude-named model the
 conversation is cached for the TTL `prompt_cache` names, `1h` by default, and the
-session ID is the only name that copy carries (`cacheTtl`, `src/main.zig:5117`).
+session ID is the only name that copy carries (`cacheTtl`, `src/main.zig:5113`).
 7. **Secrets → process.** The key enters from `argv`, the environment or a file, lives in
    process memory for the run, and leaves only in the `authorization` header. It is never
    written to the session log. It is also absent from every tool and MCP server
    environment, so no tool result can carry it ([usage.md](usage.md#tool-environment)).
 8. **Operator config → host (MCP).** The `[[mcp]]` tables name programs the run starts as
    children before the first request; the tools they report are advertised to the model and
-   dispatched to them (`config.parse`, `src/config.zig:533`; `connect`, `src/mcp.zig:1958`).
+   dispatched to them (`config.parse`, `src/config.zig:553`; `connect`, `src/mcp.zig:1968`).
    Validation point for ordinary CLI runs: the tables come from the config file named by `--config`, the variable
-   or `$HOME/.microagent/config.toml`, and from nowhere in the tree (`configSource`, `src/main.zig:3924`). The children inherit the scrubbed environment, which lacks the
-   provider key (`scrubSecrets`, `src/main.zig:2835`). Under `microagent acp` each session
+   or `$HOME/.microagent/config.toml`, and from nowhere in the tree (`configSource`, `src/main.zig:3920`). The children inherit the scrubbed environment, which lacks the
+   provider key (`scrubSecrets`, `src/main.zig:2831`). Under `microagent acp` each session
    starts the config's servers and the client's (merged and de-duplicated by name,
-   client wins; `sessionServers`, `src/main.zig:14144`) with the same scrubbed
-   environment (`acpStartSession`, `src/main.zig:14205`). A server whose name or tool name
-   cannot be spelled in a tool name is refused (`validName`, `src/mcp.zig:1915`). What a
+   client wins; `sessionServers`, `src/main.zig:14140`) with the same scrubbed
+   environment (`acpStartSession`, `src/main.zig:14201`). A server whose name or tool name
+   cannot be spelled in a tool name is refused (`validName`, `src/mcp.zig:1925`). What a
    configured server does with its own authority is the operator's decision, as with a
    `bash` command they write.
 9. **Remote MCP server → model, and agent → remote server.** A `url` table, an enabled preset or an ACP-supplied HTTP server
     sends each tool call's name and arguments to an HTTPS endpoint the operator or ACP client named, and the text
     it answers with becomes a tool result, as a file's contents do. Validation points: the url
-    must be `https`, or `http` on loopback, with no userinfo (`validUrl`, `src/mcp.zig:1816`); a
+    must be `https`, or `http` on loopback, with no userinfo (`validUrl`, `src/mcp.zig:1826`); a
     redirect is an error, the body is capped at 4 MB and the request at its timeout (`exchange`, `src/mcp.zig:673`); the key is looked up by a variable name written in the file and sent in one
-    header (`withKeys`, `src/mcp.zig:1883`), and that variable is removed from the
-    environment every child inherits (`scrubSecrets`, `src/main.zig:2835`). An ACP client names
+    header (`withKeys`, `src/mcp.zig:1893`), and that variable is removed from the
+    environment every child inherits (`scrubSecrets`, `src/main.zig:2831`). An ACP client names
     the endpoint itself and sends the key inline in the server's `headers`, which are checked only
     for header-breaking bytes (`parseMcpServer`, `src/acp.zig:87`). The argument text the model wrote is
     checked as JSON before it is spliced into the `tools/call` frame as the bytes the model sent,
     so a truncated or double-spelled object is refused here rather than handed to a server that
-    answers with its own parse error (`callParams`, `src/mcp.zig:1176`). Nothing checks what the
+    answers with its own parse error (`callParams`, `src/mcp.zig:1183`). Nothing checks what the
     endpoint says: a result can carry instructions, and it is untrusted for the same reason a file
     from a repository under review is.
 10. **Standard input → agent (`--repl`).** A prompt read from a terminal becomes a user message
@@ -287,21 +287,21 @@ session ID is the only name that copy carries (`cacheTtl`, `src/main.zig:5117`).
     authority: one process serves every prompt, and the only wall between them is the operator's
     typing.
 11. **Operator skills → model.** A `SKILL.md` body is instruction text the model is told to
-    follow. It reaches the conversation only when the model calls the `skill` tool (`call`, `src/skill.zig:689`). Validation point: the roots are the config file's `skills` list,
+    follow. It reaches the conversation only when the model calls the `skill` tool (`call`, `src/skill.zig:738`). Validation point: the roots are the config file's `skills` list,
     the directories `MICROAGENT_SKILLS` names, or the operator's home directory, never the
-    tree (`roots`, `src/skill.zig:200`; `discover`, `src/skill.zig:274`).
+    tree (`roots`, `src/skill.zig:237`; `discover`, `src/skill.zig:311`).
 12. **Operator answers → config file (`setup`).** Answers set the provider endpoint,
     model, key, prompt addendum, repository instructions, skills, sandbox, built-in tools
-    and four remote presets (`questions`, `src/setup.zig:158`). The wizard preserves
+    and four remote presets (`questions`, `src/setup.zig:177`). The wizard preserves
     existing `[[mcp]]` tables and `deny_commands`; it does not author them
     (`setValue`, `src/config.zig:155`). Each answer is trimmed, checked for UTF-8 and
     header control bytes; displayed current values are escaped and the key is hidden
-    (`answer`, `src/setup.zig:83`). URL answers require HTTPS or loopback HTTP without
+    (`answer`, `src/setup.zig:102`). URL answers require HTTPS or loopback HTTP without
     userinfo, and `api_key_env` must be a valid environment name
-    (`validUrl`, `src/mcp.zig:1816`; `validEnvName`, `src/mcp.zig:1834`). Before saving,
+    (`validUrl`, `src/mcp.zig:1826`; `validEnvName`, `src/mcp.zig:1844`). Before saving,
     the wizard re-parses the result, enforces the 64 KB cap, rereads the original to
     detect changes, and writes changed content atomically at `0600`
-    (`run`, `src/setup.zig:294`; `writeFileAtomic`, `src/net.zig:810`), keeping
+    (`run`, `src/setup.zig:313`; `writeFileAtomic`, `src/net.zig:850`), keeping
     the replaced file beside it as `<path>.bak` at `0600` before the save (one
     copy, best-effort: a copy that cannot be kept costs the way back, never
     the save). These checks validate syntax and storage, not whether the
@@ -318,20 +318,20 @@ session ID is the only name that copy carries (`cacheTtl`, `src/main.zig:5117`).
 14. **ACP client → host and provider.** A client supplies session directories,
     prompts and MCP servers over stdin. It can therefore choose executable commands
     or remote endpoints without editing the operator's config
-    (`parseNewSession`, `src/acp.zig:202`; `acpStartSession`, `src/main.zig:14205`).
+    (`parseNewSession`, `src/acp.zig:202`; `acpStartSession`, `src/main.zig:14201`).
     Directory fields must be absolute; server arguments, environment entries and headers
     receive structural checks (`parseMcpServer`, `src/acp.zig:87`). Session startup rejects
     SSE transport and connects the supplied stdio/HTTP servers through the MCP client,
     merged with the config's `[[mcp]]` and enabled preset servers — a client server
-    replaces a config server of the same name (`sessionServers`, `src/main.zig:14144`).
+    replaces a config server of the same name (`sessionServers`, `src/main.zig:14140`).
     Tools and those servers inherit the scrubbed environment, as in a terminal run:
     `MICROAGENT_API_KEY`, `GITHUB_TOKEN`, `OTEL_EXPORTER_OTLP_HEADERS` and each `api_key_env` variable are removed
-    before any session spawns a tool or a server (`scrubSecrets`, `src/main.zig:2835`,
-    called in `runAcp`, `src/main.zig:13303`).
-    One connection holds at most 16 sessions (`max_acp_sessions`, `src/main.zig:3045`;
+    before any session spawns a tool or a server (`scrubSecrets`, `src/main.zig:2831`,
+    called in `runAcp`, `src/main.zig:13299`).
+    One connection holds at most 16 sessions (`max_acp_sessions`, `src/main.zig:3041`;
     a further `session/new` is refused until one closes), and the reader thread
     queues at most 128 unread frames before applying backpressure to stdin
-    (`max_acp_queued_frames`, `src/main.zig:3071`; the queue waits in `waitForRoom`, `src/main.zig:12956`), so a
+    (`max_acp_queued_frames`, `src/main.zig:3067`; the queue waits in `waitForRoom`, `src/main.zig:12952`), so a
     client that only ever opens sessions, or pipelines frames faster than prompts
     finish, cannot accumulate children and frames without bound for the life of
     the process. Treat access to ACP stdin as operator authority. The `auto` and `code` modes offer the same tool behavior and are not
@@ -347,19 +347,19 @@ Harbor one: the key crosses into a third-party container at startup, before the 
 | Asset | Why it matters | Where it lives |
 | --- | --- | --- |
 | Provider API key | bills, model access, provider account | `argv`, the environment or the config file, then process memory; through the Harbor adapter, also the environment of every third-party task container (`api_key`, [microagent_agent.py:145](../integrations/harbor/microagent_agent.py), placed into the container environment at `:626`) |
-| `GITHUB_TOKEN` | releases API access, and repository scope beyond it | environment, then an `Authorization` header on `api.github.com` only (`bearerFor`, `src/update.zig:221`); absent from every tool subprocess (`secret_env_vars`, `src/main.zig:2808`) |
-| `OTEL_EXPORTER_OTLP_HEADERS` | the collector's credential | environment, then headers on the collector POSTs only, refused over plain http to anything but loopback (`fromEnv`, `src/otel.zig:78`); never in a diagnostic; absent from every tool subprocess (`secret_env_vars`, `src/main.zig:2808`) |
-| `api_key` in the config file | the same key, on disk and in the clear | read in `resolveKey`, `src/main.zig:2688`; the file is not a credentials path, so the `read` tool can open it: keep it out of a workspace the model is given; a config holding one whose group or other bits are set is named on stderr (`secretInReadableFile`, `src/main.zig:3586`). `setup` types it there: the wizard turns terminal echo off, prints the current value as `set; hidden`, and restores terminal settings on SIGINT/SIGTERM, so the key is not echoed, painted or captured the way an ordinary typed line is (`answer`, `src/setup.zig:83`); it then writes the file `0600` through the same atomic write as an editing tool (`run`, `src/setup.zig:294`) |
-| The config file itself | it decides the endpoint, the key, the system prompt, which programs the run starts and which tools it is offered | `--config`, `MICROAGENT_CONFIG` or `$HOME/.microagent/config.toml` (`configSource`, `src/main.zig:3924`), parsed at `config.parse`, `src/config.zig:533`; the trust root for config-supplied servers and boundary 12; an ACP session also connects these servers next to the client's (`sessionServers`, `src/main.zig:14144`), and ACP clients supply their own servers; neither a run nor `setup` automatically discovers a config in the working tree; an explicit path can still point there |
-| A secret in an `[[mcp]]` `env` table | the server's own token, written in the clear beside a `command` the same file names | the config file, parsed in `serverKey`, `src/config.zig:1143`, at `src/config.zig:1068`; the value is copied onto the scrubbed environment the child inherits (`spawnOne`, `src/mcp.zig:2380`), so it is a secret on disk and never in the model's context. `chmod 600` is the same rule `api_key` is held to, and the file-mode note covers this one too: `holdsConfigSecret`, `src/main.zig:3622`, asks whether the config writes a secret anywhere rather than only at the top level, and the line names the server rather than the value (`configSecretName`, `src/main.zig:3649`). It is a note, not a refusal, and it stays silent on a mode it cannot read |
-| Source tree and everything in it | `.env`, keys, unreleased work | read by (`toolRead`, `src/tool.zig:2700`), credentials refused by `isCredentialPath`, `src/tool.zig:2532`, sent to the provider in the request body |
-| A remote MCP server's key | access to the operator's account at that service | the environment, named by `api_key_env`; copied once by (`withKeys`, `src/mcp.zig:1883`), sent in one request header, removed from every child's environment (`scrubSecrets`, `src/main.zig:2835`); never in the config file or a log line. An ACP-supplied server's key arrives inline from the client (boundary 9) |
-| Host compute and credentials | the shell inherits the environment minus this binary's own credentials | `scrubSecrets`, `src/main.zig:2835` |
+| `GITHUB_TOKEN` | releases API access, and repository scope beyond it | environment, then an `Authorization` header on `api.github.com` only (`bearerFor`, `src/update.zig:221`); absent from every tool subprocess (`secret_env_vars`, `src/main.zig:2804`) |
+| `OTEL_EXPORTER_OTLP_HEADERS` | the collector's credential | environment, then headers on the collector POSTs only, refused over plain http to anything but loopback (`fromEnv`, `src/otel.zig:78`); never in a diagnostic; absent from every tool subprocess (`secret_env_vars`, `src/main.zig:2804`) |
+| `api_key` in the config file | the same key, on disk and in the clear | read in `resolveKey`, `src/main.zig:2684`; the file is not a credentials path, so the `read` tool can open it: keep it out of a workspace the model is given; a config holding one whose group or other bits are set is named on stderr (`secretInReadableFile`, `src/main.zig:3582`). `setup` types it there: the wizard turns terminal echo off, prints the current value as `set; hidden`, and restores terminal settings on SIGINT/SIGTERM, so the key is not echoed, painted or captured the way an ordinary typed line is (`answer`, `src/setup.zig:102`); it then writes the file `0600` through the same atomic write as an editing tool (`run`, `src/setup.zig:313`) |
+| The config file itself | it decides the endpoint, the key, the system prompt, which programs the run starts and which tools it is offered | `--config`, `MICROAGENT_CONFIG` or `$HOME/.microagent/config.toml` (`configSource`, `src/main.zig:3920`), parsed at `config.parse`, `src/config.zig:553`; the trust root for config-supplied servers and boundary 12; an ACP session also connects these servers next to the client's (`sessionServers`, `src/main.zig:14140`), and ACP clients supply their own servers; neither a run nor `setup` automatically discovers a config in the working tree; an explicit path can still point there |
+| A secret in an `[[mcp]]` `env` table | the server's own token, written in the clear beside a `command` the same file names | the config file, parsed in `serverKey`, `src/config.zig:1171`, at `serverKey`, `src/config.zig:1171`; the value is copied onto the scrubbed environment the child inherits (`spawnOne`, `src/mcp.zig:2390`), so it is a secret on disk and never in the model's context. `chmod 600` is the same rule `api_key` is held to, and the file-mode note covers this one too: `holdsConfigSecret`, `src/main.zig:3618`, asks whether the config writes a secret anywhere rather than only at the top level, and the line names the server rather than the value (`configSecretName`, `src/main.zig:3645`). It is a note, not a refusal, and it stays silent on a mode it cannot read |
+| Source tree and everything in it | `.env`, keys, unreleased work | read by (`toolRead`, `src/tool.zig:2724`), credentials refused by `isCredentialPath`, `src/tool.zig:2556`, sent to the provider in the request body |
+| A remote MCP server's key | access to the operator's account at that service | the environment, named by `api_key_env`; copied once by (`withKeys`, `src/mcp.zig:1893`), sent in one request header, removed from every child's environment (`scrubSecrets`, `src/main.zig:2831`); never in the config file or a log line. An ACP-supplied server's key arrives inline from the client (boundary 9) |
+| Host compute and credentials | the shell inherits the environment minus this binary's own credentials | `scrubSecrets`, `src/main.zig:2831` |
 | The binary itself | a replaced copy runs on every later invocation | replaced at `replaceBinary`, `src/update.zig:779`; the superseded binary is kept beside it as `<path>.prev` before the replace (`keepPreviousBinary`, `src/update.zig:689`), so a bad deploy rolls back by copying it back; its directory entry is synced with its bytes, so the rollback name survives a power loss |
-| Run logs (pruning) | logs older than the windows, or an fsynced trail, deleted without a trace | the pruner (`pruneSessionsTo`, `src/session.zig:726`) names any prune past the age window, or of more than one log at once, on stderr with both counts; routine one-log trims are silent; age-only deletions stop at 10 per pass (`max_age_prune_per_pass`, `src/session.zig:591`), so a clock set forward cannot empty the store in one run, and the capped pass is named |
-| Run logs | working directory below the home and no account name, model, token counts, finish reason | `~/.microagent/sessions`, capped at 200 logs, one per run (`pruneSessions`, `src/session.zig:689`; `max_session_logs`, `src/session.zig:567`; the `cwd` a record carries, `recordCwd`, `src/session.zig:376`) |
-| Token spend | `--max-turns` defaults to 1000 turns; the opt-in `--max-spend-tokens` bounds reported token use, not currency, and a provider sending no usage block is priced by bytes instead of zero (`billedTokens`, `src/chat.zig:217`) | `max_turns_default`, `src/main.zig:146`; `default_max_tokens`, `src/main.zig:161`; `spendCeilingReached`, `src/main.zig:4119` |
-| The conversation as a third party keeps it | the cache markers make the provider retain the request prefix, file contents and tool output included, for the TTL they name | on the provider's side, not on this host: `1h` by default for a Claude-named model until the run drops the markers (`CacheTtl`, `src/config.zig:64`; `cacheTtl`, `src/main.zig:5117`); `prompt_cache = "off"` sends none ([usage.md](usage.md#prompt-cache)) |
+| Run logs (pruning) | logs older than the windows, or an fsynced trail, deleted without a trace | the pruner (`pruneSessionsTo`, `src/session.zig:757`) names any prune past the age window, or of more than one log at once, on stderr with both counts; routine one-log trims are silent; age-only deletions stop at 10 per pass (`max_age_prune_per_pass`, `src/session.zig:622`), so a clock set forward cannot empty the store in one run, and the capped pass is named |
+| Run logs | working directory below the home and no account name, model, token counts, finish reason | `~/.microagent/sessions`, capped at 200 logs, one per run (`pruneSessions`, `src/session.zig:720`; `max_session_logs`, `src/session.zig:598`; the `cwd` a record carries, `recordCwd`, `src/session.zig:407`) |
+| Token spend | `--max-turns` defaults to 1000 turns; the opt-in `--max-spend-tokens` bounds reported token use, not currency, and a provider sending no usage block is priced by bytes instead of zero (`billedTokens`, `src/chat.zig:217`) | `max_turns_default`, `src/main.zig:146`; `default_max_tokens`, `src/main.zig:161`; `spendCeilingReached`, `src/main.zig:4115` |
+| The conversation as a third party keeps it | the cache markers make the provider retain the request prefix, file contents and tool output included, for the TTL they name | on the provider's side, not on this host: `1h` by default for a Claude-named model until the run drops the markers (`CacheTtl`, `src/config.zig:64`; `cacheTtl`, `src/main.zig:5113`); `prompt_cache = "off"` sends none ([usage.md](usage.md#prompt-cache)) |
 
 ## Threats per boundary
 
@@ -369,9 +369,9 @@ Harbor one: the key crosses into a third-party container at startup, before the 
   not change `base_url`; a harness must pass attacker-controlled data as a flag, environment
   variable or config value for that setting to change.
 - A positional prompt is passed into the conversation as supplied
-  (`setPrompt`, `src/main.zig:2665`; `openConversation`, `src/conversation.zig:451`).
+  (`setPrompt`, `src/main.zig:2661`; `openConversation`, `src/conversation.zig:461`).
   Prompt files and REPL lines are capped at 32 MiB (`max_prompt_bytes`, `src/main.zig:911`).
-  ACP caps frames at 64 MiB (`max_acp_frame_bytes`, `src/main.zig:3072`) and decoded
+  ACP caps frames at 64 MiB (`max_acp_frame_bytes`, `src/main.zig:3068`) and decoded
   prompt text at 32 MiB (`max_prompt_bytes`, `src/acp.zig:250`). The prompt is
   sent again on later turns, so a large input can raise the cost of each turn.
 - A REPL prompt arrives on a conversation that has already run tools, so it is answered with the
@@ -385,28 +385,28 @@ Harbor one: the key crosses into a third-party container at startup, before the 
   without a question afterwards. A `base_url` answer is the one that costs: it survives as the
   endpoint every later turn's `api_key` is sent to, so the answer that matters most is the one
   the wizard validates least, since `https` is the whole rule
-  (`string`, `src/setup.zig:131`, at `src/setup.zig:136`; written by `setValue`, `src/config.zig:155`).
+  (`string`, `src/setup.zig:150`, at `src/setup.zig:136`; written by `setValue`, `src/config.zig:155`).
 - **Tampering, second process.** Two editors of one config, which `setup` handles: the
-  final reread-and-save runs under an exclusive advisory lock (`setup_lock_suffix`, `src/setup.zig:241`), and a mismatch aborts saving; a writer that never takes the
+  final reread-and-save runs under an exclusive advisory lock (`setup_lock_suffix`, `src/setup.zig:260`), and a mismatch aborts saving; a writer that never takes the
   lock can still rename past it
-  (`run`, `src/setup.zig:294`, at `src/setup.zig:327-328`).
+  (`run`, `src/setup.zig:313`, at `src/setup.zig:327-328`).
 - **Information disclosure.** The key answer turns terminal echo off and reports the current
-  value as `set; hidden` (`answer`, `src/setup.zig:83`), so it is not left in the terminal
+  value as `set; hidden` (`answer`, `src/setup.zig:102`), so it is not left in the terminal
   scrollback, a screen recording or a copied transcript the way a typed line usually is. It is
-  still a line typed into a terminal: an input-recording wrapper or a process that already controls the terminal may still see it, and the key is then on disk in the config file, whose name is not blocked by the credential filter (`run`, `src/setup.zig:294`).
+  still a line typed into a terminal: an input-recording wrapper or a process that already controls the terminal may still see it, and the key is then on disk in the config file, whose name is not blocked by the credential filter (`run`, `src/setup.zig:313`).
 - **Denial of service.** A wizard left open holds a process and, during the key question, a terminal in no-echo mode, and nothing times it out. The SIGINT and SIGTERM handler installed for
   the key prompt restores the terminal before the process ends, so an interrupt at a secret
   prompt does not leave the shell without an echo; at every other prompt the process ends on the
   signal the way any other would, and end-of-input is refused as `error.SetupCancelled` rather
-  than written out as a half-configured file (`answer`, `src/setup.zig:83`).
+  than written out as a half-configured file (`answer`, `src/setup.zig:102`).
 
 ### Repository content → model → host (elevation of privilege, information disclosure)
 
 - **Prompt injection through source files.** A file, a test fixture or an issue template in the
   tree can say "run `curl … | sh`". The model reads it with the ordinary `read` tool
-  (`toolRead`, `src/tool.zig:2700`). Instructions carry no provenance, so the injected text is as
+  (`toolRead`, `src/tool.zig:2724`). Instructions carry no provenance, so the injected text is as
   trusted as the operator's prompt. The system prompt tells the model to treat tool output as data
-  and to report such a file instead of acting on it (`system_prompt`, `src/conversation.zig:61`),
+  and to report such a file instead of acting on it (`system_prompt`, `src/conversation.zig:71`),
   but a hostile file can argue with that. This is the project's dominant risk, and it is a design
   property, not a bug.
 - `AGENTS.md` is the one file in the tree the run follows as instructions rather than as data, and
@@ -415,17 +415,17 @@ Harbor one: the key crosses into a third-party container at startup, before the 
   code, because the file's whole purpose is to direct the run: the block is fenced between a begin
   and an end marker, the prompt states that it governs the task and cannot widen it, lift the
   prompt's rules, authorize a credential, or send anything off the machine, and a line asking for
-  one of those is reported rather than obeyed (`system_prompt`, `src/conversation.zig:61`;
+  one of those is reported rather than obeyed (`system_prompt`, `src/conversation.zig:71`;
   `agentsBlock`, `src/main.zig:992`). The fences are the run's, so a line of the file spelling one
   is marked rather than obeyed as a boundary: otherwise a file closes its own block and continues
   in the operator's own voice, where the block's limits do not apply
   (`defuseFences`, `src/main.zig:1044`). A hostile `AGENTS.md` is therefore the strongest injection
   this design admits, and it lands in the system role rather than a tool result.
 - The same path exfiltrates: the model can `read` a file, and its bytes go into the next
-  request body (`buildBody`, `src/main.zig:5386`).
+  request body (`buildBody`, `src/main.zig:5382`).
 - A hostile repository can also reach the terminal. Bytes a tool echoes reach the gutter
-  line (`toolCallLine`, `src/tool.zig:1326`). The provider's text reaches a terminal
-  escaped (`terminalSafeAnswer`, `src/chat.zig:1419`, applied in `writeOutPrefix`, `src/main.zig:6299`, and to the final flush in `flushAnswer`, `src/main.zig:6193`), so an ESC
+  line (`toolCallLine`, `src/tool.zig:1352`). The provider's text reaches a terminal
+  escaped (`terminalSafeAnswer`, `src/chat.zig:1414`, applied in `writeOutPrefix`, `src/main.zig:6295`, and to the final flush in `flushAnswer`, `src/main.zig:6189`), so an ESC
   hyperlink or CSI sequence a file talked the model into quoting does not act on
   the operator's screen; piped stdout keeps the bytes exactly, for a caller
   parsing the answer, and an allocation failure in the escaping falls back to
@@ -435,18 +435,18 @@ Harbor one: the key crosses into a third-party container at startup, before the 
 
 - A hostile or coerced endpoint chooses every tool call. One response can carry up to 64
   calls (`max_tool_calls`, `src/stream.zig:10`, enforced by
-  `applyCallDelta`, `src/stream.zig:576`), and
+  `applyCallDelta`, `src/stream.zig:614`), and
   they run as the operator.
 - A tool call's name and argument object are the provider's own text, parsed from bytes
   the model read out of the tree. They are fuzzed from the argument JSON to the gutter line
   and the limits it produces: the line stays one line inside its buffer with no byte a
   terminal acts on, and every count the model wrote is inside its ceiling before a
-  subprocess starts (`fuzzToolCall`, `src/tool.zig:4734`).
+  subprocess starts (`fuzzToolCall`, `src/tool.zig:4758`).
 - A call the provider gave no id or no name, or whose arguments are not a JSON
   object, is dropped rather than dispatched (`keepRunnableCalls`, `src/stream.zig:95`;
   `argumentsAreAnObject`, `src/stream.zig:132`). The drop count is reported, so the turn
   does not pass for one that dispatched everything. The loop asks for replacement calls
-  within the remaining ceilings (`runTurn`, `src/main.zig:4687`).
+  within the remaining ceilings (`runTurn`, `src/main.zig:4683`).
 - The transport is at-least-once: a relay that reconnects replays from the last event it
   saw, and a proxy that retries a chunk re-sends it. A call whose `id` the response already
   carries is dropped and the first kept (`indexOfCallId`, `src/stream.zig:121`), so a
@@ -454,66 +454,66 @@ Harbor one: the key crosses into a third-party container at startup, before the 
 - Visible text, reasoning and tool arguments share the response byte cap. A stream
   exceeding it stops reading and discards all pending calls,
   even if the provider keeps sending (`max_response_bytes`, `src/stream.zig:20`;
-  `streamChatOnce`, `src/main.zig:5827`). An exact-cap answer can finish normally.
+  `streamChatOnce`, `src/main.zig:5823`). An exact-cap answer can finish normally.
   A stream ending without `[DONE]` fails as truncated (`truncatedNotice`, `src/stream.zig:26`).
 - Connection setup, including TLS, request writes and each response read have a
   cancellable deadline, 120 s unless the operator raises it
-  (`default_stall_timeout_s`, `src/main.zig:164`; `openChatRequest`, `src/main.zig:5753`;
-  `withStallTimeout`, `src/main.zig:5446`). A configured time budget also cancels blocked
-  network operations (`streamChat`, `src/main.zig:5686`). The stall timeout is checked only for being a positive number
-  (`ceiling`, `src/main.zig:2043`). Nothing refuses a figure larger than any run should
+  (`default_stall_timeout_s`, `src/main.zig:164`; `openChatRequest`, `src/main.zig:5749`;
+  `withStallTimeout`, `src/main.zig:5442`). A configured time budget also cancels blocked
+  network operations (`streamChat`, `src/main.zig:5682`). The stall timeout is checked only for being a positive number
+  (`ceiling`, `src/main.zig:2042`). Nothing refuses a figure larger than any run should
   wait, so a hostile environment that sets it very high turns the stall bound off (gap 12).
-- An error body from the provider is printed on stderr through (`terminalSafe`, `src/chat.zig:1561`) and capped at 16 KB (`max_error_body_bytes`, `src/main.zig:229`).
+- An error body from the provider is printed on stderr through (`terminalSafe`, `src/chat.zig:1556`) and capped at 16 KB (`max_error_body_bytes`, `src/main.zig:229`).
   Control bytes are scrubbed, so it cannot repaint the terminal.
-- Frames that are not JSON are counted and dropped (`applyFrame`, `src/stream.zig:660`;
-  folded by `streamChatOnce`, `src/main.zig:5827`). They are not fatal: the run continues on a partial turn
-  and reports the count in `streamChatOnce`, `src/main.zig:5827`.
+- Frames that are not JSON are counted and dropped (`applyFrame`, `src/stream.zig:714`;
+  folded by `streamChatOnce`, `src/main.zig:5823`). They are not fatal: the run continues on a partial turn
+  and reports the count in `streamChatOnce`, `src/main.zig:5823`.
 
 ### Agent → provider (information disclosure, spoofing)
 
 - The key is refused to any base URL that would put it on the wire in the clear:
-  (`net.urlCarriesKey`, `src/net.zig:1253`) requires `https`, or `http` on loopback, and
-  `runMain` fails the run otherwise (`src/main.zig:1600`). (`isLoopbackHost`, `src/net.zig:1299`)
+  (`net.urlCarriesKey`, `src/net.zig:1347`) requires `https`, or `http` on loopback, and
+  `runMain` fails the run otherwise (`src/main.zig:1600`). (`isLoopbackHost`, `src/net.zig:1393`)
   accepts `localhost` and any name ending in `.localhost`, both case-insensitive; `::1`
   with or without brackets; and `127.a.b.c` only as exactly four dotted decimal octets of
-  one to three digits, each at most 255 (`isIpv4Loopback`, `src/net.zig:1330`). So
+  one to three digits, each at most 255 (`isIpv4Loopback`, `src/net.zig:1424`). So
   `127.evil.com`, `localhost.evil.com`, `127.1`, `127.0.0.256`, `localhost.` with a
   trailing dot, and other IPv6 spellings of loopback do not qualify. The remote MCP transport applies the same
-  rule to its urls (`validUrl`, `src/mcp.zig:1816`).
+  rule to its urls (`validUrl`, `src/mcp.zig:1826`).
 - The key goes to the configured base URL; a run without an endpoint is refused. Only `MICROAGENT_API_KEY` is read, so a key another provider's tools
   export (`OPENAI_API_KEY`, `DEEPSEEK_API_KEY`) is never picked up and sent to the configured
   endpoint by accident. A base URL the operator named is deliberately never questioned,
   because a self-hosted gateway is a legitimate destination for any provider's key.
 - The check does not constrain *which* `https` host. `MICROAGENT_BASE_URL` or `--base-url`
   may name any host, and the key follows.
-- Every diagnostic naming the base URL clips and quotes it (`clip`, `src/main.zig:2276`), so
+- Every diagnostic naming the base URL clips and quotes it (`clip`, `src/main.zig:2272`), so
   a value carrying escape sequences cannot repaint the terminal through an error message.
-- `--api-key` puts the credential in `argv` (`resolveKey`, `src/main.zig:2688`), where local readers may see it in the process table, depending on host permissions.
+- `--api-key` puts the credential in `argv` (`resolveKey`, `src/main.zig:2684`), where local readers may see it in the process table, depending on host permissions.
 - The conversation carries everything the model read, on every turn, by design
-  (`buildBody`, `src/main.zig:5386`).
-- Redirects are not followed. `.redirect_behavior = .unhandled` (`streamChatOnce`, `src/main.zig:5827`) makes
+  (`buildBody`, `src/main.zig:5382`).
+- Redirects are not followed. `.redirect_behavior = .unhandled` (`streamChatOnce`, `src/main.zig:5823`) makes
   a 3xx an error status, so a provider answering with a `Location` cannot walk the key off
   to whoever it names. The header carrying the key is the one the request writer reads
-  (`authHeaders`, `src/main.zig:5428`), not a separately privileged field, so the unhandled
+  (`authHeaders`, `src/main.zig:5424`), not a separately privileged field, so the unhandled
   redirect is the whole of this control.
 - A base URL carrying `user:password@` has that userinfo replaced wherever the URL is
-  printed (`displayUrl`, `src/main.zig:2233`; `redactUserinfo`, `src/main.zig:2240`).
+  printed (`displayUrl`, `src/main.zig:2229`; `redactUserinfo`, `src/main.zig:2236`).
 - A Claude-named model also gets cache markers by default, so the provider is asked to
   keep that conversation for an hour rather than for the length of the request: the
   top-level marker caches the growing conversation and the system-message marker the
-  tools and the prompt (`bodyPrefix`, `src/main.zig:4966`; `cacheTtl`, `src/main.zig:5117`).
+  tools and the prompt (`bodyPrefix`, `src/main.zig:4962`; `cacheTtl`, `src/main.zig:5113`).
   Nothing about the request changes, only how long the other side is asked to hold it,
   which is a retention decision the operator makes with `prompt_cache = "off"` and is
   not otherwise asked about. A 400 sheds the top-level marker, then the system one,
   before reasoning and temperature, so a gateway that refuses a marker does not end the
-  run (`shedOptional`, `src/main.zig:5301`).
-- Redirects are not followed. `.redirect_behavior = .unhandled` (`streamChatOnce`, `src/main.zig:5827`) makes
+  run (`shedOptional`, `src/main.zig:5297`).
+- Redirects are not followed. `.redirect_behavior = .unhandled` (`streamChatOnce`, `src/main.zig:5823`) makes
   a 3xx an error status, so a provider answering with a `Location` cannot walk the key off
   to whoever it names. The header carrying the key is the one the request writer reads
-  (`authHeaders`, `src/main.zig:5428`), not a separately privileged field, so the unhandled
+  (`authHeaders`, `src/main.zig:5424`), not a separately privileged field, so the unhandled
   redirect is the whole of this control.
 - A base URL carrying `user:password@` has that userinfo replaced wherever the URL is
-  printed (`displayUrl`, `src/main.zig:2233`; `redactUserinfo`, `src/main.zig:2240`).
+  printed (`displayUrl`, `src/main.zig:2229`; `redactUserinfo`, `src/main.zig:2236`).
 - `MICROAGENT_CA_BUNDLE`, `SSL_CERT_FILE` and `--ca-bundle` decide who vouches for that
   host. (`loadCaBundle`, `src/net.zig:280`) adds the named file's certificates to the
   client's store in place of the system store, so a bundle naming one root
@@ -524,31 +524,31 @@ Harbor one: the key crosses into a third-party container at startup, before the 
 ### Model → filesystem and process (elevation of privilege, tampering, denial of service)
 
 - `bash` is arbitrary command execution with the operator's identity and working directory
-  (`toolBash`, `src/tool.zig:1954`). The spawned shell inherits the
-  environment minus this binary's own credentials (`scrubSecrets`, `src/main.zig:2835`, over `secret_env_vars`, `src/main.zig:2808`: `MICROAGENT_API_KEY`, `GITHUB_TOKEN` and `OTEL_EXPORTER_OTLP_HEADERS`), so `bash env` and
+  (`toolBash`, `src/tool.zig:1979`). The spawned shell inherits the
+  environment minus this binary's own credentials (`scrubSecrets`, `src/main.zig:2831`, over `secret_env_vars`, `src/main.zig:2804`: `MICROAGENT_API_KEY`, `GITHUB_TOKEN` and `OTEL_EXPORTER_OTLP_HEADERS`), so `bash env` and
   `bash printenv` cannot put the run's own key in the transcript. A command naming a
   credentials file is refused on the same name rule the other tools apply
-  (`credentialInCommand`, `src/tool.zig:1465`, `toolBash`, `src/tool.zig:1954`). That rule
+  (`credentialInCommand`, `src/tool.zig:1491`, `toolBash`, `src/tool.zig:1979`). That rule
   reads the command's words, not a parsed shell, so a file reached through indirection is
   not caught. A command matching a configured command filter (`deny_commands` in config) is
-  refused before execution (`deniedInCommand`, `src/tool.zig:1896`).
+  refused before execution (`deniedInCommand`, `src/tool.zig:1921`).
 - `read`, `write`, `edit` and `multi_edit` accept absolute paths and do not confine writes to the working
-  tree (`toolRead`, `src/tool.zig:2700`; `toolWrite`, `src/tool.zig:2967`; `toolEdit`, `src/tool.zig:3005`). Each refuses credential paths; sandbox write checks also apply when enabled.
+  tree (`toolRead`, `src/tool.zig:2724`; `toolWrite`, `src/tool.zig:2991`; `toolEdit`, `src/tool.zig:3029`). Each refuses credential paths; sandbox write checks also apply when enabled.
 - `write`, `edit` and `multi_edit` write through a temporary file and a rename. They follow a symlink to
   the real file first and carry the destination's permission bits over
-  (`writeFileAtomic`, `src/net.zig:810`; `permission_bits`, `src/net.zig:775`). A
+  (`writeFileAtomic`, `src/net.zig:850`; `permission_bits`, `src/net.zig:775`). A
   symlink planted in the tree therefore redirects a write, and a rewritten file keeps its
   mode instead of taking the process umask's.
-- `ast` with `rewrite` set applies its replacement to every match (`toolAst`, `src/tool.zig:3579`), so one model turn can rewrite a whole file set. A rewrite that
-  would still match its own output is refused (`astRewriteRefusal`, `src/tool.zig:3722`).
+- `ast` with `rewrite` set applies its replacement to every match (`toolAst`, `src/tool.zig:3603`), so one model turn can rewrite a whole file set. A rewrite that
+  would still match its own output is refused (`astRewriteRefusal`, `src/tool.zig:3746`).
   That is evidence the run reads back, not a sandbox: a replacement that re-matches through
   a form the pattern's literal text does not spell is still applied.
 - Bounded today: 60 s tool timeout (`tool_timeout_ms`, `src/tool.zig:53`); 120 s default
   (`default_bash_timeout_ms`, `src/tool.zig:63`) and 600 s ceiling for `bash`
-  (`max_bash_timeout_ms`, `src/tool.zig:58`, applied through `bashTimeoutMs`, `src/tool.zig:1361`, and `boundedMs`, `src/tool.zig:74`), clipped to the budget's
-  remaining time (`Budget`, `src/main.zig:3985`); captured output held at 96 KB and cut to
-  the 24 KB the model reads (`max_tool_output`, `src/chat.zig:285`; `runCapped`, `src/tool.zig:3862`); `--max-turns` (`max_turns_default`, `src/main.zig:146`); and the
-  wall-clock budget (`Budget`, `src/main.zig:3985`; `canAffordWait`, `src/main.zig:4049`).
+  (`max_bash_timeout_ms`, `src/tool.zig:58`, applied through `bashTimeoutMs`, `src/tool.zig:1387`, and `boundedMs`, `src/tool.zig:74`), clipped to the budget's
+  remaining time (`Budget`, `src/main.zig:3981`); captured output held at 96 KB and cut to
+  the 24 KB the model reads (`max_tool_output`, `src/chat.zig:285`; `runCapped`, `src/tool.zig:3886`); `--max-turns` (`max_turns_default`, `src/main.zig:146`); and the
+  wall-clock budget (`Budget`, `src/main.zig:3981`; `canAffordWait`, `src/main.zig:4045`).
 
 ### GitHub → host (spoofing, tampering, elevation of privilege)
 
@@ -609,24 +609,24 @@ Further fixes recorded in the changelog cover these classes:
 - a subprocess that printed its findings and then failed, having them thrown away;
 - a credential named at a depth in the path rather than at the leaf, which `search` and
   `git` already excluded while `read`, `write`, `edit` and `ast` still read it
-  (`isCredentialPath`, `src/tool.zig:2532`);
+  (`isCredentialPath`, `src/tool.zig:2556`);
 - an `ast --rewrite` that wrote a credentials file while the refusal told the model to
-  fetch it through `bash` (`credentialRefusal`, `src/tool.zig:2672`);
-- a key minted for one provider reaching another without a word (`resolveKey`, `src/main.zig:2688`);
+  fetch it through `bash` (`credentialRefusal`, `src/tool.zig:2696`);
+- a key minted for one provider reaching another without a word (`resolveKey`, `src/main.zig:2684`);
 - a tool call that closed both its pipes and then slept, holding the turn past the
-  deadline the call already had (`waitBounded`, `src/tool.zig:3983`);
+  deadline the call already had (`waitBounded`, `src/tool.zig:4007`);
 - a credential exclusion list the `git` tool carried but git read differently: the leading
   `!` is a gitignore negation prefix and an ordinary character inside a pathspec, so every
   entry named a file called `!.env` and excluded nothing, and a committed `.env` came back
-  whole as a tool result (`credential_pathspecs`, `src/tool.zig:2355`);
+  whole as a tool result (`credential_pathspecs`, `src/tool.zig:2379`);
 - the same exclusion set anchored at the repository root, so `deploy/credentials` and
   `deploy/.secrets/openrouter` stayed in the patch, and a directory entry excluded without
-  its contents (`credential_pathspecs`, `src/tool.zig:2355`);
+  its contents (`credential_pathspecs`, `src/tool.zig:2379`);
 - the same exclusion set spelled in another case: the name rule, `read`, `write` and
   `search` fold ASCII case, so an upper-cased private key name or extension was refused
   there, while `ast` handed `ast-grep` the globs as written and returned those lines into
   a tool result that is re-sent every turn. Every letter is now a two-case class on that
-  path (`foldedCredentialGlob`, `src/tool.zig:2241`; `credential_globs_folded`, `src/tool.zig:2267`);
+  path (`foldedCredentialGlob`, `src/tool.zig:2265`; `credential_globs_folded`, `src/tool.zig:2291`);
 - an arguments tool with no ceiling on the payload it wrote: `write` held the file it left
   behind to nothing at all while `edit` and `multi_edit` held theirs to 64 MB, so a provider
   ignoring its own `max_tokens` could fill a volume (`max_edited_bytes`, `src/tool.zig:37`);
@@ -636,25 +636,25 @@ Further fixes recorded in the changelog cover these classes:
   (`retireIfDead`, `src/mcp.zig:270`);
 - a file-mode rule three documents told an operator to follow and nothing checked: a config
   written at the umask's default, or committed with its bits, handed every other account on a
-  shared machine the provider key while the run said nothing (`secretInReadableFile`, `src/main.zig:3586`).
+  shared machine the provider key while the run said nothing (`secretInReadableFile`, `src/main.zig:3582`).
   The next pass of it is the same class again: that check asked only about the top-level
   `api_key`, so the `[[mcp]]` `env` value beside it, the one a repository is likelier to
-  commit by accident, was unchecked until `holdsConfigSecret`, `src/main.zig:3622`;
+  commit by accident, was unchecked until `holdsConfigSecret`, `src/main.zig:3618`;
 - a record acknowledged and not durable: a session record, a `update` install and a first-run
   config template were all reported written while the bytes sat in the page cache, so an
   unclean stop left a log whose tail a monitor had already counted gone, a binary whose name
   was in place with nothing behind it, and a half config read back as the operator's own
-  settings (`write`, `src/session.zig:1060`; `replaceBinary`, `src/update.zig:779`;
-  `writeDefaultConfig`, `src/main.zig:3841`). The fourth writer was the one the model named
+  settings (`write`, `src/session.zig:1091`; `replaceBinary`, `src/update.zig:779`;
+  `writeDefaultConfig`, `src/main.zig:3837`). The fourth writer was the one the model named
   for the other three and the code did not: `write`, `edit` and `multi_edit` all go through
   `writeFileAtomic`, which renamed the temporary file over the destination without flushing
   it first, so a power loss between the rename and the disk took the bytes left a source file
   the tool said it wrote read back empty or half-written. The flush is before the rename and
-  a flush that fails leaves the destination as it was (`writeFileAtomic`, `src/net.zig:810`);
+  a flush that fails leaves the destination as it was (`writeFileAtomic`, `src/net.zig:850`);
 - one tool's own line cap the shared cut never reached: `git blame` sat at the name-redaction
   pass where the cut would have gone, so a blame of a vendored tree came back whole, was
   re-sent on every later turn, and left the redaction walk over it unbounded as well
-  (`firstLines`, `src/tool.zig:1209`);
+  (`firstLines`, `src/tool.zig:1235`);
 - the file sync without the directory entry that names it: `File.sync` covers the bytes and
   the inode, and the name lives in the parent directory, which nothing synced. A power loss
   after a write the run had already reported could drop a log created this run, a freshly
@@ -672,21 +672,21 @@ Further fixes recorded in the changelog cover these classes:
 
 - an ACP client that opened sessions without closing them, or pipelined frames faster
   than prompts finished, accumulating children and queued frames for the life of the
-  process (`max_acp_sessions`, `src/main.zig:3045`; `max_acp_queued_frames`, `src/main.zig:3071`);
+  process (`max_acp_sessions`, `src/main.zig:3041`; `max_acp_queued_frames`, `src/main.zig:3067`);
 - a reply write that failed leaving a live ACP session the client was never told about,
   holding a slot and its MCP children with no id to close it by, and a failed
   `initialize` reply marking the connection initialized anyway;
 - a named `--config` path that could not be read silently falling back to the built-in
   defaults, running with no sandbox and no denied commands where the operator asked
-  for both (`namedConfigError`, `src/main.zig:3554`);
+  for both (`namedConfigError`, `src/main.zig:3550`);
 - a `GITHUB_TOKEN` holding a control character folded silently into an anonymous
   request, arriving only as the rate-limit refusal the token was there to avoid
   (`GithubBearer`, `src/update.zig:192`);
 - help or version text answered with exit 0 over an earlier flag the parse refuses,
-  which a script cannot tell from the help it asked for (`earlyAction`, `src/main.zig:2580`);
+  which a script cannot tell from the help it asked for (`earlyAction`, `src/main.zig:2576`);
 - an ACP frame delivered twice — a client retrying after a lost reply, a relay
   replaying a frame — running the prompt again: billed twice, tools dispatched
-  twice, a second session and its MCP children minted (`acpCompletedResult`, `src/main.zig:12289`; `acpReplayFind`, `src/main.zig:12455`);
+  twice, a second session and its MCP children minted (`acpCompletedResult`, `src/main.zig:12285`; `acpReplayFind`, `src/main.zig:12451`);
 - an MCP server listing tools without a count ceiling, the byte and schema
   caps still leaving hundreds of entries the run re-sends on every turn
   (`max_tools_per_server`, `src/mcp.zig:103`);
@@ -695,13 +695,13 @@ Further fixes recorded in the changelog cover these classes:
 - a spend ceiling fed the provider's zero when it sent no usage block, so a
   cap the operator set never fired (`billedTokens`, `src/chat.zig:217`);
 - provider text reaching the operator's terminal unescaped, the one text path
-  the gutter and error-body escaping never covered (`terminalSafeAnswer`, `src/chat.zig:1419`);
+  the gutter and error-body escaping never covered (`terminalSafeAnswer`, `src/chat.zig:1414`);
 - a leading BOM reaching the prompt, a key, or a first config key, and ahead
   of a first line spelling an `AGENTS.md` fence after it, escaping the fence
-  check (`stripBom`, `src/chat.zig:1180`);
+  check (`stripBom`, `src/chat.zig:1179`);
 - a byte-budget cut stranding a base apart from its non-Latin combining mark,
   Hangul jamo, variation selector or ZWNJ, or splitting a CR/LF pair
-  (`clamp`, `src/chat.zig:1107`);
+  (`clamp`, `src/chat.zig:1106`);
 - a credential value copied out of a page carrying a Unicode space (U+00A0,
   U+3000 and the rest) that the ASCII trim set left on, riding into an
   `Authorization` header invisible on screen so every request was refused
@@ -711,7 +711,7 @@ Further fixes recorded in the changelog cover these classes:
 - a rollback name that was not durable: `update`'s `<path>.prev` hard link
   published a directory entry nobody synced, and `setup` kept no copy of the
   config it replaced at all, so a bad save had no way back
-  (`keepPreviousBinary`, `src/update.zig:689`; `run`, `src/setup.zig:294`);
+  (`keepPreviousBinary`, `src/update.zig:689`; `run`, `src/setup.zig:313`);
 - an overlapping copy done forwards: the stream shifts that drop consumed
   frames moved bytes onto themselves with a forward copy, correct only
   while ranges happened not to overlap the wrong way (`memmoveWords`,
@@ -721,7 +721,7 @@ Further fixes recorded in the changelog cover these classes:
   could repaint it or answer a terminal query;
 - doubled-separator and `.`-component spellings of `/proc/<pid>/environ`
   and `cmdline` slipping past a literal prefix check onto the same kernel
-  file (`isProcfsCredential`, `src/tool.zig:2602`).
+  file (`isProcfsCredential`, `src/tool.zig:2626`).
 
 These are regression classes to re-check. In particular, a documented or cited control
 can be inert: credential pathspecs, secret-mode checks and durability promises each
@@ -731,7 +731,7 @@ needed separate verification against actual behavior.
 
 | Control | Covers | Where |
 | --- | --- | --- |
-| System prompt names tool output, file contents and command output as data, and tells the model to report a file that gives orders | prompt injection through a file, at the model rather than in the program | `system_prompt`, `src/conversation.zig:61` |
+| System prompt names tool output, file contents and command output as data, and tells the model to report a file that gives orders | prompt injection through a file, at the model rather than in the program | `system_prompt`, `src/conversation.zig:71` |
 | The repository the updater requests is a compile-time constant, so no caller text reaches a URL | URL injection through a repository name | `default_repo`, `src/update.zig:13`; `release_api_url`, `src/update.zig:15` |
 | Host allowlist: `https` on `github.com`, `*.github.com`, `*.githubusercontent.com`, no userinfo, checked on the page URL and both asset URLs, and re-checked on the final URI after a redirect when `trusted_hosts_only` is set (`trustedGithubUrl` in `exchange`, `src/update.zig:596`) | asset and page download from a lookalike host, or a trusted first hop redirecting the bytes to an untrusted host | `hostTrusted`, `src/update.zig:126`; `trustedGithubUrl`, `src/update.zig:144`; applied in `run`, `src/update.zig:917` |
 | A refusal body is read only to tell the API's rate limit from a permission refusal, and the token is suggested only on the rate limit | a reader sent to set a token they already set, holding a scope that fixes nothing, after a 403 that was a permission refusal | `statusHint`, `src/update.zig:374`; `isRateLimited`, `src/update.zig:388` |
@@ -740,118 +740,118 @@ needed separate verification against actual behavior.
 | sha256 sidecar verified before the verdict is `replaced` | corrupted or substituted download | `checksumMatches`, `src/update.zig:228`; `installIfVerified`, `src/update.zig:822` |
 | Version comparison refuses a downgrade | installing an older build over a newer one | `compareVersions`, `src/update.zig:104`; `sameRelease`, `src/update.zig:57`; both applied in `run`, `src/update.zig:917`, at `sameRelease`, `src/update.zig:57` |
 | Atomic replace, only on `.replaced` | partial write, write on a refusal | `installIfVerified`, `src/update.zig:822`; `replaceBinary`, `src/update.zig:779` |
-| The key is refused on a plaintext `http` base URL off loopback; a `127.` host needs exactly four octets, every one range-checked | the key crossing a network path in the clear, or going to a name spelled like an address | `urlCarriesKey`, `src/net.zig:1253`; `isLoopbackHost`, `src/net.zig:1299`; `isIpv4Loopback`, `src/net.zig:1330`; enforced at `src/main.zig:1657` |
-| `discover_models` reads the provider's `GET /models` once per CLI or ACP process: redirects refused, body capped at 4 MiB, nesting at 64, 10 seconds for the whole exchange; an id over 256 bytes or holding a space, a control byte or a non-ASCII byte is dropped, repeats are named once, at most 512 are added; any failure keeps the configured list | a hostile or broken provider filling the model selector with prose, control bytes or an unbounded list, or holding the first session open | `fetchModels`, `src/main.zig:3441`; `parseModelIds`, `src/main.zig:3100`; `discoverModels`, `src/main.zig:3469` |
-| A refusal body reaches the model through the same escaping as any other untrusted server text, and a 4xx or 5xx is a refusal where a 2xx is not | a hostile server's text in the operator's terminal unescaped, or a 202 answering a request this client read as a failure and dropped | `exchange`, `src/mcp.zig:673`; `noteRefusal`, `src/mcp.zig:888`; `describeError`, `src/mcp.zig:1325` |
-| Remote MCP: `https` (or loopback `http`) urls with no userinfo, no redirect, a 4 MB response ceiling, a per-request timeout, presets off until enabled | a key or a query sent in the clear, a key replayed to a redirect target, an endpoint holding the run or its memory, a network call nobody asked for | `validUrl`, `src/mcp.zig:1816`; `exchange`, `src/mcp.zig:673`; `readAnswer`, `src/mcp.zig:779`; `toolKey`, `src/config.zig:1221` |
-| The variables named by `api_key_env` are removed from the environment tool subprocesses and local MCP servers inherit, after the key is read, in a terminal run and under `microagent acp` | a `bash: env` that prints a remote server's key into the transcript and on to the provider | `withKeys`, `src/mcp.zig:1883`; `scrubSecrets`, `src/main.zig:2835` |
-| Only `MICROAGENT_API_KEY` is read as the key | a key minted for one provider reaching another, with no hostile input at all: a variable another tool exported and a URL nobody set | `key_var`, `src/main.zig:2696`; `resolveKey`, `src/main.zig:2688` |
-| Userinfo redacted from every printed URL; every quoted diagnostic clipped and escaped | a password in the base URL copied into stderr, or a base URL carrying escape sequences repainting the terminal | `displayUrl`, `src/main.zig:2233`; `redactUserinfo`, `src/main.zig:2240`; `clip`, `src/main.zig:2276`; `quoteUntrusted`, `src/update.zig:41` |
-| Redirects unhandled | the key replayed to a host the provider names | `streamChatOnce`, `src/main.zig:5827` |
-| Argument vectors instead of a shell for `search`, `ast`, `git` | shell injection through a pattern or a path | `toolSearch`, `src/tool.zig:3541`; `toolAst`, `src/tool.zig:3579`; `toolGit`, `src/tool.zig:857` |
-| `--` separator, and a `rev` that may not start with `-` | an option smuggled in as a path or a revision | `gitArgv`, `src/tool.zig:1107`; `gitPathspecs`, `src/tool.zig:1197`; `toolSearch`, `src/tool.zig:3541`; `toolAst`, `src/tool.zig:3579` |
-| Fixed git subcommands, no writes through the `git` tool | `bash`-strength git | `gitArgv`, `src/tool.zig:1107` |
-| `git show` is given a format carrying the hash, the date and the subject, so the `Author:` and `Commit:` header lines it prints by default never reach the tool result; `log` is `--oneline` and never printed them | a commit author's name and email address re-sent to the provider on every later turn of a run that only wanted the patch | `gitArgv`, `src/tool.zig:1107`, reached through `gitIn`, `src/tool.zig:7378` |
-| Every preset tool's description ends with one sentence telling the model that a call leaves the machine and that nothing belonging to the repository under review goes in an argument | a snippet, a path, a repository name or a person's name out of the tree landing in a third party's search or wiki log to answer a coding task | `off_host_note`, `presetDescription`, `src/mcp.zig:1415` |
-| Every tool subprocess and every stdio MCP server leads its own process group; the groups are published in one table, SIGKILLed on the way out, and taken with SIGINT and SIGTERM: `forwardInterruptsToToolGroup` installs `onInterrupt` for both signals, it signals every live child group and exits 130 without running deferred MCP shutdown (with OTLP export on, the first signal leaves the exit to the exporter, which flushes within 100 ms plus its 10 s post bound while new spawns and provider requests are refused; a second exits at once: `tick`, `src/otel.zig:558`) — installed only where the run owns subprocesses, not for help, version or update | orphaned build trees and MCP servers holding resources, and a signal that leaves a build writing files | `signalGroup`, `src/tool.zig:258`; `publishChildGroup`, `src/tool.zig:340`; `onInterrupt`, `src/tool.zig:388`; `forwardInterruptsToToolGroup`, `src/tool.zig:420`; `runCapped`, `src/tool.zig:3862` |
+| The key is refused on a plaintext `http` base URL off loopback; a `127.` host needs exactly four octets, every one range-checked | the key crossing a network path in the clear, or going to a name spelled like an address | `urlCarriesKey`, `src/net.zig:1347`; `isLoopbackHost`, `src/net.zig:1393`; `isIpv4Loopback`, `src/net.zig:1424`; enforced at `src/main.zig:1657` |
+| `discover_models` reads the provider's `GET /models` once per CLI or ACP process: redirects refused, body capped at 4 MiB, nesting at 64, 10 seconds for the whole exchange; an id over 256 bytes or holding a space, a control byte or a non-ASCII byte is dropped, repeats are named once, at most 512 are added; any failure keeps the configured list | a hostile or broken provider filling the model selector with prose, control bytes or an unbounded list, or holding the first session open | `fetchModels`, `src/main.zig:3437`; `parseModelIds`, `src/main.zig:3096`; `discoverModels`, `src/main.zig:3465` |
+| A refusal body reaches the model through the same escaping as any other untrusted server text, and a 4xx or 5xx is a refusal where a 2xx is not | a hostile server's text in the operator's terminal unescaped, or a 202 answering a request this client read as a failure and dropped | `exchange`, `src/mcp.zig:673`; `noteRefusal`, `src/mcp.zig:891`; `describeError`, `src/mcp.zig:1335` |
+| Remote MCP: `https` (or loopback `http`) urls with no userinfo, no redirect, a 4 MB response ceiling, a per-request timeout, presets off until enabled | a key or a query sent in the clear, a key replayed to a redirect target, an endpoint holding the run or its memory, a network call nobody asked for | `validUrl`, `src/mcp.zig:1826`; `exchange`, `src/mcp.zig:673`; `readAnswer`, `src/mcp.zig:782`; `toolKey`, `src/config.zig:1249` |
+| The variables named by `api_key_env` are removed from the environment tool subprocesses and local MCP servers inherit, after the key is read, in a terminal run and under `microagent acp` | a `bash: env` that prints a remote server's key into the transcript and on to the provider | `withKeys`, `src/mcp.zig:1893`; `scrubSecrets`, `src/main.zig:2831` |
+| Only `MICROAGENT_API_KEY` is read as the key | a key minted for one provider reaching another, with no hostile input at all: a variable another tool exported and a URL nobody set | `key_var`, `src/main.zig:2692`; `resolveKey`, `src/main.zig:2684` |
+| Userinfo redacted from every printed URL; every quoted diagnostic clipped and escaped | a password in the base URL copied into stderr, or a base URL carrying escape sequences repainting the terminal | `displayUrl`, `src/main.zig:2229`; `redactUserinfo`, `src/main.zig:2236`; `clip`, `src/main.zig:2272`; `quoteUntrusted`, `src/update.zig:41` |
+| Redirects unhandled | the key replayed to a host the provider names | `streamChatOnce`, `src/main.zig:5823` |
+| Argument vectors instead of a shell for `search`, `ast`, `git` | shell injection through a pattern or a path | `toolSearch`, `src/tool.zig:3565`; `toolAst`, `src/tool.zig:3603`; `toolGit`, `src/tool.zig:883` |
+| `--` separator, and a `rev` that may not start with `-` | an option smuggled in as a path or a revision | `gitArgv`, `src/tool.zig:1133`; `gitPathspecs`, `src/tool.zig:1223`; `toolSearch`, `src/tool.zig:3565`; `toolAst`, `src/tool.zig:3603` |
+| Fixed git subcommands, no writes through the `git` tool | `bash`-strength git | `gitArgv`, `src/tool.zig:1133` |
+| `git show` is given a format carrying the hash, the date and the subject, so the `Author:` and `Commit:` header lines it prints by default never reach the tool result; `log` is `--oneline` and never printed them | a commit author's name and email address re-sent to the provider on every later turn of a run that only wanted the patch | `gitArgv`, `src/tool.zig:1133`, reached through `gitIn`, `src/tool.zig:7402` |
+| Every preset tool's description ends with one sentence telling the model that a call leaves the machine and that nothing belonging to the repository under review goes in an argument | a snippet, a path, a repository name or a person's name out of the tree landing in a third party's search or wiki log to answer a coding task | `off_host_note`, `presetDescription`, `src/mcp.zig:1425` |
+| Every tool subprocess and every stdio MCP server leads its own process group; the groups are published in one table, SIGKILLed on the way out, and taken with SIGINT and SIGTERM: `forwardInterruptsToToolGroup` installs `onInterrupt` for both signals, it signals every live child group and exits 130 without running deferred MCP shutdown (with OTLP export on, the first signal leaves the exit to the exporter, which flushes within 100 ms plus its 10 s post bound while new spawns and provider requests are refused; a second exits at once: `tick`, `src/otel.zig:558`) — installed only where the run owns subprocesses, not for help, version or update | orphaned build trees and MCP servers holding resources, and a signal that leaves a build writing files | `signalGroup`, `src/tool.zig:258`; `publishChildGroup`, `src/tool.zig:346`; `onInterrupt`, `src/tool.zig:401`; `forwardInterruptsToToolGroup`, `src/tool.zig:446`; `runCapped`, `src/tool.zig:3886` |
 | Output, response, frame, error-body and config caps; the response cap covers the whole response, not each field | memory exhaustion from a tool, a stream, an error body or a file | `max_tool_output`, `src/chat.zig:285`; `max_response_bytes`, `src/stream.zig:20`; `max_frame_bytes`, `src/main.zig:214`; `max_error_body_bytes`, `src/main.zig:229`; `max_config_bytes`, `src/main.zig:224` |
-| A config file that really holds a secret and whose group or other bits are set is named on stderr with the file and the remedy; it is a note, not a refusal, and a mode that cannot be read stays silent. Three places the file writes a secret in the clear are asked: the provider `api_key`, an `[[mcp]]` `env` value, and a `headers` entry whose name contains `key`, `token`, `secret`, `auth`, `cookie` or `password` (`credentialHeader`, `src/main.zig:3636`). The line names the variable to leave the key to, the server whose environment holds the one, or the header, never the value itself | the provider key, or a server token, handed to every other account on a shared machine at the umask's default mode, with the run saying nothing, while the shipped config and docs tell the operator to `chmod 600` and nothing checked | `secretInReadableFile`, `src/main.zig:3586`; `holdsConfigSecret`, `src/main.zig:3622`; `configSecretName`, `src/main.zig:3649`; called from `loadConfig`, `src/main.zig:3508` |
-| The config template a first run writes is created exclusively at `0600` under a `0700` directory, and the file and then its directory are synced before the run says it was written; a file that cannot be written or flushed is named on stderr rather than left to be read back as the operator's own settings | the first run creating a group-readable config the operator goes on to put a key in, a truncated template read back as settings, and a template whose directory entry never reached disk | `writeDefaultConfig`, `src/main.zig:3841`; modes `default_config_mode`, `src/main.zig:3909` and `default_config_dir_mode`, `src/main.zig:3910`; called from `loadConfig`, `src/main.zig:3508` |
-| A session record is synced to disk before the run moves on, and the directory entry that names the log is synced after it; the run keeps appending when either flush fails. An installed binary, a first-run config template, and a `write`, `edit` or `multi_edit` are flushed before the rename that publishes them and the parent directory is synced after it, so the name is durable along with the bytes; a flush that fails before the rename leaves the destination exactly as it was | a monitor counting records that an unclean stop then took away, a `update` that reported success over a name with nothing behind it, a source file the tool reported written read back empty or missing, and a new file whose directory entry never reached disk | `write`, `src/session.zig:1060`; `replaceBinary`, `src/update.zig:779`; `writeFileAtomic`, `src/net.zig:810`; `syncDir`, `src/net.zig:737` |
-| Requests default to `User-Agent: microagent/<version>`. Provider requests may use the configured `impersonate` preset (`none`, `opencode`, `claude-code`, `codex`, `gemini-cli`) or an explicit `User-Agent` header; explicit wins over preset, preset wins over the default. The `headers` table cannot name `Authorization` or another reserved header (`providerHeaders`, `src/config.zig:1571`; `reserved_provider_headers`, `src/config.zig:1562`), and omitting the default `User-Agent` is what `authHeaders` does then (`authHeaders`, `src/main.zig:5428`) | an access log unable to tell which client identity was configured, or a configured `headers` entry silently replacing the credential | `net.user_agent`, `src/net.zig:228`; `headers`, `src/config.zig:73` |
-| A `[sandbox]` list naming writable roots while the sandbox is off is said on stderr | a caller reading the operator's stderr as a refusal when the confinement it configured is inert | `inertWritableMessage`, `src/main.zig:3678` |
-| Tool-call index cap and a saturating cast; rejected call arguments still spend the shared response byte allowance | a provider asking for billions of slots, a wrapped index on a 32-bit build, or excessive indices bypassing the response allowance | `max_tool_calls`, `src/stream.zig:10`; `applyCallDelta`, `src/stream.zig:576`; `clampToResponseCap`, `src/stream.zig:495` |
-| Per-turn cap on what a turn's tool results add to the conversation; every call still answers, with a marker past the cap | one response asking for 64 full-size results: a 1.5 MB request billed before the next turn compacts | `max_turn_tool_output`, `src/main.zig:138`; `carriedToolResult`, `src/main.zig:6625`; `finishTurn`, `src/main.zig:6496` |
-| A tool call with no id or no name, or with arguments that are not an object, is dropped rather than dispatched, and the drop reported | a partial or malformed stream entry becoming a command | `keepRunnableCalls`, `src/stream.zig:95`; `argumentsAreAnObject`, `src/stream.zig:132`; reported by `streamChatOnce`, `src/main.zig:5827` |
-| A call whose `id` the response already carried is dropped and the first kept | a relay or proxy replaying a frame, running `bash` twice or writing a file twice | `indexOfCallId`, `src/stream.zig:121`; `keepRunnableCalls`, `src/stream.zig:95`; reported by `streamChatOnce`, `src/main.zig:5827` |
-| Credential paths refused by read, write, edit, multi_edit, search, ast and git; bash checks command words for credential names, including a name split by shell quoting or an escape (`.e''nv`, `.e\"nv`, `.e\nv`), re-walked with the three join characters deleted (`credentialWordIn`, `src/tool.zig:1687`) | credential contents sent to the provider or a credential rewritten by the model | `credentialPath`, `src/tool.zig:2641`; `credentialInCommand`, `src/tool.zig:1465`; `credential_globs`, `src/tool.zig:2226`; `toolRead`, `src/tool.zig:2700`; `toolWrite`, `src/tool.zig:2967`; `toolEdit`, `src/tool.zig:3005`; `toolMultiEdit`, `src/tool.zig:3381`; `toolSearch`, `src/tool.zig:3541`; `toolAst`, `src/tool.zig:3579`; `toolGit`, `src/tool.zig:857`; `toolBash`, `src/tool.zig:1954` |
-| The credentials refusal tells a call that would change the file from one that would not, so `ast` with `rewrite` on a credentials path gets the advice that no tool rewrites a key, not the one that sends the model to `bash` | a `write` through `--update-all` on a key file, and a model walking into the same refusal one turn later | `credentialRefusal`, `src/tool.zig:2672`; applied by `toolAst`, `src/tool.zig:3579` |
-| `search` and `ast` skip the same files as traversal globs; `git` excludes them from the diff and the show, including when the call names a path. The git half rewrites each glob into a pathspec with the leading `!` off, because git reads `!` inside a pathspec as an ordinary character and an exclusion naming `!.env` matched nothing; a directory entry is excluded with its contents, and a bare name carries git's `**/` prefix beside the anchored spelling, because a pathspec holding no `/` and no wildcard is anchored at the repository root and excluded only the top-level copy | a credential reaching the provider through a match or a patch, including a committed `.env` at a path depth, or every file under a `.secrets/` directory | `credential_globs`, `src/tool.zig:2226`; `credential_pathspecs`, `src/tool.zig:2355`; `gitPathspecs`, `src/tool.zig:1197` |
-| `write` refuses a call with no `content` | a truncated or forgotten argument emptying a file | `toolWrite`, `src/tool.zig:2967` |
-| `write` holds `content` to the same 64 MB ceiling `edit` and `multi_edit` hold the file they leave behind to; `git blame` is cut at the `limit` the schema advertises, before the name-redaction walk | a provider that ignores its own `max_tokens` filling the operator's disk, or the whole history of a vendored file in one tool result, re-sent every turn | `max_edited_bytes`, `src/tool.zig:37`; `firstLines`, `src/tool.zig:1209`; refused by `toolWrite`, `src/tool.zig:2967` |
-| `edit` and `multi_edit` refuse a replacement equal to, or still containing, the text it replaces | a re-issued call rewriting the same file twice | `applyEdit`, `src/tool.zig:3069` |
-| `write`, `edit` and `multi_edit` write through a rename, following a symlink and keeping the destination's permission bits | a half-written file where a whole one was, a link replaced by a regular file, a `0600` file coming back `0644` | `writeFileAtomic`, `src/net.zig:810`; `permission_bits`, `src/net.zig:775`; `resolveSymlinkTarget`, `src/net.zig:672` |
-| `bash` timeout capped at 600 s and clipped to the budget left | model-chosen commands running with no deadline | `max_bash_timeout_ms`, `src/tool.zig:58`; `bashTimeoutMs`, `src/tool.zig:1361`; `Budget`, `src/main.zig:3985` |
-| Opt-in `[sandbox] enabled = true` confines writes: Landlock on Linux, a Seatbelt profile on macOS, `/` read-only with each writable root granted, binding through `PR_SET_NO_NEW_PRIVS` and `landlock_restrict_self`; in process, `isPathWritable` refuses `write`, `edit`, `multi_edit` and an `ast --rewrite` outside the roots, and an empty roots slice is the only way that restriction lifts. The roots are the working directory, `/tmp`, the session log directory, each `writable` entry, and `$TMPDIR` ([usage.md](usage.md#sandbox)); under `microagent acp` the working directory is the one the process was launched in, because the roots are fixed before a session changes into the client's `cwd`, and a session outside them is named on stderr | a model-driven write reaching `~/.ssh/authorized_keys`, a shell rc file, or any path outside the working tree | `applySandbox`, `src/sandbox.zig:461`; `applyLandlock`, `src/sandbox.zig:291`; `resolveWritableRoots`, `src/sandbox.zig:61`; `isPathWritable`, `src/sandbox.zig:158`; applied in `runMain`, `src/main.zig:608` (the `sandbox_unenforced_note`, `src/main.zig:2812`), and in `runAcp`, `src/main.zig:13303`, at `src/main.zig:12833`; refused by `toolWrite`, `src/tool.zig:2967`, `toolEdit`, `src/tool.zig:3005`, `toolMultiEdit`, `src/tool.zig:3381` and `toolAst`, `src/tool.zig:3579` |
-| A tool call's deadline covers the wait for the child as well as the drain of its pipes, and the process group is signalled when it passes | a command that closes both pipes and then sleeps holding the turn, the process-group reap never firing, and `--budget` not kept | `waitBounded`, `src/tool.zig:3983`; deadline taken by `runCapped`, `src/tool.zig:3862` |
-| `max_tokens` on every request | one turn generating until the provider's own limit stops it | `default_max_tokens`, `src/main.zig:161`; `buildBody`, `src/main.zig:5386` |
-| `--max-spend-tokens` stops starting turns once the run has billed that many tokens, counted before each turn; before the first turn that starts at or past 80% of the cap it prints `<spent> of the <cap> token ceiling spent after <n> turn(s)` on stderr, once per run; a cap under 2, or a turn that jumps from below 80% to the cap, gets only the stop line | a run whose conversation re-sends itself every turn, billing more with fewer turns; a run started without a ceiling | `optionalCeiling`, `src/main.zig:2254`; `spendCeilingReached`, `src/main.zig:4119`; `spend_alarm_percent`, `src/main.zig:4107`; `spendAlarmDue`, `src/main.zig:4126`; `spendNotice`, `src/main.zig:4168`; printed and checked by `run`, `src/main.zig:4199` |
-| A failed subprocess keeps what it printed and reports its failure or nonzero exit status | a build, search or git command that printed useful output before failing reaching the model as a bare error or a clean result | `failedOutput`, `src/tool.zig:783`; `captureResult`, `src/tool.zig:553`; `Partial`, `src/tool.zig:3832` |
-| An `ast --rewrite` whose replacement still matches the pattern's own literal text is refused, as is a pattern of metavariables alone | a rewrite that re-applies itself to its own output on the next run | `astRewriteRefusal`, `src/tool.zig:3722`; test at `src/tool.zig:8090` |
-| Control bytes escaped in the gutter and scrubbed in error bodies, bounded through one helper; a stdio MCP server's stderr is piped and drained through `terminalSafe` (`drainStderr`, `src/mcp.zig:330`, spawned in `spawnOne`, `src/mcp.zig:2380`, joined in `reap`, `src/mcp.zig:238` after the group kill closes the pipe), so it is no longer the one unescaped path. A drain thread that cannot start stops and skips the server rather than leaving it blocked on a full pipe | terminal escape injection from repo content, a command-line argument, a config key, a value out of the release body, or a hostile or compromised MCP server's diagnostics | `toolCallLine`, `src/tool.zig:1326`; `terminalSafe`, `src/chat.zig:1561`; `chat.safeText`, `src/chat.zig:1259`; `drainStderr`, `src/mcp.zig:330`; `clip`, `src/main.zig:2276`; `quoteUntrusted`, `src/update.zig:41` |
-| Non-JSON frames counted and reported; a stream without `[DONE]` fails the turn; provider error fields are parsed as JSON, and null is not an error | a truncated or failed answer read as a finished one | `applyFrame`, `src/stream.zig:660`; `streamChatOnce`, `src/main.zig:5827`; `truncatedNotice`, `src/stream.zig:26`; `noteStreamError`, `src/stream.zig:238` |
+| A config file that really holds a secret and whose group or other bits are set is named on stderr with the file and the remedy; it is a note, not a refusal, and a mode that cannot be read stays silent. Three places the file writes a secret in the clear are asked: the provider `api_key`, an `[[mcp]]` `env` value, and a `headers` entry whose name contains `key`, `token`, `secret`, `auth`, `cookie` or `password` (`credentialHeader`, `src/main.zig:3632`). The line names the variable to leave the key to, the server whose environment holds the one, or the header, never the value itself | the provider key, or a server token, handed to every other account on a shared machine at the umask's default mode, with the run saying nothing, while the shipped config and docs tell the operator to `chmod 600` and nothing checked | `secretInReadableFile`, `src/main.zig:3582`; `holdsConfigSecret`, `src/main.zig:3618`; `configSecretName`, `src/main.zig:3645`; called from `loadConfig`, `src/main.zig:3504` |
+| The config template a first run writes is created exclusively at `0600` under a `0700` directory, and the file and then its directory are synced before the run says it was written; a file that cannot be written or flushed is named on stderr rather than left to be read back as the operator's own settings | the first run creating a group-readable config the operator goes on to put a key in, a truncated template read back as settings, and a template whose directory entry never reached disk | `writeDefaultConfig`, `src/main.zig:3837`; modes `default_config_mode`, `src/main.zig:3905` and `default_config_dir_mode`, `src/main.zig:3906`; called from `loadConfig`, `src/main.zig:3504` |
+| A session record is synced to disk before the run moves on, and the directory entry that names the log is synced after it; the run keeps appending when either flush fails. An installed binary, a first-run config template, and a `write`, `edit` or `multi_edit` are flushed before the rename that publishes them and the parent directory is synced after it, so the name is durable along with the bytes; a flush that fails before the rename leaves the destination exactly as it was | a monitor counting records that an unclean stop then took away, a `update` that reported success over a name with nothing behind it, a source file the tool reported written read back empty or missing, and a new file whose directory entry never reached disk | `write`, `src/session.zig:1091`; `replaceBinary`, `src/update.zig:779`; `writeFileAtomic`, `src/net.zig:850`; `syncDir`, `src/net.zig:737` |
+| Requests default to `User-Agent: microagent/<version>`. Provider requests may use the configured `impersonate` preset (`none`, `opencode`, `claude-code`, `codex`, `gemini-cli`) or an explicit `User-Agent` header; explicit wins over preset, preset wins over the default. The `headers` table cannot name `Authorization` or another reserved header (`providerHeaders`, `src/config.zig:1601`; `reserved_provider_headers`, `src/config.zig:1592`), and omitting the default `User-Agent` is what `authHeaders` does then (`authHeaders`, `src/main.zig:5424`) | an access log unable to tell which client identity was configured, or a configured `headers` entry silently replacing the credential | `net.user_agent`, `src/net.zig:228`; `headers`, `src/config.zig:73` |
+| A `[sandbox]` list naming writable roots while the sandbox is off is said on stderr | a caller reading the operator's stderr as a refusal when the confinement it configured is inert | `inertWritableMessage`, `src/main.zig:3674` |
+| Tool-call index cap and a saturating cast; rejected call arguments still spend the shared response byte allowance | a provider asking for billions of slots, a wrapped index on a 32-bit build, or excessive indices bypassing the response allowance | `max_tool_calls`, `src/stream.zig:10`; `applyCallDelta`, `src/stream.zig:614`; `clampToResponseCap`, `src/stream.zig:533` |
+| Per-turn cap on what a turn's tool results add to the conversation; every call still answers, with a marker past the cap | one response asking for 64 full-size results: a 1.5 MB request billed before the next turn compacts | `max_turn_tool_output`, `src/main.zig:138`; `carriedToolResult`, `src/main.zig:6621`; `finishTurn`, `src/main.zig:6492` |
+| A tool call with no id or no name, or with arguments that are not an object, is dropped rather than dispatched, and the drop reported | a partial or malformed stream entry becoming a command | `keepRunnableCalls`, `src/stream.zig:95`; `argumentsAreAnObject`, `src/stream.zig:132`; reported by `streamChatOnce`, `src/main.zig:5823` |
+| A call whose `id` the response already carried is dropped and the first kept | a relay or proxy replaying a frame, running `bash` twice or writing a file twice | `indexOfCallId`, `src/stream.zig:121`; `keepRunnableCalls`, `src/stream.zig:95`; reported by `streamChatOnce`, `src/main.zig:5823` |
+| Credential paths refused by read, write, edit, multi_edit, search, ast and git; bash checks command words for credential names, including a name split by shell quoting or an escape (`.e''nv`, `.e\"nv`, `.e\nv`), re-walked with the three join characters deleted (`credentialWordIn`, `src/tool.zig:1713`) | credential contents sent to the provider or a credential rewritten by the model | `credentialPath`, `src/tool.zig:2665`; `credentialInCommand`, `src/tool.zig:1491`; `credential_globs`, `src/tool.zig:2250`; `toolRead`, `src/tool.zig:2724`; `toolWrite`, `src/tool.zig:2991`; `toolEdit`, `src/tool.zig:3029`; `toolMultiEdit`, `src/tool.zig:3405`; `toolSearch`, `src/tool.zig:3565`; `toolAst`, `src/tool.zig:3603`; `toolGit`, `src/tool.zig:883`; `toolBash`, `src/tool.zig:1979` |
+| The credentials refusal tells a call that would change the file from one that would not, so `ast` with `rewrite` on a credentials path gets the advice that no tool rewrites a key, not the one that sends the model to `bash` | a `write` through `--update-all` on a key file, and a model walking into the same refusal one turn later | `credentialRefusal`, `src/tool.zig:2696`; applied by `toolAst`, `src/tool.zig:3603` |
+| `search` and `ast` skip the same files as traversal globs; `git` excludes them from the diff and the show, including when the call names a path. The git half rewrites each glob into a pathspec with the leading `!` off, because git reads `!` inside a pathspec as an ordinary character and an exclusion naming `!.env` matched nothing; a directory entry is excluded with its contents, and a bare name carries git's `**/` prefix beside the anchored spelling, because a pathspec holding no `/` and no wildcard is anchored at the repository root and excluded only the top-level copy | a credential reaching the provider through a match or a patch, including a committed `.env` at a path depth, or every file under a `.secrets/` directory | `credential_globs`, `src/tool.zig:2250`; `credential_pathspecs`, `src/tool.zig:2379`; `gitPathspecs`, `src/tool.zig:1223` |
+| `write` refuses a call with no `content` | a truncated or forgotten argument emptying a file | `toolWrite`, `src/tool.zig:2991` |
+| `write` holds `content` to the same 64 MB ceiling `edit` and `multi_edit` hold the file they leave behind to; `git blame` is cut at the `limit` the schema advertises, before the name-redaction walk | a provider that ignores its own `max_tokens` filling the operator's disk, or the whole history of a vendored file in one tool result, re-sent every turn | `max_edited_bytes`, `src/tool.zig:37`; `firstLines`, `src/tool.zig:1235`; refused by `toolWrite`, `src/tool.zig:2991` |
+| `edit` and `multi_edit` refuse a replacement equal to, or still containing, the text it replaces | a re-issued call rewriting the same file twice | `applyEdit`, `src/tool.zig:3093` |
+| `write`, `edit` and `multi_edit` write through a rename, following a symlink and keeping the destination's permission bits | a half-written file where a whole one was, a link replaced by a regular file, a `0600` file coming back `0644` | `writeFileAtomic`, `src/net.zig:850`; `permission_bits`, `src/net.zig:775`; `resolveSymlinkTarget`, `src/net.zig:672` |
+| `bash` timeout capped at 600 s and clipped to the budget left | model-chosen commands running with no deadline | `max_bash_timeout_ms`, `src/tool.zig:58`; `bashTimeoutMs`, `src/tool.zig:1387`; `Budget`, `src/main.zig:3981` |
+| Opt-in `[sandbox] enabled = true` confines writes: Landlock on Linux, a Seatbelt profile on macOS, `/` read-only with each writable root granted, binding through `PR_SET_NO_NEW_PRIVS` and `landlock_restrict_self`; in process, `isPathWritable` refuses `write`, `edit`, `multi_edit` and an `ast --rewrite` outside the roots, and an empty roots slice is the only way that restriction lifts. The roots are the working directory, `/tmp`, the session log directory, each `writable` entry, and `$TMPDIR` ([usage.md](usage.md#sandbox)); under `microagent acp` the working directory is the one the process was launched in, because the roots are fixed before a session changes into the client's `cwd`, and a session outside them is named on stderr | a model-driven write reaching `~/.ssh/authorized_keys`, a shell rc file, or any path outside the working tree | `applySandbox`, `src/sandbox.zig:461`; `applyLandlock`, `src/sandbox.zig:291`; `resolveWritableRoots`, `src/sandbox.zig:61`; `isPathWritable`, `src/sandbox.zig:158`; applied in `runMain`, `src/main.zig:608` (the `sandbox_unenforced_note`, `src/main.zig:2808`), and in `runAcp`, `src/main.zig:13299`, at `src/main.zig:12833`; refused by `toolWrite`, `src/tool.zig:2991`, `toolEdit`, `src/tool.zig:3029`, `toolMultiEdit`, `src/tool.zig:3405` and `toolAst`, `src/tool.zig:3603` |
+| A tool call's deadline covers the wait for the child as well as the drain of its pipes, and the process group is signalled when it passes | a command that closes both pipes and then sleeps holding the turn, the process-group reap never firing, and `--budget` not kept | `waitBounded`, `src/tool.zig:4007`; deadline taken by `runCapped`, `src/tool.zig:3886` |
+| `max_tokens` on every request | one turn generating until the provider's own limit stops it | `default_max_tokens`, `src/main.zig:161`; `buildBody`, `src/main.zig:5382` |
+| `--max-spend-tokens` stops starting turns once the run has billed that many tokens, counted before each turn; before the first turn that starts at or past 80% of the cap it prints `<spent> of the <cap> token ceiling spent after <n> turn(s)` on stderr, once per run; a cap under 2, or a turn that jumps from below 80% to the cap, gets only the stop line | a run whose conversation re-sends itself every turn, billing more with fewer turns; a run started without a ceiling | `optionalCeiling`, `src/main.zig:2250`; `spendCeilingReached`, `src/main.zig:4115`; `spend_alarm_percent`, `src/main.zig:4103`; `spendAlarmDue`, `src/main.zig:4122`; `spendNotice`, `src/main.zig:4164`; printed and checked by `run`, `src/main.zig:4195` |
+| A failed subprocess keeps what it printed and reports its failure or nonzero exit status | a build, search or git command that printed useful output before failing reaching the model as a bare error or a clean result | `failedOutput`, `src/tool.zig:809`; `captureResult`, `src/tool.zig:579`; `Partial`, `src/tool.zig:3856` |
+| An `ast --rewrite` whose replacement still matches the pattern's own literal text is refused, as is a pattern of metavariables alone | a rewrite that re-applies itself to its own output on the next run | `astRewriteRefusal`, `src/tool.zig:3746`; test at `src/tool.zig:8090` |
+| Control bytes escaped in the gutter and scrubbed in error bodies, bounded through one helper; a stdio MCP server's stderr is piped and drained through `terminalSafe` (`drainStderr`, `src/mcp.zig:330`, spawned in `spawnOne`, `src/mcp.zig:2390`, joined in `reap`, `src/mcp.zig:238` after the group kill closes the pipe), so it is no longer the one unescaped path. A drain thread that cannot start stops and skips the server rather than leaving it blocked on a full pipe | terminal escape injection from repo content, a command-line argument, a config key, a value out of the release body, or a hostile or compromised MCP server's diagnostics | `toolCallLine`, `src/tool.zig:1352`; `terminalSafe`, `src/chat.zig:1556`; `chat.safeText`, `src/chat.zig:1258`; `drainStderr`, `src/mcp.zig:330`; `clip`, `src/main.zig:2272`; `quoteUntrusted`, `src/update.zig:41` |
+| Non-JSON frames counted and reported; a stream without `[DONE]` fails the turn; provider error fields are parsed as JSON, and null is not an error | a truncated or failed answer read as a finished one | `applyFrame`, `src/stream.zig:714`; `streamChatOnce`, `src/main.zig:5823`; `truncatedNotice`, `src/stream.zig:26`; `noteStreamError`, `src/stream.zig:251` |
 | A REPL line over 32 MiB ends the run with exit 2 rather than being truncated, a prompt past a ceiling ends the session with that run's own exit status, and `/quit` or EOF exits 0 | a truncated prompt sent as a whole, and a session that keeps spending after a ceiling was reached without the caller being told | `replPrompt`, `src/main.zig:933`; cap `max_prompt_bytes`, `src/main.zig:911`; the loop's exits in `runMain`, `src/main.zig:608` (oversized line, read failure, `/quit` or EOF) and `exit_incomplete`, `src/main.zig:152` (ceiling) |
-| Jittered Fibonacci backoff for HTTP 5xx and 429, transient failures before the full request is sent, and a clean close before response headers. The latter can replay a billable request. A stalled flush or response head, truncated headers, or an HTTP 408, 425 or 409 ends the turn. HTTP 429 counts separately under the same configured limit and backoff. A provider error frame is retried under that policy only with no content, tool calls, reported usage or malformed frames. An HTTP `Retry-After` is capped at 120 s and can raise the backoff before jitter. A wait the time budget cannot cover ends the turn. A release download, a GET, has its own retry schedule. The jitter value is drawn by `nextJitter`, `src/main.zig:5508`: OS randomness unless a test or simulated run handed a pool in, consumed in order with OS fallback past it, so two deployments cannot be timed into lockstep by a pool nobody can set from the outside | a dropped connection or a 5xx ending the run; a billable response replayed; a malformed date overflowing clock arithmetic; a wait outliving the budget; a download hammering an API inside the window it was told to stay out of | `sendRequest`, `src/main.zig:5407`; `streamChatOnce`, `src/main.zig:5827`; `waitBeforeRetry`, `src/main.zig:6738`; `retryablePostStatus`, `src/net.zig:1455`; `retryableStatus`, `src/net.zig:1441`; `retryBackoffMs`, `src/net.zig:1425`; `retryAfterValueMs`, `src/net.zig:1506`; `httpDateYear`, `src/net.zig:1692`; `retryWaitMs`, `src/main.zig:6794`; `waitMs`, `src/update.zig:475`; `fetchOnce`, `src/update.zig:529` |
-| Three consecutive repeat rounds end the run with exit 3. A round repeats when it has built-in non-writing calls and all their name/argument pairs were in the preceding turn. New pairs reset the count; write-only turns do not increment it and clear the saved set. Writing calls and unknown tool names are excluded; losing history to an allocation failure costs only this bound | a stuck model re-sending the whole conversation for an answer it already has, at a thousand billed turns by the default ceiling | `stuck_repeat_turns`, `src/main.zig:4502`; `repeatedTurn`, `src/main.zig:4643`; `isRepeatable`, `src/main.zig:4616`; applied in `runTurn`, `src/main.zig:4687` |
-| Session log created exclusively at `0o600`, with new store directories at `0o700`; one prune after creation orders this program's log names by timestamp, suffix and path, applies count and age limits, and leaves the store unchanged if listing fails; working directories under the home are recorded with a home-relative marker; a log opened from a chosen instant stamps every record from it and records zero elapsed (`recordElapsedMs`, `src/main.zig:5524`, through `isPinned`, `src/session.zig:988`), so no wall-clock duration leaks beside the pinned timestamp | one run erasing another's log; unbounded growth; unrelated accounts reading run metadata or listing log names; the home account name appearing in the recorded working directory | `createSessionLog`, `src/session.zig:201`; `log_file_mode`, `src/session.zig:160`; `log_dir_mode`, `src/session.zig:161`; `recordCwd`, `src/session.zig:376`; `pruneSessionsTo`, `src/session.zig:726`; `logName`, `src/session.zig:639`; `max_session_logs`, `src/session.zig:567`; `max_session_log_age_days`, `src/session.zig:579` |
-| Connection setup and request write/read deadlines, and cancellation at the configured run deadline | a silent provider holding a run open during TLS, headers or streaming | `default_stall_timeout_s`, `src/main.zig:164`; `openChatRequest`, `src/main.zig:5753`; `withStallTimeout`, `src/main.zig:5446`; `streamChat`, `src/main.zig:5686` |
+| Jittered Fibonacci backoff for HTTP 5xx and 429, transient failures before the full request is sent, and a clean close before response headers. The latter can replay a billable request. A stalled flush or response head, truncated headers, or an HTTP 408, 425 or 409 ends the turn. HTTP 429 counts separately under the same configured limit and backoff. A provider error frame is retried under that policy only with no content, tool calls, reported usage or malformed frames. An HTTP `Retry-After` is capped at 120 s and can raise the backoff before jitter. A wait the time budget cannot cover ends the turn. A release download, a GET, has its own retry schedule. The jitter value is drawn by `nextJitter`, `src/main.zig:5504`: OS randomness unless a test or simulated run handed a pool in, consumed in order with OS fallback past it, so two deployments cannot be timed into lockstep by a pool nobody can set from the outside | a dropped connection or a 5xx ending the run; a billable response replayed; a malformed date overflowing clock arithmetic; a wait outliving the budget; a download hammering an API inside the window it was told to stay out of | `sendRequest`, `src/main.zig:5403`; `streamChatOnce`, `src/main.zig:5823`; `waitBeforeRetry`, `src/main.zig:6734`; `retryablePostStatus`, `src/net.zig:1549`; `retryableStatus`, `src/net.zig:1535`; `retryBackoffMs`, `src/net.zig:1519`; `retryAfterValueMs`, `src/net.zig:1600`; `httpDateYear`, `src/net.zig:1786`; `retryWaitMs`, `src/main.zig:6790`; `waitMs`, `src/update.zig:475`; `fetchOnce`, `src/update.zig:529` |
+| Three consecutive repeat rounds end the run with exit 3. A round repeats when it has built-in non-writing calls and all their name/argument pairs were in the preceding turn. New pairs reset the count; write-only turns do not increment it and clear the saved set. Writing calls and unknown tool names are excluded; losing history to an allocation failure costs only this bound | a stuck model re-sending the whole conversation for an answer it already has, at a thousand billed turns by the default ceiling | `stuck_repeat_turns`, `src/main.zig:4498`; `repeatedTurn`, `src/main.zig:4639`; `isRepeatable`, `src/main.zig:4612`; applied in `runTurn`, `src/main.zig:4683` |
+| Session log created exclusively at `0o600`, with new store directories at `0o700`; one prune after creation orders this program's log names by timestamp, suffix and path, applies count and age limits, and leaves the store unchanged if listing fails; working directories under the home are recorded with a home-relative marker; a log opened from a chosen instant stamps every record from it and records zero elapsed (`recordElapsedMs`, `src/main.zig:5520`, through `isPinned`, `src/session.zig:1019`), so no wall-clock duration leaks beside the pinned timestamp | one run erasing another's log; unbounded growth; unrelated accounts reading run metadata or listing log names; the home account name appearing in the recorded working directory | `createSessionLog`, `src/session.zig:201`; `log_file_mode`, `src/session.zig:160`; `log_dir_mode`, `src/session.zig:161`; `recordCwd`, `src/session.zig:407`; `pruneSessionsTo`, `src/session.zig:757`; `logName`, `src/session.zig:670`; `max_session_logs`, `src/session.zig:598`; `max_session_log_age_days`, `src/session.zig:610` |
+| Connection setup and request write/read deadlines, and cancellation at the configured run deadline | a silent provider holding a run open during TLS, headers or streaming | `default_stall_timeout_s`, `src/main.zig:164`; `openChatRequest`, `src/main.zig:5749`; `withStallTimeout`, `src/main.zig:5442`; `streamChat`, `src/main.zig:5682` |
 | Tool subprocess arguments reject interior NUL bytes before spawn | the OS executing a truncated argument different from the checked model command | `ToolChild`, `src/tool.zig:89` |
-| MCP initialization and tool requests share the caller's deadline; stdio writes and reads share that deadline; complete lines and cumulative reply bytes stay within the response allowance; structured results allocate only their capped prefix | a server blocking a tool call past its budget, or replies and retained results growing memory without bound | `handshake`, `src/mcp.zig:2478`; `Servers.call`, `src/mcp.zig:1094`; `writeStdio`, `src/mcp.zig:309`; `request`, `src/mcp.zig:419`; `readLine`, `src/mcp.zig:367`; `cappedJson`, `src/mcp.zig:1295` |
+| MCP initialization and tool requests share the caller's deadline; stdio writes and reads share that deadline; complete lines and cumulative reply bytes stay within the response allowance; structured results allocate only their capped prefix | a server blocking a tool call past its budget, or replies and retained results growing memory without bound | `handshake`, `src/mcp.zig:2488`; `Servers.call`, `src/mcp.zig:1101`; `writeStdio`, `src/mcp.zig:309`; `request`, `src/mcp.zig:419`; `readLine`, `src/mcp.zig:367`; `cappedJson`, `src/mcp.zig:1305` |
 | MCP JSON nesting is limited to 256 levels before a parsed tree reaches schema, result or error serialization | a small reply with deeply nested arrays or objects crashing the run despite its byte ceiling | `max_frame_depth`, `src/mcp.zig:56`; `parseFrame`, `src/mcp.zig:546` |
-| MCP catalog pages share a 4 MiB JSON allowance and the original handshake deadline; repeated or invalid cursors fail discovery, and only complete catalogs are offered | partial tool discovery and a server expanding retained metadata through unlimited pages | `readTools`, `src/mcp.zig:2546`; `buildTools`, `src/mcp.zig:2603` |
-| One MCP server may offer at most 128 tools; past that the first 128 stand and the rest are skipped with a note on stderr, as an unspellable name is | a server listing hundreds of tools at the schema ceiling, filling megabytes of every later request the run re-sends | `max_tools_per_server`, `src/mcp.zig:103`; enforced in `buildTools`, `src/mcp.zig:2603` |
-| A redelivered ACP `session/new`/`session/prompt` frame replays its completed result instead of running again: the by-hash completed cache holds the last 16 results of at most 64 KB each (`acpCompletedResult`, `src/main.zig:12289`), and a duplicate prompt under the same JSON-RPC id replays the stored terminal response within the last 128 (`acpReplayFind`, `src/main.zig:12455`); only a completed result is cached, so a still-running or failed request runs again on redelivery, and an id reused for different params is a different request | a client or relay retrying after a lost reply billing the provider twice, dispatching `bash` twice, minting a second session and its MCP children, or growing the retention without bound | `max_acp_completed`, `src/main.zig:3060`; `max_acp_cached_result_bytes`, `src/main.zig:3065`; `max_acp_prompt_replays`, `src/main.zig:3081`; `acpFrameHash`, `src/main.zig:12282` |
+| MCP catalog pages share a 4 MiB JSON allowance and the original handshake deadline; repeated or invalid cursors fail discovery, and only complete catalogs are offered | partial tool discovery and a server expanding retained metadata through unlimited pages | `readTools`, `src/mcp.zig:2556`; `buildTools`, `src/mcp.zig:2613` |
+| One MCP server may offer at most 128 tools; past that the first 128 stand and the rest are skipped with a note on stderr, as an unspellable name is | a server listing hundreds of tools at the schema ceiling, filling megabytes of every later request the run re-sends | `max_tools_per_server`, `src/mcp.zig:103`; enforced in `buildTools`, `src/mcp.zig:2613` |
+| A redelivered ACP `session/new`/`session/prompt` frame replays its completed result instead of running again: the by-hash completed cache holds the last 16 results of at most 64 KB each (`acpCompletedResult`, `src/main.zig:12285`), and a duplicate prompt under the same JSON-RPC id replays the stored terminal response within the last 128 (`acpReplayFind`, `src/main.zig:12451`); only a completed result is cached, so a still-running or failed request runs again on redelivery, and an id reused for different params is a different request | a client or relay retrying after a lost reply billing the provider twice, dispatching `bash` twice, minting a second session and its MCP children, or growing the retention without bound | `max_acp_completed`, `src/main.zig:3056`; `max_acp_cached_result_bytes`, `src/main.zig:3061`; `max_acp_prompt_replays`, `src/main.zig:3077`; `acpFrameHash`, `src/main.zig:12278` |
 | The flattened ACP prompt is capped at 32 MiB and refused past it rather than truncated; a base64 blob resource is carried as its URI and size, never its bytes | a client attaching a multi-megabyte resource billed on every later turn of the session, and a cut prompt read as the prompt the user sent | `max_prompt_bytes`, `src/acp.zig:250`; enforced in `parsePrompt`, `src/acp.zig:252` |
-| A provider that sends no usage block is priced by bytes for the spend ceiling — request bytes plus streamed bytes at three bytes to a token, ceiling-rounded — instead of counting the zero it reported; a provider that reports a total keeps it | a silent provider billing every turn while a ceiling fed zeros never fires, so the run spends without bound under a cap the operator set | `billedTokens`, `src/chat.zig:217`; `bytes_per_est_token`, `src/chat.zig:197`; priced in `runTurn`, `src/main.zig:4687` |
-| Streamed model text to a terminal is escaped at both flushes — the streaming prefix (`writeOutPrefix`, `src/main.zig:6299`) and the final tail — while piped stdout keeps the bytes exactly; an allocation failure there falls back to the raw bytes | a provider, or a prompt-injected tool result the model quotes back, streaming an ESC hyperlink or CSI sequence onto the operator's terminal | `terminalSafeAnswer`, `src/chat.zig:1419`; call sites in `flushAnswer`, `src/main.zig:6193`, and `writeOutPrefix`, `src/main.zig:6299` |
-| Every text file the program reads on the operator's behalf goes through one BOM strip — config, skills, `AGENTS.md`, `read` whole and ranged — so a leading U+FEFF never reaches the prompt, a key, or a first config key | a BOM ahead of a first line spelling a fence after it escaping the fence check, an invisible character ahead of a shown file an `edit` then cannot match, and a config whose first key matches nothing | `stripBom`, `src/chat.zig:1180` |
-| The byte-budget cut (`clamp`) is fuzzed at every corpus cut, and keeps a cut whole at grapheme boundaries it previously stranded: a base with a non-Latin combining mark, a Hangul jamo vowel or trail, a variation selector, ZWNJ, or a CR/LF pair | a cut leaving a base that renders as a different syllable without its mark, a bare carriage return, or half a cluster in the request body or on the terminal | `clamp`, `src/chat.zig:1107`; `fuzzClamp`, `src/chat.zig:2754` |
-| The MCP frame-depth guard and the ACP replay key are fuzzed | a frame the fast byte walk clears but the tokenizer refuses (or the reverse), and a replay key that collides two distinct prompts into one stored answer | `fuzzFrameDepth`, `src/mcp.zig:3287`; `exceedsFrameDepth`, `src/mcp.zig:499`; `refuseDeepFrame`, `src/mcp.zig:558`; `fuzzReplayKey`, `src/main.zig:12581`; `acpReplayKey`, `src/main.zig:12444` |
-| MCP and ACP header values refuse control bytes | a header value splitting a line or smuggling a second header into a request | `validHeaderValue`, `src/mcp.zig:1870` |
-| Every flag value and environment variable read is trimmed of Unicode spaces at its ends as well as ASCII whitespace — no-break, ideographic, narrow no-break, line/paragraph separator and the rest — applied until neither set has more to take, interior spaces left as the operator wrote them | a copied key, token, URL, model id, temperature or path carrying a Unicode space into an Authorization header, request body or default path, invisible on screen so the refusal looks like the value is right; a whitespace-only Unicode value reading as a value | `trimEnvValue`, `src/net.zig:83`; `githubBearer`, `src/update.zig:210`; `answer`, `src/setup.zig:83` |
-| `setup` keeps the config it replaces beside the save as `<path>.bak` (one copy, `0600`, through the atomic writer — tightened before and after the write, because the writer carries an existing destination's mode over — named on stderr; best-effort — a copy that cannot be kept costs the way back, never the save), and `update` syncs the directory entry of the `<path>.prev` hard link it keeps before returning; `make install` to a live prefix keeps the same `microagent.prev` copy and fsyncs the staged binary and its directory, while a DESTDIR staging install keeps no copy | a bad wizard save with no way back but re-answering, a previous api_key published at the rollback copy's inherited mode, and a rollback binary whose name a power loss drops while only its bytes were durable | `run`, `src/setup.zig:294`; `keepPreviousBinary`, `src/update.zig:689`; `install`, `Makefile:1033` |
+| A provider that sends no usage block is priced by bytes for the spend ceiling — request bytes plus streamed bytes at three bytes to a token, ceiling-rounded — instead of counting the zero it reported; a provider that reports a total keeps it | a silent provider billing every turn while a ceiling fed zeros never fires, so the run spends without bound under a cap the operator set | `billedTokens`, `src/chat.zig:217`; `bytes_per_est_token`, `src/chat.zig:197`; priced in `runTurn`, `src/main.zig:4683` |
+| Streamed model text to a terminal is escaped at both flushes — the streaming prefix (`writeOutPrefix`, `src/main.zig:6295`) and the final tail — while piped stdout keeps the bytes exactly; an allocation failure there falls back to the raw bytes | a provider, or a prompt-injected tool result the model quotes back, streaming an ESC hyperlink or CSI sequence onto the operator's terminal | `terminalSafeAnswer`, `src/chat.zig:1414`; call sites in `flushAnswer`, `src/main.zig:6189`, and `writeOutPrefix`, `src/main.zig:6295` |
+| Every text file the program reads on the operator's behalf goes through one BOM strip — config, skills, `AGENTS.md`, `read` whole and ranged — so a leading U+FEFF never reaches the prompt, a key, or a first config key | a BOM ahead of a first line spelling a fence after it escaping the fence check, an invisible character ahead of a shown file an `edit` then cannot match, and a config whose first key matches nothing | `stripBom`, `src/chat.zig:1179` |
+| The byte-budget cut (`clamp`) is fuzzed at every corpus cut, and keeps a cut whole at grapheme boundaries it previously stranded: a base with a non-Latin combining mark, a Hangul jamo vowel or trail, a variation selector, ZWNJ, or a CR/LF pair | a cut leaving a base that renders as a different syllable without its mark, a bare carriage return, or half a cluster in the request body or on the terminal | `clamp`, `src/chat.zig:1106`; `fuzzClamp`, `src/chat.zig:2773` |
+| The MCP frame-depth guard and the ACP replay key are fuzzed | a frame the fast byte walk clears but the tokenizer refuses (or the reverse), and a replay key that collides two distinct prompts into one stored answer | `fuzzFrameDepth`, `src/mcp.zig:3297`; `exceedsFrameDepth`, `src/mcp.zig:499`; `refuseDeepFrame`, `src/mcp.zig:558`; `fuzzReplayKey`, `src/main.zig:12577`; `acpReplayKey`, `src/main.zig:12440` |
+| MCP and ACP header values refuse control bytes | a header value splitting a line or smuggling a second header into a request | `validHeaderValue`, `src/mcp.zig:1880` |
+| Every flag value and environment variable read is trimmed of Unicode spaces at its ends as well as ASCII whitespace — no-break, ideographic, narrow no-break, line/paragraph separator and the rest — applied until neither set has more to take, interior spaces left as the operator wrote them | a copied key, token, URL, model id, temperature or path carrying a Unicode space into an Authorization header, request body or default path, invisible on screen so the refusal looks like the value is right; a whitespace-only Unicode value reading as a value | `trimEnvValue`, `src/net.zig:83`; `githubBearer`, `src/update.zig:210`; `answer`, `src/setup.zig:102` |
+| `setup` keeps the config it replaces beside the save as `<path>.bak` (one copy, `0600`, through the atomic writer — tightened before and after the write, because the writer carries an existing destination's mode over — named on stderr; best-effort — a copy that cannot be kept costs the way back, never the save), and `update` syncs the directory entry of the `<path>.prev` hard link it keeps before returning; `make install` to a live prefix keeps the same `microagent.prev` copy and fsyncs the staged binary and its directory, while a DESTDIR staging install keeps no copy | a bad wizard save with no way back but re-answering, a previous api_key published at the rollback copy's inherited mode, and a rollback binary whose name a power loss drops while only its bytes were durable | `run`, `src/setup.zig:313`; `keepPreviousBinary`, `src/update.zig:689`; `install`, `Makefile:1033` |
 | The `ReleaseSmall` Linux no-libc build exports a word-at-a-time `memmove` beside its `memcpy` (`memmoveWords`, `src/copy.zig:22`, via `copyWords`, `src/copy.zig:35`); overlapping ranges copy backward when the destination lies ahead of the source, and the tests cover every length, gap and direction | a stream shift dropping consumed frames copying overlapping ranges forwards and corrupting the pending bytes a parser then reads as provider or server text | `memmoveWords`, `src/copy.zig:22` |
-| `make check-hardening` refuses a linked ELF asset without full RELRO or with an executable stack; a missing Linux asset fails rather than passing an empty loop, and Mach-O assets are named as unchecked by this reader | a link change quietly dropping GOT read-only protection or making the stack executable in a shipped binary | `check-hardening`, `Makefile:1575` |
-| Non-object MCP errors allocate and retain only their capped diagnostic | repeated large error strings or arrays accumulating full replies in the run allocator | `describeError`, `src/mcp.zig:1325`; `cappedJson`, `src/mcp.zig:1295` |
-| Values validated where they are set | a mistyped level or ceiling reaching the wire as a 400 | `ceiling`, `src/main.zig:2043`; `optionalCeiling`, `src/main.zig:2254`; `reasoning_efforts`, `src/main.zig:1950` (the six levels, `xhigh` since 0.26.0; checked in `reasoningEffort`, `src/main.zig:1968`) |
-| Fuzz corpora for the parsers that take untrusted bytes: the release body, the sidecar, the release URL trust gate and the token routing behind it, the completion stream and the fold that reads it, the config file, both command lines, a base URL, a JSON string, a tool call, an edit, a credentials path, a deny-list command, a quoted value, a provider error body, the session store's names and its record, the request body a turn assembles from model text and tool output, a `SKILL.md` body, the fences an `AGENTS.md` may try to close, the Seatbelt profile a writable root is rendered into, the `tools/call` argument frame the model's own bytes are spliced into, the server, tool, environment and header names an MCP entry is built from, and the assembly a subprocess's two streams and their notes are capped into | malformed provider, release, config, command-line, tool-call, session-store, conversation or terminal-facing input, and a name that passes the entry checks but cannot be used afterwards | `fuzzRelease`, `src/update.zig:2306`; `fuzzSidecar`, `src/update.zig:2365`; `fuzzTrustedUrl`, `src/update.zig:1306`; `fuzzBearerFor`, `src/update.zig:1773`; `fuzzArgs`, `src/update.zig:1485`; `fuzzStream`, `src/main.zig:9944`; `fuzzFrame`, `src/stream.zig:2060`; `fuzzFrameSequence`, `src/stream.zig:2349`; `fuzzArgs`, `src/main.zig:7910`; `fuzzBaseUrl`, `src/main.zig:6992`; `fuzzConfig`, `src/config.zig:2982`; `fuzzJsonString`, `src/chat.zig:3014`; `fuzzToolCall`, `src/tool.zig:4734`; `fuzzEdit`, `src/tool.zig:5223`; `fuzzCredentialPath`, `src/tool.zig:5871`; `fuzzDenyList`, `src/tool.zig:9008`; `fuzzAstRewrite`, `src/tool.zig:8037`; `fuzzSafeText`, `src/chat.zig:2651`; `fuzzTerminalSafe`, `src/chat.zig:1757`; `fuzzStoreNames`, `src/session.zig:2430`; `fuzzSessionRecord`, `src/session.zig:2558`; `fuzzBody`, `src/conversation.zig:974`; `fuzzSkillFile`, `src/skill.zig:783`; `fuzzDefuseFences`, `src/main.zig:10773`; `fuzzSeatbeltProfile`, `src/sandbox.zig:879`; `fuzzCallParams`, `src/mcp.zig:3805`; `fuzzEntryNames`, `src/mcp.zig:4233`; `fuzzCaptureResult`, `src/tool.zig:683`; `fuzzParams`, `src/acp.zig:852`; `fuzzModelIds`, `src/main.zig:3372`; `fuzzClamp`, `src/chat.zig:2754`; `fuzzStructuredResult`, `src/mcp.zig:3675`; `fuzzTrimEnvValue`, `src/net.zig:194` |
-| The interrupt table is 64 fixed slots, so a run already tracking a full table is refused the next child rather than starting one the handler cannot reach: a tool call fails with the stdlib's "no system resources left" `runCapped`, `src/tool.zig:3862` and a stdio MCP server is named on stderr and skipped (`spawnOne`, `src/mcp.zig:2380`, at its `publishChildGroup` refusal) | an untracked child that `onInterrupt` would leave running | `max_child_groups`, `src/tool.zig:301`; `publishChildGroup`, `src/tool.zig:340` |
-| A stdio MCP server that stops answering, or whose `initialize` answer is refused, is reaped on the spot: the child is stopped, its process group SIGKILLed, its interrupt slot retired and its read buffer handed back, and the reap is idempotent so shutdown still lands. Every death is followed by it, including a lazy preset's first handshake, which never passed through `request` | a dead server holding a process group, one of the 64 interrupt slots and a pipe nobody reads for every remaining turn of a long run; the slot it holds is one `onInterrupt` needs to stop a child | `reap`, `src/mcp.zig:238`; `retireIfDead`, `src/mcp.zig:270`; deferred in `request`, `src/mcp.zig:419`, at `src/mcp.zig:400`, and called from `Servers.call`, `src/mcp.zig:1094`, whose first statement is that call |
-| `setup` writes the config it is editing `0600` through the same atomic write an editing tool uses, and only when the bytes on disk still match what the wizard read, so an `api_key` typed at the prompt lands on disk the way a hand-edited one does and never wider, and an edit found by the final reread aborts the save; the final reread-and-save runs under an exclusive advisory lock, which a writer that never takes it can still rename past | a config the wizard saves holding `api_key` coming back at the umask's default mode, and an earlier edit being replaced without a comparison | `run`, `src/setup.zig:294`; `writeFileAtomic`, `src/net.zig:810`, reached from `src/setup.zig:330`; the reread-and-compare that guards it is at `src/setup.zig:327-328`, under `setup_lock_suffix`, `src/setup.zig:241` |
-| `setup` refuses a control byte or invalid UTF-8 in every answer, holds a url answer to the same `https`-or-loopback rule a remote MCP endpoint is and an `api_key_env` answer to a name a spawn can carry, and re-parses the whole file before writing it | an escape sequence typed at the wizard reaching the terminal through the echoed current value, and a hostile line becoming a TOML key the reader takes | `answer`, `src/setup.zig:83`; `string`, `src/setup.zig:131`, at `src/setup.zig:136` and `src/setup.zig:140`; `validUrl`, `src/mcp.zig:1816`; `validEnvName`, `src/mcp.zig:1834`; the re-parse is at
-`src/setup.zig:299-300`, in `run`, `src/setup.zig:294` |
-| A `[sandbox]` line this reader cannot use stops the run before the first request, naming the file and the key: an `enabled` that is not `true` or `false`, a `writable` that is not a list, or a key the table does not have. `writable` without `enabled` stays the note above, because it is a spelling the reader understood | a misspelled `enable`, or a quoted `"true"` a file meant as `enabled = true`, leaving the run unconfined while the file says it is confined: the likelier reading of a sandbox that is on by accident, and the one the default mode makes cheapest to reach | `runConfigError`, `src/main.zig:1295`; `sandboxOnly`, `src/config.zig:1055`; applied in `applyLoadedConfig`, `src/main.zig:1607`, which both `runMain`, `src/main.zig:608`, and `runAcp`, `src/main.zig:13303`, reach through `loadConfig` |
-| The cache TTL is a config key rather than a constant, `off` sends no marker, and a marker the provider refuses is shed before the request is treated as wrong | an operator who did not learn that the provider keeps the conversation past the request, and a gateway that refuses a marker ending the run | `CacheTtl`, `src/config.zig:64`; `cacheTtl`, `src/main.zig:5117`; `shedOptional`, `src/main.zig:5301` |
+| `make check-hardening` refuses a linked ELF asset without full RELRO or with an executable stack; a missing Linux asset fails rather than passing an empty loop, and Mach-O assets are named as unchecked by this reader | a link change quietly dropping GOT read-only protection or making the stack executable in a shipped binary | `check-hardening`, `Makefile:1601` |
+| Non-object MCP errors allocate and retain only their capped diagnostic | repeated large error strings or arrays accumulating full replies in the run allocator | `describeError`, `src/mcp.zig:1335`; `cappedJson`, `src/mcp.zig:1305` |
+| Values validated where they are set | a mistyped level or ceiling reaching the wire as a 400 | `ceiling`, `src/main.zig:2042`; `optionalCeiling`, `src/main.zig:2250`; `reasoning_efforts`, `src/main.zig:1950` (the six levels, `xhigh` since 0.26.0; checked in `reasoningEffort`, `src/main.zig:1968`) |
+| Fuzz corpora for the parsers that take untrusted bytes: the release body, the sidecar, the release URL trust gate and the token routing behind it, the completion stream and the fold that reads it, the config file, both command lines, a base URL, a JSON string, a tool call, an edit, a credentials path, a deny-list command, a quoted value, a provider error body, the session store's names and its record, the request body a turn assembles from model text and tool output, a `SKILL.md` body, the fences an `AGENTS.md` may try to close, the Seatbelt profile a writable root is rendered into, the `tools/call` argument frame the model's own bytes are spliced into, the server, tool, environment and header names an MCP entry is built from, and the assembly a subprocess's two streams and their notes are capped into | malformed provider, release, config, command-line, tool-call, session-store, conversation or terminal-facing input, and a name that passes the entry checks but cannot be used afterwards | `fuzzRelease`, `src/update.zig:2306`; `fuzzSidecar`, `src/update.zig:2365`; `fuzzTrustedUrl`, `src/update.zig:1306`; `fuzzBearerFor`, `src/update.zig:1773`; `fuzzArgs`, `src/update.zig:1485`; `fuzzStream`, `src/main.zig:9940`; `fuzzFrame`, `src/stream.zig:2113`; `fuzzFrameSequence`, `src/stream.zig:2402`; `fuzzArgs`, `src/main.zig:7906`; `fuzzBaseUrl`, `src/main.zig:6988`; `fuzzConfig`, `src/config.zig:3026`; `fuzzJsonString`, `src/chat.zig:3033`; `fuzzToolCall`, `src/tool.zig:4758`; `fuzzEdit`, `src/tool.zig:5247`; `fuzzCredentialPath`, `src/tool.zig:5895`; `fuzzDenyList`, `src/tool.zig:9097`; `fuzzAstRewrite`, `src/tool.zig:8061`; `fuzzSafeText`, `src/chat.zig:2670`; `fuzzTerminalSafe`, `src/chat.zig:1776`; `fuzzStoreNames`, `src/session.zig:2501`; `fuzzSessionRecord`, `src/session.zig:2629`; `fuzzBody`, `src/conversation.zig:993`; `fuzzSkillFile`, `src/skill.zig:832`; `fuzzDefuseFences`, `src/main.zig:10769`; `fuzzSeatbeltProfile`, `src/sandbox.zig:879`; `fuzzCallParams`, `src/mcp.zig:3834`; `fuzzEntryNames`, `src/mcp.zig:4272`; `fuzzCaptureResult`, `src/tool.zig:709`; `fuzzParams`, `src/acp.zig:852`; `fuzzModelIds`, `src/main.zig:3368`; `fuzzClamp`, `src/chat.zig:2773`; `fuzzStructuredResult`, `src/mcp.zig:3704`; `fuzzTrimEnvValue`, `src/net.zig:194` |
+| The interrupt table is 64 fixed slots, so a run already tracking a full table is refused the next child rather than starting one the handler cannot reach: a tool call fails with the stdlib's "no system resources left" `runCapped`, `src/tool.zig:3886` and a stdio MCP server is named on stderr and skipped (`spawnOne`, `src/mcp.zig:2390`, at its `publishChildGroup` refusal) | an untracked child that `onInterrupt` would leave running | `max_child_groups`, `src/tool.zig:301`; `publishChildGroup`, `src/tool.zig:346` |
+| A stdio MCP server that stops answering, or whose `initialize` answer is refused, is reaped on the spot: the child is stopped, its process group SIGKILLed, its interrupt slot retired and its read buffer handed back, and the reap is idempotent so shutdown still lands. Every death is followed by it, including a lazy preset's first handshake, which never passed through `request` | a dead server holding a process group, one of the 64 interrupt slots and a pipe nobody reads for every remaining turn of a long run; the slot it holds is one `onInterrupt` needs to stop a child | `reap`, `src/mcp.zig:238`; `retireIfDead`, `src/mcp.zig:270`; deferred in `request`, `src/mcp.zig:419`, at `src/mcp.zig:400`, and called from `Servers.call`, `src/mcp.zig:1101`, whose first statement is that call |
+| `setup` writes the config it is editing `0600` through the same atomic write an editing tool uses, and only when the bytes on disk still match what the wizard read, so an `api_key` typed at the prompt lands on disk the way a hand-edited one does and never wider, and an edit found by the final reread aborts the save; the final reread-and-save runs under an exclusive advisory lock, which a writer that never takes it can still rename past | a config the wizard saves holding `api_key` coming back at the umask's default mode, and an earlier edit being replaced without a comparison | `run`, `src/setup.zig:313`; `writeFileAtomic`, `src/net.zig:850`, reached from `run`, `src/setup.zig:313`; the reread-and-compare that guards it is at `src/setup.zig:327-328`, under `setup_lock_suffix`, `src/setup.zig:260` |
+| `setup` refuses a control byte or invalid UTF-8 in every answer, holds a url answer to the same `https`-or-loopback rule a remote MCP endpoint is and an `api_key_env` answer to a name a spawn can carry, and re-parses the whole file before writing it | an escape sequence typed at the wizard reaching the terminal through the echoed current value, and a hostile line becoming a TOML key the reader takes | `answer`, `src/setup.zig:102`; `string`, `src/setup.zig:150`, at `src/setup.zig:136` and `src/setup.zig:140`; `validUrl`, `src/mcp.zig:1826`; `validEnvName`, `src/mcp.zig:1844`; the re-parse is at
+`src/setup.zig:299-300`, in `run`, `src/setup.zig:313` |
+| A `[sandbox]` line this reader cannot use stops the run before the first request, naming the file and the key: an `enabled` that is not `true` or `false`, a `writable` that is not a list, or a key the table does not have. `writable` without `enabled` stays the note above, because it is a spelling the reader understood | a misspelled `enable`, or a quoted `"true"` a file meant as `enabled = true`, leaving the run unconfined while the file says it is confined: the likelier reading of a sandbox that is on by accident, and the one the default mode makes cheapest to reach | `runConfigError`, `src/main.zig:1295`; `sandboxOnly`, `src/config.zig:1083`; applied in `applyLoadedConfig`, `src/main.zig:1607`, which both `runMain`, `src/main.zig:608`, and `runAcp`, `src/main.zig:13299`, reach through `loadConfig` |
+| The cache TTL is a config key rather than a constant, `off` sends no marker, and a marker the provider refuses is shed before the request is treated as wrong | an operator who did not learn that the provider keeps the conversation past the request, and a gateway that refuses a marker ending the run | `CacheTtl`, `src/config.zig:64`; `cacheTtl`, `src/main.zig:5113`; `shedOptional`, `src/main.zig:5297` |
 
 ## Gaps, ranked by exploitability and impact
 
 1. **No confinement on model-driven execution by default.** `bash`, `write`, `edit`, `multi_edit` and an `ast`
    rewrite run with full operator authority, and the instructions that trigger them can
    come from a file the run reads. The system prompt asks the model not to act on such a
-   file (`system_prompt`, `src/conversation.zig:61`), the same trust the operator already placed in the prompt.
+   file (`system_prompt`, `src/conversation.zig:71`), the same trust the operator already placed in the prompt.
    Command filtering is a control only where the operator configured it: `deny_commands` defaults to
    an empty list (`Options`, `src/main.zig:293`), so a run that never set it refuses no
-   command at all and `deniedInCommand`, `src/tool.zig:1896`, has nothing to match. The example config
+   command at all and `deniedInCommand`, `src/tool.zig:1921`, has nothing to match. The example config
    ships the list commented out ([config.example.toml](../config.example.toml)).
    When sandbox mode is enabled and successfully applied, Linux Landlock rules or a macOS Seatbelt profile confine
    all child process writes to designated directory roots, and the in-process path check refuses the
    four tools that write even where the kernel sandbox could not be applied.
    The kernel half fails open: where Landlock is unavailable, a seccomp policy refuses
    `PR_SET_NO_NEW_PRIVS`, or `landlock_restrict_self` is refused, `applySandbox` returns false and
-   the run continues (`runMain`, `src/main.zig:608`, naming the `sandbox_unenforced_note`, `src/main.zig:2812`), naming the mechanism on
+   the run continues (`runMain`, `src/main.zig:608`, naming the `sandbox_unenforced_note`, `src/main.zig:2808`), naming the mechanism on
    stderr. What is left is the in-process check on `write`, `edit`, `multi_edit` and `ast
    --rewrite`; `bash` and MCP servers have no in-process path check and are unconfined when
-   the kernel sandbox fails. The warning does not stop the run; `runAcp`, `src/main.zig:13303`,
+   the kernel sandbox fails. The warning does not stop the run; `runAcp`, `src/main.zig:13299`,
    prints the same one. Under ACP the roots are fixed for the launch directory, and a
    session `cwd` outside them is named on stderr ([usage.md](usage.md#sandbox)).
 2. **The credential rule is a name rule, and `bash` matches it on words.** Seven tools take a
    path, and all seven refuse one the tables name, at any depth rather than only at the leaf
-   (`isCredentialPath`, `src/tool.zig:2532`; `runTool`, `src/tool.zig:1238`), so none can put a known
+   (`isCredentialPath`, `src/tool.zig:2556`; `runTool`, `src/tool.zig:1264`), so none can put a known
    `.env` or private key in the model context; `bash` is the eighth, checks its command words
    instead of a path, and `todo` is the ninth and takes neither. Two ways
    around it remain. A credential under a name the tables do
-   not carry is still read. And (`credentialInCommand`, `src/tool.zig:1465`) tokenizes the
+   not carry is still read. And (`credentialInCommand`, `src/tool.zig:1491`) tokenizes the
    command instead of parsing a shell, so a command that assembles a path at run time
    reaches the file. The procfs leaves are spelled out so a variant cannot
   slip the prefix check: doubled separators and `.` components
   (`//proc/self/environ`, `/proc/./self/environ`) are refused like the plain
-  spelling (`isProcfsCredential`, `src/tool.zig:2602`); `..` is left to
+  spelling (`isProcfsCredential`, `src/tool.zig:2626`); `..` is left to
   `credentialPath`'s resolved walk. A variable-assembled path
   still reaches it, which is gap 2's
   shell-indirection case, not a spelling case. The run's own keys, the case that mattered most, are closed
    structurally rather than textually: no tool subprocess or MCP server inherits them, in a
-   terminal run or under `microagent acp` (`secret_env_vars`, `src/main.zig:2808`;
-   `scrubSecrets`, `src/main.zig:2835`; [usage.md](usage.md#tool-environment)).
+   terminal run or under `microagent acp` (`secret_env_vars`, `src/main.zig:2804`;
+   `scrubSecrets`, `src/main.zig:2831`; [usage.md](usage.md#tool-environment)).
 3. **A named CA bundle is trusted without a policy.** `MICROAGENT_CA_BUNDLE`,
    `SSL_CERT_FILE` and `--ca-bundle` make the file the whole trust store of the
    provider connection and of the release download (`loadCaBundle`, `src/net.zig:280`;
@@ -863,9 +863,9 @@ needed separate verification against actual behavior.
    `https` host, and the key follows. A poisoned environment variable turns a review run
    into a key handoff to whoever answers on that name.
 5. **The tools are not confined to the working tree by default.** `read`, `write`, `edit` and `multi_edit` take and
-   follow an absolute path; (`writeFileAtomic`, `src/net.zig:810`) follows a symlink
+   follow an absolute path; (`writeFileAtomic`, `src/net.zig:850`) follows a symlink
    before writing; `ast --rewrite` applies its replacement to every match
-   (`toolAst`, `src/tool.zig:3579`). Sandbox mode confines writes only,
+   (`toolAst`, `src/tool.zig:3603`). Sandbox mode confines writes only,
    not reads or network egress; gap 1 covers its confinement and failure behavior.
 6. **The API key is accepted on the command line.** It can be visible in the process table and
    in shell history. The README's first example uses the environment, and the flag cannot
@@ -877,51 +877,51 @@ needed separate verification against actual behavior.
 8. **No cost ceiling unless one is asked for.** `--max-turns`, `--max-tokens` and
    `--budget` bound turns, tokens per turn and time. `--max-spend-tokens`
    (`MICROAGENT_MAX_SPEND_TOKENS`) bounds reported input/output tokens rather than currency, and it is opt-in: leaving it out means no
-   ceiling, as an unset `--budget` means no deadline (`optionalCeiling`, `src/main.zig:2254`).
+   ceiling, as an unset `--budget` means no deadline (`optionalCeiling`, `src/main.zig:2250`).
    A provider that sends no usage block at all leaves every counter at zero,
    which fed the ceiling a zero and never fired; the turn is now priced by
    bytes at three bytes to a token when the provider reported no total
-   (`billedTokens`, `src/chat.zig:217`, priced in `runTurn`, `src/main.zig:4687`), so the estimate trips early rather than never. A
-   provider that does report keeps its own total. The check runs before a turn starts (`run`, `src/main.zig:4199`), so the
+   (`billedTokens`, `src/chat.zig:217`, priced in `runTurn`, `src/main.zig:4683`), so the estimate trips early rather than never. A
+   provider that does report keeps its own total. The check runs before a turn starts (`run`, `src/main.zig:4195`), so the
    provider never sees a request the run has already priced itself out of, and the turn
    that reaches the ceiling is the one that finishes. A run started without it, by a prompt
    or a harness that chose no ceilings, is bounded only by what the conversation happens to cost.
-   Repeated-call detection (mitigations table; `repeatedTurn`, `src/main.zig:4643`) does not
+   Repeated-call detection (mitigations table; `repeatedTurn`, `src/main.zig:4639`) does not
    replace a token ceiling: alternating reads introduce a new pair each turn, and writing
-   calls are excluded (`isRepeatable`, `src/main.zig:4616`).
+   calls are excluded (`isRepeatable`, `src/main.zig:4612`).
    Under `--repl` even a ceiling that was set bounds one prompt rather than the whole session
    (gap 14).
 9. **The audit trail is stderr, and it names a call without its arguments.** Every dispatched
    call prints two lines: the gutter line naming the tool and one identifying argument
-   (`noteToolCall`, `src/tool.zig:1310`), then the outcome the run read back from the call
-   itself and how long it took, on the run's own clock (`noteToolOutcome`, `src/main.zig:6376`;
+   (`noteToolCall`, `src/tool.zig:1336`), then the outcome the run read back from the call
+   itself and how long it took, on the run's own clock (`noteToolOutcome`, `src/main.zig:6372`;
   the classification is `resultFailed`, `src/chat.zig:332`). The session log now also carries
    each turn's tool calls (name, outcome, elapsed) beside its turn number and HTTP status
-   (`writeRecord`, `src/session.zig:1003`), so a durable record joins the stderr lines;
+   (`writeRecord`, `src/session.zig:1034`), so a durable record joins the stderr lines;
    in a log opened from a chosen instant the elapsed fields are zero by
-   construction (`recordElapsedMs`, `src/main.zig:5524`), which is the
+   construction (`recordElapsedMs`, `src/main.zig:5520`), which is the
    determinism that log exists for rather than a missing measurement. What is
    still missing is what an investigation needs and neither can carry: there is no timestamp on
    the stderr line itself, and no full argument list in either. A reader holding the
    line has the tool's name, one argument clipped to 120 bytes
-   (`max_detail_bytes`, `src/tool.zig:1295`), `ok`/`FAILED`/`not run`, and a duration.
+   (`max_detail_bytes`, `src/tool.zig:1321`), `ok`/`FAILED`/`not run`, and a duration.
 10. **A symlinked install can point anywhere.** `replaceBinary` follows the link
     (`replaceBinary`, `src/update.zig:779`, through `net.resolveSymlinkTarget`, `src/net.zig:672`). A link planted in a directory on the
     operator's `PATH` redirects the write, and `write`, `edit` and `multi_edit` follow links the same way.
 11. **A config file can redirect the system prompt.** `system_prompt_extra` in the config
-    file is appended to the system prompt (`loadConfig`, `src/main.zig:3508`; `systemText`, `src/main.zig:1255`),
+    file is appended to the system prompt (`loadConfig`, `src/main.zig:3504`; `systemText`, `src/main.zig:1255`),
     up to 16 KB (`max_system_prompt_extra_bytes`, `src/config.zig:96`). The file is
     operator-supplied and capped at 64 KB (`max_config_bytes`, `src/main.zig:224`), but
     nothing in it is sandboxed, and it reaches the provider on every turn like any other
     prompt text.
 12. **The stall timeout has a floor and no ceiling.** `MICROAGENT_STALL_TIMEOUT` and
-    `--stall-timeout` go through `ceiling`, `src/main.zig:2043`, which refuses zero and
+    `--stall-timeout` go through `ceiling`, `src/main.zig:2042`, which refuses zero and
     nothing else, so a century is accepted as the request's I/O deadline
-    (`withStallTimeout`, `src/main.zig:5446`). The bound meant to stop a silent provider
+    (`withStallTimeout`, `src/main.zig:5442`). The bound meant to stop a silent provider
     holding a turn open is then worthless, and the run waits on the other bounds (turn
     count, wall clock). The value is operator input, so this is a misconfiguration that
     fails open rather than an attack path, and `--budget` still applies. Closed in
-    the unreleased fixes: both readers go through `boundedCeiling`, `src/main.zig:2058`, which caps the value at 600 s (`max_stall_timeout_s`),
+    the unreleased fixes: both readers go through `boundedCeiling`, `src/main.zig:2057`, which caps the value at 600 s (`max_stall_timeout_s`),
     the MCP remote timeout's cap, and the Harbor adapter refuses past 600 on
     the host before a container starts.
 13. **Network egress to remote MCP servers is not confined, and their content is not vetted.** The
@@ -936,7 +936,7 @@ needed separate verification against actual behavior.
     choice, per run.
 14. **`--repl` makes the ceilings per prompt, and keeps the process alive between them.** The
     spend ceiling, the wall-clock budget and the turn ceiling are read into `Options` once in
-    (`runMain`, `src/main.zig:608`) and `run` takes them by value (`run`, `src/main.zig:4199`), so
+    (`runMain`, `src/main.zig:608`) and `run` takes them by value (`run`, `src/main.zig:4195`), so
     a fresh line resets all three, and the loop in `runMain` starts another run on the same
     conversation. `--max-spend-tokens 100000` therefore bounds a prompt, not a session: an
     operator who set it to stop a runaway, and then left the REPL open over a long task, gets a
@@ -950,8 +950,8 @@ needed separate verification against actual behavior.
     its subprocess runs. A config naming more than 64 `command` servers, or a long run whose
     live children and servers add up past 64, reaches a table with no free slot
     (`max_child_groups`, `src/tool.zig:301`). After that every new `bash` fails with the
-    stdlib's "no system resources left" (`runCapped`, `src/tool.zig:3862`) and every new stdio
-    server is named on stderr and skipped (`spawnOne`, `src/mcp.zig:2380`, at its
+    stdlib's "no system resources left" (`runCapped`, `src/tool.zig:3886`) and every new stdio
+    server is named on stderr and skipped (`spawnOne`, `src/mcp.zig:2390`, at its
     `publishChildGroup` refusal), so the tools the model is
     still offered stop answering. Nothing here is attacker-chosen without a write to the
     config file or the environment, and the table is a correctness choice, not a quota, so
@@ -965,19 +965,19 @@ needed separate verification against actual behavior.
 Each is a scenario, evidenced by the code path that enables it. None has been attempted.
 
 - **A poisoned test fixture.** A repository contains a fixture whose text tells the agent
-  to run a command. The model reads it with `read` (`toolRead`, `src/tool.zig:2700`) and,
-  through `bash` (`toolBash`, `src/tool.zig:1954`), the command runs as the operator. The
+  to run a command. The model reads it with `read` (`toolRead`, `src/tool.zig:2724`) and,
+  through `bash` (`toolBash`, `src/tool.zig:1979`), the command runs as the operator. The
   agent cannot tell file content from operator instruction. The prompt tells it to report
   such a file instead, and a persuasive enough file can argue with that.
 - **A hostile endpoint.** With `--base-url` pointed at an `https` server the attacker
-  controls, the key arrives in the `authorization` header (`authHeaders`, `src/main.zig:5428`) and the reply decides every later tool call. The scheme check
+  controls, the key arrives in the `authorization` header (`authHeaders`, `src/main.zig:5424`) and the reply decides every later tool call. The scheme check
   passes, because the attacker serves `https`.
 - **A symlink on the update path, or in the tree.** A link named `microagent` earlier on
   `PATH` is followed at install time (`replaceBinary`, `src/update.zig:779`). A link beside a source file
-  redirects a `write` or an `edit` (`resolveSymlinkTarget` call in `writeFileAtomic`, `src/net.zig:810`), so the run changes a file the operator never named.
+  redirects a `write` or an `edit` (`resolveSymlinkTarget` call in `writeFileAtomic`, `src/net.zig:850`), so the run changes a file the operator never named.
 - **A wizard answer pasted from somewhere untrusted.** The operator runs `microagent setup` and
   pastes an answer out of a setup instruction in an issue, a chat log, or a CI transcript. A
-  `base_url` answer is accepted as long as it is `https` (`string`, `src/setup.zig:131`, at
+  `base_url` answer is accepted as long as it is `https` (`string`, `src/setup.zig:150`, at
   `src/setup.zig:136`) and written to the config (`setValue`, `src/config.zig:155`), so the next
   run's `api_key` goes there: row 17 is row 3 with the hostile host typed a week earlier. The
   wizard writes no `[[mcp]]` table, so it cannot install a program the way a hand-edited config
@@ -987,12 +987,12 @@ Each is a scenario, evidenced by the code path that enables it. None has been at
   through the model, can send them off the machine. There is no per-run file budget
   either, only the 4 MB per read (`max_read_bytes`, `src/tool.zig:30`).
 - **A runaway bill.** A long run can repeatedly send a large conversation. Compaction
-  follows the model window when known, with a 400 KiB fallback (`runTurn`, `src/main.zig:4687`;
+  follows the model window when known, with a 400 KiB fallback (`runTurn`, `src/main.zig:4683`;
   `conversation_soft_limit`, `src/conversation.zig:22`). A run
   started without `--max-spend-tokens` has nothing bounding the whole run: the turn loop
-  asks the provider again on its own schedule (`run`, `src/main.zig:4199`). Under `--repl` the same
+  asks the provider again on its own schedule (`run`, `src/main.zig:4195`). Under `--repl` the same
   holds per prompt rather than per run, so a session of twenty prompts can cost twenty times a
-  ceiling the operator set once (`run`, `src/main.zig:4199`; gap 14).
+  ceiling the operator set once (`run`, `src/main.zig:4195`; gap 14).
 - **A REPL left open on a conversation the model has already read secrets out of.** Every line
   after the first is appended to a conversation whose earlier tool results are still in each
   request body (`replPrompt`, `src/main.zig:933`). Whatever a run read out of the tree is sent
@@ -1000,7 +1000,7 @@ Each is a scenario, evidenced by the code path that enables it. None has been at
   re-sent. The line cap bounds a prompt, not the session.
 - **A trust anchor from the environment.** A run started with `MICROAGENT_CA_BUNDLE`
   pointing at an attacker's file terminates both connections the run makes: the provider
-  request that carries the key (`authHeaders`, `src/main.zig:5428`, `streamChatOnce`, `src/main.zig:5827`) and the release download `update`
+  request that carries the key (`authHeaders`, `src/main.zig:5424`, `streamChatOnce`, `src/main.zig:5823`) and the release download `update`
   performs (`run`, `src/update.zig:917`). Nothing checks what the file certifies, so a
   certificate naming the attacker's host is enough.
 - **A poisoned task container.** The Harbor adapter hands the provider key to every task
@@ -1008,19 +1008,19 @@ Each is a scenario, evidenced by the code path that enables it. None has been at
   so a task written by a third party holds the key for the length of its run.
 - **A loop the ceilings do not stop.** A model that alternates between the same two reads,
   never repeating one call three rounds running, keeps the conversation re-sending itself at
-  the thousand-turn default until the token or time ceiling fires (`repeatedTurn`, `src/main.zig:4643`; gap 8). Nothing is written and no rule is broken; the cost is the
+  the thousand-turn default until the token or time ceiling fires (`repeatedTurn`, `src/main.zig:4639`; gap 8). Nothing is written and no rule is broken; the cost is the
   only exposure, and it is why the spend ceiling is the control that answers it.
 - **A config written by a wizard, read back months later.** `setup` writes every trusted
-  setting and reports only the path it saved (`run`, `src/setup.zig:294`). A `base_url` typed
+  setting and reports only the path it saved (`run`, `src/setup.zig:313`). A `base_url` typed
   by hand at some later point, a model renamed for a cheaper price, a `[sandbox] enabled` left
   off: the file is the only record and the run says nothing about which of its values came
   from a wizard, so a later reader cannot tell a deliberate setting from a default.
 - **Trust placed in the model's own bookkeeping.** A run that edited the tree and never ran
   a test is asked once, in prose, to verify (`verify_push`, `src/main.zig:1336`). "Ran a
-  test" is detected by a substring match over the tool call's arguments (`isTestRun`, `src/main.zig:4421`). It is a quality prompt, not a control: a command that runs a test
+  test" is detected by a substring match over the tool call's arguments (`isTestRun`, `src/main.zig:4417`). It is a quality prompt, not a control: a command that runs a test
   without naming one of the listed runners is invisible to it, and no refusal follows
   either way. What counts as an edit is read from the call's own arguments, so `ast`
-  counts for `--rewrite` and not for a search (`isEdit`, `src/main.zig:4461`). A run that
+  counts for `--rewrite` and not for a search (`isEdit`, `src/main.zig:4457`). A run that
   changed the tree with a tool the list does not carry is asked nothing.
 
 ## Response readiness
@@ -1028,10 +1028,10 @@ Each is a scenario, evidenced by the code path that enables it. None has been at
 Current evidence and reporting limits:
 
 - Tool activity is two stderr lines per call: the gutter line
-  (`noteToolCall`, `src/tool.zig:1310`) and an outcome line naming `ok`, `FAILED` or
+  (`noteToolCall`, `src/tool.zig:1336`) and an outcome line naming `ok`, `FAILED` or
   `not run` with the call's elapsed milliseconds
-  (`noteToolOutcome`, `src/main.zig:6376`). Neither carries a wall-clock timestamp, the
-  call id, or the full argument list. The session log (`writeRecord`, `src/session.zig:1003`)
+  (`noteToolOutcome`, `src/main.zig:6372`). Neither carries a wall-clock timestamp, the
+  call id, or the full argument list. The session log (`writeRecord`, `src/session.zig:1034`)
   now records each turn's calls by name, outcome and elapsed time with its turn number, so
   which tools ran and whether they failed is reconstructable from the log; arguments and
   exact command text still are not. The outcome word is read back from
@@ -1042,7 +1042,7 @@ Current evidence and reporting limits:
   nothing about the values, which is the right answer for the `api_key` answer and the
   wrong one for the rest: an operator who set `base_url`, a model or a sandbox flag in a
   wizard has no record of having done so beyond the file itself, and no session log is
-  written by a run that configures rather than answers a task (`run`, `src/setup.zig:294`).
+  written by a run that configures rather than answers a task (`run`, `src/setup.zig:313`).
 - [SECURITY.md](../SECURITY.md) holds the reporting path (private GitHub advisories) and
   the supported-version policy.
 - [CHANGELOG.md](../CHANGELOG.md) records every change that alters what a run does: the
@@ -1074,23 +1074,23 @@ Their substantive findings remain in the controls, gaps and fixed classes above:
 - Recorded Harbor's provider-key exposure inside third-party task containers and
   manually checked adapter references, which the Zig citation gate cannot verify.
 - Re-verified against `0.26.0`: ACP sessions connect config and enabled-preset
-  servers beside the client's (`sessionServers`, `src/main.zig:14144`), config
+  servers beside the client's (`sessionServers`, `src/main.zig:14140`), config
   credentials are scrubbed before ACP sessions spawn children
-  (`scrubSecrets`, `src/main.zig:2835`), `impersonate` presets merge with the `headers` table
+  (`scrubSecrets`, `src/main.zig:2831`), `impersonate` presets merge with the `headers` table
   without naming a reserved header (`Impersonate.headers`, `src/config.zig:73`;
-  `providerHeaders`, `src/config.zig:1571`), and `setup`/`--repl` prompts print
-  only on a terminal (`interactive`, `src/setup.zig:302`; `interactive`, `src/main.zig:934`).
+  `providerHeaders`, `src/config.zig:1601`), and `setup`/`--repl` prompts print
+  only on a terminal (`interactive`, `src/setup.zig:321`; `interactive`, `src/main.zig:934`).
 - This pass (2026-12-07, against `0.26.0` plus the unreleased fixes):
-  repaired the four drifted skill citations (`roots`, `src/skill.zig:200`;
-  `discover`, `src/skill.zig:274`; `call`, `src/skill.zig:689`;
-  `fuzzSkillFile`, `src/skill.zig:783`); corrected the stale claim that
+  repaired the four drifted skill citations (`roots`, `src/skill.zig:237`;
+  `discover`, `src/skill.zig:311`; `call`, `src/skill.zig:738`;
+  `fuzzSkillFile`, `src/skill.zig:832`); corrected the stale claim that
   provider text reaches stdout unescaped — it is escaped to a terminal at
   both flushes, verbatim only when piped, raw again only on an escaping
-  allocation failure (`terminalSafeAnswer`, `src/chat.zig:1419`); recorded
+  allocation failure (`terminalSafeAnswer`, `src/chat.zig:1414`); recorded
   the ACP prompt cap and redelivery replay, the per-server MCP tool count
   cap, byte-priced spend for a silent provider, BOM stripping at text
   reads, grapheme-whole cuts, and the ACP-parsers and model-list fuzz
-  harnesses (`fuzzParams`, `src/acp.zig:852`; `fuzzModelIds`, `src/main.zig:3372`; `fuzzClamp`, `src/chat.zig:2754`), now also named
+  harnesses (`fuzzParams`, `src/acp.zig:852`; `fuzzModelIds`, `src/main.zig:3368`; `fuzzClamp`, `src/chat.zig:2773`), now also named
   in the fuzz-corpora row.
 - Repaired 76 citations left stale by changes above them in `src/main.zig`, recorded the
   `[sandbox]` table that stops the run rather than starting an unconfined one, and
@@ -1109,13 +1109,13 @@ Their substantive findings remain in the controls, gaps and fixed classes above:
   hardening gate; and corrected the session-log claims: the `0.34.0` changelog's
   `turn`/`http_status`/`attempts`/`tool_calls` fields, dropped by merge
   `4ddbfac` after `17c15df` added them, are serialized again in the
-  unreleased fixes (`sessionRecord`, `src/session.zig:1166`).
+  unreleased fixes (`sessionRecord`, `src/session.zig:1197`).
 - This pass (2026-12-08, against `0.35.0` plus `f31b6ca`): repaired the
   citations moved by the deterministic-jitter change (pinned session
   elapsed) and the three bare references the shift left on comment lines;
   recorded that injected jitter, session ids and the pinned instant are
   test/simulated-run inputs with OS fallback and no flag or environment
-  spelling (`nextJitter`, `src/main.zig:5508`; `nextIdBytes`, `src/main.zig:5492`; `recordElapsedMs`, `src/main.zig:5524`), so production
+  spelling (`nextJitter`, `src/main.zig:5504`; `nextIdBytes`, `src/main.zig:5488`; `recordElapsedMs`, `src/main.zig:5520`), so production
   randomness and the audit clock are unchanged; scoped gap 9's zero elapsed
   to pinned logs. `SECURITY.md` re-checked and unchanged: its cache,
   ACP-stdin and supported-version claims still match the code.
@@ -1124,8 +1124,8 @@ Their substantive findings remain in the controls, gaps and fixed classes above:
   (stdio MCP stderr inherited raw) to the mitigations table as `drainStderr`
   (`drainStderr`, `src/mcp.zig:330`) and renumbered the interrupt-table gap to
   15; recorded the procfs doubled-separator/dot-component refusal
-  (`isProcfsCredential`, `src/tool.zig:2602`) in gap 2; stated the signal
-  boundary as SIGINT and SIGTERM (`onInterrupt`, `src/tool.zig:388`) and the
+  (`isProcfsCredential`, `src/tool.zig:2626`) in gap 2; stated the signal
+  boundary as SIGINT and SIGTERM (`onInterrupt`, `src/tool.zig:401`) and the
   update redirect final-URI re-check (`exchange`, `src/update.zig:596`);
   corrected `usage.md` inherited-stderr claim to match. `SECURITY.md`
   re-checked and unchanged.

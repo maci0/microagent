@@ -101,7 +101,7 @@ its targets uses, and `zig fmt` reads only a file's layout.
 1. `preflight`, `zig-version` and `python-floor`.
 2. `check-unreleased`, `check-changelog-history`, `check-changelog-tags`, `check-readme`, `check-help`, `check-man`.
 3. `check-zig`, `fmt-check` and `lint`.
-4. `test`, `test-sanitize`, `check-binary OPT=ReleaseSmall`.
+4. `test`, `test-sanitize`, `check-binary` (which forces `ReleaseSmall`).
 
 `lint` covers version pins and their self-tests, Python locks, the SPDX generator,
 the published target names, ShellCheck over scripts and workflow `run:` bodies,
