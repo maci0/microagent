@@ -755,12 +755,6 @@ fn expiredBefore(stamp: u128, cutoff: ?u128) bool {
     return now - stamp > max_session_log_age_ns;
 }
 
-fn allDigits(text: []const u8) bool {
-    if (text.len == 0) return false;
-    for (text) |c| if (!std.ascii.isDigit(c)) return false;
-    return true;
-}
-
 /// The two numbers a log's name is made of: the clock stamp of the run, and
 /// the `-N` a run that read the same stamp was given rather than the first
 /// one's log.
@@ -788,10 +782,43 @@ const LogName = struct {
 fn logName(name: []const u8) ?LogName {
     if (!std.mem.endsWith(u8, name, ".jsonl")) return null;
     const stem = name[0 .. name.len - ".jsonl".len];
-    const dash = std.mem.indexOfScalar(u8, stem, '-');
-    const stamp_text = if (dash) |at| stem[0..at] else stem;
-    const attempt_text = if (dash) |at| stem[at + 1 ..] else "";
-    if (!allDigits(stamp_text)) return null;
+    // One walk names the dash, proves both numbers digits, and accumulates
+    // both values, where this used the dash scan, two `allDigits` scans and
+    // two `parseInt` walks over the same bytes -- five passes over a name
+    // the pruner asks about once per file per run. The verdicts are the
+    // same, in the same order: stamp digits first (empty refuses), then the
+    // leading-zero spelling, then the attempt digits (a trailing dash
+    // refuses through the empty check), then its leading zero, and a value
+    // past the integer width refuses where `parseInt` refused. Overflow is
+    // checked before each multiply-add, the check `parseInt` makes, so a
+    // stamp too wide for `u128` still refuses rather than wrapping onto a
+    // live log's key. The accumulation itself is the only new arithmetic;
+    // the accept/refuse calls around it are unchanged.
+    var stamp: u128 = 0;
+    var attempt: usize = 0;
+    var at: usize = 0;
+    var in_attempt = false;
+    var stamp_digits: usize = 0;
+    var attempt_digits: usize = 0;
+    while (at < stem.len) : (at += 1) {
+        const c = stem[at];
+        if (!in_attempt and c == '-') {
+            in_attempt = true;
+            continue;
+        }
+        if (!std.ascii.isDigit(c)) return null;
+        const digit: u8 = c - '0';
+        if (!in_attempt) {
+            stamp_digits += 1;
+            stamp = std.math.mul(u128, stamp, 10) catch return null;
+            stamp = std.math.add(u128, stamp, digit) catch return null;
+        } else {
+            attempt_digits += 1;
+            attempt = std.math.mul(usize, attempt, 10) catch return null;
+            attempt = std.math.add(usize, attempt, digit) catch return null;
+        }
+    }
+    if (stamp_digits == 0) return null;
     // The spellings are the ones `{d}` writes: no leading zero on either
     // number, and no `-0` suffix, because attempt zero is the plain name.
     // Without that, `00012.jsonl` and `12-0.jsonl` both parsed as the plain
@@ -799,18 +826,15 @@ fn logName(name: []const u8) ?LogName {
     // occupied a window slot beside it and the tie broke on the path --
     // the retention window could delete the foreign file, or the real log,
     // whichever sorted first.
-    if (stamp_text.len > 1 and stamp_text[0] == '0') return null;
+    if (stamp_digits > 1 and stem[0] == '0') return null;
     // A dash is the start of an attempt number, so it is only a dash this
     // program wrote when a number follows it: `createSessionLog` never writes
     // a trailing dash. Without that, `5-.jsonl` parsed as the plain log for
     // stamp 5 and the retention window deleted it, and a name this program
     // never wrote is not the pruner's to delete however old it looks.
-    if (dash != null and !allDigits(attempt_text)) return null;
-    if (dash != null and (attempt_text[0] == '0')) return null;
-    return .{
-        .stamp = std.fmt.parseInt(u128, stamp_text, 10) catch return null,
-        .attempt = if (attempt_text.len == 0) 0 else std.fmt.parseInt(usize, attempt_text, 10) catch return null,
-    };
+    if (in_attempt and attempt_digits == 0) return null;
+    if (in_attempt and stem[stamp_digits + 1] == '0') return null;
+    return .{ .stamp = stamp, .attempt = attempt };
 }
 
 /// Deletes the oldest logs past `max_session_logs`, and every log older than
@@ -1480,8 +1504,8 @@ fn sessionRecordInto(
             // so write those bytes directly instead of copying the name
             // into the run arena once per call per turn. Any other name
             // takes the `safeText` path exactly as before.
-            if (toolNameShownPlain(call.name)) {
-                try chat.writeJsonString(w, call.name[0..@min(call.name.len, 40)]);
+            if (toolNameShownPrefix(call.name)) |shown| {
+                try chat.writeJsonString(w, shown);
             } else {
                 try chat.writeJsonString(w, chat.safeText(allocator, call.name, 40));
             }
@@ -1504,15 +1528,19 @@ fn jsonCount(value: u64) i64 {
     return std.math.cast(i64, value) orelse std.math.maxInt(i64);
 }
 
-/// Whether the first 40 bytes of `name` are printable ASCII, the byte set
-/// `chat.safeText` copies unchanged: with the 40-byte budget it spells,
-/// every such byte costs one budget byte and passes through as itself, so
-/// the shown prefix is the first 40 bytes of the name itself with no escape pass.
-fn toolNameShownPlain(name: []const u8) bool {
-    for (name[0..@min(name.len, 40)]) |c| {
-        if (c < 0x20 or c >= 0x7f) return false;
+/// The shown prefix of `name` when its first 40 bytes are printable ASCII,
+/// the byte set `chat.safeText` copies unchanged: with the 40-byte budget
+/// it spells, every such byte costs one budget byte and passes through as
+/// itself, so the shown prefix is the first 40 bytes of the name itself
+/// with no escape pass, and null otherwise. Returning the prefix the scan
+/// already walked keeps one `@min` and one slice length where the caller
+/// recomputed both after a second walk's verdict.
+fn toolNameShownPrefix(name: []const u8) ?[]const u8 {
+    const shown = name[0..@min(name.len, 40)];
+    for (shown) |c| {
+        if (c < 0x20 or c >= 0x7f) return null;
     }
-    return true;
+    return shown;
 }
 
 /// The bytes the four stream strings add to the reservation above, or zero

@@ -69,16 +69,22 @@ awk '
   # time on every fence line, and the closing-fence test below asked for
   # that run twice. One pass returns both the stripped line and its run,
   # and the caller keeps the run in a variable it asks once.
-  function fence_scan(line,   s, n, i, c) {
-    s = line
+  function fence_scan(line,   n, i, c, s) {
+    # One index walk names the indent and the run in place, where this
+    # copied the line once per leading space and then walked the copy
+    # again for the run -- two whole-line copies and the same bytes
+    # scanned twice on every line of every Markdown file. `stripped` is
+    # the same slice the copy held, taken once at the end here.
     n = 0
-    while (substr(s, 1, 1) == " " && n < 4) { s = substr(s, 2); n++ }
+    while (substr(line, n + 1, 1) == " " && n < 4) n++
     if (n == 4) { stripped = ""; run = 0; core = ""; return }
+    s = substr(line, n + 1)
     stripped = s
     run = 0
     if (s == "") { core = ""; return }
     c = substr(s, 1, 1)
-    for (i = 1; substr(s, i, 1) == c; i++) run++
+    i = 1
+    while (substr(s, i, 1) == c) { run++; i++ }
     # A closing fence may carry trailing spaces or tabs and nothing else
     # (CommonMark), so the run is compared against the line with that
     # trailing whitespace removed rather than the whole line: requiring the
