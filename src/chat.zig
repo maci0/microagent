@@ -1282,20 +1282,17 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
     // bytes are unchanged, because callers keep the result past the input:
     // an MCP description read from a scratch arena outlives that arena, and
     // returning the input slice aliased memory its owner had dropped.
+    var clean_prefix: usize = 0;
     if (s.len <= max) {
         // Clean means printable ASCII (`0x20..0x7f`): any byte below `0x20` or
         // at or above `0x7f` fails it, which is exactly the word test below
         // plus DEL. A word passes only when no byte is below space, none is
         // high, and none is DEL, so bytes are checked a word at a time once
         // the first proved printable, as in `writeJsonString`.
-        var clean = true;
         var at: usize = 0;
         while (at < s.len) {
             const c = s[at];
-            if (c < 0x20 or c >= 0x7f) {
-                clean = false;
-                break;
-            }
+            if (c < 0x20 or c >= 0x7f) break;
             at += 1;
             while (at + word_bytes <= s.len) {
                 if (!wordAllPrintable(s, at)) break;
@@ -1310,7 +1307,8 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
                 if (d < 0x20 or d >= 0x7f) break;
             }
         }
-        if (clean) return arena.dupe(u8, s) catch return s;
+        clean_prefix = at;
+        if (clean_prefix == s.len and s.len <= max) return arena.dupe(u8, s) catch return s;
     }
     // Only the first `max` input bytes can reach the output: every output
     // byte costs at least one budget byte, so nothing past `max` is ever
@@ -1322,7 +1320,20 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
     // length and the budget bound the result, and one reservation replaces the
     // walk up the growth ladder a diagnostic's worth of bytes otherwise takes.
     out.ensureTotalCapacityPrecise(arena, @min(s.len, max)) catch {};
+    // The clean scan above already proved this prefix printable ASCII, so
+    // the main loop need not retest it one run at a time: seed it whole,
+    // budget permitting, exactly as its run branch would copy it. All of it
+    // fits here only when `s.len <= max` gated the scan, and within `limit`
+    // otherwise the prefix is below the limit by construction.
     var i: usize = 0;
+    if (clean_prefix > 0) {
+        const seed = @min(clean_prefix, limit);
+        if (seed > 0) {
+            out.appendSlice(arena, s[0..seed]) catch return out.items;
+            i = seed;
+            if (i >= limit) return out.items;
+        }
+    }
     while (i < limit) {
         const c = s[i];
         // The printable ASCII a diagnostic is mostly made of, and the only
