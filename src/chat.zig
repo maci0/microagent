@@ -760,6 +760,14 @@ pub fn str(v: ?std.json.Value) ?[]const u8 {
 /// is read as one, and the whitespace around it is part of the spelling rather
 /// than part of the number. A value of some other JSON type is a count nobody
 /// sent.
+///
+/// A negative or over-ceiling integer spelled as a string is no count, not a
+/// huge one: saturating it the way the float arm below saturates would read
+/// `"-5"` as a limit of every line and an over-long digit string as a bill at
+/// the ceiling, where the count meant was unreadable. The bare-integer
+/// spelling of the same value cannot reach the ceiling (`std.json` keeps one
+/// that does not fit an `i64` as a `number_string`), so this arm is the only
+/// spelling that can, and it answers null for it on purpose.
 pub fn countArg(v: ?std.json.Value) ?u64 {
     const value = v orelse return null;
     return switch (value) {
@@ -2867,6 +2875,19 @@ test "every reader of a count reads a quoted number the same way" {
     try std.testing.expectEqual(@as(u64, 0), numOrZero(unquoted));
     try std.testing.expectEqual(@as(?u64, null), countArg(unquoted));
     try std.testing.expectEqual(@as(?u64, null), maybeNum(unquoted, null));
+}
+
+// A quoted count past the ceiling, or below zero, is no count: `std.json`
+// keeps a bare integer that does not fit an `i64` as a `number_string`, so this
+// arm is the only spelling that can carry one, and saturating it the way the
+// float arm saturates would read `"-5"` (a line limit) as every line and an
+// over-long digit string (a token total) as a bill at the ceiling.
+test "a quoted count out of range is absent, not saturated" {
+    try std.testing.expectEqual(@as(?u64, null), countArg(.{ .string = "-5" }));
+    try std.testing.expectEqual(@as(?u64, null), countArg(.{ .number_string = "18446744073709551616" }));
+    try std.testing.expectEqual(@as(?u64, null), maybeNum(.{ .string = "18446744073709551616" }, null));
+    // In range, the quoted spelling still reads as the number it spells.
+    try std.testing.expectEqual(@as(?u64, 5), countArg(.{ .string = "5" }));
 }
 
 // `str` backs every tool argument read, and a non-string there is a call that

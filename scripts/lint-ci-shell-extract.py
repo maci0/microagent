@@ -130,7 +130,13 @@ def extract(directory: Path, prelude: str, head: int, filenames: list[str]) -> N
 def main() -> None:
     if len(sys.argv) < 4:
         sys.exit("usage: lint-ci-shell-extract.py <directory> <prelude> <head> [yaml ...]")
-    extract(Path(sys.argv[1]), sys.argv[2], int(sys.argv[3]), sys.argv[4:])
+    try:
+        head = int(sys.argv[3])
+    except ValueError:
+        sys.exit(f"lint-ci-shell-extract.py: head must be a whole number, got {sys.argv[3]!r}")
+    if head < 0:
+        sys.exit(f"lint-ci-shell-extract.py: head must not be negative, got {head}")
+    extract(Path(sys.argv[1]), sys.argv[2], head, sys.argv[4:])
 
 
 if __name__ == "__main__":

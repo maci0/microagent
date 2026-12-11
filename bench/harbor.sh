@@ -33,6 +33,25 @@ harnesses=${*:-"microagent opencode"}
 # disk rather than on the tmpfs a /tmp is on a machine that keeps one.
 jobs_dir=${JOBS_DIR:-$HOME/harbor-jobs}
 jobs=${HARBOR_JOBS:-4}
+# A jobs count that is not a positive whole number reaches harbor as `-n`
+# anyway: `0` asks it for no parallelism and a word asks it to parse the word,
+# both surfacing inside the run rather than at the name of the variable that
+# caused them. Refused here, where the variable is named. Only ASCII digits
+# count, the same spelling the harbor adapter's own ceiling reader accepts.
+# Leading zeros are stripped on the way through: `00` is zero, not a positive
+# count, and `04` reaches harbor as `4` rather than as a spelling its parser
+# may read as octal.
+case "$jobs" in
+*[!0-9]*|'')
+	echo "HARBOR_JOBS must be a positive whole number, got '$jobs'" >&2
+	exit 2
+	;;
+esac
+jobs=$(printf '%s' "$jobs" | sed 's/^0*//')
+if [ -z "$jobs" ]; then
+	echo "HARBOR_JOBS must be a positive whole number, got '${HARBOR_JOBS:-4}'" >&2
+	exit 2
+fi
 harbor=${HARBOR:-harbor}
 python=${PYTHON:-python3}
 
