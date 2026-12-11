@@ -29,16 +29,21 @@ set -eu
 # Serialize against a concurrent run on this tree: every case below rewrites
 # shared files in place and restores them, so two runs interleaved restore
 # each other's backups and can leave a moved pin behind (or pass on a tree
-# the other run moved). The lock is anchored at the tree root (this script's
+# the other run moved). The lock is keyed on the tree root (this script's
 # parent directory), not at the caller's cwd: the cases below name files
 # relative to the root, so a run launched from elsewhere must lock -- and
 # perturb -- the tree it was pointed at, never a same-named file in the
 # caller's directory. It exits only when this run finishes; a missing flock
-# fails closed, never silently unlocked.
+# fails closed, never silently unlocked. The lock lives in the system temp
+# dir rather than beside the tree: a lock file in the tree is untracked
+# state `git ls-files --cached --others --exclude-standard` hands other
+# gates this run perturbs beside, and a cut-short run leaves it behind.
+# It is never unlinked while runs may hold it: removing it would let a
+# later run lock a fresh inode underneath a holder.
 # because: CDPATH= is a per-command environment prefix, not an assignment
 # shellcheck disable=SC1007
 repo="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
-lock_file="$repo/.lint-versions-selftest.lock"
+lock_file="${TMPDIR:-/tmp}/microagent-lint-versions-selftest.$(basename "$repo").lock"
 exec 9>"$lock_file"
 if ! flock 9; then
     echo "lint-versions-selftest.sh: could not lock $lock_file" >&2

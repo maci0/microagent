@@ -37,9 +37,21 @@ trap 'rm -rf "$tmp"' EXIT
 # This self-test writes fixtures into the real tree and resolves citations
 # against it, and a concurrent `make check-refs` (or a second self-test) on
 # the same tree interleaves fixture writes with the gate's read: serialize
-# whole runs with an advisory lock beside the tree, failing closed if flock
-# is unavailable rather than running unlocked on shared files.
-lock_file="$repo/.check-refs-self-test.lock"
+# whole runs with an advisory lock, failing closed if flock is unavailable
+# rather than running unlocked on shared files. The lock lives in the system
+# temp dir, not beside the tree: a lock file in the tree is an untracked
+# file `git ls-files --cached --others --exclude-standard` hands the very
+# gate (and lint-md, over MD_SOURCES) this test runs, so the lock itself
+# became a spurious finding or lint error and a run cut short left it
+# behind. Keyed on the tree's own name under the temp dir, so two runs on
+# this tree contend for one file; two checkouts sharing a basename
+# over-serialize (safe, never under), and differing basenames do not.
+# Opening it there (never in the tree, and never via a predictable
+# mktemp -u name another local user could pre-create) is the lock; the
+# second trap only removes this run's scratch dir, and the lock file in
+# $TMPDIR is left for the next run -- removing it while another run holds
+# it would let a third run lock a fresh inode underneath both.
+lock_file="${TMPDIR:-/tmp}/microagent-check-refs-self-test.$(basename "$repo").lock"
 exec 9>"$lock_file"
 if ! flock 9; then
     echo "check-refs-self-test: could not lock $lock_file" >&2

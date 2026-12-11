@@ -18,24 +18,44 @@ def expect(condition: object, detail: object) -> None:
 
 
 def cleanup_descendant(marker: Path) -> None:
-    if marker.exists():
-        # Suppress ValueError as well as ProcessLookupError: this runs on the
+    # Read the marker once, by opening it: a exists() check then a second
+    # open to read is a check-then-act the marker's own removal (check_deadline's
+    # finally, a concurrent run on a shared directory) can interleave, leaving
+    # the read to raise FileNotFoundError on the way out of a failed check.
+    try:
+        text = marker.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return
+    except (UnicodeDecodeError, ValueError, OSError):
+        # Suppress ValueError as well as ProcessLookupError below: this runs on the
         # way out of a failed check, and a marker read mid-write (empty or
         # partial) would otherwise raise here, masking the failure that sent
         # cleanup and leaving the descendant alive. The fixture writes the
         # marker atomically (see write_leader), so this is the backstop for a
         # marker left by anything else, not the mechanism.
-        with suppress(ProcessLookupError, ValueError):
-            # The marker holds an ASCII pid the script wrote itself. The encoding
-            # is named rather than left to the locale: a run under a locale whose
-            # default codec is not UTF-8 would raise UnicodeDecodeError here and
-            # skip the kill, leaving the process this is cleaning up alive.
-            pid = int(marker.read_text(encoding="utf-8"))
-            group = os.getpgid(pid)
-            if group != os.getpgrp():
-                os.killpg(group, signal.SIGKILL)
-            else:
-                os.kill(pid, signal.SIGKILL)
+        return
+    # The marker holds an ASCII pid the script wrote itself. The encoding
+    # is named rather than left to the locale: a run under a locale whose
+    # default codec is not UTF-8 would raise UnicodeDecodeError here and
+    # skip the kill, leaving the process this is cleaning up alive.
+    try:
+        pid = int(text)
+    except ValueError:
+        return
+    # A pid whose process is gone, or whose number was recycled, is a stale
+    # marker: the descendant this run wrote it for has exited, so killing by
+    # the bare number (or its group) would SIGKILL a process this test never
+    # started. The descendant this fixture writes is a child of the leader
+    # the supervisor ran, and the supervisor called setsid, so the whole
+    # chain shares one session that is not this test's, and the descendant
+    # is in that session's group -- the supervisor's pid, which is its own
+    # group leader and never the descendant itself. A recycled pid that
+    # happens to lead its own group fails that last test and is left alone,
+    # as is any pid in this test's own group.
+    with suppress(ProcessLookupError, PermissionError):
+        group = os.getpgid(pid)
+        if group != pid and group != os.getpgrp() and os.getpgid(group) == group:
+            os.killpg(group, signal.SIGKILL)
 
 
 def invoke(directory: Path, argv: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
