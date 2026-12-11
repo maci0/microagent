@@ -20,6 +20,8 @@ import sys
 
 from counts import MAX_EXACT, counted
 
+_MAX_EXACT_SPELLING = str(MAX_EXACT)
+
 
 def seconds(value: str) -> float | None:
     """A duration the run measured, as a float, or None when it measured none.
@@ -58,15 +60,16 @@ def seconds(value: str) -> float | None:
     body = value.removeprefix("-")
     whole, dot, fraction = body.partition(".")
     whole_digits = whole.lstrip("0") or "0"
-    max_exact = str(MAX_EXACT)
-    oversized = len(whole_digits) > len(max_exact) or (len(whole_digits) == len(max_exact) and whole_digits > max_exact)
+    oversized = len(whole_digits) > len(_MAX_EXACT_SPELLING) or (
+        len(whole_digits) == len(_MAX_EXACT_SPELLING) and whole_digits > _MAX_EXACT_SPELLING
+    )
     if not whole.isdigit() or oversized or (dot and not fraction.isdigit()):
         return None
     # A whole part longer than 309 digits overflows a double whatever the
     # fraction holds, so the parse below would only spell `inf` to reject:
     # 10**309 is already past the largest finite double, and a longer
     # spelling is larger still. It reads as absent without the conversion.
-    if len(whole.lstrip("0")) > 309:
+    if len(whole_digits) > 309:
         return None
     try:
         parsed = float(value)
