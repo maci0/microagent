@@ -11517,6 +11517,11 @@ test "the help text, the usage reference and the man page name every variable th
     // already owns the list.
     const man = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, man_page_path, gpa, .limited(max_man_page_bytes));
     defer gpa.free(man);
+    const man_text = unescapeManPage(gpa, man) orelse {
+        std.debug.print("\n" ++ man_page_path ++ ": could not be read as man-page text\n", .{});
+        return error.TestUnexpectedResult;
+    };
+    defer gpa.free(man_text);
 
     for (env_vars) |name| {
         if (!namesWholeToken(help_text, name)) {
@@ -11527,7 +11532,7 @@ test "the help text, the usage reference and the man page name every variable th
             std.debug.print("\n" ++ usage_doc_path ++ ": does not name {s}, so a user has to read the source to find it\n", .{name});
             return error.TestUnexpectedResult;
         }
-        if (!manPageNames(man, name)) {
+        if (!namesWholeToken(man_text, name)) {
             std.debug.print("\n" ++ man_page_path ++ ": does not name {s}, which this build reads, so `man microagent` does not document it\n", .{name});
             return error.TestUnexpectedResult;
         }
@@ -11781,30 +11786,35 @@ test "the import graph is a DAG with no edge from a module to one above it" {
 /// Dropping a backslash and keeping the byte after it turns both back into the
 /// spelling the reader sees; `s:SLASH:` is roff's own escape for a literal
 /// slash, so a value holding one is unescaped rather than skipped.
-fn manPageNames(man: []const u8, name: []const u8) bool {
-    const gpa = std.testing.allocator;
+fn unescapeManPage(gpa: std.mem.Allocator, man: []const u8) ?[]u8 {
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(gpa);
     var i: usize = 0;
     while (i < man.len) {
         if (man[i] == '\\' and i + 1 < man.len) {
             if (man[i + 1] == '\\') {
-                text.append(gpa, '\\') catch return false;
+                text.append(gpa, '\\') catch return null;
                 i += 2;
                 continue;
             }
             if (std.mem.startsWith(u8, man[i..], "s:SLASH:")) {
-                text.append(gpa, '/') catch return false;
+                text.append(gpa, '/') catch return null;
                 i += "s:SLASH:".len;
                 continue;
             }
             i += 1;
             continue;
         }
-        text.append(gpa, man[i]) catch return false;
+        text.append(gpa, man[i]) catch return null;
         i += 1;
     }
-    return namesWholeToken(text.items, name);
+    return text.toOwnedSlice(gpa) catch null;
+}
+
+fn manPageNames(man: []const u8, name: []const u8) bool {
+    const text = unescapeManPage(std.testing.allocator, man) orelse return false;
+    defer std.testing.allocator.free(text);
+    return namesWholeToken(text, name);
 }
 
 /// Whether `text` spells `name` as a word of its own, rather than as a part of
