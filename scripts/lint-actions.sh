@@ -107,6 +107,17 @@ for filename in sys.argv[1:]:
         document = yaml.compose(text, Loader=yaml.BaseLoader)
     except (OSError, UnicodeError, yaml.YAMLError) as error:
         sys.exit(f"{filename}: {error}")
+    if document is None:
+        # An empty document composes to no node: it is neither a workflow
+        # (no jobs to time out or permission) nor a composite action (no
+        # runs to name a shell), and every rule below reads that absence
+        # as "nothing to ask" and passes it. A workflow file emptied by a
+        # bad edit or a truncated write then gates green over no checks
+        # at all -- fewer results than cases, passed whole. It decides
+        # nothing, so refuse it at the line a reader acts on.
+        print(f"{filename}:1: the document is empty, so it is neither a workflow nor a composite action and no rule below has anything to check", file=sys.stderr)
+        bad = True
+        continue
     # Split once per file, not once per `uses:` ref: indexing a fresh
     # `splitlines()` list per ref re-splits the whole document per ref.
     lines = text.splitlines()
@@ -222,6 +233,13 @@ for filename in sys.argv[1:]:
 
     if "concurrency" not in root:
         workflow_message(jobs_node, "the workflow declares no concurrency:, so a superseded push runs this gate again against a checkout that is no longer the branch tip")
+    elif isinstance(root.get("concurrency"), yaml.ScalarNode) and text_of(root.get("concurrency")) == "":
+        # Presence alone is not a group: `concurrency: ""` and a valueless
+        # `concurrency:` name no group at all, so the push-superseding
+        # protection above does not exist while the key reads in review
+        # as declaring one -- the same spelling-over-presence reading the
+        # timeout check below already makes for `timeout-minutes:`.
+        workflow_message(root.get("concurrency"), "concurrency: names no group: an empty value holds no concurrency group, so a superseded push still runs this gate beside the run that replaced it")
     workflow_permissions = root.get("permissions")
     if workflow_permissions is None:
         workflow_message(jobs_node, "the workflow declares no permissions:, so every job holds the repository's default token scope rather than contents: read")

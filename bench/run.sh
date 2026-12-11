@@ -163,7 +163,13 @@ for agent in $agents; do
 		# the baseline emits no YMM/ZMM register, so one in the binary is
 		# a wider level than it ships at -- the same refusal harbor.sh
 		# makes before scoring. `objdump` absent or another arch leaves
-		# the mode check to stand alone, as there.
+		# the mode check to stand alone, as there. A disassembly that
+		# failed to run is not that absence: piped into grep, its failure
+		# read as grep's no-match, so a broken objdump beside a wide
+		# binary measured and recorded rows as shipped baseline. The
+		# disassembly is written to a file first so its own exit status
+		# decides the branch, and only a clean, empty scan leaves the
+		# mode check to stand alone.
 		host_arch=$(uname -m 2>/dev/null || echo x86_64)
 		case "$host_arch" in
 		amd64) host_arch=x86_64 ;;
@@ -171,7 +177,13 @@ for agent in $agents; do
 		esac
 		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
 			microagent_binary=$(command -v microagent)
-			if objdump -d "$microagent_binary" 2>/dev/null | grep -q '%ymm\|%zmm'; then
+			disasm="$work_root/microagent.disasm"
+			if ! objdump -d "$microagent_binary" >"$disasm" 2>/dev/null; then
+				printf '%s: objdump could not disassemble %s, so its CPU level was not checked and no shipped-level figure is recorded\n' "$0" "$microagent_binary" >&2
+				skipped=2
+				continue
+			fi
+			if grep -q '%ymm\|%zmm' "$disasm" 2>/dev/null; then
 				printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
 				skipped=2
 				continue
@@ -314,8 +326,17 @@ print(f"{sec}.{tenth}", end="")
 		# straight into awk would read a failed git add/diff as a clean tree
 		# with no lines instead of `n/a`.
 		if (cd "$work" && git --git-dir=.git --work-tree=. add -A && git --git-dir=.git --work-tree=. diff --cached --numstat) >"$work/.numstat" 2>/dev/null; then
-			lines=$(awk '$1 == "-" { b += 1; seen = 1; next } $0 != "" { a += $1; d += $2; seen = 1 }
-			    END { if (!seen) printf "+0/-0"; else { printf "+%d/-%d", a, d; if (b > 0) printf " (%d binary)", b } }' "$work/.numstat")
+			# The conversion's own status decides, not its output: an awk
+			# that failed printed nothing, and the empty `lines` that
+			# followed read in the row beside real counts as a measured
+			# empty diff -- the same false zero the untracked file above
+			# caused, reached through a tool that never ran. `n/a` is the
+			# spelling this column already gives a diff it could not take.
+			if ! lines=$(awk '$1 == "-" { b += 1; seen = 1; next } $0 != "" { a += $1; d += $2; seen = 1 }
+			    END { if (!seen) printf "+0/-0"; else { printf "+%d/-%d", a, d; if (b > 0) printf " (%d binary)", b } }' "$work/.numstat"); then
+				lines=n/a
+			fi
+			[ -n "$lines" ] || lines=n/a
 		else
 			lines=n/a
 		fi

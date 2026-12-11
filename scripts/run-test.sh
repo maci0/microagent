@@ -37,7 +37,11 @@ status=0
 if "$@" > "$tmp" 2>&1; then status=0; else status=$?; fi
 cat "$tmp"
 
-grep -c '^skipped: ' "$tmp" > "$tmp.count" || true
+grep -c '^skipped: ' "$tmp" > "$tmp.count" || [ -s "$tmp.count" ]
+if [ ! -s "$tmp.count" ]; then
+  echo "tests: the skipped count could not be taken (grep failed), so this run decides nothing about skips" >&2
+  exit 2
+fi
 skips=0
 IFS= read -r skips < "$tmp.count" || skips=0
 case "$skips" in
@@ -65,7 +69,11 @@ fi
 # per test binary this invocation ran: the suite has several, and a binary
 # whose inputs all hit is cached while its neighbour re-ran and printed its
 # skips, so naming "cached" without how many hid which half was reused.
-grep -c 'run test cached' "$tmp" > "$tmp.cached" || true
+grep -c 'run test cached' "$tmp" > "$tmp.cached" || [ -s "$tmp.cached" ]
+if [ ! -s "$tmp.cached" ]; then
+  echo "tests: the cached count could not be taken (grep failed), so this run decides nothing about cache coverage" >&2
+  exit 2
+fi
 cached=0
 IFS= read -r cached < "$tmp.cached" || cached=0
 case "$cached" in
@@ -85,7 +93,15 @@ if grep -q 'steps succeeded' "$tmp"; then
   # is an empty file to walk, and one that failed is the same empty array, so
   # neither prints a timed line this run never had.
   timed="$tmp.timed"
-  grep -E '^[+|].*run test( |$)' "$tmp" > "$timed" || true
+  if ! grep -E '^[+|].*run test( |$)' "$tmp" > "$timed"; then
+    if [ -s "$timed" ]; then
+      echo "tests: the timed lines could not be read whole (grep failed), so this run decides nothing about step times" >&2
+      exit 2
+    fi
+    # No line matched: grep's no-match is the empty file above, read
+    # correctly as no per-binary time lines, same as before.
+    : > "$timed"
+  fi
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
     *' run test cached'*) continue ;;
