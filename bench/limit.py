@@ -93,6 +93,12 @@ def run(seconds: int, directory: str, argv: list[str]) -> int:
             result = os.read(status_fd, 16)
     except InterruptedError as error:
         interrupted = error.args[0]
+        # Block before anything else: a second signal arriving while this
+        # handler is still installed re-raises InterruptedError out of the
+        # except block, discarding the 128+signum result for a traceback.
+        # Blocked, it stays pending and is discarded by the SIG_IGN the
+        # finally installs before it restores the previous mask.
+        signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
         ignore_interrupts()
         signal_group(pid, interrupted)
         wait_status(status_fd, 5)
