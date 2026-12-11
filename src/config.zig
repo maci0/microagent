@@ -1506,13 +1506,15 @@ fn unescape(arena: std.mem.Allocator, body: []const u8) ?[]const u8 {
 /// file. A value with no closing bracket, or one past the cap, is null and the
 /// key is named.
 fn completedValue(arena: std.mem.Allocator, lines: *Lines, first: []const u8) ?[]const u8 {
-    const first_step = bracketStep(0, 0, stripComment(first));
+    // `bracketStep` stops at a `#` outside quotes itself, so scanning the
+    // line whole gives the same depth/quote as scanning the comment-stripped
+    // prefix -- the stripped tail holds no bracket or quote the step reads --
+    // without a second pass over the line to find that `#` first.
+    const first_step = bracketStep(0, 0, first);
     if (first_step.depth <= 0) return first;
     var joined: std.ArrayList(u8) = .empty;
     joined.appendSlice(arena, first) catch return null;
     // State after the first line, for the incremental scan in the loop below.
-    // A comment on the first line already cut its tail in `stripComment`, so
-    // resuming from the stripped state needs no comment fallback there.
     var balance = first_step.depth;
     var quote = first_step.quote;
     while (true) {
@@ -1633,6 +1635,11 @@ fn providerHeaders(arena: std.mem.Allocator, raw: []const u8) ?[]const [2][]cons
         for (lowered) |*c| c.* = std.ascii.toLower(c.*);
         const entry = seen_names.getOrPut(lowered) catch return null;
         if (entry.found_existing) return null;
+        // The reserved-name test below asks the same folded spelling against
+        // a fixed lowercase list; the copy just made is that spelling, so
+        // the probe there is an exact compare against it rather than a
+        // second case-insensitive pass over the original name.
+        for (reserved_provider_headers) |name| if (std.mem.eql(u8, lowered, name)) return null;
     }
     for (pairs) |pair| {
         // A C0 control other than tab, DEL, and the C1 range: UTF-8 spells
@@ -1646,7 +1653,6 @@ fn providerHeaders(arena: std.mem.Allocator, raw: []const u8) ?[]const [2][]cons
             if (c == 0xc2 and at + 1 < pair[1].len and pair[1][at + 1] >= 0x80 and pair[1][at + 1] <= 0x9f) return null;
             at += 1;
         }
-        for (reserved_provider_headers) |name| if (std.ascii.eqlIgnoreCase(pair[0], name)) return null;
     }
     return pairs;
 }
