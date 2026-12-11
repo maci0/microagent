@@ -196,7 +196,16 @@ def _status_marks(pid: int) -> tuple[int, int]:
                 # index error past the refusal the measurement exists to give.
                 parts = line.split()
                 if len(parts) >= 3 and parts[2] == "kB":
-                    hwm = _int_field(line)
+                    # The split just made already holds the value as its
+                    # second field, so read it there rather than splitting
+                    # the line a second time inside `_int_field`; the
+                    # spelling checks are the same ones that helper makes.
+                    field = parts[1]
+                    if field.isascii() and field.isdigit():
+                        try:
+                            hwm = int(field)
+                        except ValueError:
+                            hwm = None
                 break
     if tgid is None:
         raise RuntimeError(f"no Tgid for traced process {pid}")

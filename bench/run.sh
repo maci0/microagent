@@ -89,7 +89,7 @@ run_id="${BENCH_RUN_ID:-$(date -u +%Y%m%dT%H%M%S)-$$}"
 # write the row once per (run, agent, task): `bench/rows.sh` says why a repeat
 # is skipped rather than appended.
 record_row() {
-	row=$(python3 "$(dirname "$0")/row.py" "$run_id" "$@") || return 1
+	row=$(python3 "$root/bench/row.py" "$run_id" "$@") || return 1
 	record_run_row "$results" "$row" agent task
 }
 
