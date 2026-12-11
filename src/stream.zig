@@ -130,10 +130,23 @@ fn indexOfCallId(calls: []const chat_mod.ToolCall, id: []const u8) ?usize {
 /// `runTool` dispatches. A stream that was cut mid-argument is a prefix such as
 /// `{"command": "ls -`, and sending it on turns every later request into a 400.
 fn argumentsAreAnObject(gpa: std.mem.Allocator, args: []const u8) bool {
-    // The trailing scan decides no more than the leading one here: a value
-    // whose last non-space byte is not `}` is not a whole object, and
-    // `validate` reads the whole slice either way when it is.
-    const trimmed = std.mem.trim(u8, args, " \t\r\n");
+    // Cheap gates first: a whole object begins with `{` (after any leading
+    // whitespace) and ends with `}` (before any trailing whitespace), so a
+    // cut fragment (`{"command": "ls -`) is refused on its last non-space
+    // byte and a string (`"a string"`) on its first, with no full trim scan
+    // and no validation of bytes that cannot be an object. The gates walk
+    // only the whitespace runs at the two ends — the same runs `trim` would
+    // walk — and stop at the first non-space byte on each side, which for a
+    // rejected fragment is its first or last byte. Only a slice that passes
+    // both gates pays the validator, on the trimmed slice it needs anyway.
+    if (args.len == 0) return false;
+    var first: usize = 0;
+    while (first < args.len and (args[first] == ' ' or args[first] == '\t' or args[first] == '\r' or args[first] == '\n')) first += 1;
+    if (first == args.len or args[first] != '{') return false;
+    var last: usize = args.len;
+    while (last > first and (args[last - 1] == ' ' or args[last - 1] == '\t' or args[last - 1] == '\r' or args[last - 1] == '\n')) last -= 1;
+    if (args[last - 1] != '}') return false;
+    const trimmed = args[first..last];
     if (trimmed.len == 0 or trimmed[0] != '{' or trimmed[trimmed.len - 1] != '}') return false;
     return std.json.validate(gpa, trimmed) catch false;
 }

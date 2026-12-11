@@ -588,6 +588,14 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
                 continue;
             };
             open_tool = null;
+            // The header predicates the dispatch below asks again: read once
+            // here, they are asked once, where the duplicate test and the
+            // dispatch each asked `startsWith`/`eql` over the same name on
+            // the same header line. Both are pure functions of `header.name`,
+            // so the booleans are byte-for-byte the same answers.
+            const is_model_limits = std.mem.startsWith(u8, header.name, "model_limits.") or std.mem.eql(u8, header.name, "model_limits");
+            const is_sandbox = std.mem.eql(u8, header.name, "sandbox");
+            const is_tools = std.mem.eql(u8, header.name, "tools") or std.mem.startsWith(u8, header.name, "tools.");
             // A table declared twice says two things about one setting, and only
             // the last of them is in force. `[[mcp]]` is an array of tables, so
             // repeating it is how a file declares a second server, and two
@@ -595,7 +603,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             // `model_limits` table is held to one per model in the same place.
             if (!header.array and !std.mem.startsWith(u8, header.name, "model_limits")) {
                 if (writtenBefore(&config, &written_tables, arena, header.name)) {
-                    if (std.mem.eql(u8, header.name, "sandbox")) {
+                    if (is_sandbox) {
                         config.sandboxRefusal(.{ .key = line, .kind = .duplicate_table });
                     } else if (std.mem.startsWith(u8, header.name, "tools.") and toolTarget(header.name["tools.".len..]) != null) {
                         if (config.tool_problem == null) config.tool_problem = .{ .name = header.name["tools.".len..], .kind = .duplicate_table };
@@ -604,9 +612,9 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
                     }
                 }
             }
-            if (std.mem.eql(u8, header.name, "sandbox")) {
+            if (is_sandbox) {
                 section = .sandbox;
-            } else if (std.mem.startsWith(u8, header.name, "model_limits.") or std.mem.eql(u8, header.name, "model_limits")) {
+            } else if (is_model_limits) {
                 open = null;
                 section = .other;
                 open_limits = openModelLimits(arena, &limits, header) catch null;
@@ -638,7 +646,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
                 config.note(.{ .key = line, .kind = .unknown_key });
                 section = .other;
                 open = null;
-            } else if (std.mem.eql(u8, header.name, "tools") or std.mem.startsWith(u8, header.name, "tools.")) {
+            } else if (is_tools) {
                 // Every name here is one the run acts on, so a name this build
                 // does not have stops it rather than leaving a tool as it was.
                 const name = if (header.name.len > "tools.".len) header.name["tools.".len..] else "";
@@ -1626,7 +1634,13 @@ fn inlineTableOf(arena: std.mem.Allocator, raw: []const u8, comptime validKey: f
         // separator would hand the child `A` and the value `B = "v"`, which is
         // a table nobody wrote. A quoted value may, because the separator is
         // inside the quotes and `indexOutsideQuotes` already stepped over it.
-        if (value.len == value_text.len and std.mem.indexOfScalar(u8, value_text, '=') != null) return null;
+        // The guard's form is the value's own length test, read off the slice
+        // `unquote` returned: a bare value is that slice (the `#`-cut prefix),
+        // so a `=` in it is a `=` before any `#` in `value_text`, and one only
+        // in a dropped comment tail was never part of the value. Scanning
+        // `value` for the separator is the same answer as scanning the whole
+        // `value_text`, over the kept bytes only.
+        if (value.len == value_text.len and std.mem.indexOfScalar(u8, value, '=') != null) return null;
         if (!validKey(key)) return null;
         if (std.mem.indexOfScalar(u8, value, 0) != null) return null;
         out.append(arena, .{ key, value }) catch return null;
