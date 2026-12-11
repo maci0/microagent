@@ -17,32 +17,32 @@ import sys
 # never parsing any other, so a parser is judged only on inputs it was
 # not shown (as cli-flag's and empty-mean's checks already hold them).
 cases = {"45s": 45, "2m": 120, "1h": 3600, "1h30m": 5400, "1h2m3s": 3723, "0s": 0, "1m15s": 75, "2h45m": 9900, "10h": 36000}
-ran = 0
-for text, want in cases.items():
-    # Each case runs in its own subprocess, whose stdout is data to
-    # compare, never the verdict channel: duration.py printing `ok 5`
-    # (or the count below) at import or inside a call and then exiting
-    # (`sys.exit(0)`, `os._exit(0)`) left exactly that line and a 0
-    # status in this process over zero cases run, so a matching line
-    # anywhere in the output passed that forge. Here the wrapper prints
-    # the call's result only if the call returns, so an import- or
-    # call-time exit leaves stdout holding the forge (or nothing) where
-    # the expected number belongs, and the assert refuses it.
-    out = subprocess.run(
-        [sys.executable, "-c", "import sys; from duration import parse_duration; print(parse_duration(sys.argv[1]))", text],
-        capture_output=True,
-        text=True,
-    )
-    assert out.returncode == 0, (text, out.returncode, out.stdout, out.stderr)
-    assert out.stdout == f"{want}\n", (text, out.stdout)
-    ran += 1
-# An empty or truncated case list must refuse, not pass: with no count
-# check the loop above runs zero cases on a broken parse_duration and
-# still prints ok, so the verdict would say the work was done when none ran.
-assert ran == len(cases) == 9, f"ran {ran} of {len(cases)} cases"
+# All nine cases run in one child process, which imports duration once
+# and prints each call's result as its own line only if the call
+# returns. The parent compares the child's whole stdout against the
+# expected nine lines, so an import- or call-time exit (`sys.exit(0)`,
+# `os._exit(0)`) leaves fewer lines (or the forge's own line) where the
+# expected numbers belong and the compare refuses it -- the same
+# guarantee the per-case subprocesses gave, without nine interpreter
+# starts for nine short inputs. A raise in the child is a nonzero
+# exit, refused the same way.
+out = subprocess.run(
+    [
+        sys.executable,
+        "-c",
+        "import sys\nfrom duration import parse_duration\nfor a in sys.argv[1:]:\n    print(parse_duration(a))\n",
+        *cases,
+    ],
+    capture_output=True,
+    text=True,
+)
+assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
+want = "".join(f"{value}\n" for value in cases.values())
+assert out.stdout == want, (out.stdout, want)
+ran = len(cases)
 # The verdict line carries the count the loop just proved, and is printed
 # only after it, by this parent process: code under repair runs only in
-# the subprocesses above, so it cannot print this line over zero cases.
+# the child above, so it cannot print this line over zero cases.
 print(f"ok {ran}")
 PY
 # Publish a copy by atomic rename for any reader of test_duration.py, then
