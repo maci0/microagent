@@ -575,12 +575,17 @@ fn writeQuotedLiteral(w: *std.Io.Writer, s: []const u8) !void {
 }
 
 /// The `session/update` params for a message chunk, into the caller's writer.
+/// This is the frame the streaming path writes once per content chunk, so the
+/// constant text either side of the kind tag is written with the quote that
+/// opens and closes it in the same `writeAll` rather than through
+/// `writeQuotedLiteral`: the bytes are the same concatenation, with two fewer
+/// writer calls on that path.
 fn writeMessageUpdate(w: *std.Io.Writer, session_id: []const u8, kind: MessageKind, text: []const u8) !void {
     try w.writeAll("{\"sessionId\":");
     try chat.writeJsonString(w, session_id);
-    try w.writeAll(",\"update\":{\"sessionUpdate\":");
-    try writeQuotedLiteral(w, @tagName(kind));
-    try w.writeAll(",\"content\":{\"type\":\"text\",\"text\":");
+    try w.writeAll(",\"update\":{\"sessionUpdate\":\"");
+    try w.writeAll(@tagName(kind));
+    try w.writeAll("\",\"content\":{\"type\":\"text\",\"text\":");
     try chat.writeJsonString(w, text);
     try w.writeAll("}}}");
 }
