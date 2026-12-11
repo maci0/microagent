@@ -628,6 +628,11 @@ EOF
 # JSON. A rename is atomic, so the name holds the previous document or the new
 # one and never half of either.
 } > "$staging"
+# mktemp stages at 0600, so name the published mode before the rename: left
+# alone the inventory ships 0600 on every host (644 under the usual umask on
+# the sidecars beside it), and a packager tarring dist/ records the builder's
+# mktemp default rather than a function of the source.
+chmod 644 "$staging"
 mv "$staging" "$out"
 # The inventory is a published asset beside the binaries, and the binaries'
 # mtimes are stamped from SOURCE_DATE_EPOCH by `release-assets`: stamp this

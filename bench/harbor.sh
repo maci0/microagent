@@ -573,9 +573,9 @@ for harness in $harnesses; do
 				# unscanned, never proven wide. This also disassembles
 				# once: the check-then-scan spelling ran objdump
 				# twice over the same binary.
+				scan_rc_file=$(mktemp "$jobs_dir/.harbor-objdump-rc-XXXXXX") || exit 2
 				# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
 				# shellcheck disable=SC2312
-				scan_rc_file=$(mktemp "$jobs_dir/.harbor-objdump-rc-XXXXXX") || exit 2
 				if ( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$scan_rc_file" ) | grep '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm' >/dev/null 2>&1; then
 					scan_wide=1
 				else

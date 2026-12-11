@@ -788,6 +788,8 @@ if [ "${1:-}" = --check ]; then
 	# at the place it is decided. A reading either side fails to give --
 	# a header with no Zig named, a compiler with no version line -- names
 	# nothing and the verdict stands as it did.
+	# because: head may close the pipe early, so sed's exit is the pipeline's masked half and only the first Zig line is read
+	# shellcheck disable=SC2312
 	recorded_zig=$(sed -n 's/.*Zig \([0-9][0-9.]*\).*/\1/p' "$root/bench/instructions.baseline" | head -n 1)
 	candidate_zig=$("$zig" version 2>/dev/null) || candidate_zig=
 	candidate_zig=${candidate_zig%%-*}

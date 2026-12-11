@@ -1793,7 +1793,10 @@ sbom:
 # from SOURCE_DATE_EPOCH, as `release-assets` stamps the assets and `sbom`
 # stamps the inventory: unstamped, a `dist/` whose binaries are a function of
 # the source still carries sidecars stamped with the minute they were written,
-# and a packager tarring `dist/` records that minute. The directory's own
+# and a packager tarring `dist/` records that minute. The staging file is
+# named 644 before the rename for the same reason: left to the redirect it
+# takes the builder's umask, so the same tree built under umask 077 ships 600
+# sidecars beside 644 assets. The directory's own
 # mtime is stamped last, after every file beside it, for the same reason: a
 # rename into `dist/` moves the directory's mtime to now even when every file
 # in it is stamped.
@@ -1818,6 +1821,7 @@ checksums:
 		  rm -f "$$asset.sha256.tmp"; \
 		  exit 1; \
 		}; \
+		chmod 644 "$$asset.sha256.tmp"; \
 		mv "$$asset.sha256.tmp" "$$asset.sha256"; \
 		python3 -c 'import os,sys; epoch=int(sys.argv[1]); os.utime(sys.argv[2], (epoch, epoch))' "$(SOURCE_DATE_EPOCH)" "$$asset.sha256" || exit 1; \
 		written=$$((written + 1)); \
@@ -2104,6 +2108,11 @@ check-sbom:
 	toolchain="$$($(MAKE) --no-print-directory required-zig-version)"; \
 	grep -qF "\"Tool: zig $$toolchain\"," "$$doc" || { \
 	  echo "$$doc names no Tool creator for zig $$toolchain, so the inventory records the assets without the compiler that produced them and a consumer cannot rebuild one" >&2; \
+	  exit 1; \
+	}; \
+	mode=$$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$$doc"); \
+	test "$$mode" = "0o644" || { \
+	  echo "$$doc is $$mode, not the published 0o644: sbom.sh stages through mktemp (0600), so the inventory ships the builder's staging mode unless it names one, and a packager tarring dist/ records that instead of a function of the source" >&2; \
 	  exit 1; \
 	}; \
 	echo "$$doc names both stand-in assets with their digests, all $$pins declared pins and the zig $$toolchain toolchain"
