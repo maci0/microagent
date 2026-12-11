@@ -153,7 +153,7 @@ for agent in $agents; do
 			record_row "$agent" "$task" null null "n/a" "no-clock" || exit 2
 			continue
 		fi
-		wall=$(echo "$end $start" | awk '{printf "%.1f", ($1-$2)/1000000000}')
+		wall=$(awk -v e="$end" -v s="$start" 'BEGIN {printf "%.1f", (e-s)/1000000000}')
 
 		# `git add -A` first, because a bare `git diff` compares the worktree
 		# with the index and an untracked file is in neither, so a task whose
@@ -168,9 +168,13 @@ for agent in $agents; do
 		# image or archive reported +0/-0: the same false zero the untracked
 		# file above caused, reached through a file git did see. They are
 		# counted as files instead, which is the number git can still answer.
-		if numstat=$(cd "$work" && git --git-dir=.git --work-tree=. add -A && git --git-dir=.git --work-tree=. diff --cached --numstat); then
-			lines=$(printf '%s\n' "$numstat" | awk '$1 == "-" { b += 1; next } { a += $1; d += $2 }
-			    END { printf "+%d/-%d", a, d; if (b > 0) printf " (%d binary)", b }')
+		# The numstat is written to a file first so its exit status decides
+		# this branch: a pipeline's status is its last command's, so piping
+		# straight into awk would read a failed git add/diff as a clean tree
+		# with no lines instead of `n/a`.
+		if (cd "$work" && git --git-dir=.git --work-tree=. add -A && git --git-dir=.git --work-tree=. diff --cached --numstat) >"$work/.numstat" 2>/dev/null; then
+			lines=$(awk '$1 == "-" { b += 1; seen = 1; next } $0 != "" { a += $1; d += $2; seen = 1 }
+			    END { if (!seen) printf "+0/-0"; else { printf "+%d/-%d", a, d; if (b > 0) printf " (%d binary)", b } }' "$work/.numstat")
 		else
 			lines=n/a
 		fi

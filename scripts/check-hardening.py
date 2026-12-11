@@ -34,30 +34,42 @@ class RefusedError(Exception):
 
 
 def program_headers(path: Path) -> list[tuple[int, int]]:
+    # Only the 64-byte ELF header and the program-header table are read: a
+    # published asset is tens of megabytes, and pulling the whole file in to
+    # check two small tables at its front costs that much I/O and memory per
+    # asset for bytes no check here reads. The table's extent is measured
+    # against the file size instead of a loaded length, so a header claiming
+    # a table past the end of the file is still refused as truncated.
     try:
-        data = path.read_bytes()
+        with path.open("rb") as handle:
+            data = handle.read(64)
+            if len(data) < 64:
+                raise RefusedError("is truncated inside its ELF header")
+            if data[:4] != bytes((0x7F, 0x45, 0x4C, 0x46)):
+                raise RefusedError("is not an ELF file, so its load hardening cannot be checked here")
+            if data[4] != 2 or data[5] != 1:
+                raise RefusedError("is not ELF64 little-endian, the shape both published Linux targets carry")
+            phoff = struct.unpack_from("<Q", data, 32)[0]
+            phentsize, phnum = struct.unpack_from("<HH", data, 54)
+            # An ELF64 program header is 56 bytes (p_type and p_flags are its
+            # first two words). Accepting a smaller stride reads entries at
+            # offsets the loader never uses: a header claiming 8-byte entries
+            # passes here over a benign stack word planted inside the first
+            # real entry while the real 56-stride table carries an executable
+            # stack the reader never sees. A larger stride only skips bytes
+            # between entries the loader also skips, so it stays readable; a
+            # smaller one is not this shape.
+            if phentsize < 56 or phoff == 0:
+                raise RefusedError("has no program-header table to check")
+            if handle.seek(0, 2) < phoff + phentsize * phnum:
+                raise RefusedError("is truncated inside its program headers")
+            handle.seek(phoff)
+            table = handle.read(phentsize * phnum)
     except OSError as err:
         raise RefusedError(f"cannot be read: {err}") from err
-    if len(data) < 64:
-        raise RefusedError("is truncated inside its ELF header")
-    if data[:4] != bytes((0x7F, 0x45, 0x4C, 0x46)):
-        raise RefusedError("is not an ELF file, so its load hardening cannot be checked here")
-    if data[4] != 2 or data[5] != 1:
-        raise RefusedError("is not ELF64 little-endian, the shape both published Linux targets carry")
-    phoff = struct.unpack_from("<Q", data, 32)[0]
-    phentsize, phnum = struct.unpack_from("<HH", data, 54)
-    # An ELF64 program header is 56 bytes (p_type and p_flags are its first
-    # two words). Accepting a smaller stride reads entries at offsets the
-    # loader never uses: a header claiming 8-byte entries passes here over a
-    # benign stack word planted inside the first real entry while the real
-    # 56-stride table carries an executable stack the reader never sees.
-    # A larger stride only skips bytes between entries the loader also
-    # skips, so it stays readable; a smaller one is not this shape.
-    if phentsize < 56 or phoff == 0:
-        raise RefusedError("has no program-header table to check")
-    if len(data) < phoff + phentsize * phnum:
+    if len(table) < phentsize * phnum:
         raise RefusedError("is truncated inside its program headers")
-    return [struct.unpack_from("<II", data, phoff + index * phentsize) for index in range(phnum)]
+    return [struct.unpack_from("<II", table, index * phentsize) for index in range(phnum)]
 
 
 def check(path: Path) -> None:
