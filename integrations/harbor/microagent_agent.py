@@ -499,7 +499,13 @@ _LOG_WRITE_LOCKS_GUARD = threading.Lock()
 
 @contextmanager
 def _log_write_gate(path: Path) -> Iterator[threading.Lock]:
-    key = path.resolve() if path.is_absolute() else path
+    # Resolved unconditionally, not only when absolute: a relative spelling
+    # (`logs/x`, `./logs/x`, through a symlinked directory) and the absolute
+    # spelling of that same file are one destination, and keying the lock on
+    # the spelling gave them two locks -- the cancelled thread on one
+    # spelling renamed its stale text over the newer write on the other,
+    # which is the clobber this gate exists to prevent.
+    key = path.resolve()
     # One shared lock per path, claimed under the guard and held until the
     # refcount drops to zero. A fresh lock per writer (the shape this
     # replaced) excluded nobody: each writer acquired its own lock, so two
