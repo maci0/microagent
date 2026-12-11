@@ -118,7 +118,10 @@ def stamped_floor(path: Path) -> tuple[int, int, int]:
             raise RefusedError("is not a 64-bit little-endian Mach-O, so its stamped floor cannot be checked here")
         ncmds = struct.unpack_from("<I", header, 16)[0]
         sizeofcmds = struct.unpack_from("<I", header, 20)[0]
-        found = _build_version_floor(fd, size, ncmds, sizeofcmds)
+        try:
+            found = _build_version_floor(fd, size, ncmds, sizeofcmds)
+        except OSError as err:
+            raise RefusedError(f"cannot be read: {err}") from err
         if found is not None:
             return found
     raise RefusedError("has no LC_BUILD_VERSION load command, so no minimum macOS version is stamped")

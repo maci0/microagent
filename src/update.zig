@@ -670,6 +670,14 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
         stream_prev: while (true) {
             const want = @min(chunk.len, max_asset_bytes -| copied);
             if (want == 0) {
+                // At the cap the next read is the probe: EOF there is a file
+                // of exactly the cap, which the old readFileAlloc accepted,
+                // and one byte is StreamTooLong.
+                const probe = src.readPositionalAll(io, chunk[0..1], copied) catch |err| {
+                    say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
+                    return;
+                };
+                if (probe == 0) break :stream_prev;
                 say(io, "microagent update: the previous binary could not be kept beside {s} (StreamTooLong); no rollback copy", .{target});
                 return;
             }
