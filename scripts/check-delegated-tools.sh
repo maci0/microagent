@@ -63,8 +63,23 @@ probe_one() {
   # the pid still existing; the remaining reuse-after-check window is
   # one instruction wide and needs a full pid wrap inside it, which is
   # the ceiling a POSIX shell without pidfds cannot do better than.
+  # The sleeper is a child of the watchdog subshell, killed by its TERM
+  # trap when `reap_one` collects it: killing the subshell alone left the
+  # `sleep` orphaned (reparented, outliving the gate by up to the rest of
+  # its five seconds on every run), so the "no sleeper outlives" claim at
+  # `reap_one` held only for the watchdog, never for its timer. The trap
+  # is set before the sleeper is spawned, so a reap landing in between
+  # names no sleeper (`kill` of the empty pid fails guarded) and exits
+  # the subshell for `reap_one`'s `wait` to collect. Past the deadline
+  # with no reap, the trap is dropped before the KILL below, so a reap
+  # racing the deadline cannot exit the watchdog ahead of its own kill.
   (
-    sleep 5
+    sleeper=""
+    trap 'kill "$sleeper" 2>/dev/null; exit 0' TERM INT
+    sleep 5 &
+    sleeper=$!
+    wait "$sleeper" 2>/dev/null || true
+    trap - TERM INT
     kill -0 "$probe_pid" 2>/dev/null && kill -KILL "$probe_pid" 2>/dev/null
   ) >/dev/null 2>&1 &
   watchdog_pid=$!
@@ -87,6 +102,18 @@ reap_one() {
 }
 
 bad=0
+# The watchdog's bound is `sleep`, found by name off the same PATH the
+# header refuses to trust for `timeout`: a PATH with rg and ast-grep but
+# no `sleep` left the watchdog dead on its first command, so a hung probe
+# hung the gate unbounded (reading as flake to retry, never as a refusal)
+# and a fast probe passed with no bound behind it at all -- either way a
+# verdict about the tools from a gate whose own timer never ran. Refuse
+# in this script's own words, naming the missing timer, before any probe
+# starts: the refusal decides nothing about either tool.
+if ! command -v sleep >/dev/null 2>&1; then
+  echo "check-delegated-tools: sleep is not on PATH, so the watchdog bound behind each probe cannot run and no probe verdict from this gate would decide whether rg or ast-grep runs; restore sleep (POSIX base utilities) and rerun" >&2
+  exit 1
+fi
 found_rg="$(command -v rg 2>/dev/null || true)"
 found_ast="$(command -v ast-grep 2>/dev/null || true)"
 if [ -z "$found_rg" ]; then

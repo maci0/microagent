@@ -328,5 +328,18 @@ if __name__ == "__main__":
         # so a log reader counting skips counts this one too: the sentence
         # form named the skip only to a reader already looking for it,
         # while the run still went green and could be read as these checks
-        # having run on a host that measured nothing.
+        # having run on a host that measured nothing. The line goes to
+        # stderr as well as stdout, because this file runs bare under
+        # `make test-cli`, outside scripts/run-test.sh's skip counter --
+        # there its exit 0 is the whole verdict a log reader keeps, so a
+        # non-Linux run must say, where failures are read, that it decided
+        # nothing about any peak, not merely that it skipped. The exit
+        # stays 0: maxrss is Linux-only by design (bench/maxrss.py refuses
+        # elsewhere), the Linux runner gates merges with the real checks,
+        # and refusing here would fail every macOS run over a counter
+        # that host never had.
         print("skipped: Memory benchmark checks, Linux only")
+        print(
+            "skipped: Memory benchmark checks decide nothing on this host (Linux only, no ptrace/VmHWM counter here), so no peak measured in this run may be read as checked",
+            file=sys.stderr,
+        )
