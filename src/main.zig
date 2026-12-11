@@ -3100,6 +3100,41 @@ fn listsModel(ids: []const []const u8, id: []const u8) bool {
     return false;
 }
 
+/// Past this many held ids a membership scan is worth hashing: below it the
+/// linear scan is at most a few dozen short compares, and a provider's list
+/// of a few hundred models never needs the set built at all until repeats
+/// of held ids start rescanning every held id per repeat.
+const model_set_hash_threshold: usize = 32;
+
+/// The ids already accepted, for the dedup scan in `parseModelIds` and
+/// `withDiscovered`: linear while the held list is short, hashed once it
+/// passes `model_set_hash_threshold`, so a candidate costs one hash rather
+/// than a compare against every held id. `see` is called with the held list
+/// as it stands before the candidate, so the first call past the threshold
+/// builds the set from exactly the ids that list holds.
+const ModelSet = struct {
+    set: std.StringHashMapUnmanaged(void) = .empty,
+    hashed: bool = false,
+
+    fn deinit(self: *ModelSet, arena: std.mem.Allocator) void {
+        self.set.deinit(arena);
+    }
+
+    fn see(self: *ModelSet, arena: std.mem.Allocator, held: []const []const u8, id: []const u8) (std.mem.Allocator.Error || error{AlreadySeen})!void {
+        if (!self.hashed) {
+            if (held.len < model_set_hash_threshold) {
+                if (listsModel(held, id)) return error.AlreadySeen;
+                return;
+            }
+            self.hashed = true;
+            try self.set.ensureTotalCapacity(arena, std.math.cast(u32, held.len + 1) orelse std.math.maxInt(u32));
+            for (held) |have| try self.set.put(arena, have, {});
+        }
+        const gop = try self.set.getOrPut(arena, id);
+        if (gop.found_existing) return error.AlreadySeen;
+    }
+};
+
 /// The ids in an OpenAI-compatible `GET /models` answer,
 /// `{"data":[{"id":"..."}, ...]}`, sorted. The answer is the provider's, so an
 /// entry without a valid id is dropped, a repeat is named once, and the count
@@ -3122,11 +3157,17 @@ fn parseModelIds(arena: std.mem.Allocator, body_in: []const u8, limits: ?*std.Ar
     const data = value.object.get("data") orelse return error.InvalidModelList;
     if (data != .array) return error.InvalidModelList;
     var ids: std.ArrayList([]const u8) = .empty;
+    var seen_models: ModelSet = .{};
+    defer seen_models.deinit(arena);
     for (data.array.items) |item| {
         if (ids.items.len == max_discovered_models) break;
         if (item != .object) continue;
         const id = item.object.get("id") orelse continue;
-        if (id != .string or !validModelId(id.string) or listsModel(ids.items, id.string)) continue;
+        if (id != .string or !validModelId(id.string)) continue;
+        seen_models.see(arena, ids.items, id.string) catch |err| switch (err) {
+            error.AlreadySeen => continue,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
         try ids.append(arena, id.string);
         if (limits) |out| {
             const top = item.object.get("top_provider") orelse .null;
@@ -3355,7 +3396,15 @@ fn fuzzModelList(_: void, smith: *std.testing.Smith) !void {
 fn withDiscovered(arena: std.mem.Allocator, model: []const u8, models: []const []const u8, found: []const []const u8) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     try list.appendSlice(arena, if (models.len == 0) &.{model} else models);
-    for (found) |id| if (!listsModel(list.items, id)) try list.append(arena, id);
+    var seen_models: ModelSet = .{};
+    defer seen_models.deinit(arena);
+    for (found) |id| {
+        seen_models.see(arena, list.items, id) catch |err| switch (err) {
+            error.AlreadySeen => continue,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+        try list.append(arena, id);
+    }
     return list.items;
 }
 

@@ -365,15 +365,28 @@ with open(path, "a+b") as handle:
                     return True
             start = at + len(key_at_b)
 
+    # The escape spellings the scan below tests on every gated-out line,
+    # built once here with the run forms they sit beside: spelling them per
+    # line encoded and concatenated on every line of a long results file,
+    # the same per-line rebuild the run forms above were hoisted to avoid.
+    backslash = chr(92)
+    esc_u_b = backslash.encode("utf-8") + b"u"
+    esc_solidus_b = backslash.encode("utf-8") + b"/"
+    esc_u = backslash + "u"
+    esc_solidus = backslash + "/"
+
     handle.seek(0)
     for raw_line in handle:
-        if not raw_line.strip():
+        # isspace() without the strip() copy: a whitespace-only line is the
+        # only one strip() empties, and isspace() answers that on the bytes
+        # already read instead of allocating a stripped copy of every line.
+        if not raw_line or raw_line.isspace():
             continue
         # Fast path: a string run gated out on raw bytes skips the decode
         # entirely. A gated-out line carrying an escape still falls
         # through to the decoded check below, exactly as before.
         if run_forms_b is not None and not carries_run_b(raw_line):
-            if chr(92).encode("utf-8") + b"u" not in raw_line and chr(92).encode("utf-8") + b"/" not in raw_line:
+            if esc_u_b not in raw_line and esc_solidus_b not in raw_line:
                 continue
         # utf-8-sig: a byte order mark at the head of the file decodes
         # away rather than staying prefixed to the first row, where it
@@ -397,7 +410,7 @@ with open(path, "a+b") as handle:
         # writer can emit for any field, and skipped where no escape
         # sits beside the key: there the plain gate already decided.
         if run_forms is not None and not carries_run(line):
-            if chr(92) + "u" not in line and chr(92) + "/" not in line:
+            if esc_u not in line and esc_solidus not in line:
                 continue
             at = line.find(key_at)
             if at == -1:
@@ -420,7 +433,7 @@ with open(path, "a+b") as handle:
                 # point spells at most 12 chars (a surrogate pair), so this
                 # run spelled with escapes is at most 12 * len(run) plus its
                 # quotes; an escape past the window cannot be part of it.
-                if chr(92) not in tail[:colon + 1] and chr(92) not in tail[colon + 1:colon + 13 + 12 * len(run)]:
+                if backslash not in tail[:colon + 1] and backslash not in tail[colon + 1:colon + 13 + 12 * len(run)]:
                     continue
         try:
             row_ = json.loads(line)
