@@ -1469,8 +1469,17 @@ fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u
     // the result again catches the joined spelling; the word named is the
     // joined one, in the arena the caller hands in. Nothing else is
     // unescaped, and a command with none of the three walks exactly as it did.
-    const has_quotes = std.mem.indexOfAny(u8, command, "'\"\\") != null;
-    const has_brace = std.mem.indexOfScalar(u8, command, '{') != null;
+    // One scan answers both: two whole-command scans ran per bash call even
+    // when the first had already found the quote that sends the call into the
+    // joined pass, so every quoted command paid the brace scan on top of the
+    // walk that finds it.
+    var has_quotes = false;
+    var has_brace = false;
+    for (command) |c| {
+        if (c == '\'' or c == '"' or c == '\\') has_quotes = true;
+        if (c == '{') has_brace = true;
+        if (has_quotes and has_brace) break;
+    }
     if (!has_quotes and !has_brace) return null;
     // An allocation that fails here does not read as a clean command: the
     // joined pass is the only one that sees a quoted spelling, so returning
@@ -2040,6 +2049,16 @@ fn foldCodepoint(cp: u21) u21 {
 /// the filesystem allowed and the model spelled is walked through rather than
 /// refused as unreadable.
 fn nextFolded(s: []const u8, i: *usize) u21 {
+    // An ASCII byte folds to itself lowered, with no decode behind it: measuring
+    // the sequence and then decoding the same byte measured every byte of every
+    // name and command word twice, for the one-byte sequences that are almost
+    // every byte in either. A byte at or above 0x80 still takes the walk below,
+    // so the long s and the Kelvin sign fold exactly as they did.
+    if (s[i.*] < 0x80) {
+        const folded = std.ascii.toLower(s[i.*]);
+        i.* += 1;
+        return folded;
+    }
     const len = chat.utf8SequenceLen(s, i.*);
     if (len == 0) {
         const byte = s[i.*];
@@ -2858,16 +2877,14 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
             }
             // Only a found newline ends a line, so this is the only thing that
             // moves the start. Anything else would drop bytes the line is made
-            // of, and truncate it.
+            // of, and truncate it. A line the range did not keep needs no copy
+            // of its own: `start` already sits past it, the pending bytes are
+            // dropped once below when the read's lines are done, and the next
+            // read shifts what is left of the partial line forward once.
+            // Dropping it per skipped line instead moved every byte still in
+            // the chunk left on each one, so skipping a deep window in one
+            // chunk was quadratic in that chunk.
             start = pos + 1;
-            // A line the range did not keep is bytes the answer will never
-            // hold, and leaving it in `rest` makes the next read shift the
-            // whole prefix forward. Dropping it here, once the line is
-            // counted, keeps the buffer to the line still arriving.
-            if (line < offset) {
-                net.dropPending(&rest, &scanned, start);
-                start = 0;
-            }
         }
         // Nothing was consumed on a read that completed no line, which `dropPending`
         // leaves alone rather than shifting the whole pending line onto itself:
