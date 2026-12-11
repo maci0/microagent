@@ -572,7 +572,7 @@ mv "$staging" "$out"
 # and a packager tarring `dist/` records that minute rather than the date the
 # document names. SOURCE_DATE_EPOCH was validated above, so the stamp cannot
 # be handed a non-timestamp.
-python3 -c 'import os,sys; epoch=int(sys.argv[1]); os.utime(sys.argv[2], (epoch, epoch))' "$SOURCE_DATE_EPOCH" "$out"
+python3 -c 'import os,sys; epoch=int(sys.argv[1].lstrip("0") or "0"); os.utime(sys.argv[2], (epoch, epoch))' "$SOURCE_DATE_EPOCH" "$out"
 trap - EXIT
 
 echo "wrote $out: $asset_count assets, $pin_count declared pins"
