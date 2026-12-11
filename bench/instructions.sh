@@ -149,6 +149,18 @@ command -v perf >/dev/null 2>&1 || {
 	exit 2
 }
 
+# A missing compiler must name itself here, not read below as a cache or
+# lib-directory failure: `zig env` failing leaves an empty lib reading,
+# which the std_dir refusal then blames on the line that never ran, and a
+# ZIG pointed at nothing took the same words. The measurement would still
+# refuse (exit 2), but the reason it printed pointed at the cache the
+# contributor is told to rebuild. Same exit code as every other broken
+# measurement, before any row is built.
+command -v "$zig" >/dev/null 2>&1 || {
+	printf 'bench/instructions.sh: %s is not an executable compiler (ZIG names it, or zig must be on PATH)\n' "$zig" >&2
+	exit 2
+}
+
 # Row name, test filter, units the row's work is done in. Per-unit numbers stay
 # comparable when a test grows.
 # The baseline is measured once, before this loop, so it is not a row.
@@ -715,6 +727,23 @@ if [ "${1:-}" = --check ]; then
 		printf 'bench/instructions.sh: bench/instructions.baseline records %s more than once, and the lookup below judges only the first line: delete the duplicate line(s) so every recorded path is gated at the value it names\n' "$dup_names" >&2
 		exit 2
 	}
+	# Name the level the band compares across, because the record and the
+	# candidate here are not built by the same compiler until the record is
+	# re-recorded: the baseline header names the Zig that recorded it, a
+	# newer compiler's codegen retires a different count for the same source,
+	# and a band verdict printed without that difference reads as a verdict
+	# at one level. Noted rather than refused: the band is the gate either
+	# way (docs/performance.md keeps the recorded snapshot gated while the
+	# tree builds on a newer Zig), so this only keeps the comparison honest
+	# at the place it is decided. A reading either side fails to give --
+	# a header with no Zig named, a compiler with no version line -- names
+	# nothing and the verdict stands as it did.
+	recorded_zig=$(sed -n 's/.*Zig \([0-9][0-9.]*\).*/\1/p' "$root/bench/instructions.baseline" | head -n 1)
+	candidate_zig=$("$zig" version 2>/dev/null) || candidate_zig=
+	candidate_zig=${candidate_zig%%-*}
+	if [ -n "$recorded_zig" ] && [ -n "$candidate_zig" ] && [ "$recorded_zig" != "$candidate_zig" ]; then
+		printf 'bench/instructions.sh: note: bench/instructions.baseline was recorded with Zig %s and this run builds with Zig %s, so each row is compared across toolchains (the counts are only comparable within one toolchain; re-record the baseline to compare at one level)\n' "$recorded_zig" "$candidate_zig" >&2
+	fi
 fi
 
 regressed=0
