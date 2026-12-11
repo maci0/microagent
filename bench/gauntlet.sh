@@ -226,9 +226,19 @@ for agent in $agents; do
 	# as a negative `wall_s` beside real durations.
 	elapsed=$(echo "$end $start" | awk '{ d = $1 - $2; printf "%s", d < 0 ? "-" : sprintf("%.0f", d / 1000000000) }')
 
-	passed=$(awk '/^  Passed:/ { v = $2 } END { print v }' "$dir/.gauntlet.log")
-	failed=$(awk '/^  Failed:/ { v = $2 } END { print v }' "$dir/.gauntlet.log")
-	tokens=$(awk '/^Tokens:/ { v = $2 } END { gsub(/,/, "", v); print v }' "$dir/.gauntlet.log")
+	# One pass over the log, not three: each awk used to re-read the whole
+	# .gauntlet.log (the whole review transcript) to take one field. The
+	# END block prints the three last-seen values in order, with the same
+	# comma-strip on tokens; an absent field is an empty line, which the
+	# case checks below read as `-` exactly as before.
+	counts=$(awk '/^  Passed:/ { p = $2 } /^  Failed:/ { f = $2 } /^Tokens:/ { t = $2 } END { gsub(/,/, "", t); print p; print f; print t }' "$dir/.gauntlet.log") || counts=''
+	{
+		IFS= read -r passed || passed=''
+		IFS= read -r failed || failed=''
+		IFS= read -r tokens || tokens=''
+	} <<EOF_COUNTS
+$counts
+EOF_COUNTS
 	# The two logs above are this script's, not the review's, and are excluded
 	# from the count for that reason. Everything else is staged first, because
 	# `git diff HEAD` leaves an untracked file out of the diff entirely: a

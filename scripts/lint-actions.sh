@@ -91,6 +91,12 @@ def text_of(node):
     return node.value.strip() if isinstance(node, yaml.ScalarNode) else ""
 
 
+# Compiled once, not per ref: a string pattern to re.fullmatch/re.search
+# pays a compile-cache lookup on every call, and this runs per uses: ref.
+SHA_PIN = re.compile(r"[0-9a-f]{40}")
+VERSION_COMMENT = re.compile(r"#[ \t]*v[ \t]*$")
+
+
 bad = False
 for filename in sys.argv[1:]:
     try:
@@ -98,6 +104,9 @@ for filename in sys.argv[1:]:
         document = yaml.compose(text, Loader=yaml.BaseLoader)
     except (OSError, UnicodeError, yaml.YAMLError) as error:
         sys.exit(f"{filename}: {error}")
+    # Split once per file, not once per `uses:` ref: indexing a fresh
+    # `splitlines()` list per ref re-splits the whole document per ref.
+    lines = text.splitlines()
     root = fields(document)
     owners = [*fields(root.get("jobs")).values(), root.get("runs")]
     refs = [fields(owner).get("uses") for owner in owners]
@@ -113,12 +122,12 @@ for filename in sys.argv[1:]:
             continue
         name, separator, pin = ref.rpartition("@")
         message = ""
-        if not name or not separator or not re.fullmatch(r"[0-9a-f]{40}", pin):
+        if not name or not separator or not SHA_PIN.fullmatch(pin):
             message = f"uses: must pin an external action or workflow to a full commit SHA: {ref}"
         else:
             mark = node.start_mark if node.style in ("|", ">") else node.end_mark
-            comment = text.splitlines()[mark.line][mark.column:]
-            if re.search(r"#[ \t]*v[ \t]*$", comment):
+            comment = lines[mark.line][mark.column:]
+            if VERSION_COMMENT.search(comment):
                 message = "uses: version comment names no release"
         if message:
             print(f"{filename}:{node.start_mark.line + 1}: {message}", file=sys.stderr)
