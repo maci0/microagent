@@ -190,6 +190,97 @@ def check_gauntlet_verify_failed(directory: Path, env: dict[str, str]) -> None:
     expect(result.returncode == 0 and "FAILED" not in result.stdout, result)
 
 
+def check_overhead_peak_and_no_clock(directory: Path, env: dict[str, str]) -> None:
+    """A `-` peak or a `no-clock` wall fails the run, not only the column.
+
+    `bench/overhead.sh` printed `-` for a peak `bench/maxrss.py` could not
+    take (it is Linux-only, so a macOS run prints `-` on every row) and
+    exited 0 beside measured startup figures, and a `no-clock` row -- the
+    one-shot prompt never ran to a wall time -- likewise left the exit at
+    0 unless the agent list was named by hand. A caller gating on the exit
+    merged both as a completed overhead bench. The rows still print; the
+    exit is the measured failure `1`, or the refusal `2` for a named run
+    that measured nothing, as a missing hyperfine mean already does.
+    """
+    commands = directory / "bin"
+    executable(
+        commands / "hyperfine",
+        "import pathlib,sys\n"
+        "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
+        'destination.write_text(\'{"results":[{"mean":0.001}]}\')\n',
+    )
+    # This harness answers pong but `--version` exits 7, so maxrss refuses it.
+    executable(
+        commands / "claude",
+        "import sys\nif '--version' in sys.argv: sys.exit(7)\nprint('pong')\n",
+    )
+    peak_env = dict(env, BENCH_WORK=str(directory / "peak-work"))
+    result = run(ROOT / "bench/overhead.sh", "claude", env=peak_env)
+    expect(result.returncode == 1 and "pong" not in result.stdout and result.stdout.count("-") >= 1, result)
+
+    # A perl that is present and failing makes every monotonic reading
+    # refuse (see bench/monotonic.sh): the one-shot never reaches a wall
+    # time, so the row is `no-clock` and the run must not exit 0.
+    executable(commands / "perl", "import sys; sys.exit(1)\n")
+    clock_env = dict(env, BENCH_WORK=str(directory / "clock-work"))
+    result = run(ROOT / "bench/overhead.sh", env=clock_env)
+    expect(result.returncode == 1 and "no-clock" in result.stdout, result)
+    result = run(ROOT / "bench/overhead.sh", "claude", env=clock_env)
+    expect(result.returncode == 2 and "no-clock" in result.stdout, result)
+    (commands / "perl").unlink()
+
+
+def check_gauntlet_no_clock(directory: Path, env: dict[str, str]) -> None:
+    """A gauntlet row taken with no clock fails the run, it is not a pass.
+
+    With no monotonic reading the review never ran and the row is all
+    nulls, but the script continued to the next agent and exited 0, so a
+    caller gating on the exit merged a run that measured nothing as a
+    completed usefulness measurement. The null row is still recorded;
+    the exit is the measured failure `1` (a skipped harness's `2` still
+    wins when both hold).
+    """
+    fixture = directory / "no-clock"
+    bench = fixture / "bench"
+    bench.mkdir(parents=True)
+    for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py"):
+        (bench / name).write_bytes((ROOT / "bench" / name).read_bytes())
+    (bench / "gauntlet.sh").write_bytes((ROOT / "bench/gauntlet.sh").read_bytes())
+    git = shutil.which("git")
+    expect(git is not None, "Git is required for the gauntlet no-clock fixture")
+    # because: initialize only this private temporary checkout for the real benchmark clone
+    subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
+    # because: stage the synthetic checkout, without touching this project's index
+    subprocess.run([git, "-C", str(fixture), "add", "-A"], check=True)  # noqa: S603
+    # because: record the fixture commit that gauntlet.sh checks out
+    # because: record the fixture commit that gauntlet.sh checks out
+    subprocess.run(  # noqa: S603
+        [
+            git,
+            "-C",
+            str(fixture),
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "user.name=fixture",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        check=True,
+    )
+    commands = directory / "bin"
+    executable(commands / "gauntlet", "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 1')\n")
+    executable(commands / "verify-agent", "pass\n")
+    executable(commands / "perl", "import sys; sys.exit(1)\n")
+    clock_env = dict(env, GAUNTLET_WORK=str(directory / "no-clock-work"))
+    result = run(bench / "gauntlet.sh", "verify-agent", env=clock_env)
+    expect(result.returncode == 1 and "no-clock" in result.stdout, result)
+    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    expect(row["wall_s"] is None and row["passed"] is None, row)
+    (commands / "perl").unlink()
+
+
 def check() -> None:
     check_row_counts()
     check_gauntlet_elapsed_rounding()
@@ -304,6 +395,8 @@ def check() -> None:
         check_hardening(directory)
         check_macos_floor(directory)
         check_man(directory, env)
+        check_overhead_peak_and_no_clock(directory, env)
+        check_gauntlet_no_clock(directory, env)
         check_gauntlet_verify_failed(directory, env)
 
 

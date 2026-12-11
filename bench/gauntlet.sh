@@ -199,6 +199,12 @@ for agent in $agents; do
 	# review that finished instantly.
 	if ! start=$(monotonic_ns); then
 		printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - no-clock - - -
+		# The review never ran, so its null row measures nothing: a run
+		# that exits 0 over it reads as a completed measurement with no
+		# wall time, the silent pass a missing harness is refused for.
+		# any_failed is the measured-failure exit below; skipped (2) is
+		# the stronger refusal and still wins when both hold.
+		any_failed=1
 		record_row "$agent" null null null null null null null || exit 2
 		continue
 	fi
@@ -218,6 +224,7 @@ for agent in $agents; do
 	# the start reading alone rather than one that was refused.
 	if ! end=$(monotonic_ns); then
 		printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - no-clock - - -
+		any_failed=1
 		record_row "$agent" null null null null null null null || exit 2
 		continue
 	fi

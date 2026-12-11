@@ -134,8 +134,19 @@ for agent in $agents; do
 		peak=$(cat "$work/peak")
 	else
 		peak=-
+		# A `-` is a measurement not taken, not a column a reader may skip
+		# over while the run still exits 0 beside measured peaks: macOS has
+		# no maxrss (Linux only, see bench/maxrss.py), so every named row
+		# would print `-` and a caller gating on the exit would merge it
+		# as a completed overhead bench with no peak column at all. Fail
+		# the run the way a missing hyperfine mean already does; the row
+		# still prints, so the other columns keep their values.
+		failed=1
 	fi
-	[ -z "$peak" ] && peak=-
+	if [ -z "$peak" ]; then
+		peak=-
+		failed=1
+	fi
 
 	# The startup column above comes from hyperfine, which has the resolution
 	# for a sub-millisecond figure. This clock does not: two back-to-back
@@ -144,6 +155,11 @@ for agent in $agents; do
 	# anything shorter, which is why nothing short is measured with it.
 	if ! start=$(monotonic_ns); then
 		printf '%-14s %10s %10s %10s %10s\n' "$agent" "$startup" "$peak" no-clock -
+		# No clock measured the one-shot work, so this row decides nothing:
+		# count it as failed rather than leaving the run's exit at 0 over a
+		# table whose wall column is `no-clock` throughout (the discovery
+		# run, which does not set `named`, is the one that used to pass).
+		failed=1
 		rm -rf "$work"
 		continue
 	fi
@@ -174,6 +190,7 @@ for agent in $agents; do
 	# printed that as the run's wall time.
 	if ! end=$(monotonic_ns); then
 		printf '%-14s %10s %10s %10s %10s\n' "$agent" "$startup" "$peak" no-clock -
+		failed=1
 		rm -rf "$work"
 		continue
 	fi
