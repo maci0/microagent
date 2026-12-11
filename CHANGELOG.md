@@ -14,6 +14,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- Text-only runs: a config that disables every built-in tool, with no skill or
+  MCP tool, now runs instead of stopping with exit status 2. The request carries
+  no `tools` member and the system message is `system_prompt_extra` (plus any
+  repository instructions) without the coding-agent prompt, which described
+  tools such a run does not have.
+
 ## [0.41.0] - 2026-12-09
 
 ### Fixed

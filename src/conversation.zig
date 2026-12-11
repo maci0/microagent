@@ -436,9 +436,11 @@ test "a long run keeps the conversation bounded and the cache alive between comp
 /// carries.
 pub fn openConversation(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), system: []const u8, user: []const u8) !void {
     try msgs.appendSlice(gpa, "[");
+    // A text-only run with no `system_prompt_extra` has no system text, and an
+    // empty system message is noise some providers refuse.
     if (std.mem.eql(u8, system, system_prompt)) {
         try msgs.appendSlice(gpa, system_message_json);
-    } else {
+    } else if (system.len != 0) {
         try appendMessage(gpa, msgs, "system", system);
     }
     try appendMessage(gpa, msgs, "user", user);
@@ -926,7 +928,10 @@ fn fuzzBody(_: void, smith: *std.testing.Smith) !void {
     const closed = try arena.print("{s}]", .{msgs.items});
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, closed, .{});
     const array = parsed.value.array;
-    try std.testing.expectEqual(@as(usize, 4 + count), array.items.len);
+    // Empty system text opens on the user message (`openConversation`), so
+    // every later message sits one place earlier.
+    const s: usize = @intFromBool(text.len != 0);
+    try std.testing.expectEqual(@as(usize, 3 + s + count), array.items.len);
 
     // Every message reads back as the one that was appended, in the order they
     // were appended. This is the pair of the boundary the harness crosses: the
@@ -938,31 +943,33 @@ fn fuzzBody(_: void, smith: *std.testing.Smith) !void {
     // that what came back is still text and no longer than the replacement
     // takes, and not that it is the same bytes.
     const texts = try messageTexts(arena, array);
-    try sameText(text, texts[0].content);
-    try std.testing.expectEqualStrings("system", texts[0].role);
-    try sameText(text, texts[1].content);
-    try std.testing.expectEqualStrings("user", texts[1].role);
-    try sameText(text, texts[2].content);
-    try std.testing.expectEqualStrings("assistant", texts[2].role);
-    try std.testing.expectEqualStrings("", texts[count + 3].content);
-    try std.testing.expectEqualStrings("", texts[count + 3].role);
+    if (s == 1) {
+        try sameText(text, texts[0].content);
+        try std.testing.expectEqualStrings("system", texts[0].role);
+    }
+    try sameText(text, texts[s].content);
+    try std.testing.expectEqualStrings("user", texts[s].role);
+    try sameText(text, texts[s + 1].content);
+    try std.testing.expectEqualStrings("assistant", texts[s + 1].role);
+    try std.testing.expectEqualStrings("", texts[count + s + 2].content);
+    try std.testing.expectEqualStrings("", texts[count + s + 2].role);
 
     // The tool results answer the calls the turn made, in order, one per
     // result and each with an id of its own. A repeated id is the provider
     // handed two answers to one call, and a count that does not match is a
     // call left unanswered.
-    for (texts[3 .. 3 + count], 0..) |text_, i| {
+    for (texts[s + 2 .. s + 2 + count], 0..) |text_, i| {
         try std.testing.expectEqualStrings("tool", text_.role);
         try sameText(text, text_.content);
         var id_buf: [64]u8 = undefined;
         const want = try std.mem.print(&id_buf, "call_{d}", .{i});
-        try std.testing.expectEqualStrings(want, idOf(array.items[3 + i]) orelse return error.TestUnexpectedResult);
+        try std.testing.expectEqualStrings(want, idOf(array.items[s + 2 + i]) orelse return error.TestUnexpectedResult);
     }
 
     // The empty message at the end is still a message: a role or a content the
     // escaper drops when its bytes are nothing leaves a body the provider
     // reads as a shorter turn, and the model never saw what it was sent.
-    try std.testing.expectEqualStrings("", chat_mod.str(array.items[count + 3].object.get("content")) orelse return error.TestUnexpectedResult);
+    try std.testing.expectEqualStrings("", chat_mod.str(array.items[count + s + 2].object.get("content")) orelse return error.TestUnexpectedResult);
 }
 
 /// That `sent` is what the body carries back for a message that carried `text`.
@@ -1114,6 +1121,18 @@ test "a conversation that cannot be compacted is sent as it stands" {
     var floor: usize = 0;
     try compactMessages(std.testing.io, gpa, &msgs, scratch_state.allocator(), &floor);
     try std.testing.expectEqual(before, msgs.items.len);
+}
+
+test "a conversation with no system text opens on the user message" {
+    const gpa = std.testing.allocator;
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(gpa);
+    try openConversation(gpa, &msgs, "", "task");
+    try msgs.append(gpa, ']');
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, msgs.items, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+    try std.testing.expectEqualStrings("user", parsed.value.array.items[0].object.get("role").?.string);
 }
 
 test "the comptime system message is what the runtime escaper builds" {

@@ -174,8 +174,10 @@ MCP servers (`[[mcp]]` tables in the config):
 
 Tools (`[tools.<name>]` tables in the config):
   `enabled = false` removes a built-in tool (bash, read, write, edit,
-  multi_edit, search, ast, git, todo) from the schema and refuses its calls;
-  at least one must stay on. The presets web_search, context7, grep_app and deepwiki
+  multi_edit, search, ast, git, todo) from the schema and refuses its calls.
+  With every built-in off and no skill or MCP tool, the run is text-only: no
+  tool schema, and system_prompt_extra is the whole system message. The
+  presets web_search, context7, grep_app and deepwiki
   are public remote MCP servers, off until a [tools.<name>] table sets `enabled = true`, and
   take `url`, `api_key_env` (the NAME of a variable holding the key), `api_key_header`
   and `timeout` (seconds). A name that is not a tool stops the run with exit
@@ -837,8 +839,13 @@ config names one. A disabled
 built-in is left out of the tool schema sent to the model, its calls are answered with
 `error: the tool 'x' is disabled by configuration`, and the system prompt ends with one line,
 `Disabled tools: ast, git.`. A run that disables nothing sends the same schema and system prompt, byte
-for byte, as one with no `[tools]` table, so the provider's prompt cache is unaffected. At least one
-built-in must stay on.
+for byte, as one with no `[tools]` table, so the provider's prompt cache is unaffected.
+
+A run that disables every built-in and has no skill or MCP tool is **text-only**: the request carries
+no `tools` member, and the system message is `system_prompt_extra` followed by any repository
+instructions, without the coding-agent prompt, the `Disabled tools:` line or the working-directory
+line, all of which describe tools the run does not have. With neither, no system message is sent.
+Use it to drive the model as a plain completion from a script.
 
 **Presets** are public MCP servers. Each is served by the same transport as a `url` table of the
 same name, so its tools reach the model as `mcp__<preset>__<tool>`:
@@ -1065,7 +1072,7 @@ Two bounds keep a long run from re-sending without limit:
 | --- | --- |
 | 0 | the run finished |
 | 1 | the run failed |
-| 2 | wrong command line, or a config the run cannot start with: a bad value, a `[tools.<name>]` that names no tool, every built-in disabled |
+| 2 | wrong command line, or a config the run cannot start with: a bad value, a `[tools.<name>]` that names no tool |
 | 3 | stopped without an answer: `--max-turns`, `--max-spend-tokens` or `--budget` reached, three [repeat rounds](#failure-handling) in a row of the same non-writing tool calls, or the last response carried no text, was cut at `--max-tokens` or the response byte ceiling, or the provider stopped generating it. stdout is a prefix of the work, not an answer. |
 | 130 | interrupted (Ctrl+C or kill), taking the tool subprocess with it |
 

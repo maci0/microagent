@@ -176,7 +176,9 @@ runnable check behind for non-trivial logic.
 # The tool set. `[tools.<name>]` takes `enabled` (true or false). The built-ins
 # (bash, read, write, edit, multi_edit, search, ast, git, todo) are on by
 # default; `enabled = false` removes one from the schema the model sees and
-# refuses its calls. At least one must stay on. A name that is not a tool stops
+# refuses its calls. With all of them off and no skill or MCP tool, the run is
+# text-only: no tool schema, and system_prompt_extra is the whole system
+# message. A name that is not a tool stops
 # the run with exit status 2, so a misspelling cannot leave a tool as it was.
 #
 # [tools.ast]
