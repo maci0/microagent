@@ -163,6 +163,64 @@ test "memmoveWords copies disjoint ranges in both directions" {
     }
 }
 
+test "copyWords agrees byte for byte with std at lengths past the block loop" {
+    // The length sweeps above stop below 100 bytes, so the unrolled
+    // four-word block loop (`4 * word`) runs at most three times there:
+    // a lane fault that only shows from the third block on, and a
+    // forward disjoint move of that length (the disjoint sweeps stop at
+    // 28 and 40), are never exercised. These lengths pin the block loop
+    // itself -- many blocks, a block plus every tail below one block,
+    // and the largest lengths the buffers hold -- against `std.mem`
+    // byte for byte, in both directions and with every alignment pair.
+    // A lane-order fault in either block loop reads here as a differing
+    // byte; the final-output shape offers no reduction to hide one in.
+    var src: [1024]u8 = undefined;
+    for (&src, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
+    const lengths = [_]usize{ 100, 127, 128, 129, 255, 256, 257, 511, 512, 513, 1000, 1023 };
+    for (lengths) |len| {
+        for (0..word + 1) |src_offset| {
+            for (0..word + 1) |dest_offset| {
+                if (src_offset + len > src.len or dest_offset + len > src.len) continue;
+                var dest: [1024]u8 = @splat(0xaa);
+                const got = memcpyWords(dest[dest_offset..].ptr, src[src_offset..].ptr, len);
+                try std.testing.expectEqual(@as(?[*]u8, dest[dest_offset..].ptr), got);
+                try std.testing.expectEqualSlices(u8, src[src_offset..][0..len], dest[dest_offset..][0..len]);
+                // Nothing before or after the destination range is touched.
+                for (dest[0..dest_offset]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+                for (dest[dest_offset + len ..]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+                // The same length disjoint through memmove.
+                var moved: [1024]u8 = @splat(0xaa);
+                const got_moved = memmoveWords(moved[dest_offset..].ptr, src[src_offset..].ptr, len);
+                try std.testing.expectEqual(@as(?[*]u8, moved[dest_offset..].ptr), got_moved);
+                try std.testing.expectEqualSlices(u8, src[src_offset..][0..len], moved[dest_offset..][0..len]);
+                for (moved[0..dest_offset]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+                for (moved[dest_offset + len ..]) |byte| try std.testing.expectEqual(@as(u8, 0xaa), byte);
+            }
+        }
+    }
+    // One buffer both ways at these lengths: an overlapping move past
+    // three blocks is the backward block loop's many-iteration case, and
+    // a gap smaller than one word makes every lane read bytes an earlier
+    // store already wrote, which is the ordering the block unroll must keep.
+    for ([_]struct { dest_at: usize, src_at: usize, len: usize }{
+        .{ .dest_at = 0, .src_at = 1, .len = 1000 },
+        .{ .dest_at = 1, .src_at = 0, .len = 1000 },
+        .{ .dest_at = 0, .src_at = 7, .len = 513 },
+        .{ .dest_at = 7, .src_at = 0, .len = 513 },
+        .{ .dest_at = 24, .src_at = 0, .len = 1000 },
+        .{ .dest_at = 0, .src_at = 24, .len = 1000 },
+    }) |pair| {
+        var buf: [1024]u8 = @splat(0xaa);
+        @memcpy(buf[pair.src_at..][0..pair.len], src[0..pair.len]);
+        var want: [1024]u8 = @splat(0xaa);
+        @memcpy(want[pair.src_at..][0..pair.len], src[0..pair.len]);
+        @memmove(want[pair.dest_at..][0..pair.len], want[pair.src_at..][0..pair.len]);
+        const got = memmoveWords(buf[pair.dest_at..].ptr, buf[pair.src_at..].ptr, pair.len);
+        try std.testing.expectEqual(@as(?[*]u8, buf[pair.dest_at..].ptr), got);
+        try std.testing.expectEqualSlices(u8, &want, &buf);
+    }
+}
+
 test "memmoveWords with a zero length accepts a null source, as the C contract does" {
     var dest: [4]u8 = undefined;
     try std.testing.expectEqual(@as(?[*]u8, dest[0..].ptr), memmoveWords(dest[0..].ptr, null, 0));
