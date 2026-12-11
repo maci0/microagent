@@ -31,10 +31,14 @@ set -u
 LC_ALL=C
 TZ=UTC
 export LC_ALL TZ
-: "${SOURCE_DATE_EPOCH:=$(git -C "$(dirname "$0")/.." log -1 --format=%at 2>/dev/null || true)}"
+script_dir=${0%/*}
+case "$script_dir" in
+"$0") script_dir=. ;;
+esac
+: "${SOURCE_DATE_EPOCH:=$(git -C "$script_dir/.." log -1 --format=%at 2>/dev/null || true)}"
 [ -n "${SOURCE_DATE_EPOCH:-}" ] && export SOURCE_DATE_EPOCH || true
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+root=$(cd "$script_dir/.." && pwd)
 # shellcheck source=bench/portable.sh
 . "$root/bench/portable.sh"
 bench=${1:-tb2}

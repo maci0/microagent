@@ -16,9 +16,14 @@
 # than as a gate that quietly stops matching.
 set -eu
 
+repo_dir=${0%/*}
+# because: a bare invocation name carries no slash, so its directory is the cwd
+case "$repo_dir" in
+"$0") repo_dir=. ;;
+esac
 # because: CDPATH= is a per-command environment prefix, not an assignment
 # shellcheck disable=SC1007
-repo="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)"
+repo="$(CDPATH= cd -- "$repo_dir/.." && pwd -P)"
 gate="$repo/scripts/check-refs.sh"
 # A scratch directory outside the repository, where every other script in the
 # gate puts its temporary files. This one wrote into the checkout root, which

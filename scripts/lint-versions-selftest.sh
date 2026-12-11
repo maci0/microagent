@@ -97,7 +97,7 @@ linter_action=".github/actions/setup-linters/action.yml"
 # lint-versions.sh reads: the `uv venv --python` in the README beside the
 # manifest. CI never sees it, so nothing but the self-test would notice a case
 # that stopped being refused.
-harbor_readme="$(dirname "$manifest")/README.md"
+harbor_readme="${manifest%/*}/README.md"
 # The Zig version the README and CONTRIBUTING tell a contributor to install,
 # two more files lint-versions.sh reads. The root README.md shares its basename
 # with the Harbor one above, so the backup copies below cannot key on basename
@@ -123,13 +123,21 @@ work="$(mktemp -d)"
 # shared file, so a gate, linter or editor reading the tree alongside this
 # run (`make -j lint`) never sees a staged refusal as the tree, and an
 # interrupted run has nothing to put back: the copy is removed with $work.
+# The backups the cases restore from are made from these sandbox copies
+# before any case runs and are never perturbed themselves, so the same
+# bytes serve as the restore source the shared files once did.
 # Every path a case edits is repointed at its sandbox copy first, manifest
 # and its README included, so an edit naming the old spelling cannot reach
 # the shared file by mistake.
 sandbox="$work/sandbox"
 mkdir -p "$sandbox"
+# Parameter expansion, not a `dirname` spawn per file: the directory of a
+# bare name is `.`, which `mkdir -p` on the sandbox itself below already
+# covers, so only a name carrying a slash pays for its directory.
 for file in $files; do
-  mkdir -p "$sandbox/$(dirname -- "$file")"
+  case "$file" in
+    */*) mkdir -p "$sandbox/${file%/*}" ;;
+  esac
   cp "$file" "$sandbox/$file"
 done
 linter_manifest="$sandbox/$linter_manifest"
@@ -144,32 +152,34 @@ tool_versions="$sandbox/$tool_versions"
 files="$linter_manifest $linter_lock $ruff_config $manifest $linter_action $harbor_readme $project_readme $project_contributing $tool_versions"
 # The backup copy of one file in $files, named by its position there rather
 # than its basename: two files in the list share a basename now, and a copy
-# keyed on that alone would restore one file's bytes over the other.
+# keyed on that alone would restore one file's bytes over the other. The
+# basename is a parameter expansion, not a `basename` spawn: this is asked
+# once per restore and once per backup, so the spawn was paid dozens of
+# times a run to spell what the expansion spells in-process.
 backup_of() {
   index=0
   for candidate in $files; do
     index=$((index + 1))
     if [ "$candidate" = "$1" ]; then
-      printf '%s/%s-%s\n' "$work" "$index" "$(basename "$1")"
+      printf '%s/%s-%s\n' "$work" "$index" "${1##*/}"
       return 0
     fi
   done
   return 1
 }
-# Put a file back where its copy in $work holds it, or every file when
-# called with no argument. Split from the cleanup below because the cases
-# between them still need $work: a case restores its own file so the next
-# one starts from what was found, and only the exit path puts every file
-# back before discarding the copies. Each restore is staged beside its
-# target and renamed over it, so a reader (a concurrent lint-versions run)
-# never sees a half-copied pin, and a kill mid-restore leaves either the
-# old bytes or the restored ones whole. Restoring only the file a case
-# perturbed is not a shortcut around that guarantee: `expect` perturbs
-# exactly that one file, so the other eight are already byte-identical to
-# their backups and re-copying them 14 times over was eight ninths of the
-# restore syscalls for no state change. A file with no backup (cleanup
-# already ran, or the interrupt landed before the backup loop finished) is
-# skipped rather than copied from a missing source over the live file.
+# Put a file back where its copy in $work holds it. Split from the cleanup
+# below because the cases between them still need $work: a case restores
+# its own file so the next one starts from what was found. Each restore is
+# staged beside its target and renamed over it, so a reader (a concurrent
+# lint-versions run) never sees a half-copied pin, and a kill mid-restore
+# leaves either the old bytes or the restored ones whole. Restoring only
+# the file a case perturbed is not a shortcut around that guarantee:
+# `expect` perturbs exactly that one file, so the other eight are already
+# byte-identical to their backups and re-copying them 14 times over was
+# eight ninths of the restore syscalls for no state change. A file with
+# no backup (cleanup already ran, or the interrupt landed before the
+# backup loop finished) is skipped rather than copied from a missing
+# source over the live file.
 restore_one() {
   backup="$(backup_of "$1")"
   test -f "$backup" || return 0
@@ -177,22 +187,17 @@ restore_one() {
   cp "$backup" "$staged" && mv -f "$staged" "$1"
 }
 restore() {
-  if [ "$#" -gt 0 ]; then
-    restore_one "$1"
-    return
-  fi
-  for file in $files; do
-    restore_one "$file"
-  done
+  restore_one "$1"
 }
-# The exit path, on an interrupt as well as a normal finish, so an interrupted
-# run leaves no manifest edited for the next one and no temporary behind.
+# The exit path, on an interrupt as well as a normal finish, so no
+# temporary is left behind. Nothing a case perturbed needs putting back:
+# every perturbation lands in the sandbox under $work, so discarding
+# $work is the whole of the cleanup and the tree was never written to.
 # Idempotent, and the signal traps exit: a plain `trap cleanup INT TERM`
 # resumes after the trap, so cleanup would run again on EXIT over a $work
 # it had already removed -- and one signal handler that does not exit lets
 # the script keep perturbing a tree the operator just interrupted.
 cleanup() {
-  restore
   rm -rf "$work"
 }
 trap cleanup EXIT
