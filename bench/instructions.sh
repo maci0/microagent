@@ -379,6 +379,22 @@ fi
 # the median has always taken), an odd count's middle spelling printed as
 # spelled rather than through a number. A spelling that is not plain decimal
 # digits refuses the row instead of spelling a median over it.
+# Whether the plain decimal count spelling $1 is past the largest signed
+# 64-bit integer the shell arithmetic below (`$(( ))`, `[ -gt ]`) reads
+# exactly: a wider spelling wraps in bash and clamps or errors in dash, so
+# a median, spread or per-unit figure taken over it would spell a number
+# nobody measured. Leading zeros ride aside (the strip `sample_median`
+# makes), then length decides, then the equal-length digits compare as
+# strings, which is their numeric order.
+over_i64max() {
+	_ov=$1
+	_ov=${_ov#"${_ov%%[!0]*}"}
+	_ov=${_ov:-0}
+	# because: equal-length digit strings order lexicographically exactly as they order numerically, and a 19-digit count past the signed ceiling is the comparison `-gt` cannot spell
+	# shellcheck disable=SC2071,SC3012
+	[ "${#_ov}" -gt 19 ] || { [ "${#_ov}" -eq 19 ] && [ "$_ov" \> 9223372036854775807 ]; }
+}
+
 sample_median() {
 	_median_file=$1
 	_median_lines=$2
@@ -491,10 +507,12 @@ measure() {
 	warm_high=
 	samples="$work/samples"
 	cycle_samples="$work/cycle-samples"
+	warm_cycle_samples="$work/warm-cycle-samples"
 	cycles_ok=1
 	: >"$samples"
 	: >"$cycle_samples"
 	: >"$work/warm-samples"
+	: >"$warm_cycle_samples"
 	while [ "$i" -lt "$runs" ]; do
 		if ! perf stat -e instructions,cycles "$bin" </dev/null >"$work/perf.log" 2>&1; then
 			printf 'bench/instructions.sh: perf failed for filter %s\n' "$filter" >&2
@@ -550,6 +568,14 @@ measure() {
 			return 3
 			;;
 		esac
+		# Past the signed shell integer the median, spread and per-unit
+		# figures below are spelled in, a wider count wraps or clamps
+		# there and the row would print a number nobody measured: refuse
+		# it here, where the spelling is still the one perf printed.
+		if over_i64max "$sample"; then
+			printf 'bench/instructions.sh: perf reported an instruction count %s past the largest signed 64-bit integer, so no figure can be taken over it for filter %s\n' "$sample" "$filter" >&2
+			return 3
+		fi
 		# 99.9 rather than 100: perf rounds the share it prints, and a counter
 		# enabled for 99.95% of the run is a count of the run. Below it the
 		# figure is scaled, and a scaled count is not comparable to the
@@ -600,6 +626,11 @@ measure() {
 		case "$cycle_sample" in
 		'' | *[!0-9]*) cycles_ok=0; cycle_sample= ;;
 		esac
+		# As for instructions above: a cycles count past the signed shell
+		# integer spells no exact median or per-unit figure, and cycles
+		# decides nothing beside instructions, so it reads as unusable
+		# rather than refusing the row.
+		if [ -n "$cycle_sample" ] && over_i64max "$cycle_sample"; then cycles_ok=0; cycle_sample=; fi
 		if [ -n "$cycle_enabled" ] && [ -n "$cycle_sample" ]; then
 			cn=${cycle_enabled%\%}; ci=${cn%%.*}; cf=0
 			case "$cn" in *.*) cf=${cn#*.} ;; esac
@@ -619,6 +650,7 @@ measure() {
 		# asked for both samples to judge.
 		if [ "$i" -gt 0 ]; then
 			printf '%s\n' "$sample" >>"$work/warm-samples"
+			[ -n "$cycle_sample" ] && printf '%s\n' "$cycle_sample" >>"$warm_cycle_samples"
 			if [ -z "${warm_low:-}" ] || [ "$sample" -lt "$warm_low" ]; then warm_low=$sample; fi
 			if [ -z "${warm_high:-}" ] || [ "$sample" -gt "$warm_high" ]; then warm_high=$sample; fi
 		fi
@@ -662,11 +694,29 @@ measure() {
 	# keeps every digit either sample spelling holds, and (b - a) cannot
 	# grow past either sample, so no sum has to be spelled either.
 	median=$(sample_median "$sorted_samples" "$sample_lines") || return 3
+	# The cycles median over the same judged samples as the instructions
+	# median beside it: the warm samples when the first was dropped from
+	# that median, every sample otherwise. Tying its line count to
+	# `$sample_lines` while also requiring it to equal `$runs` left it
+	# unreachable at any `RUNS` of 3 or more, so the cycles columns
+	# printed `-` at the default run count however well perf counted.
+	# A warm cycles sample missing on any judged run shortens the warm
+	# file, and `sample_median` then refuses the count mismatch and the
+	# cycles column stays `-`, as a cycles count that was not taken on
+	# every judged sample should.
 	cycle_median=-
-	cycle_lines=$sample_lines
-	if [ "$cycles_ok" -eq 1 ] && [ -s "$cycle_samples" ] && [ "$cycle_lines" -eq "$runs" ]; then
-		sort -n -o "$cycle_samples" "$cycle_samples"
-		cycle_median=$(sample_median "$cycle_samples" "$cycle_lines") || cycle_median=-
+	if [ "$cycles_ok" -eq 1 ]; then
+		if [ "$runs" -ge 3 ]; then
+			cycle_sorted=$warm_cycle_samples
+			cycle_lines=$((runs - 1))
+		else
+			cycle_sorted=$cycle_samples
+			cycle_lines=$runs
+		fi
+		if [ -s "$cycle_sorted" ]; then
+			sort -n -o "$cycle_sorted" "$cycle_sorted"
+			cycle_median=$(sample_median "$cycle_sorted" "$cycle_lines") || cycle_median=-
+		fi
 	fi
 	printf '%s %s %s\n' "$median" "$warm_spread" "$cycle_median"
 }
