@@ -6443,7 +6443,7 @@ fn finishTurn(
             const outcome: ToolOutcome = if (chat_mod.resultFailed(answer)) .failed else .ok;
             result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = outcome_ms }) catch |err| noteRecordDropped(io, arena, err, &record_dropped_said);
             noteToolOutcome(io, arena, call.name, outcome, outcome_ms);
-            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (chat_mod.resultFailed(answer)) .failed else .completed, answer);
+            if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (outcome == .failed) .failed else .completed, answer);
             break :blk answer;
         };
         // A tool result is capped at `max_tool_output`, so the message holding
