@@ -166,6 +166,13 @@ jobs:
       - name: the optimized build runs on this platform
         run: make check-binary OPT=ReleaseSmall
 
+      # `make install` writes the binary, man page and license, and no other
+      # file. Staged into an empty prefix and compared whole, so a tool or
+      # test binary a later install rule picks up fails here rather than
+      # shipping unnoticed. The same target `make check` runs.
+      - name: the staged install holds only the declared deliverables
+        run: make check-install
+
       - name: the release asset for this platform runs
         run: make check-asset-run TARGET=${{ matrix.release_target }}
 

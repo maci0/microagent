@@ -176,6 +176,39 @@ def check_overhead_no_answer() -> None:
         expect(answered.returncode == 0 and "no-answer" not in answered.stdout, answered)
 
 
+def check_bench_mode_refused() -> None:
+    """bench/run.sh refuses a non-ReleaseSmall microagent, as overhead/gauntlet do.
+
+    `make bench` pins ReleaseSmall, but a direct `sh bench/run.sh` takes
+    whatever `microagent` PATH names. Without the refusal a Debug binary's
+    wall/tokens rows appended to bench/results.jsonl read as shipped-mode
+    measurements. The refusal writes no row and exits 2 (skipped).
+    """
+    with tempfile.TemporaryDirectory() as temp:
+        directory = Path(temp)
+        commands = directory / "bin"
+        commands.mkdir()
+        env = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}", BENCH_WORK=str(directory / "work"))
+        executable(commands / "microagent", "import sys\nprint('microagent 0.0.0 (Debug)')\n")
+        # Point the script at a scratch results file via a copied bench tree:
+        # run.sh appends to $root/bench/results.jsonl beside itself, so copy
+        # the fixture the way check_rows does and read the copy back.
+        bench = directory / "bench"
+        bench.mkdir()
+        for name in ("run.sh", "monotonic.sh", "portable.sh", "rows.sh", "limit.py", "row.py"):
+            (bench / name).write_bytes((ROOT / "bench" / name).read_bytes())
+        task = bench / "tasks/fixture"
+        task.mkdir(parents=True)
+        (task / "setup.sh").write_text("printf '%s\\n' fixture > answer.txt\n")
+        (task / "check.sh").write_text("exit 0\n")
+        (task / "prompt.txt").write_text("Synthetic fixture\n")
+        results = bench / "results.jsonl"
+        results.write_text("")
+        result = run(bench / "run.sh", "microagent", env=env)
+        expect(result.returncode == 2 and "not ReleaseSmall" in result.stderr, result)
+        expect(results.read_text() == "", result)
+
+
 def check_numeric_edges() -> None:
     """Durations and measured times stay exact, finite, and non-negative.
 
@@ -455,6 +488,7 @@ def check() -> None:
     check_row_counts()
     check_gauntlet_elapsed_rounding()
     check_overhead_no_answer()
+    check_bench_mode_refused()
     check_numeric_edges()
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)

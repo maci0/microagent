@@ -28,7 +28,7 @@ export SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%at 2>/dev/null)
 
 .PHONY: test-cli
 
-.PHONY: default help preflight lintenv version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets check-delegated-tools zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight lintenv version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets check-delegated-tools zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-install check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -267,6 +267,7 @@ help:
 	  'check-hardening       the linked ELF assets carry RELRO and a non-executable stack, and the Mach-O assets MH_PIE (via check-macos-floor)' \
 	  'check-asset-run [TARGET=...]  the published asset for this host, cross-built and started' \
 	  'check-binary          the ReleaseSmall binary this tree builds, started (what check runs)' \
+	  'check-install           staged install into an empty prefix, compared with the declared deliverables' \
 	  'check-changelog [VERSION=...]  the changelog entry a tag would publish, its shape, and the 0.y policy on it' \
 	  'check-changelog-sections  the five Keep a Changelog headings, once each, in order' \
 	  'check-changelog-history  the 0.y bump policy over every released section, oldest first' \
@@ -940,7 +941,8 @@ check:
 	run_timed lint $(MAKE) lint; \
 	run_timed test $(MAKE) test; \
 	run_timed test-sanitize $(MAKE) test-sanitize; \
-	run_timed check-binary $(MAKE) check-binary OPT=ReleaseSmall
+	run_timed check-binary $(MAKE) check-binary OPT=ReleaseSmall; \
+	run_timed check-install $(MAKE) check-install
 
 # The bench scripts invoke each harness by bare name and skip the ones that are
 # not on PATH, so the binary this build just produced has to be findable.
@@ -1622,6 +1624,28 @@ check-binary: build
 	./$(BIN) --version
 	./$(BIN) update --help >/dev/null
 	@test "$$(./$(BIN) --version)" = "microagent $$($(MAKE) --no-print-directory version) (ReleaseSmall)" || { echo "check-binary: the binary does not name the shipped mode" >&2; exit 1; }
+
+# Declared deliverables of a staged install: `install` writes exactly these
+# three, and no other file. Anything else appearing under an empty prefix --
+# a tool or test binary an `installArtifact` or a glob rule picked up -- would
+# ship to every PREFIX/DESTDIR consumer unnoticed, because no check ever
+# listed what install produced. Staged into a fresh directory so a stray
+# `microagent.prev` from a live install cannot satisfy or mask the compare.
+check-install:
+	@stage=$$(mktemp -d); \
+	trap 'rm -rf "$$stage"' EXIT INT TERM; \
+	$(MAKE) --no-print-directory install DESTDIR="$$stage" PREFIX=/usr >/dev/null || exit 1; \
+	got=$$(cd "$$stage" && find . -type f | sort | tr '\n' ' '); \
+	want="./usr/bin/microagent ./usr/share/licenses/microagent/LICENSE ./usr/share/man/man1/microagent.1 "; \
+	if [ "$$got" != "$$want" ]; then \
+	  echo "check-install: installed set differs from the declared deliverables" >&2; \
+	  echo "want: $$want" >&2; \
+	  echo "got:" >&2; printf '%s\n' "$$got" >&2; \
+	  exit 1; \
+	fi; \
+	test -x "$$stage/usr/bin/microagent" || { echo "check-install: staged binary is not executable" >&2; exit 1; }; \
+	"$$stage/usr/bin/microagent" --version >/dev/null || { echo "check-install: staged binary does not start" >&2; exit 1; }; \
+	echo "check-install: staged set matches the declared deliverables"
 
 # The published asset for this host, cross-built and started. ci.yml runs it on
 # every push, once per runner that has a published target, and it was the one

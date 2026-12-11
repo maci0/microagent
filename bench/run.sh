@@ -139,6 +139,22 @@ for agent in $agents; do
 		skipped=2
 		continue
 	fi
+	# A microagent built in another mode measures tasks in that mode: its
+	# --version names the mode, and a wall/tokens row without it reads as the
+	# shipped ReleaseSmall row's. overhead.sh and gauntlet.sh refuse the same
+	# figure; this script records rows a reader groups as shipped, so it
+	# refuses before any task runs and writes no row. Only microagent's line
+	# is read; another harness's version text is its own.
+	if [ "$agent" = microagent ]; then
+		mode_line=$(microagent --version 2>/dev/null || true)
+		case "$mode_line" in
+		*"(Debug)"*|*"ReleaseFast"*|*"ReleaseSafe"*)
+			printf '%s: %s built %s, not ReleaseSmall; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$agent" "$mode_line" >&2
+			skipped=2
+			continue
+			;;
+		esac
+	fi
 	for task_dir in "$tasks_dir"/*; do
 		# Only a directory is a case: a stray file in tasks/ sorted into the
 		# loop ran its (missing) setup.sh, wrote a setup-error row for a
