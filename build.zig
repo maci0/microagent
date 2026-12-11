@@ -254,8 +254,14 @@ fn fixedSpawnLibrary(b: *std.Build) std.Build.LazyPath {
         @panic("Zig's process spawn implementation changed; review the cleanup workaround");
     const patched = std.mem.replaceOwned(u8, b.allocator, source, old, replacement) catch @panic("OOM");
     const files = b.addWriteFiles();
+    // Only the `.zig` sources (and `zig.h`) are ever opened by compiling this
+    // graph: it links no libc, imports no C, and `@embedFile`s nothing from
+    // std. Copying the whole lib dir beside them put 19,515 files (187 MB,
+    // 133 MB of it `libc/` headers no target here reads) into every cold
+    // cache; `include_extensions` keeps the 887 `.zig`/`zig.h` files.
     _ = files.addCopyDirectory(b.graph.cwdRelativePath(lib_dir), "", .{
         .exclude_extensions = &.{"Threaded.zig"},
+        .include_extensions = &.{ ".zig", "zig.h" },
     });
     _ = files.add("std/Io/Threaded.zig", patched);
     return files.getDirectory();
