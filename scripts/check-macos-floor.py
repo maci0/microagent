@@ -38,9 +38,27 @@ def version_tuple(word: int) -> tuple[int, int, int]:
 
 def floor_tuple(text: str) -> tuple[int, int, int]:
     parts = text.split(".")
-    if not parts or len(parts) > 3 or any(not part.isdigit() for part in parts):
+    # Packed Mach-O versions hold a byte each for minor/patch and 16 bits for
+    # major, so a wider component can never equal a stamp; refusing it here
+    # beats comparing it against a stamp it cannot match. ASCII digits only:
+    # ``str.isdigit`` also accepts e.g. '²', which ``int`` then refuses with a
+    # traceback instead of this refusal, and a part past the int-string digit
+    # limit raises the same way. Accumulate with an early cap instead of
+    # ``int(part)``, so no length ever reaches the parser.
+    limits = (0xFFFF, 0xFF, 0xFF)
+    if not parts or len(parts) > 3:
         raise RefusedError(f"floor {text!r} is not a MAJOR.MINOR[.PATCH] version")
-    numbers = [int(part) for part in parts] + [0] * (3 - len(parts))
+    numbers: list[int] = []
+    for index, part in enumerate(parts):
+        if not part or any(not "0" <= char <= "9" for char in part):
+            raise RefusedError(f"floor {text!r} is not a MAJOR.MINOR[.PATCH] version")
+        value = 0
+        for char in part:
+            value = value * 10 + (ord(char) - ord("0"))
+            if value > limits[index]:
+                raise RefusedError(f"floor {text!r} is not a MAJOR.MINOR[.PATCH] version")
+        numbers.append(value)
+    numbers += [0] * (3 - len(numbers))
     return (numbers[0], numbers[1], numbers[2])
 
 

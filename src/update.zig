@@ -362,15 +362,25 @@ const fetch_timeout_bytes_per_s: u64 = 2 * 1024 * 1024;
 
 /// The deadline one download of at most `limit` bytes is given.
 fn fetchTimeoutMs(limit: usize) u64 {
-    // Saturating, because a `limit` the caller sets is a size and the product
-    // below is in milliseconds of it: a `usize` near its own top times 1000
-    // does not fit a `u64`, and the wrap lands the other side of the floor
-    // below and gives a 512 MB body a thirty-second deadline. Every `limit` in
-    // this file today is a constant no larger than `max_asset_bytes`, so the
-    // saturating add is a promise rather than a behavior, and the promise is
-    // what keeps it one when the next caller passes a size it read off the
-    // wire.
-    const for_the_body = (@as(u64, @intCast(limit)) *| std.time.ms_per_s) / fetch_timeout_bytes_per_s;
+    // Divide before multiplying, because the product is the overflow: a
+    // `usize` near its own top times 1000 does not fit a `u64`, and the
+    // saturating multiply the product used to get saturates at `maxInt(u64)`,
+    // whose quotient is still the largest deadline -- but only just, and by
+    // accident of the rate: had the saturating product been divided by
+    // anything larger than it, a huge `limit` would have wrapped the other
+    // side of the floor below and been handed a thirty-second deadline.
+    // Splitting the limit into whole rate-seconds and a remainder makes the
+    // largest deadline exact arithmetic rather than a saturation: the first
+    // term is at most `maxInt(u64) / rate` seconds of milliseconds, and the
+    // second is a remainder under the rate times 1000, which fits because
+    // the rate is 2 MiB. Every `limit` in this file today is a constant no
+    // larger than `max_asset_bytes`, so this is a promise rather than a
+    // behavior, and the promise is what keeps it one when the next caller
+    // passes a size it read off the wire.
+    const limit64: u64 = @intCast(limit);
+    const whole_s = limit64 / fetch_timeout_bytes_per_s;
+    const rest_bytes = limit64 % fetch_timeout_bytes_per_s;
+    const for_the_body = whole_s *| std.time.ms_per_s +| (rest_bytes * std.time.ms_per_s) / fetch_timeout_bytes_per_s;
     return @max(fetch_timeout_floor_ms, for_the_body);
 }
 
@@ -1748,6 +1758,16 @@ test "update: a download's deadline is its floor until the body needs more" {
     // Monotone in the cap, so a bigger download is never given less time than
     // a smaller one.
     try std.testing.expect(fetchTimeoutMs(2 * max_asset_bytes) >= fetchTimeoutMs(max_asset_bytes));
+    // Exact at the top of the range, not saturated onto it: the deadline for
+    // the largest `usize` limit is whole rate-seconds converted in
+    // milliseconds plus the remainder's share, and a deadline computed
+    // through a saturating product would land on `maxInt(u64) / rate * 1000`
+    // for two different huge limits instead of ordering them.
+    const top = std.math.maxInt(usize);
+    try std.testing.expect(fetchTimeoutMs(top) > fetchTimeoutMs(top / 2));
+    try std.testing.expect(fetchTimeoutMs(top) > fetchTimeoutMs(max_asset_bytes));
+    // Forty rate-seconds of body buy exactly forty seconds of deadline.
+    try std.testing.expectEqual(@as(u64, 40_000), fetchTimeoutMs(@intCast(40 * fetch_timeout_bytes_per_s)));
 }
 
 // The sentence a status is read with. Three statuses carry one and the rest
