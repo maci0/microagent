@@ -329,6 +329,11 @@ for file in "$@"; do
     path="${loc%%:*}"
     span="${loc#"$path":}"
     want="${span%%-*}"
+    # The line the citation names, at its value: padding to a fixed width
+    # (`:0000000001`) is the same line `got` spells without padding, so the
+    # symbol compare below reads numbers rather than spellings. `span`
+    # itself keeps the prose's spelling, which the rewrite matches on.
+    want=${want#"${want%%[!0]*}"}; want=${want:-0}
 
     if [ ! -f "$path" ]; then
       printf '%s: cites %s, which is not in the tree\n' "$file" "$path" >> "$tmp"
@@ -472,10 +477,17 @@ for file in "$@"; do
     # end of `span` are digits the reader above matched, so the only
     # coercion left is the enormous-reference refusal, which a length
     # comparison gives without shell integer overflow -- a line count is at
-    # most seven digits in this tree, and a span wider than that is past
-    # every file it could name. Forking an awk per bare or ranged citation
-    # to add three numbers the shell holds was pure fork cost.
+    # most seven digits in this tree, and a span whose significant digits
+    # run wider than that is past every file it could name. Forking an awk
+    # per bare or ranged citation to add three numbers the shell holds was
+    # pure fork cost. Leading zeros are stripped before the length is
+    # measured, so padding a citation to a fixed width (`:0000000001`)
+    # reads at its value rather than as an enormous reference, and peeled
+    # off the copies the comparisons below read so a padded spelling is
+    # also compared decimally rather than as octal in `$(( ))` contexts.
     end_span="${span##*-}"
+    want=${want#"${want%%[!0]*}"}; want=${want:-0}
+    end_span=${end_span#"${end_span%%[!0]*}"}; end_span=${end_span:-0}
     if [ "${#want}" -gt 7 ] || [ "${#end_span}" -gt 7 ] || [ "$want" -lt 1 ] || [ "$end_span" -lt "$want" ] || [ "$end_span" -gt "$lines" ]; then
       printf '%s: cites %s:%s and the file has %s lines\n' "$file" "$path" "$span" "$lines" >> "$tmp"
       unfixed=1

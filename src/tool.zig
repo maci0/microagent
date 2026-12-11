@@ -883,9 +883,13 @@ const countArg = chat.countArg;
 /// off the whole-part digits exactly rather than through a binary float,
 /// so a whole part past `u64` answers null as the string arm answers null
 /// for an over-ceiling integer, never the saturating ceiling the float
-/// arm gives a JSON number that large. Only the plain `digits.digits`
-/// spelling is read: an exponent, a sign, or a missing side stays no
-/// count, as `parseInt` already leaves it.
+/// arm gives a JSON number that large. Only the plain `digits.digits` and
+/// `.digits` spellings are read: an exponent or a sign stays no count, as
+/// `parseInt` already leaves it, and a missing fraction (`"5."`) stays no
+/// count with it. A missing whole part is whole zero under either spelling
+/// the float arm reads (`.5` there is a half), so `".5"` truncates to the
+/// same zero `--` and, for a timeout, takes the same 1 ms floor -- as `"0.5"`
+/// does, rather than the default a count nobody sent gets.
 fn fractionalStringCount(v: ?std.json.Value) ?struct { whole: u64, positive_fraction: bool } {
     const value = v orelse return null;
     const s = switch (value) {
@@ -895,7 +899,7 @@ fn fractionalStringCount(v: ?std.json.Value) ?struct { whole: u64, positive_frac
     const dot = std.mem.indexOfScalar(u8, s, '.') orelse return null;
     const whole_text = s[0..dot];
     const fraction_text = s[dot + 1 ..];
-    if (whole_text.len == 0 or fraction_text.len == 0) return null;
+    if (fraction_text.len == 0) return null;
     for (whole_text) |w| {
         if (!std.ascii.isDigit(w)) return null;
     }
@@ -5607,6 +5611,12 @@ test "a bash timeout that is no number is the default, not no time at all" {
     try std.testing.expectEqual(@as(u64, 60_000), bashTimeoutMs(requestedTimeoutMs(.{ .string = "60000.5" }), null));
     try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .string = "0.9" }), null));
     try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .number_string = "0.5" }), null));
+    // The same fraction with no whole part spelled: `"0.5"` bounds at 1 ms
+    // above, so `".5"` -- the spelling a bare JSON number, or `strtod`, reads
+    // as that same half -- bounds there too rather than at the 120 s default.
+    try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .string = ".5" }), null));
+    try std.testing.expectEqual(@as(u64, 1), bashTimeoutMs(requestedTimeoutMs(.{ .number_string = ".9" }), null));
+    try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .string = ".0" }), null));
     try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .string = "-0.5" }), null));
     try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .string = "0.0" }), null));
     try std.testing.expectEqual(default_bash_timeout_ms, bashTimeoutMs(requestedTimeoutMs(.{ .float = std.math.nan(f64) }), null));
@@ -7045,6 +7055,11 @@ test "a git line limit is a ceiling, so zero is one line and a huge one is no tr
     var sub_one: std.json.ObjectMap = .empty;
     try sub_one.put(arena, "limit", .{ .string = "0.9" });
     try std.testing.expectEqual(@as(usize, 1), gitLineLimit(sub_one));
+    // The same sub-one fraction with no whole part spelled truncates to the
+    // same one line, as the float spelling of that half does.
+    var bare_fraction: std.json.ObjectMap = .empty;
+    try bare_fraction.put(arena, "limit", .{ .string = ".9" });
+    try std.testing.expectEqual(@as(usize, 1), gitLineLimit(bare_fraction));
     var over_ceiling: std.json.ObjectMap = .empty;
     try over_ceiling.put(arena, "limit", .{ .string = "18446744073709551616.5" });
     try std.testing.expectEqual(git_default_limit, gitLineLimit(over_ceiling));
