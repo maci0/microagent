@@ -399,12 +399,45 @@ sha1() {
 	set -- $sha1_command
 	hash 40 "$@"
 }
+# Both digests of one asset are hashed here, from the one snapshot read
+# below, and held for the document block, rather than hashed in two passes
+# over the live dist/: a pass here and the per-file reads inside the block
+# straddle a concurrent `release-assets` publish (or a hand-run `make sbom`
+# beside CI) replacing an asset, and the document then carried a
+# verification code over the old bytes beside a checksumValue over the new
+# ones -- internally inconsistent, and indistinguishable from a correct
+# inventory by any reader that trusts either field. The snapshot is taken
+# once per asset into a staging file beside it and both hash commands read
+# that, so the two fields describe identical bytes; an asset replaced after
+# its snapshot is a later state this document does not describe, which no
+# snapshot of a live directory can exclude. The snapshot name carries the
+# same `.tmp.` shape the asset loop above skips, so a concurrent sbom does
+# not read another run's snapshot as a published asset.
 file_digests=
+asset_digests=
 # because: assets is a space-separated list and each name is one word
 # shellcheck disable=SC2086
 for name in $assets; do
-	file_digest=$(sha1 < "$dist/$name")
+	snapshot="$(mktemp "$dist/$name.tmp.XXXXXX")"
+	if ! cat "$dist/$name" > "$snapshot"; then
+		echo "the asset $name could not be read, so the inventory would record no digest for it" >&2
+		rm -f "$snapshot"
+		exit 1
+	fi
+	file_digest=$(sha1 < "$snapshot")
 	file_digests="$file_digests$file_digest"
+	# The per-file SHA256 gets the same failure reading the document block
+	# gave it: a command substitution's failure is not the printf's, so an
+	# unreadable asset is refused here, before the staging file opens, on
+	# the status and the empty test together -- a hash command that printed
+	# nothing and succeeded records no checksum either.
+	asset_digest="$(digest "$snapshot")"
+	rm -f "$snapshot"
+	test -n "$asset_digest" || {
+		echo "the digest of $name could not be read, so the inventory would record no checksum for it" >&2
+		exit 1
+	}
+	asset_digests="$asset_digests$asset_digest "
 done
 verification_code="$(printf '%s' "$file_digests" | sha1)"
 test -n "$verification_code" || {
@@ -523,14 +556,11 @@ EOF
 		printf '      "SPDXID": "SPDXRef-File-%s",\n' "$name"
 		printf '      "fileName": "%s",\n' "$name"
 		printf '      "checksums": [\n'
-		# The digest is read into a variable with the command's own exit status
-		# rather than inside the printf: a command substitution's failure is
-		# discarded by the printf that reads it, so an unreadable asset wrote a
-		# document recording an empty checksumValue rather than failing the
-		# release that reads it. A bare assignment is the statement `set -e`
-		# exits on, and the empty test covers a hash command that printed
-		# nothing and succeeded.
-		asset_digest="$(digest "$dist/$name")"
+		# The digest held from the one pass above, taken in asset order:
+		# re-reading the asset here would describe a later state than the
+		# verification code was hashed from (see that pass).
+		asset_digest="${asset_digests%% *}"
+		asset_digests="${asset_digests#* }"
 		test -n "$asset_digest" || {
 			echo "the digest of $name could not be read, so the inventory would record no checksum for it" >&2
 			exit 1
