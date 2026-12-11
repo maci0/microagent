@@ -96,7 +96,15 @@ def kill_traced(pid: int) -> None:
         # Even SIGKILL waits for the tracer to resume an exit stop.
         with suppress(OSError):
             ptrace(PTRACE_CONT, pid, signal.SIGKILL)
-        _, status = os.waitpid(pid, 0)
+        try:
+            _, status = os.waitpid(pid, 0)
+        except ChildProcessError:
+            # Already reaped: a stop racing the kill above reaped it, and
+            # there is nothing left to wait for. Raising here escaped the
+            # cleanup in _peak_rss_kb and masked the failure being cleaned
+            # up after, leaving the caller to report a reap error for a
+            # child that is, in fact, gone.
+            return
         if os.WIFEXITED(status) or os.WIFSIGNALED(status):
             return
 
@@ -122,16 +130,25 @@ def peak_rss_kb(argv: list[str]) -> int:
     # its own signal handling, as it had before.
     import threading
 
-    previous = (
-        {signum: signal.signal(signum, _raise) for signum in (signal.SIGTERM, signal.SIGHUP)}
-        if threading.current_thread() is threading.main_thread()
-        else {}
-    )
+    previous: dict[int, object] = {}
     try:
+        # Inside the try, not before it: a signal arriving between the two
+        # installs raised through _raise with SIGTERM already pointing at it
+        # and nothing restoring it, so the disposition leaked into every
+        # later measurement in this process — and arrived at an arbitrary
+        # bytecode in whoever called next.
+        if threading.current_thread() is threading.main_thread():
+            for signum in (signal.SIGTERM, signal.SIGHUP):
+                previous[signum] = signal.signal(signum, _raise)
         return _peak_rss_kb(exe, argv)
     finally:
         for signum, handler in previous.items():
-            signal.signal(signum, handler)
+            # A second signal can land while restoring: _raise is still the
+            # disposition until its own signum is restored, and raising out
+            # of the loop left the remaining signum pointing at _raise for
+            # good. Restore is best-effort per signum for the same reason.
+            with suppress(OSError):
+                signal.signal(signum, handler)
 
 
 def _peak_rss_kb(exe: str, argv: list[str]) -> int:

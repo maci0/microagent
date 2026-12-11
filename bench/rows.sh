@@ -115,6 +115,11 @@ def lock(handle):
         raise TimeoutError("timed out waiting for the results-file lock")
 
     previous = signal.signal(signal.SIGALRM, timed_out)
+    # The caller timer is saved with the handler and put back, not zeroed:
+    # zeroing it here silently cancelled a deadline the caller had armed
+    # before this wait, so a run that armed its own alarm and then recorded
+    # a row hung past the deadline it had set for itself.
+    pending = signal.getitimer(signal.ITIMER_REAL)
     signal.setitimer(signal.ITIMER_REAL, 30)
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
@@ -128,6 +133,8 @@ def lock(handle):
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
+        if pending[0] > 0:
+            signal.setitimer(signal.ITIMER_REAL, pending[0], pending[1])
 
 
 with open(path, "a+b") as handle:
