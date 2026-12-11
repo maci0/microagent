@@ -188,17 +188,19 @@ with open(path, "a+b") as handle:
     # apostrophe may appear in this program (see the lock above).
     run_gate = None
     if isinstance(run, str):
+        # The spellings as a set, built once: for a run of plain ASCII the
+        # raw, ensure_ascii and ensure_ascii=False forms are the same
+        # string spelled three times, and every line of a long results
+        # file paid repeated substring scans for identical needles.
+        # Dedupe by equality keeps every distinct spelling a writer can
+        # emit, which is the whole gate.
         quote = chr(34)
-        spellings = []
-        for dumped in (quote + run + quote, json.dumps(run, ensure_ascii=False), json.dumps(run)):
-            if dumped not in spellings:
-                spellings.append(dumped)
-        run_gate = tuple(
+        run_gate = tuple(dict.fromkeys(
             quote + "run" + quote + before + ":" + after + dumped
-            for dumped in spellings
+            for dumped in (quote + run + quote, json.dumps(run, ensure_ascii=False), json.dumps(run))
             for before in ("", " ")
             for after in ("", " ", "  ", chr(9))
-        )
+        ))
     handle.seek(0)
     for raw_line in handle:
         if not raw_line.strip():

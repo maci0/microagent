@@ -107,9 +107,13 @@ def _libc_ptrace() -> object:
 
 
 def hwm_kb(pid: int) -> int:
-    for line in Path(f"/proc/{pid}/status").read_text(encoding="utf-8").splitlines():
-        if line.startswith("VmHWM:"):
-            return int(line.split()[1])
+    # Streamed line by line, stopping at the mark: reading the whole file
+    # and splitting it built a list of every line only to throw away all
+    # but one, once per traced process at its exit stop.
+    with Path(f"/proc/{pid}/status").open(encoding="utf-8") as status:
+        for line in status:
+            if line.startswith("VmHWM:"):
+                return int(line.split()[1])
     raise RuntimeError(f"no VmHWM for traced process {pid}")
 
 
