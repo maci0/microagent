@@ -219,13 +219,22 @@ for agent in $agents; do
 	# shipped level. `%ymm`/`%zmm` alone is not enough: an AVX build
 	# can keep values in `%xmm` with VEX encoding (128-bit lanes,
 	# AVX/FMA/BMI2 still required to run it), and a YMM-only scan
-	# credited such a build to the baseline it faults on. Checked
-	# against real `-Dcpu=baseline` and `-Dcpu=haswell` ReleaseSmall
+	# credited such a build to the baseline it faults on. A pre-AVX
+	# level is past baseline too: x86-64-v2 (Nehalem and later) adds
+	# SSE4.1/SSE4.2/POPCNT with no VEX encoding at all, so a VEX-only
+	# scan credited a `-Dcpu=nehalem` build to the baseline it faults
+	# on. Its mnemonics (`popcnt`, `pcmpgtq`, `ptest`, `pblendvb`,
+	# `pextrb`, `pinsrd`, `pmovsxbw`, `crc32`, ...) are matched
+	# alongside. Checked against real `-Dcpu=baseline`,
+	# `-Dcpu=nehalem` and `-Dcpu=haswell` ReleaseSmall
 	# disassemblies: the widened pattern matches nothing in the
-	# baseline binary and the VEX mnemonics throughout the haswell
-	# one. Baseline SSE2 mnemonics never start with `v` (its vector
-	# mnemonics are `movaps` &c.), and `tzcnt`/`lzcnt`/`popcnt` are
-	# spelled the same at both levels, so neither is matched. The
+	# baseline binary, the SSE4.2 mnemonics throughout the nehalem
+	# one, and the VEX mnemonics throughout the haswell one.
+	# Baseline SSE2 mnemonics never start with `v` (its vector
+	# mnemonics are `movaps` &c.), and `tzcnt`/`lzcnt` are spelled
+	# the same at both levels (rep bsf/bsr fallbacks), so neither is
+	# matched; `popcnt` has no baseline spelling to fall back on, so
+	# it is matched. The
 	# scan is x86_64-only (`uname -m` naming the host; on x86_64
 	# `objdump` absent refuses like harbor.sh/run.sh -- no scan ran,
 	# so the badge alone cannot stand for the level), and it resolves
@@ -326,7 +335,7 @@ for agent in $agents; do
 				# a script stand-in's failed/timed-out scan stands alone.
 				if run_bounded 30 "$work_root" objdump -d "$microagent_binary" >"$work_root/.ymm-scan" 2>/dev/null; then
 					scan_rc=0
-					scan=$(grep -c '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm' "$work_root/.ymm-scan" 2>/dev/null) || scan_rc=$?
+					scan=$(grep -c '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\|popcnt\|crc32\|pcmpgtq\|ptest\|pblendvb\|pextrb\|pinsrd\|pmovsxbw\|pmovsxbd\|pmovsxbq\|pmovsxwd\|pmovsxwq\|pmovsxdq\|pmuldq\|pmulld\|pminuw\|pminud\|pmaxuw\|pmaxud\|pminsb\|pminsd\|pmaxsb\|pmaxsd\|roundpd\|roundps\|roundsd\|roundss\|blendpd\|blendps\|blendvpd\|blendvps\|cvtpd2ps\|cvtps2pd\|cvttpd2ps\|cvttps2pd\|cvtdq2pd\|cvtpd2dq\|cvttps2dq\|cvtps2dq\|pextrd\|pextrq\|insertps\|extractps\|movntdqa\|movsldup\|movshdup\|movddup\|haddpd\|haddps\|hsubpd\|hsubps\|addsubpd\|addsubps\|lddqu\|pmovzxbw\|pmovzxbd\|pmovzxbq\|pmovzxwd\|pmovzxwq\|pmovzxdq\|pcmpestri\|pcmpestrm\|pcmpistri\|pcmpistrm\|pshufb\)[[:space:]]\|%ymm\|%zmm' "$work_root/.ymm-scan" 2>/dev/null) || scan_rc=$?
 					[ "$scan_rc" -le 1 ] || scan_failed=1
 				elif [ "$is_binary" = 1 ]; then
 					scan_failed=1
