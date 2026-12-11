@@ -789,6 +789,10 @@ test "providers are named by a known host, and any other host as itself" {
     try std.testing.expectEqualStrings("openrouter", providerName("openrouter.ai"));
     try std.testing.expectEqualStrings("deepseek", providerName("api.deepseek.com"));
     try std.testing.expectEqualStrings("openai", providerName("api.openai.com"));
+    try std.testing.expectEqualStrings("opencode", providerName("opencode.ai"));
+    try std.testing.expectEqualStrings("opencode", providerName("OPENCODE.AI"));
     try std.testing.expectEqualStrings("127.0.0.1", providerName("127.0.0.1"));
     try std.testing.expectEqualStrings("notopenrouter.ai", providerName("notopenrouter.ai"));
+    // A known host as a leading label of someone else's domain is not that provider.
+    try std.testing.expectEqualStrings("openrouter.ai.evil.example", providerName("openrouter.ai.evil.example"));
 }

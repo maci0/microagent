@@ -11288,7 +11288,21 @@ test "the harbor README names every variable the adapter reads" {
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(gpa);
     try adapterEnvNames(adapter, &names, gpa);
-    try std.testing.expect(names.items.len > 0);
+    // Not merely non-empty: the scan must find the variables the README table
+    // is for. A scanner that matched nothing (or only a sentinel-shaped run)
+    // would pass vacuously, so pin the known calendar: the API key every run
+    // needs, a ceiling, and the config the adapter sets for the container.
+    try std.testing.expect(names.items.len >= 10);
+    for ([_][]const u8{ "MICROAGENT_API_KEY", "MICROAGENT_STALL_TIMEOUT", "MICROAGENT_CONFIG", "SSL_CERT_FILE" }) |want| {
+        var found = false;
+        for (names.items) |name| if (std.mem.eql(u8, name, want)) {
+            found = true;
+            break;
+        };
+        try std.testing.expect(found);
+    }
+    // The shell probe sentinel is output the adapter parses, not a variable.
+    for (names.items) |name| try std.testing.expect(!std.mem.eql(u8, name, "CA_BUNDLE_MISSING"));
     for (names.items) |name| {
         if (!namesWholeToken(readme, name)) {
             std.debug.print("\n" ++ harbor_readme_path ++ ": does not name {s}, so the adapter reads a variable the operator has to find in its source\n", .{name});
@@ -11297,49 +11311,76 @@ test "the harbor README names every variable the adapter reads" {
     }
 }
 
-/// The names of the variables the adapter reads, in the order it reads them.
-/// A name reaches the adapter as a quoted literal: in a `trimmed_env` or
-/// `int_env` call, in the tuple `api_key` walks, or in the message it refuses
-/// with. A quoted run is what separates those from the module's own constants,
-/// which are bare uppercase identifiers and are named by their own comments
-/// rather than by a table in a README.
+/// The names of the host variables the adapter reads, in the order it reads
+/// them, plus the names it sets for the container's binary, which an operator
+/// reading the README has to know are not host reads.
+///
+/// A name reaches the adapter as a quoted literal in a `trimmed_env`,
+/// `int_env`, `optional_ceiling`, `checked_int` or `reject_controls` call, or
+/// as a key of the container environment dict it builds (`env["NAME"]` and
+/// `"NAME": ...` literals). Matching only those positions matters: a bare
+/// quoted uppercase run also matches the probe sentinel the adapter echoes
+/// from the container shell (`CA_BUNDLE_MISSING` in `|| echo CA_BUNDLE_MISSING`),
+/// which is output it parses, not a variable anyone sets, and demanding it in
+/// the README failed the suite while documenting nothing an operator can set.
 ///
 /// A run of digits is not a name but a default spelled as a string, and a
 /// lower-case word is a path or a message rather than a name, so a run has to
-/// hold a letter to be one. Each is reported once: a name read in two places is
-/// one variable, and the README carries it once.
+/// hold a letter and start with one or with `MICROAGENT_`/`SSL_`. Each is
+/// reported once: a name read in two places is one variable, and the README
+/// carries it once.
 fn adapterEnvNames(adapter: []const u8, out: *std.ArrayList([]const u8), gpa: std.mem.Allocator) !void {
     var i: usize = 0;
     while (i < adapter.len) {
-        // A name is at least two characters: the first byte after the quote
-        // opens it and the second is the first of the name, so a quote followed
-        // by anything else is prose and not a name at all.
-        if (adapter[i] != '"' or
-            i + 2 >= adapter.len or
-            !isEnvNameByte(adapter[i + 1]) or
-            !isEnvNameByte(adapter[i + 2]))
-        {
+        if (adapter[i] != '"') {
             i += 1;
             continue;
         }
         const start = i + 1;
         var end = start;
         while (end < adapter.len and isEnvNameByte(adapter[end])) end += 1;
+        const name = adapter[start..end];
+        // Closed quoted run in a reader call, an `env["NAME"]` set, or a
+        // `"NAME":` dict key following a `{`/`(`/`,` opener (not `==`).
+        // The probe sentinel is the `== "…"` parse and the `echo …` inside
+        // an f-string, neither of which is a key or a reader.
+        const closed = end < adapter.len and adapter[end] == '"';
+        const dict_key = closed and end + 1 < adapter.len and adapter[end + 1] == ':' and i > 0 and (adapter[i - 1] == '{' or adapter[i - 1] == '(' or adapter[i - 1] == ',' or adapter[i - 1] == '\n' or adapter[i - 1] == ' ' or adapter[i - 1] == '\t');
+        // A dict key's quote follows `{`/`,`/newline+indent, never `== `;
+        // the generic `"NAME":` shape without that opener is prose.
+        const dict_key_strict = dict_key and !(i >= 2 and adapter[i - 2] == '=');
+        const env_set = i > 0 and adapter[i - 1] == '[';
+        if (!closed or name.len < 2 or (!dict_key_strict and !env_set and !isReaderCall(adapter, i))) {
+            i = end;
+            continue;
+        }
         var letter = false;
-        for (adapter[start..end]) |c| if (c >= 'A' and c <= 'Z') {
+        for (name) |c| if (c >= 'A' and c <= 'Z') {
             letter = true;
             break;
         };
+        if (!letter) {
+            i = end;
+            continue;
+        }
         var already = false;
-        if (letter) for (out.items) |kept| {
-            if (std.mem.eql(u8, kept, adapter[start..end])) {
+        for (out.items) |kept| {
+            if (std.mem.eql(u8, kept, name)) {
                 already = true;
                 break;
             }
-        };
-        if (letter and !already) try out.append(gpa, adapter[start..end]);
+        }
+        if (!already) try out.append(gpa, name);
         i = end;
     }
+}
+
+fn isReaderCall(adapter: []const u8, quote: usize) bool {
+    const markers = [_][]const u8{ "trimmed_env(\"", "int_env(\"", "optional_ceiling(\"", "checked_int(\"", "reject_controls(\"" };
+    for (markers) |marker| {
+        if (quote + 1 >= marker.len and std.mem.eql(u8, adapter[quote + 1 - marker.len .. quote + 1], marker)) return true;
+    }
+    return false;
 }
 
 fn isEnvNameByte(c: u8) bool {
