@@ -592,7 +592,13 @@ function add1(x,   i, d, c) {
 		# of the line remainder per spelling on the line, which
 		# was quadratic on a long line carrying many of them.
 		nf = split($0, f, "\"")
-		for (i = 2; i < nf; i++) if (f[i] == "total_tokens" && match(f[i + 1], /^:[0-9]+/)) v = substr(f[i + 1], 2, RLENGTH - 1)
+		# The digits must end the number: a `.` or `e` after them
+		# is a float or exponent spelling (`1.5`, `1e3`), whose
+		# integer part alone read here as a measured count of 1.
+		# counts.counted accepts only a plain integer spelling,
+		# so only an integer terminator (end, `,`, `}`, `]`, blank)
+		# lets the digits count.
+		for (i = 2; i < nf; i++) if (f[i] == "total_tokens" && match(f[i + 1], /^:[0-9]+/)) { nxt = substr(f[i + 1], RLENGTH + 1, 1); if (nxt == "" || nxt == "," || nxt == "}" || nxt == "]" || nxt == " " || nxt == "\t") v = substr(f[i + 1], 2, RLENGTH - 1) }
 		if (v != "") { if (u) uv = v; av = v }
 	} END {
 		# The bound below is checked on the spelling, leading

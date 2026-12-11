@@ -262,6 +262,44 @@ def check_overhead_unknown_invocation(directory: Path, commands: Path, env: dict
     )
 
 
+def check_overhead_tokens_bound(commands: Path, env: dict[str, str]) -> None:
+    """Tokens obey the 2**53-1 bound, and only a plain integer spelling counts.
+
+    Past the bound the spelling reads `-`, and a bare total after its
+    own usage line must not outvote that line, as `bench/run.sh` reads
+    it. The bound itself still measures. A float or exponent total is
+    no integer count either: the reader took the digits before the
+    `.` or `e`, so `1.5` and `1e3` read as a measured count of 1.
+    """
+    executable(
+        commands / "claude",
+        "print('pong')\nprint('{\"total_tokens\":9007199254740993}')\n",
+    )
+    huge = run(ROOT / "bench/overhead.sh", "claude", env=env)
+    expect(huge.returncode == 0 and huge.stdout.splitlines()[2].split()[-1] == "-", huge)
+    executable(
+        commands / "claude",
+        "print('pong')\nprint('{\"total_tokens\":9007199254740991}')\n",
+    )
+    at_bound = run(ROOT / "bench/overhead.sh", "claude", env=env)
+    expect(at_bound.returncode == 0 and at_bound.stdout.splitlines()[2].split()[-1] == "9007199254740991", at_bound)
+    for bogus in ("1.5", "1e3"):
+        executable(
+            commands / "claude",
+            f'print(\'pong\')\nprint(\'{{"type":"usage","total_tokens":{bogus}}}\')\n',
+        )
+        floated = run(ROOT / "bench/overhead.sh", "claude", env=env)
+        expect(floated.returncode == 0 and floated.stdout.splitlines()[2].split()[-1] == "-", (bogus, floated))
+    executable(
+        commands / "claude",
+        "print('pong')\n"
+        'print(\'{"type":"usage","usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}\')\n'
+        "print('{\"total_tokens\":999999}')\n",
+    )
+    quoted = run(ROOT / "bench/overhead.sh", "claude", env=env)
+    expect(quoted.returncode == 0 and quoted.stdout.splitlines()[2].split()[-1] == "11", quoted)
+
+
 def check_overhead_no_answer() -> None:
     """A one-shot run that never answered is not the fastest measured row.
 
@@ -385,32 +423,7 @@ def check_overhead_no_answer() -> None:
             executable(commands / "claude", body)
             missed = run(ROOT / "bench/overhead.sh", "claude", env=env)
             expect(missed.returncode == 1 and "no-answer" in missed.stdout, missed)
-        # Tokens obey the bound counts.counted holds a shell field to:
-        # past 2**53-1 the spelling reads `-`, and a bare total the
-        # harness prints after its own usage line (a quoted log line)
-        # must not outvote that usage line, as bench/run.sh reads it.
-        executable(
-            commands / "claude",
-            "print('pong')\nprint('{\"total_tokens\":9007199254740993}')\n",
-        )
-        huge = run(ROOT / "bench/overhead.sh", "claude", env=env)
-        expect(huge.returncode == 0 and huge.stdout.splitlines()[2].split()[-1] == "-", huge)
-        # The bound itself still measures: 2**53-1 is the last spelling
-        # the JSON readers state exactly, and only the next one refuses.
-        executable(
-            commands / "claude",
-            "print('pong')\nprint('{\"total_tokens\":9007199254740991}')\n",
-        )
-        at_bound = run(ROOT / "bench/overhead.sh", "claude", env=env)
-        expect(at_bound.returncode == 0 and at_bound.stdout.splitlines()[2].split()[-1] == "9007199254740991", at_bound)
-        executable(
-            commands / "claude",
-            "print('pong')\n"
-            'print(\'{"type":"usage","usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}\')\n'
-            "print('{\"total_tokens\":999999}')\n",
-        )
-        quoted = run(ROOT / "bench/overhead.sh", "claude", env=env)
-        expect(quoted.returncode == 0 and quoted.stdout.splitlines()[2].split()[-1] == "11", quoted)
+        check_overhead_tokens_bound(commands, env)
 
 
 def check_overhead_version_signal() -> None:
@@ -1548,6 +1561,8 @@ def macho_asset(minos: tuple[int, int, int], platform: int = 1, flags: int = 0x2
     `check-macos-floor.py` refuses a header without it; pass 0 for the
     non-PIE refusal.
     """
+    if any(not 0 <= part <= 0xFF for part in minos):
+        raise ValueError(f"macho_asset: version parts are bytes, got {minos}")
     word = (minos[0] << 16) | (minos[1] << 8) | minos[2]
     head = bytearray(32)
     head[:4] = bytes((0xCF, 0xFA, 0xED, 0xFE))
