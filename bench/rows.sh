@@ -184,7 +184,6 @@ def lock(handle):
     def timed_out(signum, frame):
         raise TimeoutError("timed out waiting for the results-file lock")
 
-    previous = signal.signal(signal.SIGALRM, timed_out)
     # The caller timer is saved with the handler and put back, not zeroed:
     # zeroing it here silently cancelled a deadline the caller had armed
     # before this wait, so a run that armed its own alarm and then recorded
@@ -192,11 +191,30 @@ def lock(handle):
     # waiting is elapsed from the saved value, not added to it: restoring
     # the saved value verbatim extended a 0.2s caller deadline to a fresh
     # 0.2s after a 0.05s lock wait, so the caller deadline drifted later
-    # by every row recorded.
-    pending = signal.getitimer(signal.ITIMER_REAL)
+    # by every row recorded. The budget of the wait itself is the sooner
+    # of the 30s above and the caller deadline that remains: arming 30s
+    # over a 0.5s caller timer let the wait run to the holder finishing
+    # (or to 30s) with the caller deadline unscored until the timer was
+    # put back already due, so a caller deadline that passed during the
+    # wait fired only after the wait ended, and a holder that never
+    # finished held the caller past the deadline it set for itself.
+    # SIGALRM is blocked while the timer is read and replaced, so the
+    # caller alarm cannot fire with either handler half installed: a
+    # deadline expiring in that window pends and runs on the unblock,
+    # inside the try below, as the refusal it is.
+    previous = None
+    pending = (0.0, 0.0)
     started = time.monotonic()
-    signal.setitimer(signal.ITIMER_REAL, 30)
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
     try:
+        pending = signal.getitimer(signal.ITIMER_REAL)
+        budget = 30
+        if pending[0] > 0:
+            budget = min(budget, pending[0])
+        previous = signal.signal(signal.SIGALRM, timed_out)
+        started = time.monotonic()
+        signal.setitimer(signal.ITIMER_REAL, budget)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
     except OSError:
         print(
@@ -207,7 +225,8 @@ def lock(handle):
         raise SystemExit(2) from None
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+        if previous is not None:
+            signal.signal(signal.SIGALRM, previous)
         if pending[0] > 0:
             remaining = pending[0] - (time.monotonic() - started)
             # A caller deadline that passed during the wait is due now,
@@ -216,6 +235,7 @@ def lock(handle):
             if remaining <= 0:
                 remaining = 1e-6
             signal.setitimer(signal.ITIMER_REAL, remaining, pending[1])
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGALRM})
 
 
 # Settled before the append open below can create the file: checking after
