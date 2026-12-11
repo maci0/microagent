@@ -10,12 +10,14 @@ import pty
 import re
 import select
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
 import termios
+import time
 import tomllib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -692,8 +694,14 @@ def check(binary: Path, root: Path, url: str) -> None:
     Provider.billed_error = True
     for invalid in (False, True):
         Provider.invalid_usage = invalid
+        before = session_logs(root / "sessions")
         result = invoke(binary, root, url, ["billed stream failure"], "")
         expect(result.returncode == 1 and len(Provider.seen) == 1 and "not retried" in result.stderr, result.stderr)
+        # Usage reported before the failure was billed: the usage line and the record carry it.
+        (log,) = session_logs(root / "sessions") - before
+        row = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+        expect(row["error"] == "StreamError" and row["usage"]["total_tokens"] == (0 if invalid else 11), row)
+        expect(('"total_tokens":11' in result.stdout) != invalid, result.stdout)
 
 
 class SilentTLS(BaseRequestHandler):
@@ -945,6 +953,7 @@ def check_rate_limit(binary: Path, root: Path, url: str) -> None:
     the retries a 5xx gets."""
     Provider.reset()
     Provider.rate_limited = 1
+    before = session_logs(root / "sessions")
     result = invoke(binary, root, url, ["hello"], "")
     expect(result.returncode == 0 and len(Provider.seen) == 2, (result.stderr, len(Provider.seen)))
     expect(Provider.paths == ["/v1/chat/completions"] * 2 and Provider.bodies[0] == Provider.bodies[1], result)
@@ -952,6 +961,10 @@ def check_rate_limit(binary: Path, root: Path, url: str) -> None:
     expect(note in result.stderr and "ms (attempt 2/16)" in result.stderr, result.stderr)
     waited = int(result.stderr.split(note, 1)[1].split("ms", 1)[0])
     expect(3000 <= waited <= 4500, result.stderr)
+    # The model time starts at the attempt that answered, so the wait is not in it.
+    (log,) = session_logs(root / "sessions") - before
+    record = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
+    expect(record["elapsed_ms"] < waited, record)
     # The second wait (3 s or more) never fits in what 6 s leaves after the
     # first (3-4.5 s); the first may not either on a slow start.
     Provider.seen.clear()
@@ -1665,6 +1678,14 @@ def check_otel_config(binary: Path, root: Path, url: str, endpoint: str) -> None
     (root_span,) = (s for s in traces["resourceSpans"][0]["scopeSpans"][0]["spans"] if s["name"].startswith("invoke"))
     expect("parentSpanId" not in root_span and root_span["traceId"] != TRACE_ID, root_span)
 
+    # `none` drops a signal; the logs settings other agents read are left alone.
+    Collector.posts.clear()
+    logs = {"OTEL_LOGS_EXPORTER": "otlp", "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT": endpoint}
+    result = invoke(
+        binary, root, url, ["hi"], "", OTEL_EXPORTER_OTLP_ENDPOINT=endpoint, OTEL_TRACES_EXPORTER="none", **logs
+    )
+    expect(result.returncode == 0 and [p for p, _, _ in Collector.posts] == ["/v1/metrics"], result.stderr)
+
     Collector.posts.clear()
     result = invoke(binary, root, url, ["hi"], "", TRACEPARENT=f"00-{TRACE_ID}-{PARENT_SPAN_ID}-01")
     expect(result.returncode == 0 and not Collector.posts, (result.stderr, Collector.posts))
@@ -1672,9 +1693,101 @@ def check_otel_config(binary: Path, root: Path, url: str, endpoint: str) -> None
     for name, value, says in (
         ("OTEL_EXPORTER_OTLP_PROTOCOL", "grpc", "only http/json is supported"),
         ("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", endpoint, "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is not supported"),
+        ("OTEL_METRICS_EXPORTER", "prometheus", "OTEL_METRICS_EXPORTER names prometheus"),
     ):
         result = invoke(binary, root, url, ["hi"], "", OTEL_EXPORTER_OTLP_ENDPOINT=endpoint, **{name: value})
         expect(result.returncode == 2 and says in result.stderr and not Provider.seen, result.stderr)
+
+
+def collected_spans() -> list[dict[str, Any]]:
+    """Every span the collector received, across posts."""
+    return [
+        span
+        for path, _, body in Collector.posts
+        if path == "/v1/traces"
+        for span in body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+    ]
+
+
+def check_otel_failed_usage(binary: Path, root: Path, url: str, endpoint: str) -> None:
+    """A response that fails after reporting usage keeps its counts on the `chat` span."""
+    Provider.reset()
+    Collector.posts.clear()
+    Provider.billed_error = True
+    Provider.failure_usage = json.dumps(
+        {
+            "prompt_tokens": 10,
+            "completion_tokens": 4,
+            "total_tokens": 14,
+            "prompt_tokens_details": {"cached_tokens": 8},
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        }
+    )
+    result = invoke(binary, root, url, ["fail after usage"], "", OTEL_EXPORTER_OTLP_ENDPOINT=endpoint)
+    expect(result.returncode == 1, result.stderr)
+    (chat,) = (s for s in collected_spans() if s["name"].startswith("chat "))
+    attributes = otlp_attrs(chat["attributes"])
+    expect(chat["status"] == {"code": 2} and attributes["error.type"] == "StreamError", chat)
+    expect(attributes["gen_ai.usage.input_tokens"] == "10" and attributes["gen_ai.usage.output_tokens"] == "4", chat)
+    expect(attributes["gen_ai.usage.cache_read.input_tokens"] == "8", chat)
+    expect(attributes["gen_ai.usage.reasoning.output_tokens"] == "3", chat)
+    Provider.reset()
+
+
+def check_otel_acp_failure(binary: Path, root: Path, url: str, endpoint: str) -> None:
+    """A failed ACP prompt marks the connection's root span ERROR."""
+    Provider.reset()
+    Provider.billed_error = True
+    Collector.posts.clear()
+    client = AcpClient(binary, root, url, OTEL_EXPORTER_OTLP_ENDPOINT=endpoint)
+    try:
+        client.call("initialize", {"protocolVersion": 1})
+        session = client.call("session/new", {"cwd": str(root), "mcpServers": []})["result"]["sessionId"]
+        client.call("session/prompt", {"sessionId": session, "prompt": [{"type": "text", "text": "fail"}]})
+    finally:
+        client.close()
+        Provider.reset()
+    (root_span,) = (s for s in collected_spans() if s["name"] == "invoke_agent microagent")
+    expect(root_span["status"] == {"code": 2}, root_span)
+    expect(otlp_attrs(root_span["attributes"])["error.type"] == "StreamError", root_span)
+
+
+def check_otel_signal(binary: Path, root: Path, url: str, endpoint: str) -> None:
+    """SIGTERM exits 130 after exporting the root span, status ERROR naming the signal."""
+    Provider.reset()
+    Collector.posts.clear()
+    Provider.hang = True
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "MICROAGENT_API_KEY": "test",
+        "MICROAGENT_BASE_URL": url,
+        "MICROAGENT_CONFIG": "",
+        "MICROAGENT_SKILLS": "",
+        "MICROAGENT_SESSION_DIR": str(root / "sessions"),
+        "OTEL_EXPORTER_OTLP_ENDPOINT": endpoint,
+    }
+    Provider.seen.clear()
+    # because: the explicitly supplied local binary is the program under test
+    proc = subprocess.Popen(  # noqa: S603
+        [str(binary), "wait for the signal"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=root
+    )
+    try:
+        deadline = 100
+        while not Provider.seen and deadline:
+            time.sleep(0.05)
+            deadline -= 1
+        expect(Provider.seen, "the request never reached the provider")
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        Provider.reset()
+    expect(proc.returncode == 130, (proc.returncode, stderr))
+    (root_span,) = (s for s in collected_spans() if s["name"] == "invoke_agent microagent")
+    expect(root_span["status"] == {"code": 2}, root_span)
+    expect(otlp_attrs(root_span["attributes"])["error.type"] == "SIGTERM", root_span)
 
 
 def check_otel(binary: Path, root: Path, url: str) -> None:
@@ -1684,6 +1797,9 @@ def check_otel(binary: Path, root: Path, url: str) -> None:
         try:
             check_otel_export(binary, root, url, f"http://127.0.0.1:{collector.server_port}")
             check_otel_config(binary, root, url, f"http://127.0.0.1:{collector.server_port}")
+            check_otel_failed_usage(binary, root, url, f"http://127.0.0.1:{collector.server_port}")
+            check_otel_acp_failure(binary, root, url, f"http://127.0.0.1:{collector.server_port}")
+            check_otel_signal(binary, root, url, f"http://127.0.0.1:{collector.server_port}")
         finally:
             collector.shutdown()
             thread.join()

@@ -31,8 +31,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   histograms to `/v1/traces` and `/v1/metrics` as OTLP/HTTP JSON, with a valid
   `TRACEPARENT` as the root span's parent. Unset, nothing is sent. The
   `OTEL_*` variables were ignored before; now `OTEL_EXPORTER_OTLP_PROTOCOL`
-  other than `http/json`, or any set `OTEL_EXPORTER_OTLP_*` or
-  `OTEL_*_EXPORTER` variable this does not read, exits 2 naming it.
+  other than `http/json`, an `OTEL_TRACES_EXPORTER` or `OTEL_METRICS_EXPORTER`
+  naming anything but `otlp` or `none`, or any other set
+  `OTEL_EXPORTER_OTLP_*` variable but the logs ones, exits 2 naming it.
+  A SIGINT or SIGTERM exports what is held, the root span ERROR naming the
+  signal, before exiting 130; a failed ACP prompt marks the root span ERROR.
   `OTEL_EXPORTER_OTLP_HEADERS` is removed from every tool's environment, and
   `TRACEPARENT` and `TRACESTATE` are while export is on.
 
@@ -55,6 +58,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   inheriting `OPT`, for the same reason, and `make check-hardening` now
   refuses a dynamically linked Linux asset, whose partial RELRO would
   otherwise pass as the full RELRO the fully static assets carry.
+
+### Fixed
+
+- A response that failed after the provider reported usage (an error frame
+  after the usage frame) now adds those counts to the stdout usage line and its
+  session failure record; both read zero before.
+- The session log's `elapsed_ms` starts at the attempt that answered. It used
+  to include retry waits (a 429's `Retry-After`) and context-length refusals,
+  so tokens per second read low after any retry.
 
 ## [0.41.0] - 2026-12-09
 

@@ -409,13 +409,12 @@ host exporting it elsewhere gets the same root, and one exporting it at
 .I /tmp
 gains nothing.
 .TP
-.BR OTEL_EXPORTER_OTLP_ENDPOINT ", " OTEL_EXPORTER_OTLP_HEADERS ", " OTEL_EXPORTER_OTLP_PROTOCOL ", " OTEL_SERVICE_NAME ", " OTEL_RESOURCE_ATTRIBUTES ", " OTEL_METRIC_EXPORT_INTERVAL ", " OTEL_SDK_DISABLED ", " TRACEPARENT ", " TRACESTATE
+.BR OTEL_EXPORTER_OTLP_ENDPOINT ", " OTEL_EXPORTER_OTLP_HEADERS ", " OTEL_EXPORTER_OTLP_PROTOCOL ", " OTEL_TRACES_EXPORTER ", " OTEL_METRICS_EXPORTER ", " OTEL_SERVICE_NAME ", " OTEL_RESOURCE_ATTRIBUTES ", " OTEL_METRIC_EXPORT_INTERVAL ", " OTEL_SDK_DISABLED ", " TRACEPARENT ", " TRACESTATE
 Export traces and metrics as OTLP/HTTP JSON to the endpoint, off while it is
-unset. Only http/json is supported; any other set
+unset. Only http/json is supported, and the two exporter variables take otlp or
+none; any other set
 .B OTEL_EXPORTER_OTLP_*
-or
-.B OTEL_*_EXPORTER
-variable exits 2. A valid
+variable but the logs ones exits 2. A valid
 .B TRACEPARENT
 parents the run's root span. The headers are a credential no tool sees.
 .SH FILES

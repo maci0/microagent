@@ -222,6 +222,12 @@ fn fuzzTrimEnvValue(_: void, smith: *std.testing.Smith) !void {
 /// spelling, shared.
 pub const user_agent = "microagent/" ++ @import("build_options").version;
 
+/// The SIGINT or SIGTERM number `tool.onInterrupt` took first, 0 before one.
+pub var interrupt_signal: std.atomic.Value(u32) = .init(0);
+/// Set while the OTLP exporter polls `interrupt_signal`: the handler then
+/// returns instead of exiting, and the exporter flushes and exits 130.
+pub var interrupt_exit_deferred: std.atomic.Value(bool) = .init(false);
+
 /// The bytes that cannot appear in a header value: every C0 control and DEL.
 /// A CR or an LF ends the header line, so a value carrying one is not a value
 /// the request writer can carry, and the rest of the line becomes headers the

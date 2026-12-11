@@ -161,8 +161,8 @@ A run exports an `invoke_agent microagent` root span (parented by a valid `TRACE
 semantic-convention attributes, plus cumulative `gen_ai.client.token.usage` and
 `gen_ai.client.operation.duration` histograms. Prompts, file contents, tool arguments and results
 are never exported. `OTEL_SERVICE_NAME`, `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_METRIC_EXPORT_INTERVAL`
-and `OTEL_SDK_DISABLED` work as the spec says; any other `OTEL_EXPORTER_OTLP_*` or `OTEL_*_EXPORTER`
-variable exits 2. A collector that is down costs a line on stderr, never the run. Details are in
+and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_METRICS_EXPORTER` take
+`otlp` or `none`, the logs settings are ignored, and any other `OTEL_EXPORTER_OTLP_*` variable exits 2. A collector that is down costs a line on stderr, never the run. Details are in
 [docs/usage.md](docs/usage.md#opentelemetry).
 
 ## Status
