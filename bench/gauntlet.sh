@@ -184,6 +184,12 @@ any_failed=0
 printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' agent passed failed files wall_s tokens verify rc
 printf '%s\n' "-------------------------------------------------------------------------------------------------------"
 
+# The one tree every agent below measures. Read once, before the loop, rather
+# than once per agent: the clone and checkout inside the loop already pin
+# each agent to this commit, so a HEAD that moved mid-run would otherwise put
+# later agents on a different tree and read as a measurement of this one.
+head_sha=$(git -C "$source_repo" rev-parse HEAD) || exit 2
+
 for agent in $agents; do
 	# The harness is the spec's first field: everything after the first colon is
 	# the model and provider gauntlet appends. A harness that is not on PATH
@@ -223,8 +229,8 @@ for agent in $agents; do
 	# clone on the default branch, and the review below then runs against that
 	# tree and records its numbers as if they described this one: the shape of
 	# failure this script refuses everywhere else, reached through the one
-	# command here that had no answer.
-	head_sha=$(git -C "$source_repo" rev-parse HEAD) || exit 2
+	# command here that had no answer. `head_sha` was read once above, before
+	# the loop, so every agent measures the same tree.
 	( cd "$dir" && git checkout -q "$head_sha" ) || {
 		printf '%s: the clone has no %s, so the review would run against a different tree and every number below would be wrong\n' \
 			"$0" "$head_sha" >&2

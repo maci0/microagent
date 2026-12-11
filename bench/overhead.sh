@@ -217,14 +217,24 @@ for agent in $agents; do
 	if [ "$wall" = no-clock ]; then
 		failed=1
 	fi
+	# One pass over the transcript for both questions this row asks of it:
+	# the last total_tokens and whether the word pong is in it at all. The
+	# pong check used to be a second `grep -q` pass over the same file, as
+	# bench/gauntlet.sh's counts were three passes before they were one.
 	# Only microagent prints a machine-readable cumulative total.
-	tokens=$(awk '{ s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v }' "$work/out" 2>/dev/null)
+	parsed=$(awk '{ if (index($0, "pong")) found = 1; s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v; print found + 0 }' "$work/out" 2>/dev/null) || parsed=''
+	{
+		IFS= read -r tokens || tokens=''
+		IFS= read -r pong_found || pong_found=''
+	} <<EOF_PARSED
+$parsed
+EOF_PARSED
 	[ -z "$tokens" ] && tokens=-
 	# The prompt asks for exactly "pong" and this row claims a one-shot wall
 	# time for answering it. A harness that exits 0 without the word did no
 	# such work -- a no-op or a stub that prints nothing reads here as the
 	# fastest measured row -- so the row is a measured failure, not a result.
-	if [ "$rc" -eq 0 ] && ! grep -q pong "$work/out" 2>/dev/null; then
+	if [ "$rc" -eq 0 ] && [ "$pong_found" != 1 ]; then
 		printf '%s: %s exited 0 without answering the pong prompt, so its wall time below measures no request\n' "$0" "$agent" >&2
 		wall="no-answer"
 		tokens=-
