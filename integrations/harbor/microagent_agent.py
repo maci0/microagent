@@ -27,6 +27,7 @@ import json
 import os
 import platform
 import shlex
+import subprocess
 import tempfile
 from contextlib import suppress
 from pathlib import Path
@@ -104,6 +105,24 @@ def binary_path() -> Path:
     if override:
         return Path(override).expanduser().resolve()
     return Path(__file__).resolve().parent / BINARY_NAME
+
+
+def check_shipped_mode(source: Path, version_line: str) -> None:
+    """Refuse a scored run in a mode nothing ships.
+
+    The binary's `--version` line ends with its build mode in parentheses
+    (`microagent 0.41.0 (ReleaseSmall)`). Only that exact suffix passes: a
+    Debug, ReleaseFast or ReleaseSafe build, an empty line and a garbled one
+    all refuse, because none of them proves the shipped mode and a trial
+    scored in another mode reads as the shipped mode's score. Checked on
+    the host, before any upload, where the reason is printed at the command
+    line rather than in a container log nobody is watching.
+    """
+    if not version_line.rstrip().endswith(" (ReleaseSmall)"):
+        raise RuntimeError(
+            f"microagent binary at {source} built {version_line.strip()!r}, not ReleaseSmall; "
+            "rebuild with `make musl` (zig build -Doptimize=ReleaseSmall) for a shipped-mode figure"
+        )
 
 
 def trimmed_env(name: str) -> str | None:
@@ -488,6 +507,21 @@ class Microagent(BaseAgent):
                 "-Doptimize=ReleaseSmall` and copies it here), "
                 "or set MICROAGENT_BINARY"
             )
+        # The mode is checked on the host, before the upload: inside the
+        # container only its --version line is logged, and a Debug binary
+        # that runs there would be scored as the shipped mode's figure.
+        try:
+            host_version = await asyncio.to_thread(
+                subprocess.run,
+                [str(source), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"microagent binary at {source} did not run on the host: {exc}") from exc
+        check_shipped_mode(source, host_version.stdout)
         await environment.upload_file(source_path=source, target_path=REMOTE_PATH)
         config = self.logs_dir / "microagent-config.toml"
         # Off the event loop: Harbor runs trials concurrently (`-n`), and a

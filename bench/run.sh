@@ -148,7 +148,9 @@ for agent in $agents; do
 	if [ "$agent" = microagent ]; then
 		mode_line=$(microagent --version 2>/dev/null || true)
 		case "$mode_line" in
-		*"(Debug)"*|*"ReleaseFast"*|*"ReleaseSafe"*)
+		*" (ReleaseSmall)")
+			;;
+		*)
 			printf '%s: %s built %s, not ReleaseSmall; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$agent" "$mode_line" >&2
 			skipped=2
 			continue

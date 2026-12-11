@@ -210,7 +210,9 @@ for agent in $agents; do
 	if [ "$harness" = microagent ]; then
 		mode_line=$("$harness" --version 2>/dev/null || true)
 		case "$mode_line" in
-		*"(Debug)"*|*"ReleaseFast"*|*"ReleaseSafe"*)
+		*" (ReleaseSmall)")
+			;;
+		*)
 			printf '%s: %s built %s, not ReleaseSmall; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$harness" "$mode_line" >&2
 			printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
 			any_failed=1

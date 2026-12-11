@@ -167,9 +167,24 @@ def check_overhead_no_answer() -> None:
         )
         debug = run(ROOT / "bench/overhead.sh", "microagent", env=env)
         expect(debug.returncode == 1 and "not ReleaseSmall" in debug.stderr, debug)
+        # A version line that names no shipped mode at all -- empty, garbled,
+        # or another tool's -- is no more proof of ReleaseSmall than Debug
+        # is: the guard passes only a line ending in the shipped mode, so a
+        # stand-in printing nothing for --version fails the row as the
+        # wrong-mode refused case above does, not as a measured startup.
+        executable(commands / "microagent", "import sys\nprint('pong')\n")
+        unbadged = run(ROOT / "bench/overhead.sh", "microagent", env=env)
+        expect(unbadged.returncode == 1 and "not ReleaseSmall" in unbadged.stderr, unbadged)
         # Names portable.sh's harness_argv knows, or overhead.sh skips the
-        # agent as unmeasurable before the pong prompt is ever run.
-        executable(commands / "microagent", "import sys\nsys.exit(0)\n")
+        # agent as unmeasurable before the pong prompt is ever run. The
+        # stand-in must badge itself ReleaseSmall or the mode guard refuses
+        # it before the pong prompt is ever run.
+        executable(
+            commands / "microagent",
+            "import sys\n"
+            "if '--version' in sys.argv: print('microagent 0.0.0 (ReleaseSmall)')\n"
+            "elif '--print' not in sys.argv: print('pong')\n",
+        )
         silent = run(ROOT / "bench/overhead.sh", "microagent", env=env)
         expect(silent.returncode == 1 and "no-answer" in silent.stdout and "without answering" in silent.stderr, silent)
         answered = run(ROOT / "bench/overhead.sh", "claude", env=env)
@@ -207,6 +222,39 @@ def check_bench_mode_refused() -> None:
         result = run(bench / "run.sh", "microagent", env=env)
         expect(result.returncode == 2 and "not ReleaseSmall" in result.stderr, result)
         expect(results.read_text() == "", result)
+        # A version line naming no mode at all is refused the same way: only
+        # a line ending in the shipped mode passes, so an empty or garbled
+        # --version cannot stand in for ReleaseSmall beside shipped rows.
+        executable(commands / "microagent", "import sys\nprint('garbled with no mode')\n")
+        result = run(bench / "run.sh", "microagent", env=env)
+        expect(result.returncode == 2 and "not ReleaseSmall" in result.stderr, result)
+        expect(results.read_text() == "", result)
+
+
+def check_harbor_mode(root: Path, env: dict[str, str], commands: Path, record: Path) -> None:
+    """The microagent arm refuses a binary not badged ReleaseSmall, before harbor runs.
+
+    `bench/harbor.sh`'s microagent arm uploads the adapter's binary and its
+    trials are read as shipped-mode figures, yet it held no mode guard at
+    all: a Debug binary named by `MICROAGENT_BINARY` was scored beside
+    ReleaseSmall rows. The guard reads that binary's `--version` before
+    harbor starts and refuses (exit 2, nothing recorded) unless the line
+    ends in the shipped mode. A missing binary falls through to the
+    adapter's own missing-binary message rather than reading as a mode
+    refusal, and the shipped badge is the control that lifts it.
+    """
+    record.unlink(missing_ok=True)
+    executable(commands / "microagent", "import sys\nprint('microagent 0.0.0 (Debug)')\n")
+    result = run(root / "bench/harbor.sh", "deepswe", "microagent", env=env, MICROAGENT_BINARY=str(commands / "microagent"))
+    expect(result.returncode == 2 and "not ReleaseSmall" in result.stderr and not record.exists(), result)
+    executable(commands / "microagent", "import sys\nprint('garbled with no mode')\n")
+    result = run(root / "bench/harbor.sh", "deepswe", "microagent", env=env, MICROAGENT_BINARY=str(commands / "microagent"))
+    expect(result.returncode == 2 and "not ReleaseSmall" in result.stderr and not record.exists(), result)
+    executable(commands / "microagent", "import sys\nprint('microagent 0.0.0 (ReleaseSmall)')\n")
+    result = run(root / "bench/harbor.sh", "deepswe", "microagent", env=env, MICROAGENT_BINARY=str(commands / "microagent"))
+    expect(result.returncode == 0 and record.exists(), result)
+    record.unlink(missing_ok=True)
+    (commands / "microagent").unlink()
 
 
 def check_numeric_edges() -> None:
@@ -518,6 +566,7 @@ def check() -> None:
         # operator who exported one of them gets theirs: a value written in
         # front of the command won over the environment silently, and the trial
         # ran under a ceiling nobody chose.
+        check_harbor_mode(ROOT, env, commands, record)
         check_harbor_ceilings(ROOT, env, record, ceilings)
         check_harbor_jobs(ROOT, env, record)
         check_summarize(directory)

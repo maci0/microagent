@@ -112,5 +112,22 @@ class WriteAtomicConcurrency(unittest.TestCase):
         expect(inspect.iscoroutinefunction(agent_mod.Microagent.write_log), "write_log is a coroutine function")
 
 
+    def test_shipped_mode_guard(self) -> None:
+        # Only a version line ending in the shipped mode passes: Debug and
+        # ReleaseFast builds, an empty line and a garbled one all refuse,
+        # because none proves ReleaseSmall and a scored run in another mode
+        # reads as the shipped mode's figure.
+        source = Path("microagent-fixture")
+        agent_mod.check_shipped_mode(source, "microagent 0.41.0 (ReleaseSmall)\n")
+        for line in ("microagent 0.41.0 (Debug)", "microagent 0.41.0 (ReleaseFast)", "", "garbled"):
+            try:
+                agent_mod.check_shipped_mode(source, line)
+            except RuntimeError as exc:
+                expect("not ReleaseSmall" in str(exc), f"refusal names the mode for {line!r}: {exc}")
+                expect("make musl" in str(exc), f"refusal names the rebuild for {line!r}: {exc}")
+            else:
+                raise AssertionError(f"version line {line!r} passed the shipped-mode guard")
+
+
 if __name__ == "__main__":
     unittest.main()

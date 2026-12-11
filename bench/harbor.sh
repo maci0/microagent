@@ -368,6 +368,30 @@ for harness in $harnesses; do
 	fi
 	case "$harness" in
 	microagent)
+		# The scored binary must be the shipped mode: this arm uploads it and
+		# its trials are read as ReleaseSmall figures, while the adapter only
+		# logs the container's --version and scores any mode it finds. Refuse
+		# here, before harbor starts a container, unless the binary the
+		# adapter will upload names ReleaseSmall. A missing binary is the
+		# adapter's to name with its build hint, so a path that does not run
+		# falls through to it rather than reading as a mode refusal.
+		host_arch=$(uname -m 2>/dev/null || echo x86_64)
+		case "$host_arch" in
+		amd64) host_arch=x86_64 ;;
+		arm64) host_arch=aarch64 ;;
+		esac
+		microagent_binary=${MICROAGENT_BINARY:-"$root/integrations/harbor/microagent-$host_arch-linux-musl"}
+		if [ -x "$microagent_binary" ]; then
+			mode_line=$("$microagent_binary" --version 2>/dev/null || true)
+			case "$mode_line" in
+			*" (ReleaseSmall)")
+				;;
+			*)
+				printf '%s: %s built %s, not ReleaseSmall; rebuild with make musl or zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$microagent_binary" "$mode_line" >&2
+				exit 2
+				;;
+			esac
+		fi
 		# The three ceilings the benchmark fixes are defaults, not overrides: an
 		# operator who exported one of them meant it, and a value written here
 		# in front of the command would silently win over it, so the trial set

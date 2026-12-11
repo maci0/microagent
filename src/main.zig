@@ -101,6 +101,10 @@ comptime {
 
 test {
     _ = @import("acp.zig");
+    // `copy` is imported by name above so its exports link, but that does not
+    // collect its tests in a filtered run of this binary: it needs its own
+    // reference here, or its six tests run only in the standalone binary.
+    _ = @import("copy");
 }
 
 /// The model a run uses when neither the command line, the environment nor the
@@ -11541,6 +11545,20 @@ test "the import graph is a DAG with no edge from a module to one above it" {
         }
     }
     try std.testing.expectEqual(allowed.len, seen);
+    // `copy` sits outside the layer map and outside the collection table
+    // above (its import is by module name, for the exports, not a `.zig`
+    // import), so neither check reaches it. Its tests must still be
+    // collected by the main test binary: a filtered run naming one of them
+    // passes while running none here, and only the standalone copy binary
+    // would catch it. Pin the reference itself.
+    {
+        const text = try src_dir.readFileAlloc(io, "main.zig", gpa, .limited(1024 * 1024));
+        defer gpa.free(text);
+        if (std.mem.indexOf(u8, text, "_ = @import(\"copy\");") == null) {
+            std.debug.print("\nmain.zig does not reference copy in its test collection block, so a filtered run of the main test binary collects no tests from copy.zig; add `_ = @import(\"copy\");` there\n", .{});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 /// Whether the man page spells `name` as a word of its own.
