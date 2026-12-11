@@ -22,6 +22,8 @@ pub fn repeat(comptime count: usize, comptime value: []const u8) *const [count *
     const S = struct {
         const out: [count * value.len]u8 = blk: {
             var buf: [count * value.len]u8 = undefined;
+            // A zero count or an empty pattern is the empty string: the
+            // buffer is empty either way, so there is nothing to fill.
             if (buf.len == 0) {
                 // No copies or an empty pattern: nothing to fill. Without
                 // this the multi-byte arm copied a whole pattern into a
@@ -41,6 +43,14 @@ pub fn repeat(comptime count: usize, comptime value: []const u8) *const [count *
         };
     };
     return &S.out;
+}
+
+test "repeat of nothing, or of an empty pattern, is empty" {
+    try std.testing.expectEqual(@as(usize, 0), repeat(0, "ab").len);
+    try std.testing.expectEqual(@as(usize, 0), repeat(3, "").len);
+    try std.testing.expectEqualStrings("ababab", repeat(3, "ab"));
+    try std.testing.expectEqualStrings("xxxx", repeat(4, "x"));
+    try std.testing.expectEqualStrings("abcab", repeat(2, "abc")[0..5]);
 }
 
 /// Sorts `items` by a string field `key` names, ascending. `std.mem.sort`

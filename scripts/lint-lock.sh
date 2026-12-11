@@ -69,6 +69,18 @@ manifest_text="$(cat "$manifest")"
 # snapshot the tree no longer holds: a refusal to describe a moving pair
 # is the honest answer, and the next run describes the settled one.
 lock_text="$(cat "$lock")"
+# The parse copies drop a trailing CR per line (a CRLF pair): uv reads a
+# requirements file in text mode, where CRLF is a line ending, so a CRLF
+# manifest pinning `ruff==1.0\r` is the same pin as its LF spelling.
+# Reading the CR as part of the version refused that pair as unpinned
+# (the exactness grep anchors at end of line) and the CRLF lock as
+# rootless (its `-r` line never equalled the manifest path), verdicts
+# over line endings no installer reads. The snapshots above stay raw
+# for the torn-pair re-read below, and only the trailing CR goes: a CR
+# mid-line is not a line ending in any text mode and stays to be
+# refused as unread, where a blanket removal would have hidden it.
+manifest_norm="$(printf '%s\n' "$manifest_text" | awk '{ sub(/\r$/, ""); print }')"
+lock_norm="$(printf '%s\n' "$lock_text" | awk '{ sub(/\r$/, ""); print }')"
 # A requirement name allows one optional extras bracket (`pkg[extra]==1.0`),
 # which uv writes into a lock verbatim: a name pattern without the bracket
 # read such a line as no pin at all, so the set was refused as undeclared, and
@@ -94,8 +106,8 @@ lock_text="$(cat "$lock")"
 # empty version is not a pin either: `ruff==` asked the lock for an empty
 # version and passed when the lock spelled one, though uv installs no such
 # requirement, so the version carries one character at least on both reads.
-pinned_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^[ \t]*\([A-Za-z0-9_.-]*\(\[[^]]*\]\)\?==[A-Za-z0-9_.!+-]\+\)\(.*\)/\1/p')"
-requirement_lines="$(printf '%s\n' "$manifest_text" | sed -n 's/^[ \t]*\([^# \t][^ \t]*\)/\1/p')"
+pinned_lines="$(printf '%s\n' "$manifest_norm" | sed -n 's/^[ \t]*\([A-Za-z0-9_.-]*\(\[[^]]*\]\)\?==[A-Za-z0-9_.!+-]\+\)\(.*\)/\1/p')"
+requirement_lines="$(printf '%s\n' "$manifest_norm" | sed -n 's/^[ \t]*\([^# \t][^ \t]*\)/\1/p')"
 unexact="$(printf '%s\n' "$requirement_lines" | grep -vE '^[A-Za-z0-9_.-]+\[[^]]+\]==[A-Za-z0-9_.!+-]+$|^[A-Za-z0-9_.-]+==[A-Za-z0-9_.!+-]+$' || true)"
 if [ -n "$unexact" ]; then
   echo "$manifest does not pin every requirement to an exact version:" >&2;
@@ -115,7 +127,7 @@ test -n "$pins" || { echo "$manifest pins no package, so this dependency set is 
 # the same order the separate passes did, and a pin's absence is still only
 # known at the end, which the one pass keeps.
 roots="$(printf '%s\n' "$pins" | awk '{ sub(/==.*/, ""); printf "%s ", $0 }')"
-lock_scan="$(printf '%s\n' "$lock_text" | awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
+lock_scan="$(printf '%s\n' "$lock_norm" | awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
     function norm(s) { s = tolower(s); sub(/\[.*/, "", s); gsub(/[-._]+/, "-", s); return s }
     function finish() { if (name != "" && (hashes == 0 || malformed)) print "unverified=" name }
     BEGIN {

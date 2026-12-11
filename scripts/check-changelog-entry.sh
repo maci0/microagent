@@ -140,8 +140,12 @@ entry="$(awk '
 			fence_char = substr(stripped, 1, 1); fence_n = run; in_fence = 1; next
 		}
 	}
-	index($0, "## [Unreleased]") == 1 { inside = 1; next }
-	/^## / { inside = 0 }
+	# A heading indented up to three spaces is a heading to a renderer,
+	# the same indent fence_scan strips above (four or more is a code
+	# block, whose stripped line is empty): reading it only at column
+	# one refused a tree carrying its entry under an indented heading.
+	index(stripped, "## [Unreleased]") == 1 { inside = 1; next }
+	stripped ~ /^## / { inside = 0 }
 	# A bullet is a list marker at the head of the line once up to three
 	# spaces of indent are taken off -- the indent a fence is read at
 	# above, and the one CommonMark allows a list to carry. Reading only

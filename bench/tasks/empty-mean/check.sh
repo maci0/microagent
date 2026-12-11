@@ -15,7 +15,11 @@ trap 'rm -f "$tmp" "$pub"' EXIT INT TERM
 cat >"$tmp" <<'PY'
 from calc import mean
 
-cases = [([1, 2, 3], 2), ([5], 5), ([1, 2], 1.5), ([2, 4], 3), ([-1, 1], 0), ([1.5, 2.5], 2.0)]
+# Held-out cases ([7, 9], [10, 20, 30, 40], [-3]) are not in setup.sh's
+# test: a lookup keyed on the starter's cases (or on this file's) passes
+# those and every shortcut that returns the listed answers, while a
+# mean that computes passes cases it was never shown.
+cases = [([1, 2, 3], 2), ([5], 5), ([1, 2], 1.5), ([2, 4], 3), ([-1, 1], 0), ([1.5, 2.5], 2.0), ([7, 9], 8), ([10, 20, 30, 40], 25), ([-3], -3)]
 ran = 0
 for xs, want in cases:
     got = mean(xs)
@@ -28,7 +32,7 @@ for xs, want in cases:
 # satisfied by returning 2 for every non-empty input, and the [5]
 # and [1, 2] cases fail that shortcut (they also fail integer
 # division, which [2, 4] alone would pass).
-assert ran == len(cases) == 6, f"ran {ran} of {len(cases)} cases"
+assert ran == len(cases) == 9, f"ran {ran} of {len(cases)} cases"
 try:
     mean([])
 except ValueError:
