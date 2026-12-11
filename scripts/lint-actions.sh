@@ -117,6 +117,12 @@ UNTRUSTED = re.compile(
     r"\$\{\{[^}]*\b(?:github\s*(?:\.\s*|\[\s*['\"])(?:event\b|head_ref\b|base_ref\b|ref\b|ref_name\b)|inputs\s*(?:\.|\[\s*['\"]))",
     re.IGNORECASE,
 )
+# The two matrix-axis spellings a `runs-on:` expression can carry, compiled
+# once for the same reason as the three above: they run per `runs-on:`
+# text of every matrix job, and a string pattern pays the compile-cache
+# lookup on every call.
+MATRIX_AXIS_DOT = re.compile(r"matrix\s*\.\s*([A-Za-z0-9_-]+)", re.IGNORECASE)
+MATRIX_AXIS_BRACKET = re.compile(r"matrix\s*\[\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\]", re.IGNORECASE)
 
 
 bad = False
@@ -406,32 +412,41 @@ for filename in sys.argv[1:]:
                     else:
                         runs_on_texts = []
                     axes = []
+                    axes_lower = set()
                     for runs_on_text in runs_on_texts:
                         if not runs_on_text.startswith("${{"):
                             continue
-                        axis_match = re.search(r"matrix\s*\.\s*([A-Za-z0-9_-]+)", runs_on_text, re.IGNORECASE)
-                        bracket_match = None if axis_match else re.search(r"matrix\s*\[\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\]", runs_on_text, re.IGNORECASE)
+                        axis_match = MATRIX_AXIS_DOT.search(runs_on_text)
+                        bracket_match = None if axis_match else MATRIX_AXIS_BRACKET.search(runs_on_text)
                         axis = (axis_match or bracket_match).group(1) if (axis_match or bracket_match) else None
-                        if axis is not None and all(axis.lower() != known.lower() for known in axes):
-                            axes.append(axis)
+                        if axis is not None:
+                            axis_lower = axis.lower()
+                            if axis_lower not in axes_lower:
+                                axes_lower.add(axis_lower)
+                                axes.append(axis)
                     matrix_by_lower = {name.lower(): node for name, node in matrix_fields.items()}
                     include_node = matrix_by_lower.get("include")
+                    # Each include row's fields are read once per axis below,
+                    # so field them once here rather than rebuilding the same
+                    # dict for every axis a row is tested against.
+                    include_rows = (
+                        [fields(row) for row in include_node.value] if isinstance(include_node, yaml.SequenceNode) else []
+                    )
                     for axis in axes:
-                        axis_node = matrix_by_lower.get(axis.lower())
+                        axis_lower = axis.lower()
+                        axis_node = matrix_by_lower.get(axis_lower)
                         if isinstance(axis_node, yaml.SequenceNode):
                             labels.extend(text_of(item) for item in axis_node.value)
                         elif isinstance(axis_node, yaml.ScalarNode):
                             labels.append(axis_node.value)
-                        if isinstance(include_node, yaml.SequenceNode):
-                            for row in include_node.value:
-                                row_fields = fields(row)
-                                row_value = row_fields.get(axis)
-                                if row_value is None:
-                                    row_value = next((value for key, value in row_fields.items() if key.lower() == axis.lower()), None)
-                                if isinstance(row_value, yaml.ScalarNode):
-                                    labels.append(row_value.value)
-                                elif isinstance(row_value, yaml.SequenceNode):
-                                    labels.extend(text_of(item) for item in row_value.value)
+                        for row_fields in include_rows:
+                            row_value = row_fields.get(axis)
+                            if row_value is None:
+                                row_value = next((value for key, value in row_fields.items() if key.lower() == axis_lower), None)
+                            if isinstance(row_value, yaml.ScalarNode):
+                                labels.append(row_value.value)
+                            elif isinstance(row_value, yaml.SequenceNode):
+                                labels.extend(text_of(item) for item in row_value.value)
             for label_text in labels:
                 lowered = label_text.lower()
                 if lowered.endswith("-latest") or lowered == "latest":

@@ -767,6 +767,13 @@ pub const Server = struct {
         // for every server this run talks to.
         var extra: std.ArrayList(std.http.Header) = .empty;
         defer extra.deinit(scratch);
+        // One reservation for the list instead of its growth ladder: every
+        // header it can hold is named here -- the two constants, the three
+        // conditional ones, and the configured list (a configured duplicate
+        // of the key header is skipped below, so this can only over-reserve
+        // by that count). On the caller's arena each abandoned rung would
+        // otherwise stay held until the arena is handed back.
+        try extra.ensureTotalCapacity(scratch, 2 + @as(usize, @intFromBool(http.negotiated_version != null)) + @as(usize, @intFromBool(http.session_id.len != 0)) + @as(usize, @intFromBool(http.key_value.len != 0)) + http.headers.len);
         try extra.append(scratch, .{ .name = "content-type", .value = "application/json" });
         try extra.append(scratch, .{ .name = "accept", .value = "application/json, text/event-stream" });
         if (http.negotiated_version) |selected| {
@@ -1431,6 +1438,30 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
     // around `kind` and `server_name`, so only the count is work per item here,
     // and the bytes handed on are unchanged on both sides of the cap.
     const non_text_note_len = "[ content from MCP server , not shown]".len;
+    // One reservation instead of the growth ladder: the appends below copy
+    // each rung's bytes again into the next, and on an arena the abandoned
+    // rungs stay held until the call's arena is handed back. The pieces are
+    // already in hand as parsed values, so their lengths sum to the reserve
+    // without copying any of them; every piece the loop keeps is at most
+    // `cap` bytes of buffer in all, and a reserve that undershoots only
+    // leaves the ladder to grow the rest, so the sum need not mirror the
+    // loop's spacing exactly. A failed reserve spends nothing and the
+    // appends grow as they did.
+    var want: usize = buf.items.len;
+    for (items) |item| {
+        const entry = switch (item) {
+            .object => |o| o,
+            else => continue,
+        };
+        const kind = chat.str(entry.get("type")) orelse "";
+        if (std.mem.eql(u8, kind, "text")) {
+            if (chat.str(entry.get("text"))) |piece| want += piece.len + 1;
+        } else {
+            want += non_text_note_len + kind.len + server_name.len + 1;
+        }
+        if (want >= cap) break;
+    }
+    buf.ensureTotalCapacity(arena, @min(want, cap)) catch {};
     for (items) |item| {
         const entry = switch (item) {
             .object => |o| o,
