@@ -214,8 +214,9 @@ for agent in $agents; do
 	# its uploaded binary: a `-Dcpu=native` ReleaseSmall build badges
 	# identically, faults on a baseline CPU, and its wider lanes would be
 	# credited to the shipped level. The scan is x86_64-only (`uname -m`
-	# naming the host; objdump absent leaves the mode check to stand
-	# alone, harbor.sh's terms), and it resolves the binary `command -v`
+	# naming the host; on x86_64 `objdump` absent refuses like
+	# harbor.sh/run.sh -- no scan ran, so the badge alone cannot stand
+	# for the level), and it resolves the binary `command -v`
 	# found, so a script stand-in the tests put on PATH -- a text file
 	# objdump cannot read -- is not refused for a level it never
 	# claimed. A binary objdump was asked to read and failed on is
@@ -258,8 +259,15 @@ for agent in $agents; do
 		case "$host_arch" in
 		amd64) host_arch=x86_64 ;;
 		esac
-		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
+		if [ "$host_arch" = x86_64 ]; then
 			microagent_binary=$(command -v "$harness" 2>/dev/null || true)
+			if ! command -v objdump >/dev/null 2>&1; then
+				printf '%s: no objdump on PATH, so the CPU level of %s was not checked and no shipped-level figure is recorded; install objdump or rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline\n' "$0" "$microagent_binary" >&2
+				printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
+				any_failed=1
+				record_row "$agent" null null null null null null null || exit 2
+				continue
+			fi
 			scan=''
 			scan_failed=0
 			if [ -n "$microagent_binary" ] && [ -x "$microagent_binary" ]; then
