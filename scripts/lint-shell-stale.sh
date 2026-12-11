@@ -100,16 +100,20 @@ done
 # over a tree never checked). Shellcheck exits 1 on findings, which is the
 # ordinary pass here; 0 is a clean stripped tree, also ordinary.
 find "$tmp" -type f -name '*.sh' > "$tmp/copies"
-sort -o "$tmp/copies" "$tmp/copies"
 [ -s "$tmp/copies" ] || { echo "lint-shell-stale: no '.sh' copy was made of the inputs, so the checker would judge an empty tree" >&2; exit 1; }
 # because: the options arrive as one Makefile variable and shellcheck takes
 # them as separate words, so the split is the point, and the copied paths have
-# to arrive as separate words for the same reason. The list is read into a
-# variable on its own line so no command substitution rides on the checked
-# invocation, whose masked return SC2312 would otherwise name.
+# to arrive as separate words for the same reason. The list is built by
+# reading the find output in this shell (no `sort` fork to re-order a list
+# whose order the verdict does not read, and no `cat` fork to load it) and
+# held in a variable on its own line so no command substitution rides on the
+# checked invocation, whose masked return SC2312 would otherwise name.
 # shellcheck disable=SC2086
 status=0
-copies=$(cat "$tmp/copies")
+copies=
+while IFS= read -r copy || [ -n "$copy" ]; do
+  copies="$copies $copy"
+done < "$tmp/copies"
 # because: the options and the list arrive as separate words, so the split is the point
 # shellcheck disable=SC2086
 if shellcheck $SHELLCHECK_OPTS $dialect -f gcc $copies > "$tmp/report" 2> "$tmp/report.err"; then status=0; else status=$?; fi

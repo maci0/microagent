@@ -124,15 +124,19 @@ fn assetName(arena: std.mem.Allocator, tag: []const u8, arch: std.Target.Cpu.Arc
 }
 
 fn hostTrusted(host: []const u8) bool {
-    var lower: [max_host_len]u8 = undefined;
-    if (host.len == 0 or host.len > lower.len) return false;
-    const h = std.ascii.lowerString(&lower, host);
+    if (host.len == 0 or host.len > max_host_len) return false;
     // A label boundary, not a byte suffix: `Å.github.com` is a host DNS does
     // not fold into a subdomain of `github.com`, and the asset it names is not
-    // one this binary fetched from GitHub.
-    return std.mem.eql(u8, h, "github.com") or
-        net.asciiLabelSuffix(h, "github.com") or
-        net.asciiLabelSuffix(h, "githubusercontent.com");
+    // one this binary fetched from GitHub. Only the final label needs folding:
+    // `asciiLabelSuffix` already folds case on the suffix and refuses a
+    // non-ASCII prefix, so lowercasing the whole host bought nothing.
+    if (std.ascii.eqlIgnoreCase(host, "github.com")) return true;
+    // The longest suffix first: `x.githubusercontent.com` also ends in the
+    // shorter name, but not at a label boundary the dot check accepts.
+    inline for ([_][]const u8{ "githubusercontent.com", "github.com" }) |name| {
+        if (net.asciiLabelSuffix(host, name)) return true;
+    }
+    return false;
 }
 
 /// https, no userinfo, whitespace or backslash, an optional numeric port, and a
@@ -141,10 +145,27 @@ fn trustedGithubUrl(url: []const u8) bool {
     const prefix = "https://";
     if (!std.ascii.startsWithIgnoreCase(url, prefix)) return false;
     const rest = url[prefix.len..];
-    if (std.mem.indexOfAny(u8, rest, "@\\ \t\r\n") != null) return false;
-    const slash = std.mem.findScalar(u8, rest, '/') orelse rest.len;
+    // One scan for the three things the authority needs (first `/`, first
+    // authority `:`, and any `@`/backslash/whitespace anywhere in `rest`), in
+    // place of a whole-`rest` `indexOfAny` plus a `/` scan plus a `:` scan.
+    // The bad-byte refuse still covers the path, exactly as the whole-`rest`
+    // scan did; only the authority's `:` is recorded, and only before the `/`.
+    var slash: usize = rest.len;
+    var colon_at: ?usize = null;
+    for (rest, 0..) |c, i| {
+        switch (c) {
+            '@', '\\', ' ', '\t', '\r', '\n' => return false,
+            '/' => {
+                if (slash == rest.len) slash = i;
+            },
+            ':' => {
+                if (colon_at == null and i < slash) colon_at = i;
+            },
+            else => {},
+        }
+    }
     var host = rest[0..slash];
-    if (std.mem.findScalar(u8, host, ':')) |colon| {
+    if (colon_at) |colon| {
         const port = host[colon + 1 ..];
         if (port.len == 0) return false;
         // A port is a 16-bit field: digits alone admit 65536 and
@@ -258,6 +279,22 @@ fn assetUrl(rel: Release, name: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, asset.name, name)) return asset.url;
     }
     return null;
+}
+
+/// Both urls in one walk, for the run that needs the asset and its sidecar:
+/// two `assetUrl` calls walked the (short) list twice, re-comparing every
+/// name the first walk had already passed. First match per name wins,
+/// exactly as two calls would return.
+const AssetUrls = struct { asset: ?[]const u8, sidecar: ?[]const u8 };
+
+fn assetUrls(rel: Release, name: []const u8, side_name: []const u8) AssetUrls {
+    var found: AssetUrls = .{ .asset = null, .sidecar = null };
+    for (rel.assets) |asset| {
+        if (found.asset == null and std.mem.eql(u8, asset.name, name)) found.asset = asset.url;
+        if (found.sidecar == null and std.mem.eql(u8, asset.name, side_name)) found.sidecar = asset.url;
+        if (found.asset != null and found.sidecar != null) break;
+    }
+    return found;
 }
 
 /// A response body buffer that refuses bytes past `limit`: the write that would
@@ -1006,9 +1043,10 @@ pub fn run(
         return fail(io, "out of memory", .{});
     const shown_asset = quoteUntrusted(arena, asset_name);
 
-    const asset_url = assetUrl(rel, asset_name) orelse
+    const urls = assetUrls(rel, asset_name, side_name);
+    const asset_url = urls.asset orelse
         return fail(io, "missing release asset {s}; the binary was not replaced", .{shown_asset});
-    const side_url = assetUrl(rel, side_name) orelse
+    const side_url = urls.sidecar orelse
         return fail(io, "missing checksum sidecar for {s}; the binary was not replaced", .{shown_asset});
     if (!trustedGithubUrl(asset_url) or !trustedGithubUrl(side_url))
         return fail(io, "refusing to install unverified binary", .{});

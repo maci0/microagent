@@ -37,6 +37,10 @@ def version_tuple(word: int) -> tuple[int, int, int]:
     return (word >> 16, (word >> 8) & 0xFF, word & 0xFF)
 
 
+def _dotted(version: tuple[int, int, int]) -> str:
+    return ".".join(str(part) for part in version)
+
+
 def floor_tuple(text: str) -> tuple[int, int, int]:
     parts = text.split(".")
     # Packed Mach-O versions hold a byte each for minor/patch and 16 bits for
@@ -94,8 +98,7 @@ def _build_version_floor(fd: object, size: int, ncmds: int, sizeofcmds: int) -> 
                 raise RefusedError(f"stamps platform {platform}, not macOS, so its floor is not a macOS floor")
             stamped = version_tuple(minos)
             if found is not None and stamped != found:
-                dotted = ".".join(str(part) for part in stamped)
-                raise RefusedError(f"stamps macOS {dotted} in a later LC_BUILD_VERSION, not the stamped floor it was built for")
+                raise RefusedError(f"stamps macOS {_dotted(stamped)} in a later LC_BUILD_VERSION, not the stamped floor it was built for")
             found = stamped
             # A second LC_BUILD_VERSION would name a different floor for
             # the same loader: walk on, so a later stamp cannot hide
@@ -114,8 +117,7 @@ def _build_version_floor(fd: object, size: int, ncmds: int, sizeofcmds: int) -> 
             minos = struct.unpack_from("<I", region, offset + 8)[0]
             legacy = version_tuple(minos)
             if found is not None and legacy != found:
-                dotted = ".".join(str(part) for part in legacy)
-                raise RefusedError(f"stamps macOS {dotted} in LC_VERSION_MIN_MACOSX, not the stamped floor it was built for")
+                raise RefusedError(f"stamps macOS {_dotted(legacy)} in LC_VERSION_MIN_MACOSX, not the stamped floor it was built for")
             found = legacy
         offset += cmdsize
     return found
@@ -157,8 +159,7 @@ def check(path: Path, floor: str) -> None:
     want = floor_tuple(floor)
     got = stamped_floor(path)
     if got != want:
-        dotted = ".".join(str(part) for part in got)
-        raise RefusedError(f"stamps macOS {dotted} as its minimum, not the {floor} floor it was built for")
+        raise RefusedError(f"stamps macOS {_dotted(got)} as its minimum, not the {floor} floor it was built for")
 
 
 def main(argv: list[str]) -> int:
