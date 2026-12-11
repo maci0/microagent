@@ -254,7 +254,8 @@ OTEL_EXPORTER_OTLP_ENDPOINT
                          this base url; unset exports nothing. Also read:
                          OTEL_EXPORTER_OTLP_HEADERS,
                          OTEL_EXPORTER_OTLP_PROTOCOL (http/json only),
-                         OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES,
+                         OTEL_TRACES_EXPORTER and OTEL_METRICS_EXPORTER
+                         (otlp or none), OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES,
                          OTEL_METRIC_EXPORT_INTERVAL, OTEL_SDK_DISABLED,
                          and TRACEPARENT and TRACESTATE as the parent
 
@@ -1114,15 +1115,15 @@ it. The store keeps the 200 most recent runs and drops any log older than 30 day
 
 | key | meaning |
 | --- | --- |
-| `usage` | this response's own counters, not the run's cumulative ones. Zero on a record carrying `error`, because no response arrived to report usage; a request sent in full may still have been billed. |
+| `usage` | this response's own counters, not the run's cumulative ones. On a record carrying `error`, the counts the provider reported before the failure, which the stdout usage line also adds; zero when it reported none, though a request sent in full may still have been billed. |
 | `cwd` | the directory the run works in, behind a `~` and relative to the home when it is under it, so the record carries no account name: `/home/you/Desktop/Projects/microagent` records as `~/Desktop/Projects/microagent`. A directory outside the home, or any directory when `HOME` is unset, is recorded whole. |
 | `finish_reason` | why the provider stopped. `length` means the response was cut at `--max-tokens` and the run says so on stderr; the empty string is a stream that carried no reason, and every value on a record carrying `error`. |
 | `model` / `served_model` / `fingerprint` | what the run asked for, what the provider says answered, and the weights fingerprint it reported. A gateway routes a name to whichever snapshot it holds that week, so two runs are comparable only when these match. Empty when the stream named none. |
 | `stream_error` | what the provider said went wrong in the middle of the stream, in the one line the run prints on stderr. The frames around it still carry choices, so this is the field that tells a stream the provider abandoned from one that ran to its end. The empty string is a stream that reported no failure, and every value on a record carrying `error`. |
 | `error` | why the provider call never answered, on a record for a turn that failed rather than a turn that returned. Absent from a record for a turn that returned. |
-| `elapsed_ms` | the model's time on this response, for tokens per second without tool time mixed in. Measured on a clock that stops while the machine is suspended (`--budget`, by contrast, counts suspend: it bounds wall time). |
+| `elapsed_ms` | the model's time on this response, for tokens per second without tool time mixed in, from the attempt that answered, so retry waits and refused attempts are left out; on a record carrying `error` with no counts, from the first attempt. Measured on a clock that stops while the machine is suspended (`--budget`, by contrast, counts suspend: it bounds wall time). |
 | `turn` | the record's 1-based position in this run's log, counting success and failure records alike, so two turns in the same millisecond still order. Absent from records written by `0.34.0` and `0.35.0`. |
-| `http_status` / `attempts` | the provider HTTP status of the successful head (0 when no head arrived) and how many provider asks reaching it took (1 for a clean first try; 0 on a failure record). Absent from records written by `0.34.0` and `0.35.0`. |
+| `http_status` / `attempts` | the provider HTTP status of the successful head (0 when no head arrived) and how many provider asks reaching it took (1 for a clean first try; 0 on a failure record without counts). Absent from records written by `0.34.0` and `0.35.0`. |
 | `tool_calls` | the calls this turn dispatched: name, outcome (`ok`, `failed` or `not_run`) and elapsed milliseconds each. Absent when the turn dispatched no tools, on failure records, and in records written by `0.34.0` and `0.35.0`. |
 
 A directory that cannot be created, or a log that cannot be opened or written, is named on stderr
@@ -1247,21 +1248,24 @@ microagent "fix the failing test"
 | `OTEL_RESOURCE_ATTRIBUTES` | more resource attributes, `key=value,...`; `service.version` is always this build's |
 | `OTEL_METRIC_EXPORT_INTERVAL` | milliseconds between exports, default 60000 |
 | `OTEL_SDK_DISABLED` | `true` turns export off |
+| `OTEL_TRACES_EXPORTER`, `OTEL_METRICS_EXPORTER` | a comma list of `otlp` and `none`; `none` alone turns that signal off. Any other exporter exits 2, `prometheus` included: a run ends before anything scrapes it |
 | `TRACEPARENT`, `TRACESTATE` | a valid W3C trace context parents the run's root span; an invalid one is ignored. Removed from the tool environment while export is on, since tool calls do not propagate it |
 
 They are read once at startup, and an empty value is unset. A value the run cannot use, or any
-other set `OTEL_EXPORTER_OTLP_*` or `OTEL_*_EXPORTER` variable (signal-specific endpoints,
-`OTEL_TRACES_EXPORTER`), exits 2 naming the variable.
+other set `OTEL_EXPORTER_OTLP_*` variable (signal-specific settings), exits 2 naming the variable.
+`OTEL_LOGS_EXPORTER` and `OTEL_EXPORTER_OTLP_LOGS_*` are ignored: no logs are exported.
 
 What is exported follows the GenAI semantic conventions. No prompt, message, file content, tool
 argument or tool result is put in an attribute.
 
 - `invoke_agent microagent`: the root span, one per process (a whole `--repl` or `acp` session),
-  status ERROR with `error.type` when the run fails with exit 1.
+  status ERROR with `error.type` when the run fails with exit 1 or an ACP prompt fails, and with
+  `SIGINT` or `SIGTERM` when a signal ends it.
 - `chat {model}`: one CLIENT span per model request: `gen_ai.provider.name`, `gen_ai.request.model`,
   `gen_ai.response.model`, `gen_ai.response.finish_reasons`, `server.address`, `server.port`,
-  `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` only when the provider reported them,
-  and `error.type` with status ERROR on failure. HTTP retries belong to the request's span; the retry
+  `gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens` only when the provider reported them
+  (a failed request included), `gen_ai.usage.cache_read.input_tokens` and
+  `gen_ai.usage.reasoning.output_tokens` when nonzero, and `error.type` with status ERROR on failure. HTTP retries belong to the request's span; the retry
   after a context-length refusal is a span of its own. The provider name is `openai`, `deepseek`,
   `openrouter` or `opencode` for those hosts, else the host itself, so a self-hosted server groups
   as itself.
@@ -1272,7 +1276,8 @@ argument or tool result is put in an attribute.
   `gen_ai_client_token_usage` and `gen_ai_client_operation_duration_seconds`.
 
 Everything goes out every `OTEL_METRIC_EXPORT_INTERVAL` and once at exit, so a run shorter than the
-interval posts once. An export is one POST per signal, bounded by 10 s and not retried; a failure
+interval posts once. On `SIGINT` or `SIGTERM` the run sends no further request, exports within
+100 ms and exits 130; a second signal exits at once. An export is one POST per signal, bounded by 10 s and not retried; a failure
 is one `microagent: otel: ...` line on stderr naming the signal and does not change the exit status.
 Spans past 512 KiB between exports, and metric attribute sets past 64, are dropped and counted on
 stderr. A parent whose sampled flag is off gets no spans; metrics still go out. The exporter runs

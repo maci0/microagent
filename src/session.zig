@@ -1011,11 +1011,13 @@ pub fn writeRecord(io: Io, arena: std.mem.Allocator, session: *?Session, elapsed
 /// 500, a transport error or a stall on its third request leaves a log whose
 /// last line is the second response, and a reader counting records finds a run
 /// that ended where it was last heard from rather than one that failed there.
-/// The reason is this program's own `@errorName` text, and the counters are
-/// zero because no response arrived to report them (a request sent in full may
-/// still be billed); a monitor looking for the end of a run finds it.
-pub fn writeFailure(io: Io, arena: std.mem.Allocator, session: *?Session, elapsed_ms: u64, failure: []const u8) void {
-    write(io, arena, session, .{ .elapsed_ms = elapsed_ms, .failure = failure });
+/// The reason is this program's own `@errorName` text. The counters are what
+/// `billed` holds when the provider reported usage before the response failed,
+/// else zero (a request sent in full may still be billed); a monitor looking
+/// for the end of a run finds it.
+pub fn writeFailure(io: Io, arena: std.mem.Allocator, session: *?Session, elapsed_ms: u64, failure: []const u8, billed: ?*const chat.ChatResult) void {
+    const b = billed orelse return write(io, arena, session, .{ .elapsed_ms = elapsed_ms, .failure = failure });
+    write(io, arena, session, .{ .elapsed_ms = elapsed_ms, .failure = failure, .response = b, .http_status = b.http_status, .attempts = b.attempts });
 }
 
 /// One call the turn dispatched, as the durable record spells it: the name
@@ -1035,7 +1037,8 @@ pub const Record = struct {
     /// `writeRecord`'s caller takes it, so a failed turn's time and a
     /// successful one's are the same measure.
     elapsed_ms: u64,
-    /// The response, or null for a call that never answered.
+    /// The response, or null for a call that never answered. A failure record
+    /// carries only the counters the provider reported before it failed.
     response: ?*const chat.ChatResult = null,
     /// The `@errorName` for a call that never answered, and empty for one that
     /// did. It is this program's own vocabulary rather than a provider's
@@ -1210,8 +1213,7 @@ fn sessionRecord(
         try w.writeAll(",\"error\":");
         try chat.writeJsonString(w, record.failure);
     }
-    // A turn with no response was never billed, so it reports the zero every
-    // counter starts at rather than a field spelled separately here.
+    // A turn with no response reports the zero every counter starts at.
     const usage: chat.Usage = if (result) |r| .{
         .prompt = r.prompt_tokens,
         .cached = r.cached_tokens,

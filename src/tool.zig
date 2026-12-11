@@ -382,8 +382,11 @@ pub fn liveChildGroups() usize {
 /// A signal that ends the run takes every child with it, then leaves by the
 /// code the shell reads as an interrupt. The exit skips every `defer` this run
 /// holds, so the shutdown that would have stopped an MCP server never runs, and
-/// `kill(2)` is the whole of what a handler may do to another process.
-fn onInterrupt(_: std.posix.SIG) callconv(.c) void {
+/// `kill(2)` is the whole of what a handler may do to another process. With
+/// the OTLP exporter running, the first signal returns instead: the exporter
+/// flushes and exits 130 (`net.interrupt_exit_deferred`); a second exits here.
+fn onInterrupt(sig: std.posix.SIG) callconv(.c) void {
+    const first = net.interrupt_signal.cmpxchgStrong(0, @backingInt(sig), .seq_cst, .seq_cst) == null;
     // Dekker partner of `spawn_gate.begin`: this store orders (seq_cst)
     // against the publisher's increment, so a spawn in flight either sees
     // `interrupted` and never forks, or is seen by `isClosing` here and its
@@ -405,6 +408,7 @@ fn onInterrupt(_: std.posix.SIG) callconv(.c) void {
         const group = slot.load(.monotonic);
         if (group > 0) signalGroup(group);
     }
+    if (first and net.interrupt_exit_deferred.load(.seq_cst)) return;
     std.process.exit(130);
 }
 

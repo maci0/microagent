@@ -891,7 +891,7 @@ fn runMain(init: std.process.Init) !u8 {
                 @errorName(err),
             });
             net.writeErr(io, msg);
-            if (opts.otel) |t| t.root_error = @errorName(err);
+            if (opts.otel) |t| t.fail(@errorName(err));
             if (clispec.jsonMode()) clispec.writeError(io, "failure", "the run failed", "");
             return 1;
         };
@@ -1555,7 +1555,8 @@ const help_text =
     \\                         this base url; unset exports nothing. Also read:
     \\                         OTEL_EXPORTER_OTLP_HEADERS,
     \\                         OTEL_EXPORTER_OTLP_PROTOCOL (http/json only),
-    \\                         OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES,
+    \\                         OTEL_TRACES_EXPORTER and OTEL_METRICS_EXPORTER
+    \\                         (otlp or none), OTEL_SERVICE_NAME, OTEL_RESOURCE_ATTRIBUTES,
     \\                         OTEL_METRIC_EXPORT_INTERVAL, OTEL_SDK_DISABLED,
     \\                         and TRACEPARENT and TRACESTATE as the parent
     \\
@@ -4737,9 +4738,10 @@ fn runTurn(
     // change to the request. No completion or tools ran on that HTTP 400.
     const asked = Io.Timestamp.now(io, model_clock).nanoseconds;
     var retried_context = false;
+    var billed: chat_mod.ChatResult = .{};
     var result = while (true) {
         const request_prefix = if (request_opts.max_tokens == opts.max_tokens) prefix else try bodyPrefix(arena, request_opts);
-        break streamChatTraced(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items) catch |err| {
+        break streamChatTraced(client, io, gpa, arena, request_opts, ep, request_prefix, budget, msgs.items, &billed) catch |err| {
             if (err == error.ContextLengthExceeded and !retried_context) {
                 const before = msgs.items.len;
                 const limit = before -| 1;
@@ -4753,18 +4755,22 @@ fn runTurn(
                     continue;
                 }
             }
+            // A failed response whose usage the provider reported counts like any other.
+            const partial: ?*const chat_mod.ChatResult = if (billed.usageReported()) &billed else null;
+            if (partial) |p| try logUsage(io, arena, usage, p, opts.acp_sink);
+            const failed_ms = recordElapsedMs(io, model_clock, if (partial) |p| p.attempt_started_ns else asked, session);
             switch (err) {
                 error.Cancelled, error.Canceled => return .cut_off,
                 error.BudgetExhausted, error.ResponseTooLarge => {
                     if (err == error.BudgetExhausted)
                         net.note(io, arena, "microagent: the time budget ran out while contacting {s}; the turn is discarded\n", .{ep.shown_url});
-                    session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
+                    session_mod.writeFailure(io, arena, session, failed_ms, @errorName(err), partial);
                     return .cut_off;
                 },
                 else => {
                     if (err == error.ContextLengthExceeded)
                         net.note(io, arena, "microagent: provider context limit exceeded; shorten the prompt or lower --max-tokens\n", .{});
-                    session_mod.writeFailure(io, arena, session, recordElapsedMs(io, model_clock, asked, session), @errorName(err));
+                    session_mod.writeFailure(io, arena, session, failed_ms, @errorName(err), partial);
                     return err;
                 },
             }
@@ -4781,8 +4787,9 @@ fn runTurn(
     // the record says how long the model generated, and a gap that spans the
     // tools would report a rate for a generation that was never continuous. It
     // is on `model_clock` and not the budget's, because a suspended machine
-    // spent no time generating: see that constant.
-    const model_ms = recordElapsedMs(io, model_clock, asked, session);
+    // spent no time generating: see that constant. It starts at the attempt
+    // that answered, so retry waits do not dilute the rate.
+    const model_ms = recordElapsedMs(io, model_clock, result.attempt_started_ns, session);
     // The record is written after `finishTurn` so it carries the tool calls
     // this response dispatched (name/outcome/elapsed). The model time is
     // already taken above, so `elapsed_ms` is unchanged; only the landing
@@ -5632,10 +5639,11 @@ fn streamChatRetrying(
     prefix: []const u8,
     budget: Budget,
     msgs: []const u8,
+    billed: *chat_mod.ChatResult,
 ) !chat_mod.ChatResult {
     var attempts: RetryAttempts = .{};
     while (true) {
-        return streamChatOnce(client, io, gpa, arena, opts, ep, prefix, budget, msgs, &attempts) catch |err| {
+        return streamChatOnce(client, io, gpa, arena, opts, ep, prefix, budget, msgs, &attempts, billed) catch |err| {
             if (err != error.StreamRetryable) return err;
             if (waitBeforeRetry(io, arena, ep.shown_url, attempts.request, "", budget, &opts, "the provider failed this turn before any content from {s}", .{ep.shown_url})) continue;
             return error.StreamError;
@@ -5655,11 +5663,12 @@ fn streamChatTraced(
     prefix: []const u8,
     budget: Budget,
     msgs: []const u8,
+    billed: *chat_mod.ChatResult,
 ) !chat_mod.ChatResult {
-    const t = opts.otel orelse return streamChat(client, io, gpa, arena, opts, ep, prefix, budget, msgs);
+    const t = opts.otel orelse return streamChat(client, io, gpa, arena, opts, ep, prefix, budget, msgs, billed);
     const started = otel_mod.Telemetry.now(io);
-    const result = streamChat(client, io, gpa, arena, opts, ep, prefix, budget, msgs) catch |err| {
-        t.chatRequest(started, opts.model, ep.uri, null, @errorName(err));
+    const result = streamChat(client, io, gpa, arena, opts, ep, prefix, budget, msgs, billed) catch |err| {
+        t.chatRequest(started, opts.model, ep.uri, if (billed.usageReported()) billed else null, @errorName(err));
         return err;
     };
     t.chatRequest(started, opts.model, ep.uri, &result, null);
@@ -5678,9 +5687,12 @@ fn streamChat(
     prefix: []const u8,
     budget: Budget,
     msgs: []const u8,
+    billed: *chat_mod.ChatResult,
 ) !chat_mod.ChatResult {
+    // A SIGINT or SIGTERM ends the run while the exporter flushes; no new billed request goes out meanwhile.
+    if (net.interrupt_signal.load(.seq_cst) != 0) return error.Cancelled;
     const sink = opts.acp_sink;
-    if (budget.deadline_ns == null and sink == null) return streamChatRetrying(client, io, gpa, arena, opts, ep, prefix, budget, msgs);
+    if (budget.deadline_ns == null and sink == null) return streamChatRetrying(client, io, gpa, arena, opts, ep, prefix, budget, msgs, billed);
     if (budget.expired(io)) return error.BudgetExhausted;
     if (sink) |s| if (s.isCancelled()) return error.Cancelled;
 
@@ -5716,7 +5728,7 @@ fn streamChat(
         } else |_| {},
         .expired, .cancelled => {},
     };
-    try select.concurrent(.answered, streamChatRetrying, .{ client, io, gpa, arena, opts, ep, prefix, budget, msgs });
+    try select.concurrent(.answered, streamChatRetrying, .{ client, io, gpa, arena, opts, ep, prefix, budget, msgs, billed });
     if (budget.deadline_ns != null) {
         try select.concurrent(.expired, Budget.sleep, .{ budget, io });
     }
@@ -5817,6 +5829,7 @@ fn streamChatOnce(
     budget: Budget,
     msgs: []const u8,
     attempts: *RetryAttempts,
+    billed: *chat_mod.ChatResult,
 ) !chat_mod.ChatResult {
     const uri = ep.uri;
     const shown_url = ep.shown_url;
@@ -5851,8 +5864,10 @@ fn streamChatOnce(
     // holds a flush's worth.
     var body_chunk: [64 * 1024]u8 = undefined;
     var response_head_status: std.http.Status = .ok;
+    var attempt_started: i96 = undefined;
     const reader = retry: while (true) {
         attempts.request += 1;
+        attempt_started = Io.Timestamp.now(io, model_clock).nanoseconds;
         if (req_slot) |*r| {
             r.deinit();
             req_slot = null;
@@ -5947,8 +5962,12 @@ fn streamChatOnce(
         break :retry response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
     };
 
-    var result: chat_mod.ChatResult = .{ .http_status = @backingInt(response_head_status), .attempts = attempts.request };
+    var result: chat_mod.ChatResult = .{ .http_status = @backingInt(response_head_status), .attempts = attempts.request, .attempt_started_ns = attempt_started };
     errdefer result.deinit(gpa);
+    // Counts the provider reported before the response failed were billed all the same.
+    errdefer if (result.usageReported()) {
+        billed.* = result.usageOnly();
+    };
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
     errdefer chat_mod.deinitCalls(gpa, &calls);
 
@@ -11493,6 +11512,7 @@ test "the import graph is a DAG with no edge from a module to one above it" {
                     .{ .stem = "conversation", .ref = "conversation_mod" },
                     .{ .stem = "mcp", .ref = "mcp_mod" },
                     .{ .stem = "net", .ref = "net" },
+                    .{ .stem = "otel", .ref = "otel_mod" },
                     .{ .stem = "sandbox", .ref = "sandbox_mod" },
                     .{ .stem = "session", .ref = "session_mod" },
                     .{ .stem = "setup", .ref = "setup_mod" },
@@ -14331,6 +14351,7 @@ fn acpRunPrompt(
     // of how long the prompt took.
     const started_ns = Io.Timestamp.now(io, tool_clock).nanoseconds;
     const stop = acpPromptTurn(io, conn, client, environ, session, text) catch |err| {
+        if (session.opts.otel) |t| t.fail(@errorName(err));
         noteAcpPrompt(io, conn.arena, session.id, optsElapsedMs(io, tool_clock, started_ns, &session.opts), "", @errorName(err), .{});
         return err;
     };

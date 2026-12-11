@@ -403,7 +403,34 @@ pub const ChatResult = struct {
     unusable_calls: usize = 0,
     http_status: u16 = 0,
     attempts: u32 = 0,
+    /// When the attempt that answered was sent, on the run's model clock, so a
+    /// response's model time leaves out retry waits and refused attempts.
+    attempt_started_ns: i96 = 0,
     tool_records: std.ArrayList(ToolRecord) = .empty,
+
+    /// Whether the provider sent any token count for this response.
+    pub fn usageReported(self: *const ChatResult) bool {
+        return self.prompt_reported or self.completion_reported or self.total_from_provider or
+            self.reasoning_tokens != 0 or self.cached_tokens != 0;
+    }
+
+    /// The token counters, status, attempts and start time alone, owning
+    /// nothing: what a response that then failed still reports.
+    pub fn usageOnly(self: *const ChatResult) ChatResult {
+        return .{
+            .prompt_tokens = self.prompt_tokens,
+            .completion_tokens = self.completion_tokens,
+            .prompt_reported = self.prompt_reported,
+            .completion_reported = self.completion_reported,
+            .reasoning_tokens = self.reasoning_tokens,
+            .total_tokens = self.total_tokens,
+            .cached_tokens = self.cached_tokens,
+            .total_from_provider = self.total_from_provider,
+            .http_status = self.http_status,
+            .attempts = self.attempts,
+            .attempt_started_ns = self.attempt_started_ns,
+        };
+    }
 
     /// The response outlives the turn's arena, so what a turn keeps is
     /// allocated here and released with the turn rather than at process exit.

@@ -20,8 +20,10 @@ const max_pending_span_bytes: usize = 512 * 1024;
 const max_points: usize = 64;
 /// Longest attribute value taken from the model or the wire (tool name, model name).
 const max_attr_bytes: usize = 256;
-/// Attributes a `chat` span can carry: five always, four more when the provider sent them.
-const max_chat_attrs: usize = 9;
+/// Attributes a `chat` span can carry: five always, six more when the provider sent them.
+const max_chat_attrs: usize = 11;
+/// How often the periodic export checks for a SIGINT or SIGTERM to flush on.
+const interrupt_poll_ms: u64 = 100;
 /// W3C trace-context limit on `tracestate`.
 const max_tracestate_bytes: usize = 512;
 const traceparent_len: usize = 55;
@@ -41,10 +43,13 @@ const disabled_var = "OTEL_SDK_DISABLED";
 const interval_var = "OTEL_METRIC_EXPORT_INTERVAL";
 const service_var = "OTEL_SERVICE_NAME";
 const resource_var = "OTEL_RESOURCE_ATTRIBUTES";
+const traces_exporter_var = "OTEL_TRACES_EXPORTER";
+const metrics_exporter_var = "OTEL_METRICS_EXPORTER";
 
-/// Every `OTEL_*` variable read. Any other set `OTEL_EXPORTER_OTLP_*` or
-/// `OTEL_*_EXPORTER` is refused at startup rather than ignored.
-pub const vars = [_][]const u8{ endpoint_var, headers_var, protocol_var, disabled_var, interval_var, service_var, resource_var };
+/// Every `OTEL_*` variable read. Any other set `OTEL_EXPORTER_OTLP_*` is
+/// refused at startup rather than ignored, except `OTEL_EXPORTER_OTLP_LOGS_*`:
+/// no logs are exported, and other agents in the same environment read those.
+pub const vars = [_][]const u8{ endpoint_var, headers_var, protocol_var, disabled_var, interval_var, service_var, resource_var, traces_exporter_var, metrics_exporter_var };
 /// The W3C trace context a parent process hands down.
 pub const context_vars = [_][]const u8{ "TRACEPARENT", "TRACESTATE" };
 
@@ -63,6 +68,9 @@ pub const Config = struct {
     /// The resource's attributes, as an OTLP JSON array.
     resource: []const u8,
     parent: ?Parent,
+    /// Whether spans, and metrics, are exported; `none` turns one off.
+    traces: bool = true,
+    metrics: bool = true,
 };
 
 /// The export configuration, or null when export is off. A value this cannot
@@ -73,8 +81,7 @@ pub fn fromEnv(arena: std.mem.Allocator, env: *const std.process.Environ.Map, pr
         if (!std.ascii.eqlIgnoreCase(v, "false")) return fail(arena, problem, disabled_var ++ " is true or false", .{});
     }
     for (env.keys()) |name| {
-        const exporter = std.mem.startsWith(u8, name, "OTEL_EXPORTER_OTLP_") or
-            (std.mem.startsWith(u8, name, "OTEL_") and std.mem.endsWith(u8, name, "_EXPORTER"));
+        const exporter = std.mem.startsWith(u8, name, "OTEL_EXPORTER_OTLP_") and !std.mem.startsWith(u8, name, "OTEL_EXPORTER_OTLP_LOGS_");
         if (!exporter or value(env, name) == null) continue;
         for (vars) |known| {
             if (std.mem.eql(u8, name, known)) break;
@@ -85,6 +92,9 @@ pub fn fromEnv(arena: std.mem.Allocator, env: *const std.process.Environ.Map, pr
             return fail(arena, problem, protocol_var ++ " is {s}; only http/json is supported", .{chat.safeText(arena, p, net.quoted_value_bytes)});
     }
     const base = value(env, endpoint_var) orelse return null;
+    const traces = try exporterOn(arena, env, traces_exporter_var, problem);
+    const metrics = try exporterOn(arena, env, metrics_exporter_var, problem);
+    if (!traces and !metrics) return null;
     // Not quoted back: a url may carry userinfo.
     const uri = std.Uri.parse(base) catch return fail(arena, problem, endpoint_var ++ " is not a url", .{});
     const web = std.ascii.eqlIgnoreCase(uri.scheme, "http") or std.ascii.eqlIgnoreCase(uri.scheme, "https");
@@ -130,7 +140,26 @@ pub fn fromEnv(arena: std.mem.Allocator, env: *const std.process.Environ.Map, pr
         .interval_ms = interval_ms,
         .resource = resource,
         .parent = parent,
+        .traces = traces,
+        .metrics = metrics,
     };
+}
+
+/// Whether `name`, a comma list of `otlp` and `none`, leaves its signal on:
+/// unset or naming `otlp` does, `none` alone does not. Any other exporter is
+/// refused, `prometheus` included: a run ends before anything scrapes it.
+fn exporterOn(arena: std.mem.Allocator, env: *const std.process.Environ.Map, name: []const u8, problem: *[]const u8) error{ Invalid, OutOfMemory }!bool {
+    var on = false;
+    var it = std.mem.splitScalar(u8, value(env, name) orelse return true, ',');
+    while (it.next()) |raw| {
+        const item = std.mem.trim(u8, raw, " \t");
+        if (std.mem.eql(u8, item, "otlp")) {
+            on = true;
+        } else if (item.len != 0 and !std.mem.eql(u8, item, "none")) {
+            return fail(arena, problem, "{s} names {s}; only otlp and none are supported", .{ name, chat.safeText(arena, item, net.quoted_value_bytes) });
+        }
+    }
+    return on;
 }
 
 fn resourceJson(arena: std.mem.Allocator, service: []const u8, attrs: []const [2][]const u8) Io.Writer.Error![]const u8 {
@@ -264,7 +293,7 @@ pub const Telemetry = struct {
     trace_id: [16]u8 = undefined,
     root_id: [8]u8 = undefined,
     started_ns: i96,
-    /// An error name the root span ends with, set by a run that failed.
+    /// An error name the root span ends with, set through `fail`.
     root_error: ?[]const u8 = null,
     mutex: Io.Mutex = .init,
     /// Finished spans, comma-joined OTLP JSON objects.
@@ -280,18 +309,19 @@ pub const Telemetry = struct {
         io.random(&t.root_id);
         if (cfg.parent) |p| t.trace_id = p.trace_id else io.random(&t.trace_id);
         net.loadCaBundle(&t.client, io, gpa, ca_bundle, arena);
-        t.ticker.concurrent(io, tick, .{t}) catch |err|
-            net.note(io, arena, "microagent: otel: no periodic export ({s}); everything is exported at exit\n", .{@errorName(err)});
+        t.ticker.concurrent(io, tick, .{t}) catch |err| {
+            net.note(io, arena, "microagent: otel: no periodic export ({s}); everything is exported at exit, except on SIGINT or SIGTERM\n", .{@errorName(err)});
+            return;
+        };
+        net.interrupt_exit_deferred.store(true, .seq_cst);
     }
 
-    /// Ends the root span and flushes, bounded by `export_timeout_ms`.
+    /// Ends the root span and flushes, bounded by `export_timeout_ms`. Exits
+    /// 130 when a SIGINT or SIGTERM arrived, as the signal handler would have.
     pub fn finish(t: *Telemetry) void {
+        net.interrupt_exit_deferred.store(false, .seq_cst);
         t.ticker.cancel(t.io);
-        const parent = if (t.cfg.parent) |p| p.span_id else null;
-        t.record(t.root_id, parent, "invoke_agent microagent", .internal, t.started_ns, &.{
-            .{ .key = "gen_ai.operation.name", .value = .{ .string = "invoke_agent" } },
-            .{ .key = "gen_ai.agent.name", .value = .{ .string = "microagent" } },
-        }, t.root_error);
+        t.endRoot();
         // Only `ticker`'s task is ever cancelled, and it has been joined.
         t.flush() catch {};
         t.client.deinit();
@@ -301,6 +331,32 @@ pub const Telemetry = struct {
             t.gpa.free(p.provider);
         }
         t.points.deinit(t.gpa);
+        if (net.interrupt_signal.load(.seq_cst) != 0) std.process.exit(130);
+    }
+
+    /// Marks the root span failed with `name`, an `@errorName`; the first failure stands.
+    pub fn fail(t: *Telemetry, name: []const u8) void {
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        if (t.root_error == null) t.root_error = name;
+    }
+
+    /// Records the root span, failed with the signal's name after a SIGINT or SIGTERM.
+    fn endRoot(t: *Telemetry) void {
+        const failure = switch (net.interrupt_signal.load(.seq_cst)) {
+            0 => blk: {
+                t.mutex.lockUncancelable(t.io);
+                defer t.mutex.unlock(t.io);
+                break :blk t.root_error;
+            },
+            @backingInt(std.posix.SIG.INT) => "SIGINT",
+            else => "SIGTERM",
+        };
+        const parent = if (t.cfg.parent) |p| p.span_id else null;
+        t.record(t.root_id, parent, "invoke_agent microagent", .internal, t.started_ns, &.{
+            .{ .key = "gen_ai.operation.name", .value = .{ .string = "invoke_agent" } },
+            .{ .key = "gen_ai.agent.name", .value = .{ .string = "microagent" } },
+        }, failure);
     }
 
     pub fn now(io: Io) i96 {
@@ -333,6 +389,8 @@ pub const Telemetry = struct {
             }
             if (r.prompt_reported) attrs.appendAssumeCapacity(.{ .key = "gen_ai.usage.input_tokens", .value = .{ .int = r.prompt_tokens } });
             if (r.completion_reported) attrs.appendAssumeCapacity(.{ .key = "gen_ai.usage.output_tokens", .value = .{ .int = r.completion_tokens } });
+            if (r.cached_tokens != 0) attrs.appendAssumeCapacity(.{ .key = "gen_ai.usage.cache_read.input_tokens", .value = .{ .int = r.cached_tokens } });
+            if (r.reasoning_tokens != 0) attrs.appendAssumeCapacity(.{ .key = "gen_ai.usage.reasoning.output_tokens", .value = .{ .int = r.reasoning_tokens } });
         }
         var name_buf: [max_attr_bytes + "chat ".len]u8 = undefined;
         const name = std.fmt.bufPrint(&name_buf, "chat {s}", .{model[0..@min(model.len, max_attr_bytes)]}) catch unreachable;
@@ -340,6 +398,7 @@ pub const Telemetry = struct {
         t.io.random(&id);
         t.record(id, t.root_id, name, .client, started, attrs.items, failure);
 
+        if (!t.cfg.metrics) return;
         t.mutex.lockUncancelable(t.io);
         defer t.mutex.unlock(t.io);
         const seconds = @as(f64, @floatFromInt(ended - started)) / std.time.ns_per_s;
@@ -365,6 +424,7 @@ pub const Telemetry = struct {
     const Kind = enum(u8) { internal = 1, client = 3 };
 
     fn record(t: *Telemetry, id: [8]u8, parent: ?[8]u8, name: []const u8, kind: Kind, started: i96, attrs: []const Attr, failure: ?[]const u8) void {
+        if (!t.cfg.traces) return;
         // A parent that was not sampled asks for no spans below it.
         if (t.cfg.parent) |p| if (!p.sampled) return;
         var span: Io.Writer.Allocating = .init(t.gpa);
@@ -493,9 +553,20 @@ pub const Telemetry = struct {
         try w.writeAll("]}]}]}");
     }
 
+    /// Exports every `interval_ms`. On a SIGINT or SIGTERM the handler leaves
+    /// the exit here, so the spans held and the root span go out first.
     fn tick(t: *Telemetry) Io.Cancelable!void {
+        var waited: u64 = 0;
         while (true) {
-            try net.durationMs(t.cfg.interval_ms).sleep(t.io);
+            try net.durationMs(interrupt_poll_ms).sleep(t.io);
+            if (net.interrupt_signal.load(.seq_cst) != 0) {
+                t.endRoot();
+                try t.flush();
+                std.process.exit(130);
+            }
+            waited += interrupt_poll_ms;
+            if (waited < t.cfg.interval_ms) continue;
+            waited = 0;
             try t.flush();
         }
     }
@@ -588,11 +659,35 @@ test "the exporter reads its variables and refuses what it cannot use" {
     try std.testing.expectEqual(@as(?Config, null), try fromEnv(arena, &env, &problem));
     _ = env.swapRemove(disabled_var);
 
+    // Exporter switches: otlp keeps a signal, none alone drops it, and what
+    // only other agents read (logs) is left alone.
+    const Switch = struct { traces: ?[]const u8, metrics: ?[]const u8, want: ?[2]bool };
+    for ([_]Switch{
+        .{ .traces = "otlp", .metrics = "otlp", .want = .{ true, true } },
+        .{ .traces = "none", .metrics = null, .want = .{ false, true } },
+        .{ .traces = null, .metrics = " none ", .want = .{ true, false } },
+        .{ .traces = "none,otlp", .metrics = "otlp,", .want = .{ true, true } },
+        .{ .traces = "none", .metrics = "none", .want = null },
+    }) |c| {
+        var e = try env.clone(arena);
+        try e.put("OTEL_LOGS_EXPORTER", "otlp");
+        try e.put("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://elsewhere:4318/v1/logs");
+        if (c.traces) |v| try e.put(traces_exporter_var, v);
+        if (c.metrics) |v| try e.put(metrics_exporter_var, v);
+        const got = try fromEnv(arena, &e, &problem);
+        if (c.want) |w| {
+            try std.testing.expectEqual(w[0], got.?.traces);
+            try std.testing.expectEqual(w[1], got.?.metrics);
+        } else try std.testing.expectEqual(@as(?Config, null), got);
+    }
+
     const Refusal = struct { name: []const u8, value: []const u8, says: []const u8 };
     for ([_]Refusal{
         .{ .name = protocol_var, .value = "grpc", .says = "only http/json" },
         .{ .name = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", .value = "http://x", .says = "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT is not supported" },
-        .{ .name = "OTEL_TRACES_EXPORTER", .value = "none", .says = "OTEL_TRACES_EXPORTER is not supported" },
+        .{ .name = "OTEL_EXPORTER_OTLP_METRICS_HEADERS", .value = "k=v", .says = "OTEL_EXPORTER_OTLP_METRICS_HEADERS is not supported" },
+        .{ .name = metrics_exporter_var, .value = "prometheus", .says = metrics_exporter_var ++ " names prometheus" },
+        .{ .name = traces_exporter_var, .value = "otlp,console", .says = traces_exporter_var ++ " names console" },
         .{ .name = disabled_var, .value = "yes", .says = "true or false" },
         .{ .name = interval_var, .value = "0", .says = interval_var },
         .{ .name = headers_var, .value = "secret-token", .says = "entry 1 has no '='" },
