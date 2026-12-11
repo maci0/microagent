@@ -73,14 +73,48 @@ def _body_line(value: str, out: list[str], start: int, index: int, active: list[
     # replacement lands in order.
     if start < index:
         out.append(value[start:index])
-    pos = index
-    for match in GITHUB_EXPR.finditer(value, index, value_len if end < 0 else end):
-        out.append(value[pos : match.start()])
+    line_end = value_len if end < 0 else end
+    consumed = _body_expressions(value, out, index, line_end)
+    return consumed, consumed
+
+
+def _body_expressions(value: str, out: list[str], index: int, line_end: int) -> int:
+    """Append one heredoc body span with its expressions stood in.
+
+    An expression may span lines: Actions substitutes it before the shell
+    reads the body, so a `${{` opened on one body line and closed on a later
+    one is one expression, not a literal on this line and body text on the
+    next. Matching only within the first line left it in the extracted body
+    verbatim, where shellcheck reads `${{` as a syntax error and reports
+    the line beside the real finding. The match is anchored at a `${{`
+    found within the first line but may end in a later one; the rest of the
+    line it ends on is still heredoc body, so the span runs to that line's
+    end rather than handing it back to the ordinary scan as shell text.
+    """
+    value_len = len(value)
+    pos = scan = index
+    end_of_span = line_end
+    while True:
+        at = value.find("${{", scan, end_of_span)
+        if at < 0:
+            break
+        match = GITHUB_EXPR.match(value, at)
+        if match is None:
+            # No closing `}}` anywhere: not an expression Actions would
+            # substitute, so it stays verbatim for the checker to refuse.
+            # Only the search cursor advances; `pos` still owes the text
+            # from here to the next real expression, or to span end.
+            scan = at + 3
+            continue
+        out.append(value[pos:at])
         out.append("github_expr")
         out.append("\\\n" * match.group().count("\n"))
-        pos = match.end()
-    out.append(value[pos:] if end < 0 else value[pos:end])
-    return (value_len if end < 0 else end), (value_len if end < 0 else end)
+        pos = scan = match.end()
+        if pos > end_of_span:
+            next_end = value.find("\n", pos)
+            end_of_span = value_len if next_end < 0 else next_end
+    out.append(value[pos:end_of_span])
+    return end_of_span
 
 
 def _expression(value: str, out: list[str], start: int, index: int, standin: str) -> tuple[int, int] | None:
@@ -105,6 +139,27 @@ def _expression(value: str, out: list[str], start: int, index: int, standin: str
     # is anchored at `index` — from double-counting.
     out.append("\\\n" * value.count("\n", index, match.end()))
     return match.end(), match.end()
+
+
+def _dollar(
+    value: str, out: list[str], start: int, index: int, quotes: tuple[bool, bool]
+) -> tuple[int, int, bool] | None:
+    """Take the `$` at `index`: open arithmetic, or replace an expression there.
+
+    Returns the new scan index and slice start, and whether arithmetic
+    opened for the caller to count, or None when the `$` opens neither --
+    a plain expansion the ordinary scan steps over. `quotes` is the
+    caller's `(in_single, in_double)` pair, packed so the helper stays at
+    the argument cap; the stand-in follows it, as `_expression` spells it.
+    """
+    in_single, in_double = quotes
+    if not in_single and value[index : index + 3] == "$((":
+        return index + 3, start, True
+    standin = "github_expr" if in_single else "$github_expr" if in_double else '"$github_expr"'
+    replaced = _expression(value, out, start, index, standin)
+    if replaced is None:
+        return None
+    return replaced[0], replaced[1], False
 
 
 def _heredoc_at(value: str, index: int) -> tuple[tuple[str, bool], int] | None:
@@ -263,15 +318,15 @@ def substitute_expressions(value: str) -> str:
         if active and (index == 0 or value[index - 1] == "\n"):
             index, start = _body_line(value, out, start, index, active)
             continue
+        # `$` is the only ordinary character that can open arithmetic or an
+        # expression: both are taken in one helper so this loop's branch
+        # count stays at the cap, and the helper says whether it opened
+        # arithmetic for the count below.
         if value[index] == "$":
-            if not in_single and value[index : index + 3] == "$((":
-                arith += 1
-                index += 3
-                continue
-            standin = "github_expr" if in_single else "$github_expr" if in_double else '"$github_expr"'
-            replaced = _expression(value, out, start, index, standin)
-            if replaced is not None:
-                index, start = replaced
+            dollar = _dollar(value, out, start, index, (in_single, in_double))
+            if dollar is not None:
+                index, start, opened = dollar
+                arith += opened
                 continue
         char = value[index]
         if char == ")" and arith and not in_single and value[index : index + 2] == "))":

@@ -126,6 +126,19 @@ class WallTime(unittest.TestCase):
             "finish before start is no time",
         )
 
+    def test_a_fractional_second_near_the_half_is_no_time_not_zero(self) -> None:
+        # 0.4s of wall time still happened: half-up rounds it to "0s" only
+        # after the negative check, so a sub-second-short negative delta
+        # must not read as a measured zero beside genuine 0s rows.
+        expect(
+            summarize.seconds_between("2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00.1Z") == "-",
+            "finish 0.4s before start is no time",
+        )
+        expect(
+            summarize.seconds_between("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.4Z") == "0s",
+            "0.4s rounds down to 0s",
+        )
+
 
 class Counts(unittest.TestCase):
     def test_only_a_non_negative_int_is_a_count(self) -> None:
@@ -209,6 +222,29 @@ class Mean(unittest.TestCase):
         )
         expect(result.returncode == 0, result.stderr)
         expect("mean reward over 1 scored: 0.063" in result.stdout, result.stdout)
+
+    def test_spelled_tie_and_wide_values_keep_their_exact_mean(self) -> None:
+        # `1.0005` as a binary float sits a hair below the tie, so a mean
+        # summed in float reads 1.000 where the spelled value rounds half-up
+        # to 1.001; an int past 2**53 rounded the same way silently.
+        spelled = summarize_job(
+            {},
+            ['{"task_name":"a","verifier_result":{"rewards":{"reward":1.0005}}}'],
+        )
+        expect(spelled.returncode == 0, spelled.stderr)
+        expect("mean reward over 1 scored: 1.001" in spelled.stdout, spelled.stdout)
+        wide = summarize_job(
+            {},
+            ['{"task_name":"a","verifier_result":{"rewards":{"reward":9007199254740993}}}'],
+        )
+        expect(wide.returncode == 0, wide.stderr)
+        expect("mean reward over 1 scored: 9007199254740993.000" in wide.stdout, wide.stdout)
+        negative = summarize_job(
+            {},
+            ['{"task_name":"a","verifier_result":{"rewards":{"reward":-1}}}'],
+        )
+        expect(negative.returncode == 0, negative.stderr)
+        expect("mean reward over 1 scored: -1.000" in negative.stdout, negative.stdout)
 
     def test_tiny_negative_mean_is_zero_not_negative_zero(self) -> None:
         result = summarize_job(
