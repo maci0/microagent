@@ -78,7 +78,21 @@ fn parseVersion(release: []const u8) ?Version {
     var n: usize = 0;
     while (it.next()) |c| {
         if (n == out.triple.len or c.len == 0) return null;
-        out.triple[n] = std.fmt.parseInt(u64, c, 10) catch return null;
+        // Digits only, accumulated with an early cap: `parseInt` also reads
+        // `1_0` as 10 and `+1` as 1, so a tag spelled `v1_0.0.0` ordered as
+        // 10.0.0 and could replace a running 9.0.0 build. A version
+        // component is unsigned decimal digits and nothing else, the same
+        // reading `check-macos-floor.py` and the port check above give a
+        // packed byte. Accumulating past `maxInt(u64)` is refused as the
+        // overflow `parseInt` refused it, before the value can wrap.
+        var value: u64 = 0;
+        for (c) |ch| {
+            if (!std.ascii.isDigit(ch)) return null;
+            const digit: u64 = ch - '0';
+            if (value > (std.math.maxInt(u64) - digit) / 10) return null;
+            value = value * 10 + digit;
+        }
+        out.triple[n] = value;
         n += 1;
     }
     return out;
@@ -1481,6 +1495,13 @@ test "update: a build ahead of the latest release is not downgraded" {
     try std.testing.expectEqual(std.math.Order.eq, compareVersions("0.2.0", "nightly"));
     try std.testing.expectEqual(std.math.Order.eq, compareVersions("0.2.0", "v0.1.x"));
     try std.testing.expectEqual(std.math.Order.eq, compareVersions("0.2.0", "v1.2.3.4"));
+    // An underscore or a sign is not a digit: `v1_0.0.0` is not 10.0.0, so
+    // it carries no order against a running 9.0.0 either, and a component
+    // past `u64` is still refused rather than wrapping onto a small one.
+    try std.testing.expectEqual(std.math.Order.eq, compareVersions("9.0.0", "v1_0.0.0"));
+    try std.testing.expectEqual(std.math.Order.eq, compareVersions("0.2.0", "v18446744073709551616.0.0"));
+    try std.testing.expect(parseVersion("v1_0.0.0") == null);
+    try std.testing.expect(parseVersion("v18446744073709551615.0.0") != null);
 }
 
 // The spellings a GitHub tag really carries, plus the ones that are not a

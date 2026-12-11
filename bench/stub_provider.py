@@ -114,9 +114,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:
         length_header = self.headers.get("content-length", "0")
-        try:
-            length = int(length_header)
-        except (ValueError, OverflowError):
+        # Digits only, accumulated under the cap: `int()` also reads `1_0`
+        # as 10, `+5` as 5 and surrounding whitespace away, none of which a
+        # Content-Length may spell (RFC 9110: 1*DIGIT). A strict peer in
+        # front of this stub would refuse or forward a different length
+        # than the body actually framed here, so refusing the spelling
+        # here keeps the two readings from disagreeing about where this
+        # request ends. The accumulation also never reaches `int()`'s
+        # digit limit, however long the header is.
+        length = 0
+        valid_length = len(length_header) > 0
+        for char in length_header:
+            if not "0" <= char <= "9":
+                valid_length = False
+                break
+            length = length * 10 + (ord(char) - ord("0"))
+            if length > MAX_BODY_BYTES:
+                break
+        if not valid_length:
             length = -1
         if length < 0 or length > MAX_BODY_BYTES:
             body = json.dumps({"error": "invalid content-length"}).encode()
@@ -167,11 +182,27 @@ class Handler(BaseHTTPRequestHandler):
         """Silence the per-request access log; stderr stays for errors."""
 
 
+def _decimal_count(text: str) -> int:
+    # Digits only: argparse's `type=int` also reads `1_0` as 10 and `+5` as
+    # 5, so `--frames 1_0` silently served ten frames where the token
+    # spelled one number with an underscore in it. A count on this command
+    # line is unsigned decimal digits and nothing else, the same reading
+    # the Content-Length above and `check-macos-floor.py` give a
+    # machine-read number. A digit string past `int()`'s own digit limit
+    # is refused here as an argument error rather than a traceback there.
+    if not text or any(not "0" <= char <= "9" for char in text):
+        raise argparse.ArgumentTypeError(f"invalid decimal count: {text!r}")
+    try:
+        return int(text)
+    except ValueError as err:  # a digit string past int's own digit limit
+        raise argparse.ArgumentTypeError(f"invalid decimal count: {text!r}") from err
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("port", type=int)
-    parser.add_argument("--frames", type=int, default=DEFAULT_FRAMES)
-    parser.add_argument("--fail-first", type=int, default=0)
+    parser.add_argument("port", type=_decimal_count)
+    parser.add_argument("--frames", type=_decimal_count, default=DEFAULT_FRAMES)
+    parser.add_argument("--fail-first", type=_decimal_count, default=0)
     args = parser.parse_args()
     if args.frames < 0 or args.fail_first < 0:
         parser.error("--frames and --fail-first take a count of 0 or more")
