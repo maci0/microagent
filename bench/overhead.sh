@@ -136,14 +136,15 @@ for agent in $agents; do
 		# nothing in the baseline binary and the VEX mnemonics
 		# throughout the haswell one. `tzcnt`/`lzcnt`/`popcnt` are
 		# spelled the same at both levels, so neither is matched.
-		# objdump absent or another arch leaves the badge check
-		# alone, as harbor's scan does.
+		# objdump or grep absent or another arch leaves the badge check
+		# alone, as harbor's scan does, because no scan was attempted
+		# on such a machine.
 		host_arch=$(uname -m 2>/dev/null || echo x86_64)
 		case "$host_arch" in
 		amd64) host_arch=x86_64 ;;
 		arm64) host_arch=aarch64 ;;
 		esac
-		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
+		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1 && command -v grep >/dev/null 2>&1; then
 			microagent_binary=$(command -v "$agent" 2>/dev/null || echo "$agent")
 			# Streamed through grep rather than written to $work/disasm
 			# first: the disassembly of a shipped binary is tens of
@@ -154,10 +155,11 @@ for agent in $agents; do
 			# as grep's no-match, though: a scan that could not run also
 			# decides nothing about the level, so its exit status is
 			# kept beside the stream (in $work/objdump-rc, a few bytes)
-			# and a failed scan passes its level unproven and says so
-			# (`level-unscanned`, below), while a scan that ran and
-			# found no wider register proves baseline. Absent objdump
-			# keeps the badge-only pass, as harbor's scan does. grep
+			# and a failed scan refuses its row (`level-unscanned`,
+			# below), while a scan that ran and found no wider
+			# register proves baseline. Absent objdump or grep keeps
+			# the badge-only pass, as harbor's scan does: no scan was
+			# attempted. grep
 			# without -q reads the whole stream, so a match early in a
 			# long disassembly cannot SIGPIPE objdump into a spurious
 			# failure beside the match; the recorded status decides
@@ -210,7 +212,18 @@ for agent in $agents; do
 				continue
 			fi
 			if [ "$level_unscanned" -ne 0 ]; then
-				printf '%s: %s binary could not be scanned for its CPU level (the scan decides nothing: objdump or grep failed); its figure below is mode-proven but level-unscanned, not proven baseline\n' "$0" "$microagent_binary" >&2
+				# Attempted but failed: both tools were shown present
+				# above, so the level is unproven on a machine that
+				# could prove it, and printing the timed figure
+				# beside measured rows at exit 0 let a wide build
+				# read as shipped baseline. Refuse the row as the
+				# wide branch does.
+				printf '%s: %s binary could not be scanned for its CPU level (the scan decides nothing: objdump or grep failed); its figure is mode-proven but level-unscanned, not proven baseline, so no figure is printed for it\n' "$0" "$microagent_binary" >&2
+				printf '%-14s %10s %10s %10s %10s\n' "$agent" - - - -
+				failed=1
+				measured=1
+				rm -rf "$work"
+				continue
 			fi
 		fi
 	fi
@@ -402,7 +415,18 @@ print(ms, end="")
 	# and checked, so an invocation that could not be spelled is a named error
 	# rather than a run of the harness's name alone.
 	if ! words=$(harness_argv "$agent"); then
-		printf '%s: %s has no known invocation, skipping it\n' "$0" "$agent" >&2
+		# This harness is on PATH (discovery found it) or was named,
+		# so it is a case of this run, not a harness that is simply
+		# absent: skipping it silently dropped its row and, when
+		# another harness measured, left a discovery run at exit 0
+		# over fewer results than cases. Print its startup and peak
+		# (the `--version` probes above did run) with no wall figure,
+		# and fail the run; `skipped` still refuses a named run with
+		# exit 2 below. A harness not on PATH never reaches here.
+		printf '%s: %s has no known invocation, so its one-shot prompt was not measured\n' "$0" "$agent" >&2
+		printf '%-14s %10s %10s %10s %10s\n' "$agent" "$startup" "$peak" - -
+		failed=1
+		measured=1
 		skipped=1
 		rm -rf "$work"
 		continue

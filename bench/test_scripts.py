@@ -187,13 +187,22 @@ def check_overhead_grep_failed(commands: Path, env: dict[str, str]) -> None:
 
     Exit 2 is past grep's no-match 1: read as no-match it passed a
     baseline-only disassembly with no warning while no register search
-    had run, so the row must say `level-unscanned` here too.
+    had run, so the row must say `level-unscanned` here too. Both tools
+    are on PATH here, so the scan was attempted on a machine that could
+    run it: the row is refused (`-` columns, measured failure) rather
+    than timed beside measured rows at exit 0.
     """
     executable(commands / "objdump", "print(' 123: movdqa %xmm0, %xmm1')\n")
     executable(commands / "grep", "import sys; sys.exit(2)\n")
     try:
         grep_failed = run(ROOT / "bench/overhead.sh", "microagent", env=env)
-        expect("level-unscanned" in grep_failed.stderr and "decides nothing" in grep_failed.stderr, grep_failed)
+        expect(
+            grep_failed.returncode == 1
+            and "level-unscanned" in grep_failed.stderr
+            and "decides nothing" in grep_failed.stderr
+            and "microagent              -" in grep_failed.stdout,
+            grep_failed,
+        )
     finally:
         (commands / "grep").unlink()
         (commands / "objdump").unlink()
@@ -209,6 +218,48 @@ def check_overhead_vex_xmm(commands: Path, env: dict[str, str]) -> None:
     executable(commands / "objdump", "print(' 123: vmovaps %xmm0, %xmm1')\n")
     vex_xmm = run(ROOT / "bench/overhead.sh", "microagent", env=env)
     expect(vex_xmm.returncode == 1 and "YMM/ZMM" in vex_xmm.stderr and "baseline" in vex_xmm.stderr, vex_xmm)
+
+
+def check_overhead_unknown_invocation(directory: Path, commands: Path, env: dict[str, str]) -> None:
+    """An on-PATH harness with no invocation is a failed case, not a vanish.
+
+    `grok` is in overhead.sh's default list but portable.sh spells no
+    invocation for it. Discovery found it on PATH, so dropping its row
+    while another harness measured exited 0 over fewer results than
+    cases. Its row prints with no wall figure and the run fails; a
+    named run keeps the refusal exit 2.
+    """
+    # A harness on PATH with no known invocation (grok is in the
+    # default list) is a case of the run: its row prints with no
+    # wall figure and the run fails, rather than the harness
+    # vanishing from a discovery table that still exits 0 because
+    # another harness measured. A named run keeps exit 2.
+    executable(commands / "grok", "import sys\nprint('pong')\n")
+    executable(commands / "claude", "import sys\nprint('pong')\n")
+    named_unknown = run(ROOT / "bench/overhead.sh", "grok", env=env)
+    expect(
+        named_unknown.returncode == 2
+        and "grok" in named_unknown.stdout
+        and "no known invocation" in named_unknown.stderr,
+        named_unknown,
+    )
+    bare = directory / "bare-bin"
+    bare.mkdir()
+    for tool in ("python3", "dirname", "mktemp", "mkdir", "rm", "awk", "perl", "uname", "sleep"):
+        found = shutil.which(tool)
+        if found is not None:
+            (bare / tool).symlink_to(found)
+        elif tool == "python3":
+            raise AssertionError(f"{tool} is required for the bare-PATH stand-in")
+    bare_env = dict(env, PATH=f"{commands}{os.pathsep}{bare}", BENCH_WORK=str(directory / "bare-work"))
+    discovery = run(ROOT / "bench/overhead.sh", env=bare_env)
+    expect(
+        discovery.returncode == 1
+        and "grok" in discovery.stdout
+        and "claude" in discovery.stdout
+        and "no known invocation" in discovery.stderr,
+        discovery,
+    )
 
 
 def check_overhead_no_answer() -> None:
@@ -228,7 +279,6 @@ def check_overhead_no_answer() -> None:
         env = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}", BENCH_WORK=str(directory / "work"))
         # Names portable.sh's harness_argv knows, or overhead.sh skips the
         # agent as unmeasurable before the pong prompt is ever run.
-        executable(commands / "microagent", "import sys\nsys.exit(0)\n")
         executable(commands / "claude", "import sys\nprint('pong')\n")
         executable(
             commands / "hyperfine",
@@ -293,16 +343,28 @@ def check_overhead_no_answer() -> None:
         # binary) decides nothing about the level: the row must say its
         # level is unproven (`level-unscanned`) rather than passing the
         # level check in silence, and a `%ymm` it printed before failing
-        # must not read as a proven wide level either.
+        # must not read as a proven wide level either. The scan was
+        # attempted (objdump is on PATH), so the run fails with a `-`
+        # row instead of timing the figure as proven baseline.
         executable(commands / "objdump", "import sys; print(' 123: vmovdqa %ymm0, %ymm1'); sys.exit(1)\n")
         unscanned = run(ROOT / "bench/overhead.sh", "microagent", env=env)
-        expect("level-unscanned" in unscanned.stderr and "YMM/ZMM" not in unscanned.stderr, unscanned)
+        expect(
+            unscanned.returncode == 1
+            and "level-unscanned" in unscanned.stderr
+            and "YMM/ZMM" not in unscanned.stderr
+            and "microagent              -" in unscanned.stdout,
+            unscanned,
+        )
         (commands / "objdump").unlink()
         check_overhead_grep_failed(commands, env)
         # Names portable.sh's harness_argv knows, or overhead.sh skips the
         # agent as unmeasurable before the pong prompt is ever run. The
         # stand-in must badge itself ReleaseSmall or the mode guard refuses
-        # it before the pong prompt is ever run.
+        # it before the pong prompt is ever run. Its disassembly scan needs
+        # the clean fake objdump too: the real one cannot read a script
+        # stand-in, and a failed scan now refuses the row before the pong
+        # prompt, which is the level-unscanned case above, not this one.
+        executable(commands / "objdump", "print(' 123: movdqa %xmm0, %xmm1')\n")
         executable(
             commands / "microagent",
             "import sys\n"
@@ -311,6 +373,7 @@ def check_overhead_no_answer() -> None:
         )
         silent = run(ROOT / "bench/overhead.sh", "microagent", env=env)
         expect(silent.returncode == 1 and "no-answer" in silent.stdout and "without answering" in silent.stderr, silent)
+        check_overhead_unknown_invocation(directory, commands, env)
         answered = run(ROOT / "bench/overhead.sh", "claude", env=env)
         expect(answered.returncode == 0 and "no-answer" not in answered.stdout, answered)
         # A substring is not the answer: `spongebob` and a banner that
@@ -426,9 +489,7 @@ def check_overhead_scan_signal() -> None:
         pid_file = directory / "child-pid"
         executable(
             commands / "microagent",
-            "import sys\n"
-            "if '--version' in sys.argv: print('microagent 0.0.0 (ReleaseSmall)')\n"
-            "else: print('pong')\n",
+            "import sys\nif '--version' in sys.argv: print('microagent 0.0.0 (ReleaseSmall)')\nelse: print('pong')\n",
         )
         executable(
             commands / "objdump",
@@ -1032,6 +1093,8 @@ def assert_checks_wired(ran: list[str]) -> None:
                 "check_overhead_grep_failed",
                 "check_gauntlet_elapsed_rounding",
                 "check_overhead_no_answer",
+                "check_overhead_vex_xmm",
+                "check_overhead_unknown_invocation",
                 "check_bench_mode_refused",
                 "check_numeric_edges",
             },

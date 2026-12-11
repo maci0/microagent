@@ -50,7 +50,11 @@ trap 'cleanup; exit 143' TERM
 # literal here: written in double quotes it would expand to this script's own
 # empty positional parameters and the file would trip nothing
 # shellcheck disable=SC2016
-printf '%s\n' '#!/bin/sh' 'set -eu' 'words=$*' 'printf "%s\n" $words' > "$work/live.sh"
+# The SC2086 directive is the live one: it silences the unquoted
+# expansion below, a finding shellcheck still raises over the stripped
+# copy. Without a directive this file proved only that the gate accepts
+# a tree carrying none, so a gate refusing every directive passed.
+printf '%s\n' '#!/bin/sh' 'set -eu' 'words=$*' '# because: planted live directive' '# shellcheck disable=SC2086' 'printf "%s\n" $words' > "$work/live.sh"
 
 # The script under test as the Makefile runs it. The answer is left in a
 # variable rather than returned, so no case calls it in a condition: `set -e` is
