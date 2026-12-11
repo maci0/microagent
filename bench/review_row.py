@@ -35,13 +35,9 @@ def counted(value: str) -> int | None:
     landing as a negative wall time would sit beside real durations in the
     file readers compare. Absent is the reading that does neither.
     """
-    if value in ("null", "-"):
+    if value in ("null", "-") or not value.isascii() or not value.isdigit():
         return None
-    try:
-        parsed = int(value)
-    except ValueError:
-        return None
-    return parsed if parsed >= 0 else None
+    return int(value)
 
 
 def main() -> None:

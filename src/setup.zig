@@ -163,22 +163,24 @@ const Wizard = struct {
         if (sandbox != cfg.sandbox.enabled) try self.set("sandbox", "enabled", if (sandbox) "true" else "false");
 
         var disabled = cfg.disabled_tools;
-        for (std.enums.values(chat.Tool)) |builtin_tool| {
+        const tools = chat.tools();
+        for (tools) |builtin_tool| {
+            const was_disabled = disabled.contains(builtin_tool);
             const label = try self.arena.print("Enable {s} tool?", .{@tagName(builtin_tool)});
             const enabled = enabled: while (true) {
-                const wanted = try self.yes(label, !disabled.contains(builtin_tool));
-                if (!wanted and !disabled.contains(builtin_tool) and disabled.count() + 1 == std.enums.values(chat.Tool).len) {
+                const wanted = try self.yes(label, !was_disabled);
+                if (!wanted and !was_disabled and disabled.count() + 1 == tools.len) {
                     net.writeErr(self.io, "At least one built-in tool must stay enabled.\n");
                     continue;
                 }
                 break :enabled wanted;
             };
-            if (enabled == disabled.contains(builtin_tool)) {
+            if (enabled == was_disabled) {
                 try self.set(try self.arena.print("tools.{s}", .{@tagName(builtin_tool)}), "enabled", if (enabled) "true" else "false");
                 disabled.setPresent(builtin_tool, !enabled);
             }
         }
-        if (disabled.count() == std.enums.values(chat.Tool).len) return error.AllToolsDisabled;
+        if (disabled.count() == tools.len) return error.AllToolsDisabled;
         net.writeErr(self.io, "Remote tools send queries to their configured endpoints when called.\n");
         for (std.enums.values(mcp.Preset)) |preset| {
             const setting = cfg.presets.get(preset);
