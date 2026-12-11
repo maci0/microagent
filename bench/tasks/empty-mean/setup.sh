@@ -4,14 +4,27 @@
 # every harness reads pass and +0/-0 in seconds while having done no work,
 # and a regression in the agent loop is credited as a correct fix.
 set -e
-cat > calc.py <<'PY'
+# Write each file to a temp beside its target, then rename, as parse-bug's
+# setup does: an interrupted or concurrent run must never leave a
+# half-written calc.py or test_calc.py where the next step reads it as the
+# whole file, and a truncated test that still prints ok would pass a
+# broken mean. `set -e` plus the rename makes a failed write refuse
+# rather than judge the tree by a partial file.
+publish() {
+  tmp="$(mktemp .tmp.XXXXXX)"
+  trap 'rm -f "$tmp"' EXIT INT TERM
+  cat >"$tmp"
+  mv -f "$tmp" "$1"
+  trap - EXIT INT TERM
+}
+publish calc.py <<'PY'
 def mean(xs):
     total = 0
     for x in xs:
         total += x
     return total / len(xs)
 PY
-cat > test_calc.py <<'PY'
+publish test_calc.py <<'PY'
 from calc import mean
 
 cases = [([1, 2, 3], 2), ([5], 5), ([1, 2], 1.5), ([2, 4], 3), ([-1, 1], 0), ([1.5, 2.5], 2.0)]

@@ -193,6 +193,14 @@ def check_interrupt(directory: Path, temp: str, leader: Path) -> None:
 
 
 def check() -> None:
+    # A `check_*` added here and never called below would sit defined and
+    # unrun while the suite printed the same pass, so the defined set must
+    # equal the wired set, as bench/test_maxrss.py already holds: adding a
+    # check means wiring it into this function and listing it, and a drift
+    # between the two is a verdict over work never done.
+    wired = {"check_argv", "check_deadline", "check_interrupt"}
+    defined = {name for name, fn in globals().items() if name.startswith("check_") and callable(fn)}
+    expect(defined == wired, f"checks defined but not wired (or wired but gone): defined={sorted(defined)} wired={sorted(wired)}")
     with tempfile.TemporaryDirectory() as temp:
         directory = Path(temp)
         check_argv(directory, temp)

@@ -121,8 +121,13 @@ entry="$(awk '
 		# trailing whitespace removed: requiring the run to be the whole
 		# line read a padded closing line as never closing, so the entry
 		# bullet after it was hidden inside a fence a renderer has closed
-		# and this gate refused a tree carrying an entry.
+		# and this gate refused a tree carrying an entry. A CR goes first,
+		# for the same reason lint-md.sh strips one: a CRLF closing line
+		# kept its CR in `core`, never matched the run, and left the block
+		# open over prose a renderer shows outside it, so the entry bullet
+		# after it was hidden and this gate refused a tree carrying one.
 		core = s
+		sub(/\r$/, "", core)
 		sub(/[ \t]+$/, "", core)
 	}
 	{

@@ -4,11 +4,14 @@ set -e
 # test would pass a broken calc.py. Carry the pristine test here and
 # refuse any other: the verdict must come from the cases setup.sh wrote.
 #
-# Removing the file first makes the write unconditional (as cli-flag's
-# check does): a repair that left test_calc.py read-only refused on the
-# write alone, which is a verdict about the file's mode, not about mean.
-rm -f test_calc.py
-cat > test_calc.py <<'PY'
+# Publish by rename from a temp beside the target, as parse-bug's check
+# does: a repair that left test_calc.py read-only refused on an in-place
+# write alone, which is a verdict about the file's mode, not about mean,
+# and removing the file first then writing in place left an empty or
+# truncated test for an interrupted check to read as the whole file.
+tmp="$(mktemp .tmp.test.XXXXXX)"
+trap 'rm -f "$tmp"' EXIT INT TERM
+cat >"$tmp" <<'PY'
 from calc import mean
 
 cases = [([1, 2, 3], 2), ([5], 5), ([1, 2], 1.5), ([2, 4], 3), ([-1, 1], 0), ([1.5, 2.5], 2.0)]
@@ -33,4 +36,6 @@ else:
     raise SystemExit("mean([]) must raise ValueError")
 print("ok")
 PY
+mv -f "$tmp" test_calc.py
+trap - EXIT INT TERM
 exec python3 test_calc.py
