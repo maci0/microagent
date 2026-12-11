@@ -71,7 +71,7 @@ record_run_row() {
 	# because: a field name or a value carrying a quote would end the program
 	# shellcheck disable=SC2016
 	python3 -c '
-import fcntl, json, os, sys
+import fcntl, json, os, sys, time
 
 path, row_text, *fields = sys.argv[1:]
 row = json.loads(row_text)
@@ -117,8 +117,13 @@ def lock(handle):
     # The caller timer is saved with the handler and put back, not zeroed:
     # zeroing it here silently cancelled a deadline the caller had armed
     # before this wait, so a run that armed its own alarm and then recorded
-    # a row hung past the deadline it had set for itself.
+    # a row hung past the deadline it had set for itself. The time spent
+    # waiting is elapsed from the saved value, not added to it: restoring
+    # the saved value verbatim extended a 0.2s caller deadline to a fresh
+    # 0.2s after a 0.05s lock wait, so the caller deadline drifted later
+    # by every row recorded.
     pending = signal.getitimer(signal.ITIMER_REAL)
+    started = time.monotonic()
     signal.setitimer(signal.ITIMER_REAL, 30)
     try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
@@ -133,7 +138,13 @@ def lock(handle):
         signal.setitimer(signal.ITIMER_REAL, 0)
         signal.signal(signal.SIGALRM, previous)
         if pending[0] > 0:
-            signal.setitimer(signal.ITIMER_REAL, pending[0], pending[1])
+            remaining = pending[0] - (time.monotonic() - started)
+            # A caller deadline that passed during the wait is due now,
+            # not cancelled: arm the smallest positive value so its
+            # handler fires on return rather than never.
+            if remaining <= 0:
+                remaining = 1e-6
+            signal.setitimer(signal.ITIMER_REAL, remaining, pending[1])
 
 
 with open(path, "a+b") as handle:

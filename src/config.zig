@@ -840,7 +840,13 @@ fn modelLimitKey(limits: *ModelLimits, line: []const u8) bool {
         // reader accepts, and the range check below is not a spelling check.
         if (!validDecimalRatio(value)) return false;
         const ratio = std.fmt.parseFloat(f64, value) catch return false;
-        if (!(ratio > 0 and ratio <= 1)) return false;
+        // Normal only: a subnormal ratio (1e-320, 5e-324) passes `> 0`
+        // but the consumer scales it by 10^15 and rounds to zero, so
+        // every window compacted at 0 -- the spelled ratio silently
+        // became no compaction trigger at all. A ratio too small to
+        // name a whole token in any window this reader accepts is
+        // refused here, where the config problem is named, not there.
+        if (!(ratio > 0 and ratio <= 1) or !std.math.isNormal(ratio)) return false;
         limits.compaction_ratio = ratio;
         return true;
     }
@@ -1954,6 +1960,12 @@ test "model limits use quoted model ids and positive integer ceilings" {
         "compaction_ratio = +0.5",
         "compaction_ratio = 0.5e",
         "compaction_ratio = 0.8\ncompaction_ratio = 0.9",
+        // Subnormal ratios pass a bare `> 0` check but scale to zero in
+        // the compaction consumer, so they are refused as values, not
+        // silently read as a zero trigger.
+        "compaction_ratio = 1e-320",
+        "compaction_ratio = 5e-324",
+        "compaction_ratio = 1e-400",
         "unknown = 25",
         "max_tokens = 1\n[model_limits.'a']\nmax_tokens = 2",
     };
