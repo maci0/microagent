@@ -196,6 +196,27 @@ const Wizard = struct {
     }
 };
 
+/// The name beside the config the setup save's lock is taken on, so two
+/// `microagent setup` processes saving the same config cannot both pass the
+/// unchanged-file check and then overwrite each other: the reread before the
+/// save is a compare, not a lock, and the window between that reread and the
+/// rename that publishes the wizard's text is where a second save's bytes
+/// (and the first save's `<path>.bak`, written from the same `original`)
+/// would be lost without a trace. The resolve-to-rename section runs under
+/// an exclusive advisory lock on this file, held until the rename and its
+/// directory flush are done, the way `update.replaceBinary` holds its
+/// install lock. Advisory only: a writer that never takes it can still
+/// rename, but every setup of this tool takes it, which is the race here. A
+/// crashed holder loses the lock with its file descriptor, so a later setup
+/// is never wedged by a stale lock file; the file itself is left in place,
+/// since unlinking a lock file another process may already hold open would
+/// let a third process lock a fresh inode past it. The lock is taken only
+/// for the final reread-and-save, not for the questions: holding it across
+/// an interactive wizard would make a second setup hang on a prompt the
+/// operator may never answer, and the reread under the lock still refuses
+/// a save built on a config the first save already replaced.
+const setup_lock_suffix = ".setup-lock";
+
 pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model: []const u8, max_bytes: usize) !bool {
     const original = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes));
     const cfg = config.parse(arena, original);
@@ -208,6 +229,22 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     try wizard.questions(default_model);
     const result = config.parse(arena, wizard.text);
     if (result.problem != null or result.tool_problem != null or wizard.text.len > max_bytes) return error.InvalidConfig;
+    // The final reread-and-save section, under the lock named at
+    // `setup_lock_suffix`: without it two setups answering the same
+    // questions read the same file, reread the same file, and rename over
+    // each other, the second save silently replacing the first and both
+    // `<path>.bak` copies holding the bytes neither save replaced.
+    // Non-blocking, so a second setup refuses at once instead of waiting
+    // on a lock whose holder is saving for the same seconds it is: the
+    // operator re-runs it against the config the first save left, which is
+    // the answer the reread below gives for a save that already landed.
+    const lock_path = try arena.print("{s}{s}", .{ path, setup_lock_suffix });
+    var setup_lock = std.Io.Dir.cwd().createFile(io, lock_path, .{ .read = true, .truncate = false, .lock_nonblocking = true }) catch |err| switch (err) {
+        error.WouldBlock => return error.ConfigChangedDuringSetup,
+        else => |e| return e,
+    };
+    defer setup_lock.close(io);
+    if (!try setup_lock.tryLock(io, .exclusive)) return error.ConfigChangedDuringSetup;
     const latest = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes));
     if (!std.mem.eql(u8, latest, original)) return error.ConfigChangedDuringSetup;
     var changed = false;
@@ -253,6 +290,25 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
     }
     net.note(io, arena, "Saved config: {s}\n", .{chat.safeTextAll(arena, path)});
     return changed;
+}
+
+test "a second setup is refused the save lock while one is held" {
+    // The lock `run` holds from the final reread through the rename is
+    // what makes that reread a lock rather than a compare: without it two
+    // setups answering the same questions reread the same file and rename
+    // over each other, the second save silently replacing the first. A
+    // non-blocking exclusive attempt is refused while one is held, so the
+    // second setup reports the conflict the reread reports for a save that
+    // already landed instead of waiting on the first one's seconds.
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = tmp.dir;
+    var held = try dir.createFile(io, "config.toml" ++ setup_lock_suffix, .{ .read = true, .truncate = false, .lock = .exclusive });
+    defer held.close(io);
+    var blocked = try dir.createFile(io, "config.toml" ++ setup_lock_suffix, .{ .read = true, .truncate = false, .lock_nonblocking = true });
+    defer blocked.close(io);
+    try std.testing.expect(!try blocked.tryLock(io, .exclusive));
 }
 
 test "a setup rollback copy for a readable config is kept owner-only" {
