@@ -201,5 +201,96 @@ class Mean(unittest.TestCase):
             expect(refused.returncode == 2, refused.stderr)
 
 
+class SampleRefusals(unittest.TestCase):
+    def test_unresulted_trial_directory_is_refused_not_dropped(self) -> None:
+        # A directory with no result is a case that never reached a result:
+        # scoring only the trials that landed reads as the whole sample.
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            job.mkdir()
+            (job / "result.json").write_text('{"stats":{}}', encoding="utf-8")
+            landed = job / "trial0"
+            landed.mkdir()
+            (landed / "result.json").write_text(
+                '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}', encoding="utf-8"
+            )
+            stopped = job / "trial1"
+            stopped.mkdir()
+            # because: this test runs only the repository's own summarizer over a synthetic job directory
+            result = subprocess.run(  # noqa: S603
+                [sys.executable, str(HERE / "summarize.py"), str(job)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            expect(result.returncode == 1, result.stderr)
+            expect("with no result" in result.stderr, result.stderr)
+            expect(result.stdout == "", result.stdout)
+
+    def test_empty_job_and_wrong_expected_count_are_refused(self) -> None:
+        result = summarize_job({}, [])
+        expect(result.returncode == 1, result.stderr)
+        expect("holds no trial result" in result.stderr, result.stderr)
+        expect(result.stdout == "", result.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            job.mkdir()
+            (job / "result.json").write_text('{"stats":{}}', encoding="utf-8")
+            trial = job / "trial0"
+            trial.mkdir()
+            (trial / "result.json").write_text(
+                '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}', encoding="utf-8"
+            )
+            # because: this test runs only the repository's own summarizer over a synthetic job directory
+            short = subprocess.run(  # noqa: S603
+                [sys.executable, str(HERE / "summarize.py"), str(job), "2"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            expect(short.returncode == 1, short.stderr)
+            expect("tasks were asked" in short.stderr, short.stderr)
+            expect(short.stdout == "", short.stdout)
+
+    def test_duplicate_task_is_refused(self) -> None:
+        result = summarize_job(
+            {},
+            [
+                '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}',
+                '{"task_name":"a","verifier_result":{"rewards":{"reward":0}}}',
+            ],
+        )
+        expect(result.returncode == 1, result.stderr)
+        expect("two trials for task a" in result.stderr, result.stderr)
+        expect(result.stdout == "", result.stdout)
+
+    def test_unscored_trial_is_refused_not_dropped_from_mean(self) -> None:
+        for row in (
+            '{"task_name":"a","verifier_result":{"rewards":{"reward":NaN}}}',
+            '{"task_name":"a","verifier_result":{"rewards":{"reward":Infinity}}}',
+            '{"task_name":"a","verifier_result":{"rewards":{"reward":true}}}',
+            '{"task_name":"a","verifier_result":{"rewards":{"reward":"1"}}}',
+            '{"task_name":"a"}',
+        ):
+            result = summarize_job({}, [row, '{"task_name":"b","verifier_result":{"rewards":{"reward":1}}}'])
+            expect(result.returncode == 1, (row, result.stderr, result.stdout))
+            expect("only 1 carry a" in result.stderr, result.stderr)
+            expect(result.stdout == "", result.stdout)
+
+    def test_stats_mismatch_and_malformed_result_refused(self) -> None:
+        result = summarize_job(
+            {"n_completed_trials": 1, "n_errored_trials": 2},
+            ['{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}'],
+        )
+        expect(result.returncode == 1, result.stderr)
+        expect("harbor recorded 2 errored trials" in result.stderr, result.stderr)
+        malformed = summarize_job({}, ["not json"])
+        expect(malformed.returncode == 1, malformed.stderr)
+        expect("could not be read as a result" in malformed.stderr, malformed.stderr)
+        non_object = summarize_job({}, ["[1,2]"])
+        expect(non_object.returncode == 1, non_object.stderr)
+        expect("is not a result object" in non_object.stderr, non_object.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

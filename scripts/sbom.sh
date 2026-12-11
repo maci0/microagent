@@ -237,8 +237,21 @@ if [ "${#epoch_digits}" -gt 19 ] || { [ "${#epoch_digits}" -eq 19 ] && [ "$epoch
 	exit 1
 fi
 
-if created="$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
-	:
+# The BSD form `-r <epoch>` is tried only where this host is not GNU date:
+# GNU `date -r FILE` reads a file's mtime, so on a GNU host whose `-d @`
+# form failed for another reason, a file named by the epoch's digits in the
+# working directory would be read as the timestamp and the inventory would
+# carry that file's minute as its creation time. `date --version` names GNU
+# coreutils (BSD date has no --version and fails it), which is the one
+# spelling that takes `-d @<epoch>`; a host with neither form still falls
+# through to the refusal below, and a BSD host still takes `-r`.
+if date --version >/dev/null 2>&1; then
+	if created="$(date -u -d "@$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
+		:
+	else
+		echo "no date on this host converts a Unix timestamp, so the inventory cannot honor SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" >&2
+		exit 1
+	fi
 elif created="$(date -u -r "$SOURCE_DATE_EPOCH" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null)"; then
 	:
 else
