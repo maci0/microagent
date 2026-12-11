@@ -3383,6 +3383,25 @@ test "an MCP stdio line at the frame ceiling is accepted and one byte over is re
     try std.testing.expectEqual(max_frame_bytes, (try Server.readLine(&stdio, std.testing.io, state.allocator(), .none)).len);
 }
 
+test "an MCP stdio buffer holding two frames returns both byte for byte in order" {
+    // One read can carry the next frame whole after the newline (two
+    // notifications between reads). `readLine` must hand back the first
+    // frame, memmove the rest (the overlapping copy the vectorized
+    // `memmove` performs) to the front, and return the intact second
+    // frame next: a reverse or forward-copy slip, an off-by-one at the
+    // newline, or a dropped tail all change these bytes. The trailing
+    // bytes past the second frame stay pending for a third line.
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    var stdio: Server.Stdio = undefined;
+    stdio.pending = .empty;
+    defer stdio.pending.deinit(pending_allocator);
+    try stdio.pending.appendSlice(pending_allocator, "first frame\nsecond frame\ntail-without-newline");
+    try std.testing.expectEqualStrings("first frame", try Server.readLine(&stdio, std.testing.io, state.allocator(), .none));
+    try std.testing.expectEqualStrings("second frame", try Server.readLine(&stdio, std.testing.io, state.allocator(), .none));
+    try std.testing.expectEqualStrings("tail-without-newline", stdio.pending.items);
+}
+
 test "MCP stdio notifications cannot grow a request beyond its response allowance" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
