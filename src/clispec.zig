@@ -578,6 +578,14 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
 // per-job counter catches both, and the byte compare against the inline
 // reference -- destinations pre-filled with noise -- catches a slot no job
 // wrote or a write past its slot, over odd sizes and fewer rows than bands.
+// Each job holds itself in flight until a second job joins it (bounded),
+// and the high-water mark is asserted: without that, every assertion here
+// also passes if the pool silently fell back to one thread, comparing the
+// one-thread code with itself -- the failure the pretty test above guards
+// by skipping when no two jobs overlapped. Here the batch of 17 must show
+// overlap or the test fails, not skips: `getCpuCount` above already
+// refused a one-CPU host, so reaching the batch with no overlap means the
+// threaded form did not run threaded.
 test "every threaded job runs exactly once, at odd and short batch sizes" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
@@ -589,25 +597,45 @@ test "every threaded job runs exactly once, at odd and short batch sizes" {
     }
     const gpa = std.testing.allocator;
     const Job = struct {
-        fn run(marker: u8, runs_: *std.atomic.Value(u32), out: *[64]u8) void {
+        fn run(io_: std.Io, marker: u8, runs_: *std.atomic.Value(u32), active: *std.atomic.Value(u32), high: *std.atomic.Value(u32), hold: bool, out: *[64]u8) void {
             _ = runs_.fetchAdd(1, .acq_rel);
+            const now = active.fetchAdd(1, .acq_rel) + 1;
+            var seen = high.load(.acquire);
+            while (now > seen) {
+                if (high.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
+                    seen = prev;
+                    continue;
+                }
+                break;
+            }
+            if (hold) {
+                var waited_ns: i64 = 0;
+                while (active.load(.acquire) < 2 and waited_ns < 250 * std.time.ns_per_ms) {
+                    io_.sleep(.{ .nanoseconds = std.time.ns_per_ms }, .awake) catch break;
+                    waited_ns += std.time.ns_per_ms;
+                }
+            }
             for (out, 0..) |*byte, at| byte.* = marker +% @as(u8, @intCast(at % 251));
+            _ = active.fetchSub(1, .acq_rel);
         }
     };
     for ([_]usize{ 1, 2, 5, 17 }) |count| {
         const runs = try gpa.alloc(std.atomic.Value(u32), count);
         defer gpa.free(runs);
         for (runs) |*counter| counter.* = .init(0);
+        var active: std.atomic.Value(u32) = .init(0);
+        var high: std.atomic.Value(u32) = .init(0);
         const threaded_out = try gpa.alloc([64]u8, count);
         defer gpa.free(threaded_out);
         for (threaded_out) |*slot| @memset(slot, 0xaa);
         var group: std.Io.Group = .init;
         defer group.cancel(io);
         for (threaded_out, runs, 0..) |*slot, *counter, index| {
-            try group.concurrent(io, Job.run, .{ @as(u8, @intCast(index + 1)), counter, slot });
+            try group.concurrent(io, Job.run, .{ io, @as(u8, @intCast(index + 1)), counter, &active, &high, count > 1, slot });
         }
         try group.await(io);
         for (runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+        if (count > 1) try std.testing.expect(high.load(.acquire) >= 2);
         const inline_out = try gpa.alloc([64]u8, count);
         defer gpa.free(inline_out);
         for (inline_out) |*slot| @memset(slot, 0xaa);
@@ -615,7 +643,7 @@ test "every threaded job runs exactly once, at odd and short batch sizes" {
         defer gpa.free(inline_runs);
         for (inline_runs) |*counter| counter.* = .init(0);
         for (inline_out, inline_runs, 0..) |*slot, *counter, index| {
-            Job.run(@as(u8, @intCast(index + 1)), counter, slot);
+            Job.run(io, @as(u8, @intCast(index + 1)), counter, &active, &high, false, slot);
         }
         for (inline_runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
         for (threaded_out, inline_out) |*got_slot, *want_slot| try std.testing.expectEqualSlices(u8, want_slot, got_slot);
