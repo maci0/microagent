@@ -43,6 +43,22 @@ work_root=$(mktemp -d "$work_root/run-XXXXXX") || exit 2
 printf '%s: work saved in %s\n' "$0" "$work_root" >&2
 results="$root/bench/results.jsonl"
 timeout_s="${BENCH_TIMEOUT:-600}"
+# BENCH_TIMEOUT goes to limit.py, which refuses anything but a positive
+# integer ceiling: validate here, before any task runs, so a typo (`0`,
+# `1.5`, `abc`) exits 2 unsolved instead of recording every task as an agent
+# failure under a deadline no agent ever ran against. Leading zeros are
+# fine; stripping them makes the zero test exact however it was spelled.
+case "$timeout_s" in
+''|*[!0-9]*)
+	printf '%s\n' "bench/run.sh: BENCH_TIMEOUT must be a positive integer number of seconds, got '$timeout_s'" >&2
+	exit 2
+	;;
+esac
+while [ "${timeout_s#0}" != "$timeout_s" ]; do timeout_s="${timeout_s#0}"; done
+[ -n "$timeout_s" ] || {
+	printf '%s\n' "bench/run.sh: BENCH_TIMEOUT must be a positive number of seconds, got '0'" >&2
+	exit 2
+}
 # Every row of this invocation carries the same `run`, because the file is
 # appended to and a re-run of the same script writes rows beside the ones it
 # wrote before: a second row for one (agent, task) is a re-measurement nobody
@@ -213,8 +229,13 @@ for agent in $agents; do
 		else
 			lines=n/a
 		fi
-		# microagent prints cumulative usage per response; the last line is the run total.
-		tokens=$(awk '{ s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v }' "$work/.out" 2>/dev/null)
+		# microagent prints cumulative usage per response; the last such line
+		# is the run total. It is the only stdout that is not model output, so
+		# a `"total_tokens":N` the model prints after it (a quoted log line, an
+		# echoed tool result) must not outvote it: prefer the last usage line,
+		# and fall back to the last bare match only for a harness whose output
+		# has no usage line at all.
+		tokens=$(awk '{ s = $0; u = ($0 ~ /^\{"type":"usage"/); while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } if (v != "") { if (u) uv = v; av = v } } END { print (uv != "" ? uv : av) }' "$work/.out" 2>/dev/null)
 		[ -z "$tokens" ] && tokens=-
 		# The JSONL column is a number or null, and `-` is this script's spelling
 		# of a harness that reported none. Deciding it here rather than inside a
