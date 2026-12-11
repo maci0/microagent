@@ -21,7 +21,10 @@ from __future__ import annotations
 import struct
 import sys
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 PT_GNU_STACK = 0x6474E551
 PT_GNU_RELRO = 0x6474E552
@@ -61,7 +64,7 @@ def program_header_count(handle: BinaryIO, data: bytes, phnum: int) -> int:
     return count
 
 
-def program_headers(path: Path) -> list[tuple[int, int]]:
+def program_headers(path: Path) -> Iterator[tuple[int, int]]:
     # Only the 64-byte ELF header and the program-header table are read: a
     # published asset is tens of megabytes, and pulling the whole file in to
     # check two small tables at its front costs that much I/O and memory per
@@ -93,7 +96,19 @@ def program_headers(path: Path) -> list[tuple[int, int]]:
             if handle.seek(0, 2) < phoff + phentsize * phnum:
                 raise RefusedError("is truncated inside its program headers")
             handle.seek(phoff)
-            table = handle.read(phentsize * phnum)
+            # One entry at a time rather than the table whole: the count
+            # is the header's own word (past 0xFFFF of them spelled by
+            # PN_XNUM's sh_info), so reading the claimed extent in one
+            # call sizes the allocation from untrusted arithmetic -- a
+            # sparse file spells a table past four billion bytes that
+            # the size check above admits and the read then tries to
+            # hold. A short entry is the truncation the size check
+            # already refused, spelled by the read instead.
+            for _index in range(phnum):
+                entry = handle.read(phentsize)
+                if len(entry) < phentsize:
+                    raise RefusedError("is truncated inside its program headers")
+                yield struct.unpack_from("<II", entry, 0)
     except (OSError, ValueError) as err:
         # ValueError beside OSError: a header can spell an e_shoff past
         # what a Python file offset holds, and seek() then raises it
@@ -101,18 +116,23 @@ def program_headers(path: Path) -> list[tuple[int, int]]:
         # reached the caller as a traceback naming no file, exit 1 by
         # accident rather than as the refusal this reader exists to give.
         raise RefusedError(f"cannot be read: {err}") from err
-    if len(table) < phentsize * phnum:
-        raise RefusedError("is truncated inside its program headers")
-    return [struct.unpack_from("<II", table, index * phentsize) for index in range(phnum)]
 
 
 def check(path: Path) -> None:
-    headers = program_headers(path)
-    types = {p_type for p_type, _flags in headers}
-    stack_flags = {flags for p_type, flags in headers if p_type == PT_GNU_STACK}
-    if PT_DYNAMIC in types:
-        raise RefusedError("is dynamically linked, so GNU_RELRO alone is not full RELRO without DT_BIND_NOW")
-    if PT_GNU_RELRO not in types:
+    # Streamed rather than materialized: a sparse header can claim a
+    # table of billions of entries, and holding one tuple per claimed
+    # entry sizes memory from that claim. PT_DYNAMIC refuses on sight,
+    # as the collected check below refused it first either way.
+    has_relro = False
+    stack_flags: set[int] = set()
+    for p_type, flags in program_headers(path):
+        if p_type == PT_DYNAMIC:
+            raise RefusedError("is dynamically linked, so GNU_RELRO alone is not full RELRO without DT_BIND_NOW")
+        if p_type == PT_GNU_RELRO:
+            has_relro = True
+        elif p_type == PT_GNU_STACK:
+            stack_flags.add(flags)
+    if not has_relro:
         raise RefusedError("has no GNU_RELRO segment, so its GOT is not read-only after relocation")
     if not stack_flags:
         raise RefusedError("has no GNU_STACK segment, so its stack executability is the loader default")

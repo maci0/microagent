@@ -59,6 +59,16 @@ while [ "${timeout_s#0}" != "$timeout_s" ]; do timeout_s="${timeout_s#0}"; done
 	printf '%s\n' "bench/run.sh: BENCH_TIMEOUT must be a positive number of seconds, got '0'" >&2
 	exit 2
 }
+# Past the largest count limit.py can be handed the same spelling is
+# refused per task instead, and every task would be recorded as an agent
+# failure under a deadline no agent ran against -- the outcome the check
+# above exists to keep out of the rows. The bound is compared on the
+# spelling, leading zeros aside, as scripts/sbom.sh compares its epoch.
+# shellcheck disable=SC2071,SC3012
+if [ "${#timeout_s}" -gt 19 ] || { [ "${#timeout_s}" -eq 19 ] && [ "$timeout_s" '>' "9223372036854775807" ]; }; then
+	printf '%s\n' "bench/run.sh: BENCH_TIMEOUT must be a positive integer number of seconds, got '$timeout_s'" >&2
+	exit 2
+fi
 # Every row of this invocation carries the same `run`, because the file is
 # appended to and a re-run of the same script writes rows beside the ones it
 # wrote before: a second row for one (agent, task) is a re-measurement nobody
@@ -235,7 +245,7 @@ for agent in $agents; do
 		# echoed tool result) must not outvote it: prefer the last usage line,
 		# and fall back to the last bare match only for a harness whose output
 		# has no usage line at all.
-		tokens=$(awk '{ s = $0; u = ($0 ~ /^\{"type":"usage"/); while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } if (v != "") { if (u) uv = v; av = v } } END { print (uv != "" ? uv : av) }' "$work/.out" 2>/dev/null)
+		tokens=$(awk '{ v = ""; s = $0; u = ($0 ~ /^\{"type":"usage"/); while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } if (v != "") { if (u) uv = v; av = v } } END { print (uv != "" ? uv : av) }' "$work/.out" 2>/dev/null)
 		[ -z "$tokens" ] && tokens=-
 		# The JSONL column is a number or null, and `-` is this script's spelling
 		# of a harness that reported none. Deciding it here rather than inside a

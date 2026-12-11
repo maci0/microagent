@@ -310,7 +310,7 @@ pub fn compactMessagesAt(
     // the buffer is sized before the first byte rather than walking the doubling
     // ladder to reach a size the pass above already computed. The extra byte is
     // the closing bracket the parse was given and the rewrite does not keep.
-    var jb = chat_mod.JsonBuf.initCapacity(gpa, @max(size + 1, 1));
+    var jb = chat_mod.JsonBuf.initCapacity(gpa, @max(size +| 1, 1));
     defer jb.deinit();
     try std.json.Stringify.value(parsed.value, .{}, jb.writer());
     const written = jb.items();
