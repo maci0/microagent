@@ -203,6 +203,13 @@ pub fn build(b: *std.Build) void {
     pin_test_env(run_safe_copy);
 
     // These tests read tracked files directly from the build root.
+    // Every Run step above gets them, not only the two main binaries: the copy
+    // runs are test binaries over `src/copy.zig` beside whatever else the main
+    // suite reads, and clispec runs the built binary, whose bytes already carry
+    // its sources. A run step with no file inputs is hashed on its artifact
+    // alone, so Zig may reuse its recorded pass after an input its tests read
+    // has changed, and the gate reports a suite that did not execute on the
+    // tree in front of it.
     const fixed_inputs = [_][]const u8{
         "src/acp.zig",
         "src/chat.zig",
@@ -228,6 +235,9 @@ pub fn build(b: *std.Build) void {
     for (fixed_inputs) |path| {
         run_tests.addFileInput(b.path(path));
         run_safety.addFileInput(b.path(path));
+        run_copy_tests.addFileInput(b.path(path));
+        run_safe_copy.addFileInput(b.path(path));
+        run_clispec.addFileInput(b.path(path));
     }
 
     // The import-graph test iterates src/ itself, so the set of files there
@@ -265,6 +275,9 @@ pub fn build(b: *std.Build) void {
             if (listed) continue;
             run_tests.addFileInput(b.path(path));
             run_safety.addFileInput(b.path(path));
+            run_copy_tests.addFileInput(b.path(path));
+            run_safe_copy.addFileInput(b.path(path));
+            run_clispec.addFileInput(b.path(path));
         }
     }
 

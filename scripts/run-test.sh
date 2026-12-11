@@ -31,7 +31,7 @@ for tool in rg ast-grep; do
 done
 
 tmp="$(mktemp)"
-trap 'rm -f "$tmp" "$tmp.reasons" "$tmp.count"; rm -f "$tmp.cached"' EXIT
+trap 'rm -f "$tmp" "$tmp.reasons" "$tmp.count"; rm -f "$tmp.cached"; rm -f "$tmp.timed"' EXIT
 
 status=0
 if "$@" > "$tmp" 2>&1; then status=0; else status=$?; fi
@@ -61,9 +61,38 @@ fi
 # A cached run prints no per-test line at all, skips included, so the count
 # above over a cached run covers the log this run holds, which is empty of
 # skips. The summary says which happened, so a warm cache's silence is not
-# mistaken for a counted zero.
-if grep -q 'run test cached' "$tmp"; then
-  echo "tests: run test cached, so no per-test output was produced this run; this run says nothing about skips after the last uncached execution"
+# mistaken for a counted zero. The count is of `run test cached` lines, one
+# per test binary this invocation ran: the suite has several, and a binary
+# whose inputs all hit is cached while its neighbour re-ran and printed its
+# skips, so naming "cached" without how many hid which half was reused.
+grep -c 'run test cached' "$tmp" > "$tmp.cached" || true
+cached=0
+IFS= read -r cached < "$tmp.cached" || cached=0
+case "$cached" in
+'' | *[!0-9]*) cached=0 ;;
+esac
+if [ "$cached" -gt 0 ]; then
+  echo "tests: $cached run(s) cached, so no per-test output was produced for those; this run says nothing about skips after the last uncached execution of a cached binary"
+fi
+# The test step keeps its own records the same way `make check` does: each
+# binary's line carries its wall time, the field after the step's totals, so
+# a cache hit (no time at all) and a re-run that grew are read off the same
+# line. Naming the cached count above is what keeps a missing time from
+# reading as a zero-second step that was compared against nothing.
+if grep -q 'steps succeeded' "$tmp"; then
+  # No pipeline here runs under pipefail, so the grep's status is read by
+  # holding its lines first and walking the file: a grep that found nothing
+  # is an empty file to walk, and one that failed is the same empty array, so
+  # neither prints a timed line this run never had.
+  timed="$tmp.timed"
+  grep -E '^[+|].*run test( |$)' "$tmp" > "$timed" || true
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+    *' run test cached'*) continue ;;
+    esac
+    printf 'tests: %s\n' "$line"
+  done < "$timed"
+  rm -f "$timed"
 fi
 
 exit "$status"

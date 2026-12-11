@@ -85,6 +85,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- The copy and clispec test binaries now take the same tracked file
+  inputs as the main suites (`build.zig` names them on every Run step), so
+  Zig no longer reuses their recorded pass after a file their tests read
+  changes; `scripts/run-test.sh` now counts how many binaries were cached
+  and repeats each re-ran binary's timed summary line, so a warm cache's
+  silence is never read as a counted zero or a zero-second step.
 - Test runs now count their skips out loud (`scripts/run-test.sh` repeats
   each `skipped:` reason and prints the total on every `make test`,
   `make test-sanitize` and `watch` run), and `make check` refuses a run

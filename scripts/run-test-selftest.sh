@@ -9,7 +9,10 @@
 # passing path and drops one of the loud paths: the summary line, the
 # per-reason repeat, the cached line, or the exit status. Each case below
 # pins one of them, over the same three facts the real run gives: output
-# lines, a status, and whether PATH held the delegated tools.
+# lines, a status, and whether PATH held the delegated tools. Case 3 and
+# case 5 also pin the timed-line repeat: a summary's per-binary seconds are
+# the only record of where this gate's minutes went, and dropping them left
+# a cached neighbour's silence standing for the whole suite's time.
 set -eu
 
 # because: CDPATH= is a per-command environment prefix, not an assignment
@@ -45,12 +48,29 @@ case "$out" in
 *) fail "the skip reason was not repeated beside the count: $out" ;;
 esac
 
-# 3. a cached run names itself, so its empty skip count is not read as a
-# counted zero.
-out="$(sh "$gate" sh -c 'printf "run test cached\n"')"
+# 3. a cached run names itself and how many of this invocation's binaries
+# were cached, so its empty skip count is not read as a counted zero and a
+# binary that re-ran beside a cached neighbour is not taken for the whole
+# suite. The two lines a real cached summary prints are both counted: one
+# binary cached, one re-ran with its time.
+out="$(sh "$gate" sh -c 'printf "Build Summary: 7/7 steps succeeded\n+- run test cached\n+- run test 3 pass (3 total) 5ms MaxRSS:5M\n"')"
 case "$out" in
-*'tests: run test cached'*) ;;
-*) fail "a cached run did not name itself cached: $out" ;;
+*'tests: 1 run(s) cached'*) ;;
+*) fail "a cached run did not name its cached count: $out" ;;
+esac
+case "$out" in
+*'tests: +- run test 3 pass (3 total) 5ms MaxRSS:5M'*) ;;
+*) fail "a summary with a cached binary did not repeat the re-ran binary's timed line: $out" ;;
+esac
+# Both binaries cached: the count is two, and no timed line follows it, so a
+# fully cached run cannot be read as a suite that ran in zero steps.
+out="$(sh "$gate" sh -c 'printf "Build Summary: 7/7 steps succeeded\n+- run test cached\n+- run test cached\n"')"
+case "$out" in
+*'tests: 2 run(s) cached'*) ;;
+*) fail "a fully cached run did not count both binaries: $out" ;;
+esac
+case "$out" in
+*'tests: +- run test'*) fail "a fully cached run repeated a timed line it never had: $out" ;;
 esac
 
 # 4. with rg and ast-grep absent from PATH the summary names them, so the
@@ -75,11 +95,27 @@ case "$out" in
 *) fail "the summary did not name ast-grep beside rg as absent: $out" ;;
 esac
 
-# 5. no command is a usage error, not a silent pass.
+# 5. a summary whose every binary re-ran repeats each timed line and prints
+# no cached count, so a zero cached line is not a count the wrapper failed
+# to print.
+out="$(sh "$gate" sh -c 'printf "Build Summary: 7/7 steps succeeded\n+- run test 3 pass (3 total) 5ms MaxRSS:5M\n+- run test success 4ms MaxRSS:4M\n"')"
+case "$out" in
+*'run(s) cached'*) fail "a run with no cached binary printed a cached count: $out" ;;
+esac
+case "$out" in
+*'tests: +- run test 3 pass (3 total) 5ms MaxRSS:5M'*) ;;
+*) fail "a summary with no cached binary did not repeat the first timed line: $out" ;;
+esac
+case "$out" in
+*'tests: +- run test success 4ms MaxRSS:4M'*) ;;
+*) fail "a summary with no cached binary did not repeat the second timed line: $out" ;;
+esac
+
+# 6. no command is a usage error, not a silent pass.
 set +e
 out="$(sh "$gate" 2>&1)"
 status=$?
 set -e
 test "$status" -eq 2 || fail "a run with no command exited $status, not 2: $out"
 
-echo "run-test-selftest: 5 cases passed"
+echo "run-test-selftest: 6 cases passed"
