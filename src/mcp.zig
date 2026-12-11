@@ -3369,8 +3369,14 @@ test "a lazy MCP handshake shares the tool call deadline and a dead server is no
     slow.items[0].lazy = true;
     const slow_answer = try Servers.call(io, arena, .{ .server = &slow.items[0], .tool = &tool }, "{}", net.durationMs(100));
     try std.testing.expect(std.mem.indexOf(u8, slow_answer, "Timeout") != null);
-    // initialize and tools/list may be attempted; tools/call must not start.
-    try std.testing.expect(slow.items[0].next_id <= 3);
+    try std.testing.expect(std.mem.startsWith(u8, slow_answer, "error: MCP server slow did not answer"));
+    try std.testing.expect(slow.items[0].dead);
+    // Exactly the handshake's two requests are issued (ids 1 and 2, so
+    // next_id is 3): `initialize` is answered after the 75ms delay, then
+    // `tools/list` takes the remaining deadline. A `tools/call` would be
+    // id 3 (next_id 4); never attempting the handshake leaves next_id at 1.
+    // `<= 3` passed both of those wrong values.
+    try std.testing.expectEqual(@as(u64, 3), slow.items[0].next_id);
 }
 
 test "request ids are not reused at the u64 ceiling, and float ids never match" {

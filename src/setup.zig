@@ -222,6 +222,37 @@ const Wizard = struct {
 /// a save built on a config the first save already replaced.
 const setup_lock_suffix = ".setup-lock";
 
+/// Keep one owner-only copy of the config a save replaces, beside it as
+/// `<path>.bak`. Best-effort: a copy that cannot be kept costs the way back,
+/// never the save, so failure is named on stderr and reported as `false`
+/// rather than propagated. `writeFileAtomic` carries an existing
+/// destination's mode over, so a loose pre-existing `.bak` is tightened
+/// before the write and a fresh one after it, the way the config itself is
+/// tightened in `run`.
+fn keepRollbackCopy(io: std.Io, arena: std.mem.Allocator, path: []const u8, original: []const u8) !bool {
+    const bak = try arena.print("{s}.bak", .{path});
+    var kept = true;
+    std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| switch (err) {
+        error.FileNotFound => {},
+        else => {
+            net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+            kept = false;
+        },
+    };
+    if (kept) net.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
+        net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+        kept = false;
+    };
+    // A first `bak` did not exist to tighten: the atomic writer created it
+    // with the default mode, so tighten it now too.
+    if (kept) std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| {
+        net.note(io, arena, "microagent: the previous config beside {s} could not be kept private ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
+        kept = false;
+    };
+    if (kept) net.note(io, arena, "Previous config kept beside it: {s}\n", .{chat.safeTextAll(arena, bak)});
+    return kept;
+}
+
 pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model: []const u8, max_bytes: usize) !bool {
     const original = try std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_bytes));
     const cfg = config.parse(arena, original);
@@ -264,32 +295,7 @@ pub fn run(io: std.Io, arena: std.mem.Allocator, path: []const u8, default_model
         // the operator knows where the way back is. Best-effort only: a copy
         // that cannot be kept costs the way back, never the save, so it is
         // named on stderr and the save goes on.
-        const bak = try arena.print("{s}.bak", .{path});
-        // `writeFileAtomic` carries the destination's mode over, so a `bak` left by
-        // an older save, a hand copy, or a umask-default create carries its old,
-        // looser mode (0644 observed) onto bytes holding the previous api_key.
-        // Tighten before the write, as the config itself is tightened above, and
-        // fail the copy (not the save) when the tighten fails: a readable rollback
-        // is not kept as a way back.
-        var kept = true;
-        std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => {
-                net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
-                kept = false;
-            },
-        };
-        if (kept) net.writeFileAtomic(io, std.Io.Dir.cwd(), bak, original) catch |err| {
-            net.note(io, arena, "microagent: the previous config could not be kept beside {s} ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
-            kept = false;
-        };
-        // A first `bak` did not exist to tighten: the atomic writer created it
-        // with the default mode, so tighten it now too.
-        if (kept) std.Io.Dir.cwd().setFilePermissions(io, bak, .fromMode(0o600), .{}) catch |err| {
-            net.note(io, arena, "microagent: the previous config beside {s} could not be kept private ({s}); no rollback copy\n", .{ chat.safeTextAll(arena, path), @errorName(err) });
-            kept = false;
-        };
-        if (kept) net.note(io, arena, "Previous config kept beside it: {s}\n", .{chat.safeTextAll(arena, bak)});
+        _ = try keepRollbackCopy(io, arena, path, original);
         try net.writeFileAtomic(io, std.Io.Dir.cwd(), path, wizard.text);
         changed = true;
     }
@@ -320,26 +326,36 @@ test "a setup rollback copy for a readable config is kept owner-only" {
     // A config a wizard save replaces may hold an api_key. The rollback copy
     // is written through the atomic writer, which carries an existing
     // destination's mode over -- so a loose pre-existing .bak would publish
-    // the previous key at 0644, and a fresh .bak takes the default mode. The
-    // run tightens both cases; this holds the observable half of that promise
-    // through `run` itself, which needs stdin answers, so it drives the two
-    // operations the fix is made of against the same writer the run uses.
+    // the previous key at 0644, and a fresh .bak takes the default mode.
+    // `run` tightens both cases through `keepRollbackCopy`; driving that
+    // helper (rather than re-enacting its chmod calls here) is what keeps
+    // this test honest: deleting either tighten from the helper fails it.
     if (@import("builtin").os.tag == .windows) {
         std.debug.print("\nskipped: Windows, where the owner-only mode this test holds has no meaning\n", .{});
         return error.SkipZigTest;
     }
     const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = tmp.dir;
+    // `keepRollbackCopy` works relative to the cwd, as `run` does; run this
+    // test from inside its directory and restore the cwd on the way out.
+    const saved_cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
+    const tmp_rel = try std.fs.path.join(arena, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    const tmp_path = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, arena);
+    defer std.process.setCurrentPath(io, saved_cwd) catch {};
+    try std.process.setCurrentPath(io, tmp_path);
     // Existing loose destination: the writer alone would keep 0644.
     try dir.writeFile(io, .{ .sub_path = "config.toml.bak", .data = "stale" });
     try dir.setFilePermissions(io, "config.toml.bak", .fromMode(0o644), .{});
-    try dir.setFilePermissions(io, "config.toml.bak", .fromMode(0o600), .{});
-    try net.writeFileAtomic(io, dir, "config.toml.bak", "api_key = \"sk-old\"\n");
+    try std.testing.expect(try keepRollbackCopy(io, arena, "config.toml", "api_key = \"sk-old\"\n"));
     try std.testing.expectEqual(@as(u16, 0o600), (try dir.statFile(io, "config.toml.bak", .{})).permissions.toMode() & 0o777);
-    // Fresh destination: tighten after the write, as `run` does.
-    try net.writeFileAtomic(io, dir, "fresh.toml.bak", "api_key = \"sk-old\"\n");
-    try dir.setFilePermissions(io, "fresh.toml.bak", .fromMode(0o600), .{});
+    try std.testing.expectEqualStrings("api_key = \"sk-old\"\n", try dir.readFileAlloc(io, "config.toml.bak", arena, .limited(1024)));
+    // Fresh destination: no pre-existing .bak to tighten before the write.
+    try std.testing.expect(try keepRollbackCopy(io, arena, "fresh.toml", "api_key = \"sk-old\"\n"));
     try std.testing.expectEqual(@as(u16, 0o600), (try dir.statFile(io, "fresh.toml.bak", .{})).permissions.toMode() & 0o777);
+    try std.testing.expectEqualStrings("api_key = \"sk-old\"\n", try dir.readFileAlloc(io, "fresh.toml.bak", arena, .limited(1024)));
 }

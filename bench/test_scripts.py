@@ -1472,15 +1472,20 @@ def check_parallel(fixture: Path, env: dict[str, str]) -> None:
                         stderr=subprocess.PIPE,
                     )
                 )
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + 15
                 while (
                     not calls.exists() or len(calls.read_text().splitlines()) < count
                 ) and time.monotonic() < deadline:
+                    if processes[-1].poll() is not None:
+                        break
                     time.sleep(0.01)
-                expect(
-                    calls.exists() and len(calls.read_text().splitlines()) == count,
-                    "a parallel benchmark did not start",
-                )
+                if not (calls.exists() and len(calls.read_text().splitlines()) == count):
+                    # Name the child's own exit and stderr: a bare "did not
+                    # start" hides whether the script died on PATH, on the
+                    # fixture interpreter, or merely lost a 5s race on a
+                    # loaded machine (observed under parallel CI).
+                    _, errors = processes[-1].communicate(timeout=15)
+                    expect(False, f"{name} exited {processes[-1].returncode} before starting: {errors}")
             directories = calls.read_text().splitlines()
             release.touch()
             for process in processes:
