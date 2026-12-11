@@ -338,14 +338,46 @@ print(f"{sec}.{tenth}", end="")
 		# straight into awk would read a failed git add/diff as a clean tree
 		# with no lines instead of `n/a`.
 		if (cd "$work" && git --git-dir=.git --work-tree=. add -A && git --git-dir=.git --work-tree=. diff --cached --numstat) >"$work/.numstat" 2>/dev/null; then
-			# The conversion's own status decides, not its output: an awk
-			# that failed printed nothing, and the empty `lines` that
+			# The conversion's own status decides, not its output: a
+			# conversion that failed printed nothing, and the empty `lines` that
 			# followed read in the row beside real counts as a measured
 			# empty diff -- the same false zero the untracked file above
 			# caused, reached through a tool that never ran. `n/a` is the
 			# spelling this column already gives a diff it could not take.
-			if ! lines=$(awk '$1 == "-" { b += 1; seen = 1; next } $0 != "" { a += $1; d += $2; seen = 1 }
-			    END { if (!seen) printf "+0/-0"; else { printf "+%d/-%d", a, d; if (b > 0) printf " (%d binary)", b } }' "$work/.numstat"); then
+			# Summed in python3's integers, not awk's doubles, for the
+			# reason the wall subtraction above gives: an awk number is a
+			# double, so two files of 9007199254740993 added lines each
+			# summed to 18014398509481984, two short -- and a field that
+			# is neither digits nor the binary `-` refuses here, where
+			# awk read it as zero beside real counts.
+			if ! lines=$(python3 -c '
+import sys
+a = d = b = 0
+seen = False
+sys.set_int_max_str_digits(1000000)
+with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if line in ("", "\n"):
+            continue
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 2:
+            raise SystemExit(1)
+        if parts[0] == "-":
+            if parts[1] != "-":
+                raise SystemExit(1)
+            b += 1
+            seen = True
+            continue
+        if not (parts[0].isascii() and parts[0].isdigit() and parts[1].isascii() and parts[1].isdigit()):
+            raise SystemExit(1)
+        a += int(parts[0])
+        d += int(parts[1])
+        seen = True
+if not seen:
+    print("+0/-0", end="")
+else:
+    print(f"+{a}/-{d}" + (f" ({b} binary)" if b > 0 else ""), end="")
+' "$work/.numstat"); then
 				lines=n/a
 			fi
 			[ -n "$lines" ] || lines=n/a

@@ -649,7 +649,12 @@ pub const Server = struct {
             // Round a positive remainder up: truncating 999_999ns to 0ms
             // would read a live deadline as expired and refuse to send at
             // all. One extra millisecond at most is the race's own clock.
-            const left_ms: u64 = if (left_ns < 0) 0 else blk: {
+            // The sign is tested on the nanoseconds, not on the quotient:
+            // a deadline under a millisecond in the past truncates to a
+            // zero quotient with a negative remainder, and rounding that
+            // up read a spent deadline as one millisecond of life left,
+            // sending a call the caller had already timed out.
+            const left_ms: u64 = if (left.raw.nanoseconds <= 0) 0 else blk: {
                 const ms = std.math.cast(u64, left_ns) orelse std.math.maxInt(u64);
                 const has_sub_ms = @rem(left.raw.nanoseconds, std.time.ns_per_ms) != 0;
                 break :blk if (has_sub_ms) ms +| 1 else ms;
@@ -5552,6 +5557,21 @@ test "a remote call under a far-future deadline is sent, not read as expired" {
         .raw = .{ .nanoseconds = Io.Timestamp.now(io, .awake).nanoseconds - std.time.ns_per_s },
         .clock = .awake,
     } });
+    try std.testing.expect(!resolved.server.dead);
+
+    // A deadline under a millisecond in the past is spent too: its
+    // truncated millisecond quotient is zero, and rounding the
+    // (negative) remainder up read it as a millisecond of life left and
+    // sent the call. `post` decides this itself, before anything is
+    // sent, so the fake's seen list names whether a frame was written:
+    // unchanged here, grown by the call above it. The sub-millisecond
+    // past deadline must likewise leave it unchanged and the server alive.
+    const seen_before = fake.seen.items.len;
+    _ = try Servers.call(io, arena, resolved, "{}", .{ .deadline = .{
+        .raw = .{ .nanoseconds = Io.Timestamp.now(io, .awake).nanoseconds - 1 },
+        .clock = .awake,
+    } });
+    try std.testing.expectEqual(seen_before, fake.seen.items.len);
     try std.testing.expect(!resolved.server.dead);
 }
 
