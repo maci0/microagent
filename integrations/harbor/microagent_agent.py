@@ -166,7 +166,17 @@ def checked_int(name: str, raw: str) -> int:
     would be refused inside the container after an upload."""
     if not raw or not raw.isascii() or not raw.isdigit():
         raise RuntimeError(f"{name} must be a whole number, got {raw!r}")
-    value = int(raw)
+    # Length before `int()`: a value with more digits than Python's conversion
+    # limit (4300 by default) makes `int()` raise ValueError with no variable
+    # named, and every knob but the agent timeout is capped far below it at
+    # 20 digits. The timeout has no cap of its own, so it keeps its 20-digit
+    # bound: no harbor timeout names more seconds than that, and past it the
+    # refusal is this one's rather than a traceback's. Leading zeros are
+    # stripped first, so `000...01` still reads as the one it spells.
+    digits = raw.lstrip("0") or "0"
+    if len(digits) > 20:
+        raise RuntimeError(f"{name} must be a whole number, got {raw!r}")
+    value = int(digits)
     if value < 1:
         raise RuntimeError(f"{name} must be at least 1, got {raw!r}")
     # All published binaries have 64-bit turns/budget/spend counts; the
@@ -636,5 +646,13 @@ def last_usage(stdout: str) -> dict[str, int]:
             # call sites guessing.
             if not isinstance(usage, dict):
                 return {}
-            return {key: value for key, value in usage.items() if isinstance(value, int)}
+            # A count is a non-negative integer: `bool` is an `int` to
+            # `isinstance`, so `true` read as one token, and a negative value
+            # read as a count below nothing. Both are dropped, as a float
+            # already was, rather than handed to harbor as token totals.
+            return {
+                key: value
+                for key, value in usage.items()
+                if isinstance(value, int) and not isinstance(value, bool) and value >= 0
+            }
     return {}

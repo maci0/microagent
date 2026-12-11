@@ -14,6 +14,7 @@ Reads only files harbor already wrote; no network, no Docker.
 from __future__ import annotations
 
 import json
+import math
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -44,7 +45,13 @@ def seconds_between(started: str | None, finished: str | None) -> str:
         b = instant(finished)
     except ValueError:
         return "-"
-    return f"{(b - a).total_seconds():.0f}s"
+    # A finish before its start (clock skew between the two writers, or a
+    # corrupted record) is no wall time at all, never a negative one: `-3600s`
+    # read as a duration drags any total it is summed into below zero.
+    seconds = (b - a).total_seconds()
+    if seconds < 0:
+        return "-"
+    return f"{seconds:.0f}s"
 
 
 def main() -> int:
@@ -54,10 +61,19 @@ def main() -> int:
     job = Path(sys.argv[1])
     expected = None
     if len(sys.argv) == 3:
-        if not sys.argv[2].isdecimal() or int(sys.argv[2]) < 1:
+        # ASCII digits only, as `checked_int` in the adapter spells it, and
+        # length-bounded before `int()`: `isdecimal()` also takes non-ASCII
+        # digits, and `int()` on a string past Python's digit limit raises
+        # ValueError instead of refusing the argument with exit 2.
+        asked = sys.argv[2]
+        expected = (
+            int(asked)
+            if asked.isascii() and asked.isdigit() and len(asked) <= 18 and int(asked) >= 1
+            else None
+        )
+        if expected is None:
             print("summarize.py: the expected trial count must be a positive decimal integer", file=sys.stderr)
             return 2
-        expected = int(sys.argv[2])
     # UTF-8 named rather than left to the locale: harbor writes the same files
     # on every host, and one that summarizes them under LANG=C or a legacy code
     # page has to read the same bytes the machine that ran them did.
@@ -98,7 +114,12 @@ def main() -> int:
         tokens = f"{agent.get('n_input_tokens', 0)}/{agent.get('n_output_tokens', 0)}"
         wall = seconds_between(data.get("started_at"), data.get("finished_at"))
         print(f"  {reward!s:>5}  in/out {tokens:>14}  {wall:>7}  {data.get('task_name') or trial.name}")
-        if reward is not None:
+        # Only a finite real number is a score. `json.loads` accepts the
+        # non-standard `NaN`/`Infinity` literals Python spells, a `bool` is an
+        # `int` here, and a string reward crashed the mean below: each of
+        # those read as a scored trial and poisoned (or crashed) the average
+        # the sample is quoted by, so all three are unscored trials instead.
+        if isinstance(reward, (int, float)) and not isinstance(reward, bool) and math.isfinite(reward):
             scored.append(reward)
     # A mean over the scored trials only, when some trials carry no reward,
     # is a score over a subset the reader cannot size from the mean line
