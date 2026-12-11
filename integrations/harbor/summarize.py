@@ -20,6 +20,7 @@ import os
 import sys
 from collections import Counter
 from datetime import UTC, datetime
+from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
@@ -308,7 +309,14 @@ def summarize(job: Path, expected: int | None) -> int:
         if (isinstance(reward, int) and not isinstance(reward, bool)) or (
             isinstance(reward, float) and math.isfinite(reward)
         ):
-            scored.append(Fraction(reward))
+            # `Fraction(float)` is the binary value json's float spelling
+            # rounded to: 1.0005 is stored a hair below the tie, so a
+            # spelled tie at the printed precision rounded down (1.0005
+            # read as 1.000, not the half-up 1.001). `repr` is the shortest
+            # decimal that round-trips the float -- the spelling harbor
+            # wrote, for any value a float can spell -- so the exact
+            # rational taken is that decimal's, not the binary value's.
+            scored.append(Fraction(reward) if isinstance(reward, int) else Fraction(Decimal(repr(reward))))
     # A mean over the scored trials only, when some trials carry no reward,
     # is a score over a subset the reader cannot size from the mean line
     # alone: an errored trial with no verifier result drops out of the

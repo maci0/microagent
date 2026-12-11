@@ -124,6 +124,13 @@ def _run_result(interrupted: int, *, expired: bool, result: bytes) -> int:
         print("run_limited: supervisor answered a status that is not a decimal exit code", file=sys.stderr)
         return 1
     code = int(result)
+    # The supervisor spells only a wait status it observed: exits in
+    # 0..255, or a signal as its negative. Anything outside that range
+    # cannot be spelled the same way -- 256 returned to a shell is exit
+    # 0, so a torn or foreign status read as the success it was not.
+    if code > 255 or code < -255:
+        print("run_limited: supervisor answered a status outside the exit-code range", file=sys.stderr)
+        return 127
     return code if code >= 0 else 128 - code
 
 
