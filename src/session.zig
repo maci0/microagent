@@ -14,6 +14,24 @@ const Io = std.Io;
 const chat = @import("chat.zig");
 const net = @import("net.zig");
 
+/// CPUs this process may run on, for the overlap gate in the concurrent
+/// writers test below: the host count capped by the process affinity mask
+/// where the platform exposes one (`taskset`, a cgroup cpuset).
+/// `getCpuCount` alone is the host's online count on the BSDs and macOS,
+/// so a process pinned to one CPU there read as multi-core and the gate
+/// demanded an overlap no single allowed CPU can give -- a failure, not
+/// the skip the one-CPU case is owed. Linux (and emscripten) already
+/// count the mask, and a platform with no readable mask falls back to
+/// the host count.
+fn runnableCpus() usize {
+    const host = std.Thread.getCpuCount() catch return 1;
+    if (@import("builtin").os.tag == .linux) return host;
+    const set = std.posix.sched_getaffinity(0) catch return host;
+    const allowed = std.posix.CPU_COUNT(set);
+    if (allowed == 0) return host;
+    return @min(allowed, host);
+}
+
 /// Where the session log goes: MICROAGENT_SESSION_DIR, else a directory beside
 /// the other per-run state under $HOME. An empty value turns the log off, and
 /// so does a home that is not there. The variable is read rather than trimmed
@@ -1860,7 +1878,7 @@ test "concurrent records on one session keep every turn exactly once" {
     // A one-CPU host cannot overlap the writers, so concurrency cannot be
     // shown there; it is skipped (counted as a pass) rather than failed.
     // A multi-CPU host whose writers never overlap fails below.
-    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const cpu_count = runnableCpus();
     if (cpu_count < 2) {
         std.debug.print("\nskipped: one CPU, so the concurrent writers have no second thread to run on here\n", .{});
         return error.SkipZigTest;
@@ -1874,7 +1892,7 @@ test "concurrent records on one session keep every turn exactly once" {
     // for `write_mutex`, and the test would prove the one-thread code
     // against itself. Skip on a one-CPU host, where no second thread
     // exists to contend.
-    if ((std.Thread.getCpuCount() catch 1) < 2) {
+    if (runnableCpus() < 2) {
         std.debug.print("\nskipped: one CPU, so no concurrent writers to prove here\n", .{});
         return error.SkipZigTest;
     }

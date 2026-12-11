@@ -10,6 +10,23 @@ const net = @import("net.zig");
 
 const version = @import("build_options").version;
 
+/// CPUs this process may run on, for the overlap gates in the threaded
+/// tests below: the host count capped by the process affinity mask where
+/// the platform exposes one (`taskset`, a cgroup cpuset). `getCpuCount`
+/// alone is the host's online count on the BSDs and macOS, so a process
+/// pinned to one CPU there read as multi-core and the gates demanded an
+/// overlap no single allowed CPU can give -- a failure, not the skip the
+/// one-CPU case is owed. Linux (and emscripten) already count the mask,
+/// and a platform with no readable mask falls back to the host count.
+fn runnableCpus() usize {
+    const host = std.Thread.getCpuCount() catch return 1;
+    if (builtin.os.tag == .linux) return host;
+    const set = std.posix.sched_getaffinity(0) catch return host;
+    const allowed = std.posix.CPU_COUNT(set);
+    if (allowed == 0) return host;
+    return @min(allowed, host);
+}
+
 /// This build's optimization mode, spelled as `zig build -Doptimize=` takes
 /// it. A timing, benchmark or profile figure is only comparable in the mode
 /// it was taken in, so the version line names it: a figure a gate or record
@@ -464,7 +481,7 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const cpu_count = runnableCpus();
     if (cpu_count < 2) {
         std.debug.print("\nskipped: one CPU, so no threaded overlap to prove here\n", .{});
         return error.SkipZigTest;
@@ -587,14 +604,14 @@ test "threaded pretty status lines equal the inline lines, with overlap proven" 
 // also passes if the pool silently fell back to one thread, comparing the
 // one-thread code with itself -- the failure the pretty test above guards
 // by skipping when no two jobs overlapped. Here the batch of 17 must show
-// overlap or the test fails, not skips: `getCpuCount` above already
-// refused a one-CPU host, so reaching the batch with no overlap means the
-// threaded form did not run threaded.
+// overlap or the test fails, not skips: `runnableCpus` above already
+// refused a process allowed one CPU, so reaching the batch with no overlap
+// means the threaded form did not run threaded.
 test "every threaded job runs exactly once, at odd and short batch sizes" {
     var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    const cpu_count = std.Thread.getCpuCount() catch 1;
+    const cpu_count = runnableCpus();
     if (cpu_count < 2) {
         std.debug.print("\nskipped: one CPU, so the threaded jobs have no second thread to run on here\n", .{});
         return error.SkipZigTest;
