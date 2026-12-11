@@ -58,12 +58,45 @@ stop_child() {
 # a function forks a subshell, so `$!` would name that subshell and
 # `stop_child`'s INT would never reach `limit.py`, leaving the child running
 # until its bound fired.
+#
+# The join re-joins after an interruption: a trapped signal interrupts
+# `wait` and returns >128 at once, so a trap that returns (rather than
+# exiting through `stop_child`) would otherwise leave the child running
+# untracked — `child_pid` cleared here and overwritten by the next call —
+# until its bound fired, with the interruption taken for its status.
+# Never call this inside a command substitution: the subshell resets the
+# caller's traps (an ignored signal stays ignored), and the caller's own trap
+# is deferred behind the substitution until the child finishes, so neither
+# reaches `stop_child`. Redirect to a file and read the file instead.
 run_bounded() {
 	_bound_secs=$1; _bound_dir=$2; shift 2
 	python3 "${root:?benchmark checkout root is required}/bench/limit.py" "$_bound_secs" "$_bound_dir" "$@" &
 	child_pid=$!
 	wait "$child_pid"
 	_bound_rc=$?
+	case "$_bound_rc" in
+	129|130|131|132|133|134|135|136|137|138|139|140|141|142|143|144|145|146|147|148|149|150|151|152|153|154|155|156|157|158|159|160|161|162|163|164|165)
+		# Interrupted `wait` (its trap returned), or a child that died by
+		# that signal: a second `wait` cannot tell them apart (dash reports
+		# 0 for a still-running child), so poll until the pid is gone --
+		# the shell reaps the finished child itself, which is what makes
+		# `kill -0` fail -- then reap once to take its real status. The
+		# 50ms poll also bounds how long a further trapped signal waits
+		# behind the child.
+		_bound_saved=$_bound_rc
+		# `stop_child` clears `child_pid` when its trap reaped the child:
+		# then the interruption status above is this call's result, and
+		# a fresh reap could only fail (127, or 2 in dash).
+		if [ -n "$child_pid" ]; then
+			while kill -0 "$child_pid" 2>/dev/null; do sleep 0.05; done
+			wait "$child_pid" 2>/dev/null
+			_bound_rc=$?
+			[ "$_bound_rc" -eq 127 ] && _bound_rc=$_bound_saved
+		else
+			_bound_rc=$_bound_saved
+		fi
+		;;
+	esac
 	child_pid=
 	return "$_bound_rc"
 }

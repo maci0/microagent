@@ -532,7 +532,43 @@ def check_gauntlet_incomplete(directory: Path, env: dict[str, str]) -> None:
     expect(result.returncode == 0, result)
 
 
+def check_run_bounded_rejoins() -> None:
+    """A trap that returns must not orphan the child `run_bounded` waits on.
+
+    `wait` interrupted by a trapped signal returns >128 at once. Before the
+    rejoin, `run_bounded` took that for the child's status, cleared
+    `child_pid`, and returned while the supervisor and its command kept
+    running untracked until their bound -- and the next call overwrote
+    `child_pid`, losing the first child for `stop_child` as well.
+    """
+    log = Path(tempfile.mkdtemp()) / "log"
+    script = (
+        f'root="{ROOT}"\n. "$root/bench/portable.sh"\n'
+        "trap 'echo trapped' TERM\n"
+        'run_bounded 30 "$root" sh -c \'sleep 2; exit 7\'\n'
+        'printf "rc=%s pid=[%s]\\n" "$?" "$child_pid"\n'
+    )
+    with log.open("w", encoding="utf-8") as handle:
+        process = subprocess.Popen(  # noqa: S603
+            ["/bin/sh", "-c", script],
+            cwd=ROOT,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+        )
+        try:
+            time.sleep(0.8)
+            process.send_signal(15)  # SIGTERM, to the waiting shell only
+            process.wait(timeout=15)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    lines = log.read_text(encoding="utf-8").strip().splitlines()
+    expect(lines == ["trapped", "rc=7 pid=[]"], lines)
+
+
 def check() -> None:
+    check_run_bounded_rejoins()
     check_row_counts()
     check_gauntlet_elapsed_rounding()
     check_overhead_no_answer()
