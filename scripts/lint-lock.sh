@@ -126,8 +126,7 @@ test -n "$pins" || { echo "$manifest pins no package, so this dependency set is 
 # answer is one tagged stream, so the order below prints the same refusals in
 # the same order the separate passes did, and a pin's absence is still only
 # known at the end, which the one pass keeps.
-roots="$(printf '%s\n' "$pins" | awk '{ sub(/==.*/, ""); printf "%s ", $0 }')"
-lock_scan="$(printf '%s\n' "$lock_norm" | awk -v pins="$pins" -v manifest="$manifest" -v roots="$roots" '
+lock_scan="$(printf '%s\n' "$lock_norm" | awk -v pins="$pins" -v manifest="$manifest" '
     function norm(s) { s = tolower(s); sub(/\[.*/, "", s); gsub(/[-._]+/, "-", s); return s }
     function finish() { if (name != "" && (hashes == 0 || malformed)) print "unverified=" name }
     BEGIN {
@@ -136,8 +135,11 @@ lock_scan="$(printf '%s\n' "$lock_norm" | awk -v pins="$pins" -v manifest="$mani
         split(pinlist[i], wanted, "==")
         wantname[i] = norm(wanted[1]); wantver[i] = wanted[2]; pinof[i] = pinlist[i]
       }
-      nr = split(roots, r, " ")
-      for (i = 1; i <= nr; i++) rootset[norm(r[i])] = 1
+      # Roots are the pin names themselves, derived here from the pins this
+      # pass already holds rather than in a forked awk over them: the root
+      # set below reads wantname, and nothing else read the separate list.
+      nr = npins
+      for (i = 1; i <= nr; i++) { rootset[wantname[i]] = 1; r[i] = wantname[i] }
       # Index the pins by normalized name, so finding the pin a lock entry
       # answers is one hash lookup per entry rather than a scan of every pin
       # for it (entries * pins string compares, which was seconds on a lock
@@ -235,10 +237,20 @@ if [ "$manifest_now" != "$manifest_text" ] || [ "$lock_now" != "$lock_text" ]; t
   echo "$manifest or $lock changed while this check ran, so no single pair was checked; run it again" >&2;
   exit 1;
 fi
-missing_pins="$(printf '%s\n' "$lock_scan" | sed -n 's/^missing=//p')"
-unread_lines="$(printf '%s\n' "$lock_scan" | sed -n 's/^unread=//p')"
-unverified="$(printf '%s\n' "$lock_scan" | sed -n 's/^unverified=//p')"
-orphans="$(printf '%s\n' "$lock_scan" | sed -n 's/^orphan=//p')"
+# The four lists below are empty exactly when the scan is, which is the
+# passing case: reading it four times to learn that forked four passes over
+# an empty stream on every clean run. Only a scan holding a verdict is
+# sorted, and then four reads of it are the least of the run.
+missing_pins=""
+unread_lines=""
+unverified=""
+orphans=""
+if [ -n "$lock_scan" ]; then
+  missing_pins="$(printf '%s\n' "$lock_scan" | sed -n 's/^missing=//p')"
+  unread_lines="$(printf '%s\n' "$lock_scan" | sed -n 's/^unread=//p')"
+  unverified="$(printf '%s\n' "$lock_scan" | sed -n 's/^unverified=//p')"
+  orphans="$(printf '%s\n' "$lock_scan" | sed -n 's/^orphan=//p')"
+fi
 if [ -n "$missing_pins" ]; then
   printf '%s\n' "$missing_pins" | while read -r pin; do
     echo "$manifest pins $pin, which $lock does not: the lock is older than the pin, so a run installs a release the manifest no longer names" >&2;

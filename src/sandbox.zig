@@ -49,8 +49,19 @@ fn canonical(io: Io, arena: std.mem.Allocator, path: []const u8) []const u8 {
 /// first, because a Seatbelt `subpath` reads a resolved path.
 fn appendRoot(io: Io, arena: std.mem.Allocator, roots: *std.ArrayList([]const u8), resolved: []const u8) !void {
     const real = canonical(io, arena, resolved);
-    try roots.append(arena, real);
-    if (!std.mem.eql(u8, real, resolved)) try roots.append(arena, resolved);
+    try appendRootOnce(arena, roots, real);
+    if (!std.mem.eql(u8, real, resolved)) try appendRootOnce(arena, roots, resolved);
+}
+
+/// Records `root` unless a root already recorded spells it. A session dir or
+/// a custom writable root naming the cwd (or `/tmp` naming it again) paid a
+/// realpath plus a duplicate Landlock rule and Seatbelt line per spelling,
+/// and lengthened every later `withinAnyRoot` scan by the same duplicate.
+fn appendRootOnce(arena: std.mem.Allocator, roots: *std.ArrayList([]const u8), root: []const u8) !void {
+    for (roots.items) |seen| {
+        if (std.mem.eql(u8, seen, root)) return;
+    }
+    try roots.append(arena, root);
 }
 
 /// Resolves the absolute directory roots that the sandbox permits writing to. Always includes the
@@ -115,8 +126,14 @@ pub fn resolveWritableRoots(
         if (env.get("TMPDIR")) |raw| {
             const tmpdir = net.trimEnvValue(raw);
             if (std.fs.path.isAbsolute(tmpdir)) {
-                if (!withinAnyRoot(canonical(io, arena, tmpdir), roots.items)) {
-                    try appendRoot(io, arena, &roots, trimTrailingSep(tmpdir));
+                // Canonicalize once and record that spelling: asking
+                // `canonical` here and again inside `appendRoot` paid the
+                // same realpath walk twice for the one root `$TMPDIR` adds.
+                const real_tmpdir = canonical(io, arena, tmpdir);
+                if (!withinAnyRoot(real_tmpdir, roots.items)) {
+                    try appendRootOnce(arena, &roots, real_tmpdir);
+                    const trimmed = trimTrailingSep(tmpdir);
+                    if (!std.mem.eql(u8, real_tmpdir, trimmed)) try appendRootOnce(arena, &roots, trimmed);
                 }
             }
         }
@@ -188,18 +205,20 @@ pub fn isPathWritable(io: Io, arena: std.mem.Allocator, path: []const u8, writab
     // may still be inside under the filesystem's spelling (a name typed in
     // the other normalization, or another case), so a refusal falls through
     // to `resolvedPrefix` unchanged rather than answering here.
-    if (statPrefix(io, real)) |prefix| {
-        if (withinAnyRoot(prefix, writable_roots)) return true;
+    const prefix = statPrefix(io, real);
+    if (prefix) |p| {
+        if (withinAnyRoot(p, writable_roots)) return true;
     }
-    const existing = resolvedPrefix(io, arena, real) orelse return false;
+    const existing = resolvedPrefix(io, arena, real, prefix) orelse return false;
     return withinAnyRoot(existing, writable_roots);
 }
 
 /// The deepest existing ancestor of `path`, in `path`'s own spelling: one
-/// stat per missing ancestor, and the ancestor itself when it is there.
-/// Null when no ancestor can be stat'ed to exist (the walk at the root, or a
-/// stat refused for a reason other than not-there), which the caller reads
-/// as "ask `resolvedPrefix` instead", never as a refusal.
+/// stat per missing ancestor, and the ancestor itself when it is there, or
+/// null when none can be stat'ed to exist. The caller passes a found prefix
+/// to `resolvedPrefix`, which resumes its walk there instead of re-stating
+/// every missing ancestor `statPrefix` already proved absent: per tool
+/// write, that re-walk was one stat per missing component paid twice.
 fn statPrefix(io: Io, path: []const u8) ?[]const u8 {
     var probe = path;
     while (true) {
@@ -231,8 +250,13 @@ fn withinAnyRoot(path: []const u8, writable_roots: []const []const u8) bool {
 /// answer is in the spelling the filesystem reports, not the one `path` was
 /// written in, which is what lets a path spelled in the other Unicode
 /// normalization of a directory name be judged by the directory it names.
-fn resolvedPrefix(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
-    var probe = path;
+fn resolvedPrefix(io: Io, arena: std.mem.Allocator, path: []const u8, known_existing: ?[]const u8) ?[]const u8 {
+    // `known_existing` is the ancestor `statPrefix` just proved to exist in
+    // this same call; resume there instead of re-stating the missing
+    // components above it. When it is null (no ancestor stat'ed, or a stat
+    // refused for another reason) the walk below stats from `path` as before.
+    var probe = known_existing orelse path;
+    var probe_known = known_existing != null;
     while (true) {
         // One stat says whether this ancestor is there at all, before
         // `realPathFileAlloc` walks every component above it again and
@@ -242,7 +266,9 @@ fn resolvedPrefix(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u
         // ancestor.
         // The stat only gates the realpath, so a stat the filesystem refuses
         // for another reason still falls through to it and takes its error.
-        _ = std.Io.Dir.cwd().statFile(io, probe, .{}) catch |err| switch (err) {
+        if (probe_known) {
+            probe_known = false;
+        } else _ = std.Io.Dir.cwd().statFile(io, probe, .{}) catch |err| switch (err) {
             error.FileNotFound, error.NotDir => {
                 const parent = std.fs.path.dirname(probe) orelse return null;
                 if (parent.len == 0 or std.mem.eql(u8, parent, probe)) return null;
