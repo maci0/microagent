@@ -52,7 +52,7 @@ tmp="$(mktemp)"
 # work it had already done. The answers are cached per file for the run.
 defs_dir="$tmp.defs"
 mkdir "$defs_dir"
-trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten" "$tmp.resolved" "$tmp.defiles" "$tmp.defiles.paths" "${stage:-}"' EXIT
+trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten" "$tmp.resolved" "$tmp.defiles" "$tmp.defiles.paths" "$tmp.fixes" "${stage:-}"' EXIT
 unfixed=0
 stage=
 
@@ -279,6 +279,7 @@ for file in "$@"; do
   else
     : > "$tmp.resolved"
   fi
+  : > "$tmp.fixes"
   exec 3< "$tmp.resolved"
   while read -r ref; do
     # The resolution for this citation, in read order: read even for an
@@ -349,105 +350,25 @@ for file in "$@"; do
       fi
       if [ "$got" != "$want" ]; then
         if [ "$fix" = 1 ]; then
-          # The citation keeps whatever the prose put in front of the name: the
-          # name is matched as it is written, qualified or not, so a rewrite
-          # leaves `config.parse` alone. Write and rename, portable to both seds.
-          #
-          # The rewrite matches the pair rather than the path span alone, which
-          # is what makes a shared span safe, and it is not a nicety. A span is
-          # not unique in a document: the threat model cites `optionalCeiling`
-          # at one line in five table rows and three prose paragraphs, and a
-          # rewrite that matched the span on its own replaced every one of them
-          # with the line of whichever symbol the reader reached first. The pairs
-          # then traded places between runs and `make check-refs FIX=1` never
-          # converged: each pass moved one pair onto another's line and the next
-          # pass moved it back, so the repair could not reach a clean run no
-          # matter how many times it was asked. Only the citation naming this
-          # symbol is rewritten, and the ones sharing its line keep what they had.
-          #
-          # The pair is matched across a line break as well as on one line. A
-          # citation the Markdown wrapped puts `sym`, at the end of one line and
-          # `src/foo.zig:N` on the next, which the reader above flattens before
-          # it matches anything; a line-oriented rewrite never sees that shape
-          # and reported the move without writing one.
-          #
-          # awk rather than sed, because the two shapes are one rewrite and sed
-          # matches inside a line, so the shape spanning a break would need every
-          # line of the file folded into the pattern space first.
-          #
-          # The name is passed as a literal and matched with index/substr rather
-          # than as a regexp, so the `.` in a qualified `config.parse` is the
-          # character it is rather than a wildcard that also matches the name of
-          # some other symbol.
-          # Staged beside the file it replaces: `mv` from the run's $tmp is a
-          # copy across filesystems whenever $tmp is not on the file's own,
-          # and a reader during that copy sees a half-written file. Beside
-          # the target the rename is atomic, so a concurrent reader sees the
-          # old citations or the new ones, never a torn file between them.
-          stage="$(mktemp "$(dirname -- "$file")/.check-refs.XXXXXX")"
-          awk -v sym="$written" -v path="$path" -v span="$span" -v got="$got" \
-              'function replace(text, pattern, value,   pos) {
-                 while ((pos = index(text, pattern)) > 0)
-                   text = substr(text, 1, pos - 1) value substr(text, pos + length(pattern))
-                 return text
-               }
-               function ends_with(text, tail) {
-                 return length(text) >= length(tail) && substr(text, length(text) - length(tail) + 1) == tail
-               }
-               function fix_pair(text,   out, scan, pos, post, mid, tail, needle) {
-                 # Every separator spelling the reader accepts is rewritten
-                 # with the separator kept as written. The scan walks the
-                 # line left to right copying into `out`, so a name whose
-                 # separator does not lead to this span is kept verbatim and
-                 # never re-found, and pairs sharing a span keep trading
-                 # nothing. The canonical literal needs no special case: it
-                 # is one spelling of the separator this walk accepts.
-                 needle = "`" sym "`"
-                 tail = "`" path ":" span "`"
-                 out = ""
-                 scan = text
-                 while ((pos = index(scan, needle)) > 0) {
-                   out = out substr(scan, 1, pos - 1) needle
-                   post = substr(scan, pos + length(needle))
-                   mid = post
-                   sub(/^[ \t]*/, "", mid)
-                   if (substr(mid, 1, 1) == ",") {
-                     mid = substr(mid, 2)
-                     sub(/^[ \t]*/, "", mid)
-                     if (substr(mid, 1, length(tail)) == tail) {
-                       out = out substr(post, 1, length(post) - length(mid)) "`" path ":" got "`"
-                       scan = substr(mid, length(tail) + 1)
-                       continue
-                     }
-                   }
-                   scan = post
-                 }
-                 return out scan
-               }
-               # A pair the Markdown broke after the name has a line ending
-               # between the comma and the path, so a line ending with the name
-               # and its comma is held over and joined onto the next line before
-               # the pair is matched, and written back out as the one line it was
-               # read as. Only a break the prose wrote inside this citation is
-               # taken; every other line ending is left where it is.
-               {
-                 trimmed = $0
-                 sub(/[ 	]+$/, "", trimmed)
-                 if (ends_with(trimmed, "`" sym "`,")) {
-                   if (pending != "") print pending
-                   pending = trimmed
-                   next
-                 }
-                 rest = $0
-                 sub(/^[ 	]+/, "", rest)
-                 line = (pending == "" ? $0 : pending " " rest)
-                 pending = ""
-                 print fix_pair(line)
-               }
-               END { if (pending != "") print pending }' \
-            "$file" > "$stage"
-          mv "$stage" "$file"
-          stage=
+          # The rewrite is staged, not run per citation here: one awk pass
+          # after this file's loop (below) applies every staged pair in a
+          # single read of the file. Running the rewrite per stale citation
+          # rescanned and rewrote the whole file per citation -- 64 stale
+          # citations on the threat model meant 64 full-file awk passes and
+          # renames for one repair run. The tuple carries the name as
+          # written, the path, the span as written and the definition line:
+          # the batch pass matches the pair (name, path:span), never the
+          # span alone, which is what makes a shared span safe. A span is
+          # not unique in a document: the threat model cites
+          # `optionalCeiling` at one line in five table rows and three prose
+          # paragraphs, and a rewrite that matched the span on its own
+          # replaced every one of them with the line of whichever symbol
+          # the reader reached first, so the pairs traded places between
+          # runs and the repair never converged. Only the citation naming
+          # this symbol is rewritten, and the ones sharing its line keep
+          # what they had. The batch pass also matches a pair the Markdown
+          # wrapped across a line break, as the per-citation pass did.
+          printf '%s\t%s\t%s\t%s\n' "$written" "$path" "$span" "$got" >> "$tmp.fixes"
           printf '%s: moved %s from %s:%s to %s:%s\n' "$file" "$sym" "$path" "$want" "$path" "$got" >> "$tmp"
         else
           printf '%s: cites %s at %s:%s, where it is defined on line %s\n' \
@@ -515,6 +436,97 @@ for file in "$@"; do
     fi
   done < "$tmp.refs"
   exec 3<&-
+  # One rewrite pass for every stale citation staged above, replacing a
+  # full-file awk scan plus rename per citation. The tuples are
+  # (written, path, span, got) and the pass matches each pair by literal
+  # index/substr, so the `.` in a qualified `config.parse` is the
+  # character it is rather than a wildcard. Staged beside the file it
+  # replaces: `mv` from the run's $tmp is a copy across filesystems
+  # whenever $tmp is not on the file's own, and a reader during that copy
+  # sees a half-written file; beside the target the rename is atomic.
+  if [ "$fix" = 1 ] && [ -s "$tmp.fixes" ]; then
+    stage="$(mktemp "$(dirname -- "$file")/.check-refs.XXXXXX")"
+    awk -v fixes="$tmp.fixes" '
+      BEGIN {
+        nsym = 0
+        while ((getline row < fixes) > 0) {
+          split(row, f, "\t")
+          if (!(f[1] in seen)) {
+            seen[f[1]] = 1
+            nsym += 1
+            symlist[nsym] = f[1]
+            cnt[f[1]] = 0
+          }
+          cnt[f[1]] += 1
+          key = f[1] SUBSEP cnt[f[1]]
+          tail[key] = "`" f[2] ":" f[3] "`"
+          repl[key] = "`" f[2] ":" f[4] "`"
+        }
+        close(fixes)
+      }
+      function ends_with(text, tail) {
+        return length(text) >= length(tail) && substr(text, length(text) - length(tail) + 1) == tail
+      }
+      function fix_sym(text, sym,   needle, out, scan, pos, post, mid, i, t, matched) {
+        needle = "`" sym "`"
+        out = ""
+        scan = text
+        while ((pos = index(scan, needle)) > 0) {
+          out = out substr(scan, 1, pos - 1) needle
+          post = substr(scan, pos + length(needle))
+          mid = post
+          sub(/^[ \t]*/, "", mid)
+          matched = 0
+          if (substr(mid, 1, 1) == ",") {
+            mid = substr(mid, 2)
+            sub(/^[ \t]*/, "", mid)
+            for (i = 1; i <= cnt[sym]; i++) {
+              t = tail[sym SUBSEP i]
+              if (substr(mid, 1, length(t)) == t) {
+                out = out substr(post, 1, length(post) - length(mid)) repl[sym SUBSEP i]
+                scan = substr(mid, length(t) + 1)
+                matched = 1
+                break
+              }
+            }
+          }
+          if (!matched) scan = post
+        }
+        return out scan
+      }
+      function fix_all(text,   i) {
+        for (i = 1; i <= nsym; i++) text = fix_sym(text, symlist[i])
+        return text
+      }
+      # A pair the Markdown broke after the name has a line ending between
+      # the comma and the path, so a line ending with a staged name and its
+      # comma is held over and joined onto the next line before the pair is
+      # matched, and written back out as the one line it was read as. Only a
+      # break the prose wrote inside this citation is taken; every other
+      # line ending is left where it is.
+      {
+        trimmed = $0
+        sub(/[ \t]+$/, "", trimmed)
+        held = 0
+        for (i = 1; i <= nsym; i++) {
+          if (ends_with(trimmed, "`" symlist[i] "`,")) { held = 1; break }
+        }
+        if (held) {
+          if (pending != "") print pending
+          pending = trimmed
+          next
+        }
+        rest = $0
+        sub(/^[ \t]+/, "", rest)
+        line = (pending == "" ? $0 : pending " " rest)
+        pending = ""
+        print fix_all(line)
+      }
+      END { if (pending != "") print pending }' \
+        "$file" > "$stage"
+    mv "$stage" "$file"
+    stage=
+  fi
   rm -f "$tmp.refs"
 done
 

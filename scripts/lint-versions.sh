@@ -98,7 +98,30 @@ ruff_target="$(single_line "$ruff_target_raw")"
 # 3.12.1 as py3121 (a false refusal of a 3.12 lock). Keep only major.minor:
 # uv resolves 3.12.1 to the 3.12 series ruff checks against, and 3.1.2 stays 3.1.
 python_py() {
-  printf '%s' "$1" | sed 's/^\([0-9][0-9]*\)\.\([0-9][0-9]*\).*/py\1\2/'
+  # `py<major><minor>` from `X.Y[.Z]`, in shell expansions rather than a
+  # `printf | sed` fork per call: the value is one short spelling, and the
+  # expansions below are the sed's own groups. A value with no dot keeps
+  # the sed's verdict (no match, printed unchanged).
+  case "$1" in
+    *.*)
+      _major="${1%%.*}"
+      _rest="${1#*.}"
+      # The minor is the leading digit run of what follows the major's dot:
+      # the sed's second group, with any tail (`3.12.1`, `3.1x`) past it.
+      _minor="${_rest%%[!0-9]*}"
+      case "$_major" in
+        *[!0-9]*|'') printf '%s' "$1" ;;
+        *)
+          if [ -n "$_minor" ]; then
+            printf 'py%s%s' "$_major" "$_minor"
+          else
+            printf '%s' "$1"
+          fi
+          ;;
+      esac
+      ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
 # One record per pin: a second matching line (a commented example beside the
 # real command, a duplicated pin) makes an extraction multi-line; every read
