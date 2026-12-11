@@ -1922,48 +1922,6 @@ pub fn validName(name: []const u8) bool {
     return true;
 }
 
-// Parallel handshakes share the caller's run allocator, which may be an
-// ArenaAllocator. Lock its operations, not the network round trips. This
-// adapter lives until every handshake joins; retained servers then use the
-// original allocator on the serial tool-call path.
-const HandshakeAllocator = struct {
-    io: Io,
-    inner: std.mem.Allocator,
-    mutex: Io.Mutex = .init,
-
-    fn allocator(self: *@This()) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.inner.rawAlloc(len, alignment, ret_addr);
-    }
-
-    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret_addr: usize) bool {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.inner.rawResize(memory, alignment, len, ret_addr);
-    }
-
-    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        return self.inner.rawRemap(memory, alignment, len, ret_addr);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.inner.rawFree(memory, alignment, ret_addr);
-    }
-};
-
 /// The client's trust store, populated before any handshake runs in
 /// parallel. `std.http.Client` fills an empty one on the first TLS request:
 /// it checks `now` under a shared lock, rescans outside any lock, then sets
@@ -2005,7 +1963,7 @@ pub fn connect(
     entries: []const Entry,
     client_version: []const u8,
 ) Servers {
-    var locked: HandshakeAllocator = .{ .io = io, .inner = run_arena };
+    var locked: chat.LockedArena = .{ .io = io, .inner = run_arena };
     const arena = locked.allocator();
     // A server's kept bytes are written from this same locked arena during
     // the parallel handshakes below, not from the bare run arena: several
@@ -2158,7 +2116,7 @@ test "concurrent handshakes allocate distinct buffers from a shared run arena" {
     var backing: Backing = .{ .io = io };
     var state = std.heap.ArenaAllocator.init(backing.allocator());
     defer state.deinit();
-    var locked: HandshakeAllocator = .{ .io = io, .inner = state.allocator() };
+    var locked: chat.LockedArena = .{ .io = io, .inner = state.allocator() };
     var buffers: [4][128][]u8 = undefined;
     var gate: Io.Event = .unset;
     const Worker = struct {
