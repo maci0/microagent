@@ -209,21 +209,34 @@ for agent in $agents; do
 	# microagent's line is read; another harness's version text is its own.
 	#
 	# The badge names no CPU level, so on x86_64 the resolved binary is
-	# also scanned for YMM/ZMM registers the shipped baseline level
-	# (build.zig's default cpu_model) cannot emit, as harbor.sh does for
-	# its uploaded binary: a `-Dcpu=native` ReleaseSmall build badges
-	# identically, faults on a baseline CPU, and its wider lanes would be
-	# credited to the shipped level. The scan is x86_64-only (`uname -m`
-	# naming the host; on x86_64 `objdump` absent refuses like
-	# harbor.sh/run.sh -- no scan ran, so the badge alone cannot stand
-	# for the level), and it resolves the binary `command -v`
-	# found, so a script stand-in the tests put on PATH -- a text file
-	# objdump cannot read -- is not refused for a level it never
-	# claimed. A binary objdump was asked to read and failed on is
-	# refused rather than passed on an empty scan: an empty `scan`
-	# read as "no YMM/ZMM found" while no disassembly was ever taken,
-	# so a `-Dcpu=native` build whose disassembly failed timed as
-	# baseline. Only a grep count over a completed disassembly passes.
+	# also scanned for a wider level than shipped: the baseline level
+	# (build.zig's default cpu_model; x86-64 baseline is SSE2 only)
+	# emits no VEX-encoded instruction at all, so any VEX mnemonic
+	# (`vmovaps`, `vzeroupper`, ...) or BMI/BMI2 mnemonic (`bzhi`,
+	# `mulx`, `rorx`, ...) is past it, as harbor.sh/run.sh refuse. A
+	# `-Dcpu=native` ReleaseSmall build badges identically, faults on
+	# a baseline CPU, and its wider lanes would be credited to the
+	# shipped level. `%ymm`/`%zmm` alone is not enough: an AVX build
+	# can keep values in `%xmm` with VEX encoding (128-bit lanes,
+	# AVX/FMA/BMI2 still required to run it), and a YMM-only scan
+	# credited such a build to the baseline it faults on. Checked
+	# against real `-Dcpu=baseline` and `-Dcpu=haswell` ReleaseSmall
+	# disassemblies: the widened pattern matches nothing in the
+	# baseline binary and the VEX mnemonics throughout the haswell
+	# one. Baseline SSE2 mnemonics never start with `v` (its vector
+	# mnemonics are `movaps` &c.), and `tzcnt`/`lzcnt`/`popcnt` are
+	# spelled the same at both levels, so neither is matched. The
+	# scan is x86_64-only (`uname -m` naming the host; on x86_64
+	# `objdump` absent refuses like harbor.sh/run.sh -- no scan ran,
+	# so the badge alone cannot stand for the level), and it resolves
+	# the binary `command -v` found, so a script stand-in the tests
+	# put on PATH -- a text file objdump cannot read -- is not refused
+	# for a level it never claimed. A binary objdump was asked to read
+	# and failed on is refused rather than passed on an empty scan:
+	# an empty `scan` read as "no wide instruction found" while no
+	# disassembly was ever taken, so a `-Dcpu=native` build whose
+	# disassembly failed timed as baseline. Only a grep count over a
+	# completed disassembly passes.
 	# Real binaries are ELF (Linux) and Mach-O (macOS, the other shipped
 	# target): a Mach-O build objdump cannot read is refused the same
 	# way, not read as a script stand-in. A grep that fails over the
@@ -287,7 +300,7 @@ for agent in $agents; do
 				esac
 				if objdump -d "$microagent_binary" >"$work_root/.ymm-scan" 2>/dev/null; then
 					scan_rc=0
-					scan=$(grep -c '%ymm\|%zmm' "$work_root/.ymm-scan" 2>/dev/null) || scan_rc=$?
+					scan=$(grep -c '[[:space:]]vzeroupper\|[[:space:]]v[a-z][a-z0-9]*[[:space:]]\|[[:space:]]\(bzhi\|mulx\|rorx\|sarx\|shlx\|shrx\|pdep\|pext\|bextr\|adcx\|adox\)[[:space:]]\|%ymm\|%zmm' "$work_root/.ymm-scan" 2>/dev/null) || scan_rc=$?
 					[ "$scan_rc" -le 1 ] || scan_failed=1
 				elif [ "$is_binary" = 1 ]; then
 					scan_failed=1
@@ -295,7 +308,7 @@ for agent in $agents; do
 				rm -f "$work_root/.ymm-scan"
 			fi
 			if [ "$scan_failed" = 1 ]; then
-				printf '%s: %s built %s could not be disassembled, so its YMM/ZMM scan decides nothing; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
+				printf '%s: %s built %s could not be disassembled, so its wide-level scan decides nothing; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
 				printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
 				any_failed=1
 				record_row "$agent" null null null null null null null || exit 2
