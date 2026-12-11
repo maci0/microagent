@@ -508,8 +508,16 @@ def _trace_tree(root: int, argv0: str, state: _TraceState) -> tuple[int, dict[in
         # and gating the refusal on a pass with none let such a descendant
         # hold the measurement past the bound the refusal exists to keep.
         _refuse_unfinished(argv0, root_exit, live, deadline)
-        if not progressed:
-            time.sleep(0.001)
+        # Pace every pass, not only a quiet one: a pass that handled a stop
+        # still ends with no stop ready to handle (`WNOHANG` reported the
+        # one it handled and nothing behind it), and a child generating
+        # stops continuously -- a shell forking in a loop -- made every
+        # pass "progress" and spun this tracer between them, measuring
+        # stops at 100% of a core beside the command it measures. The
+        # millisecond is the quiet pass's own pace; a stop that lands in
+        # it is handled one pass later, which is why the number is
+        # unchanged: `VmHWM` is read at the exit stop, not on a poll.
+        time.sleep(0.001)
     if root_exit is None:
         raise RuntimeError(f"{argv0} did not reach its exec stop; tracing or exec failed")
     if live:

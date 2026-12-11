@@ -178,10 +178,19 @@ for agent in $agents; do
 		# the mode check to stand alone, as there. A disassembly that
 		# failed to run is not that absence: piped into grep, its failure
 		# read as grep's no-match, so a broken objdump beside a wide
-		# binary measured and recorded rows as shipped baseline. The
-		# disassembly is written to a file first so its own exit status
-		# decides the branch, and only a clean, empty scan leaves the
-		# mode check to stand alone.
+		# binary measured and recorded rows as shipped baseline.
+		#
+		# Streamed through grep rather than written to a file first, as
+		# overhead.sh scans the same way: a shipped binary's disassembly
+		# is tens of megabytes written to the scratch disk and read back
+		# by a second process, for a scan that only asks whether one
+		# pattern occurs. objdump's own exit status is kept beside the
+		# stream (in a few-bytes rc file) so its failure still decides
+		# the branch, and grep without -q reads the whole stream, so a
+		# match early in a long disassembly cannot SIGPIPE objdump into
+		# a spurious failure beside the match that reads as unscanned;
+		# the recorded status is read first, so a %ymm printed before
+		# objdump failed reads unscanned, never proven wide.
 		host_arch=$(uname -m 2>/dev/null || echo x86_64)
 		case "$host_arch" in
 		amd64) host_arch=x86_64 ;;
@@ -189,27 +198,34 @@ for agent in $agents; do
 		esac
 		if [ "$host_arch" = x86_64 ] && command -v objdump >/dev/null 2>&1; then
 			microagent_binary=$(command -v microagent)
-			disasm="$work_root/microagent.disasm"
-			if ! objdump -d "$microagent_binary" >"$disasm" 2>/dev/null; then
+			# because: the pipeline status is grep's, so objdump's own failure is masked without the recorded status beside it
+			# shellcheck disable=SC2312
+			( objdump -d "$microagent_binary" 2>/dev/null; echo "$?" >"$work_root/objdump-rc" ) | grep '%ymm\|%zmm' >/dev/null 2>&1
+			grep_rc=$?
+			if [ "$grep_rc" -eq 0 ]; then
+				wide=1
+			else
+				wide=0
+			fi
+			objdump_rc=$(cat "$work_root/objdump-rc" 2>/dev/null || printf '1')
+			if [ "$objdump_rc" != 0 ]; then
 				printf '%s: objdump could not disassemble %s, so its CPU level was not checked and no shipped-level figure is recorded\n' "$0" "$microagent_binary" >&2
 				skipped=2
 				continue
 			fi
 			# The scan's own status is held, not tested in the `if` alone:
-			# grep exits 1 on no match and 2 on an error (an unreadable
-			# disassembly), and only the first is a clean scan. Testing
-			# the grep in the branch read an error as "no YMM/ZMM found",
-			# so a wide binary measured beside shipped rows on the mode
-			# badge alone -- the same false clean scan the objdump status
-			# above was split out to refuse. An error refuses the same way.
-			grep -q '%ymm\|%zmm' "$disasm" 2>/dev/null
-			grep_rc=$?
+			# grep exits 1 on no match and 2 on an error, and only the
+			# first is a clean scan. Testing the grep in the branch read
+			# an error as "no YMM/ZMM found", so a wide binary measured
+			# beside shipped rows on the mode badge alone -- the same
+			# false clean scan the objdump status above was split out to
+			# refuse. An error refuses the same way.
 			if [ "$grep_rc" -gt 1 ]; then
-				printf '%s: grep could not scan %s for YMM/ZMM registers, so its CPU level was not checked and no shipped-level figure is recorded\n' "$0" "$disasm" >&2
+				printf '%s: grep could not scan %s for YMM/ZMM registers, so its CPU level was not checked and no shipped-level figure is recorded\n' "$0" "$microagent_binary" >&2
 				skipped=2
 				continue
 			fi
-			if [ "$grep_rc" -eq 0 ]; then
+			if [ "$wide" -eq 1 ]; then
 				printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line" >&2
 				skipped=2
 				continue
