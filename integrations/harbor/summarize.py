@@ -46,15 +46,22 @@ def seconds_between(started: str | None, finished: str | None) -> str:
     try:
         a = instant(started)
         b = instant(finished)
-    except ValueError:
+    except (ValueError, OverflowError):
+        # OverflowError: a stamp at the datetime ceiling with an offset that
+        # resolves out of range in `astimezone`, which is not a ValueError.
         return "-"
     # A finish before its start (clock skew between the two writers, or a
     # corrupted record) is no wall time at all, never a negative one: `-3600s`
     # read as a duration drags any total it is summed into below zero.
-    seconds = (b - a).total_seconds()
-    if seconds < 0:
+    # Exact integer microseconds, not `total_seconds()` in binary float:
+    # `f"{0.5:.0f}"` is `0` and `f"{2.5:.0f}"` is `2` (half-even), so a 0.5s
+    # trial read as 0s, and a delta past 2**53 microseconds lost its fraction
+    # entirely. Half-up on the exact count: 0.5s is 1s.
+    delta = b - a
+    if delta.days < 0:
         return "-"
-    return f"{seconds:.0f}s"
+    micros = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+    return f"{(micros + 500_000) // 1_000_000}s"
 
 
 def read_result(path: Path) -> dict | None:
@@ -86,6 +93,19 @@ def as_dict(value: object) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def count_of(value: object) -> int:
+    """A token/trial count as printed, or 0 for anything harbor could not have
+    written as one.
+
+    A count is a non-negative integer: `bool` is an `int` to `isinstance`, so
+    `true` read as one token (the adapter's `last_usage` drops it the same
+    way), a float `1.5` or a negative `-5` printed verbatim as a token total,
+    and a missing `n_input_tokens` printed `None` beside counts that were
+    numbers. All read as 0 here rather than as a figure nobody wrote.
+    """
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
+
+
 def trial_row(trial: Path) -> tuple[object, str, str, object] | None:
     """One trial's printed row and reward, or None when its result refused."""
     data = read_result(trial / "result.json")
@@ -93,10 +113,16 @@ def trial_row(trial: Path) -> tuple[object, str, str, object] | None:
         return None
     reward = as_dict(as_dict(data.get("verifier_result")).get("rewards")).get("reward")
     agent = as_dict(data.get("agent_result"))
-    tokens = f"{agent.get('n_input_tokens', 0)}/{agent.get('n_output_tokens', 0)}"
+    tokens = f"{count_of(agent.get('n_input_tokens'))}/{count_of(agent.get('n_output_tokens'))}"
     started = data.get("started_at") if isinstance(data.get("started_at"), str) else None
     finished = data.get("finished_at") if isinstance(data.get("finished_at"), str) else None
-    return reward, tokens, seconds_between(started, finished), data.get("task_name") or trial.name
+    # Only a string names the task: a list/dict `task_name` is unhashable and
+    # crashed the duplicate count in `sample_refusal` with a traceback
+    # instead of a refusal, and a number printed as a name nobody searched.
+    task_name = data.get("task_name")
+    if not isinstance(task_name, str) or not task_name:
+        task_name = trial.name
+    return reward, tokens, seconds_between(started, finished), task_name
 
 
 def refuse(message: str) -> int:
@@ -205,8 +231,11 @@ def summarize(job: Path, expected: int | None) -> int:
     refusal = sample_refusal(job, trials, scored, rows)
     if refusal is not None:
         return refuse(refusal)
-    print(f"{job.name}: {stats.get('n_completed_trials', 0)} trials, {stats.get('n_errored_trials', 0)} errored")
-    print(f"in={stats.get('n_input_tokens')} out={stats.get('n_output_tokens')} tokens")
+    print(
+        f"{job.name}: {count_of(stats.get('n_completed_trials'))} trials, "
+        f"{count_of(stats.get('n_errored_trials'))} errored"
+    )
+    print(f"in={count_of(stats.get('n_input_tokens'))} out={count_of(stats.get('n_output_tokens'))} tokens")
     for reward, tokens, wall, task_name in rows:
         print(f"  {reward!s:>5}  in/out {tokens:>14}  {wall:>7}  {task_name}")
     # Exact rational mean, not `sum(scored) / len(scored)` in binary float:
