@@ -223,6 +223,12 @@ for agent in $agents; do
 	# read as "no YMM/ZMM found" while no disassembly was ever taken,
 	# so a `-Dcpu=native` build whose disassembly failed timed as
 	# baseline. Only a grep count over a completed disassembly passes.
+	# Real binaries are ELF (Linux) and Mach-O (macOS, the other shipped
+	# target): a Mach-O build objdump cannot read is refused the same
+	# way, not read as a script stand-in. A grep that fails over the
+	# completed scan (exit past 1, where 1 is grep's zero-match count
+	# of 0) prints no count and is refused the same way, not read as
+	# the empty scan that passes below.
 	if [ "$harness" = microagent ]; then
 		mode_line=$("$harness" --version 2>/dev/null || true)
 		# One line only, as overhead.sh: `*" (ReleaseSmall)"` over the whole
@@ -258,22 +264,24 @@ for agent in $agents; do
 			scan_failed=0
 			if [ -n "$microagent_binary" ] && [ -x "$microagent_binary" ]; then
 				# A text script stand-in (the tests' microagent) is not an
-				# ELF objdump can read; it never claimed a CPU level, so
-				# its failed scan stands alone as before. A real binary
-				# (ELF magic) objdump fails on was never scanned, so an
-				# empty count cannot pass it as baseline.
+				# ELF or Mach-O objdump can read; it never claimed a CPU
+				# level, so its failed scan stands alone as before. A real
+				# binary (ELF or Mach-O magic) objdump fails on was never
+				# scanned, so an empty count cannot pass it as baseline.
 				magic=$(head -c 4 "$microagent_binary" 2>/dev/null | od -An -tx1 2>/dev/null || true)
 				case "$magic" in
-				*'7f 45 4c 46'*)
-					is_elf=1
+				*'7f 45 4c 46' | *'cf fa ed fe'* | *'ce fa ed fe'* | *'ca fe ba be'* | *'be ba fe ca'*)
+					is_binary=1
 					;;
 				*)
-					is_elf=0
+					is_binary=0
 					;;
 				esac
 				if objdump -d "$microagent_binary" >"$work_root/.ymm-scan" 2>/dev/null; then
-					scan=$(grep -c '%ymm\|%zmm' "$work_root/.ymm-scan" || true)
-				elif [ "$is_elf" = 1 ]; then
+					scan_rc=0
+					scan=$(grep -c '%ymm\|%zmm' "$work_root/.ymm-scan" 2>/dev/null) || scan_rc=$?
+					[ "$scan_rc" -le 1 ] || scan_failed=1
+				elif [ "$is_binary" = 1 ]; then
 					scan_failed=1
 				fi
 				rm -f "$work_root/.ymm-scan"
