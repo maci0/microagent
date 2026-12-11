@@ -3,6 +3,8 @@
 set -e
 cat > calc.py <<'PY'
 def mean(xs):
+    if not xs:
+        raise ValueError("mean of empty sequence")
     total = 0
     for x in xs:
         total += x

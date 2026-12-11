@@ -21,6 +21,16 @@ DEFAULT_FRAMES = 5000
 # A chat-completions body this stub discards needs no more room than this;
 # a larger stated length would only park a handler thread in rfile.read.
 MAX_BODY_BYTES = 16 * 1024 * 1024
+# The largest frame count whose shelled body still fits in roughly that much
+# room: each chunked frame is at most 66 bytes (the `word<i>` payload plus
+# its hex-length header, widest at a six-digit index), so 250000 frames cache
+# under 16 MiB beside the stop tail. Past this, a typo'd `--frames` with
+# extra zeros was accepted at startup and the first request wedged building
+# the body -- under `_failure_lock`, so every other request wedged with it --
+# instead of being refused as the argument error it is. The port gets the
+# same refusal in `main` for the same reason: a count outside its field is
+# named there rather than discovered by the first caller.
+MAX_FRAMES = 250_000
 
 # ThreadingHTTPServer serves every request on its own thread, so the two
 # pieces of shared mutable state here guard their read-modify-writes with
@@ -204,8 +214,11 @@ def main() -> None:
     parser.add_argument("--frames", type=_decimal_count, default=DEFAULT_FRAMES)
     parser.add_argument("--fail-first", type=_decimal_count, default=0)
     args = parser.parse_args()
-    if args.frames < 0 or args.fail_first < 0:
-        parser.error("--frames and --fail-first take a count of 0 or more")
+    # `_decimal_count` spells digits only, so no count here can be negative;
+    # the one bound still owed is the frames' memory bound above, checked
+    # the way the port is checked below rather than by the first request.
+    if args.frames > MAX_FRAMES:
+        parser.error(f"--frames must be at most {MAX_FRAMES}")
     if not 0 <= args.port <= 65535:
         parser.error("port must be between 0 and 65535")
     Handler.frames = args.frames
