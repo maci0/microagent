@@ -837,7 +837,7 @@ fn toolGit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
     var got: Partial = .{ .stdout = &.{}, .stderr = &.{}, .dropped = .{ false, false } };
     var res = runCapped(io, arena, argv, chat.max_tool_output * capture_limit_factor, net.durationMs(boundedMs(tool_timeout_ms, ceiling_ms)), environ_map, &got) catch |err|
         return failedOutput(arena, got, try missingProgram(arena, try arena.print("git {s}", .{cmd}), git_install, err));
-    if (std.mem.eql(u8, cmd, "blame")) res.stdout = try blameOutput(arena, res.stdout, limit);
+    if (std.mem.eql(u8, cmd, "blame")) res.stdout = @constCast(try blameOutput(arena, res.stdout, limit));
     const text = if (res.stdout.len > 0) res.stdout else res.stderr;
     if (text.len == 0) return gitRanNothing(arena, cmd, res, limit);
     return gitResult(arena, res, limit);
@@ -854,7 +854,7 @@ fn toolGit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_m
 /// conversation. Cutting first also bounds the redaction walk. `firstLines` is
 /// the same cut `gitResult` makes and spells the same note, so a capped blame
 /// is not a different shape from a capped log.
-fn blameOutput(arena: std.mem.Allocator, stdout: []const u8, limit: usize) ![]u8 {
+fn blameOutput(arena: std.mem.Allocator, stdout: []const u8, limit: usize) ![]const u8 {
     const capped = try firstLines(arena, stdout, limit);
     return redactBlameNames(arena, capped);
 }
@@ -887,8 +887,8 @@ const blame_sep = 1;
 /// all. A line without it is passed through as git printed it, which is the same
 /// bytes the tool returned before this and not a line this has mangled to hide
 /// something.
-fn redactBlameNames(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
-    if (std.mem.indexOf(u8, text, " (") == null) return arena.dupe(u8, text);
+fn redactBlameNames(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.mem.indexOf(u8, text, " (") == null) return text;
     var out: std.ArrayList(u8) = .empty;
     var start: usize = 0;
     while (std.mem.indexOfScalarPos(u8, text, start, '\n')) |nl| {
@@ -1510,7 +1510,9 @@ fn decodeAnsiC(command: []const u8, start: usize, out: []u8, kept: *usize) ?usiz
                 var digits: usize = 0;
                 var j = i + 2;
                 while (j < command.len and digits < 2 and std.ascii.isHex(command[j])) : (digits += 1) {
-                    value = value * 16 + (std.fmt.parseInt(u32, command[j..][0..1], 16) catch 0);
+                    const hc = command[j];
+                    const digit: u32 = if (hc <= '9') hc - '0' else (hc | 0x20) - 'a' + 10;
+                    value = value * 16 + digit;
                     j += 1;
                 }
                 if (digits == 0) return null;
@@ -3127,7 +3129,19 @@ fn alreadyApplied(arena: std.mem.Allocator, raw: []const u8, old_in: []const u8,
         new = toCrlf(arena, new_in) catch return null;
     }
     if (std.mem.indexOf(u8, raw, old) != null) return null;
-    const count = std.mem.count(u8, raw, new);
+    // `count` walks the whole file counting every occurrence, but the only
+    // values the caller distinguishes past this point are 0, 1 and >1
+    // (`all` returns 1 for any count > 0 above). Stop at the second match:
+    // the result is identical and a file holding many copies of `new` is
+    // not walked to its end for a number nobody reads.
+    var count: usize = 0;
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, raw, scan, new)) |at| {
+        count += 1;
+        if (count > 1 and !all) break;
+        if (all) break;
+        scan = at + new.len;
+    }
     if (count == 0) return null;
     // `replace_all` is the one shape where a count is not a match: the first
     // run replaced every occurrence, and how many there were is not
@@ -3949,6 +3963,10 @@ fn dispatchWith(arena: std.mem.Allocator, name: []const u8, args: []const u8, de
 fn expectedLines(arena: std.mem.Allocator, raw: []const u8, offset: usize, limit: usize) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     if (raw.len == 0) return buf.toOwnedSlice(arena);
+    // The result is a slice of `raw` plus one newline per kept line, so
+    // `raw.len + limit` bounds it exactly instead of doubling up to it on
+    // the arena, which keeps every intermediate block.
+    try buf.ensureTotalCapacity(arena, raw.len +| @min(limit, raw.len + 1));
     const body = if (raw[raw.len - 1] == '\n') raw[0 .. raw.len - 1] else raw;
     var lines = std.mem.splitScalar(u8, body, '\n');
     var n: usize = 1;
