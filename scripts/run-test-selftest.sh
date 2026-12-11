@@ -49,7 +49,7 @@ esac
 # counted zero.
 out="$(sh "$gate" sh -c 'printf "run test cached\n"')"
 case "$out" in
-*'run test cached'*) ;;
+*'tests: run test cached'*) ;;
 *) fail "a cached run did not name itself cached: $out" ;;
 esac
 
@@ -71,7 +71,8 @@ case "$out" in
 *) fail "the summary did not name the absent delegated tools: $out" ;;
 esac
 case "$out" in
-*ast-grep*) ;;
+*'not on PATH: rg ast-grep'*) ;;
+*) fail "the summary did not name ast-grep beside rg as absent: $out" ;;
 esac
 
 # 5. no command is a usage error, not a silent pass.

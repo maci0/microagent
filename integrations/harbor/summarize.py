@@ -198,10 +198,12 @@ def sample_refusal(job: Path, trials: list[Path], scored: list[object], rows: li
     # Harbor's JobStats.increment adds every trial to n_completed_trials and
     # additionally to n_errored_trials when it carries an exception, so errored
     # is a subset of completed (a timed-out trial that still ran its verifier
-    # is both), never a disjoint class to sum. Accepting either completed ==
-    # trials or completed + errored == trials keeps a merged rerun or a
-    # truncated write refused while not refusing a job harbor itself counted.
-    if have_completed and completed != len(trials) and not (have_errored and completed + errored == len(trials)):
+    # is both), never a disjoint class to sum: completed must equal the trials
+    # on disk and errored may only sit inside it. Accepting completed + errored
+    # == trials as well admitted pairs harbor never writes (0 completed among
+    # 2 errored over 2 trials, or 1/1 over 2), reading a header that describes
+    # no job harbor counted as that job's score.
+    if have_completed and completed != len(trials):
         return (
             f"summarize.py: {job.name} holds {len(trials)} trial results but harbor recorded "
             f"{completed} completed trials: a mean over trials another record's count "
@@ -213,7 +215,7 @@ def sample_refusal(job: Path, trials: list[Path], scored: list[object], rows: li
             f"{errored} errored trials: a mean over trials another record's count "
             "does not describe is not that job's score"
         )
-    if have_completed and have_errored and errored > completed and completed + errored != len(trials):
+    if have_completed and have_errored and errored > completed:
         return (
             f"summarize.py: {job.name} holds {len(trials)} trial results but harbor recorded "
             f"{errored} errored trials among {completed} completed: errored trials exceed "
