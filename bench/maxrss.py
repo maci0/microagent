@@ -142,12 +142,23 @@ _marks_generation = 0
 
 
 def _int_field(line: str) -> int | None:
-    """The integer second field of a status line, or None where it has none."""
+    """The integer second field of a status line, or None where it has none.
+
+    Only the plain decimal spelling `/proc` writes is read: `int()` also
+    accepts a sign, digit grouping and non-ASCII digits, so `-5` would
+    read as a negative mark and `1_0` as ten. Both fields read here (the
+    thread group and the high-water mark) are unsigned counts the kernel
+    spells in ASCII digits, so any other spelling is no mark at all and
+    stays absent for the caller to refuse.
+    """
     parts = line.split()
     if len(parts) < 2:
         return None
+    field = parts[1]
+    if not field.isascii() or not field.isdigit():
+        return None
     try:
-        return int(parts[1])
+        return int(field)
     except ValueError:
         return None
 

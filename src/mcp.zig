@@ -628,9 +628,16 @@ pub const Server = struct {
         // A float id (1.0, 1e2) never matches: JSON-RPC ids we send are
         // integers, and accepting a float would route through f64, which
         // cannot represent ids past 2^53 exactly and would silently alias
-        // distinct ids onto one answer.
+        // distinct ids onto one answer. An integer past i64's largest
+        // parses as `.number_string` -- the exact digits we sent, kept as
+        // text -- so those digits are read back as the integer they spell
+        // rather than refused: a server echoing our own id past that
+        // bound answered this request, and refusing it would wait out
+        // the deadline on an answer already in hand. Digits past u64's
+        // largest fail the read and match nothing, as a float does.
         const answer_id: u64 = switch (answer) {
             .integer => |n| std.math.cast(u64, n) orelse return null,
+            .number_string => |digits| std.fmt.parseInt(u64, digits, 10) catch return null,
             else => return null,
         };
         if (answer_id != id) return null;
@@ -3817,6 +3824,16 @@ test "request ids are not reused at the u64 ceiling, and float ids never match" 
     try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(big_float, 9007199254740992));
     const int_id = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":1,\"result\":{}}", .{});
     try std.testing.expect((try answer_server.answerIn(int_id, 1)) != null);
+    // An id past i64's largest parses on its exact digits, not through a
+    // float: a server echoing ours back past that bound matches this
+    // request and no other, and digits past u64's largest match nothing.
+    const past_i64 = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":9223372036854775808,\"result\":{}}", .{});
+    try std.testing.expect((try answer_server.answerIn(past_i64, 9223372036854775808)) != null);
+    try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(past_i64, 9223372036854775807));
+    const past_u64 = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":18446744073709551616,\"result\":{}}", .{});
+    try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(past_u64, std.math.maxInt(u64)));
+    const negative_past_i64 = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"id\":-9223372036854775809,\"result\":{}}", .{});
+    try std.testing.expectEqual(@as(?std.json.Value, null), try answer_server.answerIn(negative_past_i64, 9223372036854775808));
 }
 
 // A handshake that fails after `initialize` was answered is the one path that
