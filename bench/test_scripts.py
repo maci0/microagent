@@ -70,6 +70,16 @@ def expect(condition: object, detail: object) -> None:
         raise AssertionError(detail)
 
 
+def last_json_line(path: Path, *, encoding: str = "utf-8") -> dict[str, object]:
+    # The last line only: splitlines() materialised every line of the
+    # results file to read the one it appends last, and these files grow
+    # one row per run. rsplit on the final newline leaves the earlier
+    # rows unmaterialised as lines; the read itself stays whole, as the
+    # checks that compare a whole file below need it whole.
+    text = path.read_text(encoding=encoding)
+    return json.loads(text.rstrip("\r\n").rsplit("\n", 1)[-1])  # type: ignore[return-value]
+
+
 def executable(path: Path, body: str) -> None:
     path.write_text(f"#!{sys.executable}\n{body}", encoding="utf-8")
     path.chmod(0o700)
@@ -2558,11 +2568,11 @@ def check_rows_rewritten_once(bench_script: Path, results: Path, env: dict[str, 
     over a number of samples nobody chose. The row already in the file is this
     run's answer, so a repeat is skipped rather than appended or overwritten.
     """
-    before = results.read_text().splitlines()
+    before = results.read_bytes()
     variable = "BENCH_RUN_ID" if bench_script.name == "run.sh" else "GAUNTLET_RUN_ID"
     result = run(bench_script, agent, env=dict(env, **{variable: run_id}))
     expect(result.returncode == 0, result)
-    expect(results.read_text().splitlines() == before, f"{bench_script.name} appended a duplicate row on a re-run")
+    expect(results.read_bytes() == before, f"{bench_script.name} appended a duplicate row on a re-run")
 
 
 def check_rows_distinct_runs_kept(bench_script: Path, results: Path, env: dict[str, str], agent: str) -> None:

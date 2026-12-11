@@ -113,7 +113,12 @@ def program_headers(path: Path) -> Iterator[tuple[int, int]]:
             remaining = phnum
             # Hoisted out of the block loop: constructing a Struct per block
             # re-parses the format on every 64 KiB chunk of a claimed table.
-            unpack_entry = struct.Struct("<II").unpack_from
+            # iter_unpack walks the block in C rather than one Python-level
+            # unpack_from (plus range arithmetic) per entry; every block
+            # here is a whole number of 56-byte entries, a multiple of the
+            # 8-byte "<II" size, so its length check cannot fire on a block
+            # the truncation check above admitted.
+            unpack_block = struct.Struct("<II").iter_unpack
             while remaining:
                 take = min(remaining, per_block)
                 # One product per block, for the read and the short-read
@@ -122,8 +127,7 @@ def program_headers(path: Path) -> Iterator[tuple[int, int]]:
                 block = handle.read(want)
                 if len(block) < want:
                     raise RefusedError("is truncated inside its program headers")
-                for at in range(0, len(block), phentsize):
-                    yield unpack_entry(block, at)
+                yield from unpack_block(block)
                 remaining -= take
     except (OSError, ValueError) as err:
         # ValueError beside OSError: a header can spell an e_shoff past
