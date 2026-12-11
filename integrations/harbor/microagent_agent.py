@@ -271,10 +271,13 @@ def is_loopback(host: str) -> bool:
     byte above ASCII (`Å.localhost`) is a different name from `x.localhost`
     and must not be read as loopback here either, or this adapter would pass
     a plaintext url the binary then refuses inside the container."""
-    if host == "localhost":
+    # Case-insensitive as the binary's eqlIgnoreCase reads it: `LOCALHOST`
+    # and `A.LOCALHOST` are loopback there, so they are here.
+    lowered = host.lower()
+    if lowered == "localhost":
         return True
-    if host.endswith(".localhost"):
-        return host[: -len(".localhost")].isascii()
+    if lowered.endswith(".localhost"):
+        return host[: -len(".localhost")].isascii() and len(host) > len(".localhost")
     try:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
@@ -754,13 +757,15 @@ def last_usage(stdout: str) -> dict[str, int]:
             # `isinstance`, so `true` read as one token, and a negative value
             # read as a count below nothing. Both are dropped, as a float
             # already was, rather than handed to harbor as token totals. A
-            # usage object holding no count at all is as absent as no line:
-            # returning it empty would erase an earlier response's totals.
-            counters = {
+            # usage object holding no valid count. The binary prints one
+            # cumulative usage line per response and never an empty one, so
+            # a parsed usage object is the last line, not a gap to walk past:
+            # returning an earlier response's larger counters would credit
+            # this run with tokens it did not spend. Only an absent usage
+            # object or a torn line continues the walk.
+            return {
                 key: value
                 for key, value in usage.items()
                 if isinstance(value, int) and not isinstance(value, bool) and value >= 0
             }
-            if counters:
-                return counters
     return {}

@@ -152,14 +152,15 @@ def load_job(job: Path) -> tuple[dict, list[Path]] | None:
     # a harbor job at all, and a header of zero trials over the trials that
     # are present would read as a job that ran nothing.
     if "stats" in result and not isinstance(result.get("stats"), dict):
-        refuse(f"summarize.py: {job} holds a stats block that is not an object, so its trial and token totals cannot be read")
+        refuse(
+            f"summarize.py: {job} holds a stats block that is not an object, "
+            "so its trial and token totals cannot be read"
+        )
         return None
     return as_dict(result.get("stats")), trials
 
 
-def sample_refusal(
-    job: Path, trials: list[Path], scored: list[object], rows: list, stats: dict
-) -> str | None:
+def sample_refusal(job: Path, trials: list[Path], scored: list[object], rows: list, stats: dict) -> str | None:
     """The sample fault that stops a mean, or None when the sample is whole.
 
     An unscored trial and a duplicated task are the same fault from the
@@ -178,27 +179,31 @@ def sample_refusal(
     """
     completed = stats.get("n_completed_trials")
     errored = stats.get("n_errored_trials")
-    if (
-        isinstance(completed, int)
-        and not isinstance(completed, bool)
-        and completed >= 0
-        and completed != len(trials)
-    ):
+    have_completed = isinstance(completed, int) and not isinstance(completed, bool) and completed >= 0
+    have_errored = isinstance(errored, int) and not isinstance(errored, bool) and errored >= 0
+    # Harbor's JobStats.increment adds every trial to n_completed_trials and
+    # additionally to n_errored_trials when it carries an exception, so errored
+    # is a subset of completed (a timed-out trial that still ran its verifier
+    # is both), never a disjoint class to sum. Accepting either completed ==
+    # trials or completed + errored == trials keeps a merged rerun or a
+    # truncated write refused while not refusing a job harbor itself counted.
+    if have_completed and completed != len(trials) and not (have_errored and completed + errored == len(trials)):
         return (
             f"summarize.py: {job.name} holds {len(trials)} trial results but harbor recorded "
             f"{completed} completed trials: a mean over trials another record's count "
             "does not describe is not that job's score"
         )
-    if (
-        isinstance(errored, int)
-        and not isinstance(errored, bool)
-        and errored >= 0
-        and errored > len(trials)
-    ):
+    if have_errored and errored > len(trials):
         return (
             f"summarize.py: {job.name} holds {len(trials)} trial results but harbor recorded "
             f"{errored} errored trials: a mean over trials another record's count "
             "does not describe is not that job's score"
+        )
+    if have_completed and have_errored and errored > completed and completed + errored != len(trials):
+        return (
+            f"summarize.py: {job.name} holds {len(trials)} trial results but harbor recorded "
+            f"{errored} errored trials among {completed} completed: errored trials exceed "
+            "completed ones, so the count does not describe this job"
         )
     if len(scored) < len(trials):
         return (

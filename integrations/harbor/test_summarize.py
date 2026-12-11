@@ -128,6 +128,18 @@ class TaskNames(unittest.TestCase):
         expect(result.returncode == 1, result.stderr)
         expect("harbor recorded 99 completed trials" in result.stderr, result.stderr)
         expect(result.stdout == "", result.stdout)
+        # Harbor counts errored trials inside completed, so a job whose
+        # completed count equals the trials on disk passes even with errors
+        # among them; summing the two refused every such job.
+        ok = summarize_job(
+            {"n_completed_trials": 2, "n_errored_trials": 1},
+            [
+                '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}',
+                '{"task_name":"b","verifier_result":{"rewards":{"reward":0}}}',
+            ],
+        )
+        expect(ok.returncode == 0, ok.stderr)
+        expect("mean reward over 2 scored" in ok.stdout, ok.stdout)
 
     def test_non_object_stats_block_is_refused(self) -> None:
         result = summarize_job(
