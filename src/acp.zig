@@ -318,7 +318,7 @@ pub fn parsePrompt(allocator: std.mem.Allocator, params: std.json.Value) !Prompt
 }
 
 fn appendPrompt(allocator: std.mem.Allocator, out: *std.ArrayList(u8), bytes: []const u8) !void {
-    if (bytes.len > max_prompt_bytes - out.items.len) return error.InvalidParams;
+    if (bytes.len > max_prompt_bytes -| out.items.len) return error.InvalidParams;
     try out.appendSlice(allocator, bytes);
 }
 

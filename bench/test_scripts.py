@@ -1228,6 +1228,21 @@ def check_workflows(directory: Path, env: dict[str, str]) -> None:
             "timeout-minutes",
         ),
         (
+            "a zero ceiling",
+            "jobs:\n  lint:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 0\n    steps:\n      - run: echo ok\n",
+            "timeout-minutes",
+        ),
+        (
+            "a negative ceiling",
+            "jobs:\n  lint:\n    runs-on: ubuntu-24.04\n    timeout-minutes: -5\n    steps:\n      - run: echo ok\n",
+            "timeout-minutes",
+        ),
+        (
+            "a fractional ceiling",
+            "jobs:\n  lint:\n    runs-on: ubuntu-24.04\n    timeout-minutes: 1.5\n    steps:\n      - run: echo ok\n",
+            "timeout-minutes",
+        ),
+        (
             "write-all at the workflow",
             "permissions: write-all\nconcurrency:\n  group: g\n" + "jobs:\n" + job + "      - run: echo ok\n",
             "write-all",

@@ -224,6 +224,20 @@ for filename in sys.argv[1:]:
         label = text_of(job_key)
         if "timeout-minutes" not in job:
             workflow_message(job_key, f"job {label} declares no timeout-minutes:, so a step that hangs runs until the workflow's ceiling and reports no failure")
+        else:
+            # Presence alone is not a ceiling: `0` times a job out at once,
+            # a negative or fractional spelling names no whole minutes the
+            # runner can enforce, and `abc` names none at all -- each reads
+            # in review as the hang protection above while enforcing
+            # nothing (or failing the job for the wrong reason). Checked on
+            # the spelling, ASCII digits with a non-zero value, so no
+            # float or sign ever reaches the comparison.
+            timeout_node = job["timeout-minutes"]
+            timeout_text = text_of(timeout_node)
+            # An expression's value is the runner's to judge at run time; a
+            # literal spelling is judged here.
+            if not timeout_text.startswith("${{") and not (timeout_text.isascii() and timeout_text.isdigit() and timeout_text.lstrip("0")):
+                workflow_message(timeout_node, f"job {label} declares timeout-minutes: {timeout_text!r}, which is not a positive whole number of minutes, so it enforces no ceiling a hanging step cannot pass")
         job_permissions = job.get("permissions")
         if isinstance(job_permissions, yaml.ScalarNode) and text_of(job_permissions).lower() in ("write-all", "", "null", "~"):
             workflow_message(job_permissions, f"job {label} requests permissions: write-all; name the scopes it needs")

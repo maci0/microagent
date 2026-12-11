@@ -918,6 +918,11 @@ fn unquoteRule(arena: std.mem.Allocator, line: []const u8) std.mem.Allocator.Err
     const rest = std.mem.trim(u8, line, " ");
     if (!std.mem.startsWith(u8, rest, "(subpath \"")) return null;
     if (!std.mem.endsWith(u8, rest, "\")")) return null;
+    // The two affixes can overlap in a line too short to hold both (`(subpath ")`):
+    // slicing the between-quotes span then has start past end, which traps a
+    // checked build and is undefined in an unchecked one. Such a line holds
+    // no quoted root at all.
+    if (rest.len < "(subpath \"".len + "\")".len) return null;
     const inner = rest["(subpath \"".len .. rest.len - "\")".len];
     var out: std.ArrayList(u8) = .empty;
     var i: usize = 0;
