@@ -11799,6 +11799,50 @@ test "cstrlen agrees with std.mem.len at every alignment and length" {
     try std.testing.expectEqual(@as(usize, tricky.len), cstrlen(&tricky));
 }
 
+test "cstrlen agrees with std.mem.len on every byte value before the terminator" {
+    // The word-at-a-time scan decides a whole word with one subtraction, so
+    // the byte before the terminator can borrow into it: a 0x01 there makes
+    // the scan's borrow land on the terminator lane, and a variant that
+    // read the borrow back as a zero one lane early would return one short
+    // here and nowhere in a scan of 'a's. The cases above hold no 0x01
+    // before the terminator at any alignment but the offset the word
+    // containing the terminator happens to start at. So: every byte value
+    // in that lane, at every alignment, against the scalar `std.mem.len`.
+    // A fault planted in the lane arithmetic (a borrow read one lane
+    // early) has to fail this test; it was checked to.
+    const gpa = std.testing.allocator;
+    for (0..word_bytes) |offset| {
+        for (0..word_bytes) |len| {
+            // Two words past the start, so the terminator can sit in the
+            // second word of the scan with a full word behind it.
+            const cap = offset + 2 * word_bytes + len + 1;
+            const buf = try gpa.alloc(u8, cap);
+            defer gpa.free(buf);
+            var value: usize = 1;
+            while (value < 256) : (value += 1) {
+                @memset(buf, @intCast(value));
+                buf[offset + len] = 0;
+                // The bytes after the terminator in its word are the same
+                // value again: the scan must not read past the terminator
+                // into them and report a later lane either.
+                const s: [*:0]const u8 = @ptrCast(buf.ptr + offset);
+                try std.testing.expectEqual(len, cstrlen(s));
+                try std.testing.expectEqual(std.mem.len(s), cstrlen(s));
+            }
+            // Every value, then, and a second lane carrying a different
+            // value after the terminator: a scan that skipped the
+            // terminator lane entirely would run on into this fill and
+            // report a longer length.
+            @memset(buf, 0xff);
+            buf[offset] = 0x01;
+            if (len > 0) buf[offset + len - 1] = 0x01;
+            buf[offset + len] = 0;
+            const short: [*:0]const u8 = @ptrCast(buf.ptr + offset);
+            try std.testing.expectEqual(len, cstrlen(short));
+        }
+    }
+}
+
 test "the working directory is quoted data in the system prompt" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
@@ -12755,6 +12799,46 @@ test "the ACP mailbox queue delivers frames in order across the ring wrap" {
         gpa.free(frame);
     }
     try std.testing.expectEqual(max_acp_queued_frames, i);
+}
+
+test "the ACP mailbox delivers every frame once, in order, across two threads" {
+    // The single-threaded ring test above cannot see a lost wakeup or a
+    // frame delivered twice: the reader thread pushes while the protocol
+    // loop pops, and backpressure makes the producer block on a full queue
+    // exactly while the consumer is between frames. So push from a spawned
+    // thread and pop here, more frames than the queue holds (the producer
+    // must wait for room, not overwrite), and require the sequence back
+    // byte for byte: a frame skipped, duplicated or reordered fails the
+    // comparison at its index. The join is the producer finishing; the
+    // consumer drains what is left only after `finish`, as `runAcp` does
+    // when the reader ends.
+    const gpa = std.testing.allocator;
+    var mailbox: AcpMailbox = .{ .io = std.testing.io, .gpa = gpa };
+    defer mailbox.deinit();
+    const total = max_acp_queued_frames * 2 + 7;
+    const Produce = struct {
+        fn run(mb: *AcpMailbox, count: usize) void {
+            var n: usize = 0;
+            while (n < count) : (n += 1) {
+                const frame = std.fmt.allocPrint(mb.gpa, "f{d}", .{n}) catch return;
+                mb.push(frame) catch {
+                    mb.gpa.free(frame);
+                    return;
+                };
+            }
+            mb.finish();
+        }
+    };
+    const producer = try std.Thread.spawn(.{}, Produce.run, .{ &mailbox, total });
+    defer producer.join();
+    var i: usize = 0;
+    while (mailbox.pop()) |frame| : (i += 1) {
+        defer gpa.free(frame);
+        const want = try std.fmt.allocPrint(gpa, "f{d}", .{i});
+        defer gpa.free(want);
+        try std.testing.expectEqualStrings(want, frame);
+    }
+    try std.testing.expectEqual(total, i);
 }
 
 fn acpReaderThread(mailbox: *AcpMailbox) void {
