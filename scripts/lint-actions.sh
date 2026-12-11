@@ -63,7 +63,11 @@
 # The rules are asked of the workflows and composite actions alike, and a
 # document with no `jobs:` (a Dependabot schedule, a composite action) is
 # skipped rather than reported against: the checks that need a job list have
-# nothing to say about one.
+# nothing to say about one. A document matching none of those kinds -- no
+# `jobs:`, no `runs.steps`, no `updates:` -- is refused rather than
+# skipped: it names no runner work, so passing it reads in review as a
+# checked workflow while gating nothing, the fewer-results-than-cases
+# pass the empty and non-mapping refusals below already make.
 set -eu
 : "${1:?usage: lint-actions.sh <yaml> [yaml ...]}"
 python3 - "$@" <<'PYTHON'
@@ -259,6 +263,23 @@ for filename in sys.argv[1:]:
         bad = True
         continue
     if not isinstance(jobs_node, yaml.MappingNode):
+        # A document that is neither a workflow, a composite action nor a
+        # Dependabot schedule names no runner work at all: no `jobs:`, no
+        # composite `runs.steps`, no `updates:`. Skipping it passed a bare
+        # `name: ci` (and an emptied workflow's remains) green as a checked
+        # document while every rule below had nothing to ask -- fewer
+        # results than cases. Refused at its first key, as an empty
+        # document is refused at line 1. The kinds that do name work fall
+        # through: a Dependabot schedule carries `updates:`, a composite
+        # action carries `runs.steps`.
+        runs_steps = fields(root.get("runs")).get("steps")
+        if "updates" not in root and not (isinstance(runs_steps, yaml.SequenceNode) and runs_steps.value):
+            print(
+                f"{filename}:{line_of(document)}: the document is neither a workflow, a composite action nor a Dependabot schedule, so no rule here has anything to check and it gates nothing",
+                file=sys.stderr,
+            )
+            bad = True
+            continue
         # A composite action's steps run in the calling job, so its checkout
         # is asked the persist-credentials question here rather than skipped
         # with the workflow rules it has no jobs for.

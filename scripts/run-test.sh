@@ -21,9 +21,37 @@
 # the count and the causes sit together.
 #
 # Usage: run-test.sh <command...>
+#
+# Refuse a zig test run that ran no test binary (exit 2), never pass it:
+# the wrapped status alone reads green over a `zig` shim that prints the
+# summary and runs nothing, or a filter that matched an empty binary --
+# fewer results than cases. The refusal applies only where the command
+# is recognisably a zig test invocation (`zig ... test...`, by argv);
+# any other command is a generic skip-counting wrapper (the self-test
+# drives it with synthetic `sh -c` commands) and keeps the wrapped
+# status, because it decides nothing about zig output. Where it does
+# apply, the wrapper requires the `steps succeeded` summary plus at
+# least one per-binary `run test` line (timed or cached) before it
+# trusts the status.
 set -eu
 
 test "${1:-}" != "" || { echo "usage: run-test.sh <command...>" >&2; exit 2; }
+
+# Whether the wrapped command is a zig test run, read off argv before it
+# runs: the basename of $1 is `zig` (or a path to it) and some later word
+# is `test` or `test-sanitize`. A generic command (`sh -c ...`) never
+# matches, so the refusal below cannot turn a non-zig command's output
+# into a verdict about tests it never ran.
+is_zig_test=0
+case "${1##*/}" in
+zig | zig.exe)
+  for _word in "$@"; do
+    case "$_word" in
+    test | test-sanitize) is_zig_test=1 ;;
+    esac
+  done
+  ;;
+esac
 
 missing=
 for tool in rg ast-grep; do
@@ -103,6 +131,37 @@ fi
 # a cache hit (no time at all) and a re-run that grew are read off the same
 # line. Naming the cached count above is what keeps a missing time from
 # reading as a zero-second step that was compared against nothing.
+#
+# Refuse a zig test run with no verdict behind it before trusting
+# `status` (see the header): a passing zig invocation whose output holds
+# no `steps succeeded` summary ran no test step this wrapper can name
+# (a shim `zig`, a wrong subcommand, an empty capture), and one whose
+# summary names no `run test` binary line ran none either. Exit 2 is the
+# wrapper's own refusal, distinct from the run's status, so a no-work
+# pass cannot merge as a measured pass. A non-zig command keeps the
+# wrapped status and the skip counting above, as the self-test drives.
+if [ "$is_zig_test" -eq 1 ]; then
+  grep_rc=0
+  grep -q 'steps succeeded' "$tmp" || grep_rc=$?
+  if [ "$grep_rc" -eq 1 ]; then
+    echo "tests: this zig test run printed no 'steps succeeded' summary, so it ran no test step this wrapper can name and decides nothing" >&2
+    exit 2
+  fi
+  if [ "$grep_rc" -gt 1 ]; then
+    echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
+    exit 2
+  fi
+  grep_rc=0
+  grep -qE '^[+|].*run test( |$)' "$tmp" || grep_rc=$?
+  if [ "$grep_rc" -eq 1 ]; then
+    echo "tests: the summary names no 'run test' binary line, so no test binary ran and this run decides nothing" >&2
+    exit 2
+  fi
+  if [ "$grep_rc" -gt 1 ]; then
+    echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
+    exit 2
+  fi
+fi
 if grep -q 'steps succeeded' "$tmp"; then
   # No pipeline here runs under pipefail, so the grep's status is read by
   # holding its lines first and walking the file: a grep that found nothing

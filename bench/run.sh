@@ -156,7 +156,9 @@ for agent in $agents; do
 		case "$mode_line" in
 		*"
 "*)
-			mode_line="$mode_line "
+			printf '%s: %s built %s, not the one-line ReleaseSmall version; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$agent" "$mode_line" >&2
+			skipped=2
+			continue
 			;;
 		esac
 		case "$mode_line" in
