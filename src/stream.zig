@@ -101,10 +101,10 @@ pub fn keepRunnableCalls(gpa: std.mem.Allocator, calls: *std.ArrayList(chat_mod.
             dropped.missing_id +|= 1;
         } else if (call.name.len == 0) {
             dropped.missing_name +|= 1;
-        } else if (!argumentsAreAnObject(gpa, call.args.items)) {
-            dropped.invalid_arguments +|= 1;
         } else if (indexOfCallId(calls.items[0..kept], call.id) != null) {
             dropped.duplicate +|= 1;
+        } else if (!argumentsAreAnObject(gpa, call.args.items)) {
+            dropped.invalid_arguments +|= 1;
         } else {
             calls.items[kept] = call.*;
             kept += 1;
@@ -1648,7 +1648,23 @@ test "a dropped tool call is reported, and a turn that dropped none is not" {
     try std.testing.expect(std.mem.indexOf(u8, notice, "not dispatched") != null);
 
     // A second delivery of one call is the other reason, and it is named where
-    // it happens, so the notice stays null for it.
+    // it happens, so the notice stays null for it. A delivery whose arguments
+    // were cut mid-stream is still that second delivery, not an invalid call:
+    // the id check runs before the arguments are validated, so the duplicate
+    // is refused on the cheap comparison and never pays a validation of bytes
+    // that are about to be freed.
+    const cut_twice = "{\"choices\":[{\"delta\":{\"tool_calls\":[" ++
+        "{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.zig\\\"}\"}}," ++
+        "{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.zig\"}}" ++
+        "]}}]}";
+    var cut: std.ArrayList(chat_mod.ToolCall) = .empty;
+    try applyFrame(arena, arena, cut_twice, &result, &cut, &out_buf, &unparsable);
+    const cut_dropped = keepRunnableCalls(arena, &cut);
+    try std.testing.expectEqual(@as(usize, 1), cut_dropped.duplicate);
+    try std.testing.expectEqual(@as(usize, 0), cut_dropped.invalid_arguments);
+    try std.testing.expectEqual(@as(usize, 0), cut_dropped.unusable());
+    try std.testing.expectEqual(@as(usize, 1), cut.items.len);
+
     const twice = "{\"choices\":[{\"delta\":{\"tool_calls\":[" ++
         "{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.zig\\\"}\"}}," ++
         "{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.zig\\\"}\"}}" ++
