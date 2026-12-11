@@ -26,6 +26,17 @@
 # is the same binary with no test selected, and every other row is reported net
 # of it, so what is left is the path rather than process start.
 #
+# The level measured here is the level that ships. Release builds in the
+# Makefile name only `-Dtarget=` triples (x86_64/aarch64 linux-musl, macos)
+# with no `-Dcpu=`, so `standardTargetOptions` resolves them to each
+# architecture's baseline CPU. A bare `zig test` with no `-mcpu` instead
+# resolves to the build machine's native CPU, so a vector change measured
+# here was measured on a wider level than any shipped binary runs, and the
+# baseline it was compared against was recorded at that wider level too.
+# Pin `-mcpu=baseline` so base and candidate agree with the shipped level
+# on every machine. A host that cannot run the baseline fails the build
+# below rather than silently measuring the native level.
+#
 # One worry this had to answer: a test allocates through std.testing.allocator,
 # which is a DebugAllocator, and the shipped binary does not. It links no libc,
 # so its init.gpa is std.heap.smp_allocator. Measured on the frame path, the
@@ -140,7 +151,7 @@ measure() {
 	# sample does not work: zig sees the inputs are unchanged, skips emitting,
 	# and leaves no binary to run.
 	rm -f "$bin"
-	if ! "$zig" test -fno-strip -OReleaseFast \
+	if ! "$zig" test -fno-strip -OReleaseFast -mcpu=baseline \
 		--dep build_options --dep copy -Mroot=src/main.zig -Mbuild_options="$opts" \
 		-fno-builtin -Mcopy=src/copy.zig \
 		--cache-dir "$root/.zig-cache" --global-cache-dir "$ZIG_GLOBAL_CACHE_DIR" \
@@ -267,9 +278,9 @@ measure() {
 # run, which is what every other row is measured net of.
 baseline_row=$(measure zzzz_no_such_test baseline) || exit 2
 baseline=${baseline_row%% *}
-printf '%-32s %14s %14s\n' path instructions instr_per_unit
+printf '%-36s %14s %14s\n' 'path (mcpu=baseline)' instructions instr_per_unit
 printf '%s\n' "--------------------------------------------------------------------------"
-printf '%-32s %14s %14s\n' baseline "$baseline" -
+printf '%-36s %14s %14s\n' baseline "$baseline" -
 
 # Every row this run measured, so the baseline can be checked the other way
 # round as well: a path recorded there that no row here measures is a guard
@@ -311,7 +322,7 @@ while IFS='|' read -r name filter units; do
 			exit 2
 		fi
 	fi
-	printf '%-32s %14s %14s\n' "$name" "$value" "$per"
+	printf '%-36s %14s %14s\n' "$name" "$value" "$per"
 	printf '%s\n' "$name" >>"$work/measured"
 
 	if [ "${1:-}" = --check ]; then
