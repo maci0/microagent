@@ -4285,8 +4285,12 @@ fn run(
         // word about the ceiling that cut it.
         if (turn + 1 == opts.max_turns)
             net.note(io, arena, "microagent: last turn (--max-turns {d})\n", .{opts.max_turns});
-        if (opts.context_window == null)
+        if (opts.context_window == null) {
             try conversation_mod.compactMessages(io, gpa, msgs, turn_arena, &compaction_floor);
+            // Compaction rewrites the conversation in place, so a memo of
+            // its contents from before cannot stand after it.
+            context.tool_history = null;
+        }
         // `.wants_tools` keeps the loop going, and `.cut_off` is the budget
         // ending the run mid-turn, so neither is a finished run.
         var turn_failed: u64 = 0;
@@ -4692,6 +4696,14 @@ const ContextEstimate = struct {
     message_bytes: usize = 0,
     prompt_tokens: u64 = 0,
     received_response: bool = false,
+    /// Whether the conversation held a tool message the last time it was
+    /// asked, and the length it held then, so a second ask at a length
+    /// already asked in this turn keeps its answer instead of passing over
+    /// the whole conversation again. A different length is asked fresh,
+    /// so an append or a compaction between asks cannot keep a stale
+    /// answer.
+    tool_history: ?bool = null,
+    tool_history_at: usize = 0,
 
     fn estimate(self: ContextEstimate, framing_bytes: usize, message_bytes: usize) u64 {
         if (self.prompt_tokens != 0 and message_bytes >= self.message_bytes)
@@ -4702,6 +4714,21 @@ const ContextEstimate = struct {
 
 fn hasToolHistory(messages: []const u8) bool {
     return std.mem.indexOf(u8, messages, "\"role\":\"tool\"") != null;
+}
+
+/// `ContextEstimate`'s memo of `hasToolHistory`, keyed by the length it
+/// was measured at: a length already asked keeps its answer, and any
+/// other length is asked fresh and remembered. Callers append to the
+/// conversation or rewrite it in place between asks, so no length is
+/// assumed to keep its answer past the ask that measured it.
+fn memoizedToolHistory(context: *ContextEstimate, messages: []const u8) bool {
+    if (context.tool_history) |found| {
+        if (context.tool_history_at == messages.len) return found;
+    }
+    const found = hasToolHistory(messages);
+    context.tool_history = found;
+    context.tool_history_at = messages.len;
+    return found;
 }
 
 /// One request and everything its answer causes: the completion, the assistant
@@ -4748,7 +4775,7 @@ fn runTurn(
         const input_budget = @min(trigger, window - reserved - margin);
         const estimate = context.estimate(framing_bytes, msgs.items.len);
         if (estimate > input_budget and blk: {
-            const found = hasToolHistory(msgs.items);
+            const found = memoizedToolHistory(context, msgs.items);
             msg_has_tool_history = found;
             break :blk found;
         }) {
@@ -4791,7 +4818,7 @@ fn runTurn(
                 const before = msgs.items.len;
                 const limit = before -| 1;
                 var floor: usize = 0;
-                if (has_tool_history orelse hasToolHistory(msgs.items))
+                if (has_tool_history orelse memoizedToolHistory(context, msgs.items))
                     try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, limit, limit - limit / 8);
                 if (msgs.items.len != before or request_opts.max_tokens > 1) {
                     if (msgs.items.len != before) context.prompt_tokens = 0 else request_opts.max_tokens = @max(request_opts.max_tokens / 2, 1);
@@ -6729,13 +6756,22 @@ fn finishTurn(
             capped_said = true;
             net.note(io, arena, "microagent: this turn's tool results reached the {d} byte ceiling ({d} carried so far); results that do not fit the remaining room are markers, the calls themselves still ran, and the model is told which\n", .{ max_turn_tool_output, carried });
         }
-        var tool_msg = chat_mod.JsonBuf.initCapacity(arena, @min(tool_result_message_bytes, result_bytes.len + tool_result_message_scaffolding_bytes));
-        try tool_msg.writer().writeAll(",{\"role\":\"tool\",\"tool_call_id\":");
-        try chat_mod.writeJsonString(tool_msg.writer(), call.id);
-        try tool_msg.writer().writeAll(",\"content\":");
-        try chat_mod.writeJsonString(tool_msg.writer(), result_bytes);
-        try tool_msg.writer().writeAll("}");
-        try msgs.appendSlice(gpa, tool_msg.items());
+        // Written straight into the conversation, on `appendMessage`'s
+        // rule: a scratch buffer here copied every tool message twice
+        // (encode, then appendSlice) on the per-turn path. The spare
+        // capacity is taken first, sized at the result's length under the
+        // ceiling, so a full-size result stays off the doubling ladder.
+        // Adoption emptied the list, so a failed write hands it back.
+        try msgs.ensureUnusedCapacity(gpa, @min(tool_result_message_bytes, result_bytes.len + tool_result_message_scaffolding_bytes));
+        var tool_msg = Io.Writer.Allocating.fromArrayList(gpa, msgs);
+        errdefer msgs.* = tool_msg.toArrayList();
+        defer tool_msg.deinit();
+        try tool_msg.writer.writeAll(",{\"role\":\"tool\",\"tool_call_id\":");
+        try chat_mod.writeJsonString(&tool_msg.writer, call.id);
+        try tool_msg.writer.writeAll(",\"content\":");
+        try chat_mod.writeJsonString(&tool_msg.writer, result_bytes);
+        try tool_msg.writer.writeAll("}");
+        msgs.* = tool_msg.toArrayList();
     }
     try logUsage(io, arena, usage, result, acp_sink);
 }
