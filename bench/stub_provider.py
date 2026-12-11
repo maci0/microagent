@@ -55,7 +55,7 @@ _failure_lock = threading.Lock()
 _cache_lock = threading.Lock()
 
 
-def _word_stream(count: int) -> bytes:
+def _word_stream(count: int) -> bytearray:
     # Every frame is the same bytes on every request, so shelled once here the
     # per-request path writes them instead of rebuilding each frame's
     # chunk header 5000 times over (once per request, not once per frame).
@@ -90,16 +90,21 @@ def _word_stream(count: int) -> bytes:
     # the index without a str-then-encode round trip. Measured ~15% off
     # the 250k-frame build (43 ms -> 37 ms); frames are cached after the
     # first build, so this is startup the first request to a fresh count
-    # pays, not per-request work.
+    # pays, not per-request work. The header and prefix are constant within
+    # a run, so they are joined once per run (`head`): three extends per
+    # frame instead of four, same bytes in the same order (~40 ms -> ~33 ms
+    # median at the cap, interleaved). The caller owns the final `bytes()`
+    # copy: `_body_for` extends the tail onto this bytearray and copies
+    # once, rather than this copy plus the-concat copy the `+` spelling
+    # paid for the whole body.
     for digits in range(1, len(str(count)) + 1):
-        header = b"%x\r\n" % (fixed + digits)
+        head = b"%x\r\n" % (fixed + digits) + prefix
         lo = 0 if digits == 1 else 10 ** (digits - 1)
         for i in range(lo, min(count, 10**digits)):
-            extend(header)
-            extend(prefix)
+            extend(head)
             extend(b"%d" % i)
             extend(suffix)
-    return bytes(body)
+    return body
 
 
 def _stop_tail(count: int) -> bytes:
@@ -141,7 +146,9 @@ def _body_for(count: int) -> bytes:
         cached = Handler._body_cache  # noqa: SLF001
         if cached[0] == count:
             return cached[1]
-        body = _word_stream(count) + _stop_tail(count)
+        frames = _word_stream(count)
+        frames.extend(_stop_tail(count))
+        body = bytes(frames)
         # because: _body_cache is Handler's own cache, written by this helper for
         # the class that owns it; there is no public alias for it to use instead
         Handler._body_cache = (count, body)  # noqa: SLF001

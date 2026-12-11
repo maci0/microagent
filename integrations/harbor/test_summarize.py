@@ -9,7 +9,9 @@ count), and the task-name refusal (a trial naming no task is refused rather
 than read off its directory, which would pass it as a distinct task).
 """
 
+import contextlib
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -28,7 +30,36 @@ def expect(condition: object, detail: object) -> None:
         raise AssertionError(detail)
 
 
-def summarize_job(stats: object, rows: list[str]) -> subprocess.CompletedProcess:
+class Completed:
+    """The slice of `subprocess.CompletedProcess` these tests read.
+
+    `summarize.main()` returns the exit code the script raises as
+    `SystemExit(main())`, and its `print`s resolve `sys.stdout`/`sys.stderr`
+    at call time, so capturing those streams around an in-process call reads
+    the same text and code the subprocess produced -- without a fresh
+    interpreter per case (~26 ms each, most of this suite's wall time).
+    One subprocess smoke test below still pins the script-as-program wiring.
+    """
+
+    def __init__(self, returncode: int, stdout: str, stderr: str) -> None:
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def run_summarize(*args: str) -> Completed:
+    argv = sys.argv
+    sys.argv = ["summarize.py", *args]
+    stdout, stderr = io.StringIO(), io.StringIO()
+    try:
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            returncode = summarize.main()
+    finally:
+        sys.argv = argv
+    return Completed(returncode, stdout.getvalue(), stderr.getvalue())
+
+
+def summarize_job(stats: object, rows: list[str]) -> Completed:
     with tempfile.TemporaryDirectory() as tmp:
         job = Path(tmp) / "job"
         job.mkdir()
@@ -37,13 +68,7 @@ def summarize_job(stats: object, rows: list[str]) -> subprocess.CompletedProcess
             trial = job / f"trial{index}"
             trial.mkdir()
             (trial / "result.json").write_text(row, encoding="utf-8")
-        # because: this test runs only the repository's own summarizer over a synthetic job directory
-        return subprocess.run(  # noqa: S603
-            [sys.executable, str(HERE / "summarize.py"), str(job)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        return run_summarize(str(job))
 
 
 class WallTime(unittest.TestCase):
@@ -196,22 +221,10 @@ class Mean(unittest.TestCase):
             (trial / "result.json").write_text(
                 '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}', encoding="utf-8"
             )
-            # because: this test runs only the repository's own summarizer over a synthetic job directory
-            result = subprocess.run(  # noqa: S603
-                [sys.executable, str(HERE / "summarize.py"), str(job), "00000000000000000001"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            result = run_summarize(str(job), "00000000000000000001")
             expect(result.returncode == 0, result.stderr)
             expect("mean reward over 1 scored: 1.000" in result.stdout, result.stdout)
-            # because: this test runs only the repository's own summarizer over a synthetic job directory
-            refused = subprocess.run(  # noqa: S603
-                [sys.executable, str(HERE / "summarize.py"), str(job), "000"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            refused = run_summarize(str(job), "000")
             expect(refused.returncode == 2, refused.stderr)
 
 
@@ -230,13 +243,7 @@ class SampleRefusals(unittest.TestCase):
             )
             stopped = job / "trial1"
             stopped.mkdir()
-            # because: this test runs only the repository's own summarizer over a synthetic job directory
-            result = subprocess.run(  # noqa: S603
-                [sys.executable, str(HERE / "summarize.py"), str(job)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            result = run_summarize(str(job))
             expect(result.returncode == 1, result.stderr)
             expect("with no result" in result.stderr, result.stderr)
             expect(result.stdout == "", result.stdout)
@@ -255,13 +262,7 @@ class SampleRefusals(unittest.TestCase):
             (trial / "result.json").write_text(
                 '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}', encoding="utf-8"
             )
-            # because: this test runs only the repository's own summarizer over a synthetic job directory
-            short = subprocess.run(  # noqa: S603
-                [sys.executable, str(HERE / "summarize.py"), str(job), "2"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            short = run_summarize(str(job), "2")
             expect(short.returncode == 1, short.stderr)
             expect("tasks were asked" in short.stderr, short.stderr)
             expect(short.stdout == "", short.stdout)
@@ -304,6 +305,30 @@ class SampleRefusals(unittest.TestCase):
         non_object = summarize_job({}, ["[1,2]"])
         expect(non_object.returncode == 1, non_object.stderr)
         expect("is not a result object" in non_object.stderr, non_object.stderr)
+
+
+class ScriptWiring(unittest.TestCase):
+    def test_script_still_runs_as_a_program(self) -> None:
+        # The cases above call `main()` in-process; this one spawn pins that
+        # `python3 summarize.py JOB` still wires argv to the same exit code.
+        with tempfile.TemporaryDirectory() as tmp:
+            job = Path(tmp) / "job"
+            job.mkdir()
+            (job / "result.json").write_text('{"stats":{}}', encoding="utf-8")
+            trial = job / "trial0"
+            trial.mkdir()
+            (trial / "result.json").write_text(
+                '{"task_name":"a","verifier_result":{"rewards":{"reward":1}}}', encoding="utf-8"
+            )
+            # because: this test runs only the repository's own summarizer over a synthetic job directory
+            result = subprocess.run(  # noqa: S603
+                [sys.executable, str(HERE / "summarize.py"), str(job)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            expect(result.returncode == 0, result.stderr)
+            expect("mean reward over 1 scored: 1.000" in result.stdout, result.stdout)
 
 
 if __name__ == "__main__":
