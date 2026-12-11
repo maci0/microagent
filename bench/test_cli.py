@@ -670,7 +670,10 @@ def check(binary: Path, root: Path, url: str) -> None:
     expect(result.returncode == 0 and not Provider.seen and not result.stdout, result.stderr)
     task = "x" * (300 * 1024)
     result = invoke(binary, root, url, ["--repl"], task + "\n")
-    expect(result.returncode == 0 and Provider.seen[0]["messages"][-1]["content"] == task, result.stderr)
+    expect(
+        result.returncode == 0 and len(Provider.seen) == 1 and Provider.seen[0]["messages"][-1]["content"] == task,
+        result.stderr,
+    )
     result = invoke(binary, root, url, ["--repl"], "x" * (32 * 1024 * 1024 + 1) + "\n")
     expect(result.returncode == 2 and "REPL prompt" in result.stderr and not Provider.seen, result.stderr)
 
@@ -1070,17 +1073,25 @@ def check_reasoning_config(binary: Path, root: Path, url: str) -> None:
             MICROAGENT_CONFIG=str(path),
             MICROAGENT_REASONING_EFFORT=environment,
         )
-        expect(result.returncode == 0 and Provider.seen[0]["reasoning"] == {"effort": expected}, result)
+        expect(
+            result.returncode == 0
+            and len(Provider.seen) == 1
+            and Provider.seen[0]["reasoning"] == {"effort": expected},
+            result,
+        )
     path.write_text('reasoning_effort = "typo"\n')
     result = invoke(binary, root, url, ["invalid reasoning"], "", MICROAGENT_CONFIG=str(path))
     expect(result.returncode == 2 and not Provider.seen and "config key reasoning_effort" in result.stderr, result)
     result = invoke(
         binary, root, url, ["--reasoning-effort", "low", "override invalid config"], "", MICROAGENT_CONFIG=str(path)
     )
-    expect(result.returncode == 0 and Provider.seen[0]["reasoning"] == {"effort": "low"}, result)
+    expect(
+        result.returncode == 0 and len(Provider.seen) == 1 and Provider.seen[0]["reasoning"] == {"effort": "low"},
+        result,
+    )
     path.write_text('reasoning_effort = ""\n')
     result = invoke(binary, root, url, ["default reasoning"], "", MICROAGENT_CONFIG=str(path))
-    expect(result.returncode == 0 and "reasoning" not in Provider.seen[0], result)
+    expect(result.returncode == 0 and len(Provider.seen) == 1 and "reasoning" not in Provider.seen[0], result)
 
 
 def check_provider_headers(binary: Path, root: Path, url: str) -> None:
@@ -1096,7 +1107,7 @@ def check_provider_headers(binary: Path, root: Path, url: str) -> None:
     ):
         path.write_text(f'impersonate = "{preset}"\n')
         result = invoke(binary, root, url, ["agent identity"], "", MICROAGENT_CONFIG=str(path))
-        expect(result.returncode == 0, result)
+        expect(result.returncode == 0 and len(Provider.seen) == 1, result)
         sent = Provider.post_headers[-1]
         expect(sent.get("user-agent", "").startswith(agent), sent)
         if companion:
@@ -1228,13 +1239,13 @@ def check_model_limits(binary: Path, root: Path, url: str) -> None:
     env = {"MICROAGENT_CONFIG": str(path)}
 
     result = invoke(binary, root, url, ["hello"], "", **env)
-    expect(result.returncode == 0 and Provider.seen[0]["max_tokens"] == 1024, result)
+    expect(result.returncode == 0 and len(Provider.seen) == 1 and Provider.seen[0]["max_tokens"] == 1024, result)
     result = invoke(binary, root, url, ["hello"], "", MICROAGENT_MAX_TOKENS="512", **env)
-    expect(result.returncode == 0 and Provider.seen[0]["max_tokens"] == 512, result)
+    expect(result.returncode == 0 and len(Provider.seen) == 1 and Provider.seen[0]["max_tokens"] == 512, result)
     result = invoke(binary, root, url, ["--max-tokens", "1536", "hello"], "", MICROAGENT_MAX_TOKENS="512", **env)
-    expect(result.returncode == 0 and Provider.seen[0]["max_tokens"] == 1536, result)
+    expect(result.returncode == 0 and len(Provider.seen) == 1 and Provider.seen[0]["max_tokens"] == 1536, result)
     result = invoke(binary, root, url, ["--max-tokens", "9000", "hello"], "", **env)
-    expect(result.returncode == 0 and 0 < Provider.seen[0]["max_tokens"] < 9000, result)
+    expect(result.returncode == 0 and len(Provider.seen) == 1 and 0 < Provider.seen[0]["max_tokens"] < 9000, result)
     result = invoke(binary, root, url, ["--model", "b", "hello"], "", **env)
     expect(result.returncode == 3 and not Provider.seen and "leaves no output room" in result.stderr, result)
     path.write_text('[model_limits."a"]\nmax_tokens = 0\n')
@@ -1249,7 +1260,10 @@ def check_long_context(binary: Path, root: Path, url: str) -> None:
     path.write_text(task)
     for source, stdin in ((str(path), ""), ("-", task)):
         result = invoke(binary, root, url, ["--prompt-file", source], stdin)
-        expect(result.returncode == 0 and Provider.seen[0]["messages"][-1]["content"] == task, result.stderr)
+        expect(
+            result.returncode == 0 and len(Provider.seen) == 1 and Provider.seen[0]["messages"][-1]["content"] == task,
+            result.stderr,
+        )
     result = invoke(binary, root, url, ["--prompt-file", "-", "another task"], task)
     expect(result.returncode == 2 and not Provider.seen, result.stderr)
 
@@ -1275,7 +1289,10 @@ def check_long_context(binary: Path, root: Path, url: str) -> None:
     Provider.reset()
     big_task = "abc " * 2_900_000
     result = invoke(binary, root, url, ["--prompt-file", "-"], big_task, **env)
-    expect(result.returncode == 0 and Provider.seen[0]["messages"][-1]["content"] == big_task, result.stderr)
+    expect(
+        result.returncode == 0 and len(Provider.seen) == 1 and Provider.seen[0]["messages"][-1]["content"] == big_task,
+        result.stderr,
+    )
 
     Provider.reset()
     Provider.context_rejections = 1
@@ -1297,7 +1314,7 @@ def check_claude_cache(binary: Path, root: Path, url: str) -> None:
         Provider.reset()
         path.write_text("" if setting is None else f'prompt_cache = "{setting}"\n')
         result = invoke(binary, root, url, ["--model", model, "hello"], "", MICROAGENT_CONFIG=str(path))
-        expect(result.returncode == 0, result)
+        expect(result.returncode == 0 and len(Provider.seen) == 1, result)
         body = Provider.seen[0]
         system = body["messages"][0]["content"]
         if ttl is not None:

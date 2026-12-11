@@ -152,6 +152,11 @@ lint_versions() {
 }
 
 bad=0
+# Counted refusals, so the success line below names every case it ran: a run
+# that silently reached fewer of them (a dropped expect call) would otherwise
+# print the same verdict as the full run, and the count is the only evidence
+# the cases named in that line ran at all.
+expect_ran=0
 # The pin the lock currently carries, read before anything is perturbed, for the
 # reason the case that uses it says. An empty read is refused rather than matched
 # against nothing: a sed matching no line edits nothing, lint-versions passes on
@@ -174,6 +179,7 @@ echo "the tree as it stands: accepted, as it should"
 expect() {
   label="$1"
   file="$2"
+  expect_ran=$((expect_ran + 1))
   shift 2
   "$@" || { echo "$label: the perturbation itself failed, so the tree was never moved and a refusal here would prove nothing" >&2; bad=1; restore; return; }
   # A perturbation that edited nothing proves nothing either: a sed matching
@@ -352,4 +358,6 @@ drop_contributing_zig() { edit_in_place "$project_contributing" "s/Zig $contribu
 expect "the Zig version in CONTRIBUTING.md" "$project_contributing" drop_contributing_zig
 
 test "$bad" -eq 0
-echo "lint-versions refuses every tree it is asked to refuse, and accepts the one it should"
+# Refuse a shrinkage: the twelve expect cases above plus the three foreign-tool cases (shellcheck, ruff, yamllint fed from PATH fakes) are the refusals this verdict claims, so a dropped case must fail the run rather than shorten it silently.
+test "$expect_ran" -eq 12 || { echo "lint-versions-selftest: ran $expect_ran expect cases, expected 12, so a case was dropped" >&2; exit 1; }
+echo "lint-versions refuses every tree it is asked to refuse ($expect_ran expect cases plus the shellcheck, ruff and yamllint foreign-version cases), and accepts the one it should"

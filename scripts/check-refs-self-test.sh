@@ -188,4 +188,4 @@ test "$status" -eq 0 ||
 printf '%s' "$out" | grep -q "$tmp/shared.md: cites" &&
   fail "a converged repair still reads as a finding, so FIX=1 has to be run twice: $out"
 
-echo "check-refs-self-test: 8 cases passed"
+echo "check-refs-self-test: 8 cases passed (1 qualified, 2 repair, 3 bare-comment, 4 bare-code, 5 clean-pair-silent, 6 named-report, 7 wrapped, 8 shared-line-converges)"
