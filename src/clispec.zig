@@ -457,6 +457,155 @@ test "concurrent status lines equal the inline lines, call for call" {
     try std.testing.expect(!std.mem.eql(u8, inline_status_one, inline_status_two));
 }
 
+// The test above compares threaded bytes with inline bytes, but on
+// `std.testing.io` -- which has no threads, so `Group.concurrent` runs each
+// job inline on this thread and the gate cannot force a second thread --
+// that comparison proves only that one call of each kind agrees with
+// itself. This repeats it over `Io.Threaded`, with the pretty spelling the
+// tty path prints (the compact tests above never exercise `indent` or the
+// pretty `first`/`depth` walk), pre-filling every destination with noise so
+// an unwritten or short result shows, and counting overlap: each job
+// raises the in-flight count and records the high-water mark before the
+// barrier, so a run that fell back to one thread at a time -- or ran on a
+// single-core host -- is skipped rather than passing as a threaded proof.
+// Equality is byte-for-byte, the contract `writeSetup`/`writeUpdateStatus`
+// already keep on a pipe.
+test "threaded pretty status lines equal the inline lines, with overlap proven" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    if (cpu_count < 2) return error.SkipZigTest;
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    const one_status = UpdateStatus{
+        .tag = "v9",
+        .page = "https://example.test/v9",
+        .running = "v1",
+        .relation = "behind",
+        .current = false,
+        .changed = true,
+        .path = "/bin/microagent",
+    };
+    const two_status = UpdateStatus{
+        .tag = "v10",
+        .page = "https://example.test/v10",
+        .running = "v2",
+        .relation = "older",
+        .current = true,
+        .changed = false,
+        .path = null,
+    };
+    const inline_setup_one = try setupJson(arena, true, "/tmp/one", true);
+    const inline_setup_two = try setupJson(arena, false, "/tmp/two", true);
+    const inline_status_one = try updateStatusJson(arena, one_status, true);
+    const inline_status_two = try updateStatusJson(arena, two_status, true);
+    try std.testing.expect(std.mem.indexOfScalar(u8, inline_setup_one, '\n') != null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, inline_status_one, '\n') != null);
+    // Noise-filled destinations: a job that wrote nothing, or wrote to the
+    // wrong slot, leaves 0xaa where the inline bytes belong.
+    const noise = try arena.dupe(u8, inline_setup_one);
+    @memset(noise, 0xaa);
+    var setup_one_slot: ?[]u8 = noise;
+    var setup_two_slot: ?[]u8 = noise;
+    var status_one_slot: ?[]u8 = noise;
+    var status_two_slot: ?[]u8 = noise;
+    var gate: std.Io.Event = .unset;
+    var in_flight: std.atomic.Value(u32) = .init(0);
+    var max_in_flight: std.atomic.Value(u32) = .init(0);
+    const Calls = struct {
+        fn enter(active: *std.atomic.Value(u32), high: *std.atomic.Value(u32)) void {
+            const now = active.fetchAdd(1, .acq_rel) + 1;
+            var seen = high.load(.acquire);
+            while (now > seen) {
+                if (high.cmpxchgWeak(seen, now, .acq_rel, .acquire)) |prev| {
+                    seen = prev;
+                    continue;
+                }
+                break;
+            }
+        }
+        fn setup(io_: std.Io, gate_: *std.Io.Event, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32), allocator: std.mem.Allocator, changed: bool, path: []const u8, out: *?[]u8) void {
+            gate_.wait(io_) catch return;
+            enter(active, high);
+            out.* = setupJson(allocator, changed, path, true) catch null;
+            _ = active.fetchSub(1, .acq_rel);
+        }
+        fn status(io_: std.Io, gate_: *std.Io.Event, active: *std.atomic.Value(u32), high: *std.atomic.Value(u32), allocator: std.mem.Allocator, held: UpdateStatus, out: *?[]u8) void {
+            gate_.wait(io_) catch return;
+            enter(active, high);
+            out.* = updateStatusJson(allocator, held, true) catch null;
+            _ = active.fetchSub(1, .acq_rel);
+        }
+    };
+    var tasks: std.Io.Group = .init;
+    defer tasks.cancel(io);
+    try tasks.concurrent(io, Calls.setup, .{ io, &gate, &in_flight, &max_in_flight, arena, true, "/tmp/one", &setup_one_slot });
+    try tasks.concurrent(io, Calls.setup, .{ io, &gate, &in_flight, &max_in_flight, arena, false, "/tmp/two", &setup_two_slot });
+    try tasks.concurrent(io, Calls.status, .{ io, &gate, &in_flight, &max_in_flight, arena, one_status, &status_one_slot });
+    try tasks.concurrent(io, Calls.status, .{ io, &gate, &in_flight, &max_in_flight, arena, two_status, &status_two_slot });
+    gate.set(io);
+    try tasks.await(io);
+    // The overlap proof the compact test cannot give: without two jobs in
+    // flight at once this compared one thread with itself. Skip rather
+    // than pass, so a single-worker host never reads as threaded proof.
+    if (max_in_flight.load(.acquire) < 2) return error.SkipZigTest;
+    try std.testing.expectEqualSlices(u8, inline_setup_one, setup_one_slot.?);
+    try std.testing.expectEqualSlices(u8, inline_setup_two, setup_two_slot.?);
+    try std.testing.expectEqualSlices(u8, inline_status_one, status_one_slot.?);
+    try std.testing.expectEqualSlices(u8, inline_status_two, status_two_slot.?);
+    try std.testing.expect(!std.mem.eql(u8, inline_setup_one, inline_setup_two));
+    try std.testing.expect(!std.mem.eql(u8, inline_status_one, inline_status_two));
+}
+
+// Every job exactly once over `Io.Threaded`, at odd and short batch sizes
+// (fewer jobs than threads, one job, many jobs). A hand-rolled band count
+// or a pool that miscounts its jobs runs one twice and another never; the
+// per-job counter catches both, and the byte compare against the inline
+// reference -- destinations pre-filled with noise -- catches a slot no job
+// wrote or a write past its slot, over odd sizes and fewer rows than bands.
+test "every threaded job runs exactly once, at odd and short batch sizes" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const cpu_count = std.Thread.getCpuCount() catch 1;
+    if (cpu_count < 2) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const Job = struct {
+        fn run(marker: u8, runs_: *std.atomic.Value(u32), out: *[64]u8) void {
+            _ = runs_.fetchAdd(1, .acq_rel);
+            for (out, 0..) |*byte, at| byte.* = marker +% @as(u8, @intCast(at % 251));
+        }
+    };
+    for ([_]usize{ 1, 2, 5, 17 }) |count| {
+        const runs = try gpa.alloc(std.atomic.Value(u32), count);
+        defer gpa.free(runs);
+        for (runs) |*counter| counter.* = .init(0);
+        const threaded_out = try gpa.alloc([64]u8, count);
+        defer gpa.free(threaded_out);
+        for (threaded_out) |*slot| @memset(slot, 0xaa);
+        var group: std.Io.Group = .init;
+        defer group.cancel(io);
+        for (threaded_out, runs, 0..) |*slot, *counter, index| {
+            try group.concurrent(io, Job.run, .{ @as(u8, @intCast(index + 1)), counter, slot });
+        }
+        try group.await(io);
+        for (runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+        const inline_out = try gpa.alloc([64]u8, count);
+        defer gpa.free(inline_out);
+        for (inline_out) |*slot| @memset(slot, 0xaa);
+        const inline_runs = try gpa.alloc(std.atomic.Value(u32), count);
+        defer gpa.free(inline_runs);
+        for (inline_runs) |*counter| counter.* = .init(0);
+        for (inline_out, inline_runs, 0..) |*slot, *counter, index| {
+            Job.run(@as(u8, @intCast(index + 1)), counter, slot);
+        }
+        for (inline_runs) |*counter| try std.testing.expectEqual(@as(u32, 1), counter.load(.acquire));
+        for (threaded_out, inline_out) |*got_slot, *want_slot| try std.testing.expectEqualSlices(u8, want_slot, got_slot);
+    }
+}
+
 // `matchesAny` decides `error.NoMatch` before `schemaJson` writes a byte, so
 // a wrong answer is a document for a command that does not exist or a refusal
 // of one that does. The prefix form needs the space after the filter: "up"
