@@ -606,8 +606,8 @@ const prev_binary_suffix = ".prev";
 /// than the one the installed bytes superseded. No ordering of the two
 /// processes' steps makes that pair come out right, so the
 /// resolve-to-rename section runs under an exclusive advisory lock on a file
-/// beside the target, held until the rename and its directory flush are
-/// done. Advisory only: a writer that never takes it can still rename, but
+/// beside the executable's name, taken before the symlink is resolved and
+/// held until the rename and its directory flush are done. Advisory only: a writer that never takes it can still rename, but
 /// every installer of this tool takes it, which is the race here. A crashed
 /// holder loses the lock with its file descriptor, so a later update is
 /// never wedged by a stale lock file; the file itself is left in place,
@@ -716,15 +716,20 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
 fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(exe) orelse ".", .{});
     defer dir.close(io);
+    // The lock is taken on the executable's own name, before the symlink is
+    // resolved, so the resolve below runs under it: named by the resolved
+    // target, a link swapped while an installer waited would leave it
+    // holding the old target's lock and installing over a file the
+    // executable no longer names, its `.prev` beside the wrong binary.
+    var lock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const lock_path = try std.mem.print(&lock_buf, "{s}{s}", .{ std.fs.path.basename(exe), install_lock_suffix });
+    var install_lock = try dir.createFile(io, lock_path, .{ .read = true, .truncate = false, .lock = .exclusive });
+    defer install_lock.close(io);
+
     var link_buf: [std.fs.max_path_bytes]u8 = undefined;
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     const target = try net.resolveSymlinkTarget(io, dir, std.fs.path.basename(exe), &link_buf, &cur_buf, &next_buf);
-
-    var lock_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const lock_path = try std.mem.print(&lock_buf, "{s}{s}", .{ target, install_lock_suffix });
-    var install_lock = try dir.createFile(io, lock_path, .{ .read = true, .truncate = false, .lock = .exclusive });
-    defer install_lock.close(io);
 
     keepPreviousBinary(io, dir, target);
 
@@ -2124,6 +2129,61 @@ test "update: a second installer is refused the install lock while one is held" 
     var blocked = try tmp.dir.createFile(io, "microagent" ++ install_lock_suffix, .{ .read = true, .truncate = false, .lock_nonblocking = true });
     defer blocked.close(io);
     try std.testing.expect(!try blocked.tryLock(io, .exclusive));
+}
+
+// Resolving before the lock is taken splits installers across lock files: a
+// link swapped while an installer waits for the lock leaves it holding the
+// old target's lock and landing its verified bytes (and its `.prev`) on a
+// file the executable no longer names. The resolve has to happen under the
+// lock, taken on the executable's own name, so a waiter re-reads the link
+// once it holds the lock and installs where the link then points.
+test "update: an installer blocked on the lock re-resolves the symlink once it holds it" {
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exe = try tmpFile(tmp, "microagent");
+    defer std.testing.allocator.free(exe);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "real_bin", .data = "old-real" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "other_bin", .data = "old-other" });
+    try tmp.dir.symLink(io, "real_bin", "microagent", .{});
+
+    // The install lock a first installer would hold, on the executable's name.
+    var held = try tmp.dir.createFile(io, "microagent" ++ install_lock_suffix, .{ .read = true, .truncate = false, .lock = .exclusive });
+
+    const Install = struct {
+        fn run(task_io: std.Io, task_exe: []const u8, task_bytes: []const u8, done: *std.atomic.Value(bool)) void {
+            replaceBinary(task_io, task_exe, task_bytes) catch {};
+            done.store(true, .release);
+        }
+    };
+    var done = std.atomic.Value(bool).init(false);
+    var future = io.async(Install.run, .{ io, exe, @as([]const u8, "new-bytes"), &done });
+    defer _ = future.cancel(io);
+
+    // While the lock is held the installer must not have resolved or landed
+    // anything: given half a second, an installer that resolved first would
+    // already be done, over `real_bin`.
+    try net.durationMs(500).sleep(io);
+    try std.testing.expect(!done.load(.acquire));
+
+    // The link is repointed while the installer waits, then the lock frees.
+    try tmp.dir.deleteFile(io, "microagent");
+    try tmp.dir.symLink(io, "other_bin", "microagent", .{});
+    held.close(io);
+
+    var waited_ms: u64 = 0;
+    while (!done.load(.acquire) and waited_ms < 5000) : (waited_ms += 25) {
+        try net.durationMs(25).sleep(io);
+    }
+    try std.testing.expect(done.load(.acquire));
+    _ = future.await(io);
+
+    try expectFile(tmp.dir, "other_bin", "new-bytes");
+    try expectFile(tmp.dir, "other_bin.prev", "old-other");
+    try expectFile(tmp.dir, "real_bin", "old-real");
 }
 
 const asset_fixture = "{\"name\":\"" ++ asset_base ++
