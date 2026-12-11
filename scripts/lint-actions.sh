@@ -362,12 +362,27 @@ for filename in sys.argv[1:]:
         # matrix rows of a `runs-on: ${{ matrix.os }}` are checked member by
         # member, so a floating alias cannot hide behind the expression. An
         # expression no matrix in this job owns is the runner's to judge.
+        #
+        # The matrix side is read by the axis the expression names, never by
+        # sweeping every value: `${{ matrix.os }}` draws on the `os` axis
+        # (`matrix.os: [ubuntu-latest]`) and on the `os` key of each
+        # `include:` row, so those two spellings are the labels. Sweeping
+        # every include value also judged non-os keys (`release_target:
+        # x86_64-latest` refused as a runner) and missed the axis form
+        # entirely (passed green over `ubuntu-latest`): a gate that both
+        # passes a floating label and refuses a versioned job decides
+        # nothing about the host. An expression naming no axis of this
+        # matrix, or a literal `runs-on:`, keeps the old reading: a scalar
+        # label and a sequence of labels are judged as written, and a
+        # matrix `os` axis is judged only when the step actually draws on
+        # it, so an unused axis cannot refuse a job that never runs on it.
         runs_on = job.get("runs-on")
         if runs_on is not None:
             labels = []
-            if isinstance(runs_on, yaml.ScalarNode):
-                labels.append(text_of(runs_on))
-            elif runs_on.tag == "tag:yaml.org,2002:seq":
+            runs_on_script = text_of(runs_on) if isinstance(runs_on, yaml.ScalarNode) else ""
+            if isinstance(runs_on, yaml.ScalarNode) and not runs_on_script.startswith("${{"):
+                labels.append(runs_on_script)
+            if isinstance(runs_on, yaml.SequenceNode):
                 labels.extend(text_of(item) for item in runs_on.value)
             strategy = job.get("strategy")
             if isinstance(strategy, yaml.MappingNode):
@@ -375,12 +390,22 @@ for filename in sys.argv[1:]:
                 matrix_node = strategy_fields.get("matrix")
                 if isinstance(matrix_node, yaml.MappingNode):
                     matrix_fields = fields(matrix_node)
-                    include_node = matrix_fields.get("include")
-                    if isinstance(include_node, yaml.SequenceNode):
-                        for row in include_node.value:
-                            for row_value in fields(row).values():
-                                if isinstance(row_value, yaml.ScalarNode):
-                                    labels.append(row_value.value)
+                    if isinstance(runs_on_script, str) and runs_on_script.startswith("${{"):
+                        axis_match = re.search(r"matrix\s*\.\s*([A-Za-z0-9_-]+)", runs_on_script)
+                        bracket_match = None if axis_match else re.search(r"matrix\s*\[\s*['\"]([A-Za-z0-9_-]+)['\"]\s*\]", runs_on_script)
+                        axis = (axis_match or bracket_match).group(1) if (axis_match or bracket_match) else None
+                        if axis is not None:
+                            axis_node = matrix_fields.get(axis)
+                            if isinstance(axis_node, yaml.SequenceNode):
+                                labels.extend(text_of(item) for item in axis_node.value)
+                            include_node = matrix_fields.get("include")
+                            if isinstance(include_node, yaml.SequenceNode):
+                                for row in include_node.value:
+                                    row_value = fields(row).get(axis)
+                                    if isinstance(row_value, yaml.ScalarNode):
+                                        labels.append(row_value.value)
+                                    elif isinstance(row_value, yaml.SequenceNode):
+                                        labels.extend(text_of(item) for item in row_value.value)
             for label_text in labels:
                 lowered = label_text.lower()
                 if lowered.endswith("-latest") or lowered == "latest":

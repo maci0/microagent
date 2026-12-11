@@ -140,26 +140,68 @@ fi
 # wrapper's own refusal, distinct from the run's status, so a no-work
 # pass cannot merge as a measured pass. A non-zig command keeps the
 # wrapped status and the skip counting above, as the self-test drives.
+#
+# A failing zig run keeps its own status instead: it already decided
+# fail, and replacing it with 2 both loses which failure it was and
+# reads, beside the refusals above, as this wrapper's undecided run
+# rather than the suite's verdict. So the no-work refusal applies only
+# where the run passed (`status` 0); a red run exits red whatever its
+# summary held. The one exception is a passing run whose every
+# `run test` line names zero tests (`run test 0 pass (0 total)`): a
+# filter matching nothing still prints a binary line and a succeeded
+# summary and exits 0, so the line check above passes it while zero
+# cases ran -- fewer results than cases. It is refused, but only on
+# that exact spelling: a cached line carries no count and proves a
+# binary ran in an earlier invocation, and `run test success` carries
+# no count either, so neither is read as zero. A run mixing a zero line
+# with a counted or cached line ran work and keeps its verdict.
 if [ "$is_zig_test" -eq 1 ]; then
-  grep_rc=0
-  grep -q 'steps succeeded' "$tmp" || grep_rc=$?
-  if [ "$grep_rc" -eq 1 ]; then
-    echo "tests: this zig test run printed no 'steps succeeded' summary, so it ran no test step this wrapper can name and decides nothing" >&2
-    exit 2
-  fi
-  if [ "$grep_rc" -gt 1 ]; then
-    echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
-    exit 2
-  fi
-  grep_rc=0
-  grep -qE '^[+|].*run test( |$)' "$tmp" || grep_rc=$?
-  if [ "$grep_rc" -eq 1 ]; then
-    echo "tests: the summary names no 'run test' binary line, so no test binary ran and this run decides nothing" >&2
-    exit 2
-  fi
-  if [ "$grep_rc" -gt 1 ]; then
-    echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
-    exit 2
+  if [ "$status" -ne 0 ]; then
+    # A failing run decides fail on its own; the timed-line repeat
+    # below still follows a succeeded summary, and the exit stays the
+    # run's.
+    :
+  else
+    grep_rc=0
+    grep -q 'steps succeeded' "$tmp" || grep_rc=$?
+    if [ "$grep_rc" -eq 1 ]; then
+      echo "tests: this zig test run printed no 'steps succeeded' summary, so it ran no test step this wrapper can name and decides nothing" >&2
+      exit 2
+    fi
+    if [ "$grep_rc" -gt 1 ]; then
+      echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
+      exit 2
+    fi
+    grep_rc=0
+    grep -qE '^[+|].*run test( |$)' "$tmp" || grep_rc=$?
+    if [ "$grep_rc" -eq 1 ]; then
+      echo "tests: the summary names no 'run test' binary line, so no test binary ran and this run decides nothing" >&2
+      exit 2
+    fi
+    if [ "$grep_rc" -gt 1 ]; then
+      echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
+      exit 2
+    fi
+    # Zero tests on every line: at least one `run test` line exists
+    # (checked above), so require no uncounted line beside the zeros.
+    grep_rc=0
+    grep -qE '^[+|].*run test 0 pass \(0 total\)' "$tmp" || grep_rc=$?
+    if [ "$grep_rc" -gt 1 ]; then
+      echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
+      exit 2
+    fi
+    if [ "$grep_rc" -eq 0 ]; then
+      grep_rc=0
+      grep -qE '^[+|].*run test (cached|[1-9][0-9]* pass|success)' "$tmp" || grep_rc=$?
+      if [ "$grep_rc" -gt 1 ]; then
+        echo "tests: the run output could not be read whole (grep failed), so this run decides nothing" >&2
+        exit 2
+      fi
+      if [ "$grep_rc" -eq 1 ]; then
+        echo "tests: this zig test run names no test on any 'run test' line (0 pass of 0 total), so it ran no test and decides nothing" >&2
+        exit 2
+      fi
+    fi
   fi
 fi
 if grep -q 'steps succeeded' "$tmp"; then
