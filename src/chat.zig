@@ -615,6 +615,17 @@ pub fn utf8SequenceLen(s: []const u8, i: usize) usize {
     return want;
 }
 
+/// The code point at `i`, or 0 where the bytes there are not one character.
+/// Same validity rule as `utf8SequenceLen`, but hands back the decoded value
+/// too, so a caller that needs both pays one decode per character instead of
+/// decoding again to read the code point it already validated.
+fn utf8DecodeAt(s: []const u8, i: usize) u21 {
+    const want = std.unicode.utf8ByteSequenceLength(s[i]) catch return 0;
+    const end = i + want;
+    if (end > s.len) return 0;
+    return std.unicode.utf8Decode(s[i..end]) catch 0;
+}
+
 /// How many bytes at the end of `s` are the start of a sequence `s` cuts in
 /// half, and 0 when it ends on a character boundary.
 ///
@@ -732,19 +743,22 @@ pub fn isInvisibleFormat(cp: u21) bool {
 /// quoted. `\UXXXXXXXX` is the spelling the config reader already takes for the
 /// same reason, so a reader who has met one escape in this program has met both.
 fn appendCodepointEscape(out: *std.ArrayList(u8), arena: std.mem.Allocator, cp: u21) !void {
-    try out.append(arena, '\\');
+    var buf: [10]u8 = undefined;
+    buf[0] = '\\';
     if (cp > 0xffff) {
         const wide: u32 = cp;
-        try out.append(arena, 'U');
-        inline for (.{ 28, 24, 20, 16, 12, 8, 4, 0 }) |shift| {
-            try out.append(arena, hex_digits[@intCast((wide >> shift) & 0xf)]);
+        buf[1] = 'U';
+        inline for (0..8) |k| {
+            buf[2 + k] = hex_digits[@intCast((wide >> @intCast(28 - k * 4)) & 0xf)];
         }
+        try out.appendSlice(arena, buf[0..10]);
         return;
     }
-    try out.append(arena, 'u');
-    inline for (.{ 12, 8, 4, 0 }) |shift| {
-        try out.append(arena, hex_digits[@intCast((cp >> shift) & 0xf)]);
+    buf[1] = 'u';
+    inline for (0..4) |k| {
+        buf[2 + k] = hex_digits[@intCast((cp >> @intCast(12 - k * 4)) & 0xf)];
     }
+    try out.appendSlice(arena, buf[0..6]);
 }
 
 /// How many bytes the escape above is for this code point, which the budget in
@@ -1018,9 +1032,8 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
     // A CR/LF pair is one grapheme (GB3): a cut between them keeps neither,
     // or the kept prefix ends on a bare carriage return.
     while (end > 0) {
-        const len = utf8SequenceLen(s, end);
-        if (len == 0) break;
-        const cp = std.unicode.utf8Decode(s[end..][0..len]) catch break;
+        const cp = utf8DecodeAt(s, end);
+        if (cp == 0) break;
         if (cp == '\n' and s[end - 1] == '\r') {
             end -= 1;
             continue;
@@ -1039,9 +1052,10 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
         // The last code point of the kept prefix.
         var start = end - 1;
         while (start > 0 and s[start] & 0xc0 == 0x80) start -= 1;
-        const len = utf8SequenceLen(s, start);
-        if (len == 0 or start + len != end) break; // not the whole last code point
-        const cp = std.unicode.utf8Decode(s[start..][0..len]) catch break;
+        const cp = utf8DecodeAt(s, start);
+        if (cp == 0) break; // not the whole last code point
+        const len = std.unicode.utf8ByteSequenceLength(@intCast(s[start])) catch unreachable;
+        if (start + len != end) break; // not the whole last code point
         if (!isClusterContinuation(cp)) break;
         // A regional indicator keeps a pair: two at the end of the kept
         // prefix are one flag, so only an odd trailing run loses its last
@@ -1054,9 +1068,10 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
             while (back > 0) {
                 var prev = back - 1;
                 while (prev > 0 and s[prev] & 0xc0 == 0x80) prev -= 1;
-                const plen = utf8SequenceLen(s, prev);
-                if (plen == 0 or prev + plen != back) break;
-                const pcp = std.unicode.utf8Decode(s[prev..][0..plen]) catch break;
+                const pcp = utf8DecodeAt(s, prev);
+                if (pcp == 0) break;
+                const plen = std.unicode.utf8ByteSequenceLength(@intCast(s[prev])) catch unreachable;
+                if (prev + plen != back) break;
                 if (pcp < 0x1f1e6 or pcp > 0x1f1ff) break;
                 run += 1;
                 back = prev;
@@ -1104,10 +1119,11 @@ pub fn stripBom(text: []const u8) []const u8 {
 /// query, and reading `+` as a space turns the name of `a+b.txt` into
 /// `a b.txt`.
 pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
-    if (std.mem.indexOfScalar(u8, s, '%') == null) return s;
+    const first = std.mem.indexOfScalar(u8, s, '%') orelse return s;
     var out: std.ArrayList(u8) = .empty;
     try out.ensureTotalCapacity(arena, s.len);
-    var i: usize = 0;
+    try out.appendSlice(arena, s[0..first]);
+    var i: usize = first;
     while (i < s.len) {
         if (s[i] == '%' and s.len - i > 2) {
             // `charToDigit` reads both hex spellings of a value, the way the
@@ -1126,8 +1142,9 @@ pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}
             i += 3;
             continue;
         }
-        try out.append(arena, s[i]);
-        i += 1;
+        const next = std.mem.indexOfScalarPos(u8, s, i + 1, '%') orelse s.len;
+        try out.appendSlice(arena, s[i..next]);
+        i = next;
     }
     return out.items;
 }
@@ -1175,13 +1192,18 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
         }
         if (clean) return arena.dupe(u8, s) catch return s;
     }
+    // Only the first `max` input bytes can reach the output: every output
+    // byte costs at least one budget byte, so nothing past `max` is ever
+    // quoted. Scanning (and, below, appending) past that is wasted work on
+    // an input a diagnostic shows only the head of.
+    const limit = @min(s.len, max);
     var out: std.ArrayList(u8) = .empty;
     // Every byte that reaches the output costs at least one, so the input
     // length and the budget bound the result, and one reservation replaces the
     // walk up the growth ladder a diagnostic's worth of bytes otherwise takes.
     out.ensureTotalCapacityPrecise(arena, @min(s.len, max)) catch {};
     var i: usize = 0;
-    while (i < s.len) {
+    while (i < limit) {
         const c = s[i];
         // The printable ASCII a diagnostic is mostly made of, and the only
         // ASCII that reaches either branch below. One table rather than a C0
@@ -1192,7 +1214,7 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             const room = max -| out.items.len;
             if (room == 0) break;
             var end = i + 1;
-            while (end < s.len) : (end += 1) {
+            while (end < limit) : (end += 1) {
                 const d = s[end];
                 if (d < 0x20 or d >= 0x7f) break;
             }
@@ -1210,13 +1232,14 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
             i += 1;
             continue;
         }
-        const len = utf8SequenceLen(s, i);
-        if (len == 0) {
+        const cp = utf8DecodeAt(s, i);
+        if (cp == 0) {
             if (out.items.len + 3 > max) break;
             out.appendSlice(arena, "\u{fffd}") catch break;
             i += 1;
             continue;
         }
+        const len = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
         // A C1 control is a valid two-byte sequence, so it arrives here rather
         // than on the invalid-byte path above, and it is written as the escape
         // of the code point rather than of the two bytes UTF-8 spells it with.
@@ -1234,10 +1257,6 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
         // quotes. They are written as the code point they are, which is what
         // makes the difference visible: the reader sees the override that was
         // there rather than the file name it reversed.
-        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-            i += len;
-            continue;
-        };
         if (isInvisibleFormat(cp)) {
             if (out.items.len + codepointEscapeBytes(cp) > max) break;
             appendCodepointEscape(&out, arena, cp) catch break;
@@ -1307,19 +1326,16 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             i += 1;
             continue;
         }
-        const len = utf8SequenceLen(s, i);
-        if (len == 0) {
+        const cp = utf8DecodeAt(s, i);
+        if (cp == 0) {
             needs = i;
             break;
         }
+        const len = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
         if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             needs = i;
             break;
         }
-        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-            needs = i;
-            break;
-        };
         if (isInvisibleFormat(cp)) {
             needs = i;
             break;
@@ -1329,6 +1345,12 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     const start = needs orelse return s;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(arena);
+    // An escape costs at most four output bytes per input byte (a control
+    // is one byte and becomes four; an invalid byte becomes a three-byte
+    // replacement, a C1 control two bytes become four, an invisible
+    // 2-byte code point six), so reserve the whole length up front and
+    // the growth ladder never runs on a chunk that needed escaping.
+    try out.ensureTotalCapacityPrecise(arena, s.len *| 4);
     try out.appendSlice(arena, s[0..start]);
     i = start;
     while (i < s.len) {
@@ -1349,28 +1371,38 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
             i += 1;
             continue;
         }
-        const len = utf8SequenceLen(s, i);
-        if (len == 0) {
+        const cp2 = utf8DecodeAt(s, i);
+        if (cp2 == 0) {
             try out.appendSlice(arena, "\u{fffd}");
             i += 1;
             continue;
         }
-        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+        const len2 = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
+        if (len2 == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             try out.appendSlice(arena, &.{ '\\', 'x', hex_digits[s[i + 1] >> 4], hex_digits[s[i + 1] & 0x0f] });
-            i += len;
+            i += len2;
             continue;
         }
-        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-            i += len;
-            continue;
-        };
-        if (isInvisibleFormat(cp)) {
-            try appendCodepointEscape(&out, arena, cp);
-            i += len;
+        if (isInvisibleFormat(cp2)) {
+            try appendCodepointEscape(&out, arena, cp2);
+            i += len2;
             continue;
         }
-        try out.appendSlice(arena, s[i .. i + len]);
-        i += len;
+        // Copy a run of ordinary multi-byte text whole, validating each
+        // character once, rather than one append per character.
+        var run_end = i + len2;
+        while (run_end < s.len) {
+            const rc = s[run_end];
+            if (rc < 0x80) break;
+            const rcp = utf8DecodeAt(s, run_end);
+            if (rcp == 0) break;
+            const rlen = std.unicode.utf8ByteSequenceLength(@intCast(s[run_end])) catch unreachable;
+            if (rlen == 2 and rc == 0xc2 and s[run_end + 1] <= 0x9f) break;
+            if (isInvisibleFormat(rcp)) break;
+            run_end += rlen;
+        }
+        try out.appendSlice(arena, s[i..run_end]);
+        i = run_end;
     }
     return out.items;
 }
@@ -1419,27 +1451,24 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
             i += 1;
             continue;
         }
-        const len = utf8SequenceLen(s, i);
-        if (len == 0) {
+        const cp3 = utf8DecodeAt(s, i);
+        if (cp3 == 0) {
             needs = i;
             break;
         }
+        const len3 = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
         // A C1 control is a valid two-byte sequence, so the byte test above
         // cannot see it, and the lead byte alone does not say C1: C2 80..9F
         // is the range, and C2 A0..BF is U+00A0..U+00BF, which is text.
-        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+        if (len3 == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             needs = i;
             break;
         }
-        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-            needs = i;
-            break;
-        };
-        if (isInvisibleFormat(cp)) {
+        if (isInvisibleFormat(cp3)) {
             needs = i;
             break;
         }
-        i += len;
+        i += len3;
     }
     const start = needs orelse return s;
     const out = arena.alloc(u8, s.len) catch return s[0..0];
@@ -1452,20 +1481,20 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
             i += 1;
             continue;
         }
-        const len = utf8SequenceLen(s, i);
-        if (len == 0) {
+        const cp4 = utf8DecodeAt(s, i);
+        if (cp4 == 0) {
             out[i] = '.';
             i += 1;
             continue;
         }
-        @memcpy(out[i .. i + len], s[i .. i + len]);
+        const len4 = std.unicode.utf8ByteSequenceLength(@intCast(s[i])) catch unreachable;
         // A C1 control is a valid two-byte sequence, so the test above cannot
         // see it, and the lead byte alone does not say C1: C2 80..9F is the
         // range, and C2 A0..BF is U+00A0..U+00BF, which is text.
-        if (len == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
+        if (len4 == 2 and c == 0xc2 and s[i + 1] <= 0x9f) {
             out[i] = '.';
             out[i + 1] = '.';
-            i += len;
+            i += len4;
             continue;
         }
         // The invisible and bidi characters are valid sequences that a byte
@@ -1474,14 +1503,12 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
         // `deploy/\u{202e}gnp.exe` reads as `deploy/exe.png`. A dot per byte is
         // what this function already writes for a byte it cannot render, and
         // one dot per byte is what keeps the fields lined up.
-        const cp = std.unicode.utf8Decode(s[i..][0..len]) catch {
-            i += len;
-            continue;
-        };
-        if (isInvisibleFormat(cp)) {
-            @memset(out[i .. i + len], '.');
+        if (isInvisibleFormat(cp4)) {
+            @memset(out[i .. i + len4], '.');
+        } else {
+            @memcpy(out[i .. i + len4], s[i .. i + len4]);
         }
-        i += len;
+        i += len4;
     }
     return out;
 }
