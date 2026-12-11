@@ -112,9 +112,14 @@ for filename in sys.argv[1:]:
     lines = text.splitlines()
     root = fields(document)
     owners = [*fields(root.get("jobs")).values(), root.get("runs")]
-    refs = [fields(owner).get("uses") for owner in owners]
-    for owner in owners:
-        steps = fields(owner).get("steps")
+    # `fields(owner)` once per owner, not once per pass below: the refs loop,
+    # the `run:` interpolation loop and `steps_of` each rebuilt the same
+    # mapping for the same owner on every file. The dicts are the same
+    # objects the passes already read, so the output is unchanged.
+    owner_fields = [fields(owner) for owner in owners]
+    refs = [f.get("uses") for f in owner_fields]
+    for f in owner_fields:
+        steps = f.get("steps")
         if isinstance(steps, yaml.SequenceNode):
             refs.extend(fields(step).get("uses") for step in steps.value)
     for node in refs:
@@ -141,8 +146,8 @@ for filename in sys.argv[1:]:
     # interpolation in either reaches the same `.git/config` and the same
     # shell. The `shell:` rule is composite-only, because a job step has the
     # runner's bash default and a composite step has none.
-    def steps_of(owner):
-        steps = fields(owner).get("steps")
+    def steps_of(f):
+        steps = f.get("steps")
         return steps.value if isinstance(steps, yaml.SequenceNode) else []
 
     def refuse(message):
@@ -154,8 +159,8 @@ for filename in sys.argv[1:]:
     # composite action alike. Substitution happens before the shell parses,
     # so the quoting around the expression is not a defence the checker can
     # credit; the defence is the `env:` block, read quoted by the script.
-    for owner in owners:
-        for step in steps_of(owner):
+    for f in owner_fields:
+        for step in steps_of(f):
             body = fields(step).get("run")
             if isinstance(body, yaml.ScalarNode) and UNTRUSTED.search(body.value):
                 refuse(
@@ -171,7 +176,7 @@ for filename in sys.argv[1:]:
     # above are asked of them alone.
     composite_runs = root.get("runs")
     if isinstance(composite_runs, yaml.MappingNode):
-        for step in steps_of(composite_runs):
+        for step in steps_of(fields(composite_runs)):
             step_fields = fields(step)
             if "run" in step_fields and "shell" not in step_fields:
                 print(
@@ -187,7 +192,7 @@ for filename in sys.argv[1:]:
         # A composite action's steps run in the calling job, so its checkout
         # is asked the persist-credentials question here rather than skipped
         # with the workflow rules it has no jobs for.
-        for step in steps_of(composite_runs):
+        for step in steps_of(fields(composite_runs)):
             step_fields = fields(step)
             uses = step_fields.get("uses")
             if not isinstance(uses, yaml.ScalarNode) or not uses.value.startswith("actions/checkout@"):

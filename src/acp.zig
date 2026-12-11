@@ -403,8 +403,17 @@ fn writeConfigOptionsJson(w: *std.Io.Writer, model: []const u8, models: []const 
 }
 
 pub fn configOptionsResultJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
-    const options = try configOptionsJson(allocator, model, models, mode);
-    return allocator.print("{{\"configOptions\":{s}}}", .{options});
+    // One writer, not an intermediate slice embedded in a second: this is
+    // the value a `session/set_config_option` frame builds, so the options
+    // bytes are written once into the one allocation instead of twice more
+    // into temporaries. Same shape `sessionStateJson` already follows.
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    try w.writeAll("{\"configOptions\":");
+    try writeConfigOptionsJson(w, model, models, mode);
+    try w.writeAll("}");
+    return aw.toOwnedSlice();
 }
 
 pub fn sessionStateJson(allocator: std.mem.Allocator, model: []const u8, models: []const []const u8, mode: []const u8) ![]u8 {
