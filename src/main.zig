@@ -12071,6 +12071,36 @@ test "cstrlen agrees with std.mem.len on every byte value before the terminator"
     }
 }
 
+test "cstrlen agrees with std.mem.len when the terminator is past the first word" {
+    // The every-byte test above holds `len < word_bytes`, so its terminator
+    // never sits in the second word the scan reads: a fault that only
+    // misreads a later word -- the borrow from a 0x01 in the lane before
+    // the terminator landing one lane late there, say -- passes it while
+    // returning a length one short on a real environment string. Held to
+    // the scalar `std.mem.len` at every alignment, every length up to
+    // three words past the start, and every byte value in the lane before
+    // the terminator, with a different fill after it so a scan that runs
+    // past the terminator reports longer rather than the same length.
+    const gpa = std.testing.allocator;
+    for (0..word_bytes) |offset| {
+        for (0..3 * word_bytes + 1) |len| {
+            const cap = offset + len + 2 * word_bytes + 1;
+            const buf = try gpa.alloc(u8, cap);
+            defer gpa.free(buf);
+            var value: usize = 1;
+            while (value < 256) : (value += 1) {
+                @memset(buf, 0xff);
+                for (buf[offset..][0..len]) |*byte| byte.* = 'a';
+                if (len > 0) buf[offset + len - 1] = @intCast(value);
+                buf[offset + len] = 0;
+                const s: [*:0]const u8 = @ptrCast(buf.ptr + offset);
+                try std.testing.expectEqual(len, cstrlen(s));
+                try std.testing.expectEqual(std.mem.len(s), cstrlen(s));
+            }
+        }
+    }
+}
+
 test "the working directory is quoted data in the system prompt" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
