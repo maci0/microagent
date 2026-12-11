@@ -295,6 +295,13 @@ for agent in $agents; do
 	# value as absent, so it is recorded that way at the source rather than
 	# as a negative `wall_s` beside real durations.
 	elapsed=$(echo "$end $start" | awk '{ d = $1 - $2; printf "%s", d < 0 ? "-" : sprintf("%.0f", d / 1000000000) }')
+	# A backwards pair records `wall_s: null` and decides nothing: the row
+	# below otherwise landed as a measured review with no duration beside
+	# measured ones, and the run exited 0 over it. Same for an empty or
+	# non-numeric conversion, which is no reading at all.
+	case "$elapsed" in
+	'' | - | *[!0-9]*) any_failed=1 ;;
+	esac
 
 	# One pass over the log, not three: each awk used to re-read the whole
 	# .gauntlet.log (the whole review transcript) to take one field. The
@@ -328,6 +335,19 @@ EOF_COUNTS
 	# command substitution on the printf line is what makes a substitution that
 	# failed say so, instead of reading as a harness that reported no tokens.
 	if [ "$tokens" = - ]; then tokens_json=null; else tokens_json=$tokens; fi
+
+	# Fewer results than the review was asked for is no measurement: a log
+	# with no Passed/Failed summary (a gauntlet that died before reporting,
+	# or one whose spelling changed) read here as passed=null beside real
+	# rows and the run exited 0, so a caller gating on the exit merged a
+	# review that ran nothing as a completed measurement. The row still
+	# lands, with its nulls; the exit is the measured failure. A nonzero
+	# gauntlet rc is likewise a failed measurement even when a summary was
+	# parsed out of a partial log -- the row already carries `rc`.
+	if [ "$passed" = - ] || [ "$failed" = - ] || [ "$rc" -ne 0 ]; then
+		any_failed=1
+		printf '%s: %s: gauntlet did not report a complete Passed/Failed summary (passed=%s failed=%s rc=%s), so this row measures nothing\n' "$0" "$agent" "$passed" "$failed" "$rc" >&2
+	fi
 
 	# A diff is not the same as a working diff: run the project's own check.
 	# Bounded like the review itself: a check that hangs (a test waiting on

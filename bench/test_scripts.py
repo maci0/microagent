@@ -283,7 +283,10 @@ def check_overhead_peak_and_no_clock(directory: Path, env: dict[str, str]) -> No
     0 unless the agent list was named by hand. A caller gating on the exit
     merged both as a completed overhead bench. The rows still print; the
     exit is the measured failure `1`, or the refusal `2` for a named run
-    that measured nothing, as a missing hyperfine mean already does.
+    that measured nothing, as a missing hyperfine mean already does. The
+    same holds for an empty-but-successful hyperfine export and for a
+    backwards clock pair, both of which printed their `-` / `no-clock`
+    spelling beside measured rows while exiting 0.
     """
     commands = directory / "bin"
     executable(
@@ -311,6 +314,39 @@ def check_overhead_peak_and_no_clock(directory: Path, env: dict[str, str]) -> No
     result = run(ROOT / "bench/overhead.sh", "claude", env=clock_env)
     expect(result.returncode == 2 and "no-clock" in result.stdout, result)
     (commands / "perl").unlink()
+
+    # An empty hyperfine export exits 0 with an empty startup assignment:
+    # awk matched nothing and printed nothing, so the column read `-`
+    # beside measured rows and the run exited 0. The same for a backwards
+    # clock pair (start read after end): `no-clock` in the wall column
+    # while rc and pong both pass -- neither check below fires on it.
+    executable(
+        commands / "hyperfine",
+        "import pathlib,sys\n"
+        "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
+        "destination.write_text('')\n",
+    )
+    result = run(ROOT / "bench/overhead.sh", "claude", env=dict(env, BENCH_WORK=str(directory / "empty-startup-work")))
+    expect(result.returncode == 1 and " - " in result.stdout, result)
+    executable(
+        commands / "hyperfine",
+        "import pathlib,sys\n"
+        "destination = pathlib.Path(sys.argv[sys.argv.index('--export-json') + 1])\n"
+        'destination.write_text(\'{"results":[{"mean":0.001}]}\')\n',
+    )
+    counter = directory / "clock-counter"
+    executable(
+        commands / "perl",
+        f"import pathlib\n"
+        f"counter = pathlib.Path({str(counter)!r})\n"
+        "seen = int(counter.read_text() or 0) if counter.exists() else 0\n"
+        "counter.write_text(str(seen + 1))\n"
+        "print(5000000000 if seen % 2 == 0 else 0)\n",
+    )
+    result = run(ROOT / "bench/overhead.sh", "claude", env=dict(env, BENCH_WORK=str(directory / "backwards-work")))
+    expect(result.returncode == 1 and "no-clock" in result.stdout, result)
+    (commands / "perl").unlink()
+    counter.unlink(missing_ok=True)
 
 
 def check_gauntlet_no_clock(directory: Path, env: dict[str, str]) -> None:
@@ -362,6 +398,90 @@ def check_gauntlet_no_clock(directory: Path, env: dict[str, str]) -> None:
     row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
     expect(row["wall_s"] is None and row["passed"] is None, row)
     (commands / "perl").unlink()
+
+
+def check_gauntlet_incomplete(directory: Path, env: dict[str, str]) -> None:
+    """A gauntlet log with no complete summary, or a nonzero rc, fails the run.
+
+    bench/gauntlet.sh reads Passed/Failed/Tokens out of the log with awk and
+    spells an absent field `-` (null in the row). A gauntlet that died before
+    reporting, or whose summary spelling changed, used to land that null row
+    beside measured ones and exit 0: a caller gating on the exit merged a
+    review that reported nothing as a completed measurement. A nonzero
+    gauntlet rc with a parseable summary was the same shape -- the row carried
+    `rc: 7` and the run still exited 0. Both now fail the run (`1`, like a
+    failed verify); the row still lands so the log's numbers stay readable.
+    A backwards clock pair is the wall-time twin: `wall_s` null beside a
+    complete summary must likewise not exit 0.
+    """
+    fixture = directory / "incomplete"
+    bench = fixture / "bench"
+    bench.mkdir(parents=True)
+    for name in ("monotonic.sh", "portable.sh", "limit.py", "rows.sh", "review_row.py", "counts.py"):
+        (bench / name).write_bytes((ROOT / "bench" / name).read_bytes())
+    (bench / "gauntlet.sh").write_bytes((ROOT / "bench/gauntlet.sh").read_bytes())
+    git = shutil.which("git")
+    expect(git is not None, "Git is required for the gauntlet incomplete fixture")
+    # because: initialize only this private temporary checkout for the real benchmark clone
+    subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
+    # because: stage the synthetic checkout, without touching this project's index
+    subprocess.run([git, "-C", str(fixture), "add", "-A"], check=True)  # noqa: S603
+    # because: record the fixture commit that gauntlet.sh checks out
+    subprocess.run(  # noqa: S603
+        [
+            git,
+            "-C",
+            str(fixture),
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "user.name=fixture",
+            "commit",
+            "-qm",
+            "fixture",
+        ],
+        check=True,
+    )
+    commands = directory / "bin"
+    executable(commands / "verify-agent", "pass\n")
+    base_env = dict(env, GAUNTLET_WORK=str(directory / "incomplete-work"), GAUNTLET_RUN_ID="incomplete-run")
+
+    executable(commands / "gauntlet", "print('no summary here')\n")
+    result = run(bench / "gauntlet.sh", "verify-agent", env=base_env)
+    expect(result.returncode == 1 and "did not report a complete" in result.stderr, result)
+    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    expect(row["passed"] is None and row["failed"] is None, row)
+
+    executable(
+        commands / "gauntlet",
+        "import sys\nprint('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 1')\nsys.exit(7)\n",
+    )
+    result = run(bench / "gauntlet.sh", "verify-agent", env=dict(base_env, GAUNTLET_RUN_ID="incomplete-rc-run"))
+    expect(result.returncode == 1 and "did not report a complete" in result.stderr, result)
+    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    expect(row["rc"] == 7 and row["passed"] == 1, row)
+
+    # A backwards clock pair: start reads 5s, end reads 0, so wall_s is null
+    # beside a complete summary. The control (same summary, real clock)
+    # still exits 0.
+    counter = directory / "gauntlet-clock-counter"
+    executable(
+        commands / "perl",
+        f"import pathlib\n"
+        f"counter = pathlib.Path({str(counter)!r})\n"
+        "seen = int(counter.read_text() or 0) if counter.exists() else 0\n"
+        "counter.write_text(str(seen + 1))\n"
+        "print(5000000000 if seen % 2 == 0 else 0)\n",
+    )
+    executable(commands / "gauntlet", "print('  Passed: 1')\nprint('  Failed: 0')\nprint('Tokens: 1')\n")
+    result = run(bench / "gauntlet.sh", "verify-agent", env=dict(base_env, GAUNTLET_RUN_ID="incomplete-clock-run"))
+    expect(result.returncode == 1, result)
+    row = json.loads((bench / "gauntlet-results.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    expect(row["wall_s"] is None and row["passed"] == 1, row)
+    (commands / "perl").unlink()
+    counter.unlink(missing_ok=True)
+    result = run(bench / "gauntlet.sh", "verify-agent", env=dict(base_env, GAUNTLET_RUN_ID="incomplete-control-run"))
+    expect(result.returncode == 0, result)
 
 
 def check() -> None:
@@ -481,6 +601,7 @@ def check() -> None:
         check_man(directory, env)
         check_overhead_peak_and_no_clock(directory, env)
         check_gauntlet_no_clock(directory, env)
+        check_gauntlet_incomplete(directory, env)
         check_gauntlet_verify_failed(directory, env)
 
 

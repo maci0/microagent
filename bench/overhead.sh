@@ -132,7 +132,13 @@ for agent in $agents; do
 		startup=-
 		failed=1
 	fi
-	[ -z "$startup" ] && startup=-
+	# An empty assignment that still exited 0 (hyperfine wrote an empty export
+	# and awk matched nothing yet exited 0) is the same unmeasured startup:
+	# `-` beside measured rows must fail the run, not only fill the column.
+	if [ -z "$startup" ] || [ "$startup" = - ]; then
+		startup=-
+		failed=1
+	fi
 
 	# Peak resident memory of the same `--version`, from bench/maxrss.py: the
 	# resident set is what an unattended loop pays for every agent it keeps
@@ -217,6 +223,12 @@ for agent in $agents; do
 	# a harness faster than zero. Spell it no-clock, as a failed reading
 	# above does, rather than a negative measurement.
 	wall=$(echo "$end $start" | awk '{ d = $1 - $2; printf "%s", d < 0 ? "no-clock" : sprintf("%.1f", d / 1000000000) }')
+	# A backwards pair decides nothing: the rc / pong checks below only
+	# run on a measured row, so without this the row printed `no-clock`
+	# beside measured ones and the run still exited 0.
+	if [ "$wall" = no-clock ]; then
+		failed=1
+	fi
 	# Only microagent prints a machine-readable cumulative total.
 	tokens=$(awk '{ s = $0; while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } } END { print v }' "$work/out" 2>/dev/null)
 	[ -z "$tokens" ] && tokens=-
