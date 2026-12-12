@@ -838,8 +838,7 @@ fn runMain(init: std.process.Init) !u8 {
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
     const system_text = try systemText(arena, init.environ_map, cwd, loaded.system_prompt_extra, agents_block, skill_block, opts.disabled_tools, offersTools(opts));
     opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, system_text);
-    var input_buf: [64 * 1024]u8 = undefined;
-    var input = std.Io.File.stdin().readerStreaming(io, &input_buf);
+    var input_reader: ?std.Io.File.Reader = null;
     const prefix = try bodyPrefix(arena, opts);
     const ep = try endpoint(io, arena, &opts);
     var session: ?session_mod.Session = null;
@@ -855,7 +854,11 @@ fn runMain(init: std.process.Init) !u8 {
 
     while (true) {
         if (opts.prompt.len == 0) {
-            opts.prompt = (replPrompt(io, &input.interface, &line) catch |err| {
+            if (input_reader == null) {
+                const input_buf = try arena.alloc(u8, 64 * 1024);
+                input_reader = std.Io.File.stdin().readerStreaming(io, input_buf);
+            }
+            opts.prompt = (replPrompt(io, &input_reader.?.interface, &line) catch |err| {
                 if (err == error.StreamTooLong) {
                     net.note(io, arena, "microagent: REPL prompt exceeds {d} bytes\n", .{max_prompt_bytes});
                     if (clispec.jsonMode()) clispec.writeError(io, "usage", "REPL prompt exceeds the byte limit", "");
@@ -6152,7 +6155,7 @@ fn streamChatOnce(
         // billed, so the retry has to become the head rule rather than the
         // sending one.
         var body_sent = false;
-        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, io_scratch[0 .. 64 * 1024], prefix_now, wire, &body_sent }) catch |err| {
+        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, io_scratch[0 .. 8 * 1024], prefix_now, wire, &body_sent }) catch |err| {
             const stage: request_stage = if (body_sent) .head else .sending;
             const connection = open.connection.?;
             connection.closing = true;

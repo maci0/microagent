@@ -1677,7 +1677,18 @@ fn clampToResponseCap(result: *chat_mod.ChatResult, text: []const u8) []const u8
 
 fn appendStreamed(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.ChatResult) !void {
     const kept = clampToResponseCap(result, text);
-    if (kept.len != 0) try result.content.appendSlice(gpa, kept);
+    if (kept.len == 0) return;
+    if (result.content.capacity - result.content.items.len < kept.len) {
+        const needed = result.content.items.len + kept.len;
+        if (result.content.capacity >= 64 * 1024) {
+            const step: usize = 64 * 1024;
+            const target = ((needed + step - 1) / step) * step;
+            try result.content.ensureTotalCapacityPrecise(gpa, @min(target, max_response_bytes));
+        } else {
+            try result.content.ensureUnusedCapacity(gpa, kept.len);
+        }
+    }
+    result.content.appendSliceAssumeCapacity(kept);
 }
 
 fn appendReasoning(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.ChatResult) !void {
