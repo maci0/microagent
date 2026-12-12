@@ -632,7 +632,7 @@ function add1(x,   i, d, c) {
 		t = uv != "" ? uv : av
 		u = t
 		sub(/^0+/, "", t)
-		print t == "" ? u == "" ? "" : "0" : t
+		print (t == "" ? (u == "" ? "" : "0") : t)
 		print found + 0
 	}' "$work/out" 2>/dev/null) || parsed=''
 	{

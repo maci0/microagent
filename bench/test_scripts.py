@@ -410,6 +410,9 @@ def check_overhead_no_answer() -> None:
         commands = directory / "bin"
         commands.mkdir()
         env = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}", BENCH_WORK=str(directory / "work"))
+        # overhead.sh scans the CPU level only on an x86_64 host, so the
+        # scan cases below name that host on every runner, arm64 included.
+        executable(commands / "uname", "print('x86_64')\n")
         # Names portable.sh's harness_argv knows, or overhead.sh skips the
         # agent as unmeasurable before the pong prompt is ever run.
         executable(commands / "claude", "import sys\nprint('pong')\n")
