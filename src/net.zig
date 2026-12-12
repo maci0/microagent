@@ -127,6 +127,10 @@ fn unicodeSpacesEndingWith(last: u8) []const []const u8 {
 /// character short under this, which is the one case the trim costs: what it
 /// buys is a key copied out of a page, and a directory whose name really ends
 /// in U+00A0 is the rarer of the two by far.
+inline fn isAsciiEnvSpace(c: u8) bool {
+    return c == ' ' or (c -% '\t') <= ('\r' - '\t');
+}
+
 pub fn trimEnvValue(value: []const u8) []const u8 {
     // Ends only: advance from the front and retreat from the back, checking
     // both sets at each end, but probe the Unicode set only at an end whose
@@ -140,14 +144,9 @@ pub fn trimEnvValue(value: []const u8) []const u8 {
     var lo: usize = 0;
     var hi: usize = value.len;
     while (lo < hi) {
-        if (std.mem.indexOfScalar(u8, env_surrounding, value[lo]) != null) {
-            lo += 1;
-            continue;
-        }
-        if (hi > lo + 1 and std.mem.indexOfScalar(u8, env_surrounding, value[hi - 1]) != null) {
-            hi -= 1;
-            continue;
-        }
+        while (lo < hi and isAsciiEnvSpace(value[lo])) lo += 1;
+        while (hi > lo and isAsciiEnvSpace(value[hi - 1])) hi -= 1;
+        if (lo >= hi) break;
         var advanced = false;
         if (value[lo] >= 0x80) {
             for (unicodeSpacesStartingWith(value[lo])) |space| {
@@ -291,7 +290,18 @@ pub var interrupt_exit_deferred: std.atomic.Value(bool) = .init(false);
 /// byte, rather than a scan over a 33-byte table per byte: the set is
 /// contiguous, so the table's per-byte walk bought nothing.
 pub fn hasHeaderControlBytes(value: []const u8) bool {
-    for (value) |b| {
+    var i: usize = 0;
+    const Vec = @Vector(16, u8);
+    const space: Vec = @splat(0x20);
+    const del: Vec = @splat(0x7f);
+    while (i + 16 <= value.len) : (i += 16) {
+        const chunk: Vec = value[i..][0..16].*;
+        const lt_space: u16 = @bitCast(chunk < space);
+        const eq_del: u16 = @bitCast(chunk == del);
+        if ((lt_space | eq_del) != 0) return true;
+    }
+    while (i < value.len) : (i += 1) {
+        const b = value[i];
         if (b < 0x20 or b == 0x7f) return true;
     }
     return false;
@@ -565,7 +575,16 @@ fn codepointCount(s: []const u8) usize {
 /// mapping per candidate.
 /// Whether every byte is ASCII, so codepoints and bytes are one walk.
 fn allAscii(bytes: []const u8) bool {
-    for (bytes) |c| if (!std.ascii.isAscii(c)) return false;
+    var i: usize = 0;
+    const Vec = @Vector(16, u8);
+    const high: Vec = @splat(0x80);
+    while (i + 16 <= bytes.len) : (i += 16) {
+        const chunk: Vec = bytes[i..][0..16].*;
+        if (@as(u16, @bitCast(chunk >= high)) != 0) return false;
+    }
+    while (i < bytes.len) : (i += 1) {
+        if (bytes[i] >= 0x80) return false;
+    }
     return true;
 }
 

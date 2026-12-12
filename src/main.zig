@@ -1099,19 +1099,20 @@ fn readAgentsFile(io: Io, arena: std.mem.Allocator, dir: std.Io.Dir, path: []con
         return null;
     };
     defer file.close(io);
-    if (file.stat(io)) |stat| {
+    const file_size: usize = if (file.stat(io)) |stat| blk: {
         if (stat.kind != .file) {
             reportAgentsUnreadable(io, arena, path, error.NotFile);
             return null;
         }
+        break :blk @intCast(@min(stat.size, max_agents_bytes));
     } else |err| {
         reportAgentsUnreadable(io, arena, path, err);
         return null;
-    }
+    };
     // One byte past the cap is what says the file is longer than the run
     // follows: the read stops there, so a repository cannot hand the prompt a
     // megabyte by naming the file.
-    const buf = arena.alloc(u8, max_agents_bytes + 1) catch |err| {
+    const buf = arena.alloc(u8, file_size + 1) catch |err| {
         // Not a file that could not be read: the file opened. This is the run
         // failing to hold what it read, which every other way out of this
         // function names and which used to leave the prompt without them and
@@ -4319,7 +4320,7 @@ fn run(
     // freed, so a run arena for all of it would retain one copy of the whole
     // conversation per turn; a per-turn arena reset at the top of the loop
     // holds the peak at one turn's worth.
-    var turn_state = std.heap.ArenaAllocator.init(arena);
+    var turn_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer turn_state.deinit();
     const turn_arena = turn_state.allocator();
     // Frame-constant for `run`: `opts` is a by-value copy taken at entry and
@@ -4588,10 +4589,11 @@ fn isEdit(call_name: []const u8, args: []const u8) bool {
     const tool = chat_mod.Tool.fromName(call_name) orelse return false;
     if (tool.writes()) return true;
     if (tool != .ast) return false;
-    // The page allocator, freed on the way out: this is a per-call parse of
-    // arguments a few hundred bytes long, once, and the tree it builds is
-    // released before the next one is read.
-    const parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, args, .{}) catch return false;
+    if (std.mem.indexOf(u8, args, "rewrite") == null) return false;
+    var stack_buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&stack_buf);
+    const parsed = std.json.parseFromSlice(std.json.Value, fba.allocator(), args, .{}) catch
+        (std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, args, .{}) catch return false);
     defer parsed.deinit();
     const object = switch (parsed.value) {
         .object => |o| o,
@@ -5125,11 +5127,15 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
     // where it already is: `sendRequest` writes the two together without making
     // one buffer hold both.
     var jb = chat_mod.JsonBuf.initCapacity(arena, body_scaffolding_bytes);
-    const w = jb.writer();
+    try writeBodyPrefix(arena, jb.writer(), opts);
+    return jb.items();
+}
+
+fn writeBodyPrefix(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options) !void {
     // One `namesCacheControlModel` walk serves the tools marker and the
     // top-level one below; opts.model does not change inside this call.
     const ttl = cacheTtl(opts);
-    try w.print("{{\"model\":", .{});
+    try w.writeAll("{\"model\":");
     try chat_mod.writeJsonString(w, opts.model);
     // An empty `tools` array is refused by some providers, so a run that
     // offers no tool leaves the member out.
@@ -5145,9 +5151,12 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
         const tool_cache_json = if (ttl) |t| cacheControlJson(t, opts.cache_ttl_omit) else null;
         try writeToolsJson(w, builtin_tools, extra, tool_cache_json);
     }
-    try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
-    const token_field = if (opts.impersonate == .opencode) "max_completion_tokens" else "max_tokens";
-    try w.print(",\"{s}\":{d}", .{ token_field, opts.max_tokens });
+    try w.writeAll(if (opts.impersonate == .opencode)
+        ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_completion_tokens\":"
+    else
+        ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":");
+    var tok_buf: [24]u8 = undefined;
+    try w.writeAll(std.fmt.bufPrint(&tok_buf, "{d}", .{opts.max_tokens}) catch unreachable);
     if (opts.reasoning_effort) |effort| {
         const opencode = if (std.Uri.parse(opts.base_url)) |uri| try isOpenCode(arena, uri) else |_| false;
         if (opencode) {
@@ -5216,7 +5225,7 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
         }
         if (opts.provider_fallbacks) |allow| {
             if (!first_field) try w.writeByte(',');
-            try w.print("\"allow_fallbacks\":{}", .{allow});
+            try w.writeAll(if (allow) "\"allow_fallbacks\":true" else "\"allow_fallbacks\":false");
         }
         try w.writeByte('}');
     }
@@ -5228,7 +5237,6 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
         try w.writeAll(cacheControlJson(t, opts.cache_ttl_omit));
     };
     try w.writeAll(",\"messages\":");
-    return jb.items();
 }
 
 /// Write the `tools` JSON array, optionally attaching a `cache_control`
@@ -5611,14 +5619,13 @@ const Refused = struct {
 /// wire does not, which is what `sendRequest` is for, so this is defined as the
 /// same three parts the stream sends, in the same order.
 fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u8 {
-    const prefix = try bodyPrefix(arena, opts);
     const wire = WireMessages.init(messages, cacheTtl(opts), opts.cache_ttl_omit, opts.cache_markers == .sliding);
-    const body = try arena.alloc(u8, prefix.len + wire.len() + body_close.len);
-    var w: std.Io.Writer = .fixed(body);
-    try w.writeAll(prefix);
-    try wire.write(&w);
+    var jb = chat_mod.JsonBuf.initCapacity(arena, body_scaffolding_bytes + wire.len() + body_close.len);
+    const w = jb.writer();
+    try writeBodyPrefix(arena, w, opts);
+    try wire.write(w);
     try w.writeAll(body_close);
-    return body;
+    return jb.items();
 }
 
 /// Sends one request: the constant prefix, the conversation where it already
@@ -6208,7 +6215,7 @@ fn streamChatOnce(
 
     // Frames are parsed in a scratch arena reset after each one, so a long
     // stream costs the size of its largest frame, not the sum of all of them.
-    var frame_arena_state = std.heap.ArenaAllocator.init(arena);
+    var frame_arena_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer frame_arena_state.deinit();
 
     // Keep an offset across reallocations. A borrowed slice is valid only until the next frame.

@@ -643,6 +643,63 @@ fn wordAllPrintable(s: []const u8, i: usize) bool {
     return allPrintable(std.mem.readInt(u64, s[i..][0..word_bytes], .little));
 }
 
+const Vec16 = @Vector(16, u8);
+
+/// Index of the first byte at or after `start` in `s` that `json_literal_byte`
+/// cannot copy verbatim (control < 0x20, quote, backslash, or non-ASCII >= 0x80).
+inline fn firstNonJsonLiteral(s: []const u8, start: usize) usize {
+    var i = start;
+    while (i + 16 <= s.len) {
+        const v: Vec16 = s[i..][0..16].*;
+        const bad = (v < @as(Vec16, @splat(0x20))) |
+            (v >= @as(Vec16, @splat(0x80))) |
+            (v == @as(Vec16, @splat('"'))) |
+            (v == @as(Vec16, @splat('\\')));
+        const mask: u16 = @bitCast(bad);
+        if (mask != 0) return i + @ctz(mask);
+        i += 16;
+    }
+    while (i < s.len and json_literal_byte[s[i]]) i += 1;
+    return i;
+}
+
+/// Index of the first byte in `s[start..limit]` that is not printable ASCII (`0x20..0x7f`).
+inline fn firstNonPrintable(s: []const u8, start: usize, limit: usize) usize {
+    var i = start;
+    while (i + 16 <= limit) {
+        const v: Vec16 = s[i..][0..16].*;
+        const bad = (v < @as(Vec16, @splat(0x20))) | (v >= @as(Vec16, @splat(0x7f)));
+        const mask: u16 = @bitCast(bad);
+        if (mask != 0) return i + @ctz(mask);
+        i += 16;
+    }
+    while (i < limit) : (i += 1) {
+        const d = s[i];
+        if (d < 0x20 or d >= 0x7f) break;
+    }
+    return i;
+}
+
+/// Index of the first byte at or after `start` in `s` that `terminalSafeAnswer`
+/// cannot pass through as safe ASCII (printable ASCII plus `\n`, `\t`, `\r`).
+inline fn firstNonAnswerSafe(s: []const u8, start: usize) usize {
+    var i = start;
+    while (i + 16 <= s.len) {
+        const v: Vec16 = s[i..][0..16].*;
+        const printable = (v >= @as(Vec16, @splat(0x20))) & (v < @as(Vec16, @splat(0x7f)));
+        const ws = (v == @as(Vec16, @splat('\n'))) | (v == @as(Vec16, @splat('\t'))) | (v == @as(Vec16, @splat('\r')));
+        const mask: u16 = @bitCast(~(printable | ws));
+        if (mask != 0) return i + @ctz(mask);
+        i += 16;
+    }
+    while (i < s.len) : (i += 1) {
+        const d = s[i];
+        if ((d >= 0x20 and d < 0x7f) or d == '\n' or d == '\t' or d == '\r') continue;
+        break;
+    }
+    return i;
+}
+
 /// Writes `s` as a JSON string. Text reaching here came from outside the
 /// process: a tool result, a file's bytes, a working directory, an argv entry.
 /// Bytes above ASCII are copied when they form a UTF-8 sequence and become
@@ -660,19 +717,9 @@ pub fn writeJsonContent(w: *Io.Writer, s: []const u8) !usize {
     var i: usize = 0;
     var start: usize = 0;
     while (i < s.len) {
+        i = firstNonJsonLiteral(s, i);
+        if (i >= s.len) break;
         const c = s[i];
-        if (json_literal_byte[c]) {
-            i += 1;
-            // Text runs long between escapes, so a word at a time is checked once a byte has
-            // proved this is one. Mostly-escaped or non-ASCII text never gets here.
-            while (i + word_bytes <= s.len and allLiteral(std.mem.readInt(u64, s[i..][0..word_bytes], .little))) i += word_bytes;
-            // The word test refuses a whole word for one special byte, so the
-            // remaining bytes before it would be re-tested a word at a time at
-            // every offset: walk them byte by byte to that special, exactly
-            // as the word step's tail does in `terminalSafe`.
-            while (i < s.len and json_literal_byte[s[i]]) i += 1;
-            continue;
-        }
         if (jsonNeedsEscape(c)) {
             try w.writeAll(s[start..i]);
             switch (c) {
@@ -688,11 +735,7 @@ pub fn writeJsonContent(w: *Io.Writer, s: []const u8) !usize {
                 // a turn passes through: a binary file or a control-heavy tool
                 // result pays it once per byte. The byte is below 0x20 here, so
                 // the high nibble is zero and the escape is always `\u00xx`.
-                else => {
-                    try w.writeAll("\\u00");
-                    try w.writeByte(hex_digits[c >> 4]);
-                    try w.writeByte(hex_digits[c & 0x0f]);
-                },
+                else => try w.writeAll(&.{ '\\', 'u', '0', '0', hex_digits[c >> 4], hex_digits[c & 0x0f] }),
             }
             i += 1;
             start = i;
@@ -803,6 +846,8 @@ pub fn partialTailLen(s: []const u8) usize {
 /// names that read as `deploy/gnp.exe` on the terminal, and neither carries a
 /// byte any other test in this file refuses.
 pub fn isInvisibleFormat(cp: u21) bool {
+    if (cp < 0x034f) return cp == 0x00ad;
+    if ((cp > 0x3164 and cp < 0xfeff) or (cp > 0x1d17a and cp != 0xe0001)) return false;
     return switch (cp) {
         // SOFT HYPHEN, ZERO WIDTH SPACE, ZERO WIDTH NON-JOINER, LEFT-TO-RIGHT
         // MARK, RIGHT-TO-LEFT MARK, ARABIC LETTER MARK.
@@ -1303,30 +1348,7 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
     // returning the input slice aliased memory its owner had dropped.
     var clean_prefix: usize = 0;
     if (s.len <= max) {
-        // Clean means printable ASCII (`0x20..0x7f`): any byte below `0x20` or
-        // at or above `0x7f` fails it, which is exactly the word test below
-        // plus DEL. A word passes only when no byte is below space, none is
-        // high, and none is DEL, so bytes are checked a word at a time once
-        // the first proved printable, as in `writeJsonString`.
-        var at: usize = 0;
-        while (at < s.len) {
-            const c = s[at];
-            if (c < 0x20 or c >= 0x7f) break;
-            at += 1;
-            while (at + word_bytes <= s.len) {
-                if (!wordAllPrintable(s, at)) break;
-                at += word_bytes;
-            }
-            // The word test refuses a whole word for one byte, so the
-            // remaining bytes before it would be re-tested a word at a time at
-            // every offset: walk them byte by byte to that byte, exactly as
-            // the word step's tail does in `terminalSafe`.
-            while (at < s.len) : (at += 1) {
-                const d = s[at];
-                if (d < 0x20 or d >= 0x7f) break;
-            }
-        }
-        clean_prefix = at;
+        clean_prefix = firstNonPrintable(s, 0, s.len);
         if (clean_prefix == s.len and s.len <= max) return arena.dupe(u8, s) catch return s;
     }
     // Only the first `max` input bytes can reach the output: every output
@@ -1356,28 +1378,12 @@ pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 
     while (i < limit) {
         const c = s[i];
         // The printable ASCII a diagnostic is mostly made of, and the only
-        // ASCII that reaches either branch below. One table rather than a C0
-        // test, a DEL test and an ASCII test per byte, for the reason
-        // `json_literal_byte` gives. A run of them is copied whole, the way
-        // `writeJsonString` copies one, rather than byte by byte.
+        // ASCII that reaches either branch below. A run of them is copied whole,
+        // the way `writeJsonString` copies one, rather than byte by byte.
         if (c >= 0x20 and c < 0x7f) {
             const room = max -| out.items.len;
             if (room == 0) break;
-            var end = i + 1;
-            // The same word-at-a-time skip `writeJsonString` takes over a
-            // literal run, spelled without `allLiteral`'s quote/backslash
-            // refusals: a quote or backslash is printable here, so a word
-            // holding one is still a word worth skipping, and the byte loop
-            // below decides the rest. DEL is refused, as in the clean check
-            // above: `allLiteral` accepts DEL (JSON copies it), and a word
-            // holding one skipped whole would copy DEL unescaped.
-            while (end + word_bytes <= limit and wordAllPrintable(s, end)) {
-                end += word_bytes;
-            }
-            while (end < limit) : (end += 1) {
-                const d = s[end];
-                if (d < 0x20 or d >= 0x7f) break;
-            }
+            const end = firstNonPrintable(s, i + 1, limit);
             const run_end = @min(end, i + room);
             out.appendSlice(arena, s[i..run_end]) catch break;
             // A run the budget cut short ends the value, exactly as the
@@ -1493,41 +1499,9 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     var needs: ?usize = null;
     var i: usize = 0;
     while (i < s.len) {
+        i = firstNonAnswerSafe(s, i);
+        if (i >= s.len) break;
         const c = s[i];
-        if (c >= 0x20 and c < 0x7f) {
-            // Ordinary answer text is long ASCII runs: step a word at a time
-            // while every byte is printable, the way `writeJsonString` does,
-            // instead of one branch chain per byte. `allLiteral` also refuses
-            // `"` and `\`, which are safe here, so its tests are spelled
-            // without them, and DEL is refused too: a word holding a quote,
-            // a backslash, or DEL is still safe for a quote but the byte loop
-            // below is what decides DEL, so the word test must refuse it.
-            i += 1;
-            while (i + word_bytes <= s.len) {
-                if (!wordAllPrintable(s, i)) break;
-                i += word_bytes;
-            }
-            // Same tail as `terminalSafe`: a word refused for one byte would
-            // otherwise be re-tested a word at a time at every offset in it.
-            while (i < s.len) : (i += 1) {
-                const d = s[i];
-                if (d < 0x20 or d >= 0x7f) break;
-            }
-            continue;
-        }
-        if (c == '\n' or c == '\t' or c == '\r') {
-            // A run of the three controls an answer is made of, taken
-            // whole: the branch above refuses the word holding one, so
-            // without this a blank-lines run paid the branch chain per
-            // byte. The byte after the run is decided afresh, exactly as
-            // the per-byte form decided it.
-            i += 1;
-            while (i < s.len) : (i += 1) {
-                const d = s[i];
-                if (d != '\n' and d != '\t' and d != '\r') break;
-            }
-            continue;
-        }
         if (c < 0x20 or c == 0x7f) {
             needs = i;
             break;
@@ -1551,47 +1525,19 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     const start = needs orelse return s;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(arena);
-    // An escape costs at most four output bytes per input byte (a control
-    // is one byte and becomes four; an invalid byte becomes a three-byte
-    // replacement, a C1 control two bytes become four, an invisible
-    // 2-byte code point six), so reserve the whole length up front and
-    // the growth ladder never runs on a chunk that needed escaping.
-    try out.ensureTotalCapacityPrecise(arena, s.len *| 4);
+    // Reserve for the common case (mostly plain text with sparse escapes)
+    // rather than 4x the whole chunk, while letting the list grow if heavily escaped.
+    try out.ensureTotalCapacity(arena, s.len +| (s.len / 8) +| 64);
     try out.appendSlice(arena, s[0..start]);
     i = start;
     while (i < s.len) {
-        const c = s[i];
-        if ((c >= 0x20 and c < 0x7f) or c == '\n' or c == '\t' or c == '\r') {
-            var end = i + 1;
-            // The newline/tab/CR run the first pass took whole is taken
-            // whole here too, before the word step: `allPrintable` refuses
-            // every word holding one, so starting the word step on a run
-            // refused it word by word and the byte tail below walked the
-            // run a byte at a time -- the cost the first pass's run branch
-            // exists to avoid, paid again on every chunk needing an
-            // escape somewhere after a blank-lines run.
-            if (c == '\n' or c == '\t' or c == '\r') {
-                while (end < s.len) : (end += 1) {
-                    const d = s[end];
-                    if (d != '\n' and d != '\t' and d != '\r') break;
-                }
-                try out.appendSlice(arena, s[i..end]);
-                i = end;
-                continue;
-            }
-            while (end + word_bytes <= s.len) {
-                if (!wordAllPrintable(s, end)) break;
-                end += word_bytes;
-            }
-            while (end < s.len) : (end += 1) {
-                const d = s[end];
-                if (d == '\n' or d == '\t' or d == '\r') continue;
-                if (d < 0x20 or d >= 0x7f) break;
-            }
+        const end = firstNonAnswerSafe(s, i);
+        if (end > i) {
             try out.appendSlice(arena, s[i..end]);
             i = end;
-            continue;
+            if (i >= s.len) break;
         }
+        const c = s[i];
         if (c < 0x20 or c == 0x7f) {
             try out.appendSlice(arena, &.{ '\\', 'x', hex_digits[c >> 4], hex_digits[c & 0x0f] });
             i += 1;
@@ -1668,25 +1614,12 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
     var needs: ?usize = null;
     var i: usize = 0;
     while (i < s.len) {
+        i = firstNonPrintable(s, i, s.len);
+        if (i >= s.len) break;
         const c = s[i];
         if (c < 0x80) {
-            if (c < 0x20 or c == 0x7f) {
-                needs = i;
-                break;
-            }
-            // Same word-at-a-time skip the escapers above take over a clean
-            // run (see `writeJsonString`): a tool result or an error body is
-            // mostly printable ASCII, and one branch chain per byte measured
-            // 164ms per 200 MiB against 16ms for the word-stepping passes.
-            // A word holding a control, DEL or a high byte is refused whole
-            // and the byte loop decides it.
-            i += 1;
-            while (i + word_bytes <= s.len and wordAllPrintable(s, i)) i += word_bytes;
-            while (i < s.len) : (i += 1) {
-                const d = s[i];
-                if (d < 0x20 or d >= 0x7f) break;
-            }
-            continue;
+            needs = i;
+            break;
         }
         const decoded = utf8DecodeAt(s, i) orelse {
             needs = i;
@@ -1712,23 +1645,16 @@ pub fn terminalSafe(arena: std.mem.Allocator, s: []const u8) []const u8 {
     @memcpy(out[0..start], s[0..start]);
     i = start;
     while (i < s.len) {
-        const c = s[i];
-        if (c < 0x80) {
-            if (c < 0x20 or c == 0x7f) {
-                out[i] = '.';
-                i += 1;
-                continue;
-            }
-            // Clean run: copy it whole toward the word step and the byte
-            // tail below, rather than writing it byte by byte.
-            var end = i + 1;
-            while (end + word_bytes <= s.len and wordAllPrintable(s, end)) end += word_bytes;
-            while (end < s.len) : (end += 1) {
-                const d = s[end];
-                if (d < 0x20 or d >= 0x7f) break;
-            }
+        const end = firstNonPrintable(s, i, s.len);
+        if (end > i) {
             @memcpy(out[i..end], s[i..end]);
             i = end;
+            if (i >= s.len) break;
+        }
+        const c = s[i];
+        if (c < 0x80) {
+            out[i] = '.';
+            i += 1;
             continue;
         }
         const decoded = utf8DecodeAt(s, i) orelse {

@@ -12,6 +12,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const word = @sizeOf(u64);
+const Vec = @Vector(16, u8);
+const vec_size = @sizeOf(Vec);
 
 /// Copies `len` bytes from `src` to `dest`, which must not overlap. Neither pointer needs alignment.
 pub fn memcpyWords(noalias dest: ?[*]u8, noalias src: ?[*]const u8, len: usize) callconv(.c) ?[*]u8 {
@@ -24,6 +26,30 @@ pub fn memmoveWords(dest: ?[*]u8, src: ?[*]const u8, len: usize) callconv(.c) ?[
     const d = dest.?;
     const s = src.?;
     return copyWords(dest, src, len, if (@intFromPtr(d) <= @intFromPtr(s)) .forward else .backward);
+}
+
+/// Fills `len` bytes at `dest` with `val` using 16-byte SIMD stores.
+pub fn memsetWords(dest: ?[*]u8, val: u8, len: usize) callconv(.c) ?[*]u8 {
+    @setRuntimeSafety(false);
+    if (len == 0) return dest;
+    const d = dest.?;
+    const v: Vec = @splat(val);
+    var at: usize = 0;
+    while (len - at >= 4 * vec_size) : (at += 4 * vec_size) {
+        inline for (0..4) |lane| {
+            @as(*align(1) Vec, @ptrCast(d + at + lane * vec_size)).* = v;
+        }
+    }
+    while (len - at >= vec_size) : (at += vec_size) {
+        @as(*align(1) Vec, @ptrCast(d + at)).* = v;
+    }
+    if (len - at >= word) {
+        const w: u64 = @as(u64, val) *% 0x0101_0101_0101_0101;
+        @as(*align(1) u64, @ptrCast(d + at)).* = w;
+        at += word;
+    }
+    while (at < len) : (at += 1) d[at] = val;
+    return dest;
 }
 
 // Neither pointer is `noalias` here, though `memcpyWords` promises it: this
@@ -39,12 +65,16 @@ fn copyWords(dest: ?[*]u8, src: ?[*]const u8, len: usize, direction: enum { forw
     const s = src.?;
     if (direction == .backward) {
         var at: usize = len;
-        while (at >= 4 * word) {
-            at -= 4 * word;
+        while (at >= 4 * vec_size) {
+            at -= 4 * vec_size;
             inline for (0..4) |lane| {
                 const i = 3 - lane;
-                @as(*align(1) u64, @ptrCast(d + at + i * word)).* = @as(*align(1) const u64, @ptrCast(s + at + i * word)).*;
+                @as(*align(1) Vec, @ptrCast(d + at + i * vec_size)).* = @as(*align(1) const Vec, @ptrCast(s + at + i * vec_size)).*;
             }
+        }
+        while (at >= vec_size) {
+            at -= vec_size;
+            @as(*align(1) Vec, @ptrCast(d + at)).* = @as(*align(1) const Vec, @ptrCast(s + at)).*;
         }
         while (at >= word) {
             at -= word;
@@ -57,14 +87,17 @@ fn copyWords(dest: ?[*]u8, src: ?[*]const u8, len: usize, direction: enum { forw
         return dest;
     }
     var at: usize = 0;
-    // `len - at` rather than `at + 4 * word <= len`: `at <= len` is the
+    // `len - at` rather than `at + 4 * vec_size <= len`: `at <= len` is the
     // loop invariant, so the subtraction cannot underflow, where the
     // addition would wrap (in Release) for a `len` within one block of
     // `maxInt(usize)` and admit a block the destination has no room for.
-    while (len - at >= 4 * word) : (at += 4 * word) {
+    while (len - at >= 4 * vec_size) : (at += 4 * vec_size) {
         inline for (0..4) |lane| {
-            @as(*align(1) u64, @ptrCast(d + at + lane * word)).* = @as(*align(1) const u64, @ptrCast(s + at + lane * word)).*;
+            @as(*align(1) Vec, @ptrCast(d + at + lane * vec_size)).* = @as(*align(1) const Vec, @ptrCast(s + at + lane * vec_size)).*;
         }
+    }
+    while (len - at >= vec_size) : (at += vec_size) {
+        @as(*align(1) Vec, @ptrCast(d + at)).* = @as(*align(1) const Vec, @ptrCast(s + at)).*;
     }
     while (len - at >= word) : (at += word) {
         @as(*align(1) u64, @ptrCast(d + at)).* = @as(*align(1) const u64, @ptrCast(s + at)).*;
@@ -77,6 +110,7 @@ comptime {
     if (builtin.mode == .small and builtin.target.os.tag == .linux and !builtin.link_libc and !builtin.is_test) {
         @export(&memcpyWords, .{ .name = "memcpy", .linkage = .strong });
         @export(&memmoveWords, .{ .name = "memmove", .linkage = .strong });
+        @export(&memsetWords, .{ .name = "memset", .linkage = .strong });
     }
 }
 
@@ -224,4 +258,19 @@ test "copyWords agrees byte for byte with std at lengths past the block loop" {
 test "memmoveWords with a zero length accepts a null source, as the C contract does" {
     var dest: [4]u8 = undefined;
     try std.testing.expectEqual(@as(?[*]u8, dest[0..].ptr), memmoveWords(dest[0..].ptr, null, 0));
+}
+
+test "memsetWords fills every length and alignment without touching neighbours" {
+    const lengths = [_]usize{ 0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 255, 257 };
+    for (lengths) |len| {
+        for (0..vec_size + 1) |off| {
+            var buf: [300]u8 = @splat(0xaa);
+            const got = memsetWords(buf[off..].ptr, 0x5c, len);
+            try std.testing.expectEqual(@as(?[*]u8, buf[off..].ptr), got);
+            for (buf[0..off]) |b| try std.testing.expectEqual(@as(u8, 0xaa), b);
+            for (buf[off..][0..len]) |b| try std.testing.expectEqual(@as(u8, 0x5c), b);
+            for (buf[off + len ..]) |b| try std.testing.expectEqual(@as(u8, 0xaa), b);
+        }
+    }
+    try std.testing.expectEqual(@as(?[*]u8, null), memsetWords(null, 0x5c, 0));
 }

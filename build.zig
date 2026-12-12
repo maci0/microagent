@@ -86,6 +86,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
         .strip = optimize != .debug,
+        .unwind_tables = if (optimize == .debug) null else .none,
         .no_builtin = true,
     });
     exe.root_module.addImport("copy", copy_module);

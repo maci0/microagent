@@ -292,12 +292,14 @@ pub fn ensureDir(io: Io, arena: std.mem.Allocator, session_dir: []const u8, comp
 /// a silent log cannot show, so it is named here like any other failure to open
 /// a log.
 fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, stamp: u128) ?Io.File {
+    return createSessionLogShown(io, arena, session_dir, null, stamp);
+}
+
+fn createSessionLogShown(io: Io, arena: std.mem.Allocator, session_dir: []const u8, pre_shown: ?[]const u8, stamp: u128) ?Io.File {
     // The directory the notes below name is `MICROAGENT_SESSION_DIR` or a
     // path under `$HOME`: whatever the shell, a wrapper script or a container
-    // image put there. It is escaped once here rather than at every call site,
-    // so a value carrying an escape sequence, or a byte that is not text,
-    // reaches the operator's terminal as the characters it is.
-    const shown = chat.safeTextAll(arena, session_dir);
+    // image put there. It is escaped lazily only when a note is actually
+    // written (or reused from `openAt`), so a clean open allocates nothing for it.
     var attempt: usize = 0;
     while (attempt < session_name_attempts) : (attempt += 1) {
         var suffix_buf: [max_session_suffix_bytes]u8 = undefined;
@@ -306,20 +308,24 @@ fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, s
         // The three silent nulls this replaces left a monitor reading a store
         // that stayed empty with nothing on stderr to say why.
         const suffix = if (attempt == 0) "" else std.mem.print(&suffix_buf, "-{d}", .{attempt}) catch |err| {
+            const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
             net.note(io, arena, "microagent: a session log name under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             return null;
         };
         const name = arena.print("{d}{s}.jsonl", .{ stamp, suffix }) catch |err| {
+            const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
             net.note(io, arena, "microagent: a session log name under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             return null;
         };
         const path = std.fs.path.join(arena, &.{ session_dir, name }) catch |err| {
+            const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
             net.note(io, arena, "microagent: a session log path under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             return null;
         };
         var file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode, .lock = .exclusive }) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => |e| {
+                const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
                 net.note(io, arena, "microagent: a session log under {s} could not be created ({s}); this run records no usage\n", .{ shown, @errorName(e) });
                 return null;
             },
@@ -347,6 +353,7 @@ fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, s
         // A filesystem that refuses the lock at open still creates the log
         // above, merely unguarded against a prune.
         const still_named = logStillNamed(io, file, path) catch |err| {
+            const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
             net.note(io, arena, "microagent: a session log under {s} could not be checked after creating it ({s}); this run records no usage\n", .{ shown, @errorName(err) });
             file.close(io);
             return null;
@@ -357,6 +364,7 @@ fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, s
         }
         return file;
     }
+    const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
     net.note(io, arena, "microagent: {d} session log names under {s} were already taken; this run records no usage\n", .{ session_name_attempts, shown });
     return null;
 }
@@ -441,8 +449,8 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
     // clock set before 1970 reads zero, so every later run collides on the same
     // names. The prune below runs on that path too, so the retention window is
     // applied whether or not a log was opened.
-    const file = createSessionLog(io, arena, session_dir, stamp);
-    _ = pruneSessions(io, arena, session_dir, now_ns);
+    const file = createSessionLogShown(io, arena, session_dir, shown, stamp);
+    _ = pruneSessionsToShown(io, arena, session_dir, shown, max_session_logs, now_ns);
     const opened = file orelse {
         net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{shown});
         return null;
@@ -899,11 +907,24 @@ fn partialList(io: Io, arena: std.mem.Allocator, shown: []const u8, seen: usize,
 /// the same reason the update lock file is kept (see `install_lock_suffix`).
 const prune_lock_name = ".prune.lock";
 
+/// Formats a canonical `LogName` back into its exact filename (`<stamp>.jsonl`
+/// or `<stamp>-<attempt>.jsonl`). Because `logName` accepts only canonical
+/// `{d}` spellings with no leading zeros and no `-0`, this is an exact inverse.
+fn formatLogName(buf: *[80]u8, key: LogName) []const u8 {
+    if (key.attempt == 0) {
+        return std.fmt.bufPrint(buf, "{d}.jsonl", .{key.stamp}) catch unreachable;
+    }
+    return std.fmt.bufPrint(buf, "{d}-{d}.jsonl", .{ key.stamp, key.attempt }) catch unreachable;
+}
+
 fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, keep: usize, now_ns: i128) usize {
-    // Escaped once for the two notes below, for the reason `createSessionLog`
-    // gives: the directory is a variable or a path under `$HOME`.
-    const shown = chat.safeTextAll(arena, session_dir);
+    return pruneSessionsToShown(io, arena, session_dir, null, keep, now_ns);
+}
+
+fn pruneSessionsToShown(io: Io, arena: std.mem.Allocator, session_dir: []const u8, pre_shown: ?[]const u8, keep: usize, now_ns: i128) usize {
+    var shown_cache: ?[]const u8 = pre_shown;
     var dir = std.Io.Dir.openDir(std.Io.Dir.cwd(), io, session_dir, .{ .iterate = true }) catch |err| {
+        const shown = shown_cache orelse chat.safeTextAll(arena, session_dir);
         net.note(io, arena, "microagent: the session store under {s} could not be read for pruning ({s}); it is not pruned and is left as it stands\n", .{ shown, @errorName(err) });
         return 0;
     };
@@ -921,22 +942,28 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     // Advisory only, and every pruner of this store takes it. A crashed
     // holder loses the lock with its descriptor, so no later run wedges.
     var prune_lock = dir.createFile(io, prune_lock_name, .{ .read = true, .truncate = false, .lock = .exclusive, .permissions = log_file_mode }) catch |err| {
+        const shown = shown_cache orelse chat.safeTextAll(arena, session_dir);
         net.note(io, arena, "microagent: the session store under {s} could not be locked for pruning ({s}); it is not pruned and is left as it stands\n", .{ shown, @errorName(err) });
         return 0;
     };
     defer prune_lock.close(io);
 
-    const Found = struct { path: []u8, key: LogName };
-    var found: std.ArrayList(Found) = .empty;
-    defer {
-        for (found.items) |f| arena.free(f.path);
-        found.deinit(arena);
-    }
-    // One grow to the retention window the pass enforces: a store at the
-    // window (the ordinary busy case) appends its first entries without
-    // reallocating, instead of walking the doubling ladder copying every
-    // prior entry. The reservation is a ceiling, not a count.
-    found.ensureTotalCapacity(arena, keep) catch {};
+    // Flat `LogName` keys in a 256-entry stack buffer (covering the 200-log
+    // retention window with zero heap allocations and zero run-arena retention),
+    // spilling to a temporary local arena only when a store has >256 logs.
+    const stack_cap = 256;
+    var stack_buf: [stack_cap]LogName = undefined;
+    var stack_len: usize = 0;
+    var overflow_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer overflow_arena.deinit();
+    var overflow_list: std.ArrayList(LogName) = .empty;
+    var using_overflow = false;
+
+    // The expiry cutoff is a frame invariant of this walk: one reading
+    // (`now_ns`), tested against every stamp.
+    const cutoff = expiryCutoff(now_ns);
+    var any_expired = false;
+
     // Top level only: `createSessionLog` writes directly in the store, so a
     // nested file is never this program's log. Iterating one level avoids
     // opening every subdirectory a tool left in the store (open + read per
@@ -945,53 +972,66 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
         var it = dir.iterate();
         while (true) {
             const entry = it.next(io) catch |err| {
-                partialList(io, arena, shown, found.items.len, err);
+                const seen = if (using_overflow) overflow_list.items.len else stack_len;
+                const shown = shown_cache orelse chat.safeTextAll(arena, session_dir);
+                partialList(io, arena, shown, seen, err);
                 return 0;
             } orelse break;
             if (entry.kind != .file) continue;
             const key = logName(entry.name) orelse continue;
-            const path_copy = arena.dupe(u8, entry.name) catch |err| {
-                partialList(io, arena, shown, found.items.len, err);
-                return 0;
-            };
-            found.append(arena, .{ .path = path_copy, .key = key }) catch |err| {
-                arena.free(path_copy);
-                partialList(io, arena, shown, found.items.len, err);
-                return 0;
-            };
+            if (!any_expired and expiredBefore(key.stamp, cutoff)) any_expired = true;
+            if (!using_overflow) {
+                if (stack_len < stack_cap) {
+                    stack_buf[stack_len] = key;
+                    stack_len += 1;
+                } else {
+                    const ov_alloc = overflow_arena.allocator();
+                    overflow_list.ensureTotalCapacity(ov_alloc, stack_cap * 2) catch |err| {
+                        const shown = shown_cache orelse chat.safeTextAll(arena, session_dir);
+                        partialList(io, arena, shown, stack_len, err);
+                        return 0;
+                    };
+                    overflow_list.appendSliceAssumeCapacity(stack_buf[0..stack_len]);
+                    overflow_list.appendAssumeCapacity(key);
+                    using_overflow = true;
+                }
+            } else {
+                overflow_list.append(overflow_arena.allocator(), key) catch |err| {
+                    const shown = shown_cache orelse chat.safeTextAll(arena, session_dir);
+                    partialList(io, arena, shown, overflow_list.items.len, err);
+                    return 0;
+                };
+            }
         }
     }
+
+    const items: []LogName = if (using_overflow) overflow_list.items else stack_buf[0..stack_len];
+    // Fast path: under the count window and nothing expired, so nothing can be
+    // deleted and sorting is unnecessary.
+    if (items.len <= keep and !any_expired) return 0;
+
     // Sorted oldest first, so the count window and the age window are both
     // monotone along the list and the logs to delete are one prefix of it: the
     // first entry that is neither over the count nor past the age ends the
     // walk, and nothing after it is deletable.
-    std.mem.sort(Found, found.items, {}, struct {
-        fn lessThan(_: void, a: Found, b: Found) bool {
-            // One comparison answers both directions: `olderThan` twice
-            // re-reads both keys on every equal-stamp pair the sort touches.
-            if (a.key.stamp != b.key.stamp) return a.key.stamp < b.key.stamp;
-            if (a.key.attempt != b.key.attempt) return a.key.attempt < b.key.attempt;
-            return std.mem.order(u8, a.path, b.path) == .lt;
+    std.mem.sort(LogName, items, {}, struct {
+        fn lessThan(_: void, a: LogName, b: LogName) bool {
+            return a.olderThan(b);
         }
     }.lessThan);
 
     var deleting: usize = 0;
     var age_deleting: usize = 0;
     var first_expired = false;
-    // The expiry cutoff is a frame invariant of this walk: one reading
-    // (`now_ns`), tested against every sorted stamp. Hoisted verbatim --
-    // `expiredBefore(stamp, cutoff)` is `stampExpired(stamp, now_ns)` with
-    // the reading's branch and cast taken once instead of per log.
-    const cutoff = expiryCutoff(now_ns);
-    const kept_from = found.items.len -| keep;
+    const kept_from = items.len -| keep;
     var i: usize = 0;
-    while (i < found.items.len) : (i += 1) {
+    while (i < items.len) : (i += 1) {
         // Over-count once the index has passed the kept tail. `len -| keep`
         // saturates to the whole store for a `keep` past its size -- the
         // same window `i +| keep` saturating compare named -- without the
         // per-step saturating add against a frame-constant `len`.
         const over_count = i < kept_from;
-        const expired = expiredBefore(found.items[i].key.stamp, cutoff);
+        const expired = expiredBefore(items[i].stamp, cutoff);
         if (i == 0) first_expired = expired;
         if (!over_count and !expired) break;
         // Stop at the age cap: the prefix stays valid, the rest is left for a
@@ -1002,7 +1042,7 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
         deleting += 1;
     }
     if (deleting == 0) return 0;
-    const capped = i < found.items.len and age_deleting >= max_age_prune_per_pass;
+    const capped = i < items.len and age_deleting >= max_age_prune_per_pass;
 
     var failed: usize = 0;
     var first_err: ?anyerror = null;
@@ -1019,8 +1059,10 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     // name, so a store whose oldest prefix is live stays over its window
     // until those runs end rather than deleting newer logs to meet it.
     var removed: usize = 0;
-    for (found.items[0..deleting]) |f| {
-        var candidate = dir.openFile(io, f.path, .{ .mode = .read_only }) catch |err| {
+    var name_buf: [80]u8 = undefined;
+    for (items[0..deleting]) |key| {
+        const name = formatLogName(&name_buf, key);
+        var candidate = dir.openFile(io, name, .{ .mode = .read_only }) catch |err| {
             failed += 1;
             if (first_err == null) first_err = err;
             continue;
@@ -1038,7 +1080,7 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
         };
         if (!acquired) continue;
         // The name may have been unlinked and re-created between the walk
-        // and this open: locking the inode now at `f.path` and deleting
+        // and this open: locking the inode now at `name` and deleting
         // the name would then unlink a different, possibly live, log.
         // Compare the locked inode against the name's current inode and
         // skip when they differ, so the delete lands only on the file
@@ -1049,22 +1091,29 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
             if (first_err == null) first_err = err;
             continue;
         };
-        const path_stat = dir.statFile(io, f.path, .{}) catch |err| {
+        const path_stat = dir.statFile(io, name, .{}) catch |err| {
             failed += 1;
             if (first_err == null) first_err = err;
             continue;
         };
         if (locked_stat.inode != path_stat.inode) continue;
-        dir.deleteFile(io, f.path) catch |err| {
+        dir.deleteFile(io, name) catch |err| {
             failed += 1;
             if (first_err == null) first_err = err;
             continue;
         };
         removed += 1;
     }
-    if (failed != 0) net.note(io, arena, "microagent: {d} of {d} session logs under {s} could not be deleted ({s}); the store stays over its {d}-log limit and holds logs past the {d}-day age window until they can be\n", .{
-        failed, deleting, shown, @errorName(first_err.?), keep, max_session_log_age_days,
-    });
+    if (failed != 0) {
+        const shown = shown_cache orelse blk: {
+            const s = chat.safeTextAll(arena, session_dir);
+            shown_cache = s;
+            break :blk s;
+        };
+        net.note(io, arena, "microagent: {d} of {d} session logs under {s} could not be deleted ({s}); the store stays over its {d}-log limit and holds logs past the {d}-day age window until they can be\n", .{
+            failed, deleting, shown, @errorName(first_err.?), keep, max_session_log_age_days,
+        });
+    }
     // A prune past the age window, or of more than one log at once, is named
     // with both counts: the age window is the half a jumped-forward clock can
     // empty a store through in one pass, and a single-log over-count prune is
@@ -1073,18 +1122,30 @@ fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, ke
     // claiming two windows did work they did not.
     // `deleting > 0` is already held by the `removed > 0` arm's reach:
     // `removed` counts only the prefix this loop walked, so a removed log
-    // means `found.items[0]` exists and was expired -- the same test the
+    // means `items[0]` exists and was expired -- the same test the
     // prefix walk above made at `i == 0`. Reading it back here was a
     // second expiry computation per prune; the walk's own verdict is
     // hoisted into `first_expired` instead.
     if (removed > 1 or (removed > 0 and first_expired)) {
+        const shown = shown_cache orelse blk: {
+            const s = chat.safeTextAll(arena, session_dir);
+            shown_cache = s;
+            break :blk s;
+        };
         net.note(io, arena, "microagent: {d} of {d} session logs under {s} were pruned ({d}-log limit, {d}-day age window)\n", .{
-            removed, found.items.len, shown, keep, max_session_log_age_days,
+            removed, items.len, shown, keep, max_session_log_age_days,
         });
     }
-    if (capped) net.note(io, arena, "microagent: the prune under {s} stopped after {d} age-window deletions; older logs past the {d}-day age window remain and a later run continues the prune\n", .{
-        shown, max_age_prune_per_pass, max_session_log_age_days,
-    });
+    if (capped) {
+        const shown = shown_cache orelse blk: {
+            const s = chat.safeTextAll(arena, session_dir);
+            shown_cache = s;
+            break :blk s;
+        };
+        net.note(io, arena, "microagent: the prune under {s} stopped after {d} age-window deletions; older logs past the {d}-day age window remain and a later run continues the prune\n", .{
+            shown, max_age_prune_per_pass, max_session_log_age_days,
+        });
+    }
     return removed;
 }
 
@@ -1501,7 +1562,9 @@ fn sessionRecordInto(
             if (toolNameShownPrefix(call.name)) |shown| {
                 try chat.writeJsonString(w, shown);
             } else {
-                try chat.writeJsonString(w, chat.safeText(allocator, call.name, 40));
+                var safe_buf: [256]u8 = undefined;
+                var fba = std.heap.FixedBufferAllocator.init(&safe_buf);
+                try chat.writeJsonString(w, chat.safeText(fba.allocator(), call.name, 40));
             }
             try w.print(",\"outcome\":\"{s}\",\"elapsed_ms\":{d}}}", .{ switch (call.outcome) {
                 .ok => "ok",

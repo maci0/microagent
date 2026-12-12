@@ -172,6 +172,14 @@ pub const Server = struct {
     tools_lock: std.atomic.Value(bool) = .init(false),
     next_id: u64 = 1,
     tools: []const Tool,
+    /// Pre-serialized `toolsJson` fragment for this server, built in
+    /// `publishTools` and swapped atomically with `tools` under `tools_lock`
+    /// so turns 2..N copy or reuse it without re-walking/re-escaping schemas.
+    tools_json: ?[]const u8 = null,
+    /// Reusable scratch arena for `Servers.call` (serialized by `call_mutex`),
+    /// reset with a 64 KiB retain limit after each call to avoid per-call
+    /// `mmap`/`munmap`.
+    call_scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator),
     /// Why the last request failed, when it did. Set and read by `request`
     /// and the caller that formats the error, which is why it is a field and
     /// not a returned union: a JSON-RPC error is a message, not a variant.
@@ -206,6 +214,9 @@ pub const Server = struct {
         /// frames between one read and the next, and dropping the second would
         /// desynchronize every request after it.
         pending: std.ArrayList(u8) = .empty,
+        /// Read cursor into `pending.items`, advancing past consumed lines
+        /// without shifting the tail on every line.
+        pending_head: usize = 0,
         /// Set once `reap` has stopped the child and handed back the buffer
         /// above. A server is reaped by whichever comes first, the request that
         /// found it gone or the run's shutdown, and both can name the same
@@ -288,6 +299,7 @@ pub const Server = struct {
         // The buffer is this allocator's, not the arena's, so it is handed
         // back here rather than with the run.
         stdio.pending.deinit(pending_allocator);
+        stdio.pending_head = 0;
     }
 
     /// A server that is not answering any more stops holding its child
@@ -426,27 +438,34 @@ pub const Server = struct {
         // the ranged read keep.
         var scanned: usize = 0;
         while (true) {
-            if (net.nextLineEnd(stdio.pending.items, &scanned)) |at| {
+            const avail = stdio.pending.items[stdio.pending_head..];
+            if (net.nextLineEnd(avail, &scanned)) |at| {
                 if (at > max_frame_bytes) return error.FrameTooLong;
-                const line = try line_arena.dupe(u8, stdio.pending.items[0..at]);
-                const rest = stdio.pending.items.len - (at + 1);
-                // `net.dropPending` moves the tail down and lowers `scanned`
-                // by the same amount, so the next scan resumes where this
-                // one stopped. The hand-rolled move it replaces left
-                // `scanned` past the retained tail's start, so a newline
-                // already buffered behind this frame could be stepped
-                // over and the frame after it waited for bytes that never
-                // needed to arrive; it also spelled the overlapping
-                // `@memmove` and the shrink inline that `dropPending`
-                // already owns for every other pending buffer.
-                net.dropPending(&stdio.pending, &scanned, at + 1);
-                if (stdio.pending.capacity > pending_keep_bytes and rest <= pending_keep_bytes)
+                const line = try line_arena.dupe(u8, avail[0..at]);
+                stdio.pending_head += at + 1;
+                const rest = stdio.pending.items.len - stdio.pending_head;
+                if (rest == 0) {
+                    stdio.pending.items.len = 0;
+                    stdio.pending_head = 0;
+                    if (stdio.pending.capacity > pending_keep_bytes)
+                        stdio.pending.shrinkAndFree(pending_allocator, 0);
+                } else if (stdio.pending.capacity > pending_keep_bytes and rest <= pending_keep_bytes) {
+                    std.mem.copyForwards(u8, stdio.pending.items[0..rest], stdio.pending.items[stdio.pending_head..]);
+                    stdio.pending.items.len = rest;
+                    stdio.pending_head = 0;
                     stdio.pending.shrinkAndFree(pending_allocator, rest);
+                }
                 return line;
             }
-            if (stdio.pending.items.len > max_frame_bytes) return error.FrameTooLong;
-            var chunk: [http_read_chunk_bytes]u8 = undefined;
-            var vec: [1][]u8 = .{&chunk};
+            if (avail.len > max_frame_bytes) return error.FrameTooLong;
+            if (stdio.pending_head > 0 and stdio.pending.capacity - stdio.pending.items.len < http_read_chunk_bytes) {
+                const rest = stdio.pending.items.len - stdio.pending_head;
+                if (rest > 0) std.mem.copyForwards(u8, stdio.pending.items[0..rest], stdio.pending.items[stdio.pending_head..]);
+                stdio.pending.items.len = rest;
+                stdio.pending_head = 0;
+            }
+            try stdio.pending.ensureUnusedCapacity(pending_allocator, http_read_chunk_bytes);
+            var vec: [1][]u8 = .{stdio.pending.unusedCapacitySlice()};
             var storage: [1]Io.Operation.Storage = undefined;
             var batch: Io.Batch = .init(&storage);
             defer batch.cancel(io);
@@ -459,16 +478,10 @@ pub const Server = struct {
                     else => return err,
                 };
                 // A read may return zero bytes without ending the stream, so
-                // the loop re-reads either way; a positive read is appended
+                // the loop re-reads either way; a positive read advances tail
                 // and the scan above runs again.
                 if (n > 0) {
-                    // A chunk's room is reserved before the append, as
-                    // `readAnswer` reserves before its read: appending
-                    // without it walks the doubling ladder an arena keeps
-                    // whole, so a megabyte line paid for every ladder
-                    // rung's copy beside the line itself.
-                    try stdio.pending.ensureUnusedCapacity(pending_allocator, n);
-                    stdio.pending.appendSliceAssumeCapacity(chunk[0..n]);
+                    stdio.pending.items.len += n;
                 }
             }
         }
@@ -818,9 +831,9 @@ pub const Server = struct {
         var no_redirect: [0]u8 = .{};
         var response = try req.receiveHead(&no_redirect);
 
-        var error_transfer: [http_transfer_bytes]u8 = undefined;
-        var error_decompress: std.http.Decompress = undefined;
-        var error_decompress_buffer: [decompress_window_bytes]u8 = undefined;
+        var transfer: [http_transfer_bytes]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        var decompress_buffer: [decompress_window_bytes]u8 = undefined;
         const status = response.head.status;
         // Only the refusing classes are refusals. A `202` to a request is the
         // transport saying it has accepted the request and will answer it out
@@ -828,7 +841,11 @@ pub const Server = struct {
         // treating it as a fault refuses a call the server did answer. A `1xx`
         // is answered by the client itself and never reaches here.
         if (status.class() != .success) {
-            try self.noteRefusal(scratch, response.readerDecompressing(&error_transfer, &error_decompress, &error_decompress_buffer), status);
+            const err_reader = if (response.head.content_encoding == .identity)
+                response.reader(&transfer)
+            else
+                response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
+            try self.noteRefusal(scratch, err_reader, status);
             connection.closing = true;
             return error.HttpStatus;
         }
@@ -851,18 +868,12 @@ pub const Server = struct {
             return error.UnexpectedContentType;
         }
 
-        var transfer: [http_transfer_bytes]u8 = undefined;
-        var decompress: std.http.Decompress = undefined;
-        var decompress_buffer: [decompress_window_bytes]u8 = undefined;
-        // Every answer goes through the decompressing reader, so the one form
-        // an answer takes that this client cannot read never reaches a parser:
-        // a server that deflates a frame says the same thing the plain one
-        // does, and reading it as the encoding its own header names is not a
-        // change to the protocol. The window is paid for on every request this
-        // client makes, this one included, and the request is not compressed in
-        // return: a request is a small JSON object, and a window on the wire
-        // is bytes the server inflates on every single one.
-        const reader = response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
+        // Bypass the decompressing reader when the response is uncompressed
+        // (`.identity`); otherwise inflate through the shared window above.
+        const reader = if (response.head.content_encoding == .identity)
+            response.reader(&transfer)
+        else
+            response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
         var stopped_early = false;
         defer connection.closing = connection.closing or stopped_early;
         return try self.readAnswer(scratch, reader, is_sse, want, &stopped_early);
@@ -1124,13 +1135,61 @@ fn publishedTools(server: *Server) []const Tool {
     return server.tools;
 }
 
+const ToolsSnapshot = struct {
+    tools: []const Tool,
+    tools_json: ?[]const u8,
+};
+
+fn publishedToolsSnapshot(server: *Server) ToolsSnapshot {
+    lockTools(server);
+    defer unlockTools(server);
+    return .{ .tools = server.tools, .tools_json = server.tools_json };
+}
+
+fn writeToolsEntries(w: *std.Io.Writer, tools: []const Tool, first: *bool) !void {
+    for (tools) |tool| {
+        if (!first.*) try w.writeByte(',');
+        first.* = false;
+        try w.writeAll("{\"type\":\"function\",\"function\":{\"name\":\"");
+        // `exposed` is built only from `validName`-held halves (the server's
+        // and the tool's) behind `tool_prefix`: no byte of it needs a JSON
+        // escape, so quoting it directly is byte for byte what
+        // `writeJsonString` emits.
+        try w.writeAll(tool.exposed);
+        try w.writeAll("\",\"description\":");
+        try chat.writeJsonString(w, tool.description);
+        try w.writeAll(",\"parameters\":");
+        try w.writeAll(tool.schema);
+        try w.writeAll("}}");
+    }
+}
+
+fn serializeServerTools(arena: std.mem.Allocator, tools: []const Tool) ![]const u8 {
+    if (tools.len == 0) return "";
+    var size: usize = 0;
+    for (tools) |tool| {
+        size += tool.exposed.len + tool.description.len + tool.schema.len + Servers.mcp_tool_entry_bytes;
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.ensureTotalCapacity(arena, size);
+    var aw = std.Io.Writer.Allocating.fromArrayList(arena, &buf);
+    var first = true;
+    try writeToolsEntries(&aw.writer, tools, &first);
+    buf = aw.toArrayList();
+    return buf.items;
+}
+
 /// Publishes a built table atomically under `tools_lock`: a concurrent
 /// `resolve`/`toolsJson` sees the whole old table or the whole new one,
-/// never a torn slice header.
+/// never a torn slice header. Pre-serializes the server's `toolsJson`
+/// fragment into `server.run_arena` so later turns avoid re-walking and
+/// re-escaping schemas.
 fn publishTools(server: *Server, tools: []const Tool) void {
+    const cached: ?[]const u8 = serializeServerTools(server.run_arena, tools) catch null;
     lockTools(server);
     defer unlockTools(server);
     server.tools = tools;
+    server.tools_json = cached;
 }
 
 fn findTool(server: *Server, exposed: []const u8) ?*const Tool {
@@ -1184,62 +1243,51 @@ pub const Servers = struct {
     /// `schema` is copied verbatim, so an inputSchema this client never
     /// understood still reaches the model as the server wrote it.
     pub fn toolsJson(self: Servers, arena: std.mem.Allocator) ![]const u8 {
-        // No tools is the empty entry list callers join: the walks below
-        // would add nothing and allocate nothing, so returning early saves
-        // them on every request of a run with no remote tool.
-        //
-        // The sizing walk below already counts the tools as it sums their
-        // lengths, so it doubles as this check: a separate `toolCount()`
-        // pass here walked every server and tool once per turn only to be
-        // walked again at once for the size and a third time for the write.
-        // `size == 0` after the walk is exactly "no tools", because every
-        // tool adds at least `mcp_tool_entry_bytes` (> 0) even when all
-        // three of its strings are empty.
-        var buf: std.ArrayList(u8) = .empty;
-        // Every byte an entry needs is one of its own strings or a fixed number
-        // of bytes of punctuation, so the whole is known before the first
-        // write. Reserving it replaces the walk up the doubling ladder, and on
-        // the arena that walk leaves every intermediate block behind: a
-        // server whose `inputSchema` runs to a megabyte made the buffer walk
-        // that ladder twenty times and keep all twenty copies.
+        if (self.items.len == 0) return "";
+        if (self.items.len == 1) {
+            const snap = publishedToolsSnapshot(&self.items[0]);
+            if (snap.tools.len == 0) return "";
+            if (snap.tools_json) |cached| return cached;
+            return serializeServerTools(arena, snap.tools);
+        }
+        var stack_snaps: [16]ToolsSnapshot = undefined;
+        const snaps = if (self.items.len <= stack_snaps.len)
+            stack_snaps[0..self.items.len]
+        else
+            try arena.alloc(ToolsSnapshot, self.items.len);
+        var non_empty_count: usize = 0;
+        var single_cached: ?[]const u8 = null;
         var size: usize = 0;
-        for (self.items) |*server| {
-            for (publishedTools(server)) |tool| {
-                size += tool.exposed.len + tool.description.len + tool.schema.len + mcp_tool_entry_bytes;
+        for (self.items, snaps) |*server, *snap| {
+            snap.* = publishedToolsSnapshot(server);
+            if (snap.tools.len == 0) continue;
+            non_empty_count += 1;
+            if (snap.tools_json) |cached| {
+                single_cached = cached;
+                size += cached.len + 1;
+            } else {
+                single_cached = null;
+                for (snap.tools) |tool| {
+                    size += tool.exposed.len + tool.description.len + tool.schema.len + mcp_tool_entry_bytes;
+                }
             }
         }
-        if (size == 0) return "";
+        if (non_empty_count == 0) return "";
+        if (non_empty_count == 1) {
+            if (single_cached) |cached| return cached;
+        }
+        var buf: std.ArrayList(u8) = .empty;
         try buf.ensureTotalCapacity(arena, size);
-        // Written straight into `buf` rather than through a per-tool buffer
-        // copied in afterwards: the entry's bytes were made twice on the
-        // arena (once in the scratch, once in the whole) for every tool of
-        // every server, and the scratch is dead the moment it is copied.
         var aw = std.Io.Writer.Allocating.fromArrayList(arena, &buf);
-        // The comma is written before every entry but the first, decided by
-        // position in the walk rather than by asking the writer what it
-        // holds: `aw.written()` recomputed the buffered length through the
-        // writer's state for every tool of every turn to learn what the
-        // loop counter already knows. Same bytes: the first entry is still
-        // comma-less and every later one still gets exactly one.
         var first = true;
-        for (self.items) |*server| {
-            for (publishedTools(server)) |tool| {
+        for (snaps) |snap| {
+            if (snap.tools.len == 0) continue;
+            if (snap.tools_json) |cached| {
                 if (!first) try aw.writer.writeByte(',');
                 first = false;
-                try aw.writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-                // `exposed` is built only from `validName`-held halves
-                // (the server's and the tool's) behind `tool_prefix`: no
-                // byte of it needs a JSON escape, so quoting it directly
-                // is byte for byte what `writeJsonString` emits, without
-                // its per-byte scan on every tool of every turn.
-                try aw.writer.writeByte('"');
-                try aw.writer.writeAll(tool.exposed);
-                try aw.writer.writeByte('"');
-                try aw.writer.writeAll(",\"description\":");
-                try chat.writeJsonString(&aw.writer, tool.description);
-                try aw.writer.writeAll(",\"parameters\":");
-                try aw.writer.writeAll(tool.schema);
-                try aw.writer.writeAll("}}");
+                try aw.writer.writeAll(cached);
+            } else {
+                try writeToolsEntries(&aw.writer, snap.tools, &first);
             }
         }
         buf = aw.toArrayList();
@@ -1299,11 +1347,16 @@ pub const Servers = struct {
         };
 
         net.writeErr(io, try arena.print("\u{23fa} {s}\n", .{chat.safeText(arena, tool_call.tool.exposed, net.shown_name_bytes)}));
-        // The answer is parsed in a scratch arena and only the text built from
-        // it is kept, for the reason the handshake gives.
-        var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer scratch_state.deinit();
-        const result = server.request(io, scratch_state.allocator(), "tools/call", pb, deadline) catch |err| {
+        // The answer is parsed in the server's reusable scratch arena (already
+        // serialized by `call_mutex`) and only the text built from it is kept;
+        // retaining up to 64 KiB avoids per-call `mmap`/`munmap` syscalls.
+        defer if (server.dead) {
+            server.call_scratch.deinit();
+            server.call_scratch = .init(std.heap.page_allocator);
+        } else {
+            _ = server.call_scratch.reset(.{ .retain_with_limit = 64 * 1024 });
+        };
+        const result = server.request(io, server.call_scratch.allocator(), "tools/call", pb, deadline) catch |err| {
             if (err == error.ServerRefused or err == error.HttpStatus)
                 return arena.print("error: MCP server {s} refused {s}: {s}", .{ server.name, tool_call.tool.exposed, server.last_error });
             return arena.print("error: MCP server {s} did not answer {s} ({s})", .{ server.name, tool_call.tool.exposed, @errorName(err) });
@@ -1341,6 +1394,8 @@ pub const Servers = struct {
                 .http => {},
             }
             server.reap(io);
+            server.call_scratch.deinit();
+            server.call_scratch = .init(std.heap.page_allocator);
         }
     }
 };
@@ -1519,15 +1574,11 @@ fn resultText(arena: std.mem.Allocator, server_name: []const u8, result: std.jso
 /// when the scratch value is much larger than the cap; the full length is
 /// counted only on the path that overflowed, where the note needs it.
 fn cappedJson(arena: std.mem.Allocator, value: std.json.Value, cap: usize) ![]const u8 {
-    // Serialized once, into the capped buffer, rather than counted by a
-    // discarding pass and written again into a second one: the count and
-    // the write walked the same tree twice over text the cap then cut, on
-    // every structured result and every non-object error. A fixed writer
-    // reports its overflow as the cut, so the total still has to be known
-    // only when the value did not fit, and then the discarding pass runs
-    // once over a value already known to be over the cap. When it fits --
-    // the ordinary structured result -- there is one walk, not two.
-    const buffer = try arena.alloc(u8, cap);
+    // Serialized once into a stack buffer (when `cap` fits) so the arena only
+    // pays for the exact buffered slice, not the full `cap` reservation.
+    var stack_buf: [64 * 1024]u8 = undefined;
+    const on_stack = cap <= stack_buf.len;
+    const buffer: []u8 = if (on_stack) stack_buf[0..cap] else try arena.alloc(u8, cap);
     var writer: Io.Writer = .fixed(buffer);
     std.json.Stringify.value(value, .{}, &writer) catch |err| switch (err) {
         // A fixed writer reports a full buffer as WriteFailed, which is the
@@ -1541,7 +1592,9 @@ fn cappedJson(arena: std.mem.Allocator, value: std.json.Value, cap: usize) ![]co
             return chat.truncationNote(arena, kept, cap, total);
         },
     };
-    return writer.buffered();
+    const out = writer.buffered();
+    if (on_stack) return try arena.dupe(u8, out);
+    return out;
 }
 
 /// A JSON-RPC error value as a line: its message, with the code when there is
@@ -3169,21 +3222,14 @@ fn fuzzTools(_: void, smith: *std.testing.Smith) !void {
 fn schemaJson(arena: std.mem.Allocator, value: ?std.json.Value) ![]const u8 {
     const v = value orelse return "{\"type\":\"object\"}";
     if (v != .object) return "{\"type\":\"object\"}";
-    // Serialized into a capped buffer rather than allocated whole and then
-    // measured: a schema past the ceiling is replaced either way, so the
-    // bytes past it are work nobody keeps. `valueAlloc` grew a copy the
-    // size of the server's schema (up to the 4 MB frame ceiling) on the
-    // arena for a result the next line threw away, times every oversized
-    // tool on the server. A fixed writer reports a full buffer as
-    // WriteFailed, which is the one overflow treated as the cut here,
-    // the same reading `cappedJson` gives it. One byte past the ceiling
-    // is allocated so a schema that exactly fits is kept whole.
-    const buffer = try arena.alloc(u8, max_schema_bytes + 1);
-    var writer: Io.Writer = .fixed(buffer);
+    // Serialized into a capped stack buffer so oversized schemas pay zero
+    // arena bytes and kept schemas copy only their exact length into `arena`.
+    var stack_buf: [max_schema_bytes + 1]u8 = undefined;
+    var writer: Io.Writer = .fixed(&stack_buf);
     std.json.Stringify.value(v, .{}, &writer) catch |err| switch (err) {
         error.WriteFailed => return omitted_schema_json,
     };
-    return writer.buffered();
+    return try arena.dupe(u8, writer.buffered());
 }
 
 // Every schema the request can carry is bounded, and a server's own bytes
@@ -3785,6 +3831,7 @@ test "an MCP stdio line at the frame ceiling is accepted and one byte over is re
     defer state.deinit();
     var stdio: Server.Stdio = undefined;
     stdio.pending = .empty;
+    stdio.pending_head = 0;
     defer stdio.pending.deinit(pending_allocator);
     try stdio.pending.resize(pending_allocator, max_frame_bytes + 2);
     @memset(stdio.pending.items, 'x');
@@ -3798,20 +3845,19 @@ test "an MCP stdio line at the frame ceiling is accepted and one byte over is re
 test "an MCP stdio buffer holding two frames returns both byte for byte in order" {
     // One read can carry the next frame whole after the newline (two
     // notifications between reads). `readLine` must hand back the first
-    // frame, memmove the rest (the overlapping copy the vectorized
-    // `memmove` performs) to the front, and return the intact second
-    // frame next: a reverse or forward-copy slip, an off-by-one at the
-    // newline, or a dropped tail all change these bytes. The trailing
-    // bytes past the second frame stay pending for a third line.
+    // frame, advance past it, and return the intact second frame next:
+    // an off-by-one at the newline or a dropped tail all change these bytes.
+    // The trailing bytes past the second frame stay pending for a third line.
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     var stdio: Server.Stdio = undefined;
     stdio.pending = .empty;
+    stdio.pending_head = 0;
     defer stdio.pending.deinit(pending_allocator);
     try stdio.pending.appendSlice(pending_allocator, "first frame\nsecond frame\ntail-without-newline");
     try std.testing.expectEqualStrings("first frame", try Server.readLine(&stdio, std.testing.io, state.allocator(), .none));
     try std.testing.expectEqualStrings("second frame", try Server.readLine(&stdio, std.testing.io, state.allocator(), .none));
-    try std.testing.expectEqualStrings("tail-without-newline", stdio.pending.items);
+    try std.testing.expectEqualStrings("tail-without-newline", stdio.pending.items[stdio.pending_head..]);
 }
 
 test "MCP stdio notifications cannot grow a request beyond its response allowance" {

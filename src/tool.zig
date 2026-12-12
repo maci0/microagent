@@ -2994,9 +2994,48 @@ fn nonRegularPathAt(io: Io, arena: std.mem.Allocator, path: []const u8, env: ?*c
 /// file whose bytes differ from the snapshot was changed under the edit,
 /// and the edit refuses rather than publishing over it, leaving the other
 /// writer's text intact for a retry to read fresh.
+const FileDigest = struct {
+    len: usize,
+    hash: [32]u8,
+
+    fn of(bytes: []const u8) FileDigest {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.Blake3.hash(bytes, &digest, .{});
+        return .{ .len = bytes.len, .hash = digest };
+    }
+};
+
 fn changedSinceRead(io: Io, arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, snapshot: []const u8) ?[]const u8 {
-    const current = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch return null;
-    if (std.mem.eql(u8, current, snapshot)) return null;
+    return changedSinceReadDigest(io, arena, env, path, FileDigest.of(snapshot));
+}
+
+fn changedSinceReadDigest(io: Io, arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, snapshot: FileDigest) ?[]const u8 {
+    var file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return null;
+    defer file.close(io);
+    if (file.stat(io)) |st| {
+        if (st.kind == .file and st.size != snapshot.len) {
+            return arena.print(
+                "error: cannot write {s}: it changed since it was read, so this edit was not applied; read it again and retry",
+                .{shownPath(arena, env, path)},
+            ) catch "error: cannot write the file: it changed since it was read";
+        }
+    } else |_| {}
+    var hasher = std.crypto.hash.Blake3.init(.{});
+    var buf: [read_chunk]u8 = undefined;
+    var total: usize = 0;
+    while (true) {
+        const n = file.readStreaming(io, &.{&buf}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return null,
+        };
+        if (n == 0) break;
+        total += n;
+        if (total > max_edit_bytes) return null;
+        hasher.update(buf[0..n]);
+    }
+    var current: [32]u8 = undefined;
+    hasher.final(&current);
+    if (total == snapshot.len and std.mem.eql(u8, &current, &snapshot.hash)) return null;
     return arena.print(
         "error: cannot write {s}: it changed since it was read, so this edit was not applied; read it again and retry",
         .{shownPath(arena, env, path)},
@@ -3020,82 +3059,46 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
         return readFailed(arena, env, path, err);
     defer file.close(io);
 
-    var read_buffer: [read_chunk]u8 = undefined;
-    var file_reader = file.reader(io, &read_buffer);
-    const r = &file_reader.interface;
-
+    var chunk: [read_chunk]u8 = undefined;
     var buf: std.ArrayList(u8) = .empty;
-    // The bytes of a line the last read cut in half, moved to the front each
-    // time a new one lands behind them. Lines already counted and not asked for
-    // are dropped the moment they end, so a window deep in a file holds one
-    // partial line rather than every line that came before it: a read of the
-    // last few lines of a file at the cap otherwise copied the whole prefix
-    // forward on every read, a second full pass over bytes the answer never
-    // uses.
-    var rest: std.ArrayList(u8) = .empty;
     var line: usize = 0;
     var taken: usize = 0;
-    var start: usize = 0;
-    // How much of `rest` has already been searched for a newline. Without this
-    // the search restarts at the front of the buffer on every read, so a file
-    // whose line is longer than a read is searched once per read: four megabytes
-    // with no newline in it costs about a gigabyte of searching. A minified
-    // bundle, a JSON blob, a lockfile or a base64 row is an ordinary thing for
-    // the model to ask for, and a ranged read cannot stop at the first line it
-    // wants because it has to find where that line ends.
-    var scanned: usize = 0;
+    var in_line_bytes: usize = 0;
     var consumed: usize = 0;
     while (consumed < max_read_bytes) {
         const want = @min(read_chunk, max_read_bytes - consumed);
-        // Straight into the buffer the line is assembled from, rather than into
-        // a stack chunk that is copied in after it: a read of a four-megabyte
-        // artifact moved every one of those bytes twice to hold them, once for
-        // the read and once for the append.
-        try rest.ensureUnusedCapacity(arena, want);
-        const n = r.readSliceShort(rest.unusedCapacitySlice()[0..want]) catch |err| switch (err) {
-            // The generic `ReadFailed` names no cause; the reader kept the one
-            // that does, and a directory the model named is worth saying.
-            error.ReadFailed => return readFailed(arena, env, path, file_reader.err orelse error.ReadFailed),
-            else => |e| return e,
+        const n = file.readStreaming(io, &.{chunk[0..want]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return readFailed(arena, env, path, err),
         };
         if (n == 0) break;
         consumed += n;
-        rest.items.len += n;
-        // The scan resumes where the last one stopped, not where the buffer
-        // starts: the bytes between `start` and there were searched on an
-        // earlier read and held no newline, so the line in hand still runs from
-        // `start`.
-        while (net.nextLineEnd(rest.items, &scanned)) |pos| {
+        const data = chunk[0..n];
+        var start: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, data, start, '\n')) |pos| {
             line += 1;
             if (line >= offset) {
                 if (taken >= limit) return buf.items;
-                // A CRLF line is shown with the carriage return dropped. It is
-                // an invisible byte at the end of the line: the model reads the
-                // line as ending where the carriage return is not visible, and
-                // sends `old_string` back without it, which is what `edit`
-                // matches. Showing it would be showing something no one in the
-                // conversation can see or reproduce.
-                const end = if (pos > start and rest.items[pos - 1] == '\r') pos - 1 else pos;
-                try buf.appendSlice(arena, rest.items[start..end]);
-                try buf.append(arena, '\n');
+                if (pos > start) {
+                    const end = if (data[pos - 1] == '\r') pos - 1 else pos;
+                    try buf.ensureUnusedCapacity(arena, (end - start) + 1);
+                    buf.appendSliceAssumeCapacity(data[start..end]);
+                    buf.appendAssumeCapacity('\n');
+                } else if (in_line_bytes > 0 and buf.items[buf.items.len - 1] == '\r') {
+                    buf.items[buf.items.len - 1] = '\n';
+                } else {
+                    try buf.append(arena, '\n');
+                }
+                in_line_bytes = 0;
                 taken += 1;
+                if (taken >= limit) return buf.items;
             }
-            // Only a found newline ends a line, so this is the only thing that
-            // moves the start. Anything else would drop bytes the line is made
-            // of, and truncate it. A line the range did not keep needs no copy
-            // of its own: `start` already sits past it, the pending bytes are
-            // dropped once below when the read's lines are done, and the next
-            // read shifts what is left of the partial line forward once.
-            // Dropping it per skipped line instead moved every byte still in
-            // the chunk left on each one, so skipping a deep window in one
-            // chunk was quadratic in that chunk.
             start = pos + 1;
         }
-        // Nothing was consumed on a read that completed no line, which `dropPending`
-        // leaves alone rather than shifting the whole pending line onto itself:
-        // on a file of long lines that is the other half of that gigabyte.
-        net.dropPending(&rest, &scanned, start);
-        start = 0;
+        if (start < data.len and line + 1 >= offset and taken < limit) {
+            try buf.appendSlice(arena, data[start..]);
+            in_line_bytes += data.len - start;
+        }
     }
     // Out of cap rather than out of file, which is what a whole-file read of
     // the same file reports, so one file over the cap reads the same whichever
@@ -3103,13 +3106,15 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
     // as past it, so a file of exactly `max_read_bytes` is refused on both
     // paths and the boundary is the same one.
     if (consumed == max_read_bytes) return readFailed(arena, env, path, error.StreamTooLong);
-    if (rest.items.len > 0 and line + 1 >= offset and taken < limit) {
+    if (in_line_bytes > 0) {
         // The last line, dropped the same way every line before it is: the
         // carriage return of a CRLF line is an invisible byte at the end of the
         // line, and a file cut before its newline still carries one.
-        const end = if (rest.items[rest.items.len - 1] == '\r') rest.items.len - 1 else rest.items.len;
-        try buf.appendSlice(arena, rest.items[0..end]);
-        try buf.append(arena, '\n');
+        if (buf.items[buf.items.len - 1] == '\r') {
+            buf.items[buf.items.len - 1] = '\n';
+        } else {
+            try buf.append(arena, '\n');
+        }
     }
     return buf.items;
 }
@@ -3228,14 +3233,14 @@ fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable
     // the read above and that rename would be overwritten by text that
     // never saw its change. `applyEdit` rewrites its buffer in place, so
     // the snapshot is a copy, and the copy is what the reread compares.
-    const snapshot = try arena.dupe(u8, raw);
+    const snapshot = FileDigest.of(raw);
     const edited = try applyEdit(arena, env, path, raw, old, new, all);
     const done = switch (edited) {
         .refused => |message| return message,
         .text => |text| text,
     };
     if (nonRegularPathAt(io, arena, path, env)) |refused| return refused;
-    if (changedSinceRead(io, arena, env, path, snapshot)) |refused| return refused;
+    if (changedSinceReadDigest(io, arena, env, path, snapshot)) |refused| return refused;
     net.writeFileAtomic(io, std.Io.Dir.cwd(), path, done.bytes) catch |err|
         return writeFailed(arena, env, path, err);
     return arena.print("replaced {d} occurrence(s) in {s}", .{ done.count, shownPath(arena, env, path) });
@@ -3458,7 +3463,7 @@ const PendingFile = struct {
     /// read and that rename would be overwritten by text that never saw
     /// its change. The working text is rewritten in place by `applyEdit`,
     /// so this is a copy, and it is what the reread compares.
-    snapshot: []u8,
+    snapshot: FileDigest,
     key: []const u8,
     path: []const u8,
     text: []u8,
@@ -3630,7 +3635,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
         var file: *PendingFile = seen orelse blk: {
             const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch |err|
                 return refusedAt(arena, n, list.len, readFailed(arena, env, path, err));
-            try files.append(arena, .{ .snapshot = try arena.dupe(u8, raw), .key = key, .path = path, .text = raw });
+            try files.append(arena, .{ .snapshot = FileDigest.of(raw), .key = key, .path = path, .text = raw });
             break :blk &files.items[files.items.len - 1];
         };
         // The resume point. A batch whose earlier run wrote this file and then
@@ -3668,7 +3673,7 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
                 refused, wrote, files.items.len,
             });
         }
-        if (changedSinceRead(io, arena, env, file.path, file.snapshot)) |refused| {
+        if (changedSinceReadDigest(io, arena, env, file.path, file.snapshot)) |refused| {
             return arena.print("{s}; {d} of {d} file(s) had already been written", .{
                 refused, wrote, files.items.len,
             });

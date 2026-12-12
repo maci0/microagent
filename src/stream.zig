@@ -144,32 +144,236 @@ fn indexOfCallId(calls: []const chat_mod.ToolCall, id: []const u8) ?usize {
     return null;
 }
 
+inline fn isJsonSpace(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+/// Scans forward from `start` for any byte that ends or complicates an ASCII
+/// JSON string: `"`, `\`, `< 0x20` (unescaped control), or `>= 0x80` (non-ASCII).
+inline fn scanAsciiJsonString(s: []const u8, start: usize) usize {
+    var i = start;
+    const Vec = @Vector(16, u8);
+    const quote_v: Vec = @splat('"');
+    const slash_v: Vec = @splat('\\');
+    const ctrl_v: Vec = @splat(0x20);
+    const high_v: Vec = @splat(0x80);
+    while (i + 16 <= s.len) : (i += 16) {
+        const chunk: Vec = s[i..][0..16].*;
+        const mask: u16 = @as(u16, @bitCast(chunk == quote_v)) |
+            @as(u16, @bitCast(chunk == slash_v)) |
+            @as(u16, @bitCast(chunk < ctrl_v)) |
+            @as(u16, @bitCast(chunk >= high_v));
+        if (mask != 0) return i + @ctz(mask);
+    }
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '"' or c == '\\' or c < 0x20 or c >= 0x80) return i;
+    }
+    return i;
+}
+
+/// Advances `*pos` past a strict RFC 8259 JSON number. Returns false on syntax error.
+inline fn skipJsonNumber(s: []const u8, pos: *usize) bool {
+    var i = pos.*;
+    if (i < s.len and s[i] == '-') i += 1;
+    if (i >= s.len) return false;
+    if (s[i] == '0') {
+        i += 1;
+    } else if (s[i] >= '1' and s[i] <= '9') {
+        i += 1;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
+    } else {
+        return false;
+    }
+    if (i < s.len and s[i] == '.') {
+        i += 1;
+        if (i >= s.len or s[i] < '0' or s[i] > '9') return false;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
+    }
+    if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+        i += 1;
+        if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+        if (i >= s.len or s[i] < '0' or s[i] > '9') return false;
+        while (i < s.len and s[i] >= '0' and s[i] <= '9') i += 1;
+    }
+    pos.* = i;
+    return true;
+}
+
+const ValidateResult = enum { valid, invalid, fallback };
+
+/// Validates a JSON object (starting at `{` and ending at `}`) using a fixed
+/// 64-level stack with zero heap allocations. Falls back to `std.json.validate`
+/// only for `\uXXXX` escapes, non-ASCII UTF-8 bytes, or nesting deeper than 64.
+fn validateJsonObjectStack(s: []const u8) ValidateResult {
+    const Container = enum { object, array };
+    const State = enum { expect_value, expect_key_or_end, expect_key, expect_colon, expect_comma_or_end };
+    var stack: [64]Container = undefined;
+    var depth: usize = 0;
+    var pos: usize = 0;
+    var state: State = .expect_value;
+
+    while (true) {
+        while (pos < s.len and isJsonSpace(s[pos])) pos += 1;
+        switch (state) {
+            .expect_key_or_end => {
+                if (pos >= s.len) return .invalid;
+                if (s[pos] == '}') {
+                    pos += 1;
+                    depth -= 1;
+                    if (depth == 0) break;
+                    state = .expect_comma_or_end;
+                    continue;
+                }
+                state = .expect_key;
+            },
+            .expect_key => {
+                if (pos >= s.len or s[pos] != '"') return .invalid;
+                pos += 1;
+                while (true) {
+                    pos = scanAsciiJsonString(s, pos);
+                    if (pos >= s.len) return .invalid;
+                    const c = s[pos];
+                    if (c == '"') {
+                        pos += 1;
+                        break;
+                    }
+                    if (c == '\\') {
+                        pos += 1;
+                        if (pos >= s.len) return .invalid;
+                        switch (s[pos]) {
+                            '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => pos += 1,
+                            'u' => return .fallback,
+                            else => return .invalid,
+                        }
+                    } else if (c >= 0x80) {
+                        return .fallback;
+                    } else {
+                        return .invalid;
+                    }
+                }
+                state = .expect_colon;
+            },
+            .expect_colon => {
+                if (pos >= s.len or s[pos] != ':') return .invalid;
+                pos += 1;
+                state = .expect_value;
+            },
+            .expect_comma_or_end => {
+                if (pos >= s.len) return .invalid;
+                const c = s[pos];
+                if (c == ',') {
+                    pos += 1;
+                    state = if (stack[depth - 1] == .object) .expect_key else .expect_value;
+                } else if ((c == '}' and stack[depth - 1] == .object) or (c == ']' and stack[depth - 1] == .array)) {
+                    pos += 1;
+                    depth -= 1;
+                    if (depth == 0) break;
+                } else {
+                    return .invalid;
+                }
+            },
+            .expect_value => {
+                if (pos >= s.len) return .invalid;
+                switch (s[pos]) {
+                    '{' => {
+                        if (depth >= stack.len) return .fallback;
+                        stack[depth] = .object;
+                        depth += 1;
+                        pos += 1;
+                        state = .expect_key_or_end;
+                    },
+                    '[' => {
+                        if (depth >= stack.len) return .fallback;
+                        stack[depth] = .array;
+                        depth += 1;
+                        pos += 1;
+                        while (pos < s.len and isJsonSpace(s[pos])) pos += 1;
+                        if (pos < s.len and s[pos] == ']') {
+                            pos += 1;
+                            depth -= 1;
+                            if (depth == 0) break;
+                            state = .expect_comma_or_end;
+                        } else {
+                            state = .expect_value;
+                        }
+                    },
+                    '"' => {
+                        pos += 1;
+                        while (true) {
+                            pos = scanAsciiJsonString(s, pos);
+                            if (pos >= s.len) return .invalid;
+                            const c = s[pos];
+                            if (c == '"') {
+                                pos += 1;
+                                break;
+                            }
+                            if (c == '\\') {
+                                pos += 1;
+                                if (pos >= s.len) return .invalid;
+                                switch (s[pos]) {
+                                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => pos += 1,
+                                    'u' => return .fallback,
+                                    else => return .invalid,
+                                }
+                            } else if (c >= 0x80) {
+                                return .fallback;
+                            } else {
+                                return .invalid;
+                            }
+                        }
+                        if (depth == 0) break;
+                        state = .expect_comma_or_end;
+                    },
+                    't' => {
+                        if (s.len - pos < 4 or !std.mem.eql(u8, s[pos .. pos + 4], "true")) return .invalid;
+                        pos += 4;
+                        if (depth == 0) break;
+                        state = .expect_comma_or_end;
+                    },
+                    'f' => {
+                        if (s.len - pos < 5 or !std.mem.eql(u8, s[pos .. pos + 5], "false")) return .invalid;
+                        pos += 5;
+                        if (depth == 0) break;
+                        state = .expect_comma_or_end;
+                    },
+                    'n' => {
+                        if (s.len - pos < 4 or !std.mem.eql(u8, s[pos .. pos + 4], "null")) return .invalid;
+                        pos += 4;
+                        if (depth == 0) break;
+                        state = .expect_comma_or_end;
+                    },
+                    '-', '0'...'9' => {
+                        if (!skipJsonNumber(s, &pos)) return .invalid;
+                        if (depth == 0) break;
+                        state = .expect_comma_or_end;
+                    },
+                    else => return .invalid,
+                }
+            },
+        }
+    }
+    return if (pos == s.len) .valid else .invalid;
+}
+
 /// Whether a call's streamed arguments are an object, which is the only thing
 /// the OpenAI-shaped completions API accepts in `arguments` and the only thing
 /// `runTool` dispatches. A stream that was cut mid-argument is a prefix such as
 /// `{"command": "ls -`, and sending it on turns every later request into a 400.
 fn argumentsAreAnObject(gpa: std.mem.Allocator, args: []const u8) bool {
-    // Cheap gates first: a whole object begins with `{` (after any leading
-    // whitespace) and ends with `}` (before any trailing whitespace), so a
-    // cut fragment (`{"command": "ls -`) is refused on its last non-space
-    // byte and a string (`"a string"`) on its first, with no full trim scan
-    // and no validation of bytes that cannot be an object. The gates walk
-    // only the whitespace runs at the two ends — the same runs `trim` would
-    // walk — and stop at the first non-space byte on each side, which for a
-    // rejected fragment is its first or last byte. Only a slice that passes
-    // both gates pays the validator, on the trimmed slice it needs anyway.
     if (args.len == 0) return false;
     var first: usize = 0;
-    while (first < args.len and (args[first] == ' ' or args[first] == '\t' or args[first] == '\r' or args[first] == '\n')) first += 1;
+    while (first < args.len and isJsonSpace(args[first])) first += 1;
     if (first == args.len or args[first] != '{') return false;
     var last: usize = args.len;
-    while (last > first and (args[last - 1] == ' ' or args[last - 1] == '\t' or args[last - 1] == '\r' or args[last - 1] == '\n')) last -= 1;
+    while (last > first and isJsonSpace(args[last - 1])) last -= 1;
     if (args[last - 1] != '}') return false;
-    // `first..last` already starts at `{` and ends at `}` (the two gates
-    // above stopped there), so that retest could only ever pass: the
-    // validator below is the check that remains.
     const trimmed = args[first..last];
-    return std.json.validate(gpa, trimmed) catch false;
+    return switch (validateJsonObjectStack(trimmed)) {
+        .valid => true,
+        .invalid => false,
+        .fallback => std.json.validate(gpa, trimmed) catch false,
+    };
 }
 
 /// Whether the bytes a slot already holds end a whole object. A fragment
@@ -299,6 +503,684 @@ fn noteStreamError(gpa: std.mem.Allocator, result: *chat_mod.ChatResult, value: 
         try chat_mod.ownString(gpa, text);
 }
 
+const FastUsage = struct {
+    prompt: ?u64 = null,
+    completion: ?u64 = null,
+    total: ?u64 = null,
+    reasoning: ?u64 = null,
+    cached: ?u64 = null,
+    cache_hit: ?u64 = null,
+    cache_read: ?u64 = null,
+};
+
+const FastCallDelta = struct {
+    index: ?i64 = null,
+    id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    arguments: ?[]const u8 = null,
+};
+
+const FastFrame = struct {
+    model: ?[]const u8 = null,
+    system_fingerprint: ?[]const u8 = null,
+    has_usage: bool = false,
+    usage: FastUsage = .{},
+    has_choice: bool = false,
+    finish_reason: ?[]const u8 = null,
+    has_delta: bool = false,
+    content: ?[]const u8 = null,
+    reasoning_content: ?[]const u8 = null,
+    tool_calls_len: usize = 0,
+    tool_calls: [8]FastCallDelta = undefined,
+};
+
+const FastFrameParser = struct {
+    s: []const u8,
+    pos: usize = 0,
+    unescape_buf: *[1024]u8,
+    unescape_pos: usize = 0,
+
+    const Error = error{Fallback};
+
+    inline fn skipWs(self: *FastFrameParser) void {
+        while (self.pos < self.s.len and isJsonSpace(self.s[self.pos])) self.pos += 1;
+    }
+
+    inline fn expectByte(self: *FastFrameParser, b: u8) Error!void {
+        if (self.pos >= self.s.len or self.s[self.pos] != b) return error.Fallback;
+        self.pos += 1;
+    }
+
+    inline fn expectNull(self: *FastFrameParser) Error!void {
+        if (self.s.len - self.pos < 4 or !std.mem.eql(u8, self.s[self.pos .. self.pos + 4], "null"))
+            return error.Fallback;
+        self.pos += 4;
+    }
+
+    inline fn parseKey(self: *FastFrameParser) Error![]const u8 {
+        if (self.pos >= self.s.len or self.s[self.pos] != '"') return error.Fallback;
+        self.pos += 1;
+        const start = self.pos;
+        const end = scanAsciiJsonString(self.s, start);
+        if (end >= self.s.len or self.s[end] != '"') return error.Fallback;
+        self.pos = end + 1;
+        return self.s[start..end];
+    }
+
+    fn parseOptionalString(self: *FastFrameParser) Error!?[]const u8 {
+        if (self.pos >= self.s.len) return error.Fallback;
+        const first = self.s[self.pos];
+        if (first == 'n') {
+            try self.expectNull();
+            return null;
+        }
+        if (first != '"') return error.Fallback;
+        self.pos += 1;
+        const start = self.pos;
+        var cur = scanAsciiJsonString(self.s, start);
+        if (cur >= self.s.len) return error.Fallback;
+        if (self.s[cur] == '"') {
+            self.pos = cur + 1;
+            return self.s[start..cur];
+        }
+        if (self.s[cur] != '\\') return error.Fallback;
+
+        const out_start = self.unescape_pos;
+        const prefix_len = cur - start;
+        if (prefix_len > self.unescape_buf.len - self.unescape_pos) return error.Fallback;
+        @memcpy(self.unescape_buf[self.unescape_pos..][0..prefix_len], self.s[start..cur]);
+        self.unescape_pos += prefix_len;
+
+        while (true) {
+            cur += 1;
+            if (cur >= self.s.len) return error.Fallback;
+            const decoded: u8 = switch (self.s[cur]) {
+                '"' => '"',
+                '\\' => '\\',
+                '/' => '/',
+                'b' => 0x08,
+                'f' => 0x0c,
+                'n' => '\n',
+                'r' => '\r',
+                't' => '\t',
+                else => return error.Fallback,
+            };
+            if (self.unescape_pos >= self.unescape_buf.len) return error.Fallback;
+            self.unescape_buf[self.unescape_pos] = decoded;
+            self.unescape_pos += 1;
+            cur += 1;
+
+            const seg_start = cur;
+            cur = scanAsciiJsonString(self.s, seg_start);
+            if (cur >= self.s.len) return error.Fallback;
+            const seg_len = cur - seg_start;
+            if (seg_len > self.unescape_buf.len - self.unescape_pos) return error.Fallback;
+            @memcpy(self.unescape_buf[self.unescape_pos..][0..seg_len], self.s[seg_start..cur]);
+            self.unescape_pos += seg_len;
+
+            if (self.s[cur] == '"') {
+                self.pos = cur + 1;
+                return self.unescape_buf[out_start..self.unescape_pos];
+            }
+            if (self.s[cur] != '\\') return error.Fallback;
+        }
+    }
+
+    fn parseOptionalU64(self: *FastFrameParser) Error!?u64 {
+        if (self.pos >= self.s.len) return error.Fallback;
+        const c = self.s[self.pos];
+        if (c == 'n') {
+            try self.expectNull();
+            return null;
+        }
+        if (c == '0') {
+            self.pos += 1;
+            if (self.pos < self.s.len) {
+                const next = self.s[self.pos];
+                if ((next >= '0' and next <= '9') or next == '.' or next == 'e' or next == 'E')
+                    return error.Fallback;
+            }
+            return 0;
+        }
+        if (c < '1' or c > '9') return error.Fallback;
+        var val: u64 = c - '0';
+        self.pos += 1;
+        while (self.pos < self.s.len) {
+            const d = self.s[self.pos];
+            if (d >= '0' and d <= '9') {
+                const mul = @mulWithOverflow(val, 10);
+                if (mul[1] != 0) return error.Fallback;
+                const add = @addWithOverflow(mul[0], @as(u64, d - '0'));
+                if (add[1] != 0) return error.Fallback;
+                val = add[0];
+                self.pos += 1;
+            } else if (d == '.' or d == 'e' or d == 'E') {
+                return error.Fallback;
+            } else {
+                break;
+            }
+        }
+        return val;
+    }
+
+    fn skipString(self: *FastFrameParser) Error!void {
+        if (self.pos >= self.s.len or self.s[self.pos] != '"') return error.Fallback;
+        self.pos += 1;
+        while (true) {
+            self.pos = scanAsciiJsonString(self.s, self.pos);
+            if (self.pos >= self.s.len) return error.Fallback;
+            const c = self.s[self.pos];
+            if (c == '"') {
+                self.pos += 1;
+                return;
+            }
+            if (c == '\\') {
+                self.pos += 1;
+                if (self.pos >= self.s.len) return error.Fallback;
+                switch (self.s[self.pos]) {
+                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => self.pos += 1,
+                    else => return error.Fallback,
+                }
+            } else {
+                return error.Fallback;
+            }
+        }
+    }
+
+    fn skipValue(self: *FastFrameParser, depth: u8) Error!void {
+        if (depth > 32 or self.pos >= self.s.len) return error.Fallback;
+        switch (self.s[self.pos]) {
+            '"' => try self.skipString(),
+            '{' => {
+                self.pos += 1;
+                self.skipWs();
+                if (self.pos < self.s.len and self.s[self.pos] == '}') {
+                    self.pos += 1;
+                    return;
+                }
+                while (true) {
+                    try self.skipString();
+                    self.skipWs();
+                    try self.expectByte(':');
+                    self.skipWs();
+                    try self.skipValue(depth + 1);
+                    self.skipWs();
+                    if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                        self.pos += 1;
+                        self.skipWs();
+                    } else {
+                        try self.expectByte('}');
+                        return;
+                    }
+                }
+            },
+            '[' => {
+                self.pos += 1;
+                self.skipWs();
+                if (self.pos < self.s.len and self.s[self.pos] == ']') {
+                    self.pos += 1;
+                    return;
+                }
+                while (true) {
+                    try self.skipValue(depth + 1);
+                    self.skipWs();
+                    if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                        self.pos += 1;
+                        self.skipWs();
+                    } else {
+                        try self.expectByte(']');
+                        return;
+                    }
+                }
+            },
+            't' => {
+                if (self.s.len - self.pos < 4 or !std.mem.eql(u8, self.s[self.pos .. self.pos + 4], "true"))
+                    return error.Fallback;
+                self.pos += 4;
+            },
+            'f' => {
+                if (self.s.len - self.pos < 5 or !std.mem.eql(u8, self.s[self.pos .. self.pos + 5], "false"))
+                    return error.Fallback;
+                self.pos += 5;
+            },
+            'n' => try self.expectNull(),
+            '-', '0'...'9' => {
+                if (!skipJsonNumber(self.s, &self.pos)) return error.Fallback;
+            },
+            else => return error.Fallback,
+        }
+    }
+
+    fn parseUsageDetails(self: *FastFrameParser, target_key: []const u8, out: *?u64) Error!void {
+        if (self.pos >= self.s.len) return error.Fallback;
+        if (self.s[self.pos] == 'n') {
+            try self.expectNull();
+            out.* = null;
+            return;
+        }
+        try self.expectByte('{');
+        self.skipWs();
+        out.* = null;
+        if (self.pos < self.s.len and self.s[self.pos] == '}') {
+            self.pos += 1;
+            return;
+        }
+        while (true) {
+            const key = try self.parseKey();
+            self.skipWs();
+            try self.expectByte(':');
+            self.skipWs();
+            if (std.mem.eql(u8, key, target_key)) {
+                out.* = try self.parseOptionalU64();
+            } else {
+                try self.skipValue(0);
+            }
+            self.skipWs();
+            if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                self.pos += 1;
+                self.skipWs();
+            } else {
+                try self.expectByte('}');
+                return;
+            }
+        }
+    }
+
+    fn parseUsage(self: *FastFrameParser, frame: *FastFrame) Error!void {
+        frame.has_usage = false;
+        frame.usage = .{};
+        if (self.pos >= self.s.len) return error.Fallback;
+        if (self.s[self.pos] == 'n') {
+            try self.expectNull();
+            return;
+        }
+        try self.expectByte('{');
+        self.skipWs();
+        frame.has_usage = true;
+        if (self.pos < self.s.len and self.s[self.pos] == '}') {
+            self.pos += 1;
+            return;
+        }
+        while (true) {
+            const key = try self.parseKey();
+            self.skipWs();
+            try self.expectByte(':');
+            self.skipWs();
+            switch (key.len) {
+                12 => {
+                    if (std.mem.eql(u8, key, "total_tokens")) {
+                        frame.usage.total = try self.parseOptionalU64();
+                    } else try self.skipValue(0);
+                },
+                13 => {
+                    if (std.mem.eql(u8, key, "prompt_tokens")) {
+                        frame.usage.prompt = try self.parseOptionalU64();
+                    } else try self.skipValue(0);
+                },
+                17 => {
+                    if (std.mem.eql(u8, key, "completion_tokens")) {
+                        frame.usage.completion = try self.parseOptionalU64();
+                    } else try self.skipValue(0);
+                },
+                21 => {
+                    if (std.mem.eql(u8, key, "prompt_tokens_details")) {
+                        try self.parseUsageDetails("cached_tokens", &frame.usage.cached);
+                    } else try self.skipValue(0);
+                },
+                23 => {
+                    if (std.mem.eql(u8, key, "prompt_cache_hit_tokens")) {
+                        frame.usage.cache_hit = try self.parseOptionalU64();
+                    } else if (std.mem.eql(u8, key, "cache_read_input_tokens")) {
+                        frame.usage.cache_read = try self.parseOptionalU64();
+                    } else try self.skipValue(0);
+                },
+                25 => {
+                    if (std.mem.eql(u8, key, "completion_tokens_details")) {
+                        try self.parseUsageDetails("reasoning_tokens", &frame.usage.reasoning);
+                    } else try self.skipValue(0);
+                },
+                else => try self.skipValue(0),
+            }
+            self.skipWs();
+            if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                self.pos += 1;
+                self.skipWs();
+            } else {
+                try self.expectByte('}');
+                return;
+            }
+        }
+    }
+
+    fn parseCallFunction(self: *FastFrameParser, tc: *FastCallDelta) Error!void {
+        tc.name = null;
+        tc.arguments = null;
+        if (self.pos >= self.s.len) return error.Fallback;
+        if (self.s[self.pos] == 'n') {
+            try self.expectNull();
+            return;
+        }
+        try self.expectByte('{');
+        self.skipWs();
+        if (self.pos < self.s.len and self.s[self.pos] == '}') {
+            self.pos += 1;
+            return;
+        }
+        while (true) {
+            const key = try self.parseKey();
+            self.skipWs();
+            try self.expectByte(':');
+            self.skipWs();
+            switch (key.len) {
+                4 => {
+                    if (std.mem.eql(u8, key, "name")) {
+                        tc.name = try self.parseOptionalString();
+                    } else try self.skipValue(0);
+                },
+                9 => {
+                    if (std.mem.eql(u8, key, "arguments")) {
+                        tc.arguments = try self.parseOptionalString();
+                    } else try self.skipValue(0);
+                },
+                else => try self.skipValue(0),
+            }
+            self.skipWs();
+            if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                self.pos += 1;
+                self.skipWs();
+            } else {
+                try self.expectByte('}');
+                return;
+            }
+        }
+    }
+
+    fn parseToolCall(self: *FastFrameParser) Error!FastCallDelta {
+        try self.expectByte('{');
+        self.skipWs();
+        var tc: FastCallDelta = .{};
+        if (self.pos < self.s.len and self.s[self.pos] == '}') {
+            self.pos += 1;
+            return tc;
+        }
+        while (true) {
+            const key = try self.parseKey();
+            self.skipWs();
+            try self.expectByte(':');
+            self.skipWs();
+            switch (key.len) {
+                2 => {
+                    if (std.mem.eql(u8, key, "id")) {
+                        tc.id = try self.parseOptionalString();
+                    } else try self.skipValue(0);
+                },
+                5 => {
+                    if (std.mem.eql(u8, key, "index")) {
+                        if (try self.parseOptionalU64()) |n| {
+                            if (n > std.math.maxInt(i64)) return error.Fallback;
+                            tc.index = @intCast(n);
+                        } else {
+                            tc.index = null;
+                        }
+                    } else try self.skipValue(0);
+                },
+                8 => {
+                    if (std.mem.eql(u8, key, "function")) {
+                        try self.parseCallFunction(&tc);
+                    } else try self.skipValue(0);
+                },
+                else => try self.skipValue(0),
+            }
+            self.skipWs();
+            if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                self.pos += 1;
+                self.skipWs();
+            } else {
+                try self.expectByte('}');
+                return tc;
+            }
+        }
+    }
+
+    fn parseToolCalls(self: *FastFrameParser, frame: *FastFrame) Error!void {
+        frame.tool_calls_len = 0;
+        if (self.pos >= self.s.len) return error.Fallback;
+        if (self.s[self.pos] == 'n') {
+            try self.expectNull();
+            return;
+        }
+        try self.expectByte('[');
+        self.skipWs();
+        if (self.pos < self.s.len and self.s[self.pos] == ']') {
+            self.pos += 1;
+            return;
+        }
+        while (true) {
+            if (frame.tool_calls_len >= frame.tool_calls.len) return error.Fallback;
+            frame.tool_calls[frame.tool_calls_len] = try self.parseToolCall();
+            frame.tool_calls_len += 1;
+            self.skipWs();
+            if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                self.pos += 1;
+                self.skipWs();
+            } else {
+                try self.expectByte(']');
+                return;
+            }
+        }
+    }
+
+    fn parseDelta(self: *FastFrameParser, frame: *FastFrame) Error!void {
+        frame.has_delta = false;
+        frame.content = null;
+        frame.reasoning_content = null;
+        frame.tool_calls_len = 0;
+        if (self.pos >= self.s.len) return error.Fallback;
+        if (self.s[self.pos] == 'n') {
+            try self.expectNull();
+            return;
+        }
+        try self.expectByte('{');
+        self.skipWs();
+        frame.has_delta = true;
+        if (self.pos < self.s.len and self.s[self.pos] == '}') {
+            self.pos += 1;
+            return;
+        }
+        while (true) {
+            const key = try self.parseKey();
+            self.skipWs();
+            try self.expectByte(':');
+            self.skipWs();
+            switch (key.len) {
+                7 => {
+                    if (std.mem.eql(u8, key, "content")) {
+                        frame.content = try self.parseOptionalString();
+                    } else try self.skipValue(0);
+                },
+                10 => {
+                    if (std.mem.eql(u8, key, "tool_calls")) {
+                        try self.parseToolCalls(frame);
+                    } else try self.skipValue(0);
+                },
+                17 => {
+                    if (std.mem.eql(u8, key, "reasoning_content")) {
+                        frame.reasoning_content = try self.parseOptionalString();
+                    } else try self.skipValue(0);
+                },
+                else => try self.skipValue(0),
+            }
+            self.skipWs();
+            if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                self.pos += 1;
+                self.skipWs();
+            } else {
+                try self.expectByte('}');
+                return;
+            }
+        }
+    }
+
+    fn parseFirstChoice(self: *FastFrameParser, frame: *FastFrame) Error!void {
+        try self.expectByte('{');
+        self.skipWs();
+        frame.has_choice = true;
+        if (self.pos < self.s.len and self.s[self.pos] == '}') {
+            self.pos += 1;
+            return;
+        }
+        while (true) {
+            const key = try self.parseKey();
+            self.skipWs();
+            try self.expectByte(':');
+            self.skipWs();
+            switch (key.len) {
+                5 => {
+                    if (std.mem.eql(u8, key, "delta")) {
+                        try self.parseDelta(frame);
+                    } else try self.skipValue(0);
+                },
+                13 => {
+                    if (std.mem.eql(u8, key, "finish_reason")) {
+                        frame.finish_reason = try self.parseOptionalString();
+                    } else try self.skipValue(0);
+                },
+                else => try self.skipValue(0),
+            }
+            self.skipWs();
+            if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                self.pos += 1;
+                self.skipWs();
+            } else {
+                try self.expectByte('}');
+                return;
+            }
+        }
+    }
+
+    fn parseChoices(self: *FastFrameParser, frame: *FastFrame) Error!void {
+        frame.has_choice = false;
+        frame.finish_reason = null;
+        frame.has_delta = false;
+        frame.content = null;
+        frame.reasoning_content = null;
+        frame.tool_calls_len = 0;
+        try self.expectByte('[');
+        self.skipWs();
+        if (self.pos < self.s.len and self.s[self.pos] == ']') {
+            self.pos += 1;
+            return;
+        }
+        try self.parseFirstChoice(frame);
+        self.skipWs();
+        while (self.pos < self.s.len and self.s[self.pos] == ',') {
+            self.pos += 1;
+            self.skipWs();
+            try self.skipValue(0);
+            self.skipWs();
+        }
+        try self.expectByte(']');
+    }
+
+    fn parseRoot(self: *FastFrameParser) Error!FastFrame {
+        self.skipWs();
+        try self.expectByte('{');
+        self.skipWs();
+        var frame: FastFrame = .{};
+        if (self.pos < self.s.len and self.s[self.pos] == '}') {
+            self.pos += 1;
+        } else {
+            while (true) {
+                const key = try self.parseKey();
+                self.skipWs();
+                try self.expectByte(':');
+                self.skipWs();
+                switch (key.len) {
+                    5 => {
+                        if (std.mem.eql(u8, key, "model")) {
+                            frame.model = try self.parseOptionalString();
+                        } else if (std.mem.eql(u8, key, "usage")) {
+                            try self.parseUsage(&frame);
+                        } else if (std.mem.eql(u8, key, "error")) {
+                            try self.expectNull();
+                        } else {
+                            try self.skipValue(0);
+                        }
+                    },
+                    7 => {
+                        if (std.mem.eql(u8, key, "choices")) {
+                            try self.parseChoices(&frame);
+                        } else {
+                            try self.skipValue(0);
+                        }
+                    },
+                    18 => {
+                        if (std.mem.eql(u8, key, "system_fingerprint")) {
+                            frame.system_fingerprint = try self.parseOptionalString();
+                        } else {
+                            try self.skipValue(0);
+                        }
+                    },
+                    else => try self.skipValue(0),
+                }
+                self.skipWs();
+                if (self.pos < self.s.len and self.s[self.pos] == ',') {
+                    self.pos += 1;
+                    self.skipWs();
+                } else {
+                    try self.expectByte('}');
+                    break;
+                }
+            }
+        }
+        self.skipWs();
+        if (self.pos != self.s.len) return error.Fallback;
+        return frame;
+    }
+};
+
+fn applyFastUsage(result: *chat_mod.ChatResult, u: FastUsage) void {
+    if (u.prompt) |v| {
+        result.prompt_tokens = v;
+        result.prompt_reported = true;
+    }
+    if (u.completion) |v| {
+        result.completion_tokens = v;
+        result.completion_reported = true;
+    }
+    if (u.total) |v| {
+        if (v != 0) {
+            result.total_tokens = v;
+            result.total_from_provider = true;
+        }
+    }
+    if (u.reasoning) |v| result.reasoning_tokens = v;
+    const cached_absent = u.cached == null and u.cache_hit == null and u.cache_read == null;
+    if (result.total_from_provider and cached_absent) return;
+    if (cached_absent) {
+        if (!result.total_from_provider)
+            result.total_tokens = result.prompt_tokens +| result.completion_tokens;
+        return;
+    }
+    var frame_cached: ?u64 = null;
+    if (u.cached) |v| {
+        if (v != 0) frame_cached = v;
+    }
+    if (frame_cached == null) {
+        if (u.cache_hit) |v| {
+            if (v != 0) frame_cached = v;
+        }
+    }
+    if (frame_cached == null) {
+        if (u.cache_read) |v| {
+            if (v != 0) frame_cached = v;
+        }
+    }
+    if (frame_cached) |v| result.cached_tokens = v;
+    if (!result.total_from_provider)
+        result.total_tokens = result.prompt_tokens +| result.completion_tokens;
+}
+
 /// Folds one frame through the declared shapes. False means the frame did not
 /// fit them and nothing was applied, so the caller parses it the long way.
 fn applyDeclared(
@@ -309,13 +1191,40 @@ fn applyDeclared(
     calls: *std.ArrayList(chat_mod.ToolCall),
     unparsable: *usize,
 ) !bool {
+    const stripped = chat_mod.stripBom(payload);
+    // Single-pass, zero-allocation fast path for standard ASCII SSE frames.
+    // Mutations are committed only after validating the closing `}` + EOF; any
+    // non-ASCII byte, `\uXXXX` escape, unusual type, or syntax error falls back
+    // cleanly to `std.json.parseFromSliceLeaky` below.
+    var unescape_buf: [1024]u8 = undefined;
+    var fast_parser: FastFrameParser = .{ .s = stripped, .unescape_buf = &unescape_buf };
+    if (fast_parser.parseRoot()) |ff| {
+        try chat_mod.recordServed(gpa, result, ff.model, ff.system_fingerprint);
+        if (ff.has_usage) applyFastUsage(result, ff.usage);
+        if (!ff.has_choice) return true;
+        if (ff.finish_reason) |fr| try chat_mod.keepChanged(gpa, &result.finish_reason, fr);
+        if (!ff.has_delta) return true;
+        if (ff.reasoning_content) |text| try appendReasoning(gpa, text, result);
+        if (ff.content) |text| try appendStreamed(gpa, text, result);
+        if (ff.tool_calls_len != 0) {
+            for (ff.tool_calls[0..ff.tool_calls_len]) |tc| {
+                const idx_val: std.json.Value = if (tc.index) |n|
+                    .{ .integer = n }
+                else
+                    .null;
+                try applyCallDelta(gpa, idx_val, tc.id, tc.name, tc.arguments, result, calls);
+            }
+        }
+        return true;
+    } else |_| {}
+
     // A frame the shapes cannot hold is the slow path's job. An allocation that
     // failed is not a frame that would not parse, so it is not answered with
     // "that is not JSON": the run cannot pay for another parse, and the two
     // failures leave the run in very different states. Leaky, because the
     // caller resets `scratch` after every frame: the arena `parseFromSlice`
     // wraps around it was one more allocator per frame and nothing freed it.
-    const frame = std.json.parseFromSliceLeaky(StreamFrame, scratch, payload, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const frame = std.json.parseFromSliceLeaky(StreamFrame, scratch, stripped, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
@@ -1092,10 +2001,10 @@ test "a long stream costs the largest frame, not the sum of frames" {
 
     try std.testing.expectEqual(frames * 3, sink.result.content.items.len);
     // The work counter this test asserts on: scratch bytes retained after the
-    // last frame. It must equal what one frame needed, not grow with the frame
-    // count, which is what it did before the per-frame reset (20_000 frames'
-    // worth of parse trees were kept alive in the run arena).
-    try std.testing.expect(one_frame_capacity > 0);
+    // last frame. It must equal what one frame needed (0 on the zero-allocation
+    // fast path), not grow with the frame count, which is what it did before
+    // the per-frame reset (20_000 frames' worth of parse trees were kept alive
+    // in the run arena).
     try std.testing.expectEqual(one_frame_capacity, sink.scratchCapacity());
 }
 
@@ -1700,9 +2609,12 @@ test "a frame that cannot be parsed for want of memory is not counted as bad JSO
     var unparsable: usize = 0;
 
     var failing: std.testing.FailingAllocator = .init(arena, .{ .fail_index = 0 });
+    // Plain ASCII frames take the zero-allocation fast path and never touch
+    // `scratch`; a `\u` escape exercises the allocating parser so OOM from
+    // `scratch` is propagated rather than counted as bad JSON.
     try std.testing.expectError(
         error.OutOfMemory,
-        applyFrame(failing.allocator(), arena, "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", &result, &calls, &unparsable),
+        applyFrame(failing.allocator(), arena, "{\"choices\":[{\"delta\":{\"content\":\"\\u0068i\"}}]}", &result, &calls, &unparsable),
     );
     try std.testing.expectEqual(@as(usize, 0), unparsable);
     try std.testing.expectEqual(@as(usize, 0), result.content.items.len);
