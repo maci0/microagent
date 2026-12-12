@@ -609,6 +609,8 @@ def check_overhead_scan_signal() -> None:
         commands = directory / "bin"
         commands.mkdir()
         pid_file = directory / "child-pid"
+        # The scan runs only on an x86_64 host; name one on every runner.
+        executable(commands / "uname", "print('x86_64')\n")
         executable(
             commands / "microagent",
             "import sys\nif '--version' in sys.argv: print('microagent 0.0.0 (ReleaseSmall)')\nelse: print('pong')\n",
