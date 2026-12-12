@@ -230,14 +230,15 @@ function addstr(a, b,    i, j, carry, t, out) {
 	}
 	return out == "" ? "0" : out
 }
-function mulstr(a, b,    n, i, j, da, carry, t, out, s) {
+function mulstr(a, b,    n, la, lb, i, j, da, carry, t, out, s) {
 	a = norm(a); b = norm(b)
 	if (a == "0" || b == "0") return "0"
-	n = length(a) + length(b)
+	la = length(a); lb = length(b)
+	n = la + lb
 	for (i = 1; i <= n; i++) out[i] = 0
-	for (i = length(a); i >= 1; i--) {
+	for (i = la; i >= 1; i--) {
 		da = substr(a, i, 1) + 0; carry = 0
-		for (j = length(b); j >= 1; j--) {
+		for (j = lb; j >= 1; j--) {
 			t = out[i+j] + da * (substr(b, j, 1) + 0) + carry
 			out[i+j] = t % 10; carry = int(t / 10)
 		}
@@ -247,21 +248,23 @@ function mulstr(a, b,    n, i, j, da, carry, t, out, s) {
 	for (i = 1; i <= n; i++) if (out[i] != 0 || s != "") s = s out[i]
 	return s == "" ? "0" : s
 }
-function subdec(a, b,    i, da, db, borrow, t, out) {
+function subdec(a, b,    i, la, lb, da, db, borrow, t, out) {
 	a = norm(a); b = norm(b); out = ""; borrow = 0
-	for (i = 0; i < length(a); i++) {
-		da = substr(a, length(a) - i, 1) + 0
-		db = i < length(b) ? substr(b, length(b) - i, 1) + 0 : 0
+	la = length(a); lb = length(b)
+	for (i = 0; i < la; i++) {
+		da = substr(a, la - i, 1) + 0
+		db = i < lb ? substr(b, lb - i, 1) + 0 : 0
 		t = da - db - borrow
 		if (t < 0) { t += 10; borrow = 1 } else borrow = 0
 		out = (t % 10) out
 	}
 	return norm(out)
 }
-function cmpstr(a, b,    i, da, db) {
+function cmpstr(a, b,    i, la, lb, da, db) {
 	a = norm(a); b = norm(b)
-	if (length(a) != length(b)) return length(a) > length(b) ? 1 : -1
-	for (i = 1; i <= length(a); i++) {
+	la = length(a); lb = length(b)
+	if (la != lb) return la > lb ? 1 : -1
+	for (i = 1; i <= la; i++) {
 		da = substr(a, i, 1); db = substr(b, i, 1)
 		if (da != db) return da > db ? 1 : -1
 	}
