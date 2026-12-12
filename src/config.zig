@@ -1489,10 +1489,13 @@ fn closingQuote(raw: []const u8) ?usize {
 fn unescape(arena: std.mem.Allocator, body: []const u8) ?[]const u8 {
     // A body with no escape is the value as written, and it is returned as
     // written rather than copied, because that is the case every value in a
-    // file written by hand is in.
-    if (std.mem.indexOfScalar(u8, body, '\\') == null) return body;
+    // file written by hand is in. The first escape is the scan's result, not
+    // a separate question: asked once here, the loop below resumes from it
+    // instead of rescanning the plain prefix it already walked.
+    const first = std.mem.indexOfScalar(u8, body, '\\') orelse return body;
     var out: std.ArrayList(u8) = .empty;
-    var i: usize = 0;
+    out.appendSlice(arena, body[0..first]) catch return null;
+    var i: usize = first;
     while (i < body.len) {
         // The plain run up to the next escape is copied as one slice: one
         // append per byte paid a capacity check a byte, on what is

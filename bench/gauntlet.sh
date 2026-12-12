@@ -211,7 +211,12 @@ for agent in $agents; do
 	# makes every review below it fail with no diff and no log to read, and
 	# records that as a run, so it is named and skipped before the clone.
 	harness=${agent%%:*}
-	if ! command -v "$harness" >/dev/null 2>&1; then
+	# Resolved once per agent here and carried through the gate below: the
+	# PATH check, the cache-key comparison and the gate's three `command -v`
+	# calls on one alias each forked a subshell to answer the same question,
+	# re-reading PATH for every alias naming the same binary.
+	harness_binary=$(command -v "$harness" 2>/dev/null || true)
+	if [ -z "$harness_binary" ]; then
 		printf '%s: %s is not on PATH, skipping it (make install puts microagent in ~/.local/bin)\n' \
 			"$0" "$harness" >&2
 		skipped=2
@@ -267,7 +272,7 @@ for agent in $agents; do
 	# completed scan (exit past 1, where 1 is grep's zero-match count
 	# of 0) prints no count and is refused the same way, not read as
 	# the empty scan that passes below.
-	if [ "$harness" = microagent ] && [ -n "$gate_cached_verdict" ] && [ "$gate_cached_binary" = "$(command -v microagent 2>/dev/null || true)" ]; then
+	if [ "$harness" = microagent ] && [ -n "$gate_cached_verdict" ] && [ "$gate_cached_binary" = "$harness_binary" ]; then
 		# This exact binary was gated earlier in this invocation: re-issue
 		# that verdict verbatim (`pass`, or the refusal kind it recorded)
 		# instead of re-running the --version probe and the whole-binary
@@ -315,7 +320,7 @@ for agent in $agents; do
 			;;
 		*)
 			gate_cached_verdict=$(printf '%s: %s built %s, not ReleaseSmall; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$harness" "$mode_line")
-			gate_cached_binary=$(command -v "$harness" 2>/dev/null || true); gate_cached_mode=$mode_line
+			gate_cached_binary=$harness_binary; gate_cached_mode=$mode_line
 			printf '%s\n' "$gate_cached_verdict" >&2
 			printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
 			any_failed=1
@@ -328,7 +333,7 @@ for agent in $agents; do
 		amd64) host_arch=x86_64 ;;
 		esac
 		if [ "$host_arch" = x86_64 ]; then
-			microagent_binary=$(command -v "$harness" 2>/dev/null || true)
+			microagent_binary=$harness_binary
 			if ! command -v objdump >/dev/null 2>&1; then
 				gate_cached_verdict=$(printf '%s: no objdump on PATH, so the CPU level of %s was not checked and no shipped-level figure is recorded; install objdump or rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline\n' "$0" "$microagent_binary")
 				gate_cached_binary=$microagent_binary; gate_cached_mode=$mode_line
@@ -398,7 +403,7 @@ for agent in $agents; do
 				;;
 			esac
 		fi
-		gate_cached_binary=$(command -v "$harness" 2>/dev/null || true); gate_cached_mode=$mode_line; gate_cached_verdict=pass
+		gate_cached_binary=$harness_binary; gate_cached_mode=$mode_line; gate_cached_verdict=pass
 	fi
 
 	# Agent specs can carry a model ("microagent:stealth/space-bunny-alpha"),
