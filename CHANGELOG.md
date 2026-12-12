@@ -85,6 +85,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- `--repl` no longer crashes on its second prompt with a session log open:
+  the log's reused line buffer was grown from the per-prompt arena, which
+  the REPL frees between prompts. It now grows from the arena the log was
+  opened with.
 - The unit tests build on macOS again: the CPU count for the threaded overlap
   tests called `sched_getaffinity`, which the standard library offers only on
   Linux, on every platform but Linux. Linux counts the affinity mask as before;

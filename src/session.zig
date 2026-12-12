@@ -171,13 +171,17 @@ pub const Session = struct {
     /// a new value is re-spelled before use.
     cwd_spelled_from: []const u8 = "",
     model_spelled_from: []const u8 = "",
-    /// Scratch for the next record's line, in the caller's arena and grown
+    /// Scratch for the next record's line, grown from `scratch_arena` and
     /// only to the largest record this run has written. One record per turn
     /// in the run arena otherwise retained a fresh several-hundred-byte
     /// buffer per turn for the run's life. Cleared at the top of `write`
     /// under `write_mutex`, so the borrowed slice handed to the file write
     /// is dead by the next record.
     line_scratch: std.ArrayList(u8) = .empty,
+    /// What `line_scratch` grows from: an allocator that lives as long as
+    /// the store. Not the arena a write is handed, which a REPL resets
+    /// between prompts while the store stays open.
+    scratch_arena: std.mem.Allocator,
     /// Nanoseconds the reading this store was opened from is pinned to, or
     /// null for a run that reads the wall clock at each write instead.
     ///
@@ -443,7 +447,7 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
         net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{shown});
         return null;
     };
-    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .cwd_spelled_from = cwd, .model_spelled_from = model, .pinned_ns = now_ns, .pinned = .init(true) };
+    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .cwd_spelled_from = cwd, .model_spelled_from = model, .pinned_ns = now_ns, .pinned = .init(true), .scratch_arena = arena };
 }
 
 /// The `cwd` a record carries, which is the resolved working directory with
@@ -1311,7 +1315,7 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // name a replay reproduces and a timeline it cannot. `open` does not pin,
     // so a production run is on the clock exactly as before.
     const ts_ms = recordStampMs(s.pinned_ns orelse Io.Clock.real.now(io).nanoseconds);
-    const line = sessionRecordInto(arena, &session.*.?.line_scratch, ts_ms, turn, session.*.?.cwd_json, session.*.?.model_json, record) catch |err| {
+    const line = sessionRecordInto(session.*.?.scratch_arena, &session.*.?.line_scratch, ts_ms, turn, session.*.?.cwd_json, session.*.?.model_json, record) catch |err| {
         net.note(io, arena, "microagent: a session record for {s} could not be built ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
         // Inline close under the lock held above: `close` would retake the
         // non-reentrant `write_mutex` and self-deadlock. Nulling the slot
@@ -1975,7 +1979,7 @@ test "a session log that cannot be written is dropped, not written to again" {
     try f.tmp.dir.writeFile(io, .{ .sub_path = "read-only.jsonl", .data = "" });
     const file = try f.tmp.dir.openFile(io, "read-only.jsonl", .{ .mode = .read_only });
 
-    var session: ?Session = .{ .file = file, .cwd = ".", .model = "test/model", .dir = "/sessions" };
+    var session: ?Session = .{ .file = file, .cwd = ".", .model = "test/model", .dir = "/sessions", .scratch_arena = arena };
     var result: chat.ChatResult = .{};
     result.prompt_tokens = 7;
     writeRecord(io, arena, &session, 1, &result);
@@ -1986,6 +1990,43 @@ test "a session log that cannot be written is dropped, not written to again" {
     const empty = try f.tmp.dir.readFileAlloc(io, "read-only.jsonl", alloc, .limited(64));
     defer alloc.free(empty);
     try std.testing.expectEqualStrings("", empty);
+}
+
+// A REPL keeps one store open across prompts and resets the arena it hands
+// each turn's write, so nothing a write keeps in the store for the next record
+// may live in that arena: a second record after the reset used to grow the
+// line buffer the first one left there, freed memory, and crash the run.
+test "a store outlives the arena a write is handed" {
+    const alloc = std.testing.allocator;
+    var f = try StoreFixture.init(alloc);
+    defer f.deinit();
+    const io = f.io();
+    const arena = f.arena();
+
+    const pinned: i128 = 1_700_000_000_123_456_789;
+    const store = try storeRelative(arena, io, f.tmp);
+    var no_env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer no_env.deinit();
+    var session: ?Session = openAt(io, arena, &no_env, store, "test/model", pinned) orelse return error.TestUnexpectedResult;
+    defer close(io, &session);
+
+    // An arena over the checking allocator, reset between writes as the REPL
+    // resets its own, so a buffer kept past the reset is a write after free.
+    var turn: std.heap.ArenaAllocator = .init(alloc);
+    defer turn.deinit();
+    var result: chat.ChatResult = .{ .completion_tokens = 3 };
+    writeRecord(io, turn.allocator(), &session, 1, &result);
+    _ = turn.reset(.free_all);
+    result.completion_tokens = 4;
+    writeRecord(io, turn.allocator(), &session, 2, &result);
+    try std.testing.expect(session != null);
+
+    const name = try arena.print("{d}.jsonl", .{@as(u128, @intCast(pinned))});
+    const path = try std.fs.path.join(arena, &.{ store, name });
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, alloc, .unlimited);
+    defer alloc.free(bytes);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "\n"));
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"completion_tokens\":4") != null);
 }
 
 // A record `writeRecord` returned from is one the run and every monitor reading
@@ -2222,7 +2263,7 @@ test "a run that drops its session log closes the handle once" {
 
     try f.tmp.dir.writeFile(io, .{ .sub_path = "read-only.jsonl", .data = "" });
     const file = try f.tmp.dir.openFile(io, "read-only.jsonl", .{ .mode = .read_only });
-    const session: ?Session = .{ .file = file, .cwd = ".", .model = "test/model", .dir = "/sessions" };
+    const session: ?Session = .{ .file = file, .cwd = ".", .model = "test/model", .dir = "/sessions", .scratch_arena = arena };
 
     sessionScope(io, arena, session);
 
