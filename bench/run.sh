@@ -373,33 +373,53 @@ for agent in $agents; do
 		# the printed table and the row saying the same thing instead of
 		# printing a negative duration the row disowns.
 		#
-		# Subtracted in python3's integers, not awk's doubles: an awk
-		# number is a double, which spells every integer only to 2^53, so
-		# past about 104 days of uptime each reading was rounded before
-		# the subtraction and a 49,999,999 ns run read 0.1 s instead of
-		# 0.0. `portable.sh` already refuses a tree without python3, so
-		# this adds no dependency. The rounding is the one the awk wrote:
-		# half-up to tenths of a second, with the carry into whole
+		# Subtracted over the decimal spellings, digit by digit, as
+		# bench/overhead.sh and bench/gauntlet.sh do for the same
+		# measurement: an awk number is a double, which spells every
+		# integer only to 2^53, so past about 104 days of uptime each
+		# reading was rounded before the subtraction and a 49,999,999 ns
+		# run read 0.1 s instead of 0.0. The digit subtraction keeps
+		# that exactness without a python3 fork per task (~9 ms).
+		# Half-up to tenths of a second, with the carry into whole
 		# seconds when the tenths round up to ten.
-		wall=$(python3 -c '
-import sys
-e, s = sys.argv[1], sys.argv[2]
-if not (e.isascii() and e.isdigit() and s.isascii() and s.isdigit()):
-    print("-", end="")
-    raise SystemExit
-sys.set_int_max_str_digits(1000000)
-e, s = int(e), int(s)
-if e < s:
-    print("-", end="")
-    raise SystemExit
-d = e - s
-sec, rem = divmod(d, 1000000000)
-tenth = (rem + 50000000) // 100000000
-if tenth == 10:
-    sec += 1
-    tenth = 0
-print(f"{sec}.{tenth}", end="")
-' "$end" "$start")
+		wall=$(echo "$end $start" | awk '
+function strip0(x) { sub(/^0+/, "", x); return x == "" ? "0" : x }
+function cmpstr(a, b,   na, nb) { a = a ""; b = b ""; na = length(a); nb = length(b); if (na != nb) return na < nb ? -1 : 1; return a < b ? -1 : (a > b ? 1 : 0) }
+function sub_digits(a, b,   i, borrow, da, db, r, out) {
+	out = ""; borrow = 0
+	for (i = 1; i <= length(a); i++) {
+		da = substr(a, length(a) - i + 1, 1) + 0
+		db = i <= length(b) ? substr(b, length(b) - i + 1, 1) + 0 : 0
+		r = da - borrow - db
+		if (r < 0) { r += 10; borrow = 1 } else borrow = 0
+		out = r out
+	}
+	return strip0(out)
+}
+function add1(x,   i, d, c) {
+	c = 1
+	for (i = length(x); i >= 1 && c; i--) {
+		d = substr(x, i, 1) + 1
+		if (d == 10) { x = substr(x, 1, i - 1) "0" substr(x, i + 1) } else { x = substr(x, 1, i - 1) d substr(x, i + 1); c = 0 }
+	}
+	if (c) x = "1" x
+	return x
+}
+{
+	e = strip0($1); s = strip0($2)
+	if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || cmpstr(e, s) < 0) { printf "-"; exit }
+	d = sub_digits(e, s)
+	sec = length(d) > 9 ? substr(d, 1, length(d) - 9) : "0"
+	rem = length(d) > 9 ? substr(d, length(d) - 8) : ("000000000" substr(d, 1))
+	rem = substr("000000000" rem, length("000000000" rem) - 8)
+	tenth = substr(rem, 1, 1) + 0
+	rest = substr(rem, 2)
+	if (rest >= "50000000") {
+		tenth += 1
+		if (tenth == 10) { sec = add1(sec); tenth = 0 }
+	}
+	printf "%s.%d", sec, tenth
+}')
 
 		# `git add -A` first, because a bare `git diff` compares the worktree
 		# with the index and an untracked file is in neither, so a task whose
@@ -425,40 +445,44 @@ print(f"{sec}.{tenth}", end="")
 			# empty diff -- the same false zero the untracked file above
 			# caused, reached through a tool that never ran. `n/a` is the
 			# spelling this column already gives a diff it could not take.
-			# Summed in python3's integers, not awk's doubles, for the
-			# reason the wall subtraction above gives: an awk number is a
-			# double, so two files of 9007199254740993 added lines each
-			# summed to 18014398509481984, two short -- and a field that
-			# is neither digits nor the binary `-` refuses here, where
-			# awk read it as zero beside real counts.
-			if ! lines=$(python3 -c '
-import sys
-a = d = b = 0
-seen = False
-sys.set_int_max_str_digits(1000000)
-with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
-    for line in f:
-        if line in ("", "\n"):
-            continue
-        parts = line.rstrip("\n").split("\t")
-        if len(parts) < 2:
-            raise SystemExit(1)
-        if parts[0] == "-":
-            if parts[1] != "-":
-                raise SystemExit(1)
-            b += 1
-            seen = True
-            continue
-        if not (parts[0].isascii() and parts[0].isdigit() and parts[1].isascii() and parts[1].isdigit()):
-            raise SystemExit(1)
-        a += int(parts[0])
-        d += int(parts[1])
-        seen = True
-if not seen:
-    print("+0/-0", end="")
-else:
-    print(f"+{a}/-{d}" + (f" ({b} binary)" if b > 0 else ""), end="")
-' "$work/.numstat"); then
+			# Summed digit by digit, not in awk's doubles, for the
+			# reason the wall subtraction above gives: an awk number
+			# is a double, so two files of 9007199254740993 added
+			# lines each summed to 18014398509481984, two short --
+			# and a field that is neither digits nor the binary `-`
+			# refuses here (exit 1), where awk read it as zero
+			# beside real counts.
+			if ! lines=$(awk '
+function strip0(x) { sub(/^0+/, "", x); return x == "" ? "0" : x }
+function add_digits(a, b,   i, carry, da, db, s, out) {
+	out = ""; carry = 0
+	for (i = 1; i <= length(a) || i <= length(b) || carry; i++) {
+		da = i <= length(a) ? substr(a, length(a) - i + 1, 1) + 0 : 0
+		db = i <= length(b) ? substr(b, length(b) - i + 1, 1) + 0 : 0
+		s = da + db + carry
+		if (s >= 10) { s -= 10; carry = 1 } else carry = 0
+		out = s out
+	}
+	return strip0(out)
+}
+BEGIN { FS = "\t"; a = "0"; d = "0"; b = 0; seen = 0; bad = 0 }
+{
+	if ($0 == "") next
+	if (NF < 2) { bad = 1; exit }
+	if ($1 == "-") {
+		if ($2 != "-") { bad = 1; exit }
+		b++; seen = 1; next
+	}
+	if ($1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/) { bad = 1; exit }
+	a = add_digits(a, strip0($1))
+	d = add_digits(d, strip0($2))
+	seen = 1
+}
+END {
+	if (bad) exit 1
+	if (!seen) printf "+0/-0"
+	else printf "+%s/-%s%s", a, d, (b > 0 ? " (" b " binary)" : "")
+}' "$work/.numstat"); then
 				lines=n/a
 			fi
 			[ -n "$lines" ] || lines=n/a
