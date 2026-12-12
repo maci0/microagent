@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" width="920" height="390" role="img" aria-label="microagent peak resident memory vs other coding agents and across releases">
+
+  <style>
+    .bg { fill: #0d1117; }
+    .card { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
+    .title { fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .subtitle { fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .panel-title { fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .label { fill: #c9d1d9; font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .label-bold { fill: #f0f6fc; font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .val { fill: #e6edf3; font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .val-green { fill: #3fb950; font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .val-blue { fill: #58a6ff; font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .val-muted { fill: #8b949e; font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .grid { stroke: #21262d; stroke-width: 1; }
+    .axis { stroke: #30363d; stroke-width: 1; }
+  </style>
+
+  <rect class="bg" width="920" height="390" rx="12"/>
+  <text class="title" x="24" y="34">Peak Resident Memory (x86_64 Linux, ReleaseSmall)</text>
+  <text class="subtitle" x="24" y="54">Measured with bench/maxrss.py (ptrace VmHWM at process exit, 5-run medians)</text>
+
+  <!-- Left panel: vs other agents (log scale bar) -->
+  <rect class="card" x="20" y="70" width="430" height="300"/>
+  <text class="panel-title" x="36" y="96">--version Peak RSS vs Other Agent CLIs (log scale)</text>
+  <text class="subtitle" x="36" y="114">35x smaller than grok, 280x smaller than opencode, 460x smaller than kimi</text>
+  <line class="grid" x1="219.6" y1="126" x2="219.6" y2="342"/>
+  <text class="val-muted" x="219.6" y="357" text-anchor="middle">1 MB</text>
+  <line class="grid" x1="279.0" y1="126" x2="279.0" y2="342"/>
+  <text class="val-muted" x="279.0" y="357" text-anchor="middle">10 MB</text>
+  <line class="grid" x1="338.4" y1="126" x2="338.4" y2="342"/>
+  <text class="val-muted" x="338.4" y="357" text-anchor="middle">100 MB</text>
+  <text class="label-bold" x="170" y="147" text-anchor="end">microagent (1-frame)</text>
+  <rect x="178" y="134" width="25.6" height="17" rx="3" fill="#3fb950"/>
+  <text class="val-green" x="209.6" y="147">0.54 MB</text>
+  <text class="label-bold" x="170" y="173" text-anchor="end">microagent (--version)</text>
+  <rect x="178" y="160" width="32.3" height="17" rx="3" fill="#58a6ff"/>
+  <text class="val-blue" x="216.3" y="173">0.70 MB</text>
+  <text class="label" x="170" y="199" text-anchor="end">grok 1.0.41</text>
+  <rect x="178" y="186" width="124.3" height="17" rx="3" fill="#6e7681"/>
+  <text class="val" x="308.3" y="199">24.7 MB</text>
+  <text class="label" x="170" y="225" text-anchor="end">codex-cli 0.158.0</text>
+  <rect x="178" y="212" width="127.3" height="17" rx="3" fill="#6e7681"/>
+  <text class="val" x="311.3" y="225">27.7 MB</text>
+  <text class="label" x="170" y="251" text-anchor="end">claude 2.1.284</text>
+  <rect x="178" y="238" width="134.6" height="17" rx="3" fill="#6e7681"/>
+  <text class="val" x="318.6" y="251">36.7 MB</text>
+  <text class="label" x="170" y="277" text-anchor="end">crush v0.96.1</text>
+  <rect x="178" y="264" width="146.2" height="17" rx="3" fill="#6e7681"/>
+  <text class="val" x="330.2" y="277">57.6 MB</text>
+  <text class="label" x="170" y="303" text-anchor="end">opencode 1.18.31</text>
+  <rect x="178" y="290" width="178.1" height="17" rx="3" fill="#f78166"/>
+  <text class="val" x="362.1" y="303">198 MB</text>
+  <text class="label" x="170" y="329" text-anchor="end">kimi 2.1.1</text>
+  <rect x="178" y="316" width="191.0" height="17" rx="3" fill="#f85149"/>
+  <text class="val" x="375.0" y="329">326 MB</text>
+
+  <!-- Right panel: microagent loopback RSS progression -->
+  <rect class="card" x="470" y="70" width="430" height="300"/>
+  <text class="panel-title" x="486" y="96">Loopback Stream Peak RSS: v0.42.0 -> v0.49.0 / v0.51.0</text>
+  <text class="subtitle" x="486" y="114">Up to -60% peak RSS via .rodata.hot + .hot layout &amp; O(1) streaming</text>
+  <line class="grid" x1="575.0" y1="126" x2="575.0" y2="332"/>
+  <text class="val-muted" x="575.0" y="347" text-anchor="middle">0 kB</text>
+  <line class="grid" x1="648.5" y1="126" x2="648.5" y2="332"/>
+  <text class="val-muted" x="648.5" y="347" text-anchor="middle">500 kB</text>
+  <line class="grid" x1="722.1" y1="126" x2="722.1" y2="332"/>
+  <text class="val-muted" x="722.1" y="347" text-anchor="middle">1000 kB</text>
+  <line class="grid" x1="795.6" y1="126" x2="795.6" y2="332"/>
+  <text class="val-muted" x="795.6" y="347" text-anchor="middle">1500 kB</text>
+  <text class="label-bold" x="567" y="163" text-anchor="end">1 frame</text>
+  <rect x="575" y="136" width="172.9" height="14" rx="3" fill="#484f58"/>
+  <text class="val-muted" x="753.9" y="147">1176 kB</text>
+  <rect x="575" y="154" width="68.2" height="14" rx="3" fill="#3fb950"/>
+  <text class="val-green" x="649.2" y="165">464 kB</text>
+  <rect x="575" y="172" width="79.4" height="14" rx="3" fill="#58a6ff"/>
+  <text class="val-blue" x="660.4" y="183">540 kB</text>
+  <text class="label-bold" x="567" y="231" text-anchor="end">5,000 frames</text>
+  <rect x="575" y="204" width="180.0" height="14" rx="3" fill="#484f58"/>
+  <text class="val-muted" x="761.0" y="215">1224 kB</text>
+  <rect x="575" y="222" width="71.8" height="14" rx="3" fill="#3fb950"/>
+  <text class="val-green" x="652.8" y="233">488 kB</text>
+  <rect x="575" y="240" width="98.2" height="14" rx="3" fill="#58a6ff"/>
+  <text class="val-blue" x="679.2" y="251">668 kB</text>
+  <text class="label-bold" x="567" y="299" text-anchor="end">50,000 frames</text>
+  <rect x="575" y="272" width="237.1" height="14" rx="3" fill="#484f58"/>
+  <text class="val-muted" x="818.1" y="283">1612 kB</text>
+  <rect x="575" y="290" width="135.3" height="14" rx="3" fill="#3fb950"/>
+  <text class="val-green" x="716.3" y="301">920 kB</text>
+  <rect x="575" y="308" width="154.7" height="14" rx="3" fill="#58a6ff"/>
+  <text class="val-blue" x="735.7" y="319">1052 kB</text>
+  <rect x="575" y="354" width="10" height="10" rx="2" fill="#484f58"/><text class="val-muted" x="590" y="363">v0.42.0</text>
+  <rect x="655" y="354" width="10" height="10" rx="2" fill="#3fb950"/><text class="val-green" x="670" y="363">v0.49.0</text>
+  <rect x="735" y="354" width="10" height="10" rx="2" fill="#58a6ff"/><text class="val-blue" x="750" y="363">v0.51.0</text>
+</svg>

@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  A coding agent in one static binary, built for unattended review loops and benchmarks.
+  A coding agent in one static binary — <strong>~0.5 MB peak RSS</strong>, zero libc, built for unattended review loops and billion-scale throughput.
 </p>
 
 ---
@@ -22,9 +22,14 @@ Agent CLIs are built for a person at a terminal: a TUI, a node or python runtime
 plugins, session state. None of that helps when a script calls the agent in a loop or drops it into
 a container that has nothing installed. microagent is the other shape:
 
-- **Low memory use.** On x86_64 Linux, peak resident memory was about 0.7 MB for
-  `--version`, 0.9 MB for a single frame and 1.0 MB for 50,000 streamed frames in a
-  [loopback benchmark](docs/benchmark.md#memory-footprint).
+- **~0.5 MB peak memory.** On x86_64 Linux (`ReleaseSmall`), peak resident memory is **540 kB**
+  (0.54 MB; 464 kB at `v0.49.0`) for a single streamed frame, **668 kB** for 5,000 frames,
+  **1.05 MB** for 50,000 streamed frames, and **704 kB** for `--version` in a
+  [loopback benchmark](docs/benchmark.md#memory-footprint) — 35x to 460x smaller than other agent CLIs.
+- **Billion-scale linear throughput.** Parses **1,000,000,000 SSE frames** (49 GB of JSON) in
+  **37.8 s** (26.5 M frames/s, 1.30 GB/s) at a flat **1.64 MB** peak RSS, compacts a **1.06 GB**
+  (128,000-message) conversation in **16.5 ms** (64.2 GB/s), and runs SIMD JSON/terminal escaping
+  at **14.4–25.4 GB/s** ([billion-scale benchmarks](docs/benchmark.md#billion-scale-benchmarks)).
 - **Nothing to install.** One Zig binary of about 1.2 MB with no runtime. On Linux it links no C
   library at all, so the one static file runs in any Linux container of its architecture.
 - **Starts in microseconds.** The harness is under 1% of a turn; the model and the tools are the
@@ -40,16 +45,34 @@ a container that has nothing installed. microagent is the other shape:
   from schemas shipped in the binary ([tool set](docs/usage.md#tool-set) has the exact rule). A
   fresh config enables none.
 
+## Benchmarks
+
+![Peak resident memory vs other coding agents and across microagent releases](docs/charts/memory-footprint.svg)
+
+![Hot-path CPU speedups from v0.42.0 to v0.51.0](docs/charts/optimization-speedups.svg)
+
+![Billion-scale SSE streaming, conversation compaction, and SIMD throughput](docs/charts/billion-scale.svg)
+
+| Workload (`ReleaseFast`, x86_64 Linux, Zig 0.17.1) | Scale | Time | Throughput | Peak RSS |
+| --- | ---: | ---: | ---: | ---: |
+| SSE content frames (`stream.applyFrame`) | 1,000,000,000 frames (49 GB) | 37.79 s | 26.46 M frames/s (1.30 GB/s) | 1.64 MB (flat) |
+| SSE tool-argument frames (`stream.applyFrame`) | 100,000,000 frames (12 GB) | 28.45 s | 3.52 M frames/s (0.42 GB/s) | 1.61 MB (flat) |
+| Conversation compaction (`ToolIndex.compact`) | 1.06 GB (128,000 msgs) | 16.45 ms | 64.19 GB/s | 1.04 GB (input) |
+| SIMD terminal sanitization (`chat.terminalSafe`) | 1,000,000,000 bytes (1 GB) | 39 ms | 25.41 GB/s | O(1) |
+| SIMD JSON escaping (`chat.writeJsonContent`) | 1,000,000,000 bytes (1 GB) | 46 ms | 21.61 GB/s | O(1) |
+
 ## What it looks like
 
 A fresh build on this machine (x86_64 Linux, Zig 0.17.1):
 
 ```console
 $ zig build -Doptimize=ReleaseSmall
-$ python3 bench/maxrss.py ./zig-out/bin/microagent --version    # peak resident kB
-664
-$ hyperfine -N -w 5 -r 30 './zig-out/bin/microagent --version'
-  Time (mean ± σ):     130.0 µs ±  64.5 µs    [User: 87.1 µs, System: 4.4 µs]
+$ make memory                                                 # loopback peak resident kB
+    1 frames: 540 kB median, limit 1050 kB, samples [540, 540, 540, 540, 540]
+ 5000 frames: 668 kB median, limit 1200 kB, samples [668, 540, 540, 668, 668]
+50000 frames: 1052 kB median, limit 1600 kB, samples [1052, 1052, 1052, 1052, 1052]
+$ python3 bench/maxrss.py ./zig-out/bin/microagent --version  # peak resident kB
+704
 ```
 
 The release assets and `make` use `ReleaseSmall`, the release mode with the smallest footprint;

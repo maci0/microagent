@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 310" width="920" height="310" role="img" aria-label="microagent ReleaseFast CPU speedups from v0.42.0 to v0.51.0">
+
+  <style>
+    .bg { fill: #0d1117; }
+    .card { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
+    .title { fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .subtitle { fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .panel-title { fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .label { fill: #c9d1d9; font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .label-bold { fill: #f0f6fc; font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .val { fill: #e6edf3; font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .val-green { fill: #3fb950; font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .val-blue { fill: #58a6ff; font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .val-muted { fill: #8b949e; font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .grid { stroke: #21262d; stroke-width: 1; }
+    .axis { stroke: #30363d; stroke-width: 1; }
+  </style>
+
+  <rect class="bg" width="920" height="310" rx="12"/>
+  <text class="title" x="24" y="34">Hot-Path Speedups: v0.42.0 -&gt; v0.51.0 (ReleaseFast, x86_64 Linux)</text>
+  <text class="subtitle" x="24" y="54">End-to-end wall-clock speedups &amp; microbenchmarks (SIMD parsing, single-pass compaction, O(1) edits &amp; interning)</text>
+
+  <rect class="card" x="20" y="70" width="880" height="220"/>
+  <line class="grid" x1="321.7" y1="84" x2="321.7" y2="262"/>
+  <text class="val-muted" x="321.7" y="278" text-anchor="middle">1x</text>
+  <line class="grid" x1="368.3" y1="84" x2="368.3" y2="262"/>
+  <text class="val-muted" x="368.3" y="278" text-anchor="middle">2x</text>
+  <line class="grid" x1="461.7" y1="84" x2="461.7" y2="262"/>
+  <text class="val-muted" x="461.7" y="278" text-anchor="middle">4x</text>
+  <line class="grid" x1="555.0" y1="84" x2="555.0" y2="262"/>
+  <text class="val-muted" x="555.0" y="278" text-anchor="middle">6x</text>
+  <line class="grid" x1="648.3" y1="84" x2="648.3" y2="262"/>
+  <text class="val-muted" x="648.3" y="278" text-anchor="middle">8x</text>
+  <text class="label" x="265" y="105" text-anchor="end">Stream content frame (20k frames)</text>
+  <rect x="275" y="92" width="389.2" height="16" rx="3" fill="#3fb950"/>
+  <text class="val-green" x="672.2" y="105">8.34x  (14.24 ms -> 1.51 ms)</text>
+  <text class="label" x="265" y="129" text-anchor="end">Compaction of 1 MB conversation</text>
+  <rect x="275" y="116" width="148.9" height="16" rx="3" fill="#58a6ff"/>
+  <text class="val" x="431.9" y="129">3.19x  (7.24 ms -> 2.27 ms)</text>
+  <text class="label" x="265" y="153" text-anchor="end">Stream tool-arg frame (2k frames)</text>
+  <rect x="275" y="140" width="112.0" height="16" rx="3" fill="#58a6ff"/>
+  <text class="val" x="395.0" y="153">2.40x  (3.48 ms -> 1.45 ms)</text>
+  <text class="label" x="265" y="177" text-anchor="end">edit same-len 128 KiB file</text>
+  <rect x="275" y="164" width="108.7" height="16" rx="3" fill="#a371f7"/>
+  <text class="val" x="391.7" y="177">2.33x  (60.6 us -> 26.0 us)</text>
+  <text class="label" x="265" y="201" text-anchor="end">readLines 128 KiB LF (2,000 lines)</text>
+  <rect x="275" y="188" width="101.7" height="16" rx="3" fill="#a371f7"/>
+  <text class="val" x="384.7" y="201">2.18x  (29.9 us -> 13.7 us)</text>
+  <text class="label" x="265" y="225" text-anchor="end">Ranged read of 512 KB line</text>
+  <rect x="275" y="212" width="62.1" height="16" rx="3" fill="#d29922"/>
+  <text class="val" x="345.1" y="225">1.33x  (3.91 ms -> 2.94 ms)</text>
+  <text class="label" x="265" y="249" text-anchor="end">Build request body (40x)</text>
+  <rect x="275" y="236" width="56.0" height="16" rx="3" fill="#d29922"/>
+  <text class="val" x="339.0" y="249">1.20x  (2.41 ms -> 2.00 ms)</text>
+</svg>

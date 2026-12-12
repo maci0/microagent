@@ -19,13 +19,16 @@ content directly from a validated frame and indexing tool results as they enter 
 conversation. The first reduced instructions per content frame from 3,507 to 2,094.
 The second cut the cost of compacting 1 MB from 23.3 million to 4.5 million instructions.
 
-What it holds resident is the headline: 0.7 MB at `--version`, 0.9 MB for one frame,
-1.0 MB after 50,000 streamed frames on the December ReleaseSmall build. The other agent CLIs hold 25 MB to
-326 MB at `--version`; the table, the method and the three build modes are in
+What it holds resident is the headline: **540 kB** (0.54 MB; 464 kB at `v0.49.0`) for one frame,
+**668 kB** for 5,000 frames, **1.05 MB** after 50,000 streamed frames, and **704 kB** at `--version`
+on the `v0.51.0` `ReleaseSmall` build. The other agent CLIs hold 25 MB to 326 MB at `--version`;
+the table, the method and the three build modes are in
 [docs/benchmark.md](benchmark.md#memory-footprint). The release build is `ReleaseSmall` because it
 holds the least of the three release modes. The CPU rows below are measured on `ReleaseFast`, where
 the counters are stable; `ReleaseSmall` retires about 1.3 times as many, which is why the
 gate names the mode it counts in.
+
+![Hot-path CPU speedups from v0.42.0 to v0.51.0](charts/optimization-speedups.svg)
 
 ## Where the work goes
 

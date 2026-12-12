@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 390" width="920" height="390" role="img" aria-label="microagent billion-scale SSE streaming and conversation compaction benchmarks">
+
+  <style>
+    .bg { fill: #0d1117; }
+    .card { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
+    .title { fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .subtitle { fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .panel-title { fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .label { fill: #c9d1d9; font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .label-bold { fill: #f0f6fc; font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .val { fill: #e6edf3; font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .val-green { fill: #3fb950; font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .val-blue { fill: #58a6ff; font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .val-muted { fill: #8b949e; font: 500 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .grid { stroke: #21262d; stroke-width: 1; }
+    .axis { stroke: #30363d; stroke-width: 1; }
+  </style>
+
+  <rect class="bg" width="920" height="390" rx="12"/>
+  <text class="title" x="24" y="34">Billion-Scale Linear Throughput &amp; Flat Memory (ReleaseFast, x86_64 Linux)</text>
+  <text class="subtitle" x="24" y="54">Real Zig 0.17.1 hot paths: stream.applyFrame (up to 1B frames = 49 GB) and ToolIndex.compact (up to 1.06 GB)</text>
+
+  <!-- Left panel: 1M -> 1B SSE Content Frames -->
+  <rect class="card" x="20" y="70" width="430" height="300"/>
+  <text class="panel-title" x="36" y="96">SSE Content Stream: 1M to 1,000,000,000 Frames</text>
+  <text class="subtitle" x="36" y="114">26.46 M frames/s (1.30 GB/s) — flat 1.6 MB peak RSS at 1 billion frames</text>
+  <text class="label-bold" x="36" y="138">1M frames (49 MB)</text>
+  <rect x="36" y="144" width="31.0" height="14" rx="3" fill="#58a6ff"/>
+  <text class="val-muted" x="75.0" y="155">0.039 s  |  39.5 ns/f  |  1.55 MB RSS</text>
+  <text class="label-bold" x="36" y="182">10M frames (490 MB)</text>
+  <rect x="36" y="188" width="83.6" height="14" rx="3" fill="#58a6ff"/>
+  <text class="val-muted" x="127.6" y="199">0.392 s  |  39.2 ns/f  |  1.64 MB RSS</text>
+  <text class="label-bold" x="36" y="226">100M frames (4.9 GB)</text>
+  <rect x="36" y="232" width="135.2" height="14" rx="3" fill="#58a6ff"/>
+  <text class="val-muted" x="179.2" y="243">3.768 s  |  37.7 ns/f  |  1.64 MB RSS</text>
+  <text class="label-bold" x="36" y="270">1B frames (49 GB)</text>
+  <rect x="36" y="276" width="187.8" height="14" rx="3" fill="#3fb950"/>
+  <text class="val-muted" x="231.8" y="287">37.79 s  |  37.8 ns/f  |  1.64 MB RSS</text>
+  <rect x="36" y="318" width="398" height="38" rx="6" fill="#0d1117" stroke="#238636" stroke-width="1"/>
+  <text class="val-green" x="48" y="335">100M Tool-Arg Frames (12 GB JSON): 28.45 s | 3.52 M/s | 1.61 MB RSS</text>
+  <text class="val-muted" x="48" y="350">Zero memory growth across 3 orders of magnitude (O(1) scratch arena)</text>
+
+  <!-- Right panel: 1 MB -> 1.06 GB Compaction + 1 GB SIMD -->
+  <rect class="card" x="470" y="70" width="430" height="300"/>
+  <text class="panel-title" x="486" y="96">Conversation Compaction: 1 MB to 1.06 Billion Bytes</text>
+  <text class="subtitle" x="486" y="114">Single-pass ToolIndex.compact — 1.06 GB (128k msgs) in 16.45 ms (64.2 GB/s)</text>
+  <text class="label-bold" x="486" y="138">1 MB (128 msgs)</text>
+  <rect x="486" y="143" width="24.8" height="12" rx="3" fill="#d29922"/>
+  <text class="val" x="518.8" y="153">0.03 ms  |  37.8 GB/s</text>
+  <text class="label-bold" x="486" y="174">10 MB (1,280 msgs)</text>
+  <rect x="486" y="179" width="63.7" height="12" rx="3" fill="#d29922"/>
+  <text class="val" x="557.7" y="189">0.14 ms  |  75.0 GB/s</text>
+  <text class="label-bold" x="486" y="210">100 MB (12,800 msgs)</text>
+  <rect x="486" y="215" width="124.4" height="12" rx="3" fill="#d29922"/>
+  <text class="val" x="618.4" y="225">1.76 ms  |  59.8 GB/s</text>
+  <text class="label-bold" x="486" y="246">1.06 GB (128,000 msgs)</text>
+  <rect x="486" y="251" width="178.2" height="12" rx="3" fill="#3fb950"/>
+  <text class="val" x="672.2" y="261">16.45 ms |  64.2 GB/s</text>
+
+  <line class="axis" x1="486" y1="286" x2="884" y2="286"/>
+  <text class="panel-title" x="486" y="306">1,000,000,000 Bytes (1 GB) SIMD Scanners</text>
+  <text class="label" x="615" y="326" text-anchor="end">terminalSafe</text>
+  <rect x="623" y="315" width="167.9" height="12" rx="3" fill="#3fb950"/>
+  <text class="val" x="796.9" y="326">25.41 GB/s</text>
+  <text class="label" x="615" y="344" text-anchor="end">writeJsonContent</text>
+  <rect x="623" y="333" width="142.8" height="12" rx="3" fill="#58a6ff"/>
+  <text class="val" x="771.8" y="344">21.61 GB/s</text>
+  <text class="label" x="615" y="362" text-anchor="end">terminalSafeAnswer</text>
+  <rect x="623" y="351" width="95.3" height="12" rx="3" fill="#a371f7"/>
+  <text class="val" x="724.3" y="362">14.42 GB/s</text>
+</svg>

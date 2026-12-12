@@ -28,6 +28,7 @@ gauntlet runs keep their logs in separate directories, printed on stderr at star
   - [Harness prompt overhead](#harness-prompt-overhead)
   - [Prompt cache](#prompt-cache)
   - [Streaming profile](#streaming-profile)
+  - [Billion-scale benchmarks](#billion-scale-benchmarks)
   - [Fault injection](#fault-injection)
 - [Task results](#task-results)
   - [One trivial request](#one-trivial-request)
@@ -100,14 +101,19 @@ measured medians of 612 kB at `--version`, 892 kB for one frame, 916 kB for 5,00
 the long-stream samples ranged from 1,348 to 2,116 kB. The older build-mode comparison above
 remains the 2026-09-29 measurement.
 
-On 2026-12-12, the optimized `ReleaseSmall` build measured 664 kB at `--version`.
-The README uses that figure and the following loopback medians in kB.
+On 2026-12-12, the optimized `ReleaseSmall` builds measured the following loopback medians in kB
+(`v0.51.0` `--version` is 704 kB median, binary size 1,286,144 B):
 
 | Build | 1 frame | 5,000 frames | 50,000 frames |
 | --- | ---: | ---: | ---: |
 | 0.42.0 | 1,176 | 1,196 | 1,612 |
 | After 0.42.0, before indexing and code layout changes | 1,172 | 1,204 | 1,352 |
 | Indexed history and profiled code layout | 900 | 1,016 | 1,012 |
+| 0.48.0 (`.rodata.hot` + `-fdata-sections` + `.rodata.cold`) | 528 | 656 | 1,040 |
+| 0.49.0 (`.rodata.hot` < 64 kB + outlined `runMain` + native `INT3` layout) | **464** | **488** | **920** |
+| **0.51.0** (current `main`) | **540** | **668** | **1,052** |
+
+![Peak resident memory vs other coding agents and across microagent releases](charts/memory-footprint.svg)
 
 Run `make memory` on x86_64 Linux with permission to trace child processes. It builds
 `ReleaseSmall`, runs the stub on a private loopback port and checks each median against
@@ -360,6 +366,49 @@ strace -f -c microagent -p "say words" >/dev/null
 perf stat -e instructions:u microagent -p "say words" >/dev/null
 zsh -c 'TIMEFMT=%M; time microagent -p "say words" >/dev/null'   # peak RSS, KB
 ```
+
+### Billion-scale benchmarks
+
+Measured on `v0.51.0` (`ReleaseFast`, x86_64 Linux, Zig 0.17.1, 2026-12-12) directly driving the
+real `stream.applyFrame`, `conversation.ToolIndex.compact`, and `chat` SIMD routines across three
+orders of magnitude to verify strict $O(N)$ time scaling and $O(1)$ scratch memory:
+
+![Billion-scale SSE streaming, conversation compaction, and SIMD throughput](charts/billion-scale.svg)
+
+**SSE content frames (`stream.applyFrame`, 49 B JSON frame, 0 unparsable):**
+
+| Frames | Total JSON | Elapsed | Per frame | Throughput | Peak RSS (`VmHWM`) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000,000 | 49 MB | 0.039 s | 39.46 ns | 25.34 M frames/s (1.24 GB/s) | 1,552 kB |
+| 10,000,000 | 490 MB | 0.392 s | 39.18 ns | 25.52 M frames/s (1.25 GB/s) | 1,636 kB |
+| 100,000,000 | 4.9 GB | 3.768 s | 37.68 ns | 26.54 M frames/s (1.30 GB/s) | 1,636 kB |
+| **1,000,000,000** | **49 GB** | **37.791 s** | **37.79 ns** | **26.46 M frames/s (1.30 GB/s)** | **1,636 kB** |
+
+**SSE tool-argument frames (`stream.applyFrame`, 120 B JSON frame, 0 unparsable):**
+
+| Frames | Total JSON | Elapsed | Per frame | Throughput | Peak RSS (`VmHWM`) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100,000 | 12 MB | 0.028 s | 284.96 ns | 3.51 M frames/s (0.42 GB/s) | 1,612 kB |
+| 1,000,000 | 120 MB | 0.286 s | 285.53 ns | 3.50 M frames/s (0.42 GB/s) | 1,612 kB |
+| 10,000,000 | 1.2 GB | 2.892 s | 289.23 ns | 3.46 M frames/s (0.41 GB/s) | 1,612 kB |
+| **100,000,000** | **12 GB** | **28.446 s** | **284.46 ns** | **3.52 M frames/s (0.42 GB/s)** | **1,612 kB** |
+
+**Conversation compaction (`conversation.ToolIndex.compact`, 8 KB tool results -> 400 KB soft limit):**
+
+| Input size | Tool messages | Compacted size | Elapsed | Throughput |
+| ---: | ---: | ---: | ---: | ---: |
+| 1.06 MB | 128 | 407 KB | 0.028 ms | 37.84 GB/s |
+| 10.56 MB | 1,280 | 403 KB | 0.141 ms | 75.02 GB/s |
+| 105.58 MB | 12,800 | 1.23 MB | 1.76 ms | 59.84 GB/s |
+| **1.06 GB (1,055,892,715 B)** | **128,000** | **12.44 MB** | **16.45 ms** | **64.19 GB/s** |
+
+**SIMD escaping and terminal sanitization (1,000,000,000 bytes / 1 GB):**
+
+| Routine | Input size | Elapsed | Throughput |
+| --- | ---: | ---: | ---: |
+| `chat.terminalSafe` | 1,000,000,000 B | 39 ms | **25.41 GB/s** |
+| `chat.writeJsonContent` | 1,000,000,000 B | 46 ms | **21.61 GB/s** |
+| `chat.terminalSafeAnswer` | 1,000,000,000 B | 69 ms | **14.42 GB/s** |
 
 ### Fault injection
 
