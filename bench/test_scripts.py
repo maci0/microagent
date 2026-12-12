@@ -24,32 +24,77 @@ def last_json_line(path: Path, *, encoding: str = "utf-8") -> dict[str, object]:
     # without bound over a bench campaign, so reading the whole file (and
     # splitting it into a list of every line) to take its last line costs
     # O(total bytes) and O(total bytes) memory per read. Backward blocks find
-    # the last line in O(last-line) whenever the final block already holds the
-    # newline before it. This is the only definition: a second whole-file one
-    # below it used to shadow this body for every caller.
+    # the last line in O(last-line) whenever the final block already holds two
+    # newlines. Blocks are accumulated and newline-counted as they are read,
+    # then joined once: rejoining (and recounting/splitting) the whole buffer
+    # per block copied O(buffer) per step, quadratic in a last line spanning
+    # blocks. The joined suffix holds the last line plus at most the two
+    # blocks that bracket it, so the walk stays O(last-line). This is the
+    # only definition: a second whole-file one below it used to shadow this
+    # body for every caller.
     block = 65536
     try:
         with path.open("rb") as handle:
             handle.seek(0, 2)
             end = handle.tell()
-            buf = b""
-            while end > 0:
+            chunks: list[bytes] = []
+            newlines = 0
+            while end > 0 and newlines < 2:
                 take = min(block, end)
                 end -= take
                 handle.seek(end)
-                buf = handle.read(take) + buf
-                # Trailing CR/LF are line terminators, not content: stripping
-                # them first makes a blank final line read as the row before
-                # it, as rstrip+rsplit on the whole text did. Once what
-                # remains holds a newline (or the whole file is read), the
-                # segment after that newline is the complete last line.
-                stripped = buf.rstrip(b"\r\n")
-                if b"\n" in stripped or end == 0:
-                    last = stripped.rsplit(b"\n", 1)[-1]
-                    return json.loads(last.decode(encoding)) if last.strip() else {}
-            return {}
+                chunk = handle.read(take)
+                chunks.append(chunk)
+                newlines += chunk.count(b"\n")
+            buf = b"".join(reversed(chunks))
+            # A trailing newline terminates the last line rather than
+            # starting an empty one after it, as the split this replaces
+            # spelled it (lines[-2] over lines[-1] == ""). Strip only that
+            # one terminator, and its CR in a CRLF ending: stripping every
+            # trailing CR/LF would make a blank final line read as the row
+            # before it.
+            stripped = buf[:-1] if buf.endswith(b"\n") else buf
+            if stripped.endswith(b"\r"):
+                stripped = stripped[:-1]
+            last = stripped[stripped.rfind(b"\n") + 1 :]
+            return json.loads(last.decode(encoding)) if last.strip() else {}
     except FileNotFoundError:
         return {}
+
+
+def _selftest_last_json_line() -> None:
+    # Pin the backward walk byte-for-byte against the naive whole-file read
+    # over shapes the suite's own files never take: a last line spanning
+    # blocks, blank last lines, no trailing newline. The naive form is the
+    # reference here only (not a shipped loop), so it may read whole files.
+    shapes = (
+        b"",
+        b"\n",
+        b"\n\n",
+        b'{"a":1}',
+        b'{"a":1}\n',
+        b'{"a":1}\n{"b":2}',
+        b'{"a":1}\n{"b":2}\n',
+        b'{"a":1}\n\n',
+        b'\n{"a":1}\n',
+        b"  \n",
+        b'{"a":1}\n   ',
+        b'{"a":1}\n   \n',
+        b"x" * 65537 + b'\n{"x":1}\n',
+        b'{"z":9}\n' + b'{"a":"' + b"x" * 200000 + b'"}\n',
+        b'{"z":9}\n' + b'{"a":"' + b"x" * 200000 + b'"}',
+    )
+    for data in shapes:
+        with tempfile.NamedTemporaryFile(delete=False) as handle:
+            handle.write(data)
+            name = handle.name
+        try:
+            lines = data.decode("utf-8").split("\n")
+            last = lines[-2] if lines[-1] == "" and len(lines) > 1 else lines[-1]
+            want = json.loads(last) if last.strip() else {}
+            expect(last_json_line(Path(name)) == want, (len(data), want))
+        finally:
+            Path(name).unlink(missing_ok=True)
 
 
 def count_lines(path: Path) -> int:
@@ -1178,6 +1223,7 @@ def assert_checks_wired(ran: list[str]) -> None:
 
 
 def check() -> None:
+    _selftest_last_json_line()
     check_run_bounded_rejoins()
     check_row_counts()
     check_row_keys_and_verdicts()
