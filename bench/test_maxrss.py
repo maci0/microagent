@@ -82,7 +82,7 @@ def check_threaded(big: int) -> None:
             (
                 "import threading, time\n"
                 "blob = bytearray(32 * 1024 * 1024); blob[0] = 1; blob[-1] = 1\n"
-                "threads = [threading.Thread(target=time.sleep, args=(0.2,)) for _ in range(4)]\n"
+                "threads = [threading.Thread(target=time.sleep, args=(0.05,)) for _ in range(4)]\n"
                 "[t.start() for t in threads]; [t.join() for t in threads]; print(len(blob))"
             ),
         ]
@@ -174,7 +174,7 @@ def check_peak_not_final(big: int) -> None:
             (
                 "import gc, time\n"
                 "blob = bytearray(32 * 1024 * 1024); blob[0] = 1; blob[-1] = 1\n"
-                "del blob; gc.collect(); time.sleep(0.3); print('done')"
+                "del blob; gc.collect(); time.sleep(0.05); print('done')"
             ),
         ]
     )

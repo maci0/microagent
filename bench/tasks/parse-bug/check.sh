@@ -40,7 +40,12 @@ assert out.returncode == 0, (out.returncode, out.stdout, out.stderr)
 want = "".join(f"{value}\n" for value in cases.values())
 assert out.stdout == want, (out.stdout, want)
 ran = len(cases)
-# The verdict line carries the count the loop just proved, and is printed
+# An empty or truncated case list must refuse, not pass: with no count
+# check the compare above runs zero cases on a broken parse_duration
+# and still prints ok, so the verdict would say the work was done when
+# none ran.
+assert ran == len(cases) == 9, f"ran {ran} of {len(cases)} cases"
+# The verdict line carries the count the assert just proved, and is printed
 # only after it, by this parent process: code under repair runs only in
 # the child above, so it cannot print this line over zero cases.
 print(f"ok {ran}")
