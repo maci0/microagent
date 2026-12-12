@@ -613,6 +613,15 @@ fn usageCount(v: ?std.json.Value, unparsable: *usize) ?u64 {
                     return null;
                 };
             }
+            // No decimal point: the plain spelling below is the whole
+            // answer (parseInt on this same trim is maybeNum/countArg's
+            // string arm, its refusal counted once), so fall through to
+            // return that answer here rather than re-trimming and
+            // re-parsing in maybeNum.
+            return std.fmt.parseInt(u64, trimmed, 10) catch {
+                unparsable.* +|= 1;
+                return null;
+            };
         },
         else => {},
     };
@@ -847,6 +856,14 @@ fn applyCallDelta(
     // onto slot 1. An integral float (`1.0`, `1e30`) keeps the reader's
     // answer. A fraction that is not finite-floored to an integer is not an
     // index a provider meant.
+    // The quoted spelling's trim and decimal scan are asked once per
+    // fragment: the fractional test and the slot below read the same
+    // trimmed spelling, so scanning it twice paid two trims and two
+    // quotedDecimal walks for one index.
+    const quoted_dec = switch (index) {
+        .string, .number_string => |s| quotedDecimal(std.mem.trim(u8, s, " \t\r\n")),
+        else => null,
+    };
     const fractional = switch (index) {
         // Finite as well as integral: `@floor(inf) == inf` holds, so
         // Infinity would otherwise pass as an integral index and saturate
@@ -855,24 +872,16 @@ fn applyCallDelta(
         // Same rule for the quoted spelling: `"1.0"` is slot 1 as `1.0`
         // bare is, `"1.9"`/`"0.9"` name no slot (numIndex would refuse
         // them via parseInt anyway, integral `"1.0"` needs the whole part).
-        .string, .number_string => |s| blk: {
-            const trimmed = std.mem.trim(u8, s, " \t\r\n");
-            break :blk if (quotedDecimal(trimmed)) |dec| !dec.integral else false;
-        },
-        else => false,
+        else => if (quoted_dec) |dec| !dec.integral else false,
     };
     // Integral quoted decimal: numIndex's parseInt refuses "1.0", so its
     // whole part is the slot; any other spelling keeps numIndex verbatim.
-    const idx = if (fractional) std.math.maxInt(usize) else switch (index) {
-        .string, .number_string => |s| blk: {
-            const trimmed = std.mem.trim(u8, s, " \t\r\n");
-            if (quotedDecimal(trimmed)) |dec| {
-                const n = std.fmt.parseInt(u64, dec.whole, 10) catch break :blk std.math.maxInt(usize);
-                break :blk std.math.cast(usize, n) orelse std.math.maxInt(usize);
-            }
-            break :blk chat_mod.numIndex(index);
-        },
-        else => chat_mod.numIndex(index),
+    const idx = if (fractional) std.math.maxInt(usize) else blk: {
+        if (quoted_dec) |dec| {
+            const n = std.fmt.parseInt(u64, dec.whole, 10) catch break :blk std.math.maxInt(usize);
+            break :blk std.math.cast(usize, n) orelse std.math.maxInt(usize);
+        }
+        break :blk chat_mod.numIndex(index);
     };
     if (idx >= max_tool_calls) {
         // Discarded arguments still spend the response allowance. Fragments

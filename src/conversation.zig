@@ -173,7 +173,13 @@ fn elideToolResults(
             else => continue,
         };
         if (text.len <= threshold) continue;
-        if (isElisionMarker(text)) continue;
+        // Cheapest test first: a marker is at most the widest count's
+        // spelling plus head and tail, so a longer result cannot be one
+        // and owes no startsWith/indexOf scan. Same answer isElisionMarker
+        // gives (its length bound refuses the same texts), spelled as a
+        // gate here where the pass walks every large result.
+        const max_marker_len = "[earlier tool output elided: ".len + comptime std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)}).len + " bytes]".len;
+        if (text.len <= max_marker_len and isElisionMarker(text)) continue;
         // A marker that is not shorter than the result it replaces saves
         // nothing, and the subtraction below wraps a usize rather than
         // undercounts when it is longer. The second pass asks for results down
