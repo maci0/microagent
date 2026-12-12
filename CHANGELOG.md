@@ -14,6 +14,49 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.48.0] - 2026-12-12
+
+### Changed
+
+- Startup & runtime RSS (`build.zig`, `src/linux-x86_64.ld`, `src/main.zig`):
+  - Enabled `-fdata-sections` (`link_data_sections = true`) for `ReleaseSmall` x86_64 Linux,
+    grouped 103 hot `.rodata.*` sections + `.rodata.str1.1` into `.rodata.hot` ahead of
+    cold `.rodata`, moved 27.5 kB of cold `help_text`, `config_template`, and `acp_usage`
+    literals into `.rodata.cold`, and refreshed `.hot` text placement. Drops `make memory`
+    peak RSS by **440 kB** across every tier: **528 kB** (1 frame, -45.5% vs `v0.47.0`),
+    **656 kB** (5,000 frames, -40.1%), and **1040 kB** (50,000 frames, -29.7%).
+  - Added `shrinkAfterCompaction` (`msgs.shrinkAndFree` when capacity exceeds 4x the
+    compaction limit) so huge context spikes do not pin excess memory across turns.
+  - Gated startup `derivePromptCacheKey` on `sendsOpenAiCache` with direct hex formatting,
+    computed `cacheTtl` once per `buildBody`, and added first-byte dispatch to model
+    cache-capability checks.
+- Tools, skills, MCP, and networking (`src/tool.zig`, `src/skill.zig`, `src/mcp.zig`,
+  `src/net.zig`):
+  - Unified `toolEdit`/`applyEdit` so edits run before `alreadyApplied` (only checked on
+    `found == 0`), lazily hash `FileDigest` only on mutation, and use an O(1) single-match
+    splice fast path (54–57% faster on 128 KiB edits).
+  - Replaced `runCapped`'s 128 KiB stack chunks + extra copy with direct reads into `out[i]`
+    up to the cap plus an 8 KiB total discard buffer (-93.8% stack), added a non-blocking
+    `waitpid(..., WNOHANG)` fast path in `waitBounded`, and added 32-byte SIMD
+    `countNewlinesSimd` in `readLines` (54% faster on 128 KiB LF files).
+  - Captured `page_bytes` during MCP `scanFrame` (eliminating `tools/list` DOM
+    re-stringification), allocated tool schemas directly into the arena, added an inline
+    `PIPE_BUF` `writeStdio` fast path, removed redundant `statFile`/`fcntl` syscalls in
+    `skill.load` (-60% pre-read syscalls), and added inline fast paths in `net.withDeadline`,
+    `net.note`, `parsedUrlHost`, and `asciiLabelSuffix`.
+- Chat, compaction, and sessions (`src/chat.zig`, `src/conversation.zig`, `src/session.zig`):
+  - Interned standard `finish_reason` literals in a comptime pool with O(1) range check
+    (zero heap allocations on standard reasons), upgraded JSON/terminal SIMD byte scanners
+    to native vector width with signed-byte range tricks (+28–44% throughput), added a
+    comptime `hex_val_table` in `percentDecode`, and unified `safeText`'s clean-prefix fast
+    path.
+  - Skipped un-shrinkable spans in `ToolIndex`, replaced division-loop `markerLen` with
+    O(1) `@clz` + `pow10_table`, wrote elision markers directly in place, and added O(1)
+    `endsWith` in `isElisionMarker` plus post-spike `spans.shrinkAndFree`.
+  - Added fast `u64` timestamp parsing/formatting, direct `page_allocator` overflow (~2x
+    lower peak memory at 10k+ logs), and O(N) introselect (`selectOldest`) in
+    `pruneSessionsToShown`.
+
 ## [0.47.0] - 2026-12-12
 
 ### Changed
@@ -4438,7 +4481,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.47.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.48.0...HEAD
+[0.48.0]: https://github.com/maci0/microagent/compare/v0.47.0...v0.48.0
 [0.47.0]: https://github.com/maci0/microagent/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/maci0/microagent/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/maci0/microagent/compare/v0.44.0...v0.45.0
