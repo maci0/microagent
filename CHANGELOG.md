@@ -14,6 +14,22 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.47.0] - 2026-12-12
+
+### Changed
+
+- Comptime precomputation & request building (`src/conversation.zig`, `src/main.zig`,
+  `src/linux-x86_64.ld`):
+  - Reused the comptime-escaped `system_message_json` prefix in `openConversation`
+    whenever the system prompt starts with `system_prompt`, eliminating runtime JSON
+    escaping of the 3.5 KB stock system prompt on every startup.
+  - Added a comptime `digits_100` two-digit lookup table in `ToolIndex.formatElisionMarker`
+    (cutting compaction of a 1 MB conversation to 2.27 ms, 3.19x faster than `v0.42.0`).
+  - Added a direct default-tools fast path and inline `writeU64Decimal` in `writeBodyPrefix`,
+    a stack `FixedBuffer` prefix path in `buildBody` (exact single allocation for the
+    request body), and refreshed the Lackey-profiled `.hot` layout (416 sections,
+    holding `make memory` at 968 / 1096 / 1480 kB).
+
 ## [0.46.0] - 2026-12-12
 
 ### Changed
@@ -4422,7 +4438,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.46.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.47.0...HEAD
+[0.47.0]: https://github.com/maci0/microagent/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/maci0/microagent/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/maci0/microagent/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/maci0/microagent/compare/v0.43.0...v0.44.0
