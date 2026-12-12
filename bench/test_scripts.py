@@ -1860,9 +1860,9 @@ def check_man(directory: Path, env: dict[str, str]) -> None:
         check=False,
     )
     expect(result.returncode != 0, result)
-    expect(re.search(r"\[Makefile:\d+: check-man\]", result.stderr) is not None, result.stderr)
+    expect(re.search(r"\[(?:Makefile:\d+: )?check-man\]", result.stderr) is not None, result.stderr)
     expect(
-        re.search(r"\[Makefile:\d+: build\]", result.stderr) is None and "no build.zig" not in result.stderr,
+        re.search(r"\[(?:Makefile:\d+: )?build\]", result.stderr) is None and "no build.zig" not in result.stderr,
         result.stderr,
     )
 

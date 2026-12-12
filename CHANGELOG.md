@@ -101,6 +101,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   level scan cases run on arm64 runners too, and a stand-in answers the
   Linux-only `maxrss` probe so the answered control measures on macOS.
   The scan-signal check names an x86_64 host the same way.
+  The check-man failure check accepts make's error line with or without
+  the `Makefile:N:` location, which macOS's GNU make 3.81 leaves out.
 - `--repl` no longer crashes on its second prompt with a session log open:
   the log's reused line buffer was grown from the per-prompt arena, which
   the REPL frees between prompts. It now grows from the arena the log was
