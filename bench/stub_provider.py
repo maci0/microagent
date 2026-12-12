@@ -301,9 +301,7 @@ def _decimal_count(text: str, cap: int) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("port", type=lambda text: _decimal_count(text, 65535))
-    parser.add_argument(
-        "--frames", type=lambda text: _decimal_count(text, MAX_FRAMES), default=DEFAULT_FRAMES
-    )
+    parser.add_argument("--frames", type=lambda text: _decimal_count(text, MAX_FRAMES), default=DEFAULT_FRAMES)
     # No cap refuses `--fail-first`, and every refusal it owes is spent,
     # so it saturates only past 2**63 -- a count no run can spend -- far
     # beyond the frames and port caps the shared reading above uses.

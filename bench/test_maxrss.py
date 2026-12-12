@@ -210,13 +210,11 @@ def _check_locked() -> None:
         "check_tracing_failure",
         "check_libc_without_ptrace",
     }
-    defined = {
-        name
-        for name, fn in globals().items()
-        if name.startswith("check_") and callable(fn)
-    }
+    defined = {name for name, fn in globals().items() if name.startswith("check_") and callable(fn)}
     if defined != wired:
-        raise AssertionError(f"checks defined but not wired (or wired but gone): defined={sorted(defined)} wired={sorted(wired)}")
+        raise AssertionError(
+            f"checks defined but not wired (or wired but gone): defined={sorted(defined)} wired={sorted(wired)}"
+        )
     # Defined-and-listed is not run: deleting a `check_*` call from
     # `measured` (or from here) left the set equality above green while
     # that check never executed, so the suite printed the same pass over
@@ -340,6 +338,7 @@ if __name__ == "__main__":
         # that host never had.
         print("skipped: Memory benchmark checks, Linux only")
         print(
-            "skipped: Memory benchmark checks decide nothing on this host (Linux only, no ptrace/VmHWM counter here), so no peak measured in this run may be read as checked",
+            "skipped: Memory benchmark checks decide nothing on this host (Linux only, no ptrace/VmHWM "
+            "counter here), so no peak measured in this run may be read as checked",
             file=sys.stderr,
         )

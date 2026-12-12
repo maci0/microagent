@@ -110,6 +110,11 @@ def _run_result(interrupted: int, *, expired: bool, result: bytes) -> int:
     if not result:
         print("run_limited: supervisor exited without a command status", file=sys.stderr)
         return 1
+    return _status_code(result)
+
+
+def _status_code(result: bytes) -> int:
+    """The exit code for the non-empty status `result` the supervisor wrote."""
     # The status the supervisor answers with is a signed decimal it wrote
     # itself; anything else in the pipe is a torn or foreign write, and
     # `int()` on it raised out of `run` after the finally had already

@@ -99,7 +99,9 @@ test -n "$adapter_shape" || {
 # shape twice asks for that one shape, and the compare read the repeat as a
 # second shape nothing publishes, failing a tree whose spellings agree. Two
 # different shapes still compare as two and refuse below.
-adapter_shape="$(printf '%s\n' "$adapter_shape" | sed 's/{HOST_ARCH}/%s/g' | sort -u)"
+printf '%s\n' "$adapter_shape" >"$work/adapter_raw"
+sed 's/{HOST_ARCH}/%s/g' "$work/adapter_raw" >"$work/adapter_subst"
+adapter_shape="$(sort -u "$work/adapter_subst")"
 test "$musl_shape" = "$adapter_shape" || {
 	echo "the Harbor adapter uploads '$adapter_shape', and 'make musl' writes '$musl_shape':" >&2
 	echo "one of the two was renamed and the other was not, so the adapter cannot find the binary beside it" >&2

@@ -165,7 +165,7 @@ def _resolve_libc_ptrace() -> object:
 # across the `/proc` read, so a slow read does not serialize callers.
 _last_marks: list[tuple[int, int, int]] = []
 _marks_lock = threading.Lock()
-_marks_generation = 0
+_marks_generation = [0]
 
 
 def _int_field(line: str) -> int | None:
@@ -190,6 +190,27 @@ def _int_field(line: str) -> int | None:
         return None
 
 
+def _hwm_field(line: str) -> int | None:
+    """The kB value of a `VmHWM:` line, or None where it has none.
+
+    The value is the second field and its unit the third: a mark line with
+    no value, or in a unit other than the kB the caller reports, is no mark
+    at all, so it stays absent and is refused by the caller rather than read
+    as a number in the wrong unit. The spelling checks are `_int_field`'s,
+    made on the one split this line needs for its unit.
+    """
+    parts = line.split()
+    if len(parts) < 3 or parts[2] != "kB":
+        return None
+    field = parts[1]
+    if not field.isascii() or not field.isdigit():
+        return None
+    try:
+        return int(field)
+    except ValueError:
+        return None
+
+
 def _status_marks(pid: int) -> tuple[int, int]:
     """One streamed read of `/proc/<pid>/status` for its group and its mark.
 
@@ -200,7 +221,7 @@ def _status_marks(pid: int) -> tuple[int, int]:
     """
     with _marks_lock:
         cached = _last_marks[0] if _last_marks else None
-        generation = _marks_generation
+        generation = _marks_generation[0]
     if cached is not None and cached[0] == pid:
         return cached[1], cached[2]
     tgid: int | None = None
@@ -215,24 +236,7 @@ def _status_marks(pid: int) -> tuple[int, int]:
                 if tgid is None:
                     tgid = _int_field(line)
             elif line.startswith("VmHWM:"):
-                # The value is the second field and its unit the third, where
-                # the line carries one: a mark line with no value, or in a unit
-                # other than the kB the caller reports, is no mark at all, so
-                # it stays absent and is refused below rather than read as a
-                # number in the wrong unit or crashing the read with an
-                # index error past the refusal the measurement exists to give.
-                parts = line.split()
-                if len(parts) >= 3 and parts[2] == "kB":
-                    # The split just made already holds the value as its
-                    # second field, so read it there rather than splitting
-                    # the line a second time inside `_int_field`; the
-                    # spelling checks are the same ones that helper makes.
-                    field = parts[1]
-                    if field.isascii() and field.isdigit():
-                        try:
-                            hwm = int(field)
-                        except ValueError:
-                            hwm = None
+                hwm = _hwm_field(line)
                 break
     if tgid is None:
         raise RuntimeError(f"no Tgid for traced process {pid}")
@@ -243,7 +247,7 @@ def _status_marks(pid: int) -> tuple[int, int]:
         # which the kernel may reuse it) means these lines may name the
         # dead process: return them to this caller, which asked now, but
         # do not let them answer a later caller for the reused pid.
-        if generation == _marks_generation:
+        if generation == _marks_generation[0]:
             _last_marks[:] = [(pid, tgid, hwm)]
     return tgid, hwm
 
@@ -329,10 +333,9 @@ def _drop_cached_marks() -> None:
     direction: the cache is one deep and only ever served the back-to-back
     pair at an exit stop, which cleanup never performs.
     """
-    global _marks_generation
     with _marks_lock:
         _last_marks.clear()
-        _marks_generation += 1
+        _marks_generation[0] += 1
 
 
 def kill_traced(pids: set[int]) -> None:
@@ -466,10 +469,7 @@ def _on_stop(state: _TraceState, seen: int, status: int, argv0: str) -> None:
         # answered with this process's marks. The generation bump is what
         # stops a concurrent reader whose read began before this clear
         # from refilling the cache with the dead process's lines.
-        global _marks_generation
-        with _marks_lock:
-            _last_marks.clear()
-            _marks_generation += 1
+        _drop_cached_marks()
         _continue_traced(seen, pending)
     elif event in (PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK, PTRACE_EVENT_CLONE):
         child = event_pid(seen)

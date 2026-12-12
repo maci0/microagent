@@ -98,6 +98,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `make check-delegated-tools`; no runner had either, so the check refused
   every job. `make lint` no longer runs that check: the lint jobs run no
   tests, and `make check` still runs it before the suite.
+- `make lint` passes again: the bench scripts, `scripts/check-targets.sh`
+  and the Harbor tests are formatted and clear the pinned ShellCheck and
+  Ruff checks (a dead `gate_cached_mode` in `bench/gauntlet.sh`, a masked
+  pipeline status, over-long lines and over-branched functions), with no
+  rule silenced.
 - `bench/row.py` now refuses a blank `task` and a `result` outside the
   verdict spellings `bench/run.sh` passes (`pass`, `fail(check=…,agent=…)`
   and its harness errors), so a caller bug cannot commit a row to

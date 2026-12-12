@@ -49,8 +49,8 @@ def cleanup_child_groups(pid: int) -> None:
     # A ps that fails or spells nothing leaves nothing found, which is
     # the pre-fix behaviour on that path, never a kill at a guessed pid.
     try:
-        # because: the system ps, fixed argv, no shell
         listing = subprocess.run(
+            # because: the system ps, fixed argv, no shell
             ["ps", "-eo", "pid=,ppid="],  # noqa: S607
             capture_output=True,
             text=True,

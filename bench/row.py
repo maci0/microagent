@@ -215,16 +215,10 @@ def main() -> None:
         match = _LINES_RE.fullmatch(lines)
         if match is not None:
             added, deleted, binary = match.groups()
-            if (
-                _count_ok(added)
-                and _count_ok(deleted)
-                and (binary is None or _count_ok(binary))
-            ):
+            if _count_ok(added) and _count_ok(deleted) and (binary is None or _count_ok(binary)):
                 held_lines = lines
     if held_lines is None:
-        sys.exit(
-            f"row.py: lines {lines!r} is not +<added>/-<deleted>[( <binary> binary)] or n/a"
-        )
+        sys.exit(f"row.py: lines {lines!r} is not +<added>/-<deleted>[( <binary> binary)] or n/a")
     row = {
         "run": run_id,
         "agent": agent,

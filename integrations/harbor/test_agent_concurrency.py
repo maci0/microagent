@@ -169,7 +169,7 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 # flight, the same bound the fsync-entry poll above uses.
                 staging_deadline = loop.time() + 5.0
                 while True:
-                    # because: the glob runs while the orphaned worker may still be staging, so it waits for the outcome it polls for rather than blocking an event loop that has nothing else to run
+                    # because: a blocking glob polls the orphaned worker's staging; the loop has nothing else to run
                     staging = list(Path(tmp).glob(".*.tmp"))  # noqa: ASYNC240
                     if not staging:
                         break

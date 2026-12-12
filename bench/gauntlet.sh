@@ -202,7 +202,6 @@ head_sha=$(git -C "$source_repo" rev-parse HEAD) || exit 2
 # re-probed (key on size/mtime if that ever matters; a benchmark does not
 # rebuild its harness mid-run).
 gate_cached_binary=
-gate_cached_mode=
 gate_cached_verdict=
 
 for agent in $agents; do
@@ -320,7 +319,7 @@ for agent in $agents; do
 			;;
 		*)
 			gate_cached_verdict=$(printf '%s: %s built %s, not ReleaseSmall; rebuild with zig build -Doptimize=ReleaseSmall for a shipped-mode figure\n' "$0" "$harness" "$mode_line")
-			gate_cached_binary=$harness_binary; gate_cached_mode=$mode_line
+			gate_cached_binary=$harness_binary
 			printf '%s\n' "$gate_cached_verdict" >&2
 			printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
 			any_failed=1
@@ -336,7 +335,7 @@ for agent in $agents; do
 			microagent_binary=$harness_binary
 			if ! command -v objdump >/dev/null 2>&1; then
 				gate_cached_verdict=$(printf '%s: no objdump on PATH, so the CPU level of %s was not checked and no shipped-level figure is recorded; install objdump or rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline\n' "$0" "$microagent_binary")
-				gate_cached_binary=$microagent_binary; gate_cached_mode=$mode_line
+				gate_cached_binary=$microagent_binary
 				printf '%s\n' "$gate_cached_verdict" >&2
 				printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
 				any_failed=1
@@ -383,7 +382,7 @@ for agent in $agents; do
 			fi
 			if [ "$scan_failed" = 1 ]; then
 				gate_cached_verdict=$(printf '%s: %s built %s could not be disassembled, so its wide-level scan decides nothing; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line")
-				gate_cached_binary=$microagent_binary; gate_cached_mode=$mode_line
+				gate_cached_binary=$microagent_binary
 				printf '%s\n' "$gate_cached_verdict" >&2
 				printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
 				any_failed=1
@@ -394,7 +393,7 @@ for agent in $agents; do
 			'' | 0) ;;
 			*)
 				gate_cached_verdict=$(printf '%s: %s built %s with YMM/ZMM registers past the baseline CPU level; rebuild with zig build -Doptimize=ReleaseSmall -Dcpu=baseline for a shipped-level figure\n' "$0" "$microagent_binary" "$mode_line")
-				gate_cached_binary=$microagent_binary; gate_cached_mode=$mode_line
+				gate_cached_binary=$microagent_binary
 				printf '%s\n' "$gate_cached_verdict" >&2
 				printf '%-40s %6s %6s %7s %8s %8s %8s  %s\n' "$agent" - - - - - - -
 				any_failed=1
@@ -403,7 +402,7 @@ for agent in $agents; do
 				;;
 			esac
 		fi
-		gate_cached_binary=$harness_binary; gate_cached_mode=$mode_line; gate_cached_verdict=pass
+		gate_cached_binary=$harness_binary; gate_cached_verdict=pass
 	fi
 
 	# Agent specs can carry a model ("microagent:stealth/space-bunny-alpha"),

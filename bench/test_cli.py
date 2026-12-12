@@ -635,6 +635,22 @@ def check_setup(binary: Path, root: Path, url: str) -> None:
     expect(result.returncode == 2 and not Provider.seen, result)
 
 
+def read_until(master: int, output: bytes, marker: bytes, missing: str) -> bytes:
+    """Read the terminal until `marker` appears past what `output` already held.
+
+    The search resumes where the last read left off: the marker cannot start
+    in bytes already scanned except across the boundary, so only the tail that
+    could be its prefix is re-examined. The whole-output search was
+    O(output^2) in reads.
+    """
+    checked = max(0, len(output) - len(marker) + 1)
+    while marker not in output[checked:]:
+        expect(select.select([master], [], [], 5)[0], missing)
+        checked = max(checked, len(output) - len(marker) + 1)
+        output += os.read(master, 4096)
+    return output
+
+
 def check_setup_terminal(binary: Path, root: Path) -> None:
     path = root / "terminal-config.toml"
     for cancel in (False, True):
@@ -665,25 +681,13 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
             ) as process:
                 try:
                     os.write(master, b"\n\n")
-                    output = b""
-                    while b"API key [" not in output:
-                        expect(select.select([master], [], [], 5)[0], "setup did not ask for API key")
-                        output += os.read(master, 4096)
+                    output = read_until(master, b"", b"API key [", "setup did not ask for API key")
                     expect(not termios.tcgetattr(slave)[3] & termios.ECHO, "API key input was echoed")
                     if not cancel:
                         os.write(master, b"test-terminal-key\n")
-                        # The search resumes where the last read left off:
-                        # the marker cannot start in the bytes already
-                        # scanned except across the boundary, so only the
-                        # tail that could be its prefix is re-examined.
-                        # The whole-output search was O(output^2) in reads.
-                        checked = max(0, len(output) - len(b"Enable the system prompt") + 1)
-                        while b"Enable the system prompt" not in output[checked:]:
-                            expect(select.select([master], [], [], 5)[0], "setup did not finish key input")
-                            output += os.read(master, 4096)
-                            if b"Enable the system prompt" in output[checked:]:
-                                break
-                            checked = max(checked, len(output) - len(b"Enable the system prompt") + 1)
+                        output = read_until(
+                            master, output, b"Enable the system prompt", "setup did not finish key input"
+                        )
                         expect(b"test-terminal-key" not in output, output)
                         expect(termios.tcgetattr(slave)[3] & termios.ECHO, "terminal echo was not restored")
                         updated = path.read_bytes() + b"\n# edited during setup\n"
@@ -851,7 +855,11 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             expect(result.returncode == 0 and len(Provider.seen) == 4, result)
             waits = RETRY_WAITS_4.findall(result.stderr)
             expect([attempt for _, attempt in waits] == ["2", "3", "4"], result.stderr)
-            expect(len(waits) == 3 and all(n <= int(wait) <= n + n // 2 for (wait, _), n in zip(waits, (20, 20, 40), strict=True)), result)
+            expect(
+                len(waits) == 3
+                and all(n <= int(wait) <= n + n // 2 for (wait, _), n in zip(waits, (20, 20, 40), strict=True)),
+                result,
+            )
             expect(len(Provider.seen) == 4 and all(req == Provider.seen[0] for req in Provider.seen), Provider.seen)
 
             path.write_text("rate_limit_attempts = 3\nrate_limit_backoff_ms = 20\n")
@@ -1096,7 +1104,11 @@ def check_opencode(binary: Path, root: Path, url: str) -> None:
             expect(Provider.paths == [suffix + "/chat/completions"] * 2, Provider.paths)
             # The count above already bounds this `all`, but state it here too:
             # the check must not pass on zero requests if that count above moves.
-            expect(len(Provider.seen) == 2 and all(body["model"] == "kimi-k2.6" and body["stream"] for body in Provider.seen), Provider.seen)
+            expect(
+                len(Provider.seen) == 2
+                and all(body["model"] == "kimi-k2.6" and body["stream"] for body in Provider.seen),
+                Provider.seen,
+            )
             assistant, tool = Provider.seen[-1]["messages"][-2:]
             expect(
                 assistant["reasoning_content"] == reasoning and assistant["tool_calls"][0]["id"] == "call", assistant
@@ -1218,7 +1230,12 @@ def check_provider_headers(binary: Path, root: Path, url: str) -> None:
     expect(sent.get("user-agent") == "opencode/2.4.1", sent)
     path.write_text('impersonate = "opencode"\nheaders = { X-Session-Affinity = "custom-affinity" }\n')
     result = invoke(binary, root, url, ["session affinity override"], "", MICROAGENT_CONFIG=str(path))
-    expect(result.returncode == 0 and len(Provider.post_headers) == 1 and Provider.post_headers[0].get("x-session-affinity") == "custom-affinity", result)
+    expect(
+        result.returncode == 0
+        and len(Provider.post_headers) == 1
+        and Provider.post_headers[0].get("x-session-affinity") == "custom-affinity",
+        result,
+    )
     path.write_text('headers = { Authorization = "Bearer stolen" }\n')
     result = invoke(binary, root, url, ["reserved header"], "", MICROAGENT_CONFIG=str(path))
     expect("headers" in result.stderr, result)
@@ -1391,7 +1408,10 @@ def check_long_context(binary: Path, root: Path, url: str) -> None:
     Provider.reset()
     Provider.context_rejections = 1
     result = invoke(binary, root, url, ["--max-tokens", "64", "keep this prompt"], "")
-    expect(result.returncode == 0 and len(Provider.seen) == 2 and [req["max_tokens"] for req in Provider.seen] == [64, 32], result.stderr)
+    expect(
+        result.returncode == 0 and len(Provider.seen) == 2 and [req["max_tokens"] for req in Provider.seen] == [64, 32],
+        result.stderr,
+    )
     expect(Provider.seen[0]["messages"] == Provider.seen[1]["messages"], "retry altered the input")
     Provider.context_rejections = 3
     result = invoke(binary, root, url, ["--max-tokens", "64", "keep this prompt"], "")
@@ -1465,13 +1485,19 @@ def check_acp_models(binary: Path, root: Path, url: str) -> None:
         session = new["sessionId"]
         prompt = [{"type": "text", "text": "which model"}]
         client.call("session/prompt", {"sessionId": session, "prompt": prompt})
-        expect(len(Provider.seen) == 1 and Provider.seen[0]["model"] == "b" and Provider.seen[0]["max_tokens"] == 8192, Provider.seen)
+        expect(
+            len(Provider.seen) == 1 and Provider.seen[0]["model"] == "b" and Provider.seen[0]["max_tokens"] == 8192,
+            Provider.seen,
+        )
         switched = client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "a"})
         expect(model_option(switched["result"])["currentValue"] == "a", switched)
         refused = client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "c"})
         expect(refused.get("error", {}).get("code") == -32602, refused)
         client.call("session/prompt", {"sessionId": session, "prompt": prompt})
-        expect(len(Provider.seen) == 2 and Provider.seen[1]["model"] == "a" and Provider.seen[1]["max_tokens"] == 65536, Provider.seen)
+        expect(
+            len(Provider.seen) == 2 and Provider.seen[1]["model"] == "a" and Provider.seen[1]["max_tokens"] == 65536,
+            Provider.seen,
+        )
         client.call("session/set_config_option", {"sessionId": session, "configId": "model", "value": "b"})
         client.call("session/prompt", {"sessionId": session, "prompt": prompt})
         expect(len(Provider.seen) == 3 and Provider.seen[2]["max_tokens"] == 8192, Provider.seen)
@@ -1522,8 +1548,13 @@ def check_acp_discover_models(binary: Path, root: Path, url: str) -> None:
         text = "example " * (64 * 1024)
         reply = client.call("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
         expect(reply["result"]["stopReason"] == "end_turn", reply)
-        expect(len(Provider.seen) >= 1 and Provider.seen[-1]["max_completion_tokens"] == 321, "ACP ignored the selected model's output cap")
-        expect(len(Provider.seen) >= 1 and Provider.seen[-1]["messages"][-1]["content"] == text, "ACP changed the prompt")
+        expect(
+            len(Provider.seen) >= 1 and Provider.seen[-1]["max_completion_tokens"] == 321,
+            "ACP ignored the selected model's output cap",
+        )
+        expect(
+            len(Provider.seen) >= 1 and Provider.seen[-1]["messages"][-1]["content"] == text, "ACP changed the prompt"
+        )
     finally:
         client.close()
     expect(len(Provider.get_headers) == 1, Provider.get_headers)
@@ -2259,7 +2290,8 @@ if __name__ == "__main__":
                 # any check decides anything.
                 if sys.argv[2:] != ["--retry-check"]:
                     print(
-                        f"test_cli.py: unknown argument(s) {' '.join(sys.argv[2:])} (want no argument, or --retry-check)",
+                        f"test_cli.py: unknown argument(s) {' '.join(sys.argv[2:])} "
+                        "(want no argument, or --retry-check)",
                         file=sys.stderr,
                     )
                     raise SystemExit(2)
