@@ -249,27 +249,42 @@ pub const ToolIndex = struct {
         self.has_tools = true;
     }
 
+    const digits_100: [200]u8 = blk: {
+        var tbl: [200]u8 = undefined;
+        for (0..100) |i| {
+            tbl[i * 2] = @intCast('0' + (i / 10));
+            tbl[i * 2 + 1] = @intCast('0' + (i % 10));
+        }
+        break :blk tbl;
+    };
+
     fn formatElisionMarker(buf: *[64]u8, decoded: usize) []const u8 {
         const head = "[earlier tool output elided: ";
         const tail = " bytes]";
         @memcpy(buf[0..head.len], head);
-        var digits: [24]u8 = undefined;
+        var tmp: [24]u8 = undefined;
         var n = decoded;
-        var dlen: usize = 0;
-        while (true) {
-            digits[dlen] = @intCast('0' + (n % 10));
-            dlen += 1;
-            n /= 10;
-            if (n == 0) break;
+        var start: usize = tmp.len;
+        while (n >= 100) {
+            const rem = (n % 100) * 2;
+            n /= 100;
+            start -= 2;
+            tmp[start] = digits_100[rem];
+            tmp[start + 1] = digits_100[rem + 1];
         }
-        var pos: usize = head.len;
-        while (dlen > 0) {
-            dlen -= 1;
-            buf[pos] = digits[dlen];
-            pos += 1;
+        if (n >= 10) {
+            const rem = n * 2;
+            start -= 2;
+            tmp[start] = digits_100[rem];
+            tmp[start + 1] = digits_100[rem + 1];
+        } else {
+            start -= 1;
+            tmp[start] = @intCast('0' + n);
         }
-        @memcpy(buf[pos..][0..tail.len], tail);
-        return buf[0 .. pos + tail.len];
+        const dlen = tmp.len - start;
+        @memcpy(buf[head.len..][0..dlen], tmp[start..]);
+        @memcpy(buf[head.len + dlen ..][0..tail.len], tail);
+        return buf[0 .. head.len + dlen + tail.len];
     }
 
     // Move each retained range at most once per pass. No allocation can fail after the first move.
@@ -494,11 +509,24 @@ test "a long run keeps the conversation bounded and the cache alive between comp
 /// request body, and a helper that closed it here tested a shape no run ever
 /// carries.
 pub fn openConversation(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), system: []const u8, user: []const u8) !void {
-    try msgs.appendSlice(gpa, "[");
+    try msgs.ensureUnusedCapacity(gpa, system.len + user.len + 128);
+    msgs.appendAssumeCapacity('[');
     // A text-only run with no `system_prompt_extra` has no system text, and an
     // empty system message is noise some providers refuse.
     if (std.mem.eql(u8, system, system_prompt)) {
         try msgs.appendSlice(gpa, system_message_json);
+    } else if (std.mem.startsWith(u8, system, system_prompt)) {
+        // `system_message_json` is pre-escaped at comptime and ends with `"}`.
+        // Reuse its prefix directly and only JSON-escape the appended tail (cwd, AGENTS.md, skills).
+        const tail = system[system_prompt.len..];
+        try msgs.ensureUnusedCapacity(gpa, system_message_json.len + tail.len + user.len + 64);
+        msgs.appendSliceAssumeCapacity(system_message_json[0 .. system_message_json.len - 2]);
+        var buf = Io.Writer.Allocating.fromArrayList(gpa, msgs);
+        errdefer msgs.* = buf.toArrayList();
+        defer buf.deinit();
+        _ = try chat_mod.writeJsonContent(&buf.writer, tail);
+        try buf.writer.writeAll("\"}");
+        msgs.* = buf.toArrayList();
     } else if (system.len != 0) {
         try appendMessage(gpa, msgs, "system", system);
     }

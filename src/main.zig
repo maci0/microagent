@@ -5134,32 +5134,54 @@ fn bodyPrefix(arena: std.mem.Allocator, opts: Options) ![]u8 {
     return jb.items();
 }
 
+fn writeU64Decimal(w: *std.Io.Writer, value: u64) !void {
+    var buf: [24]u8 = undefined;
+    var n = value;
+    var start: usize = buf.len;
+    while (true) {
+        start -= 1;
+        buf[start] = @intCast('0' + (n % 10));
+        n /= 10;
+        if (n == 0) break;
+    }
+    try w.writeAll(buf[start..]);
+}
+
 fn writeBodyPrefix(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options) !void {
     // One `namesCacheControlModel` walk serves the tools marker and the
     // top-level one below; opts.model does not change inside this call.
     const ttl = cacheTtl(opts);
     try w.writeAll("{\"model\":");
     try chat_mod.writeJsonString(w, opts.model);
-    // An empty `tools` array is refused by some providers, so a run that
-    // offers no tool leaves the member out.
-    if (offersTools(opts)) {
+    // Common fast path: default built-in tools, no MCP/skills, no cache breakpoint on tools.
+    if (opts.disabled_tools.count() == 0 and opts.mcp.items.len == 0 and opts.skills.items.len == 0 and ttl == null) {
         try w.writeAll(",\"tools\":");
-        // The last byte of the constant is the array's closing bracket, so a run
-        // that adds a tool writes everything before it, a comma and the run's own
-        // entries. The bytes a run with nothing to add sends are the constant
-        // itself, which is what keeps the request prefix the provider caches
-        // identical to what it was before either feature existed.
-        const builtin_tools = if (opts.disabled_tools.count() == 0) tools_json else try builtinToolsJson(arena, opts.disabled_tools);
-        const extra = try extraToolsJson(arena, opts);
-        const tool_cache_json = if (ttl) |t| cacheControlJson(t, opts.cache_ttl_omit) else null;
-        try writeToolsJson(w, builtin_tools, extra, tool_cache_json);
+        try w.writeAll(tools_json);
+        try w.writeAll(if (opts.impersonate == .opencode)
+            ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_completion_tokens\":"
+        else
+            ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":");
+    } else {
+        // An empty `tools` array is refused by some providers, so a run that
+        // offers no tool leaves the member out.
+        if (offersTools(opts)) {
+            try w.writeAll(",\"tools\":");
+            // The last byte of the constant is the array's closing bracket, so a run
+            // that adds a tool writes everything before it, a comma and the run's own
+            // entries. The bytes a run with nothing to add sends are the constant
+            // itself, which is what keeps the request prefix the provider caches
+            // identical to what it was before either feature existed.
+            const builtin_tools = if (opts.disabled_tools.count() == 0) tools_json else try builtinToolsJson(arena, opts.disabled_tools);
+            const extra = try extraToolsJson(arena, opts);
+            const tool_cache_json = if (ttl) |t| cacheControlJson(t, opts.cache_ttl_omit) else null;
+            try writeToolsJson(w, builtin_tools, extra, tool_cache_json);
+        }
+        try w.writeAll(if (opts.impersonate == .opencode)
+            ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_completion_tokens\":"
+        else
+            ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":");
     }
-    try w.writeAll(if (opts.impersonate == .opencode)
-        ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_completion_tokens\":"
-    else
-        ",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"max_tokens\":");
-    var tok_buf: [24]u8 = undefined;
-    try w.writeAll(std.fmt.bufPrint(&tok_buf, "{d}", .{opts.max_tokens}) catch unreachable);
+    try writeU64Decimal(w, opts.max_tokens);
     if (opts.reasoning_effort) |effort| {
         const opencode = if (std.Uri.parse(opts.base_url)) |uri| try isOpenCode(arena, uri) else |_| false;
         if (opencode) {
@@ -5646,6 +5668,22 @@ const Refused = struct {
 /// same three parts the stream sends, in the same order.
 fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u8 {
     const wire = WireMessages.init(messages, cacheTtl(opts), opts.cache_ttl_omit, opts.cache_markers == .sliding);
+    if (opts.mcp.items.len == 0 and opts.skills.items.len == 0) {
+        var prefix_buf: [body_scaffolding_bytes]u8 = undefined;
+        var pw: std.Io.Writer = .fixed(&prefix_buf);
+        if (writeBodyPrefix(arena, &pw, opts)) |_| {
+            const prefix = pw.buffered();
+            const body = try arena.alloc(u8, prefix.len + wire.len() + body_close.len);
+            var w: std.Io.Writer = .fixed(body);
+            try w.writeAll(prefix);
+            try wire.write(&w);
+            try w.writeAll(body_close);
+            return body;
+        } else |err| switch (err) {
+            error.WriteFailed => {},
+            else => |e| return e,
+        }
+    }
     var jb = chat_mod.JsonBuf.initCapacity(arena, body_scaffolding_bytes + wire.len() + body_close.len);
     const w = jb.writer();
     try writeBodyPrefix(arena, w, opts);
