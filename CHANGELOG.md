@@ -14,6 +14,24 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.45.0] - 2026-12-12
+
+### Changed
+
+- Single-pass fused conversation compaction (`src/conversation.zig`): pre-computes
+  Pass 1 savings in `ToolIndex.compact` and fuses Pass 1 + Pass 2 into a single
+  `@memmove` sweep (`elideCombined`) whenever Pass 2 is needed, halving memory
+  moves on heavy compaction.
+- Ranged file reads (`src/tool.zig`): added lazy `fstat` pre-reservation in
+  `readLines` when a kept line spans a full 64 KiB chunk, eliminating arena
+  doubling-ladder reallocations and copies on huge lines.
+- HTTP streaming & request building (`src/main.zig`): merged disjoint 64 KiB
+  `body_chunk` and `decompress_buffer` into one stack buffer in `streamChatOnce`,
+  bypassed `readerDecompressing` on `.identity` responses, backed `prompt_state`
+  with `std.heap.page_allocator` (4 KiB page granularity instead of `gpa`'s
+  128 KiB slab), and precomputed `tools_json_last_brace` at comptime in
+  `writeToolsJson`.
+
 ## [0.44.0] - 2026-12-12
 
 ### Changed
@@ -4386,7 +4404,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.44.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.45.0...HEAD
+[0.45.0]: https://github.com/maci0/microagent/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/maci0/microagent/compare/v0.43.0...v0.44.0
 [0.43.0]: https://github.com/maci0/microagent/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/maci0/microagent/compare/v0.41.0...v0.42.0
