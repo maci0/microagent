@@ -5674,6 +5674,7 @@ const Refused = struct {
     openai_cache_off: bool = false,
     openai_retention_off: bool = false,
     fields: bool = false,
+    mandatory_reasoning: bool = false,
 
     /// `opts` without what this provider is known to refuse.
     fn apply(self: Refused, opts: Options) Options {
@@ -5682,6 +5683,7 @@ const Refused = struct {
         if (self.omit_ttl) next.cache_ttl_omit = true;
         if (self.openai_cache_off) next.openai_cache_off = true;
         if (self.openai_retention_off) next.openai_retention_off = true;
+        if (self.mandatory_reasoning and std.mem.eql(u8, opts.reasoning_effort orelse "", "none")) next.reasoning_effort = null;
         if (self.fields) {
             next.reasoning_effort = null;
             next.temperature = null;
@@ -5695,7 +5697,9 @@ const Refused = struct {
     /// which went first, so only the fields are recorded and the next request
     /// tries the markers again without them.
     fn note(self: *Refused, first: Options, sent: Options) void {
-        if (sendsOptionalFields(first) and !sendsOptionalFields(sent)) {
+        if (std.mem.eql(u8, first.reasoning_effort orelse "", "none") and sent.reasoning_effort == null and !sent.provider_routing_off) {
+            self.mandatory_reasoning = true;
+        } else if (sendsOptionalFields(first) and !sendsOptionalFields(sent)) {
             self.fields = true;
         } else if (cacheTtl(first) != null) {
             self.markers = sent.cache_markers;
@@ -6147,14 +6151,25 @@ fn readProviderError(io: Io, arena: std.mem.Allocator, timeout: u32, reader: *Io
         try arena.print("(the error body could not be read: {s})", .{@errorName(err)});
 }
 
-fn isContextRejection(arena: std.mem.Allocator, body: []const u8) bool {
-    if (jsonDepthExceeds(body, max_models_json_depth)) return false;
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return false;
-    if (value != .object) return false;
-    const details = value.object.get("error") orelse return false;
-    if (details != .object) return false;
-    const code = details.object.get("code") orelse return false;
-    return code == .string and std.mem.eql(u8, code.string, "context_length_exceeded");
+fn retryBadRequest(arena: std.mem.Allocator, opts: Options, body: []const u8) !?Shed {
+    if (jsonDepthExceeds(body, max_models_json_depth)) return shedOptional(opts);
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return shedOptional(opts);
+    if (value != .object) return shedOptional(opts);
+    const details = value.object.get("error") orelse return shedOptional(opts);
+    if (details != .object) return shedOptional(opts);
+    if (details.object.get("code")) |code| {
+        if (code == .string and std.mem.eql(u8, code.string, "context_length_exceeded")) return error.ContextLengthExceeded;
+    }
+    if (details.object.get("message")) |msg| {
+        if (msg == .string and std.mem.eql(u8, opts.reasoning_effort orelse "", "none") and
+            std.ascii.startsWithIgnoreCase(msg.string, "reasoning is mandatory"))
+        {
+            var next = opts;
+            next.reasoning_effort = null;
+            return .{ .opts = next, .fields = "the request to disable reasoning" };
+        }
+    }
+    return shedOptional(opts);
 }
 
 /// Streams one completion, printing visible text as it arrives and accumulating
@@ -6275,10 +6290,7 @@ fn streamChatOnce(
                 try readProviderError(io, arena, opts.stall_timeout_s, body_reader)
             else
                 null;
-            if (bad_request_body) |body| {
-                if (isContextRejection(arena, body)) return error.ContextLengthExceeded;
-            }
-            if (response.head.status == .bad_request) if (shedOptional(req_opts)) |shed| {
+            if (bad_request_body) |body| if (try retryBadRequest(arena, req_opts, body)) |shed| {
                 // The corrected body gets a fresh retry allowance.
                 attempts.* = .{};
                 req_opts = shed.opts;
@@ -14998,4 +15010,20 @@ fn acpPromptTurn(
         .max_tokens => .{ .frame = "{\"stopReason\":\"max_tokens\"}", .reason = "max_tokens", .usage = usage },
         .refusal => .{ .frame = "{\"stopReason\":\"refusal\"}", .reason = "refusal", .usage = usage },
     };
+}
+
+test "mandatory reasoning keeps cache markers and temperature" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const opts: Options = .{ .model = "m", .reasoning_effort = "none", .temperature = 0 };
+    const next = (try retryBadRequest(arena.allocator(), opts,
+        \\{"error":{"message":"Reasoning is mandatory for this endpoint and cannot be disabled."}}
+    )).?.opts;
+    try std.testing.expect(next.reasoning_effort == null and next.temperature != null and next.cache_markers == .both);
+    var refused: Refused = .{};
+    refused.note(opts, next);
+    try std.testing.expect(std.meta.eql(next, refused.apply(opts)));
+    var high = opts;
+    high.reasoning_effort = "high";
+    try std.testing.expect(std.meta.eql(high, refused.apply(high)));
 }

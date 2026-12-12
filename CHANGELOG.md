@@ -14,6 +14,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- When an endpoint explicitly requires reasoning, retry without the disable request and retain cache settings, temperature and routing.
+
 ## [0.49.0] - 2026-12-12
 
 ### Changed
