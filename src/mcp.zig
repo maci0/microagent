@@ -3886,28 +3886,25 @@ test "a lazy MCP handshake shares the tool call deadline and a dead server is no
     _ = try Servers.call(io, arena, call_, "{}", net.durationMs(100));
     try std.testing.expectEqual(requests, server.next_id);
 
-    const delayed = try std.mem.replaceOwned(u8, arena, fake_server, "case \"$line\" in", "sleep 0.06\ncase \"$line\" in");
+    const delayed = try std.mem.replaceOwned(u8, arena, fake_server, "*'\"method\":\"tools/list\"'*)\n", "*'\"method\":\"tools/list\"'*)\n      sleep 2\n");
     var slow: std.ArrayList(Server) = .empty;
     spawnOne(io, arena, &env, .{ .name = "slow", .command = "/bin/sh", .args = &.{ "-c", delayed } }, &slow);
     defer for (slow.items) |*item| item.reap(io);
     try std.testing.expectEqual(@as(usize, 1), slow.items.len);
     slow.items[0].lazy = true;
-    const slow_answer = try Servers.call(io, arena, .{ .server = &slow.items[0], .tool = &tool }, "{}", net.durationMs(100));
+    const slow_answer = try Servers.call(io, arena, .{ .server = &slow.items[0], .tool = &tool }, "{}", net.durationMs(1000));
     try std.testing.expect(std.mem.indexOf(u8, slow_answer, "Timeout") != null);
     try std.testing.expect(std.mem.startsWith(u8, slow_answer, "error: MCP server slow did not answer"));
     try std.testing.expect(slow.items[0].dead);
     // Exactly the handshake's two requests are issued (ids 1 and 2, so
-    // next_id is 3): `initialize` is answered after the 60ms delay, then
-    // `tools/list` takes the remaining deadline. A `tools/call` would be
-    // id 3 (next_id 4); never attempting the handshake leaves next_id at 1.
-    // `<= 3` passed both of those wrong values. The 40ms margin between
-    // the first answer and the 100ms whole-call deadline is itself part
-    // of the verdict: it is decided by the same wall clock the deadline
-    // is, so a loaded machine's scheduling delay between this test's
-    // clock and the helper's sleep consumed the old 25ms margin and the
-    // unchanged build read as a prompt pass, with the handshake's
-    // deadline sharing unjudged. 40ms matches the timeout test's margin
-    // (40ms for a 10ms delay), not a number the old code passed under.
+    // next_id is 3): `initialize` is answered at once, then `tools/list`,
+    // answered only after 2s, runs into the 1s whole-call deadline. A
+    // handshake on its own longer deadline would get that answer and send
+    // `tools/call` (next_id 4); never attempting the handshake leaves
+    // next_id at 1. Only `tools/list` is delayed, so the 1s covers the
+    // child's startup and the verdict does not hang on how fast a runner
+    // spawns `/bin/sh`: a 60ms delay inside a 100ms deadline left no room
+    // for that on macOS runners.
     try std.testing.expectEqual(@as(u64, 3), slow.items[0].next_id);
 }
 

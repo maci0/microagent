@@ -95,6 +95,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   elsewhere the count is the host's.
   The two setup save-lock tests, which feed answers through a Linux pipe,
   now skip there instead of reading the skip as a wrong error.
+  The lazy MCP handshake deadline test no longer fits `/bin/sh` startup
+  into a 40ms margin, which macOS runners never met: only `tools/list` is
+  delayed (2s, against a 1s call deadline), and the exact request count
+  it asserts is unchanged.
 - A repository instructions file that is a named pipe no longer hangs
   startup: it is opened non-blocking, as skill files are, and refused as
   `NotFile`. The open had become a plain blocking one, which waited forever
