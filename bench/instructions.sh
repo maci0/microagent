@@ -278,26 +278,30 @@ export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$root/.zig-cache/global}"
 # Naming only the old layout made the gate refuse every measurement on a
 # current toolchain, while its stand-in fixture in bench/test_scripts.py
 # laid the file at the old path and the gate's own check stayed green.
-# Search both, newest first (`-printf '%T@ %p'` sorted), then refuse a
+# Search both, newest first (`ls -t` over what find names: `find -printf`
+# is GNU-only, and BSD find on macOS refused it), then refuse a
 # pick that cannot be the build_options of this tree: its `version` and
 # its embedded `config_template` are the two fields build.zig derives from
 # build.zig.zon and config.example.toml, and a stale cache entry from an
 # older tree is otherwise measured as this tree's work. Two candidates
 # matching this tree are one build_options spelled twice; differing ones
 # are refused rather than guessed between.
-opts_candidates_raw=$({
-	for cache_dir in "$root/.zig-cache/o" "$root/.zig-cache/c"; do
-		[ -d "$cache_dir" ] || continue
-		find "$cache_dir" -maxdepth 2 -name options.zig -type f -printf '%T@ %p\n' 2>/dev/null || true
-	done
-})
-opts_candidates=$(printf '%s\n' "$opts_candidates_raw" | sort -rn)
+# One find over both directories, so `ls -t` orders across them. The
+# script's own arguments are read again below, so they are not replaced.
+cache_o=
+cache_c=
+[ -d "$root/.zig-cache/o" ] && cache_o=$root/.zig-cache/o
+[ -d "$root/.zig-cache/c" ] && cache_c=$root/.zig-cache/c
+opts_candidates=
+if [ -n "$cache_o$cache_c" ]; then
+	opts_candidates=$(find ${cache_o:+"$cache_o"} ${cache_c:+"$cache_c"} -maxdepth 2 -name options.zig -type f -exec ls -t {} + 2>/dev/null) || opts_candidates=
+fi
 # Fingerprint sources build.zig derives the options from. When they are
 # present (every real checkout) a candidate must match them; a stand-in
 # tree without them falls back to the newest candidate, as before.
 want_version=
 want_version_raw=
-[ -f "$root/build.zig.zon" ] && want_version_raw=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p; T; s/.*//; q' "$root/build.zig.zon") && want_version=$(printf '%s' "$want_version_raw")
+[ -f "$root/build.zig.zon" ] && want_version_raw=$(sed -n -e '/^[[:space:]]*\.version = "\([^"]*\)".*/{' -e 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p' -e 'q' -e '}' "$root/build.zig.zon") && want_version=$(printf '%s' "$want_version_raw")
 have_fingerprint=0
 if [ -n "$want_version" ] && [ -f "$root/config.example.toml" ]; then
 	have_fingerprint=1
@@ -305,14 +309,14 @@ fi
 opts=
 opts_seen_version=
 opts_seen_template=
-while IFS=' ' read -r _mtime candidate; do
+while IFS= read -r candidate; do
 	[ -n "$candidate" ] || continue
 	[ -f "$candidate" ] || continue
 	if [ "$have_fingerprint" -eq 0 ]; then
 		[ -n "$opts" ] || opts=$candidate
 		continue
 	fi
-	cand_version_raw=$(sed -n 's/^pub const version: \[\]const u8 = "\([^"]*\)".*/\1/p; T; s/.*//; q' "$candidate")
+	cand_version_raw=$(sed -n -e '/^pub const version: \[\]const u8 = "\([^"]*\)".*/{' -e 's/^pub const version: \[\]const u8 = "\([^"]*\)".*/\1/p' -e 'q' -e '}' "$candidate")
 	cand_version=$(printf '%s' "$cand_version_raw")
 	[ "$cand_version" = "$want_version" ] || continue
 	# The template is embedded as one escaped string literal. Decode it with

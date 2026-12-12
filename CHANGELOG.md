@@ -85,6 +85,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- `bench/instructions.sh` finds the cached `options.zig` on macOS: it listed
+  candidates with GNU `find -printf` and read versions with GNU sed's `T`,
+  both refused there in silence, so every run asked for `zig build test`
+  first. It now orders candidates with `ls -t` and reads the first version
+  line with POSIX sed.
 - `bench/overhead.sh` reads a harness's pong answer and token total under
   macOS awk again: an unparenthesized `print t == "" ? ...` was a syntax
   error there, the failure was swallowed, and every row read `no-answer`.
