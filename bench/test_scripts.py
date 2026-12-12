@@ -19,12 +19,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def last_json_line(path: Path) -> dict[str, object]:
+def last_json_line(path: Path, *, encoding: str = "utf-8") -> dict[str, object]:
     # Streamed backwards in blocks: the results files are append-only and grow
     # without bound over a bench campaign, so reading the whole file (and
     # splitting it into a list of every line) to take its last line costs
-    # O(total bytes) per read. Backward blocks find the last line in
-    # O(last-line) whenever the final block already holds two newlines.
+    # O(total bytes) and O(total bytes) memory per read. Backward blocks find
+    # the last line in O(last-line) whenever the final block already holds the
+    # newline before it. This is the only definition: a second whole-file one
+    # below it used to shadow this body for every caller.
     block = 65536
     try:
         with path.open("rb") as handle:
@@ -36,13 +38,15 @@ def last_json_line(path: Path) -> dict[str, object]:
                 end -= take
                 handle.seek(end)
                 buf = handle.read(take) + buf
-                # A trailing newline makes lines[-1] empty and lines[-2] the
-                # last line; once buf holds a newline pair the last line is
-                # complete unless end == 0 (buf is the whole file).
-                if buf.count(b"\n") >= 2 or end == 0:
-                    lines = buf.split(b"\n")
-                    last = lines[-2] if lines[-1] == b"" and len(lines) > 1 else lines[-1]
-                    return json.loads(last.decode("utf-8")) if last.strip() else {}
+                # Trailing CR/LF are line terminators, not content: stripping
+                # them first makes a blank final line read as the row before
+                # it, as rstrip+rsplit on the whole text did. Once what
+                # remains holds a newline (or the whole file is read), the
+                # segment after that newline is the complete last line.
+                stripped = buf.rstrip(b"\r\n")
+                if b"\n" in stripped or end == 0:
+                    last = stripped.rsplit(b"\n", 1)[-1]
+                    return json.loads(last.decode(encoding)) if last.strip() else {}
             return {}
     except FileNotFoundError:
         return {}
@@ -68,16 +72,6 @@ def count_lines(path: Path) -> int:
 def expect(condition: object, detail: object) -> None:
     if not condition:
         raise AssertionError(detail)
-
-
-def last_json_line(path: Path, *, encoding: str = "utf-8") -> dict[str, object]:
-    # The last line only: splitlines() materialised every line of the
-    # results file to read the one it appends last, and these files grow
-    # one row per run. rsplit on the final newline leaves the earlier
-    # rows unmaterialised as lines; the read itself stays whole, as the
-    # checks that compare a whole file below need it whole.
-    text = path.read_text(encoding=encoding)
-    return json.loads(text.rstrip("\r\n").rsplit("\n", 1)[-1])  # type: ignore[return-value]
 
 
 def executable(path: Path, body: str) -> None:
