@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.50.0] - 2026-12-12
+
 ### Fixed
 
 - When an endpoint explicitly requires reasoning, retry without the disable request and retain cache settings, temperature and routing.
@@ -4506,7 +4508,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.49.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.50.0...HEAD
+[0.50.0]: https://github.com/maci0/microagent/compare/v0.49.0...v0.50.0
 [0.49.0]: https://github.com/maci0/microagent/compare/v0.48.0...v0.49.0
 [0.48.0]: https://github.com/maci0/microagent/compare/v0.47.0...v0.48.0
 [0.47.0]: https://github.com/maci0/microagent/compare/v0.46.0...v0.47.0
