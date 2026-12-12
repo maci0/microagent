@@ -1439,13 +1439,24 @@ test "dropping nothing moves nothing, and a caller with no cursor needs no one" 
 /// intercept, and `http://localhost:1234/v1` is how a gateway running on this
 /// machine is named.
 pub fn urlCarriesKey(url: []const u8) bool {
-    const uri = std.Uri.parse(url) catch return false;
+    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
+    const uri, const raw_host = parsedUrlHost(url, &host_buf) orelse return false;
     if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) return true;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
-    const host_comp = uri.host orelse return false;
-    var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-    const host = host_comp.toRaw(&host_buf) catch return false;
-    return isLoopbackHost(host);
+    return isLoopbackHost(raw_host);
+}
+
+/// The parsed url and its raw host bytes, or null when the url does not parse
+/// or carries no host. One spelling of the parse-and-decode sequence the three
+/// url predicates below each spelled out, so a caller judging one url with
+/// several of them — `applyLoadedConfig` asks all three — still parses once
+/// per predicate rather than the sequence drifting between copies; the host
+/// buffer is the caller's, because the raw bytes decode in place.
+fn parsedUrlHost(url: []const u8, host_buf: *[Io.net.HostName.max_len]u8) ?struct { std.Uri, []const u8 } {
+    const uri = std.Uri.parse(url) catch return null;
+    const host_comp = uri.host orelse return null;
+    const host = host_comp.toRaw(host_buf) catch return null;
+    return .{ uri, host };
 }
 
 /// Whether the url's host is written as a bracketed IP literal (`[::1]`,
@@ -1456,10 +1467,9 @@ pub fn urlCarriesKey(url: []const u8) bool {
 /// would have carried. Refusing it where the url is judged turns that into
 /// a config error naming the spelling to use instead.
 pub fn hasIpLiteralHost(url: []const u8) bool {
-    const uri = std.Uri.parse(url) catch return false;
-    const host_comp = uri.host orelse return false;
     var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-    const host = host_comp.toRaw(&host_buf) catch return false;
+    const parsed = parsedUrlHost(url, &host_buf) orelse return false;
+    const host = parsed[1];
     return host.len >= 2 and host[0] == '[' and host[host.len - 1] == ']';
 }
 
@@ -1472,10 +1482,9 @@ pub fn hasIpLiteralHost(url: []const u8) bool {
 /// the request line the client writes from the parsed path.
 pub fn hasUsableHost(url: []const u8) bool {
     if (std.mem.indexOfScalar(u8, url, ' ') != null) return false;
-    const uri = std.Uri.parse(url) catch return false;
-    const host_comp = uri.host orelse return false;
     var host_buf: [Io.net.HostName.max_len]u8 = undefined;
-    const host = host_comp.toRaw(&host_buf) catch return false;
+    const parsed = parsedUrlHost(url, &host_buf) orelse return false;
+    const host = parsed[1];
     return host.len != 0;
 }
 
@@ -2903,29 +2912,49 @@ fn fuzzHttpDate(_: void, smith: *std.testing.Smith) !void {
 /// the backoff schedule, which is where every unreadable header goes.
 pub fn writeHttpDate(seconds: i64, buf: []u8) ![]const u8 {
     if (seconds < first_http_date_seconds or seconds > last_http_date_seconds) return error.OutOfRange;
-    // A floor and not a truncation, so a leap second (23:59:60) lands on the
-    // day it belongs to rather than on the one before it. Both casts are exact
-    // inside the range above, which is what makes them casts rather than a
-    // narrowing nobody checked.
-    const days: u47 = @intCast(@divFloor(seconds, std.time.s_per_day));
-    const into_day: u17 = @intCast(@mod(seconds, std.time.s_per_day));
-    const date: std.time.epoch.EpochDay = .{ .day = days };
-    const year_and_day = date.calculateYearDay();
-    const month_and_day = year_and_day.calculateMonthDay();
-    const clock: std.time.epoch.DaySeconds = .{ .secs = into_day };
+    // `seconds` is in [0, last] here, so truncating division is the floor the
+    // leap-second note below wants, and every narrowing to the fields the
+    // format spells is exact. The civil date is the closed-form inverse of
+    // `daysFromCivil` (Hinnant's civil_from_days) rather than the standard
+    // library's `EpochDay.calculateYearDay`, which reaches the year one year
+    // at a time from 1970: up to ~8,030 iterations for a year-9999 stamp where
+    // this is a fixed handful of divisions, at every call. The fuzz round trip
+    // below still reads the result back through the hand-walked calendar, so a
+    // drift between the two inverses is a test failure rather than silent.
+    const days: i64 = @divTrunc(seconds, std.time.s_per_day);
+    const into_day: i64 = @mod(seconds, std.time.s_per_day);
+    const year, const month, const day = civilFromDays(days);
     return std.mem.print(
         buf,
         "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT",
         .{
             weekdays[@as(usize, @intCast(@mod(days + weekday_epoch_offset, weekdays.len)))],
-            @as(u16, month_and_day.day_index) + 1,
-            calendar_months[month_and_day.month.numeric() - 1],
-            year_and_day.year,
-            clock.getHoursIntoDay(),
-            clock.getMinutesIntoHour(),
-            clock.getSecondsIntoMinute(),
+            day,
+            calendar_months[month - 1],
+            @as(u32, @intCast(year)),
+            @as(u32, @intCast(@divTrunc(into_day, std.time.s_per_hour))),
+            @as(u32, @intCast(@mod(@divTrunc(into_day, std.time.s_per_min), 60))),
+            @as(u32, @intCast(@mod(into_day, 60))),
         },
     );
+}
+
+/// (year, month, day) for `days` since 1970-01-01: the inverse of
+/// `daysFromCivil`, by the March-shifted-era closed form that function
+/// mirrors. Exact for the non-negative counts `writeHttpDate` passes (the
+/// range check there bounds it to year 9999).
+fn civilFromDays(days: i64) struct { i64, u32, u32 } {
+    const z = days + 719_468;
+    const era = @divFloor(z, 146_097);
+    const doe = z - era * 146_097; // [0, 146096]
+    const yoe = @divTrunc(doe - @divTrunc(doe, 1460) + @divTrunc(doe, 36_524) - @divTrunc(doe, 146_096), 365); // [0, 399]
+    var year = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divTrunc(yoe, 4) - @divTrunc(yoe, 100)); // [0, 365]
+    const mp = @divTrunc(5 * doy + 2, 153); // [0, 11], March first
+    const day: u32 = @intCast(doy - @divTrunc(153 * mp + 2, 5) + 1); // [1, 31]
+    const month: u32 = @intCast(if (mp < 10) mp + 3 else mp - 9); // [1, 12]
+    if (month <= 2) year += 1;
+    return .{ year, month, day };
 }
 
 /// The weekday names in the order the epoch's own day falls in.
