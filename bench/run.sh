@@ -478,7 +478,14 @@ else:
 		# output carried none. A failed extraction is said on stderr so
 		# the row's null is read as this tool's failure, deciding nothing
 		# about tokens, rather than as the harness's answer.
-		if ! tokens=$(awk '{ v = ""; s = $0; u = ($0 ~ /^\{"type":"usage"/); while (match(s, /"total_tokens":[0-9]+/)) { v = substr(s, RSTART + 15, RLENGTH - 15); s = substr(s, RSTART + RLENGTH) } if (v != "") { if (u) uv = v; av = v } } END { print (uv != "" ? uv : av) }' "$work/.out" 2>/dev/null); then
+		# One split and one backward scan: the last match on a line is the
+		# only one that can decide, so walking forward with a copied tail
+		# per match -- quadratic on a long output line -- stopped at the
+		# first piece from the end that still spells digits; pieces past
+		# the last usable match read empty and fall through, as the
+		# forward walk's last assigned value did, and a line with no
+		# `"total_tokens":` at all splits to one piece and scans none.
+		if ! tokens=$(awk '{ n = split($0, p, /"total_tokens":/); v = ""; for (i = n; i > 1; i--) { if (match(p[i], /^[0-9]+/)) { v = substr(p[i], RSTART, RLENGTH); break } } if (v != "") { if (($0 ~ /^\{"type":"usage"/)) uv = v; av = v } } END { print (uv != "" ? uv : av) }' "$work/.out" 2>/dev/null); then
 			printf '%s: the token count for %s could not be extracted (awk failed), so the row records no tokens and decides nothing about them\n' "$0" "$agent/$task" >&2
 			tokens=
 		fi
