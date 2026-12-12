@@ -11,20 +11,11 @@ const net = @import("net.zig");
 const version = @import("build_options").version;
 
 /// CPUs this process may run on, for the overlap gates in the threaded
-/// tests below: the host count capped by the process affinity mask where
-/// the platform exposes one (`taskset`, a cgroup cpuset). `getCpuCount`
-/// alone is the host's online count on the BSDs and macOS, so a process
-/// pinned to one CPU there read as multi-core and the gates demanded an
-/// overlap no single allowed CPU can give -- a failure, not the skip the
-/// one-CPU case is owed. Linux (and emscripten) already count the mask,
-/// and a platform with no readable mask falls back to the host count.
+/// tests below. On Linux `getCpuCount` counts the affinity mask
+/// (`taskset`, a cgroup cpuset); elsewhere the standard library reads no
+/// mask, so a pinned process there counts the host's online CPUs.
 fn runnableCpus() usize {
-    const host = std.Thread.getCpuCount() catch return 1;
-    if (builtin.os.tag == .linux) return host;
-    const set = std.posix.sched_getaffinity(0) catch return host;
-    const allowed = std.posix.CPU_COUNT(set);
-    if (allowed == 0) return host;
-    return @min(allowed, host);
+    return std.Thread.getCpuCount() catch 1;
 }
 
 /// This build's optimization mode, spelled as `zig build -Doptimize=` takes

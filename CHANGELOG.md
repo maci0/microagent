@@ -85,6 +85,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- The unit tests build on macOS again: the CPU count for the threaded overlap
+  tests called `sched_getaffinity`, which the standard library offers only on
+  Linux, on every platform but Linux. Linux counts the affinity mask as before;
+  elsewhere the count is the host's.
 - A repository instructions file that is a named pipe no longer hangs
   startup: it is opened non-blocking, as skill files are, and refused as
   `NotFile`. The open had become a plain blocking one, which waited forever
