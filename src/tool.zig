@@ -3054,6 +3054,71 @@ const read_chunk = 64 * 1024;
 /// of the file to find out there was nothing more. This reads up to the last
 /// line asked for and stops. A file whose last line has no newline is still a
 /// line, and gets the newline the split-based reader gave it.
+/// Single-pass 32-byte SIMD scan counting up to `max_lines` newlines starting
+/// at `start`, returning the byte offset right after the last counted newline
+/// and whether any `'\r'` appeared in the scanned range.
+fn countNewlinesSimd(data: []const u8, start: usize, max_lines: usize, has_cr_out: *bool) struct { end: usize, lines: usize } {
+    if (max_lines == 0) {
+        has_cr_out.* = false;
+        return .{ .end = start, .lines = 0 };
+    }
+    var i = start;
+    var lines: usize = 0;
+    var cr_acc: u32 = 0;
+    const Vec = @Vector(32, u8);
+    const nl_vec: Vec = @splat('\n');
+    const cr_vec: Vec = @splat('\r');
+    while (i + 32 <= data.len) : (i += 32) {
+        const chunk: Vec = data[i..][0..32].*;
+        const nl_mask: u32 = @bitCast(chunk == nl_vec);
+        const cr_mask: u32 = @bitCast(chunk == cr_vec);
+        const cnt: usize = @popCount(nl_mask);
+        if (lines + cnt >= max_lines) {
+            var m = nl_mask;
+            var rem = max_lines - lines;
+            var bit: usize = 0;
+            while (rem > 0) : (rem -= 1) {
+                bit = @ctz(m);
+                m &= m - 1;
+            }
+            const end_pos = i + bit + 1;
+            const keep_mask: u32 = if (bit == 31) ~@as(u32, 0) else (@as(u32, 1) << @intCast(bit + 1)) - 1;
+            cr_acc |= cr_mask & keep_mask;
+            has_cr_out.* = cr_acc != 0;
+            return .{ .end = end_pos, .lines = max_lines };
+        }
+        lines += cnt;
+        cr_acc |= cr_mask;
+    }
+    var last_nl_end: usize = start;
+    if (lines > 0) {
+        var tail = i;
+        while (tail < data.len and lines < max_lines) : (tail += 1) {
+            const c = data[tail];
+            if (c == '\r') cr_acc |= 1;
+            if (c == '\n') {
+                lines += 1;
+                last_nl_end = tail + 1;
+            }
+        }
+        if (last_nl_end == start) {
+            last_nl_end = (std.mem.lastIndexOfScalar(u8, data[start..i], '\n') orelse unreachable) + start + 1;
+        }
+        has_cr_out.* = cr_acc != 0;
+        return .{ .end = last_nl_end, .lines = lines };
+    }
+    while (i < data.len and lines < max_lines) : (i += 1) {
+        const c = data[i];
+        if (c == '\r') cr_acc |= 1;
+        if (c == '\n') {
+            lines += 1;
+            last_nl_end = i + 1;
+        }
+    }
+    has_cr_out.* = cr_acc != 0;
+    return .{ .end = last_nl_end, .lines = lines };
+}
+
 fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, limit: usize, env: ?*const std.process.Environ.Map) ![]const u8 {
     var file = std.Io.Dir.cwd().openFile(io, path, .{ .allow_directory = true }) catch |err|
         return readFailed(arena, env, path, err);
@@ -3076,16 +3141,22 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
         consumed += n;
         const data = chunk[0..n];
         var start: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, data, start, '\n')) |pos| {
+
+        // Skip lines before `offset` in one SIMD pass without touching `buf`.
+        if (line + 1 < offset) {
+            const need = offset - 1 - line;
+            var dummy_cr = false;
+            const skipped = countNewlinesSimd(data, start, need, &dummy_cr);
+            line += skipped.lines;
+            start = if (skipped.lines == need) skipped.end else data.len;
+        }
+
+        // Collapse a CRLF split across a chunk boundary before bulk-scanning.
+        if (start < data.len and in_line_bytes > 0 and data[start] == '\n') {
             line += 1;
             if (line >= offset) {
                 if (taken >= limit) return buf.items;
-                if (pos > start) {
-                    const end = if (data[pos - 1] == '\r') pos - 1 else pos;
-                    try buf.ensureUnusedCapacity(arena, (end - start) + 1);
-                    buf.appendSliceAssumeCapacity(data[start..end]);
-                    buf.appendAssumeCapacity('\n');
-                } else if (in_line_bytes > 0 and buf.items[buf.items.len - 1] == '\r') {
+                if (buf.items[buf.items.len - 1] == '\r') {
                     buf.items[buf.items.len - 1] = '\n';
                 } else {
                     try buf.append(arena, '\n');
@@ -3094,8 +3165,40 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
                 taken += 1;
                 if (taken >= limit) return buf.items;
             }
-            start = pos + 1;
+            start += 1;
         }
+
+        // Single-pass SIMD scan for complete lines within [offset, offset + limit),
+        // bulk-copying the entire span in one appendSlice when no '\r' was seen.
+        if (start < data.len and line + 1 >= offset) {
+            if (taken >= limit) {
+                if (std.mem.indexOfScalarPos(u8, data, start, '\n') != null) return buf.items;
+            } else {
+                var has_cr = false;
+                const found = countNewlinesSimd(data, start, limit - taken, &has_cr);
+                if (found.lines > 0) {
+                    const span = data[start..found.end];
+                    if (!has_cr) {
+                        try buf.appendSlice(arena, span);
+                    } else {
+                        try buf.ensureUnusedCapacity(arena, span.len);
+                        var p: usize = 0;
+                        while (std.mem.indexOfScalarPos(u8, span, p, '\n')) |pos| {
+                            const end = if (pos > p and span[pos - 1] == '\r') pos - 1 else pos;
+                            buf.appendSliceAssumeCapacity(span[p..end]);
+                            buf.appendAssumeCapacity('\n');
+                            p = pos + 1;
+                        }
+                    }
+                    in_line_bytes = 0;
+                    line += found.lines;
+                    taken += found.lines;
+                    start = found.end;
+                    if (taken >= limit) return buf.items;
+                }
+            }
+        }
+
         if (start < data.len and line + 1 >= offset and taken < limit) {
             const tail_len = data.len - start;
             if (!pre_reserved and in_line_bytes + tail_len >= read_chunk) {
@@ -3236,17 +3339,14 @@ fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable
 
     const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch |err|
         return readFailed(arena, env, path, err);
-    if (alreadyApplied(arena, raw, old, new, all)) |done| {
-        return arena.print("already applied {d} occurrence(s) in {s}", .{ done, shownPath(arena, env, path) });
-    }
-    // The bytes this edit was computed from, kept beside the result: the
-    // write below renames over the name, so a writer that landed between
-    // the read above and that rename would be overwritten by text that
-    // never saw its change. `applyEdit` rewrites its buffer in place, so
-    // the snapshot is a copy, and the copy is what the reread compares.
-    const snapshot = FileDigest.of(raw);
-    const edited = try applyEdit(arena, env, path, raw, old, new, all);
+    // Run `applyEdit` first and only check `alreadyApplied` when `old_string`
+    // is not found, avoiding a full-file pre-scan on every normal edit. The
+    // snapshot digest is taken lazily right before the rewrite mutates `raw`,
+    // so refused or already-applied edits skip hashing the file too.
+    var snapshot: FileDigest = undefined;
+    const edited = try applyEditImpl(arena, env, path, raw, old, new, all, true, &snapshot);
     const done = switch (edited) {
+        .already_applied => |count| return arena.print("already applied {d} occurrence(s) in {s}", .{ count, shownPath(arena, env, path) }),
         .refused => |message| return message,
         .text => |text| text,
     };
@@ -3261,6 +3361,12 @@ fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable
 /// `multi_edit` both ask it, so a replacement is judged by one set of rules however it arrives.
 const Edited = union(enum) {
     text: struct { bytes: []u8, count: usize },
+    refused: []const u8,
+};
+
+const EditedWithResume = union(enum) {
+    text: struct { bytes: []u8, count: usize },
+    already_applied: usize,
     refused: []const u8,
 };
 
@@ -3284,6 +3390,20 @@ fn toCrlf(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const
 /// short enough to fit behind the read cursor, so a caller holding it keeps holding it. The
 /// refusals are the ones an edit that could be issued twice has to make: see the comments below.
 fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, raw: []u8, old_in: []const u8, new_in: []const u8, all: bool) error{OutOfMemory}!Edited {
+    return applyEditImpl(arena, env, path, raw, old_in, new_in, all, false, null);
+}
+
+fn applyEditImpl(
+    arena: std.mem.Allocator,
+    env: ?*const std.process.Environ.Map,
+    path: []const u8,
+    raw: []u8,
+    old_in: []const u8,
+    new_in: []const u8,
+    all: bool,
+    comptime check_resumed: bool,
+    snapshot_out: ?*FileDigest,
+) error{OutOfMemory}!(if (check_resumed) EditedWithResume else Edited) {
     var old = old_in;
     var new = new_in;
     if (old.len == 0) return .{ .refused = "error: old_string is empty" };
@@ -3302,7 +3422,7 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
     // return, or no newline for the conversion to change), and only a call
     // they pass pays the scan of the whole file. With no newline in either
     // text the conversion is the identity, so skipping it changes nothing.
-    if (std.mem.indexOf(u8, old, "\r") == null and std.mem.indexOf(u8, new, "\r") == null and
+    if (std.mem.indexOfScalar(u8, old, '\r') == null and std.mem.indexOfScalar(u8, new, '\r') == null and
         (std.mem.indexOfScalar(u8, old, '\n') != null or std.mem.indexOfScalar(u8, new, '\n') != null) and
         std.mem.indexOf(u8, raw, "\r\n") != null)
     {
@@ -3334,26 +3454,67 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
         return .{ .refused = "error: new_string contains old_string, so a second run of this edit would match inside the first one's output and apply again; include more context in old_string" };
     }
 
-    // How many occurrences the rewrite will take, and where the first two
-    // are only needed to refuse the ambiguous one: counting every occurrence
-    // walked the whole file here and then again at every splice below, so
-    // the common single replacement paid two full scans to learn what the
-    // rewrite itself counts as it goes. `all` still needs the exact count
-    // up front, because the growing branch sizes its one allocation from
-    // it; the single-replacement shape stops after the second match, which
-    // is all the refusal below reads, and the exact total is the rewrite's.
+    // How many occurrences the rewrite will take, and where the first match
+    // sits. Recording `first_at` lets the common single-replacement edit
+    // splice in O(1) searches without re-scanning the file or allocating a
+    // `splices` list. When `found == 0` and `check_resumed` is enabled, we
+    // check `alreadyAppliedNormalized` on the already-normalized `new` here
+    // instead of pre-scanning the file on every edit.
+    var first_at: usize = 0;
     const replacements: usize = blk: {
         var scan: usize = 0;
         var found: usize = 0;
         while (std.mem.indexOfPos(u8, raw, scan, old)) |at| {
+            if (found == 0) first_at = at;
             found += 1;
             if (!all and found > 1) break;
             scan = at + old.len;
         }
-        if (found == 0) return .{ .refused = try arena.print("error: old_string not found in {s}", .{shownPath(arena, env, path)}) };
+        if (found == 0) {
+            if (check_resumed) {
+                if (alreadyAppliedNormalized(raw, new, all)) |done| {
+                    return .{ .already_applied = done };
+                }
+            }
+            return .{ .refused = try arena.print("error: old_string not found in {s}", .{shownPath(arena, env, path)}) };
+        }
         if (found > 1 and !all) return .{ .refused = try arena.print("error: old_string occurs {d} times in {s}; add context or set replace_all", .{ found, shownPath(arena, env, path) }) };
         break :blk found;
     };
+
+    // O(1) single-replacement splice fast path: we already have the exact
+    // offset `first_at`, so skip re-scanning `raw` and skip allocating `splices`.
+    if (replacements == 1) {
+        var out_bytes: []u8 = undefined;
+        if (new.len <= old.len) {
+            if (snapshot_out) |s| s.* = FileDigest.of(raw);
+            @memcpy(raw[first_at..][0..new.len], new);
+            const tail_start = first_at + old.len;
+            const tail_len = raw.len - tail_start;
+            if (tail_len != 0 and new.len != old.len) {
+                @memmove(raw[first_at + new.len ..][0..tail_len], raw[tail_start..]);
+            }
+            out_bytes = raw[0 .. raw.len - (old.len - new.len)];
+        } else {
+            const growth = new.len - old.len;
+            const grown = std.math.add(usize, raw.len, growth) catch
+                return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would need a file larger than this build can address", .{ replacements, shownPath(arena, env, path) }) };
+            if (grown > max_edited_bytes)
+                return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would grow the file to {d} bytes, over the {d}-byte limit; make the replacement shorter, or replace fewer occurrences", .{ replacements, shownPath(arena, env, path), grown, max_edited_bytes }) };
+            if (snapshot_out) |s| s.* = FileDigest.of(raw);
+            out_bytes = try arena.alloc(u8, grown);
+            @memcpy(out_bytes[0..first_at], raw[0..first_at]);
+            @memcpy(out_bytes[first_at..][0..new.len], new);
+            @memcpy(out_bytes[first_at + new.len ..], raw[first_at + old.len ..]);
+        }
+        const open = first_at -| (old.len - 1);
+        const close = @min(out_bytes.len, first_at + new.len + (old.len - 1));
+        if (std.mem.indexOf(u8, out_bytes[open..close], old) != null) {
+            return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, env, path)}) };
+        }
+        return .{ .text = .{ .bytes = out_bytes, .count = 1 } };
+    }
+
     var buf: std.ArrayList(u8) = .empty;
     // The splices the rewrite makes, in output coordinates, so the
     // matchable check below reads them without re-walking `raw` -- which
@@ -3361,24 +3522,17 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
     var splices: std.ArrayList(usize) = .empty;
     try splices.ensureTotalCapacity(arena, replacements);
     if (new.len <= old.len) {
+        if (snapshot_out) |s| s.* = FileDigest.of(raw);
         // Every replacement is at least as long as the text it replaces is
         // short of it, so the rewrite never runs ahead of what it reads and
-        // `raw` itself holds the result. That is the common edit (a dedent, a
-        // rename, a shorter replacement) and it costs no allocation at all:
-        // a second buffer per edit is retained for the rest of the turn by the
-        // arena, so a batch of `max_multi_edits` over files of up to
-        // `max_edit_bytes` held one whole copy of every intermediate file,
-        // hundreds of megabytes for the largest files the tool accepts.
-        //
-        // `@memmove` is what makes writing into the read buffer legal: the
-        // destination always starts at or before the source, and the two ranges
-        // only overlap in the span being replaced. It also lowers to the
-        // word-at-a-time memmove in release builds, where the element loop
-        // stays byte-at-a-time.
-        var written: usize = 0;
-        var rest = raw;
+        // `raw` itself holds the result. The prefix before `first_at` is
+        // already in place, so start writing at `first_at`.
+        splices.appendAssumeCapacity(first_at);
+        @memcpy(raw[first_at..][0..new.len], new);
+        var written: usize = first_at + new.len;
+        var rest = raw[first_at + old.len ..];
         while (std.mem.indexOf(u8, rest, old)) |at| {
-            if (at != 0) @memmove(raw[written..][0..at], rest[0..at]);
+            if (at != 0 and raw[written..].ptr != rest.ptr) @memmove(raw[written..][0..at], rest[0..at]);
             written += at;
             splices.appendAssumeCapacity(written);
             @memmove(raw[written..][0..new.len], new);
@@ -3405,15 +3559,19 @@ fn applyEdit(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, pat
             return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would need a file larger than this build can address", .{ replacements, shownPath(arena, env, path) }) };
         if (grown > max_edited_bytes)
             return .{ .refused = try arena.print("error: replacing {d} occurrence(s) in {s} would grow the file to {d} bytes, over the {d}-byte limit; make the replacement shorter, or replace fewer occurrences", .{ replacements, shownPath(arena, env, path), grown, max_edited_bytes }) };
+        if (snapshot_out) |s| s.* = FileDigest.of(raw);
         try buf.ensureTotalCapacity(arena, grown);
-        var rest = raw;
+        buf.appendSliceAssumeCapacity(raw[0..first_at]);
+        splices.appendAssumeCapacity(buf.items.len);
+        buf.appendSliceAssumeCapacity(new);
+        var rest = raw[first_at + old.len ..];
         while (std.mem.indexOf(u8, rest, old)) |at| {
-            try buf.appendSlice(arena, rest[0..at]);
+            buf.appendSliceAssumeCapacity(rest[0..at]);
             splices.appendAssumeCapacity(buf.items.len);
-            try buf.appendSlice(arena, new);
+            buf.appendSliceAssumeCapacity(new);
             rest = rest[at + old.len ..];
         }
-        try buf.appendSlice(arena, rest);
+        buf.appendSliceAssumeCapacity(rest);
     }
     // A match the check above cannot see: it proves `new` cannot re-create
     // `old` inside itself, and not that `old` is gone from the file. The
@@ -3535,7 +3693,7 @@ fn alreadyApplied(arena: std.mem.Allocator, raw: []const u8, old_in: []const u8,
     var new = new_in;
     // As in `applyEdit`: the short texts first, and no conversion at all
     // when neither holds a newline for it to change.
-    if (std.mem.indexOf(u8, old_in, "\r") == null and std.mem.indexOf(u8, new_in, "\r") == null and
+    if (std.mem.indexOfScalar(u8, old_in, '\r') == null and std.mem.indexOfScalar(u8, new_in, '\r') == null and
         (std.mem.indexOfScalar(u8, old_in, '\n') != null or std.mem.indexOfScalar(u8, new_in, '\n') != null) and
         std.mem.indexOf(u8, raw, "\r\n") != null)
     {
@@ -3543,20 +3701,12 @@ fn alreadyApplied(arena: std.mem.Allocator, raw: []const u8, old_in: []const u8,
         new = toCrlf(arena, new_in) catch return null;
     }
     if (std.mem.indexOf(u8, raw, old) != null) return null;
-    // `count` walks the whole file counting every occurrence, but the only
-    // values the caller distinguishes past this point are 0, 1 and >1
-    // (`all` returns 1 for any count > 0 above). Stop at the second match:
-    // the result is identical and a file holding many copies of `new` is
-    // not walked to its end for a number nobody reads.
-    var count: usize = 0;
-    var scan: usize = 0;
-    while (std.mem.indexOfPos(u8, raw, scan, new)) |at| {
-        count += 1;
-        if (count > 1 and !all) break;
-        if (all) break;
-        scan = at + new.len;
-    }
-    if (count == 0) return null;
+    return alreadyAppliedNormalized(raw, new, all);
+}
+
+fn alreadyAppliedNormalized(raw: []const u8, new: []const u8, all: bool) ?usize {
+    if (new.len == 0) return null;
+    const first = std.mem.indexOf(u8, raw, new) orelse return null;
     // `replace_all` is the one shape where a count is not a match: the first
     // run replaced every occurrence, and how many there were is not
     // recoverable from the result, so the edits are counted as one resumed
@@ -3565,8 +3715,8 @@ fn alreadyApplied(arena: std.mem.Allocator, raw: []const u8, old_in: []const u8,
     // More than one `new_string` is not this edit: the file holds text the
     // model put there by another route, and guessing which of them is the one
     // the first run wrote is how a resumed batch applies an edit twice.
-    if (count > 1) return null;
-    return count;
+    if (std.mem.indexOfPos(u8, raw, first + new.len, new) != null) return null;
+    return 1;
 }
 
 /// The refusal for edit `n` of `total`, in the words `edit` uses for the same fault, with the fact
@@ -3657,11 +3807,11 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
         // on to the files that never landed. The file itself is not rewritten
         // when nothing else in the batch touched it, below.
         file.edits += 1;
-        if (alreadyApplied(arena, file.text, old, new, all)) |done| {
-            file.resumed += done;
-            continue;
-        }
-        switch (try applyEdit(arena, env, path, file.text, old, new, all)) {
+        switch (try applyEditImpl(arena, env, path, file.text, old, new, all, true, null)) {
+            .already_applied => |done| {
+                file.resumed += done;
+                continue;
+            },
             .refused => |message| return refusedAt(arena, n, list.len, message),
             .text => |done| {
                 file.text = done.bytes;
@@ -4123,10 +4273,28 @@ fn runCapped(
     const child = &spawned.child;
 
     const files = [2]Io.File{ child.stdout.?, child.stderr.? };
-    var chunks: [2][capture_chunk]u8 = undefined;
-    var vecs: [2][1][]u8 = .{ .{&chunks[0]}, .{&chunks[1]} };
+    // Read directly into `out[i]` up to `limit` to eliminate the 128 KiB stack
+    // buffer and redundant copy; once a stream hits `limit`, drain the rest
+    // into a small 4 KiB per-stream discard buffer.
+    const discard_chunk = 4 * 1024;
+    var discard: [2][discard_chunk]u8 = undefined;
     var out: [2]std.ArrayList(u8) = .{ .empty, .empty };
     var dropped: [2]bool = .{ false, false };
+    var vecs: [2][1][]u8 = undefined;
+    const armRead = struct {
+        fn slice(arena_alloc: std.mem.Allocator, list: *std.ArrayList(u8), cap_limit: usize, scratch: *[discard_chunk]u8, is_stderr: bool) ![]u8 {
+            const rem = cap_limit -| list.items.len;
+            if (rem == 0) return scratch;
+            var avail = list.unusedCapacitySlice();
+            if (avail.len == 0) {
+                const init_cap: usize = if (is_stderr) 1024 else 4096;
+                const target = @min(cap_limit, @max(list.capacity *| 2, init_cap));
+                try list.ensureTotalCapacityPrecise(arena_alloc, target);
+                avail = list.unusedCapacitySlice();
+            }
+            return avail[0..@min(avail.len, rem)];
+        }
+    }.slice;
     // The arena owns the bytes, so handing them to the caller on the way out of
     // a failure is a copy of two slice headers rather than a move, and the
     // caller's arena is the one that outlives this call either way.
@@ -4137,10 +4305,13 @@ fn runCapped(
     var storage: [2]Io.Operation.Storage = undefined;
     var batch: Io.Batch = .init(&storage);
     defer batch.cancel(io);
-    for (0..2) |i| batch.addAt(@intCast(i), .{ .file_read_streaming = .{
-        .file = files[i],
-        .data = &vecs[i],
-    } });
+    for (0..2) |i| {
+        vecs[i] = .{try armRead(arena, &out[i], limit, &discard[i], i == 1)};
+        batch.addAt(@intCast(i), .{ .file_read_streaming = .{
+            .file = files[i],
+            .data = &vecs[i],
+        } });
+    }
 
     // One deadline for the whole drain, taken once rather than handed to every
     // wait: a per-wait duration is re-armed by every read that arrives, so a
@@ -4161,13 +4332,15 @@ fn runCapped(
                 continue;
             };
             if (n > 0) {
-                const taken = @min(n, limit -| out[i].items.len);
-                if (taken < n) dropped[i] = true;
-                if (taken > 0) try out[i].appendSlice(arena, chunks[i][0..taken]);
+                if (out[i].items.len < limit) {
+                    out[i].items.len += n;
+                } else {
+                    dropped[i] = true;
+                }
             }
             // A read may legitimately return zero bytes without ending the
             // stream, so re-arm either way.
-            vecs[i] = .{&chunks[i]};
+            vecs[i] = .{try armRead(arena, &out[i], limit, &discard[i], i == 1)};
             batch.addAt(i, .{ .file_read_streaming = .{
                 .file = files[i],
                 .data = &vecs[i],
@@ -4222,6 +4395,49 @@ fn waitBounded(
     // a wait of zero length against a signalling task would only report it a
     // poll interval later.
     if (opening.raw.nanoseconds <= 0) return error.Timeout;
+
+    // Fast path on POSIX: when both pipes reached EOF because the child
+    // already exited (the common case), reap it directly via non-blocking
+    // waitpid(WNOHANG) without spawning two Io.Group worker tasks.
+    if (builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+        if (child.id) |pid| {
+            var status: if (builtin.link_libc) c_int else i32 = undefined;
+            while (true) {
+                const rc = std.posix.system.waitpid(pid, &status, std.posix.W.NOHANG);
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc != 0) {
+                            if (child.stdin) |*f| {
+                                f.close(io);
+                                child.stdin = null;
+                            }
+                            if (child.stdout) |*f| {
+                                f.close(io);
+                                child.stdout = null;
+                            }
+                            if (child.stderr) |*f| {
+                                f.close(io);
+                                child.stderr = null;
+                            }
+                            child.id = null;
+                            const ustatus: u32 = @bitCast(status);
+                            return if (std.posix.W.IFEXITED(ustatus))
+                                .{ .exited = std.posix.W.EXITSTATUS(ustatus) }
+                            else if (std.posix.W.IFSIGNALED(ustatus))
+                                .{ .signal = std.posix.W.TERMSIG(ustatus) }
+                            else if (std.posix.W.IFSTOPPED(ustatus))
+                                .{ .stopped = std.posix.W.STOPSIG(ustatus) }
+                            else
+                                .{ .unknown = ustatus };
+                        }
+                        break;
+                    },
+                    .INTR => continue,
+                    else => break,
+                }
+            }
+        }
+    }
 
     const Waiting = struct {
         child: *std.process.Child,

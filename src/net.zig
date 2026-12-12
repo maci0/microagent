@@ -426,7 +426,8 @@ pub fn writeOutBestEffort(io: Io, bytes: []const u8) bool {
 /// A line on stderr, which is where gauntlet shows harness notes; stdout stays
 /// the model's own words and the usage line.
 pub fn note(io: Io, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) void {
-    const msg = arena.print(fmt, args) catch return;
+    var stack_buf: [512]u8 = undefined;
+    const msg = std.fmt.bufPrint(&stack_buf, fmt, args) catch (arena.print(fmt, args) catch return);
     writeErr(io, msg);
 }
 
@@ -1474,7 +1475,10 @@ pub fn urlCarriesKey(url: []const u8) bool {
 fn parsedUrlHost(url: []const u8, host_buf: *[Io.net.HostName.max_len]u8) ?struct { std.Uri, []const u8 } {
     const uri = std.Uri.parse(url) catch return null;
     const host_comp = uri.host orelse return null;
-    const host = host_comp.toRaw(host_buf) catch return null;
+    const host = switch (host_comp) {
+        .raw => |r| if (r.len <= host_buf.len) r else return null,
+        .percent_encoded => host_comp.toRaw(host_buf) catch return null,
+    };
     return .{ uri, host };
 }
 
@@ -1530,8 +1534,7 @@ pub fn asciiLabelSuffix(host: []const u8, name: []const u8) bool {
     // The suffix already passed `eqlIgnoreCase` against `name`, whose bytes
     // are ASCII here (`localhost`), so it carries no byte above 0x7f to find:
     // only the labels in front of it can hold one.
-    for (host[0 .. host.len - name.len - 1]) |c| if (c > 0x7f) return false;
-    return true;
+    return allAscii(host[0 .. host.len - name.len - 1]);
 }
 
 const max_ipv4_octet: u16 = 255;
@@ -1594,6 +1597,11 @@ pub fn withDeadline(
     comptime operation: anytype,
     args: anytype,
 ) !payloadOf(@typeInfo(@TypeOf(operation)).@"fn".return_type.?) {
+    if (timeout == .none) return @call(.auto, operation, args);
+    const deadline = timeout.toDeadline(io);
+    if (deadline.toDurationFromNow(io)) |left| {
+        if (left.raw.nanoseconds <= 0) return error.Timeout;
+    }
     // Wait on the caller's thread instead of starting a timer task for every read.
     const Worker = struct {
         fn run(task_io: Io, done: *Io.Event, params: std.meta.ArgsTuple(@TypeOf(operation))) @typeInfo(@TypeOf(operation)).@"fn".return_type.? {
@@ -1602,7 +1610,6 @@ pub fn withDeadline(
         }
     };
     var done: Io.Event = .unset;
-    const deadline = timeout.toDeadline(io);
     var task = try io.concurrent(Worker.run, .{ io, &done, args });
     done.waitTimeout(io, deadline) catch |err| {
         _ = task.cancel(io) catch {};

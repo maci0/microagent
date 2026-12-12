@@ -837,7 +837,8 @@ fn runMain(init: std.process.Init) !u8 {
     // against.
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
     const system_text = try systemText(arena, init.environ_map, cwd, loaded.system_prompt_extra, agents_block, skill_block, opts.disabled_tools, offersTools(opts));
-    opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, system_text);
+    if (sendsOpenAiCache(opts))
+        opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, system_text);
     var input_reader: ?std.Io.File.Reader = null;
     const prefix = try bodyPrefix(arena, opts);
     const ep = try endpoint(io, arena, &opts);
@@ -1355,7 +1356,20 @@ const final_push =
     "Your budget is exhausted. Apply the single most important fix now, using what you already " ++
     "know, with one edit or one write. Do not search again. Then stop.";
 
-const help_text =
+/// Places large cold read-only blobs (help text, config template, subcommand
+/// usage) into `.rodata.cold` on ELF targets so they do not inflate the merged
+/// `.rodata.str1.1` string pool faulted in on normal runs.
+fn coldBytes(comptime text: []const u8) []const u8 {
+    if (builtin.object_format == .elf) {
+        const S = struct {
+            const data: [text.len]u8 linksection(".rodata.cold") = text[0..text.len].*;
+        };
+        return &S.data;
+    }
+    return text;
+}
+
+const help_text = coldBytes(
     \\microagent - tiny OpenAI-compatible coding agent
     \\
     \\usage: microagent [options] "<prompt>"
@@ -1582,7 +1596,7 @@ const help_text =
     \\is trimmed like the rest, and an empty one is no home rather than a path
     \\off the root.
     \\
-;
+);
 
 /// The hint every error envelope carries unless the call site has a more
 /// useful one for the value it names.
@@ -3919,7 +3933,7 @@ fn configReadWorthReporting(named: bool, err: anyerror) bool {
 /// The template the release ships, embedded at build time. A first run writes
 /// it to the default path and applies the same bytes, so the run that installs
 /// it and every run after it are configured alike.
-const config_template = build_options.config_template;
+const config_template = coldBytes(build_options.config_template);
 
 /// Writes the config template to the default path, for the first run that found
 /// nothing there. Nothing is fatal: a config file is optional, so a home this
@@ -4247,6 +4261,15 @@ fn spendAlarmThreshold(limit: u64) u64 {
 /// below one scaled unit, and the widened integer product then floors
 /// exactly. A ratio past the range is clamped; `NaN` clamps to 0 through
 /// `@max`.
+/// Releases excess `msgs` buffer capacity after compaction when a large spike
+/// pushed capacity well past the limit and compaction brought length back down.
+fn shrinkAfterCompaction(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), limit: usize) void {
+    if (msgs.capacity > limit *| 4 and msgs.items.len <= limit) {
+        @branchHint(.cold);
+        msgs.shrinkAndFree(gpa, msgs.items.len);
+    }
+}
+
 fn compactionTrigger(window: u32, ratio: f64) u32 {
     const scaled_scale: u64 = 1_000_000_000_000_000;
     const clamped = @min(@max(ratio, 0), 1);
@@ -4405,6 +4428,7 @@ fn run(
             net.note(io, arena, "microagent: last turn (--max-turns {d})\n", .{opts.max_turns});
         if (opts.context_window == null) {
             context.tools.compact(io, msgs, turn_arena, &compaction_floor, conversation_mod.conversation_soft_limit, conversation_mod.conversation_soft_limit / 4);
+            shrinkAfterCompaction(gpa, msgs, conversation_mod.conversation_soft_limit);
         }
         // `.wants_tools` keeps the loop going, and `.cut_off` is the budget
         // ending the run mid-turn, so neither is a finished run.
@@ -4875,6 +4899,7 @@ fn runTurn(
             const limit = before -| (excess *| @as(usize, @intCast(bytes_per_token)));
             var floor: usize = 0;
             context.tools.compact(io, msgs, arena, &floor, limit, limit - limit / 8);
+            shrinkAfterCompaction(gpa, msgs, limit);
             if (msgs.items.len != before) context.prompt_tokens = 0;
         }
         const prompt_estimate = context.estimate(framing_bytes, msgs.items.len);
@@ -4898,8 +4923,10 @@ fn runTurn(
                 const before = msgs.items.len;
                 const limit = before -| 1;
                 var floor: usize = 0;
-                if (context.tools.has_tools)
+                if (context.tools.has_tools) {
                     context.tools.compact(io, msgs, arena, &floor, limit, limit - limit / 8);
+                    shrinkAfterCompaction(gpa, msgs, limit);
+                }
                 if (msgs.items.len != before or request_opts.max_tokens > 1) {
                     if (msgs.items.len != before) context.prompt_tokens = 0 else request_opts.max_tokens = @max(request_opts.max_tokens / 2, 1);
                     retried_context = true;
@@ -5148,9 +5175,10 @@ fn writeU64Decimal(w: *std.Io.Writer, value: u64) !void {
 }
 
 fn writeBodyPrefix(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options) !void {
-    // One `namesCacheControlModel` walk serves the tools marker and the
-    // top-level one below; opts.model does not change inside this call.
-    const ttl = cacheTtl(opts);
+    return writeBodyPrefixWithTtl(arena, w, opts, cacheTtl(opts));
+}
+
+fn writeBodyPrefixWithTtl(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options, ttl: ?config_mod.CacheTtl) !void {
     try w.writeAll("{\"model\":");
     try chat_mod.writeJsonString(w, opts.model);
     // Common fast path: default built-in tools, no MCP/skills, no cache breakpoint on tools.
@@ -5355,7 +5383,16 @@ fn derivePromptCacheKey(arena: std.mem.Allocator, model: []const u8, system_text
     hasher.update(model);
     hasher.update("\x00");
     hasher.update(system_text);
-    return arena.print("microagent-{x:0>16}", .{hasher.final()});
+    const digest = hasher.final();
+    const prefix = "microagent-";
+    const out = try arena.alloc(u8, prefix.len + 16);
+    @memcpy(out[0..prefix.len], prefix);
+    const hex = "0123456789abcdef";
+    for (0..16) |i| {
+        const shift: u6 = @intCast((15 - i) * 4);
+        out[prefix.len + i] = hex[@as(usize, @intCast((digest >> shift) & 0xf))];
+    }
+    return out;
 }
 
 /// The two bytes that close the conversation array and the request object.
@@ -5386,8 +5423,11 @@ fn cacheTtl(opts: Options) ?config_mod.CacheTtl {
 fn namesCacheControlModel(model: []const u8) bool {
     var segments = std.mem.tokenizeAny(u8, model, "/.:");
     while (segments.next()) |segment| {
-        if (std.ascii.startsWithIgnoreCase(segment, "claude") or
-            std.ascii.startsWithIgnoreCase(segment, "gemini")) return true;
+        switch (segment[0] | 0x20) {
+            'c' => if (std.ascii.startsWithIgnoreCase(segment, "claude")) return true,
+            'g' => if (std.ascii.startsWithIgnoreCase(segment, "gemini")) return true,
+            else => {},
+        }
     }
     return false;
 }
@@ -5395,12 +5435,13 @@ fn namesCacheControlModel(model: []const u8) bool {
 fn namesOpenAiCache(model: []const u8) bool {
     var segments = std.mem.tokenizeAny(u8, model, "/.:");
     while (segments.next()) |segment| {
-        if (std.ascii.startsWithIgnoreCase(segment, "gpt-4o") or
-            std.ascii.startsWithIgnoreCase(segment, "gpt-4.1") or
-            std.ascii.startsWithIgnoreCase(segment, "gpt-5") or
-            std.ascii.startsWithIgnoreCase(segment, "o1") or
-            std.ascii.startsWithIgnoreCase(segment, "o3") or
-            std.ascii.startsWithIgnoreCase(segment, "o4")) return true;
+        switch (segment[0] | 0x20) {
+            'g' => if (std.ascii.startsWithIgnoreCase(segment, "gpt-4o") or
+                std.ascii.startsWithIgnoreCase(segment, "gpt-4.1") or
+                std.ascii.startsWithIgnoreCase(segment, "gpt-5")) return true,
+            'o' => if (segment.len >= 2 and (segment[1] == '1' or segment[1] == '3' or segment[1] == '4')) return true,
+            else => {},
+        }
     }
     return false;
 }
@@ -5408,10 +5449,12 @@ fn namesOpenAiCache(model: []const u8) bool {
 fn supports24hRetention(model: []const u8) bool {
     var segments = std.mem.tokenizeAny(u8, model, "/.:");
     while (segments.next()) |segment| {
-        if (std.ascii.startsWithIgnoreCase(segment, "gpt-4.1") or
-            std.ascii.startsWithIgnoreCase(segment, "gpt-5") or
-            std.ascii.startsWithIgnoreCase(segment, "o3") or
-            std.ascii.startsWithIgnoreCase(segment, "o4")) return true;
+        switch (segment[0] | 0x20) {
+            'g' => if (std.ascii.startsWithIgnoreCase(segment, "gpt-4.1") or
+                std.ascii.startsWithIgnoreCase(segment, "gpt-5")) return true,
+            'o' => if (segment.len >= 2 and (segment[1] == '3' or segment[1] == '4')) return true,
+            else => {},
+        }
     }
     return false;
 }
@@ -5667,11 +5710,12 @@ const Refused = struct {
 /// wire does not, which is what `sendRequest` is for, so this is defined as the
 /// same three parts the stream sends, in the same order.
 fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u8 {
-    const wire = WireMessages.init(messages, cacheTtl(opts), opts.cache_ttl_omit, opts.cache_markers == .sliding);
+    const ttl = cacheTtl(opts);
+    const wire = WireMessages.init(messages, ttl, opts.cache_ttl_omit, opts.cache_markers == .sliding);
     if (opts.mcp.items.len == 0 and opts.skills.items.len == 0) {
         var prefix_buf: [body_scaffolding_bytes]u8 = undefined;
         var pw: std.Io.Writer = .fixed(&prefix_buf);
-        if (writeBodyPrefix(arena, &pw, opts)) |_| {
+        if (writeBodyPrefixWithTtl(arena, &pw, opts, ttl)) |_| {
             const prefix = pw.buffered();
             const body = try arena.alloc(u8, prefix.len + wire.len() + body_close.len);
             var w: std.Io.Writer = .fixed(body);
@@ -5686,7 +5730,7 @@ fn buildBody(arena: std.mem.Allocator, opts: Options, messages: []const u8) ![]u
     }
     var jb = chat_mod.JsonBuf.initCapacity(arena, body_scaffolding_bytes + wire.len() + body_close.len);
     const w = jb.writer();
-    try writeBodyPrefix(arena, w, opts);
+    try writeBodyPrefixWithTtl(arena, w, opts, ttl);
     try wire.write(w);
     try w.writeAll(body_close);
     return jb.items();
@@ -7769,6 +7813,31 @@ test "the compaction trigger is the exact product, floored" {
     try std.testing.expectEqual(@as(u32, 21), compactionTrigger(10_000, 0.0021));
     try std.testing.expectEqual(@as(u32, 210), compactionTrigger(100_000, 0.0021));
     try std.testing.expectEqual(@as(u32, 0), compactionTrigger(100, std.math.nan(f64)));
+}
+
+test "shrinkAfterCompaction releases oversized capacity only when compacted within limit" {
+    const gpa = std.testing.allocator;
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(gpa);
+
+    const limit: usize = 1024;
+    try msgs.ensureTotalCapacityPrecise(gpa, limit * 8);
+    try msgs.appendNTimes(gpa, 'a', limit * 2);
+    // Still above limit: capacity is kept.
+    shrinkAfterCompaction(gpa, &msgs, limit);
+    try std.testing.expect(msgs.capacity >= limit * 8);
+
+    // Compacted down to limit with capacity > 4 * limit: shrunk to length.
+    msgs.items.len = limit / 2;
+    shrinkAfterCompaction(gpa, &msgs, limit);
+    try std.testing.expectEqual(limit / 2, msgs.capacity);
+    try std.testing.expectEqual(limit / 2, msgs.items.len);
+
+    // Capacity at or below 4 * limit: left untouched.
+    try msgs.ensureTotalCapacityPrecise(gpa, limit * 4);
+    const cap_before = msgs.capacity;
+    shrinkAfterCompaction(gpa, &msgs, limit);
+    try std.testing.expectEqual(cap_before, msgs.capacity);
 }
 
 /// One tool call for a test to judge, built the way a stream builds it: the id
@@ -14481,7 +14550,7 @@ fn acpReplayHistory(conn: *AcpConn, session: *AcpSession) !void {
     }
 }
 
-const acp_usage =
+const acp_usage = coldBytes(
     \\usage: microagent acp
     \\
     \\Serve the Agent Client Protocol over stdin and stdout. A client creates
@@ -14498,7 +14567,7 @@ const acp_usage =
     \\  -V, --version  version
     \\  -o, --output   accepted; ACP frames are unchanged
     \\
-;
+);
 
 /// Reads one newline-terminated JSON-RPC frame. The frame may be larger than
 /// the reader's buffer: chunks are accumulated until the newline arrives, so a

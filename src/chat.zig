@@ -413,8 +413,10 @@ pub const ChatResult = struct {
     /// Why the provider stopped generating, as the last frame spells it, or the
     /// empty slice when the stream carried none. `length` is the one that
     /// matters: it means the response was cut at `max_tokens`, so the turn is a
-    /// prefix of what the model meant to say.
-    finish_reason: []u8 = &.{},
+    /// prefix of what the model meant to say. Standard values (`stop`,
+    /// `tool_calls`, `length`, `content_filter`, etc.) are interned into a
+    /// static pool to avoid a heap allocation and free on every turn.
+    finish_reason: []const u8 = &.{},
     /// The model the provider says answered, as the last frame that carried it
     /// spells it, or the empty slice when the stream carried none. Not the
     /// model the request named: a gateway routes a name like
@@ -500,14 +502,66 @@ pub const ChatResult = struct {
         deinitCalls(gpa, &self.calls);
         self.content.deinit(gpa);
         self.reasoning_content.deinit(gpa);
+        releaseConst(gpa, &self.finish_reason);
         for (&[_]*[]u8{
-            &self.finish_reason,
             &self.served_model,
             &self.fingerprint,
             &self.stream_error,
         }) |field| release(gpa, field);
     }
 };
+
+/// Contiguous static pool of standard `finish_reason` values so `isInternedFinishReason`
+/// is a single O(1) pointer range check (heap-duped copies of the same text lie outside
+/// this pool and are still freed normally, preventing leaks).
+const finish_reason_literals = [_][]const u8{
+    "stop",
+    "tool_calls",
+    "length",
+    "content_filter",
+    "function_call",
+    "end_turn",
+    "max_tokens",
+    "stop_sequence",
+};
+
+const finish_reason_pool = blk: {
+    var total: usize = 0;
+    for (finish_reason_literals) |s| total += s.len;
+    var buf: [total]u8 = undefined;
+    var off: usize = 0;
+    for (finish_reason_literals) |s| {
+        @memcpy(buf[off..][0..s.len], s);
+        off += s.len;
+    }
+    break :blk buf;
+};
+
+const finish_reason_offsets = blk: {
+    var offs: [finish_reason_literals.len]usize = undefined;
+    var off: usize = 0;
+    for (finish_reason_literals, 0..) |s, i| {
+        offs[i] = off;
+        off += s.len;
+    }
+    break :blk offs;
+};
+
+fn internFinishReason(text: []const u8) ?[]const u8 {
+    inline for (finish_reason_literals, 0..) |lit, i| {
+        if (text.len == lit.len and std.mem.eql(u8, text, lit)) {
+            return finish_reason_pool[finish_reason_offsets[i]..][0..lit.len];
+        }
+    }
+    return null;
+}
+
+fn isInternedFinishReason(s: []const u8) bool {
+    if (s.len == 0) return false;
+    const base = @intFromPtr(&finish_reason_pool[0]);
+    const ptr = @intFromPtr(s.ptr);
+    return ptr >= base and ptr < base + finish_reason_pool.len;
+}
 
 /// Releases a string field this run copied, and leaves it pointing at the
 /// shared empty slice.
@@ -522,12 +576,40 @@ fn release(gpa: std.mem.Allocator, field: *[]u8) void {
     field.* = &.{};
 }
 
+fn releaseConst(gpa: std.mem.Allocator, field: *[]const u8) void {
+    if (field.*.len != 0 and !isInternedFinishReason(field.*)) gpa.free(field.*);
+    field.* = &.{};
+}
+
 /// Replaces an owned field with what a frame carried, and copies only when the
 /// value changed. The copy is taken before the old one is released, so an
-/// allocation that fails leaves the field holding what it held.
-pub fn keepChanged(gpa: std.mem.Allocator, current: *[]u8, next: ?[]const u8) !void {
+/// allocation that fails leaves the field holding what it held. For `*[]const u8`
+/// fields (such as `ChatResult.finish_reason`), standard literal values are
+/// interned into `finish_reason_pool` with zero heap allocations.
+pub fn keepChanged(gpa: std.mem.Allocator, current: anytype, next: ?[]const u8) !void {
+    const T = @TypeOf(current);
+    comptime {
+        if (T != *[]u8 and T != *[]const u8) {
+            @compileError("keepChanged expects *[]u8 or *[]const u8");
+        }
+    }
     const value = next orelse return;
     if (std.mem.eql(u8, current.*, value)) return;
+    if (T == *[]const u8) {
+        if (value.len == 0) {
+            releaseConst(gpa, current);
+            return;
+        }
+        if (internFinishReason(value)) |interned| {
+            releaseConst(gpa, current);
+            current.* = interned;
+            return;
+        }
+        const owned = try ownString(gpa, value);
+        releaseConst(gpa, current);
+        current.* = owned;
+        return;
+    }
     const owned = try ownString(gpa, value);
     if (current.*.len != 0) gpa.free(current.*);
     current.* = owned;
@@ -643,21 +725,26 @@ fn wordAllPrintable(s: []const u8, i: usize) bool {
     return allPrintable(std.mem.readInt(u64, s[i..][0..word_bytes], .little));
 }
 
-const Vec16 = @Vector(16, u8);
+const simd_len: usize = std.simd.suggestVectorLength(u8) orelse 16;
+const Vec = @Vector(simd_len, u8);
+const IVec = @Vector(simd_len, i8);
+const VecMask = @Int(.unsigned, simd_len);
 
 /// Index of the first byte at or after `start` in `s` that `json_literal_byte`
 /// cannot copy verbatim (control < 0x20, quote, backslash, or non-ASCII >= 0x80).
 inline fn firstNonJsonLiteral(s: []const u8, start: usize) usize {
     var i = start;
-    while (i + 16 <= s.len) {
-        const v: Vec16 = s[i..][0..16].*;
-        const bad = (v < @as(Vec16, @splat(0x20))) |
-            (v >= @as(Vec16, @splat(0x80))) |
-            (v == @as(Vec16, @splat('"'))) |
-            (v == @as(Vec16, @splat('\\')));
-        const mask: u16 = @bitCast(bad);
+    while (i + simd_len <= s.len) {
+        const v: Vec = s[i..][0..simd_len].*;
+        // Signed i8 < 0x20 matches both C0 controls (0x00..0x1f -> 0..31)
+        // and non-ASCII bytes (0x80..0xff -> -128..-1) in a single pcmpgtb.
+        const sv: IVec = @bitCast(v);
+        const bad = (sv < @as(IVec, @splat(0x20))) |
+            (v == @as(Vec, @splat('"'))) |
+            (v == @as(Vec, @splat('\\')));
+        const mask: VecMask = @bitCast(bad);
         if (mask != 0) return i + @ctz(mask);
-        i += 16;
+        i += simd_len;
     }
     while (i < s.len and json_literal_byte[s[i]]) i += 1;
     return i;
@@ -666,12 +753,15 @@ inline fn firstNonJsonLiteral(s: []const u8, start: usize) usize {
 /// Index of the first byte in `s[start..limit]` that is not printable ASCII (`0x20..0x7f`).
 inline fn firstNonPrintable(s: []const u8, start: usize, limit: usize) usize {
     var i = start;
-    while (i + 16 <= limit) {
-        const v: Vec16 = s[i..][0..16].*;
-        const bad = (v < @as(Vec16, @splat(0x20))) | (v >= @as(Vec16, @splat(0x7f)));
-        const mask: u16 = @bitCast(bad);
+    while (i + simd_len <= limit) {
+        const v: Vec = s[i..][0..simd_len].*;
+        // Adding 1 maps 0x20..0x7e -> 0x21..0x7f (signed 33..127), while
+        // 0x00..0x1f -> 1..32, 0x7f -> -128, and 0x80..0xff -> -127..0:
+        // all non-printable bytes are strictly < 0x21 as signed i8.
+        const sv: IVec = @bitCast(v +% @as(Vec, @splat(1)));
+        const mask: VecMask = @bitCast(sv < @as(IVec, @splat(0x21)));
         if (mask != 0) return i + @ctz(mask);
-        i += 16;
+        i += simd_len;
     }
     while (i < limit) : (i += 1) {
         const d = s[i];
@@ -684,13 +774,14 @@ inline fn firstNonPrintable(s: []const u8, start: usize, limit: usize) usize {
 /// cannot pass through as safe ASCII (printable ASCII plus `\n`, `\t`, `\r`).
 inline fn firstNonAnswerSafe(s: []const u8, start: usize) usize {
     var i = start;
-    while (i + 16 <= s.len) {
-        const v: Vec16 = s[i..][0..16].*;
-        const printable = (v >= @as(Vec16, @splat(0x20))) & (v < @as(Vec16, @splat(0x7f)));
-        const ws = (v == @as(Vec16, @splat('\n'))) | (v == @as(Vec16, @splat('\t'))) | (v == @as(Vec16, @splat('\r')));
-        const mask: u16 = @bitCast(~(printable | ws));
+    while (i + simd_len <= s.len) {
+        const v: Vec = s[i..][0..simd_len].*;
+        const sv: IVec = @bitCast(v +% @as(Vec, @splat(1)));
+        const non_printable = sv < @as(IVec, @splat(0x21));
+        const ws = (v == @as(Vec, @splat('\n'))) | (v == @as(Vec, @splat('\t'))) | (v == @as(Vec, @splat('\r')));
+        const mask: VecMask = @bitCast(non_printable & ~ws);
         if (mask != 0) return i + @ctz(mask);
-        i += 16;
+        i += simd_len;
     }
     while (i < s.len) : (i += 1) {
         const d = s[i];
@@ -720,7 +811,9 @@ pub fn writeJsonContent(w: *Io.Writer, s: []const u8) !usize {
         i = firstNonJsonLiteral(s, i);
         if (i >= s.len) break;
         const c = s[i];
-        if (jsonNeedsEscape(c)) {
+        // `firstNonJsonLiteral` only stops on ASCII bytes that require escaping
+        // (< 0x20, '"', '\\') or non-ASCII bytes (>= 0x80).
+        if (c < 0x80) {
             try w.writeAll(s[start..i]);
             switch (c) {
                 '"' => try w.writeAll("\\\""),
@@ -1278,36 +1371,37 @@ pub fn stripBom(text: []const u8) []const u8 {
 /// what it was given. `+` is copied as well: a path is not a form-encoded
 /// query, and reading `+` as a space turns the name of `a+b.txt` into
 /// `a b.txt`.
+const hex_val_table: [256]u8 = blk: {
+    var tbl: [256]u8 = @splat(0xff);
+    for ('0'..'9' + 1) |c| tbl[c] = @intCast(c - '0');
+    for ('a'..'f' + 1) |c| tbl[c] = @intCast(c - 'a' + 10);
+    for ('A'..'F' + 1) |c| tbl[c] = @intCast(c - 'A' + 10);
+    break :blk tbl;
+};
+
 pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}![]const u8 {
     const first = std.mem.indexOfScalar(u8, s, '%') orelse return s;
     var out: std.ArrayList(u8) = .empty;
+    // Decoded output never exceeds `s.len`, so one reservation covers every append.
     try out.ensureTotalCapacity(arena, s.len);
-    try out.appendSlice(arena, s[0..first]);
-    // Frame-constant for this call: hoisted verbatim once, so the loop's
-    // bounds read the local rather than re-reading the slice header —
-    // `s` never changes under the loop, so every use below is this value.
+    out.appendSliceAssumeCapacity(s[0..first]);
     const total = s.len;
     var i: usize = first;
     while (i < total) {
         if (s[i] == '%' and total - i > 2) {
-            // `charToDigit` reads both hex spellings of a value, the way the
-            // escape reader below already reads a `\uXXXX`.
-            const hi = std.fmt.charToDigit(s[i + 1], 16) catch {
-                try out.append(arena, s[i]);
-                i += 1;
+            const hi = hex_val_table[s[i + 1]];
+            const lo = hex_val_table[s[i + 2]];
+            if ((hi | lo) != 0xff) {
+                out.appendAssumeCapacity((hi << 4) | lo);
+                i += 3;
                 continue;
-            };
-            const lo = std.fmt.charToDigit(s[i + 2], 16) catch {
-                try out.append(arena, s[i]);
-                i += 1;
-                continue;
-            };
-            try out.append(arena, hi * 16 + lo);
-            i += 3;
+            }
+            out.appendAssumeCapacity('%');
+            i += 1;
             continue;
         }
         const next = std.mem.indexOfScalarPos(u8, s, i + 1, '%') orelse total;
-        try out.appendSlice(arena, s[i..next]);
+        out.appendSliceAssumeCapacity(s[i..next]);
         i = next;
     }
     return out.items;
@@ -1340,40 +1434,23 @@ pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}
 /// goes in: a control character costs four bytes, so the same `max` holds fewer
 /// of them.
 pub fn safeText(arena: std.mem.Allocator, s: []const u8, max: usize) []const u8 {
-    // Printable ASCII that fits is its own escaping: one copy replaces the
-    // growth ladder and the per-run appends below. This is the run branch's
-    // byte set, quoted by the same tests. The copy is kept even though the
-    // bytes are unchanged, because callers keep the result past the input:
-    // an MCP description read from a scratch arena outlives that arena, and
-    // returning the input slice aliased memory its owner had dropped.
-    var clean_prefix: usize = 0;
-    if (s.len <= max) {
-        clean_prefix = firstNonPrintable(s, 0, s.len);
-        if (clean_prefix == s.len and s.len <= max) return arena.dupe(u8, s) catch return s;
-    }
     // Only the first `max` input bytes can reach the output: every output
     // byte costs at least one budget byte, so nothing past `max` is ever
-    // quoted. Scanning (and, below, appending) past that is wasted work on
-    // an input a diagnostic shows only the head of.
+    // quoted. Printable ASCII that fills `limit` is its own escaping: one
+    // copy replaces the ArrayList setup and loop below (keeping a copy so
+    // callers outliving the input's arena never alias freed memory).
     const limit = @min(s.len, max);
+    const clean_prefix = firstNonPrintable(s, 0, limit);
+    if (clean_prefix == limit) return arena.dupe(u8, s[0..limit]) catch return s[0..limit];
     var out: std.ArrayList(u8) = .empty;
     // Every byte that reaches the output costs at least one, so the input
     // length and the budget bound the result, and one reservation replaces the
     // walk up the growth ladder a diagnostic's worth of bytes otherwise takes.
-    out.ensureTotalCapacityPrecise(arena, @min(s.len, max)) catch {};
-    // The clean scan above already proved this prefix printable ASCII, so
-    // the main loop need not retest it one run at a time: seed it whole,
-    // budget permitting, exactly as its run branch would copy it. All of it
-    // fits here only when `s.len <= max` gated the scan, and within `limit`
-    // otherwise the prefix is below the limit by construction.
+    out.ensureTotalCapacityPrecise(arena, limit) catch {};
     var i: usize = 0;
     if (clean_prefix > 0) {
-        const seed = @min(clean_prefix, limit);
-        if (seed > 0) {
-            out.appendSlice(arena, s[0..seed]) catch return out.items;
-            i = seed;
-            if (i >= limit) return out.items;
-        }
+        out.appendSlice(arena, s[0..clean_prefix]) catch return out.items;
+        i = clean_prefix;
     }
     while (i < limit) {
         const c = s[i];
@@ -3801,6 +3878,56 @@ test "a run total saturates instead of wrapping" {
         for (got, before) |value, was| {
             const expected: u64 = if (was == near) std.math.maxInt(u64) else was;
             try std.testing.expectEqual(expected, value);
+        }
+    }
+}
+
+test "standard finish_reason values intern with zero heap allocations and release cleanly" {
+    const gpa = std.testing.allocator;
+    // Standard literals must require zero heap allocations.
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
+    var res: ChatResult = .{};
+    defer res.deinit(gpa);
+    for (finish_reason_literals) |lit| {
+        try keepChanged(failing.allocator(), &res.finish_reason, lit);
+        try std.testing.expectEqualStrings(lit, res.finish_reason);
+        try std.testing.expect(isInternedFinishReason(res.finish_reason));
+    }
+    // Transitioning interned -> custom heap-owned -> interned -> empty -> heap-duped standard literal.
+    try keepChanged(gpa, &res.finish_reason, "custom_vendor_reason");
+    try std.testing.expectEqualStrings("custom_vendor_reason", res.finish_reason);
+    try std.testing.expect(!isInternedFinishReason(res.finish_reason));
+
+    try keepChanged(failing.allocator(), &res.finish_reason, "stop");
+    try std.testing.expectEqualStrings("stop", res.finish_reason);
+    try std.testing.expect(isInternedFinishReason(res.finish_reason));
+
+    try keepChanged(failing.allocator(), &res.finish_reason, "");
+    try std.testing.expectEqual(@as(usize, 0), res.finish_reason.len);
+
+    // Manually heap-duped "stop" lies outside the static pool and must be freed by deinit.
+    res.finish_reason = try gpa.dupe(u8, "stop");
+    try std.testing.expect(!isInternedFinishReason(res.finish_reason));
+}
+
+test "SIMD byte scanners agree with scalar predicates for every byte and lane position" {
+    var buf: [simd_len * 2]u8 = undefined;
+    for (0..256) |b_usize| {
+        const b: u8 = @intCast(b_usize);
+        for (0..simd_len) |pos| {
+            @memset(&buf, 'a');
+            buf[pos] = b;
+
+            const want_json = if (json_literal_byte[b]) buf.len else pos;
+            try std.testing.expectEqual(want_json, firstNonJsonLiteral(&buf, 0));
+
+            const is_printable = b >= 0x20 and b < 0x7f;
+            const want_print = if (is_printable) buf.len else pos;
+            try std.testing.expectEqual(want_print, firstNonPrintable(&buf, 0, buf.len));
+
+            const is_answer_safe = is_printable or b == '\n' or b == '\t' or b == '\r';
+            const want_ans = if (is_answer_safe) buf.len else pos;
+            try std.testing.expectEqual(want_ans, firstNonAnswerSafe(&buf, 0));
         }
     }
 }

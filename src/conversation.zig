@@ -62,14 +62,15 @@ fn isElisionMarker(text: []const u8) bool {
     // already-elided result as fresh text and rewritten its marker.
     const widest = comptime std.fmt.comptimePrint("{d}", .{std.math.maxInt(usize)});
     if (rest.len > widest.len + tail.len) return false;
-    const at = std.mem.indexOf(u8, rest, tail) orelse return false;
-    if (at + tail.len != rest.len) return false;
-    for (rest[0..at]) |c| if (!std.ascii.isDigit(c)) return false;
+    if (!std.mem.endsWith(u8, rest, tail)) return false;
+    const digits = rest[0 .. rest.len - tail.len];
+    if (digits.len == 0) return false;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return false;
     // A marker this file wrote formats the count with `{d}`, which never
     // pads: a padded spelling in tool output is that output's own text,
     // not an elision, and recognising it would skip the result forever.
-    if (at > 1 and rest[0] == '0') return false;
-    return at > 0;
+    if (digits.len > 1 and digits[0] == '0') return false;
+    return true;
 }
 
 pub const system_prompt =
@@ -227,7 +228,23 @@ pub const ToolIndex = struct {
         self.spans.deinit(gpa);
     }
 
+    /// Smallest decoded byte count that an elision marker strictly shrinks (39 bytes,
+    /// since "[earlier tool output elided: 38 bytes]".len == 38 == 38, while 39 -> 38).
+    const min_shrinkable_bytes: usize = blk: {
+        var n: usize = min_marker_bytes;
+        while (true) : (n += 1) {
+            var d: usize = 1;
+            var v = n;
+            while (v >= 10) : (v /= 10) d += 1;
+            if ("[earlier tool output elided: ".len + d + " bytes]".len < n) break :blk n;
+        }
+    };
+
     pub fn append(self: *ToolIndex, gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), id: []const u8, text: []const u8, suffix: []const u8) !void {
+        // Reclaim bloated span capacity after a massive compaction spike.
+        if (self.spans.capacity > 8192 and self.spans.items.len * 8 <= self.spans.capacity) {
+            self.spans.shrinkAndFree(gpa, @max(self.spans.items.len * 2, 256));
+        }
         try msgs.ensureUnusedCapacity(gpa, text.len + suffix.len + id.len + 64);
         const before = msgs.items.len;
         var msg = Io.Writer.Allocating.fromArrayList(gpa, msgs);
@@ -243,7 +260,7 @@ pub const ToolIndex = struct {
         if (suffix.len != 0) decoded += try chat_mod.writeJsonContent(w, suffix);
         const end = w.end;
         try w.writeAll("\"}");
-        if (decoded > min_marker_bytes and (suffix.len != 0 or !isElisionMarker(text))) {
+        if (decoded >= min_shrinkable_bytes and (suffix.len != 0 or !isElisionMarker(text))) {
             try self.spans.append(gpa, .{ .start = start, .end = end, .decoded = decoded });
         }
         self.has_tools = true;
@@ -258,106 +275,111 @@ pub const ToolIndex = struct {
         break :blk tbl;
     };
 
-    fn formatElisionMarker(buf: *[64]u8, decoded: usize) []const u8 {
+    const pow10_table: [20]usize = blk: {
+        var tbl: [20]usize = undefined;
+        var p: usize = 1;
+        for (0..20) |i| {
+            tbl[i] = p;
+            p *|= 10;
+        }
+        break :blk tbl;
+    };
+
+    inline fn decimalDigits(n: usize) usize {
+        if (n < 10) return 1;
+        const bits: usize = @bitSizeOf(usize) - @clz(n);
+        const approx: usize = (bits * 1233) >> 12;
+        return approx + @intFromBool(n >= pow10_table[approx]);
+    }
+
+    inline fn markerLen(decoded: usize) usize {
+        return "[earlier tool output elided: ".len + decimalDigits(decoded) + " bytes]".len;
+    }
+
+    /// Writes the elision marker directly into `dst` (which must have at least
+    /// `markerLen(decoded)` bytes of room) and returns the number of bytes written.
+    inline fn writeElisionMarker(dst: []u8, decoded: usize) usize {
         const head = "[earlier tool output elided: ";
         const tail = " bytes]";
-        @memcpy(buf[0..head.len], head);
-        var tmp: [24]u8 = undefined;
+        const dlen = decimalDigits(decoded);
+        @memcpy(dst[0..head.len], head);
+        var pos = head.len + dlen;
         var n = decoded;
-        var start: usize = tmp.len;
         while (n >= 100) {
             const rem = (n % 100) * 2;
             n /= 100;
-            start -= 2;
-            tmp[start] = digits_100[rem];
-            tmp[start + 1] = digits_100[rem + 1];
+            pos -= 2;
+            dst[pos] = digits_100[rem];
+            dst[pos + 1] = digits_100[rem + 1];
         }
         if (n >= 10) {
             const rem = n * 2;
-            start -= 2;
-            tmp[start] = digits_100[rem];
-            tmp[start + 1] = digits_100[rem + 1];
+            pos -= 2;
+            dst[pos] = digits_100[rem];
+            dst[pos + 1] = digits_100[rem + 1];
         } else {
-            start -= 1;
-            tmp[start] = @intCast('0' + n);
+            pos -= 1;
+            dst[pos] = @intCast('0' + n);
         }
-        const dlen = tmp.len - start;
-        @memcpy(buf[head.len..][0..dlen], tmp[start..]);
-        @memcpy(buf[head.len + dlen ..][0..tail.len], tail);
-        return buf[0 .. head.len + dlen + tail.len];
+        @memcpy(dst[head.len + dlen ..][0..tail.len], tail);
+        return head.len + dlen + tail.len;
     }
 
     // Move each retained range at most once per pass. No allocation can fail after the first move.
     fn elide(self: *ToolIndex, msgs: *std.ArrayList(u8), threshold: usize, target: usize) void {
+        const items = msgs.items;
+        const spans = self.spans.items;
         var read: usize = 0;
         var removed: usize = 0;
         var kept: usize = 0;
-        for (self.spans.items) |span| {
-            if (msgs.items.len - removed > target) {
+        for (spans) |span| {
+            if (items.len - removed > target) {
                 if (span.decoded > threshold) {
-                    var buf: [64]u8 = undefined;
-                    const marker = formatElisionMarker(&buf, span.decoded);
-                    if (marker.len < span.decoded) {
-                        if (removed != 0) @memmove(msgs.items[read - removed ..][0 .. span.start - read], msgs.items[read..span.start]);
-                        @memcpy(msgs.items[span.start - removed ..][0..marker.len], marker);
-                        removed += span.end - span.start - marker.len;
-                        read = span.end;
-                        continue;
-                    }
+                    if (removed != 0) @memmove(items[read - removed ..][0 .. span.start - read], items[read..span.start]);
+                    const mlen = writeElisionMarker(items[span.start - removed ..], span.decoded);
+                    removed += span.end - span.start - mlen;
+                    read = span.end;
+                    continue;
                 }
             } else if (removed == 0) {
                 return;
             }
-            self.spans.items[kept] = .{ .start = span.start - removed, .end = span.end - removed, .decoded = span.decoded };
+            spans[kept] = .{ .start = span.start - removed, .end = span.end - removed, .decoded = span.decoded };
             kept += 1;
         }
         if (removed != 0) {
-            @memmove(msgs.items[read - removed ..][0 .. msgs.items.len - read], msgs.items[read..]);
+            @memmove(items[read - removed ..][0 .. items.len - read], items[read..]);
             msgs.items.len -= removed;
         }
         self.spans.items.len = kept;
     }
 
-    fn markerLen(decoded: usize) usize {
-        var digits: usize = 1;
-        var n = decoded;
-        while (n >= 10) : (n /= 10) digits += 1;
-        return "[earlier tool output elided: ".len + digits + " bytes]".len;
-    }
-
     // Single combined pass when Pass 1 (> min_elided_bytes) alone cannot reach `limit`:
-    // elides every span > min_elided_bytes AND oldest spans in (min_marker_bytes, min_elided_bytes]
+    // elides every span > min_elided_bytes AND oldest spans in [min_shrinkable_bytes, min_elided_bytes]
     // up to `extra_needed`, producing byte-identical output to two sequential passes in half the memmoves.
     fn elideCombined(self: *ToolIndex, msgs: *std.ArrayList(u8), extra_needed: usize) void {
+        const items = msgs.items;
+        const spans = self.spans.items;
         var read: usize = 0;
         var removed: usize = 0;
         var extra_removed: usize = 0;
         var kept: usize = 0;
-        for (self.spans.items) |span| {
-            const do_elide = if (span.decoded > min_elided_bytes)
-                true
-            else if (extra_removed < extra_needed and span.decoded > min_marker_bytes)
-                markerLen(span.decoded) < span.decoded
-            else
-                false;
-            if (do_elide) {
-                var buf: [64]u8 = undefined;
-                const marker = formatElisionMarker(&buf, span.decoded);
-                if (marker.len < span.decoded) {
-                    if (removed != 0) @memmove(msgs.items[read - removed ..][0 .. span.start - read], msgs.items[read..span.start]);
-                    @memcpy(msgs.items[span.start - removed ..][0..marker.len], marker);
-                    const saved = span.end - span.start - marker.len;
-                    removed += saved;
-                    if (span.decoded <= min_elided_bytes) extra_removed += saved;
-                    read = span.end;
-                    continue;
-                }
+        for (spans) |span| {
+            const is_large = span.decoded > min_elided_bytes;
+            if (is_large or extra_removed < extra_needed) {
+                if (removed != 0) @memmove(items[read - removed ..][0 .. span.start - read], items[read..span.start]);
+                const mlen = writeElisionMarker(items[span.start - removed ..], span.decoded);
+                const saved = span.end - span.start - mlen;
+                removed += saved;
+                if (!is_large) extra_removed += saved;
+                read = span.end;
+                continue;
             }
-            self.spans.items[kept] = .{ .start = span.start - removed, .end = span.end - removed, .decoded = span.decoded };
+            spans[kept] = .{ .start = span.start - removed, .end = span.end - removed, .decoded = span.decoded };
             kept += 1;
         }
         if (removed != 0) {
-            @memmove(msgs.items[read - removed ..][0 .. msgs.items.len - read], msgs.items[read..]);
+            @memmove(items[read - removed ..][0 .. items.len - read], items[read..]);
             msgs.items.len -= removed;
         }
         self.spans.items.len = kept;
@@ -374,20 +396,23 @@ pub const ToolIndex = struct {
         }
         if (target >= before) return;
         const goal = @min(target, limit);
+        const need_for_limit = before - limit;
         var p1_saved: usize = 0;
         for (self.spans.items) |span| {
             if (span.decoded > min_elided_bytes) {
-                const mlen = markerLen(span.decoded);
-                if (mlen < span.decoded) p1_saved += span.end - span.start - mlen;
+                p1_saved += span.end - span.start - markerLen(span.decoded);
+                if (p1_saved >= need_for_limit) {
+                    self.elide(msgs, min_elided_bytes, goal);
+                    if (before == msgs.items.len) {
+                        net.note(io, scratch, "microagent: the conversation is {d} bytes and holds no tool output to elide, so it is sent whole from here; every further turn re-sends all of it\n", .{before});
+                    } else floor.* = limit;
+                    return;
+                }
             }
         }
         const after_p1 = before - p1_saved;
-        if (after_p1 > limit) {
-            net.note(io, scratch, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ after_p1, min_elided_bytes, limit });
-            self.elideCombined(msgs, after_p1 - goal);
-        } else {
-            self.elide(msgs, min_elided_bytes, goal);
-        }
+        net.note(io, scratch, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ after_p1, min_elided_bytes, limit });
+        self.elideCombined(msgs, after_p1 - goal);
         if (before == msgs.items.len) {
             net.note(io, scratch, "microagent: the conversation is {d} bytes and holds no tool output to elide, so it is sent whole from here; every further turn re-sends all of it\n", .{before});
         } else floor.* = limit;
@@ -509,17 +534,20 @@ test "a long run keeps the conversation bounded and the cache alive between comp
 /// request body, and a helper that closed it here tested a shape no run ever
 /// carries.
 pub fn openConversation(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), system: []const u8, user: []const u8) !void {
-    try msgs.ensureUnusedCapacity(gpa, system.len + user.len + 128);
+    const sys_est = if (system.len >= system_prompt.len)
+        system_message_json.len + (system.len - system_prompt.len)
+    else
+        system.len;
+    try msgs.ensureUnusedCapacity(gpa, sys_est + user.len + 128);
     msgs.appendAssumeCapacity('[');
     // A text-only run with no `system_prompt_extra` has no system text, and an
     // empty system message is noise some providers refuse.
     if (std.mem.eql(u8, system, system_prompt)) {
-        try msgs.appendSlice(gpa, system_message_json);
+        msgs.appendSliceAssumeCapacity(system_message_json);
     } else if (std.mem.startsWith(u8, system, system_prompt)) {
         // `system_message_json` is pre-escaped at comptime and ends with `"}`.
         // Reuse its prefix directly and only JSON-escape the appended tail (cwd, AGENTS.md, skills).
         const tail = system[system_prompt.len..];
-        try msgs.ensureUnusedCapacity(gpa, system_message_json.len + tail.len + user.len + 64);
         msgs.appendSliceAssumeCapacity(system_message_json[0 .. system_message_json.len - 2]);
         var buf = Io.Writer.Allocating.fromArrayList(gpa, msgs);
         errdefer msgs.* = buf.toArrayList();

@@ -33,6 +33,7 @@
 //! alternative was the one unescaped path to the operator's terminal.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 const chat = @import("chat.zig");
@@ -193,6 +194,10 @@ pub const Server = struct {
     lazy: bool = false,
     /// This build's version, kept for a handshake that happens after `connect`.
     client_version: []const u8 = "",
+    /// Wire byte length of the last parsed JSON-RPC frame's `"result"` value
+    /// (or the full frame when `"result"` is not a top-level container), used
+    /// by `readTools` to bound catalog size without re-stringifying the DOM.
+    last_result_bytes: usize = 0,
 
     /// How the server is reached. Both carry the same JSON-RPC frames, and
     /// everything above the transport (ids, the handshake, the tool table,
@@ -353,7 +358,48 @@ pub const Server = struct {
     }
 
     fn writeStdio(io: Io, file: Io.File, bytes: []const u8, timeout: Io.Timeout) !void {
-        try net.withDeadline(io, timeout, Io.File.writeStreamingAll, .{ file, io, bytes });
+        if (bytes.len == 0) return;
+        if (timeout == .none) {
+            try file.writeStreamingAll(io, bytes);
+            return;
+        }
+        const deadline = timeout.toDeadline(io);
+        if (deadline.toDurationFromNow(io)) |left| {
+            if (left.raw.nanoseconds <= 0) return error.Timeout;
+        }
+        var offset: usize = 0;
+        // Fast path on POSIX: if the pipe is immediately writable and the
+        // payload fits within PIPE_BUF, write directly without spawning a
+        // concurrent worker task via `net.withDeadline`.
+        if (builtin.os.tag != .windows and builtin.os.tag != .wasi) {
+            const pipe_buf: usize = if (builtin.os.tag == .linux) 4096 else 512;
+            if (bytes.len <= pipe_buf) {
+                var pfd = [1]std.posix.pollfd{.{
+                    .fd = file.handle,
+                    .events = std.posix.POLL.OUT,
+                    .revents = 0,
+                }};
+                const ready = std.posix.system.poll(&pfd, 1, 0);
+                if (std.posix.errno(ready) == .SUCCESS and ready == 1 and
+                    (pfd[0].revents & std.posix.POLL.OUT) != 0 and
+                    (pfd[0].revents & (std.posix.POLL.ERR | std.posix.POLL.HUP | std.posix.POLL.NVAL)) == 0)
+                {
+                    while (true) {
+                        const wrote = std.posix.system.write(file.handle, bytes.ptr, bytes.len);
+                        switch (std.posix.errno(wrote)) {
+                            .SUCCESS => {
+                                offset = @intCast(wrote);
+                                if (offset == bytes.len) return;
+                                break;
+                            },
+                            .INTR => continue,
+                            else => break,
+                        }
+                    }
+                }
+            }
+        }
+        try net.withDeadline(io, deadline, Io.File.writeStreamingAll, .{ file, io, bytes[offset..] });
     }
 
     /// Drains one stdio server's stderr pipe to this process's stderr,
@@ -575,14 +621,29 @@ pub const Server = struct {
     /// frame than a JSON parser would, and it is a frame no parser accepts: it
     /// reports the syntax error rather than recursing, and every container the
     /// parse opened before that point is outside a string here and counted.
+    const FrameScan = struct {
+        exceeds_depth: bool,
+        result_bytes: usize,
+    };
+
     fn exceedsFrameDepth(frame: []const u8) bool {
+        return scanFrame(frame).exceeds_depth;
+    }
+
+    fn scanFrame(frame: []const u8) FrameScan {
         var depth: usize = 0;
         var at: usize = 0;
+        var expect_result_val = false;
+        var result_start: ?usize = null;
+        var result_bytes: usize = 0;
         while (at < frame.len) {
             const c = frame[at];
             at += 1;
             switch (c) {
                 '"' => {
+                    expect_result_val = false;
+                    const str_start = at;
+                    var str_end: usize = frame.len;
                     // Inside a string only a backslash or the closing quote
                     // can change the read, so the next such byte is found as
                     // one span rather than tested byte by byte: a long
@@ -596,18 +657,46 @@ pub const Server = struct {
                         };
                         const sc = frame[at + next];
                         at += next + 1;
-                        if (sc == '\\') at += 1 else break;
+                        if (sc == '\\') {
+                            at += 1;
+                        } else {
+                            str_end = at - 1;
+                            break;
+                        }
+                    }
+                    if (depth == 1 and result_start == null and result_bytes == 0 and std.mem.eql(u8, frame[str_start..str_end], "result")) {
+                        var peek = at;
+                        while (peek < frame.len and (frame[peek] == ' ' or frame[peek] == '\t' or frame[peek] == '\r' or frame[peek] == '\n')) : (peek += 1) {}
+                        if (peek < frame.len and frame[peek] == ':') {
+                            at = peek + 1;
+                            expect_result_val = true;
+                        }
                     }
                 },
                 '{', '[' => {
+                    if (expect_result_val and depth == 1) {
+                        result_start = at - 1;
+                        expect_result_val = false;
+                    }
                     depth += 1;
-                    if (depth > max_frame_depth) return true;
+                    if (depth > max_frame_depth) return .{ .exceeds_depth = true, .result_bytes = 0 };
                 },
-                '}', ']' => depth -|= 1,
-                else => {},
+                '}', ']' => {
+                    depth -|= 1;
+                    if (result_start) |rs| {
+                        if (depth == 1) {
+                            result_bytes = at - rs;
+                            result_start = null;
+                        }
+                    }
+                },
+                ' ', '\t', '\r', '\n' => {},
+                else => {
+                    if (expect_result_val and depth == 1) expect_result_val = false;
+                },
             }
         }
-        return false;
+        return .{ .exceeds_depth = false, .result_bytes = result_bytes };
     }
 
     /// Reads a frame, refusing one nested past `max_frame_depth`.
@@ -627,7 +716,9 @@ pub const Server = struct {
         // the mark ahead of the first reply only, and the JSON parser refuses
         // it there, so the connection died on a healthy server's first answer.
         const frame = chat.stripBom(frame_in);
-        if (exceedsFrameDepth(frame)) return self.refuseDeepFrame(frame, scratch);
+        const scan = scanFrame(frame);
+        if (scan.exceeds_depth) return self.refuseDeepFrame(frame, scratch);
+        self.last_result_bytes = if (scan.result_bytes != 0) scan.result_bytes else frame.len;
         return std.json.parseFromSliceLeaky(std.json.Value, scratch, frame, .{});
     }
 
@@ -644,6 +735,7 @@ pub const Server = struct {
                 return error.FrameTooDeep;
             }
         }
+        self.last_result_bytes = frame.len;
         return std.json.parseFromSliceLeaky(std.json.Value, scratch, frame, .{});
     }
 
@@ -2968,18 +3060,12 @@ fn readTools(io: Io, scratch: std.mem.Allocator, server: *Server, timeout: Io.Ti
         const listed = try server.request(io, page, "tools/list", params.written(), timeout);
         if (listed != .object or (listed.object.get("tools") orelse return error.InvalidToolCatalog) != .array)
             return error.InvalidToolCatalog;
-        // The catalog allowance is a running total against one ceiling, so
-        // the per-page length is what the check needs and a discarding pass
-        // is the only way to get it without building the page's text: the
-        // frame that arrived is already bounded by the response allowance
-        // in `request`, and this pass is over the parsed tree the page was
-        // built from. It is counted once here and kept, rather than counted
-        // again by the caller.
-        var count: Io.Writer.Discarding = .init(&.{});
-        try std.json.Stringify.value(listed, .{}, &count.writer);
-        const page_bytes: u64 = count.fullCount();
+        // The catalog allowance is bounded directly from the raw wire byte
+        // length of the response's `"result"` value captured during frame
+        // scanning, avoiding re-stringifying the entire parsed tools/list DOM.
+        const page_bytes: u64 = server.last_result_bytes;
         if (page_bytes > max_frame_bytes - used) return error.ToolCatalogTooLarge;
-        used += @intCast(page_bytes);
+        used += page_bytes;
         const tools = buildTools(io, server.run_arena, page, server, listed) orelse return error.InvalidToolCatalog;
         for (tools) |tool| {
             if ((try names.getOrPut(tool.name)).found_existing) continue;
@@ -3022,12 +3108,9 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
     defer names.deinit();
     // Invariant across the loop below: one server, one uri. Hoisting it
     // verbatim keeps every per-tool answer byte-identical. The escaped
-    // server name is the same invariant: `server.name` does not change in
-    // the loop, so its `safeTextAll` walk and copy are made once, not on
-    // every skipped name and again at the cap. The bytes are the same
-    // ones each call made; only the repeat is gone.
+    // server name is computed lazily only when a diagnostic note is emitted.
     const server_preset = presetForServer(server);
-    const shown_server = chat.safeTextAll(arena, server.name);
+    var shown_server: ?[]const u8 = null;
     for (tools) |item| {
         const entry = switch (item) {
             .object => |o| o,
@@ -3037,7 +3120,12 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
         // is copied out of the arena the answer is parsed in.
         const name = chat.str(entry.get("name")) orelse continue;
         if (!validName(name)) {
-            net.note(io, arena, "microagent: MCP server {s} offers a tool named {s}, which cannot be spelled in a tool name; it is skipped\n", .{ shown_server, chat.safeText(arena, name, net.shown_name_bytes) });
+            const shown = shown_server orelse blk: {
+                const s = chat.safeTextAll(arena, server.name);
+                shown_server = s;
+                break :blk s;
+            };
+            net.note(io, arena, "microagent: MCP server {s} offers a tool named {s}, which cannot be spelled in a tool name; it is skipped\n", .{ shown, chat.safeText(arena, name, net.shown_name_bytes) });
             continue;
         }
         // The exposed name is the server's name behind the prefix, so two
@@ -3048,7 +3136,12 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
         // spells twice under different schemas.
         if ((names.getOrPut(name) catch return null).found_existing) continue;
         if (found.items.len >= max_tools_per_server) {
-            net.note(io, arena, "microagent: MCP server {s} offers more than {d} tools; the rest past {d} are skipped\n", .{ shown_server, max_tools_per_server, max_tools_per_server });
+            const shown = shown_server orelse blk: {
+                const s = chat.safeTextAll(arena, server.name);
+                shown_server = s;
+                break :blk s;
+            };
+            net.note(io, arena, "microagent: MCP server {s} offers more than {d} tools; the rest past {d} are skipped\n", .{ shown, max_tools_per_server, max_tools_per_server });
             break;
         }
         const kept_name = arena.dupe(u8, name) catch return null;
@@ -3063,11 +3156,10 @@ fn buildTools(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, serv
             continue;
         }
         const description = chat.str(entry.get("description")) orelse "";
-        // Stringify grows through a ladder of buffers and only the last one is
-        // the schema the request carries, so it is built in the scratch arena
-        // and copied once into the run's.
-        const schema_text = schemaJson(scratch, entry.get("inputSchema")) catch return null;
-        const schema = arena.dupe(u8, schema_text) catch return null;
+        // `schemaJson` serializes into a fixed stack buffer and copies only
+        // the exact final bytes once into `arena` (or returns a comptime
+        // literal directly for missing/oversized schemas).
+        const schema = schemaJson(arena, entry.get("inputSchema")) catch return null;
         found.append(arena, .{
             .name = kept_name,
             .exposed = exposed,

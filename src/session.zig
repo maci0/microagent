@@ -784,59 +784,56 @@ const LogName = struct {
 fn logName(name: []const u8) ?LogName {
     if (!std.mem.endsWith(u8, name, ".jsonl")) return null;
     const stem = name[0 .. name.len - ".jsonl".len];
-    // One walk names the dash, proves both numbers digits, and accumulates
-    // both values, where this used the dash scan, two `allDigits` scans and
-    // two `parseInt` walks over the same bytes -- five passes over a name
-    // the pruner asks about once per file per run. The verdicts are the
-    // same, in the same order: stamp digits first (empty refuses), then the
-    // leading-zero spelling, then the attempt digits (a trailing dash
-    // refuses through the empty check), then its leading zero, and a value
-    // past the integer width refuses where `parseInt` refused. Overflow is
-    // checked before each multiply-add, the check `parseInt` makes, so a
-    // stamp too wide for `u128` still refuses rather than wrapping onto a
-    // live log's key. The accumulation itself is the only new arithmetic;
-    // the accept/refuse calls around it are unchanged.
-    var stamp: u128 = 0;
+    if (stem.len == 0) return null;
+    // Fast u64 accumulation for the first 19 digits (10^19 - 1 < maxInt(u64),
+    // covering every real nanosecond timestamp through year 2262) avoids a
+    // checked 128-bit multiply per digit, promoting to checked u128 only past
+    // 19 digits. Verdicts are identical for every edge case (empty, leading
+    // zero, trailing dash, `-0`, non-digit, u128/usize overflow).
+    var stamp64: u64 = 0;
+    var stamp128: u128 = 0;
+    var wide_stamp = false;
     var attempt: usize = 0;
-    var at: usize = 0;
-    var in_attempt = false;
     var stamp_digits: usize = 0;
     var attempt_digits: usize = 0;
-    while (at < stem.len) : (at += 1) {
-        const c = stem[at];
+    var in_attempt = false;
+    const safe_usize_digits: usize = if (@sizeOf(usize) >= 8) 19 else 9;
+
+    for (stem) |c| {
         if (!in_attempt and c == '-') {
             in_attempt = true;
             continue;
         }
-        if (!std.ascii.isDigit(c)) return null;
-        const digit: u8 = c - '0';
+        const digit = c -% '0';
+        if (digit > 9) return null;
         if (!in_attempt) {
             stamp_digits += 1;
-            stamp = std.math.mul(u128, stamp, 10) catch return null;
-            stamp = std.math.add(u128, stamp, digit) catch return null;
+            if (!wide_stamp) {
+                if (stamp_digits <= 19) {
+                    stamp64 = stamp64 * 10 + digit;
+                } else {
+                    wide_stamp = true;
+                    stamp128 = @as(u128, stamp64) * 10 + digit;
+                }
+            } else {
+                stamp128 = std.math.mul(u128, stamp128, 10) catch return null;
+                stamp128 = std.math.add(u128, stamp128, digit) catch return null;
+            }
         } else {
             attempt_digits += 1;
-            attempt = std.math.mul(usize, attempt, 10) catch return null;
-            attempt = std.math.add(usize, attempt, digit) catch return null;
+            if (attempt_digits <= safe_usize_digits) {
+                attempt = attempt * 10 + digit;
+            } else {
+                attempt = std.math.mul(usize, attempt, 10) catch return null;
+                attempt = std.math.add(usize, attempt, digit) catch return null;
+            }
         }
     }
     if (stamp_digits == 0) return null;
-    // The spellings are the ones `{d}` writes: no leading zero on either
-    // number, and no `-0` suffix, because attempt zero is the plain name.
-    // Without that, `00012.jsonl` and `12-0.jsonl` both parsed as the plain
-    // stamp-12 log this program wrote, so a foreign name sharing the key
-    // occupied a window slot beside it and the tie broke on the path --
-    // the retention window could delete the foreign file, or the real log,
-    // whichever sorted first.
     if (stamp_digits > 1 and stem[0] == '0') return null;
-    // A dash is the start of an attempt number, so it is only a dash this
-    // program wrote when a number follows it: `createSessionLog` never writes
-    // a trailing dash. Without that, `5-.jsonl` parsed as the plain log for
-    // stamp 5 and the retention window deleted it, and a name this program
-    // never wrote is not the pruner's to delete however old it looks.
     if (in_attempt and attempt_digits == 0) return null;
     if (in_attempt and stem[stamp_digits + 1] == '0') return null;
-    return .{ .stamp = stamp, .attempt = attempt };
+    return .{ .stamp = if (wide_stamp) stamp128 else stamp64, .attempt = attempt };
 }
 
 /// Deletes the oldest logs past `max_session_logs`, and every log older than
@@ -907,14 +904,102 @@ fn partialList(io: Io, arena: std.mem.Allocator, shown: []const u8, seen: usize,
 /// the same reason the update lock file is kept (see `install_lock_suffix`).
 const prune_lock_name = ".prune.lock";
 
+const digits_100: [200]u8 = blk: {
+    var tbl: [200]u8 = undefined;
+    for (0..100) |i| {
+        tbl[i * 2] = @intCast('0' + (i / 10));
+        tbl[i * 2 + 1] = @intCast('0' + (i % 10));
+    }
+    break :blk tbl;
+};
+
+fn formatU64Dec(buf: []u8, val: u64) usize {
+    var tmp: [20]u8 = undefined;
+    var n = val;
+    var pos: usize = tmp.len;
+    while (n >= 100) {
+        const rem: usize = @intCast((n % 100) * 2);
+        n /= 100;
+        pos -= 2;
+        tmp[pos] = digits_100[rem];
+        tmp[pos + 1] = digits_100[rem + 1];
+    }
+    if (n >= 10) {
+        const rem: usize = @intCast(n * 2);
+        pos -= 2;
+        tmp[pos] = digits_100[rem];
+        tmp[pos + 1] = digits_100[rem + 1];
+    } else {
+        pos -= 1;
+        tmp[pos] = @intCast('0' + n);
+    }
+    const len = tmp.len - pos;
+    @memcpy(buf[0..len], tmp[pos..]);
+    return len;
+}
+
 /// Formats a canonical `LogName` back into its exact filename (`<stamp>.jsonl`
 /// or `<stamp>-<attempt>.jsonl`). Because `logName` accepts only canonical
 /// `{d}` spellings with no leading zeros and no `-0`, this is an exact inverse.
 fn formatLogName(buf: *[80]u8, key: LogName) []const u8 {
+    if (key.stamp <= std.math.maxInt(u64)) {
+        var len = formatU64Dec(buf, @intCast(key.stamp));
+        if (key.attempt != 0) {
+            buf[len] = '-';
+            len += 1;
+            len += formatU64Dec(buf[len..], @intCast(key.attempt));
+        }
+        @memcpy(buf[len..][0..".jsonl".len], ".jsonl");
+        return buf[0 .. len + ".jsonl".len];
+    }
     if (key.attempt == 0) {
         return std.fmt.bufPrint(buf, "{d}.jsonl", .{key.stamp}) catch unreachable;
     }
     return std.fmt.bufPrint(buf, "{d}-{d}.jsonl", .{ key.stamp, key.attempt }) catch unreachable;
+}
+
+fn logNameLessThan(_: void, a: LogName, b: LogName) bool {
+    return a.olderThan(b);
+}
+
+/// Introselect: partitions `items` in O(N) average / O(N log N) worst-case time
+/// so that `items[0..k]` contains the `k` oldest entries and `items[k..]` the rest.
+fn selectOldest(items: []LogName, k: usize) void {
+    if (k == 0 or k >= items.len) return;
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    var depth: usize = 2 * (@bitSizeOf(usize) - @clz(items.len));
+    while (hi - lo > 32) {
+        if (depth == 0) {
+            std.mem.sort(LogName, items[lo..hi], {}, logNameLessThan);
+            return;
+        }
+        depth -= 1;
+        const mid = lo + (hi - lo) / 2;
+        const last = hi - 1;
+        if (items[mid].olderThan(items[lo])) std.mem.swap(LogName, &items[lo], &items[mid]);
+        if (items[last].olderThan(items[lo])) std.mem.swap(LogName, &items[lo], &items[last]);
+        if (items[last].olderThan(items[mid])) std.mem.swap(LogName, &items[mid], &items[last]);
+        const pivot = items[mid];
+        var i = lo;
+        var j = hi;
+        while (true) {
+            while (items[i].olderThan(pivot)) i += 1;
+            j -= 1;
+            while (pivot.olderThan(items[j])) j -= 1;
+            if (i >= j) break;
+            std.mem.swap(LogName, &items[i], &items[j]);
+            i += 1;
+        }
+        const split = j + 1;
+        if (k == split) return;
+        if (k < split) {
+            hi = split;
+        } else {
+            lo = split;
+        }
+    }
+    std.mem.sort(LogName, items[lo..hi], {}, logNameLessThan);
 }
 
 fn pruneSessionsTo(io: Io, arena: std.mem.Allocator, session_dir: []const u8, keep: usize, now_ns: i128) usize {
@@ -950,13 +1035,13 @@ fn pruneSessionsToShown(io: Io, arena: std.mem.Allocator, session_dir: []const u
 
     // Flat `LogName` keys in a 256-entry stack buffer (covering the 200-log
     // retention window with zero heap allocations and zero run-arena retention),
-    // spilling to a temporary local arena only when a store has >256 logs.
+    // spilling directly to `page_allocator` (so growth remaps/frees old pages
+    // rather than retaining dead doubling slabs in an arena) when >256 logs exist.
     const stack_cap = 256;
     var stack_buf: [stack_cap]LogName = undefined;
     var stack_len: usize = 0;
-    var overflow_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer overflow_arena.deinit();
     var overflow_list: std.ArrayList(LogName) = .empty;
+    defer overflow_list.deinit(std.heap.page_allocator);
     var using_overflow = false;
 
     // The expiry cutoff is a frame invariant of this walk: one reading
@@ -985,8 +1070,7 @@ fn pruneSessionsToShown(io: Io, arena: std.mem.Allocator, session_dir: []const u
                     stack_buf[stack_len] = key;
                     stack_len += 1;
                 } else {
-                    const ov_alloc = overflow_arena.allocator();
-                    overflow_list.ensureTotalCapacity(ov_alloc, stack_cap * 2) catch |err| {
+                    overflow_list.ensureTotalCapacity(std.heap.page_allocator, stack_cap * 2) catch |err| {
                         const shown = shown_cache orelse chat.safeTextAll(arena, session_dir);
                         partialList(io, arena, shown, stack_len, err);
                         return 0;
@@ -996,7 +1080,7 @@ fn pruneSessionsToShown(io: Io, arena: std.mem.Allocator, session_dir: []const u
                     using_overflow = true;
                 }
             } else {
-                overflow_list.append(overflow_arena.allocator(), key) catch |err| {
+                overflow_list.append(std.heap.page_allocator, key) catch |err| {
                     const shown = shown_cache orelse chat.safeTextAll(arena, session_dir);
                     partialList(io, arena, shown, overflow_list.items.len, err);
                     return 0;
@@ -1010,39 +1094,49 @@ fn pruneSessionsToShown(io: Io, arena: std.mem.Allocator, session_dir: []const u
     // deleted and sorting is unnecessary.
     if (items.len <= keep and !any_expired) return 0;
 
-    // Sorted oldest first, so the count window and the age window are both
-    // monotone along the list and the logs to delete are one prefix of it: the
-    // first entry that is neither over the count nor past the age ends the
-    // walk, and nothing after it is deletable.
-    std.mem.sort(LogName, items, {}, struct {
-        fn lessThan(_: void, a: LogName, b: LogName) bool {
-            return a.olderThan(b);
-        }
-    }.lessThan);
-
+    // `expiredBefore` is monotone decreasing in `stamp`, so if any entry is
+    // expired, the minimum (oldest) entry is guaranteed expired.
+    const first_expired = any_expired;
+    const kept_from = items.len -| keep;
     var deleting: usize = 0;
     var age_deleting: usize = 0;
-    var first_expired = false;
-    const kept_from = items.len -| keep;
-    var i: usize = 0;
-    while (i < items.len) : (i += 1) {
-        // Over-count once the index has passed the kept tail. `len -| keep`
-        // saturates to the whole store for a `keep` past its size -- the
-        // same window `i +| keep` saturating compare named -- without the
-        // per-step saturating add against a frame-constant `len`.
-        const over_count = i < kept_from;
-        const expired = expiredBefore(items[i].stamp, cutoff);
-        if (i == 0) first_expired = expired;
-        if (!over_count and !expired) break;
-        // Stop at the age cap: the prefix stays valid, the rest is left for a
-        // later run, and the report below names the capped pass rather than
-        // claiming the whole store was inside both windows.
-        if (!over_count and age_deleting >= max_age_prune_per_pass) break;
-        if (!over_count) age_deleting += 1;
-        deleting += 1;
+    var capped = false;
+
+    if (items.len <= 512) {
+        // Small store: full sort is microseconds and keeps deterministic delete order.
+        std.mem.sort(LogName, items, {}, logNameLessThan);
+        var i: usize = 0;
+        while (i < items.len) : (i += 1) {
+            const over_count = i < kept_from;
+            const expired = expiredBefore(items[i].stamp, cutoff);
+            if (!over_count and !expired) break;
+            if (!over_count and age_deleting >= max_age_prune_per_pass) break;
+            if (!over_count) age_deleting += 1;
+            deleting += 1;
+        }
+        capped = i < items.len and age_deleting >= max_age_prune_per_pass;
+    } else {
+        // Large store (10k+ sessions): O(N) selection partitions the `kept_from`
+        // oldest over-count entries from the `keep`-entry tail without sorting
+        // the entire directory. Only sort the `keep`-entry tail if expired logs exist.
+        if (kept_from > 0 and kept_from < items.len) {
+            selectOldest(items, kept_from);
+        }
+        deleting = kept_from;
+        if (any_expired and kept_from < items.len) {
+            const tail = items[kept_from..];
+            std.mem.sort(LogName, tail, {}, logNameLessThan);
+            var j: usize = 0;
+            while (j < tail.len) : (j += 1) {
+                if (!expiredBefore(tail[j].stamp, cutoff)) break;
+                if (age_deleting >= max_age_prune_per_pass) break;
+                age_deleting += 1;
+                deleting += 1;
+            }
+            capped = j < tail.len and age_deleting >= max_age_prune_per_pass;
+        }
     }
     if (deleting == 0) return 0;
-    const capped = i < items.len and age_deleting >= max_age_prune_per_pass;
 
     var failed: usize = 0;
     var first_err: ?anyerror = null;
@@ -3465,4 +3559,51 @@ test "threaded session records equal the inline records byte for byte" {
         try std.testing.expect(std.mem.eql(u8, want_one, with_newline) or std.mem.eql(u8, want_two, with_newline));
     }
     for (seen[1..]) |was_seen| try std.testing.expect(was_seen);
+}
+
+test "selectOldest partitions the k oldest entries across scrambled and duplicate inputs" {
+    const gpa = std.testing.allocator;
+    const n = 1024;
+    const items = try gpa.alloc(LogName, n);
+    defer gpa.free(items);
+
+    // Scrambled unique stamps
+    for (0..n) |i| {
+        items[i] = .{ .stamp = (i *% 2654435761) % n, .attempt = i % 3 };
+    }
+    const k = n - 200;
+    selectOldest(items, k);
+    var max_left = items[0];
+    for (items[1..k]) |item| {
+        if (max_left.olderThan(item)) max_left = item;
+    }
+    for (items[k..]) |item| {
+        try std.testing.expect(!item.olderThan(max_left));
+    }
+
+    // All-equal stamps (adversarial pivot case)
+    for (0..n) |i| {
+        items[i] = .{ .stamp = 1_750_000_000_000_000_000, .attempt = 0 };
+    }
+    selectOldest(items, k);
+    try std.testing.expectEqual(@as(u128, 1_750_000_000_000_000_000), items[k].stamp);
+}
+
+test "formatLogName and logName round-trip across u64 and u128 boundaries" {
+    const cases = [_]LogName{
+        .{ .stamp = 0, .attempt = 0 },
+        .{ .stamp = 9, .attempt = 1 },
+        .{ .stamp = 10, .attempt = 12 },
+        .{ .stamp = 999_999_999_999_999_999, .attempt = 0 },
+        .{ .stamp = 1_750_000_000_000_000_000, .attempt = 7 },
+        .{ .stamp = std.math.maxInt(u64), .attempt = 0 },
+        .{ .stamp = @as(u128, std.math.maxInt(u64)) + 1, .attempt = 2 },
+        .{ .stamp = std.math.maxInt(u128), .attempt = 0 },
+    };
+    var buf: [80]u8 = undefined;
+    for (cases) |c| {
+        const name = formatLogName(&buf, c);
+        const parsed = logName(name) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(c, parsed);
+    }
 }

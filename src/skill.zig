@@ -581,22 +581,10 @@ pub fn openNoBlock(io: Io, dir: std.Io.Dir, rel: []const u8) Io.File.OpenError!I
         error.NameTooLong => error.NameTooLong,
         else => error.Unexpected,
     };
-    errdefer if (builtin.target.os.tag == .linux) {
-        _ = std.posix.system.close(fd);
-    } else {
-        _ = std.c.close(fd);
-    };
-    if (@hasField(std.posix.O, "NONBLOCK")) {
-        const cur = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(u32, 0));
-        if (std.posix.errno(cur) != .SUCCESS) return error.Unexpected;
-        var fl: std.posix.O = undefined;
-        @memcpy(std.mem.asBytes(&fl), std.mem.asBytes(&cur)[0..@sizeOf(std.posix.O)]);
-        fl.NONBLOCK = false;
-        var cleared: usize = 0;
-        @memcpy(std.mem.asBytes(&cleared)[0..@sizeOf(std.posix.O)], std.mem.asBytes(&fl));
-        const set = std.posix.system.fcntl(fd, std.posix.F.SETFL, cleared);
-        if (std.posix.errno(set) != .SUCCESS) return error.Unexpected;
-    }
+    // O_NONBLOCK prevents blocking on a FIFO during openat and is a no-op on
+    // regular files; every caller immediately fstats the returned handle and
+    // rejects non-regular files, so clearing O_NONBLOCK via two fcntl syscalls
+    // is unnecessary.
     return .{ .handle = fd, .flags = .{ .nonblocking = false } };
 }
 
@@ -804,24 +792,18 @@ fn fieldValue(line: []const u8, colon: usize) []const u8 {
 /// already applied to the same file, so a skill whose file grew past the cap
 /// between the two reads is reported rather than loaded.
 fn load(io: Io, arena: std.mem.Allocator, skill: *const Skill) ![]const u8 {
-    // The stat judges the name, the fstat below judges the opened handle:
-    // a statFile alone judged a different file than the read that followed
-    // it, so a skill path swapped between the two lookups loaded whatever
-    // the second name pointed at -- a directory's error, or a file past
-    // the cap discovery refused -- instead of the NotFile or StreamTooLong
-    // this one names. The first stat also refuses a pipe without opening
-    // it; a FIFO swapped in after it would block a plain open until a
-    // writer arrived, which `openNoBlock` answers at once so the fstat
-    // below names it NotFile instead.
-    const named = std.Io.Dir.cwd().statFile(io, skill.path, .{}) catch |err|
-        return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
-    if (named.kind != .file) return arena.print("error: cannot read skill {s}: NotFile", .{skill.name});
-    var file = openNoBlock(io, std.Io.Dir.cwd(), skill.path) catch |err|
-        return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
+    // Open non-blocking first, then judge the opened handle via fstat:
+    // eliminates the redundant path-lookup statFile and the TOCTOU window
+    // between stat and open while still refusing FIFOs without blocking.
+    var file = openNoBlock(io, std.Io.Dir.cwd(), skill.path) catch |err| switch (err) {
+        error.IsDir => return arena.print("error: cannot read skill {s}: NotFile", .{skill.name}),
+        else => return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) }),
+    };
     defer file.close(io);
     const stat = file.stat(io) catch |err|
         return arena.print("error: cannot read skill {s}: {s}", .{ skill.name, @errorName(err) });
     if (stat.kind != .file) return arena.print("error: cannot read skill {s}: NotFile", .{skill.name});
+    if (stat.size > max_skill_bytes) return arena.print("error: cannot read skill {s}: StreamTooLong", .{skill.name});
     var reader = file.reader(io, &.{});
     const text = reader.interface.allocRemaining(arena, .limited(max_skill_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return arena.print("error: cannot read skill {s}: OutOfMemory", .{skill.name}),
