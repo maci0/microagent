@@ -8,22 +8,19 @@
     .ftxt { fill: #0d1117; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; pointer-events: none; }
   </style>
   <rect class="bg" width="1160" height="338" rx="10"/>
-  <text class="title" x="14" y="28">CPU Instruction Flamegraph — microagent v0.52.0 5,000-Frame Loopback Run (ReleaseFast, Zig 0.17.1)</text>
-  <text class="sub" x="14" y="46">Valgrind Callgrind (Ir = 6,993,146 total retired instructions — down 74.1% from 27.0M). Hover any frame for exact Ir &amp; %.</text>
-  <g class="frame"><title>all (5,000-frame loopback run) (6,993,146 Ir, 100.00%)</title><rect x="14.0" y="303.0" width="1132.0" height="19" fill="#d29922"/><text class="ftxt" x="17.0" y="316.0">all (5,000-frame loopback run)</text></g>
-  <g class="frame"><title>(below main) (5,281,641 Ir, 75.53%)</title><rect x="14.0" y="283.0" width="855.0" height="19" fill="rgb(236,167,53)"/><text class="ftxt" x="17.0" y="296.0">(below main)</text></g>
-  <g class="frame"><title>start.posixCallMainAndExit (5,281,637 Ir, 75.53%)</title><rect x="14.0" y="263.0" width="855.0" height="19" fill="rgb(218,106,54)"/><text class="ftxt" x="17.0" y="276.0">start.posixCallMainAndExit</text></g>
-  <g class="frame"><title>main.runMain (5,277,615 Ir, 75.47%)</title><rect x="14.0" y="243.0" width="854.3" height="19" fill="rgb(224,148,72)"/><text class="ftxt" x="17.0" y="256.0">main.runMain</text></g>
-  <g class="frame"><title>main.run (5,249,074 Ir, 75.06%)</title><rect x="14.0" y="223.0" width="849.7" height="19" fill="rgb(246,122,48)"/><text class="ftxt" x="17.0" y="236.0">main.run</text></g>
-  <g class="frame"><title>main.runTurn (5,246,889 Ir, 75.03%)</title><rect x="14.0" y="203.0" width="849.3" height="19" fill="rgb(246,122,48)"/><text class="ftxt" x="17.0" y="216.0">main.runTurn</text></g>
-  <g class="frame"><title>main.streamChat (5,241,805 Ir, 74.96%)</title><rect x="14.0" y="183.0" width="848.5" height="19" fill="rgb(249,93,77)"/><text class="ftxt" x="17.0" y="196.0">main.streamChat</text></g>
-  <g class="frame"><title>main.streamChatRetrying (5,241,684 Ir, 74.95%)</title><rect x="14.0" y="163.0" width="848.5" height="19" fill="rgb(246,187,68)"/><text class="ftxt" x="17.0" y="176.0">main.streamChatRetrying</text></g>
-  <g class="frame"><title>main.streamChatOnce (5,241,599 Ir, 74.95%)</title><rect x="14.0" y="143.0" width="848.5" height="19" fill="rgb(244,108,77)"/><text class="ftxt" x="17.0" y="156.0">main.streamChatOnce</text></g>
-  <g class="frame"><title>main.applyStreamLine (4,662,453 Ir, 66.67%)</title><rect x="14.0" y="123.0" width="754.7" height="19" fill="rgb(239,138,47)"/><text class="ftxt" x="17.0" y="136.0">main.applyStreamLine</text></g>
-  <g class="frame"><title>stream.FastFrameParser.parseOptionalString (767,853 Ir, 10.98%)</title><rect x="14.0" y="103.0" width="124.3" height="19" fill="rgb(242,94,71)"/><text class="ftxt" x="17.0" y="116.0">stream.FastFrame…</text></g>
-  <g class="frame"><title>memset (425,085 Ir, 6.08%)</title><rect x="138.3" y="103.0" width="68.8" height="19" fill="rgb(234,88,62)"/><text class="ftxt" x="141.3" y="116.0">memset</text></g>
-  <g class="frame"><title>stream.appendStreamed (342,898 Ir, 4.90%)</title><rect x="207.1" y="103.0" width="55.5" height="19" fill="rgb(244,108,77)"/><text class="ftxt" x="210.1" y="116.0">stream…</text></g>
-  <g class="frame"><title>memcpy (114,357 Ir, 1.64%)</title><rect x="207.1" y="83.0" width="18.5" height="19" fill="rgb(235,110,70)"/></g>
-  <g class="frame"><title>mem.eql (205,079 Ir, 2.93%)</title><rect x="262.6" y="103.0" width="33.2" height="19" fill="rgb(236,167,53)"/><text class="ftxt" x="265.6" y="116.0">mem…</text></g>
-  <g class="frame"><title>chat.recordServed (135,027 Ir, 1.93%)</title><rect x="295.8" y="103.0" width="21.9" height="19" fill="rgb(220,120,60)"/></g>
+  <text class="title" x="14" y="28">CPU Instruction Flamegraph — microagent v0.53.0 5,000-Frame Loopback Run (ReleaseFast, Zig 0.17.1)</text>
+  <text class="sub" x="14" y="46">Valgrind Callgrind (Ir = 4,498,046 total retired instructions — down 83.3% from 27.0M). Hover any frame for exact Ir &amp; %.</text>
+  <g class="frame"><title>all (5,000-frame loopback run) (4,498,046 Ir, 100.00%)</title><rect x="14.0" y="303.0" width="1132.0" height="19" fill="#d29922"/><text class="ftxt" x="17.0" y="316.0">all (5,000-frame loopback run)</text></g>
+  <g class="frame"><title>(below main) (2,786,595 Ir, 61.95%)</title><rect x="14.0" y="283.0" width="701.3" height="19" fill="rgb(236,167,53)"/><text class="ftxt" x="17.0" y="296.0">(below main)</text></g>
+  <g class="frame"><title>start.posixCallMainAndExit (2,786,591 Ir, 61.95%)</title><rect x="14.0" y="263.0" width="701.3" height="19" fill="rgb(218,106,54)"/><text class="ftxt" x="17.0" y="276.0">start.posixCallMainAndExit</text></g>
+  <g class="frame"><title>main.runMain (2,782,569 Ir, 61.86%)</title><rect x="14.0" y="243.0" width="700.3" height="19" fill="rgb(224,148,72)"/><text class="ftxt" x="17.0" y="256.0">main.runMain</text></g>
+  <g class="frame"><title>main.run (2,754,028 Ir, 61.23%)</title><rect x="14.0" y="223.0" width="693.1" height="19" fill="rgb(246,122,48)"/><text class="ftxt" x="17.0" y="236.0">main.run</text></g>
+  <g class="frame"><title>main.runTurn (2,751,843 Ir, 61.18%)</title><rect x="14.0" y="203.0" width="692.5" height="19" fill="rgb(246,122,48)"/><text class="ftxt" x="17.0" y="216.0">main.runTurn</text></g>
+  <g class="frame"><title>main.streamChat (2,746,759 Ir, 61.07%)</title><rect x="14.0" y="183.0" width="691.3" height="19" fill="rgb(249,93,77)"/><text class="ftxt" x="17.0" y="196.0">main.streamChat</text></g>
+  <g class="frame"><title>main.streamChatRetrying (2,746,638 Ir, 61.06%)</title><rect x="14.0" y="163.0" width="691.2" height="19" fill="rgb(246,187,68)"/><text class="ftxt" x="17.0" y="176.0">main.streamChatRetrying</text></g>
+  <g class="frame"><title>main.streamChatOnce (2,746,553 Ir, 61.06%)</title><rect x="14.0" y="143.0" width="691.2" height="19" fill="rgb(244,108,77)"/><text class="ftxt" x="17.0" y="156.0">main.streamChatOnce</text></g>
+  <g class="frame"><title>main.applyStreamLine (2,167,407 Ir, 48.19%)</title><rect x="14.0" y="123.0" width="545.5" height="19" fill="rgb(239,138,47)"/><text class="ftxt" x="17.0" y="136.0">main.applyStreamLine</text></g>
+  <g class="frame"><title>mem.eql (390,110 Ir, 8.67%)</title><rect x="14.0" y="103.0" width="98.2" height="19" fill="rgb(236,167,53)"/><text class="ftxt" x="17.0" y="116.0">mem.eql</text></g>
+  <g class="frame"><title>stream.appendStreamed (342,898 Ir, 7.62%)</title><rect x="112.2" y="103.0" width="86.3" height="19" fill="rgb(244,108,77)"/><text class="ftxt" x="115.2" y="116.0">stream.app…</text></g>
+  <g class="frame"><title>memcpy (114,357 Ir, 2.54%)</title><rect x="112.2" y="83.0" width="28.8" height="19" fill="rgb(235,110,70)"/></g>
 </svg>

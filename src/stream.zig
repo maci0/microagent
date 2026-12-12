@@ -1090,7 +1090,17 @@ const FastFrameParser = struct {
         self.skipWs();
         try self.expectByte('{');
         self.skipWs();
-        frame.* = .{};
+        // Initialize only the active header fields instead of `frame.* = .{}` so
+        // LLVM does not emit a `memset` across the entire struct (usage + tool_calls).
+        frame.model = null;
+        frame.system_fingerprint = null;
+        frame.has_usage = false;
+        frame.has_choice = false;
+        frame.finish_reason = null;
+        frame.has_delta = false;
+        frame.content = null;
+        frame.reasoning_content = null;
+        frame.tool_calls_len = 0;
         if (self.pos < self.s.len and self.s[self.pos] == '}') {
             self.pos += 1;
         } else {
@@ -1202,7 +1212,8 @@ fn applyDeclared(
     var fast_parser: FastFrameParser = .{ .s = stripped, .unescape_buf = &unescape_buf };
     var ff: FastFrame = undefined;
     if (fast_parser.parseRoot(&ff)) |_| {
-        try chat_mod.recordServed(gpa, result, ff.model, ff.system_fingerprint);
+        if (ff.model != null or ff.system_fingerprint != null)
+            try chat_mod.recordServed(gpa, result, ff.model, ff.system_fingerprint);
         if (ff.has_usage) applyFastUsage(result, ff.usage);
         if (!ff.has_choice) return true;
         if (ff.finish_reason) |fr| try chat_mod.keepChanged(gpa, &result.finish_reason, fr);
@@ -1882,11 +1893,18 @@ fn applyCallDeltaIdx(
 // Borrow only a complete, unescaped, content-only delta. Extra fields and
 // partial strings have to reach the full parser before anything is applied.
 fn plainDelta(json: []const u8) ?[]const u8 {
-    const prefix = "{\"choices\":[{\"delta\":{\"content\":\"";
+    const compact = "{\"choices\":[{\"delta\":{\"content\":\"";
+    const spaced = "{\"choices\": [{\"delta\": {\"content\": \"";
     const suffix = "\"}}]}";
-    if (json.len < prefix.len + suffix.len) return null;
-    if (!std.mem.startsWith(u8, json, prefix) or !std.mem.endsWith(u8, json, suffix)) return null;
-    const inner = json[prefix.len .. json.len - suffix.len];
+    const prefix_len: usize = if (std.mem.startsWith(u8, json, compact))
+        compact.len
+    else if (std.mem.startsWith(u8, json, spaced))
+        spaced.len
+    else
+        return null;
+    if (json.len < prefix_len + suffix.len) return null;
+    if (!std.mem.endsWith(u8, json, suffix)) return null;
+    const inner = json[prefix_len .. json.len - suffix.len];
     if (scanAsciiJsonString(inner, 0) != inner.len) return null;
     return inner;
 }

@@ -24,3 +24,37 @@ record rejected proposals and their reasons under
   writer, an SSE parser for Claude's events, a send-time conversion from the stored
   OpenAI-format history, and a config key choosing the API. Vertex AI also needs a
   GCP OAuth token microagent cannot mint.
+
+## Zero-footprint roadmap candidates
+
+Because `.rodata.hot` (< 64 kB), `.rodata.cold`, `.hot`, and zero-work startup guards keep
+untriggered code and strings off resident pages, each opt-in feature below adds 0 kB to
+default-run peak RSS when unconfigured (using `chat.coldBytes` and cold/early guards):
+
+- **Parallel read-only tool calls.** Run independent read-only calls (`read`, `search`,
+  `ast`, read-only `git`) concurrently in one turn over the existing `Io.Threaded` pool
+  and `LockedArena` inside `runTurnTools`, cutting multi-file exploration latency 3-5x.
+- **Session resume and fork (`--resume <id|last>`, `--fork <id>`).** Replay prior messages
+  from the existing session log store into `msgs` when requested, without changing default
+  one-shot startup.
+- **Lifecycle hooks (`pre_tool`, `post_tool`, `on_edit`, `on_stop`).** Run user-configured
+  shell commands (formatters, linters, or policy gates) from `config.toml` around tool
+  calls or edits, guarded on `hooks.len != 0`.
+- **Scoped subagents via self-exec.** Spawn a sandboxed child `microagent` (~0.5 MB RSS,
+  ~130 us startup) with a capped turn/token budget and isolated context that returns to
+  0 kB on exit.
+- **Lightweight LSP diagnostics (reusing stdio JSON-RPC).** Reuse the bounded stdio
+  JSON-RPC framing from `src/mcp.zig` behind an opt-in `[lsp]` config to query
+  `zls`, `pyright`, `rust-analyzer`, or `tsserver` for compiler/type errors right after
+  edits, at 0 kB RSS when unconfigured.
+- **Structured output (`--output-schema <file>`) and `--output-file <path>`.** Pass
+  `response_format` JSON Schema and write the final answer cleanly to a file for CI and
+  benchmark pipelines.
+- **Multimodal image attachments (`--image <path>`).** Base64-encode local PNG, JPEG, or
+  WebP files into OpenAI `image_url` content parts for UI and visual debugging, guarded
+  on `images.len != 0` so text-only runs pay 0 kB.
+- **Opt-in built-in `fetch` tool.** Reuse the existing zero-libc HTTPS/TLS/decompression
+  client in `std.http.Client` and `src/net.zig` with SSRF/loopback guards and byte caps
+  so runs can read web documentation without an external MCP server.
+- **Symbol outline and repo-map mode.** Extract compact file and symbol signatures via
+  existing `ast-grep` / `rg` for lower exploration input-token spend.
