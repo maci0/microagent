@@ -14,6 +14,24 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.46.0] - 2026-12-12
+
+### Changed
+
+- Memory & code layout (`src/linux-x86_64.ld`, `src/main.zig`, `src/stream.zig`):
+  - Re-profiled Linux x86_64 `ReleaseSmall` hot text layout (`src/linux-x86_64.ld`)
+    with Valgrind Lackey across 1-frame and 1,200-frame traces (418 hot sections
+    including generic stdlib instantiations), dropping `make memory` peak RSS to
+    **968 kB** (1 frame, -168 kB vs `v0.45.0`), **1096 kB** (5,000 frames,
+    -128 kB vs `d426d0d`), and **1480 kB** (50,000 frames, -128 kB vs `d426d0d`),
+    passing all three RSS budgets with zero variance.
+  - Lazily initialized the 64 KiB REPL `stdin` buffer in `runMain` only when
+    reading REPL input and trimmed `sendRequest`'s write chunk to 8 KiB on
+    `io_scratch`, cutting `VmStk` from 340 kB to 204 kB (-40%) on one-shot runs.
+  - Switched `appendStreamed` (`src/stream.zig`) to grow `result.content` in
+    64 KiB linear steps past 64 KiB instead of 2x doubling, reducing peak RSS
+    on long streaming responses.
+
 ## [0.45.0] - 2026-12-12
 
 ### Changed
@@ -4404,7 +4422,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.45.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.46.0...HEAD
+[0.46.0]: https://github.com/maci0/microagent/compare/v0.45.0...v0.46.0
 [0.45.0]: https://github.com/maci0/microagent/compare/v0.44.0...v0.45.0
 [0.44.0]: https://github.com/maci0/microagent/compare/v0.43.0...v0.44.0
 [0.43.0]: https://github.com/maci0/microagent/compare/v0.42.0...v0.43.0
