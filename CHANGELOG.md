@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.43.0] - 2026-12-12
+
 ### Added
 
 - `make memory` checks peak resident memory for short and long responses on x86_64 Linux.
@@ -27,11 +29,49 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   recorded while escaping each result.
 - Linux x86_64 ReleaseSmall builds group frequently used functions together
   to reduce resident memory on short requests.
+- Stream frame parsing (`src/stream.zig`): added a single-pass, zero-allocation
+  `@Vector(16, u8)` SIMD JSON fast path (`FastFrameParser`) and a stack-backed
+  JSON object validator for tool arguments, falling back to `std.json` for
+  `\uXXXX`, non-ASCII, or malformed frames.
+- JSON and terminal escaping (`src/chat.zig`, `src/net.zig`): upgraded
+  `writeJsonString`, `safeText`, `terminalSafe`, `terminalSafeAnswer`,
+  `hasHeaderControlBytes`, and `allAscii` to `@Vector(16, u8)` SIMD scanning
+  with batched `\u00xx` writes and a fast-reject check in `isInvisibleFormat`.
+- File reading and editing (`src/tool.zig`): rewrote `readLines` to stream
+  directly into a 64 KiB stack chunk with zero heap allocations during skipped
+  offsets and no intermediate `rest` doubling buffer; replaced full-file
+  snapshots and rereads in `toolEdit`/`toolMultiEdit`/`changedSinceRead` with
+  a 32-byte Blake3 `FileDigest` and streaming hash verification (saving up to
+  16 MB per edited file).
+- Request building, MCP, ACP, and copy runtime (`src/main.zig`, `src/mcp.zig`,
+  `src/acp.zig`, `src/copy.zig`, `build.zig`): wrote `buildBody` in a single
+  allocation, cached pre-serialized per-server MCP `toolsJson` fragments,
+  shared MCP HTTP/decompress buffers and bypassed decompression on `identity`
+  responses, reused per-server MCP scratch arenas and cursor-based stdio
+  framing, zero-copied single-text ACP prompts, upgraded `ReleaseSmall`
+  `memcpy`/`memmove` to 16-byte SIMD (64 B/iter) with a SIMD `memset` export,
+  and stripped unwind tables from `copy_module`.
 
 ### Fixed
 
 - The instruction benchmark preserves the final newline in the embedded configuration
   and counts one test import block again.
+- Per-turn (`turn_state`) and per-frame (`frame_arena_state`) arenas in
+  `src/main.zig` are now backed by `std.heap.page_allocator` instead of the
+  process-lifetime run arena, so `reset(.{ .retain_with_limit = ... })` and
+  `deinit()` actually release excess memory back to the OS on long/REPL/ACP
+  runs while keeping 4 KiB page granularity.
+- `pruneSessionsTo` in `src/session.zig` no longer leaks filename copies and
+  sort buffers into the process-lifetime run arena, uses a stack buffer for up
+  to 256 session logs (temporary local arena beyond that), and skips sorting
+  when no logs are expired or over the retention limit.
+- `terminalSafeAnswer` in `src/chat.zig` no longer falls back permanently to
+  byte-by-byte scanning after the first newline/tab/CR and no longer
+  over-reserves 4x the input length in the arena.
+- `readAgentsFile` in `src/main.zig` sizes its allocation from `fstat` instead
+  of unconditionally reserving 128 KiB per instruction file, and `isEdit`
+  fast-rejects non-rewrite `ast` calls and parses on a stack buffer before
+  falling back to `page_allocator`.
 
 ## [0.42.0] - 2026-12-12
 
@@ -4324,7 +4364,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.42.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.43.0...HEAD
+[0.43.0]: https://github.com/maci0/microagent/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/maci0/microagent/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/maci0/microagent/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/maci0/microagent/compare/v0.39.0...v0.40.0
