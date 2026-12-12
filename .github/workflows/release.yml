@@ -93,6 +93,13 @@ jobs:
       # the environment it is built in are written down once, in the Makefile.
       # Spelled as `zig build` here, this job compiles the release tree outside
       # the LC_ALL and TZ every other recipe in the gate exports.
+      # rg and ast-grep go on PATH first, as in ci.yml's test job, so the
+      # search and ast tests run instead of skipping to a pass.
+      - uses: ./.github/actions/setup-delegated-tools
+
+      - name: the delegated search tools are on PATH
+        run: make check-delegated-tools
+
       - name: unit tests pass
         run: make test
 

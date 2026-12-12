@@ -89,6 +89,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `--version` now prints, as `make check-binary` does; it refused every
   release build since the mode was added. Its mismatch message now shows the
   line the asset printed instead of a stray `ot`.
+- CI's test jobs and the release gate install ripgrep 16.0.0 and ast-grep
+  0.51.3, pinned by sha256 (`.github/actions/setup-delegated-tools`), before
+  `make check-delegated-tools`; no runner had either, so the check refused
+  every job. `make lint` no longer runs that check: the lint jobs run no
+  tests, and `make check` still runs it before the suite.
 - `bench/row.py` now refuses a blank `task` and a `result` outside the
   verdict spellings `bench/run.sh` passes (`pass`, `fail(check=…,agent=…)`
   and its harness errors), so a caller bug cannot commit a row to

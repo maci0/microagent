@@ -136,11 +136,13 @@ jobs:
         run: make check-help
 
       # `search` and `ast` delegate to rg and ast-grep through PATH, and the
-      # tests that drive them skip to a pass when the program is absent. A
-      # runner image missing either tool would therefore read green over
-      # tests that ran nothing. This step refuses that reading here, before
-      # the suite: `make test` alone still runs and counts its skips out
-      # loud through scripts/run-test.sh.
+      # tests that drive them skip to a pass when the program is absent. No
+      # runner image ships ast-grep, so both are installed pinned, and this
+      # step refuses a suite that would read green over tests that ran
+      # nothing: `make test` alone still runs and counts its skips out loud
+      # through scripts/run-test.sh.
+      - uses: ./.github/actions/setup-delegated-tools
+
       - name: the delegated search tools are on PATH
         run: make check-delegated-tools
 

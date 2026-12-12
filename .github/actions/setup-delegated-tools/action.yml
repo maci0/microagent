@@ -1,0 +1,70 @@
+# Installs rg and ast-grep, the programs `search` and `ast` exec through PATH.
+# Their tests skip to a pass without them, so every job that runs `make test`
+# installs them first and `make check-delegated-tools` refuses a job where
+# either is missing. Each archive is pinned by sha256 per runner OS and arch;
+# a platform with no row fails the step rather than fetching an unpinned binary.
+# ripgrep's digests are the .sha256 sidecars its release publishes; ast-grep
+# publishes none, so its digests are those of the release assets as fetched.
+# Linux takes ast-grep's gnu build: its musl build links libgcc_s dynamically
+# and does not start on a glibc runner.
+name: setup-delegated-tools
+description: install the ripgrep and ast-grep releases the search and ast tests drive, pinned by hash
+
+runs:
+  using: composite
+  steps:
+    - name: install ripgrep and ast-grep
+      shell: bash
+      run: |
+        set -euo pipefail
+        rg_version=16.0.0
+        sg_version=0.51.3
+        case "${{ runner.os }}-${{ runner.arch }}" in
+          Linux-X64)
+            triple=x86_64-unknown-linux-musl
+            sg_triple=x86_64-unknown-linux-gnu
+            rg_digest=54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0
+            sg_digest=22803eb0c5bf83164fb7fd76d4721d355ecf0c8466ef47342c1ec7d80897ca47 ;;
+          Linux-ARM64)
+            triple=aarch64-unknown-linux-musl
+            sg_triple=aarch64-unknown-linux-gnu
+            rg_digest=374f1886be881e8e8683d7107278f7af1b6017fda75eb97de71f5783f42b0110
+            sg_digest=5b44fd68e78744934b359b07badce347d4197ed50b341d50f1f99d056ecedb08 ;;
+          macOS-X64)
+            triple=x86_64-apple-darwin
+            sg_triple=x86_64-apple-darwin
+            rg_digest=aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa
+            sg_digest=af04ed50179e51316a0139b8bb39502a3841d6c8e9fd9a4bac40987a8c7c3acd ;;
+          macOS-ARM64)
+            triple=aarch64-apple-darwin
+            sg_triple=aarch64-apple-darwin
+            rg_digest=5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1
+            sg_digest=7954eab1e2803d1485f263377be7f359db6d3915312b5d773cd575eb009330b1 ;;
+          *) echo "no ripgrep or ast-grep archive is pinned for ${{ runner.os }}/${{ runner.arch }}" >&2; exit 1 ;;
+        esac
+        if command -v sha256sum >/dev/null 2>&1; then
+          sum=sha256sum
+        elif command -v shasum >/dev/null 2>&1; then
+          sum="shasum -a 256"
+        else
+          echo "neither sha256sum nor shasum is on PATH, so the downloads cannot be verified" >&2
+          exit 1
+        fi
+        bin="$RUNNER_TEMP/delegated-tools"
+        mkdir -p "$bin"
+        rg_archive="$RUNNER_TEMP/ripgrep.tar.gz"
+        sg_archive="$RUNNER_TEMP/ast-grep.zip"
+        # Bounded per attempt so a stalled connection fails the job in
+        # minutes rather than holding the runner to the job timeout.
+        curl -fL --retry 3 --connect-timeout 10 --max-time 120 \
+          "https://github.com/BurntSushi/ripgrep/releases/download/${rg_version}/ripgrep-${rg_version}-${triple}.tar.gz" \
+          -o "$rg_archive"
+        curl -fL --retry 3 --connect-timeout 10 --max-time 120 \
+          "https://github.com/ast-grep/ast-grep/releases/download/${sg_version}/app-${sg_triple}.zip" \
+          -o "$sg_archive"
+        printf '%s  %s\n%s  %s\n' "$rg_digest" "$rg_archive" "$sg_digest" "$sg_archive" | $sum -c -
+        tar -xzf "$rg_archive" -C "$RUNNER_TEMP"
+        cp "$RUNNER_TEMP/ripgrep-${rg_version}-${triple}/rg" "$bin/rg"
+        unzip -o -q "$sg_archive" ast-grep -d "$bin"
+        chmod +x "$bin/rg" "$bin/ast-grep"
+        echo "$bin" >> "$GITHUB_PATH"

@@ -596,7 +596,7 @@ check-zig:
 # repeating the targets, so a linter added here reaches a push and a tag.
 # .github/dependabot.yml is the other thing to keep in step, since it decides
 # what opens a bump for these.
-lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets check-delegated-tools lint-shell lint-ci lint-python lint-yaml lint-toml lint-md check-refs
+lint: lint-versions lint-versions-selftest lint-lock check-sbom check-targets lint-shell lint-ci lint-python lint-yaml lint-toml lint-md check-refs
 
 # The gate's own checks live in scripts/, not in recipes here, so shellcheck
 # reads them: a recipe is shell nothing lints, and these are the code that
