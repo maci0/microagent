@@ -93,6 +93,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   tests called `sched_getaffinity`, which the standard library offers only on
   Linux, on every platform but Linux. Linux counts the affinity mask as before;
   elsewhere the count is the host's.
+  The two setup save-lock tests, which feed answers through a Linux pipe,
+  now skip there instead of reading the skip as a wrong error.
 - A repository instructions file that is a named pipe no longer hangs
   startup: it is opened non-blocking, as skill files are, and refused as
   `NotFile`. The open had become a plain blocking one, which waited forever

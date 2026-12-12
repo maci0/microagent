@@ -483,7 +483,11 @@ test "a second setup is refused the save lock while one is held" {
     // nothing and a lock-free `run` would reach the save with `changed`
     // false -- the refusal below is the only thing standing between the
     // held lock and a silent success.
-    try std.testing.expectError(error.ConfigChangedDuringSetup, runWithBlankAnswers(io, arena, saved_cwd, "config.toml"));
+    // The helper skips off Linux; `expectError` would read that skip as a wrong error.
+    if (runWithBlankAnswers(io, arena, saved_cwd, "config.toml")) |_| return error.TestExpectedError else |err| {
+        if (err == error.SkipZigTest) return err;
+        try std.testing.expectEqual(error.ConfigChangedDuringSetup, err);
+    }
     try std.testing.expectEqualStrings("model = \"x\"\n", try dir.readFileAlloc(io, "config.toml", arena, .limited(1024)));
     try std.testing.expectError(error.FileNotFound, dir.access(io, "config.toml.bak", .{}));
 }
@@ -525,7 +529,11 @@ test "a second setup through a symlink is refused the save lock" {
     const tmp_path = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp_rel, arena);
     try std.process.setCurrentPath(io, tmp_path);
 
-    try std.testing.expectError(error.ConfigChangedDuringSetup, runWithBlankAnswers(io, arena, saved_cwd, "link.toml"));
+    // The helper skips off Linux; `expectError` would read that skip as a wrong error.
+    if (runWithBlankAnswers(io, arena, saved_cwd, "link.toml")) |_| return error.TestExpectedError else |err| {
+        if (err == error.SkipZigTest) return err;
+        try std.testing.expectEqual(error.ConfigChangedDuringSetup, err);
+    }
     try std.testing.expectEqualStrings("model = \"x\"\n", try dir.readFileAlloc(io, "config.toml", arena, .limited(1024)));
     try std.testing.expectError(error.FileNotFound, dir.access(io, "config.toml.bak", .{}));
     try std.testing.expectError(error.FileNotFound, dir.access(io, "link.toml.setup-lock", .{}));
