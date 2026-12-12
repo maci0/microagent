@@ -14,6 +14,27 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.49.0] - 2026-12-12
+
+### Changed
+
+- Sub-500 kB peak RSS & `.rodata.hot` / `.hot` compaction (`src/chat.zig`, `src/setup.zig`,
+  `src/update.zig`, `src/clispec.zig`, `src/mcp.zig`, `src/main.zig`, `src/linux-x86_64.ld`):
+  - Computed `setup.templateExtra()` at compile time, eliminating the 13.7 kB duplicate copy
+    of `config.example.toml` from `.rodata.str1.1` (and from the binary).
+  - Promoted `chat.coldBytes` to a shared helper placing cold usage text, CLI schema
+    descriptions, bundled MCP preset descriptions/schemas, and budget/verification prompts
+    into `.rodata.cold`, shrinking `.rodata.hot` from 80.4 kB to **59.4 kB** (under one
+    64 kB Linux readahead window, cutting `.rodata` RSS from 128 kB to **64 kB**).
+  - Outlined cold subcommand and `help <subcommand>` dispatch out of `runMain` into
+    `noinline` `@branchHint(.cold)` helpers (`runSubcommand`, `runHelpSubcommand`),
+    shrinking `.hot` and refreshing `src/linux-x86_64.ld` with Valgrind Lackey plus native
+    multi-threaded `INT3` profiling.
+  - Drops `make memory` (`ReleaseSmall`, x86_64 Linux) peak RSS to **464 kB** (1 frame,
+    -64 kB vs `v0.48.0` and -59.2% vs `v0.45.0`), **488 kB** (5,000 frames, -168 kB vs
+    `v0.48.0` and -60.1% vs `v0.42.0`), and **920 kB** (50,000 frames, -120 kB vs `v0.48.0`
+    and -42.8% vs `v0.42.0`).
+
 ## [0.48.0] - 2026-12-12
 
 ### Changed
@@ -4481,7 +4502,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.48.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.49.0...HEAD
+[0.49.0]: https://github.com/maci0/microagent/compare/v0.48.0...v0.49.0
 [0.48.0]: https://github.com/maci0/microagent/compare/v0.47.0...v0.48.0
 [0.47.0]: https://github.com/maci0/microagent/compare/v0.46.0...v0.47.0
 [0.46.0]: https://github.com/maci0/microagent/compare/v0.45.0...v0.46.0
