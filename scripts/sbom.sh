@@ -677,9 +677,25 @@ mv "$staging" "$out"
 # file the same way, or a `dist/` that is otherwise a function of the source
 # carries one file whose mtime is the minute the inventory was regenerated,
 # and a packager tarring `dist/` records that minute rather than the date the
-# document names. SOURCE_DATE_EPOCH was validated above, so the stamp cannot
-# be handed a non-timestamp.
-python3 -c 'import os,sys; epoch=int(sys.argv[1].lstrip("0") or "0"); os.utime(sys.argv[2], (epoch, epoch))' "$SOURCE_DATE_EPOCH" "$out"
+# document names. The stamp is `touch -t` on the UTC spelling `created`
+# already holds from the conversion above, rebuilt with parameter expansions
+# alone, because `touch -t` reads its stamp in local time and the spelling is
+# UTC: the TZ prefix keeps the two whole-second times the exact epoch, and
+# `touch -t` is the one stamp form GNU and BSD touch both spell, where
+# `touch -d @<epoch>` would fail on a BSD host. No interpreter is started for
+# one utime (~10ms of python startup measured against under a millisecond
+# for the touch fork).
+epoch_year="${created%%-*}"
+epoch_rest="${created#*-}"
+epoch_month="${epoch_rest%%-*}"
+epoch_rest="${epoch_rest#*-}"
+epoch_day="${epoch_rest%%T*}"
+epoch_rest="${epoch_rest#*T}"
+epoch_hour="${epoch_rest%%:*}"
+epoch_rest="${epoch_rest#*:}"
+epoch_min="${epoch_rest%%:*}"
+epoch_sec="${epoch_rest##*:}"
+TZ=UTC touch -t "${epoch_year}${epoch_month}${epoch_day}${epoch_hour}${epoch_min}.${epoch_sec%Z}" "$out"
 trap - EXIT
 
 echo "wrote $out: $asset_count assets, $pin_count declared pins"
