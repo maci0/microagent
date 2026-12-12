@@ -85,6 +85,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- `make check-assets` expects the `microagent X.Y.Z (ReleaseSmall)` line
+  `--version` now prints, as `make check-binary` does; it refused every
+  release build since the mode was added. Its mismatch message now shows the
+  line the asset printed instead of a stray `ot`.
 - `bench/row.py` now refuses a blank `task` and a `result` outside the
   verdict spellings `bench/run.sh` passes (`pass`, `fail(check=…,agent=…)`
   and its harness errors), so a caller bug cannot commit a row to

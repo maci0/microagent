@@ -1544,8 +1544,8 @@ check-assets:
 	    echo "dist/$${prefix}$$ran did not run on this host, so its version was not checked" >&2; \
 	    exit 1; \
 	  }; \
-	  test "$$got" = "microagent $$want" || { \
-	    echo "dist/$${prefix}$$ran reports '$got', not 'microagent $$want', so the published asset is not the version this tag names" >&2; \
+	  test "$$got" = "microagent $$want (ReleaseSmall)" || { \
+	    echo "dist/$${prefix}$$ran reports '$$got', not 'microagent $$want (ReleaseSmall)', so the published asset is not the version this tag names" >&2; \
 	    exit 1; \
 	  }; \
 	  python3 bench/test_cli.py "dist/$${prefix}$$ran" --retry-check; \
