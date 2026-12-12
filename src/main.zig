@@ -1102,8 +1102,10 @@ fn readAgentsFile(io: Io, arena: std.mem.Allocator, dir: std.Io.Dir, path: []con
     // One open, then the kind from the opened handle: a statFile first
     // named the same path again for the same answer, so a startup with
     // several instruction files paid two lookups (and a TOCTOU window)
-    // per file where one open plus its fstat pays for both.
-    var file = dir.openFile(io, path, .{}) catch |err| {
+    // per file where one open plus its fstat pays for both. The open is
+    // non-blocking: a plain open of a FIFO waits for a writer that never
+    // comes, and the fstat below then names the pipe NotFile.
+    var file = skill_mod.openNoBlock(io, dir, path) catch |err| {
         // A named file that is not there is the operator's own spelling of a
         // setting that did nothing, and the run says so. The default name is
         // silent there, because most repositories have no such file; a file

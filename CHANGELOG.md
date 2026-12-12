@@ -85,6 +85,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- A repository instructions file that is a named pipe no longer hangs
+  startup: it is opened non-blocking, as skill files are, and refused as
+  `NotFile`. The open had become a plain blocking one, which waited forever
+  for a writer.
 - `make check-assets` expects the `microagent X.Y.Z (ReleaseSmall)` line
   `--version` now prints, as `make check-binary` does; it refused every
   release build since the mode was added. Its mismatch message now shows the

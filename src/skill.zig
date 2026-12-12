@@ -552,7 +552,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
 /// The head of one `SKILL.md`: up to `skill_head_bytes` of it, which is all
 /// the listing reads and all it keeps. A read that fails is named and the
 /// skill is left out, the way a whole-file read that failed used to be.
-fn openNoBlock(io: Io, dir: std.Io.Dir, rel: []const u8) Io.File.OpenError!Io.File {
+pub fn openNoBlock(io: Io, dir: std.Io.Dir, rel: []const u8) Io.File.OpenError!Io.File {
     // A stat-then-open pair leaves a window in which the entry can be
     // swapped to a FIFO, whose blocking open waits for a writer the run
     // never is: a hang no deadline on this `Io` can cancel. O_NONBLOCK
