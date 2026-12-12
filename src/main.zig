@@ -4267,12 +4267,23 @@ fn compactionTrigger(window: u32, ratio: f64) u32 {
 /// the announcement that precedes the stop. Null for a run with no ceiling, and
 /// for a run that has not reached the announcement yet.
 fn spendNotice(arena: std.mem.Allocator, spent: u64, cap: ?u64, turn: usize) ?[]const u8 {
+    const at: u64 = if (cap) |limit| spendAlarmThreshold(limit) else 0;
+    return spendNoticeAt(arena, spent, at, turn, cap);
+}
+
+/// `spendNotice` with the alarm threshold hoisted by the caller: `cap` here is
+/// only for the ceiling test and the numbers spelled in the notices, both
+/// verbatim from `spendNotice`. The alarm fires exactly when `spendAlarmDue`
+/// would: a cap below 2 gives threshold 0 but `spent >= 0` would lie, so the
+/// `limit < 2` guard is restated against the cap as there. A null cap carries
+/// threshold 0 and no notice, as `spendNotice` returns null for one.
+fn spendNoticeAt(arena: std.mem.Allocator, spent: u64, alarm_at: u64, turn: usize, cap: ?u64) ?[]const u8 {
     if (spendCeilingReached(spent, cap))
         return arena.print("microagent: stopped at the --max-spend-tokens ceiling ({d} tokens) after {d} turn(s) and {d} token(s); the answer is a prefix of the work\n", .{
             cap.?, turn, spent,
         }) catch
             "microagent: stopped at the --max-spend-tokens ceiling; the answer is a prefix of the work\n";
-    if (spendAlarmDue(spent, cap))
+    if (cap != null and cap.? >= 2 and spent >= alarm_at)
         return arena.print("microagent: {d} of the {d} token ceiling spent after {d} turn(s)\n", .{
             spent, cap.?, turn,
         }) catch
@@ -4324,6 +4335,21 @@ fn run(
     var turn_state = std.heap.ArenaAllocator.init(arena);
     defer turn_state.deinit();
     const turn_arena = turn_state.allocator();
+    // Frame-constant for `run`: `opts` is a by-value copy taken at entry and
+    // never mutated there (400-sheds replace a local copy inside
+    // `streamChatOnce` only), and `spendAlarmThreshold` is pure over the cap.
+    // Verbatim: same expression, evaluated once instead of per turn.
+    const spend_alarm_at: u64 = if (opts.max_spend_tokens) |limit| spendAlarmThreshold(limit) else 0;
+    // `opts.model` is fixed for the run (`endpoint` may rewrite `base_url`
+    // and `opts` only through its own local copy before this loop, and no
+    // later code assigns `opts.model`), so the segment walk
+    // `namesCacheControlModel` does per turn inside `runTurn`'s framing
+    // estimate is frame-constant here. Passed down verbatim.
+    const names_cache_model = namesCacheControlModel(opts.model);
+    // Same frame-constancy: `window` and `compaction_ratio` never change
+    // inside `run`, so the exact-product trigger `runTurn` recomputes per
+    // turn (a float round plus a widened u128 product) is evaluated once.
+    const compaction_at: ?u32 = if (opts.context_window) |window| compactionTrigger(window, opts.compaction_ratio) else null;
     var turn: usize = 0;
     var spent: u64 = 0;
     var compaction_floor: usize = 0;
@@ -4353,7 +4379,7 @@ fn run(
         // rather than in seconds. Announced once, on the turn that crosses the
         // alarm, and spent for the rest of the run: a warning repeated on every
         // turn after it is noise the first one has already made.
-        if (spendNotice(arena, spent, opts.max_spend_tokens, turn)) |notice| {
+        if (spendNoticeAt(arena, spent, spend_alarm_at, turn, opts.max_spend_tokens)) |notice| {
             if (spendCeilingReached(spent, opts.max_spend_tokens)) {
                 net.writeErr(io, notice);
                 final_end = .cut_off;
@@ -4376,7 +4402,7 @@ fn run(
             // that asks for more tools was cut off mid-work, which is a
             // different exit status from a finished run.
             var turn_failed: u64 = 0;
-            const ended = try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget.withGraceNs(final_push_grace_s), tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed, context);
+            const ended = try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget.withGraceNs(final_push_grace_s), tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed, context, names_cache_model, compaction_at);
             failed_tools += turn_failed;
             final_end = if (ended == .wants_tools) .cut_off else ended;
             return ended;
@@ -4395,7 +4421,7 @@ fn run(
         // `.wants_tools` keeps the loop going, and `.cut_off` is the budget
         // ending the run mid-turn, so neither is a finished run.
         var turn_failed: u64 = 0;
-        switch (try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget, tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed, context)) {
+        switch (try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget, tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed, context, names_cache_model, compaction_at)) {
             // The tool results are already appended, so the next request
             // carries them and the loop asks again. Returning here ended the
             // run on the first turn that asked for a tool, which is every turn
@@ -4857,11 +4883,22 @@ fn runTurn(
     rounds: *usize,
     failed_tools: *u64,
     context: *ContextEstimate,
+    names_cache_model: bool,
+    compaction_at: ?u32,
 ) !TurnEnd {
     var request_opts = opts;
     request_opts.max_tokens = @min(opts.max_tokens, opts.provider_max_tokens orelse opts.max_tokens);
     const bytes_per_token = chat_mod.Usage.bytes_per_est_token;
-    const framing_bytes = prefix.len + body_close.len + if (cacheTtl(ep.refused.apply(opts)) != null) cached_system_extra else 0;
+    // `Refused.apply` lowers only `cache_markers` (and sets flags
+    // `cacheTtl` does not read: `cache_ttl_omit`, `openai_*_off`, and the
+    // optional fields), so `cacheTtl(apply(opts)) != null` verbatim is
+    // `namesCacheControlModel(opts.model) and lowered != .none and
+    // opts.prompt_cache != null` -- the same expression `cacheTtl` spells,
+    // with the lowered marker in place of `opts.cache_markers`. The model
+    // walk is frame-constant for the run (`run` hoists it) and arrives
+    // as `names_cache_model`; the rest stays on `opts`.
+    const lowered_markers = @min(@backingInt(opts.cache_markers), @backingInt(ep.refused.markers));
+    const framing_bytes = prefix.len + body_close.len + if (names_cache_model and lowered_markers != @backingInt(Markers.none) and opts.prompt_cache != null) cached_system_extra else 0;
     // One scan of the conversation per turn where the gate below scans:
     // the windowed gate and the context-rejection retry ask the same
     // question within one turn, and compaction elides tool results in place
@@ -4872,7 +4909,7 @@ fn runTurn(
     if (opts.context_window) |window| {
         const margin = @min(window / 100, 16_384);
         const reserved = @min(request_opts.max_tokens, window / 2);
-        const trigger: u32 = compactionTrigger(window, opts.compaction_ratio);
+        const trigger: u32 = compaction_at.?;
         const input_budget = @min(trigger, window - reserved - margin);
         const estimate = context.estimate(framing_bytes, msgs.items.len);
         if (estimate > input_budget and blk: {
@@ -7764,6 +7801,14 @@ test "a run stops at the spend ceiling, and announces itself before it does" {
     try std.testing.expect(!spendCeilingReached(1_000_000_000, null));
     try std.testing.expect(!spendAlarmDue(1_000_000_000, null));
     try std.testing.expect(spendNotice(arena, 1_000_000_000, null, 5) == null);
+    // The hoisted-threshold form `run` uses must agree at every boundary the
+    // plain form is pinned at, including a cap below 2 whose threshold is 0.
+    try std.testing.expect(spendNoticeAt(arena, 1_000_000_000, 0, 5, null) == null);
+    try std.testing.expect(spendNoticeAt(arena, 79, spendAlarmThreshold(100), 3, 100) == null);
+    try std.testing.expectEqualStrings("microagent: 80 of the 100 token ceiling spent after 3 turn(s)\n", spendNoticeAt(arena, 80, spendAlarmThreshold(100), 3, 100).?);
+    try std.testing.expectEqualStrings("microagent: stopped at the --max-spend-tokens ceiling (100 tokens) after 4 turn(s) and 100 token(s); the answer is a prefix of the work\n", spendNoticeAt(arena, 100, spendAlarmThreshold(100), 4, 100).?);
+    try std.testing.expect(spendNoticeAt(arena, 0, spendAlarmThreshold(1), 1, 1) == null);
+    try std.testing.expect(spendNoticeAt(arena, 1, spendAlarmThreshold(1), 1, 1) != null);
 
     // Under the ceiling the run goes on, and quietly: the alarm is a fraction
     // of the way there, not every turn below it.
