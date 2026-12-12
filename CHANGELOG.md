@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.42.0] - 2026-12-12
+
 ### Added
 
 - `make lintenv` builds the pinned linter venv in gitignored `.scratch/lintenv`
@@ -4303,7 +4305,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.41.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.42.0...HEAD
+[0.42.0]: https://github.com/maci0/microagent/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/maci0/microagent/compare/v0.40.0...v0.41.0
 [0.40.0]: https://github.com/maci0/microagent/compare/v0.39.0...v0.40.0
 [0.39.0]: https://github.com/maci0/microagent/compare/v0.38.0...v0.39.0
