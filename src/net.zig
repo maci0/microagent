@@ -505,7 +505,11 @@ fn flagDistance(w: []const u8, w_len: usize, candidate: []const u8) ?usize {
     // one flag, and measuring the missing half would put it level with
     // `--config`, which is what it is not.
     if (std.mem.startsWith(u8, c, w)) return 1;
-    const c_len = codepointCount(c);
+    // Capped at the budget the length reject below reads: a count past
+    // `w_len + 2` is refused there whatever it is, so counting the whole
+    // candidate to name that penalty once per candidate is work the
+    // reject never needed, on a word a paste made long.
+    const c_len = codepointCountCapped(c, w_len + 3);
     // The edit distance is at least the difference in lengths, so a
     // candidate more than two codepoints longer or shorter than the word
     // cannot pass the two-edit budget below. Refusing it here skips the
@@ -563,6 +567,24 @@ fn codepointCount(s: []const u8) usize {
 fn allAscii(bytes: []const u8) bool {
     for (bytes) |c| if (!std.ascii.isAscii(c)) return false;
     return true;
+}
+
+/// The codepoint count `s` spells up to `limit` codepoints, capped without
+/// walking past it: `codepointCount` measures the whole string however far
+/// past the budget it runs, which for `nearestFlag` is a paste of arbitrary
+/// length per candidate. At `limit` the count is `limit` whatever the rest
+/// holds, which is all the length-difference reject in `flagDistance`
+/// reads.
+fn codepointCountCapped(s: []const u8, limit: usize) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and s[i] < 0x80 and n < limit) : (i += 1) n += 1;
+    while (i < s.len and n < limit) {
+        const want = if (s[i] < 0x80) 1 else chat.utf8SequenceLen(s, i);
+        i += if (want == 0) 1 else want;
+        n += 1;
+    }
+    return n;
 }
 
 fn editDistance(a: []const u8, a_len: usize, b: []const u8, b_len: usize) ?usize {

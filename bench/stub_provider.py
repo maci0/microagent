@@ -281,11 +281,12 @@ def _decimal_count(text: str, cap: int) -> int:
         raise argparse.ArgumentTypeError(f"invalid decimal count: {text!r}")
     value = 0
     saturated = False
+    ordinal_zero = ord("0")
     for char in text:
         if not "0" <= char <= "9":
             raise argparse.ArgumentTypeError(f"invalid decimal count: {text!r}")
         if not saturated:
-            value = value * 10 + (ord(char) - ord("0"))
+            value = value * 10 + (ord(char) - ordinal_zero)
             # Past the bound `main` refuses on, the exact value no longer
             # reaches any decision; growing it further only costs digits.
             # The bound differs per argument: `--frames` and the port are
