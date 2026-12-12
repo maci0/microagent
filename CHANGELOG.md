@@ -14,6 +14,26 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.53.0] - 2026-12-12
+
+### Changed
+
+- Flamegraph-driven SSE hotpath cuts (`src/stream.zig`, `src/linux-x86_64.ld`,
+  `docs/charts/flamegraph-loopback.svg`, `docs/todo.md`):
+  - Eliminated the 6.08% `memset` in `FastFrameParser.parseRoot` by initializing only
+    active header fields instead of zeroing the full `FastFrame` struct (`usage` +
+    `tool_calls`).
+  - Guarded `chat.recordServed` in `applyDeclared` on `ff.model != null or
+    ff.system_fingerprint != null`, eliminating 1.93% overhead on frames without model
+    metadata.
+  - Extended `plainDelta` to match both compact (`{"choices":[{"delta":{"content":"`)
+    and colon-spaced (`{"choices": [{"delta": {"content": "`) JSON frames.
+  - Cuts total retired instructions on a full 5,000-frame loopback run (`ReleaseFast`,
+    Valgrind Callgrind) from **6.99 M → 4.50 M Ir** (**-35.7%** vs `v0.52.0`, **-83.3% /
+    6.0x** vs the 27.0 M baseline), while holding `make memory` peak RSS at **468 / 536 /
+    920 kB** (`1 / 5k / 50k` frames).
+  - Documented zero-footprint roadmap candidates in `docs/todo.md`.
+
 ## [0.52.0] - 2026-12-12
 
 ### Changed
@@ -4536,7 +4556,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.52.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.53.0...HEAD
+[0.53.0]: https://github.com/maci0/microagent/compare/v0.52.0...v0.53.0
 [0.52.0]: https://github.com/maci0/microagent/compare/v0.51.0...v0.52.0
 [0.51.0]: https://github.com/maci0/microagent/compare/v0.50.0...v0.51.0
 [0.50.0]: https://github.com/maci0/microagent/compare/v0.49.0...v0.50.0
