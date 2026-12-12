@@ -251,9 +251,15 @@ const Value = union(enum) {
 const Attr = struct { key: []const u8, value: Value };
 
 fn writeAttr(w: *Io.Writer, key: []const u8, v: Value) Io.Writer.Error!void {
-    try w.writeAll("{\"key\":");
-    try chat.writeJsonString(w, key);
-    try w.writeAll(",\"value\":");
+    // Attribute keys here are compile-time literals (`gen_ai.*`, `server.*`,
+    // `error.type`) or the resource keys below, never model or wire bytes:
+    // quoted like `writeQuotedLiteral` in acp.zig, they carry no quote,
+    // backslash or control byte, so the scan `writeJsonString` spends proving
+    // that per key per span is skipped. `writeMetrics` writes two or three
+    // of these per point, so the saving is per point, not per export.
+    try w.writeAll("{\"key\":\"");
+    try w.writeAll(key);
+    try w.writeAll("\",\"value\":");
     switch (v) {
         .string => |s| {
             try w.writeAll("{\"stringValue\":");

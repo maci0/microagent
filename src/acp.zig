@@ -49,20 +49,28 @@ pub const Request = struct {
 pub fn stringField(value: std.json.Value, key: []const u8) ![]const u8 {
     if (value != .object) return error.InvalidParams;
     const field = value.object.get(key) orelse return error.InvalidParams;
-    if (field != .string or std.mem.indexOfScalar(u8, field.string, 0) != null) return error.InvalidParams;
+    if (field != .string or hasNul(field.string)) return error.InvalidParams;
     return field.string;
+}
+
+/// Whether `s` holds a NUL byte. Parsed JSON strings never do (`\u0000`
+/// aside, which is the point of the check), so this is one scan per field;
+/// counting to a cap answers the common no-NUL case with that same scan
+/// rather than an early-exit search's branch per byte.
+fn hasNul(s: []const u8) bool {
+    return std.mem.countScalar(u8, s, 0) != 0;
 }
 
 fn optionalStringField(value: std.json.Value, key: []const u8) !?[]const u8 {
     if (value != .object) return error.InvalidParams;
     const field = value.object.get(key) orelse return null;
     if (field == .null) return null;
-    if (field != .string or std.mem.indexOfScalar(u8, field.string, 0) != null) return error.InvalidParams;
+    if (field != .string or hasNul(field.string)) return error.InvalidParams;
     return field.string;
 }
 
 fn absolutePath(path: []const u8) bool {
-    return path.len != 0 and std.fs.path.isAbsolute(path) and std.mem.indexOfScalar(u8, path, 0) == null;
+    return path.len != 0 and std.fs.path.isAbsolute(path) and !hasNul(path);
 }
 
 /// One MCP server from `session/new`, `session/load` or `session/resume`.
@@ -110,7 +118,7 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
             if (args_value != .array) return error.InvalidParams;
             const args = try allocator.alloc([]const u8, args_value.array.items.len);
             for (args_value.array.items, args) |arg, *out| {
-                if (arg != .string or std.mem.indexOfScalar(u8, arg.string, 0) != null) return error.InvalidParams;
+                if (arg != .string or hasNul(arg.string)) return error.InvalidParams;
                 out.* = arg.string;
             }
             var env_list: std.ArrayList([2][]const u8) = .empty;
@@ -129,7 +137,7 @@ fn parseMcpServer(allocator: std.mem.Allocator, item: std.json.Value) !McpServer
                     // would run with a different environment than the params
                     // named; refuse it here, where the caller answers.
                     if (!mcp.validEnvName(key)) return error.InvalidParams;
-                    if (std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidParams;
+                    if (hasNul(value)) return error.InvalidParams;
                     try env_list.append(allocator, .{ key, value });
                 }
             }
@@ -1965,7 +1973,7 @@ pub fn parseRequest(allocator: std.mem.Allocator, frame_in: []const u8) !Request
     const version = object.get("jsonrpc") orelse return error.InvalidRequest;
     if (version != .string or !std.mem.eql(u8, version.string, "2.0")) return error.InvalidRequest;
     const method = object.get("method") orelse return error.InvalidRequest;
-    if (method != .string or std.mem.indexOfScalar(u8, method.string, 0) != null) return error.InvalidRequest;
+    if (method != .string or hasNul(method.string)) return error.InvalidRequest;
     const id = object.get("id");
     if (id) |v| switch (v) {
         // A JSON number id is not only the integer spelling: `1.5` and
