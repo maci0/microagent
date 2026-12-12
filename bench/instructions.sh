@@ -402,7 +402,7 @@ sample_median() {
 	_median_hi=
 	_median_n=0
 	_median_odd=$((_median_lines % 2))
-	_median_mid=$(((_median_lines + 1) / 2))
+	_median_mid=$((_median_lines / 2 + _median_odd))
 	_median_hi_at=$((_median_lines / 2 + 1))
 	while IFS= read -r _median_line || [ -n "$_median_line" ]; do
 		_median_n=$((_median_n + 1))

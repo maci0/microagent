@@ -194,7 +194,7 @@ python_py() {
         *) printf '%s' "$1"; return ;;
       esac
       case "$_minor" in
-        *.*.*|*.) printf '%s' "$1"; return ;;
+        *.*.*|*.|.*) printf '%s' "$1"; return ;;
       esac
       case "$_major" in
         *[!0-9]*|'') printf '%s' "$1" ;;
