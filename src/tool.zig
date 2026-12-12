@@ -10108,11 +10108,18 @@ test "credential checks reject links to process credentials" {
     defer tmp.cleanup();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const relative = try std.fs.path.relative(arena, "/", null, try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena), "/proc/self/environ");
-    try std.testing.expect(credentialPath(io, arena, relative) != null);
+    // The named file ends in the credential leaf (`environ`), not the link
+    // spelling asked for: a walk that stopped at the link would refuse (or
+    // allow) under the link's ordinary name while reporting a file that was
+    // never the credential. `self` resolves to this process's pid directory,
+    // so the suffix is what is pinned exactly.
+    try std.testing.expect(std.mem.endsWith(u8, credentialPath(io, arena, relative).?, "/environ"));
     for ([_][]const u8{ "environ", "cmdline" }) |leaf| {
         try tmp.dir.symLink(io, try arena.print("/proc/self/{s}", .{leaf}), leaf, .{});
         const path = try std.fs.path.join(arena, &.{ root, leaf });
-        try std.testing.expect(credentialPath(io, arena, path) != null);
+        const named = credentialPath(io, arena, path).?;
+        try std.testing.expect(std.mem.endsWith(u8, named, try arena.print("/{s}", .{leaf})));
+        try std.testing.expect(!std.mem.eql(u8, named, path));
     }
 }
 
@@ -10137,5 +10144,8 @@ test "credential checks follow chains within the kernel symlink limit" {
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const path = try std.fs.path.join(arena, &.{ root, target });
     try std.testing.expectEqualStrings("SECRET=keep", try tmp.dir.readFileAlloc(io, target, arena, .limited(64)));
-    try std.testing.expect(credentialPath(io, arena, path) != null);
+    // The refusal names the file at the end of the chain (`.env`), not the
+    // link the model spelled: `!= null` would pass if the walk named an
+    // intermediate link that is not itself a credential.
+    try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, ".env" }), credentialPath(io, arena, path).?);
 }

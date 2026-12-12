@@ -2640,10 +2640,12 @@ test "a log named from a clock before 1970 is still one the pruner counts" {
     try std.testing.expect(logName("0-0.jsonl") == null);
     try std.testing.expect(logName("00.jsonl") == null);
     // And the canonical spellings still parse: stamp zero alone, stamp and
-    // suffix, and a multi-digit attempt.
-    try std.testing.expect(logName("0.jsonl") != null);
-    try std.testing.expect(logName("12-1.jsonl") != null);
-    try std.testing.expect(logName("12-10.jsonl") != null);
+    // suffix, and a multi-digit attempt. The values are the key the pruner
+    // orders by, so a parse that swapped them (or folded attempt into stamp)
+    // would keep `!= null` green while pruning a newer log first.
+    try std.testing.expectEqual(LogName{ .stamp = 0, .attempt = 0 }, logName("0.jsonl").?);
+    try std.testing.expectEqual(LogName{ .stamp = 12, .attempt = 1 }, logName("12-1.jsonl").?);
+    try std.testing.expectEqual(LogName{ .stamp = 12, .attempt = 10 }, logName("12-10.jsonl").?);
 
     var i: usize = 0;
     while (i < max_session_logs) : (i += 1) {

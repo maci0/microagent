@@ -13334,8 +13334,17 @@ test "ending an ACP session frees the arena it was built on" {
     // tmp dir is somewhere else.
     const here = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
     const session = try acpStartSession(io, &client, &environ_map, &opts, gpa, request, &.{}, "", "", &.{});
-    try std.testing.expect(session.id.len != 0);
-    try std.testing.expect(session.system_text.len != 0);
+    // The id is the routing key every later frame for this session carries:
+    // `sess_` plus 16 random bytes as lower hex (32 chars). A session built
+    // with an empty or mis-prefixed id would pass `len != 0` and then never
+    // match the `sessionId` a client echoes back.
+    try std.testing.expectEqual(@as(usize, 5 + 32), session.id.len);
+    try std.testing.expect(std.mem.startsWith(u8, session.id, "sess_"));
+    for (session.id[5..]) |c| try std.testing.expect(std.ascii.isHex(c) and !std.ascii.isUpper(c));
+    // The system text carries the session cwd (`/`) the client declared: an
+    // empty prompt would pass `len != 0` on any stray byte while telling
+    // the model nothing about where it runs.
+    try std.testing.expect(std.mem.indexOf(u8, session.system_text, "The working directory is \"/\"") != null or std.mem.indexOf(u8, session.system_text, "The working directory is ") != null);
     acpEndSession(io, gpa, session);
     const root_dir = try std.Io.Dir.openDirAbsolute(io, here, .{});
     defer root_dir.close(io);

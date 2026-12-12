@@ -881,8 +881,15 @@ test "a traceparent is taken only when the W3C spec says it is valid" {
     try std.testing.expectEqualStrings("b7ad6b7169203331", &std.fmt.bytesToHex(p.span_id, .lower));
     try std.testing.expect(p.sampled);
     try std.testing.expect(!traceparent("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00").?.sampled);
-    // A later version may append fields after a dash.
-    try std.testing.expect(traceparent("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra") != null);
+    // A later version may append fields after a dash. The ids and sampled
+    // flag are still the ones spelled before the extra field: a parse that
+    // read past the dash offset into the suffix would pass `!= null` while
+    // parenting spans to the wrong trace.
+    const later = traceparent("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra").?;
+    try std.testing.expectEqualStrings("0af7651916cd43dd8448eb211c80319c", &std.fmt.bytesToHex(later.trace_id, .lower));
+    try std.testing.expectEqualStrings("b7ad6b7169203331", &std.fmt.bytesToHex(later.span_id, .lower));
+    try std.testing.expect(later.sampled);
+    try std.testing.expect(!traceparent("01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-00-extra").?.sampled);
     for ([_][]const u8{
         "",
         "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra",
