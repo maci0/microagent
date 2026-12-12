@@ -997,7 +997,14 @@ test "a token count past exact f64 range is dropped, and a huge sum saturates" {
 
 test "a reported token count past 2^53 never reaches the histogram as its rounded neighbour" {
     var t: Telemetry = .{ .gpa = std.testing.allocator, .io = std.testing.io, .cfg = .{
-        .traces_url = "", .metrics_url = "", .headers = &.{}, .interval_ms = 0, .resource = "", .parent = null, .traces = false, .metrics = true,
+        .traces_url = "",
+        .metrics_url = "",
+        .headers = &.{},
+        .interval_ms = 0,
+        .resource = "",
+        .parent = null,
+        .traces = false,
+        .metrics = true,
     }, .client = undefined, .started_ns = 0 };
     defer {
         for (t.points.items) |p| {
@@ -1038,7 +1045,14 @@ test "a reported token count past 2^53 never reaches the histogram as its rounde
 
 test "a backwards clock step drops the duration instead of booking 0s" {
     var t: Telemetry = .{ .gpa = std.testing.allocator, .io = std.testing.io, .cfg = .{
-        .traces_url = "", .metrics_url = "", .headers = &.{}, .interval_ms = 0, .resource = "", .parent = null, .traces = false, .metrics = true,
+        .traces_url = "",
+        .metrics_url = "",
+        .headers = &.{},
+        .interval_ms = 0,
+        .resource = "",
+        .parent = null,
+        .traces = false,
+        .metrics = true,
     }, .client = undefined, .started_ns = 0 };
     defer {
         for (t.points.items) |p| {
