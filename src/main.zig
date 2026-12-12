@@ -846,7 +846,7 @@ fn runMain(init: std.process.Init) !u8 {
     defer session_mod.close(io, &session);
     var usage: chat_mod.Usage = .{};
     // Prompt-local allocations must be released even when the REPL stays open.
-    var prompt_state = std.heap.ArenaAllocator.init(gpa);
+    var prompt_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer prompt_state.deinit();
     var line: Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
@@ -5242,14 +5242,20 @@ fn writeBodyPrefix(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options) !
 /// Write the `tools` JSON array, optionally attaching a `cache_control`
 /// breakpoint to the last tool object so Anthropic/OpenRouter can cache the
 /// tool definitions independently of `AGENTS.md` / `cwd`.
+const tools_json_last_brace: usize = std.mem.lastIndexOfScalar(u8, tools_json, '}').?;
+
 fn writeToolsJson(w: *std.Io.Writer, builtin_tools: []const u8, extra: []const u8, cache_control_json: ?[]const u8) !void {
     if (extra.len == 0) {
         if (cache_control_json) |cc| {
-            if (std.mem.lastIndexOfScalar(u8, builtin_tools, '}')) |close_brace| {
-                try w.writeAll(builtin_tools[0..close_brace]);
+            const close_brace = if (builtin_tools.ptr == tools_json.ptr)
+                tools_json_last_brace
+            else
+                std.mem.lastIndexOfScalar(u8, builtin_tools, '}');
+            if (close_brace) |at| {
+                try w.writeAll(builtin_tools[0..at]);
                 try w.writeAll(",\"cache_control\":");
                 try w.writeAll(cc);
-                try w.writeAll(builtin_tools[close_brace..]);
+                try w.writeAll(builtin_tools[at..]);
                 return;
             }
         }
@@ -6095,7 +6101,10 @@ fn streamChatOnce(
     var redirect_buffer: [8 * 1024]u8 = undefined;
     var transfer: [16 * 1024]u8 = undefined;
     var decompress: std.http.Decompress = undefined;
-    var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
+    // `body_chunk` is only live during `sendRequest` before `receiveHead`, and
+    // `decompress_buffer` is only live after `receiveHead`, so one 64 KiB stack
+    // buffer serves both disjoint phases without faulting an extra 64 KiB of stack.
+    var io_scratch: [@max(64 * 1024, std.compress.flate.max_window_len)]u8 = undefined;
 
     // The optional request fields are the ones a provider may refuse without
     // the request being wrong: `reasoning` is ours, not theirs, and NVIDIA's
@@ -6117,10 +6126,6 @@ fn streamChatOnce(
     // where `req_opts` is replaced below. Verbatim: same call, same inputs.
     var req_ttl = cacheTtl(req_opts);
     var wire = WireMessages.init(msgs, req_ttl, req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
-    // One buffer for the request writer to run through: the body itself is
-    // written straight from the prefix and the conversation, so this only ever
-    // holds a flush's worth.
-    var body_chunk: [64 * 1024]u8 = undefined;
     var response_head_status: std.http.Status = .ok;
     var attempt_started: i96 = undefined;
     const reader = retry: while (true) {
@@ -6147,7 +6152,7 @@ fn streamChatOnce(
         // billed, so the retry has to become the head rule rather than the
         // sending one.
         var body_sent = false;
-        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, &body_chunk, prefix_now, wire, &body_sent }) catch |err| {
+        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, io_scratch[0 .. 64 * 1024], prefix_now, wire, &body_sent }) catch |err| {
             const stage: request_stage = if (body_sent) .head else .sending;
             const connection = open.connection.?;
             connection.closing = true;
@@ -6172,11 +6177,15 @@ fn streamChatOnce(
         };
         response_head_status = response.head.status;
         if (debug_enabled.load(.acquire)) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
+        const body_reader = if (response.head.content_encoding == .identity)
+            response.reader(&transfer)
+        else
+            response.readerDecompressing(&transfer, &decompress, io_scratch[0..std.compress.flate.max_window_len]);
         if (response.head.status != .ok) {
             // The resends the declaration above is for, on the status that
             // carries the refusal.
             const bad_request_body = if (response.head.status == .bad_request)
-                try readProviderError(io, arena, opts.stall_timeout_s, response.readerDecompressing(&transfer, &decompress, &decompress_buffer))
+                try readProviderError(io, arena, opts.stall_timeout_s, body_reader)
             else
                 null;
             if (bad_request_body) |body| {
@@ -6209,7 +6218,7 @@ fn streamChatOnce(
                 if (limited) attempts.request -= 1;
                 continue;
             }
-            const err_body = bad_request_body orelse try readProviderError(io, arena, opts.stall_timeout_s, response.readerDecompressing(&transfer, &decompress, &decompress_buffer));
+            const err_body = bad_request_body orelse try readProviderError(io, arena, opts.stall_timeout_s, body_reader);
             const msg = try arena.print("http {d}: {s}\n", .{
                 @backingInt(response.head.status),
                 chat_mod.terminalSafe(arena, err_body),
@@ -6218,7 +6227,7 @@ fn streamChatOnce(
             return error.ApiError;
         }
         if (shed_any) ep.refused.note(first_opts, req_opts);
-        break :retry response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
+        break :retry body_reader;
     };
 
     var result: chat_mod.ChatResult = .{ .http_status = @backingInt(response_head_status), .attempts = attempts.request, .attempt_started_ns = attempt_started };

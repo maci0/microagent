@@ -3065,6 +3065,7 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
     var taken: usize = 0;
     var in_line_bytes: usize = 0;
     var consumed: usize = 0;
+    var pre_reserved = false;
     while (consumed < max_read_bytes) {
         const want = @min(read_chunk, max_read_bytes - consumed);
         const n = file.readStreaming(io, &.{chunk[0..want]}) catch |err| switch (err) {
@@ -3096,8 +3097,18 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
             start = pos + 1;
         }
         if (start < data.len and line + 1 >= offset and taken < limit) {
+            const tail_len = data.len - start;
+            if (!pre_reserved and in_line_bytes + tail_len >= read_chunk) {
+                pre_reserved = true;
+                if (file.stat(io)) |st| {
+                    if (st.kind == .file and st.size > consumed) {
+                        const rem: usize = @intCast(@min(st.size - consumed, max_read_bytes - consumed));
+                        try buf.ensureUnusedCapacity(arena, tail_len + rem + 1);
+                    }
+                } else |_| {}
+            }
             try buf.appendSlice(arena, data[start..]);
-            in_line_bytes += data.len - start;
+            in_line_bytes += tail_len;
         }
     }
     // Out of cap rather than out of file, which is what a whole-file read of

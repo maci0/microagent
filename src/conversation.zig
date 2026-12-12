@@ -303,6 +303,51 @@ pub const ToolIndex = struct {
         self.spans.items.len = kept;
     }
 
+    fn markerLen(decoded: usize) usize {
+        var digits: usize = 1;
+        var n = decoded;
+        while (n >= 10) : (n /= 10) digits += 1;
+        return "[earlier tool output elided: ".len + digits + " bytes]".len;
+    }
+
+    // Single combined pass when Pass 1 (> min_elided_bytes) alone cannot reach `limit`:
+    // elides every span > min_elided_bytes AND oldest spans in (min_marker_bytes, min_elided_bytes]
+    // up to `extra_needed`, producing byte-identical output to two sequential passes in half the memmoves.
+    fn elideCombined(self: *ToolIndex, msgs: *std.ArrayList(u8), extra_needed: usize) void {
+        var read: usize = 0;
+        var removed: usize = 0;
+        var extra_removed: usize = 0;
+        var kept: usize = 0;
+        for (self.spans.items) |span| {
+            const do_elide = if (span.decoded > min_elided_bytes)
+                true
+            else if (extra_removed < extra_needed and span.decoded > min_marker_bytes)
+                markerLen(span.decoded) < span.decoded
+            else
+                false;
+            if (do_elide) {
+                var buf: [64]u8 = undefined;
+                const marker = formatElisionMarker(&buf, span.decoded);
+                if (marker.len < span.decoded) {
+                    if (removed != 0) @memmove(msgs.items[read - removed ..][0 .. span.start - read], msgs.items[read..span.start]);
+                    @memcpy(msgs.items[span.start - removed ..][0..marker.len], marker);
+                    const saved = span.end - span.start - marker.len;
+                    removed += saved;
+                    if (span.decoded <= min_elided_bytes) extra_removed += saved;
+                    read = span.end;
+                    continue;
+                }
+            }
+            self.spans.items[kept] = .{ .start = span.start - removed, .end = span.end - removed, .decoded = span.decoded };
+            kept += 1;
+        }
+        if (removed != 0) {
+            @memmove(msgs.items[read - removed ..][0 .. msgs.items.len - read], msgs.items[read..]);
+            msgs.items.len -= removed;
+        }
+        self.spans.items.len = kept;
+    }
+
     pub fn compact(self: *ToolIndex, io: Io, msgs: *std.ArrayList(u8), scratch: std.mem.Allocator, floor: *usize, limit: usize, target: usize) void {
         const before = msgs.items.len;
         if (before <= limit or before <= floor.*) return;
@@ -314,10 +359,19 @@ pub const ToolIndex = struct {
         }
         if (target >= before) return;
         const goal = @min(target, limit);
-        self.elide(msgs, min_elided_bytes, goal);
-        if (msgs.items.len > limit) {
-            net.note(io, scratch, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ msgs.items.len, min_elided_bytes, limit });
-            self.elide(msgs, min_marker_bytes, goal);
+        var p1_saved: usize = 0;
+        for (self.spans.items) |span| {
+            if (span.decoded > min_elided_bytes) {
+                const mlen = markerLen(span.decoded);
+                if (mlen < span.decoded) p1_saved += span.end - span.start - mlen;
+            }
+        }
+        const after_p1 = before - p1_saved;
+        if (after_p1 > limit) {
+            net.note(io, scratch, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ after_p1, min_elided_bytes, limit });
+            self.elideCombined(msgs, after_p1 - goal);
+        } else {
+            self.elide(msgs, min_elided_bytes, goal);
         }
         if (before == msgs.items.len) {
             net.note(io, scratch, "microagent: the conversation is {d} bytes and holds no tool output to elide, so it is sent whole from here; every further turn re-sends all of it\n", .{before});
