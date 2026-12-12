@@ -4,10 +4,8 @@ This file measures the harness, not the model: how long the binary takes to star
 spends before the model says anything, and whether the loop it drives finishes a task. Model latency
 dominates wall time in any loop, so the harness numbers are the ones worth comparing.
 
-Machine: x86_64 Linux (the streaming profile names its CPU, an AMD Ryzen 9 9950X). The memory,
-binary-size, startup and streaming figures were built with Zig 0.16.0, before the tree required Zig
-0.17.1 (`minimum_zig_version` in `build.zig.zon`); each is dated in its section and
-none is re-measured here. Each section names the script, test or tool its numbers came from. The
+Machine: x86_64 Linux (the streaming profile names its CPU, an AMD Ryzen 9 9950X). The original measurements
+used Zig 0.16.0. The December memory check uses Zig 0.17.1. Each section names the script, test or tool its numbers came from. The
 startup table is `perf stat` and the memory figures are `bench/maxrss.py`; the one-request and task
 numbers come from `bench/overhead.sh` and `bench/run.sh` as committed. Those scripts also run on
 macOS: elapsed time is read from `perl`'s `Time::HiRes` `CLOCK_MONOTONIC` wherever perl is
@@ -87,20 +85,39 @@ connection is refused, which is everything up to the first request:
 
 `ReleaseSmall` is smallest in every column, 28% to 41% below `ReleaseFast`, and under half of
 `ReleaseSafe`'s. It is the build the release assets, `make` and `make musl` produce, so the numbers
-here are the numbers of what ships. The price is some CPU, not memory: `--version` retires 43,156
+above describe the September build. The price is some CPU, not memory: `--version` retires 43,156
 instructions against 33,030 for `ReleaseFast`, and a 5,000-frame stream 37.8 million against 27.0
 million, about 1.3 times. The shipped build carries its own word-at-a-time `memcpy` (`src/copy.zig`),
 because the compiler runtime's is a byte loop in this mode and a run spent a third of its instructions
 in it. The harness is under 1% of a turn either way, so
 [docs/performance.md](performance.md) measures its CPU on `ReleaseFast` and this file measures its
 memory on what ships. The last column is dominated by the model's own text, which a run holds once
-as the response and once as the output buffer.
+as the response and once in conversation history.
 
 After the cancellable provider deadlines were added, a 2026-10-01 check of `ReleaseSmall`
 measured medians of 612 kB at `--version`, 892 kB for one frame, 916 kB for 5,000 frames and
 1,604 kB for 50,000 frames. Each is three runs through the same ptrace reader and loopback stub;
 the long-stream samples ranged from 1,348 to 2,116 kB. The older build-mode comparison above
-remains the 2026-09-29 measurement; the README uses the updated `ReleaseSmall` medians.
+remains the 2026-09-29 measurement.
+
+On 2026-12-12, the optimized `ReleaseSmall` build measured 664 kB at `--version`.
+The README uses that figure and the following loopback medians in kB.
+
+| Build | 1 frame | 5,000 frames | 50,000 frames |
+| --- | ---: | ---: | ---: |
+| 0.42.0 | 1,176 | 1,196 | 1,612 |
+| After 0.42.0, before indexing and code layout changes | 1,172 | 1,204 | 1,352 |
+| Indexed history and profiled code layout | 900 | 1,016 | 1,012 |
+
+Run `make memory` on x86_64 Linux with permission to trace child processes. It builds
+`ReleaseSmall`, runs the stub on a private loopback port and checks each median against
+the limits in [bench/memory.py](../bench/memory.py). It aims for five samples and
+requires at least three within ten attempts. A thread can exit before the tracer
+reads its peak. The check retries that race and fails on other probe errors.
+
+These are medians for the stub's short words over HTTP. The 50,000-frame result
+can vary by hundreds of kB. Longer text, TLS, tools, REPL history and other
+targets can use more memory. See [the layout profile](performance.md#linux-code-layout).
 
 ### Binary size and source
 
@@ -243,7 +260,7 @@ The cached count climbs by roughly one turn's worth of tokens per turn: the pref
 re-read. Turn 1's 1,024 cached tokens are the system prompt and tool schema, byte-identical in every
 run, so even a cold run starts with most of its fixed overhead cached at the provider.
 
-**Compaction.** Compaction (`compactMessages`) is the one thing that rewrites the conversation. It
+**Compaction.** Compaction (`ToolIndex.compact`) is the one thing that rewrites the conversation. It
 replaces the *content* of old large tool results, never drops or reorders a message, and leaves
 everything ahead of the first elided result byte-identical, so those bytes stay the same cached
 blocks. It fires only above `conversation_soft_limit` (400 KB), so short runs never pay for it. The

@@ -14,6 +14,25 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- `make memory` checks peak resident memory for short and long responses on x86_64 Linux.
+
+### Changed
+
+- Streaming borrows plain content from JSON frames, prints from the response
+  buffer and reuses I/O worker storage. Reads no longer start a separate timer task.
+- Single-prompt runs skip serializing the final answer when no later turn needs it.
+  Conversation compaction now replaces old tool output in place using byte offsets
+  recorded while escaping each result.
+- Linux x86_64 ReleaseSmall builds group frequently used functions together
+  to reduce resident memory on short requests.
+
+### Fixed
+
+- The instruction benchmark preserves the final newline in the embedded configuration
+  and counts one test import block again.
+
 ## [0.42.0] - 2026-12-12
 
 ### Added

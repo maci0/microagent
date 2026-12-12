@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  A coding agent that runs in under 1 MB of memory: one static binary, built to run unattended in review loops and benchmarks.
+  A coding agent in one static binary, built for unattended review loops and benchmarks.
 </p>
 
 ---
@@ -22,11 +22,10 @@ Agent CLIs are built for a person at a terminal: a TUI, a node or python runtime
 plugins, session state. None of that helps when a script calls the agent in a loop or drops it into
 a container that has nothing installed. microagent is the other shape:
 
-- **A memory footprint you can ignore.** About 0.6 MB resident at start, 0.9 MB for the first
-  response, 1.6 MB after 50,000 streamed frames. At `--version`, `grok` holds 25 MB,
-  `codex` 28 MB, `claude` 37 MB, `opencode` 198 MB and `kimi` 326 MB. A hundred idle copies are
-  60 MB of microagent and 2.5 GB of `grok`.
-- **Nothing to install.** One Zig binary of about 0.9 MB with no runtime. On Linux it links no C
+- **Low memory use.** On x86_64 Linux, peak resident memory was about 0.7 MB for
+  `--version`, 0.9 MB for a single frame and 1.0 MB for 50,000 streamed frames in a
+  [loopback benchmark](docs/benchmark.md#memory-footprint).
+- **Nothing to install.** One Zig binary of about 1.2 MB with no runtime. On Linux it links no C
   library at all, so the one static file runs in any Linux container of its architecture.
 - **Starts in microseconds.** The harness is under 1% of a turn; the model and the tools are the
   run. Kimi and opencode burn three quarters of a second of CPU just to print their version.
@@ -48,7 +47,7 @@ A fresh build on this machine (x86_64 Linux, Zig 0.17.1):
 ```console
 $ zig build -Doptimize=ReleaseSmall
 $ python3 bench/maxrss.py ./zig-out/bin/microagent --version    # peak resident kB
-612
+664
 $ hyperfine -N -w 5 -r 30 './zig-out/bin/microagent --version'
   Time (mean ± σ):     130.0 µs ±  64.5 µs    [User: 87.1 µs, System: 4.4 µs]
 ```

@@ -202,9 +202,11 @@ fn heldIsWholeObject(held: []const u8) bool {
 /// cached-token spellings included, and the counters stay `Value` so
 /// `chat_mod.num` reads them exactly as it did before.
 const StreamFrame = struct {
-    usage: ?UsageFrame = null,
-    choices: []const Choice = &.{},
-    @"error": std.json.Value = .null,
+    // Usage normally arrives once, so keep its counters off the per-token record.
+    usage: ?*UsageFrame = null,
+    // Keep the usual single choice inline. Empty and multi-choice arrays use the generic parse.
+    choices: [1]Choice = .{.{}},
+    @"error": ?*std.json.Value = null,
     // What the provider says answered. Absent on a frame that omits them, which
     // is the rule `recordServed` follows: an earlier frame's value
     // stands rather than a later frame's absence emptying the field.
@@ -215,7 +217,7 @@ const StreamFrame = struct {
         // Read as a Value so a reason that is not a string leaves the last one
         // standing here, exactly as `chat_mod.str` leaves it on the generic path,
         // rather than failing the parse and taking the slow one.
-        finish_reason: std.json.Value = .null,
+        finish_reason: ?*std.json.Value = null,
         delta: ?Delta = null,
     };
     const Delta = struct {
@@ -305,7 +307,6 @@ fn applyDeclared(
     payload: []const u8,
     result: *chat_mod.ChatResult,
     calls: *std.ArrayList(chat_mod.ToolCall),
-    out_buf: *std.ArrayList(u8),
     unparsable: *usize,
 ) !bool {
     // A frame the shapes cannot hold is the slow path's job. An allocation that
@@ -314,13 +315,13 @@ fn applyDeclared(
     // failures leave the run in very different states. Leaky, because the
     // caller resets `scratch` after every frame: the arena `parseFromSlice`
     // wraps around it was one more allocator per frame and nothing freed it.
-    const frame = std.json.parseFromSliceLeaky(StreamFrame, scratch, chat_mod.stripBom(payload), .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const frame = std.json.parseFromSliceLeaky(StreamFrame, scratch, payload, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
 
     try chat_mod.recordServed(gpa, result, frame.model, frame.system_fingerprint);
-    try noteStreamError(gpa, result, frame.@"error");
+    if (frame.@"error") |e| try noteStreamError(gpa, result, e.*);
 
     if (frame.usage) |u| {
         applyUsage(result, .{
@@ -333,13 +334,12 @@ fn applyDeclared(
             .cache_read = u.cache_read_input_tokens,
         }, unparsable);
     }
-    if (frame.choices.len == 0) return true;
     const choice = frame.choices[0];
-    try applyFinishReason(gpa, result, choice.finish_reason);
+    if (choice.finish_reason) |r| try applyFinishReason(gpa, result, r.*);
     const delta = choice.delta orelse return true;
 
     if (delta.reasoning_content) |text| try appendReasoning(gpa, text, result);
-    if (delta.content) |text| try appendStreamed(gpa, text, result, out_buf);
+    if (delta.content) |text| try appendStreamed(gpa, text, result);
     if (delta.tool_calls) |tcs| {
         for (tcs) |tc| {
             const f = tc.function;
@@ -437,15 +437,13 @@ test "the declared and generic parses count usage the same way" {
         // beside it is the same object both paths read.
         var declared_buf: [512]u8 = undefined;
         var generic_buf: [512]u8 = undefined;
-        const declared = try std.mem.print(&declared_buf, "{{\"usage\":{s},\"choices\":[]}}", .{usage});
+        const declared = try std.mem.print(&declared_buf, "{{\"usage\":{s},\"choices\":[{{}}]}}", .{usage});
         const generic = try std.mem.print(&generic_buf, "{{\"usage\":{s},\"choices\":\"none\"}}", .{usage});
         for ([_][]const u8{ declared, generic }, 0..) |payload, which| {
             var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
             defer chat_mod.deinitCalls(gpa, &calls);
-            var out_buf: std.ArrayList(u8) = .empty;
-            defer out_buf.deinit(gpa);
             var unparsable: usize = 0;
-            try applyFrame(arena, arena, payload, &results[which], &calls, &out_buf, &unparsable);
+            try applyFrame(arena, arena, payload, &results[which], &calls, &unparsable);
             try std.testing.expectEqual(@as(usize, 0), unparsable);
         }
         try std.testing.expectEqual(case.want, counters(&results[0]));
@@ -471,10 +469,8 @@ test "a fractional usage count is absent, not truncated" {
         defer result.deinit(gpa);
         var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
         defer chat_mod.deinitCalls(gpa, &calls);
-        var out_buf: std.ArrayList(u8) = .empty;
-        defer out_buf.deinit(gpa);
         var unparsable: usize = 0;
-        try applyFrame(arena, arena, payload, &result, &calls, &out_buf, &unparsable);
+        try applyFrame(arena, arena, payload, &result, &calls, &unparsable);
         // Both fractional counters refused; the integral one stands and the
         // summed total is the completion part alone.
         try std.testing.expectEqual(@as(usize, 2), unparsable);
@@ -489,10 +485,8 @@ test "a fractional usage count is absent, not truncated" {
     defer result.deinit(gpa);
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
     defer chat_mod.deinitCalls(gpa, &calls);
-    var out_buf: std.ArrayList(u8) = .empty;
-    defer out_buf.deinit(gpa);
     var unparsable: usize = 0;
-    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":5.0,\"completion_tokens\":22.0,\"total_tokens\":27.0},\"choices\":[]}", &result, &calls, &out_buf, &unparsable);
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":5.0,\"completion_tokens\":22.0,\"total_tokens\":27.0},\"choices\":[]}", &result, &calls, &unparsable);
     try std.testing.expectEqual(@as(usize, 0), unparsable);
     try std.testing.expectEqual(@as(u64, 5), result.prompt_tokens);
     try std.testing.expectEqual(@as(u64, 27), result.total_tokens);
@@ -503,10 +497,8 @@ test "a fractional usage count is absent, not truncated" {
     defer quoted.deinit(gpa);
     var qcalls: std.ArrayList(chat_mod.ToolCall) = .empty;
     defer chat_mod.deinitCalls(gpa, &qcalls);
-    var qout: std.ArrayList(u8) = .empty;
-    defer qout.deinit(gpa);
     var q_unparsable: usize = 0;
-    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\"5.0\",\"completion_tokens\":\"22\",\"total_tokens\":\"100.9\"},\"choices\":[]}", &quoted, &qcalls, &qout, &q_unparsable);
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\"5.0\",\"completion_tokens\":\"22\",\"total_tokens\":\"100.9\"},\"choices\":[]}", &quoted, &qcalls, &q_unparsable);
     try std.testing.expectEqual(@as(usize, 1), q_unparsable);
     try std.testing.expectEqual(@as(u64, 5), quoted.prompt_tokens);
     try std.testing.expectEqual(@as(u64, 22), quoted.completion_tokens);
@@ -519,14 +511,12 @@ test "a fractional usage count is absent, not truncated" {
     defer dotted.deinit(gpa);
     var dcalls: std.ArrayList(chat_mod.ToolCall) = .empty;
     defer chat_mod.deinitCalls(gpa, &dcalls);
-    var dout: std.ArrayList(u8) = .empty;
-    defer dout.deinit(gpa);
     var d_unparsable: usize = 0;
-    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":\"22\",\"total_tokens\":\"33\"},\"choices\":[]}", &dotted, &dcalls, &dout, &d_unparsable);
-    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\".0\"},\"choices\":[]}", &dotted, &dcalls, &dout, &d_unparsable);
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":\"22\",\"total_tokens\":\"33\"},\"choices\":[]}", &dotted, &dcalls, &d_unparsable);
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\".0\"},\"choices\":[]}", &dotted, &dcalls, &d_unparsable);
     try std.testing.expectEqual(@as(usize, 0), dotted.prompt_tokens);
     try std.testing.expectEqual(@as(usize, 0), d_unparsable);
-    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\".9\"},\"choices\":[]}", &dotted, &dcalls, &dout, &d_unparsable);
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\".9\"},\"choices\":[]}", &dotted, &dcalls, &d_unparsable);
     try std.testing.expectEqual(@as(usize, 0), dotted.prompt_tokens);
     try std.testing.expectEqual(@as(usize, 1), d_unparsable);
 
@@ -538,10 +528,8 @@ test "a fractional usage count is absent, not truncated" {
     defer huge.deinit(gpa);
     var hcalls: std.ArrayList(chat_mod.ToolCall) = .empty;
     defer chat_mod.deinitCalls(gpa, &hcalls);
-    var hout: std.ArrayList(u8) = .empty;
-    defer hout.deinit(gpa);
     var h_unparsable: usize = 0;
-    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\"18446744073709551616.0\"},\"choices\":[]}", &huge, &hcalls, &hout, &h_unparsable);
+    try applyFrame(arena, arena, "{\"usage\":{\"prompt_tokens\":\"18446744073709551616.0\"},\"choices\":[]}", &huge, &hcalls, &h_unparsable);
     try std.testing.expectEqual(@as(u64, 0), huge.prompt_tokens);
     try std.testing.expectEqual(@as(usize, 1), h_unparsable);
 }
@@ -766,26 +754,9 @@ fn clampToResponseCap(result: *chat_mod.ChatResult, text: []const u8) []const u8
     return kept;
 }
 
-/// Appends streamed answer text to the result and to the buffer the caller
-/// prints, under the one response cap.
-fn appendStreamed(
-    gpa: std.mem.Allocator,
-    text: []const u8,
-    result: *chat_mod.ChatResult,
-    out_buf: *std.ArrayList(u8),
-) !void {
+fn appendStreamed(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.ChatResult) !void {
     const kept = clampToResponseCap(result, text);
-    // Appending nothing needs no capacity check per fragment: `appendSlice`
-    // of an empty slice still ensures capacity, and a spent cap makes every
-    // later fragment empty for the rest of the turn.
-    if (kept.len == 0) return;
-    // Both buffers hold the same text, but each still paid its own capacity
-    // check and copy per fragment. Reserve both before either write, so
-    // the per-fragment path is one growth decision and two memcpys.
-    try result.content.ensureUnusedCapacity(gpa, kept.len);
-    try out_buf.ensureUnusedCapacity(gpa, kept.len);
-    result.content.appendSliceAssumeCapacity(kept);
-    out_buf.appendSliceAssumeCapacity(kept);
+    if (kept.len != 0) try result.content.appendSlice(gpa, kept);
 }
 
 fn appendReasoning(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.ChatResult) !void {
@@ -807,23 +778,21 @@ test "reasoning_content is retained silently on both parse paths under the share
         defer result.deinit(gpa);
         var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
         defer chat_mod.deinitCalls(gpa, &calls);
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(gpa);
         var unparsable: usize = 0;
         for ([_][]const u8{ "null", "\"\"", "\"think \\\"first\\\"\\n\"", "\"日本\"" }, 0..) |piece, i| {
             const frame = try scratch.allocator().print("{{\"usage\":{s},\"choices\":[{{\"delta\":{{\"reasoning_content\":{s}}}}}]}}", .{ usage, piece });
-            try applyFrame(scratch.allocator(), gpa, frame, &result, &calls, &out, &unparsable);
+            try applyFrame(scratch.allocator(), gpa, frame, &result, &calls, &unparsable);
             try std.testing.expectEqual(i != 0, result.has_reasoning_content);
         }
         try std.testing.expectEqualStrings("think \"first\"\n日本", result.reasoning_content.items);
-        try std.testing.expectEqual(@as(usize, 0), out.items.len);
+        try std.testing.expectEqual(@as(usize, 0), result.content.items.len);
         try std.testing.expectEqual(@as(usize, 0), unparsable);
         try std.testing.expectEqual(result.reasoning_content.items.len, result.streamed);
         result.streamed = max_response_bytes - 1;
         try appendReasoning(gpa, "ab", &result);
         try std.testing.expect(result.dropped);
         try std.testing.expectEqual(max_response_bytes, result.streamed);
-        try appendStreamed(gpa, "answer", &result, &out);
+        try appendStreamed(gpa, "answer", &result);
         try std.testing.expectEqual(@as(usize, 0), result.content.items.len);
     }
 }
@@ -963,6 +932,25 @@ fn applyCallDelta(
     }
 }
 
+// Borrow only a complete, unescaped, content-only delta. Extra fields and
+// partial strings have to reach the full parser before anything is applied.
+fn plainDelta(scratch: std.mem.Allocator, json: []const u8) !?[]const u8 {
+    var scanner = std.json.Scanner.initCompleteInput(scratch, json);
+    defer scanner.deinit();
+    inline for (.{ "choices", "delta", "content" }, 0..) |key, i| {
+        if (try scanner.next() != .object_begin) return null;
+        const name = try scanner.next();
+        if (name != .string or !std.mem.eql(u8, name.string, key)) return null;
+        if (i == 0 and try scanner.next() != .array_begin) return null;
+    }
+    const value = try scanner.next();
+    if (value != .string) return null;
+    inline for (.{ .object_end, .object_end, .array_end, .object_end, .end_of_document }) |tag| {
+        if (try scanner.next() != tag) return null;
+    }
+    return value.string;
+}
+
 /// Folds one SSE payload into the response being built.
 ///
 /// `scratch` is reset by the caller after every frame, so nothing parsed out of
@@ -981,19 +969,19 @@ pub fn applyFrame(
     payload: []const u8,
     result: *chat_mod.ChatResult,
     calls: *std.ArrayList(chat_mod.ToolCall),
-    out_buf: *std.ArrayList(u8),
     unparsable: *usize,
 ) !void {
-    // The declared shapes cover every frame a provider sends in practice. The
-    // generic parse behind them still runs for anything that does not fit, so
-    // this is a speedup and not a narrowing of what is accepted.
-    if (try applyDeclared(scratch, gpa, payload, result, calls, out_buf, unparsable)) return;
+    const json = chat_mod.stripBom(payload);
+    if (std.mem.startsWith(u8, json, "{\"choices\":") and std.mem.endsWith(u8, json, "\"}}]}")) {
+        const text = plainDelta(scratch, json) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (text) |t| return appendStreamed(gpa, t, result);
+    }
+    if (try applyDeclared(scratch, gpa, json, result, calls, unparsable)) return;
 
-    // A BOM ahead of the first frame is stripped before the declared parse
-    // above (see `applyDeclared`), so a frame with the mark takes the fast
-    // path instead of paying a failed declared parse here as well. One
-    // mid-stream still fails both parses and is counted, as it should.
-    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, payload, .{}) catch |err| switch (err) {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {
         // Counted as unreadable only when it really was: a frame that would not
         // parse is the provider's, and an allocation that failed is this
         // machine's, and telling the operator to look at the provider for the
@@ -1040,7 +1028,7 @@ pub fn applyFrame(
     if (delta != .object) return;
 
     if (chat_mod.str(delta.object.get("reasoning_content"))) |text| try appendReasoning(gpa, text, result);
-    if (chat_mod.str(delta.object.get("content"))) |text| try appendStreamed(gpa, text, result, out_buf);
+    if (chat_mod.str(delta.object.get("content"))) |text| try appendStreamed(gpa, text, result);
     if (delta.object.get("tool_calls")) |tcs| if (tcs == .array) {
         for (tcs.array.items) |tc| {
             if (tc != .object) continue;
@@ -1055,7 +1043,7 @@ pub fn applyFrame(
     };
 }
 
-/// The three sinks `applyFrame` fills, on the two allocators it parses with:
+/// The two sinks `applyFrame` fills, on the two allocators it parses with:
 /// one that lives for the whole test and one released after every frame, the
 /// arrangement the stream loop uses.
 pub const FrameSink = struct {
@@ -1063,7 +1051,6 @@ pub const FrameSink = struct {
     scratch: std.heap.ArenaAllocator,
     result: chat_mod.ChatResult = .{},
     calls: std.ArrayList(chat_mod.ToolCall) = .empty,
-    out_buf: std.ArrayList(u8) = .empty,
     unparsable: usize = 0,
 
     pub fn init(allocator: std.mem.Allocator) FrameSink {
@@ -1084,7 +1071,7 @@ pub const FrameSink = struct {
     }
 
     pub fn feed(self: *FrameSink, payload: []const u8) !void {
-        try applyFrame(self.scratch.allocator(), self.run.allocator(), payload, &self.result, &self.calls, &self.out_buf, &self.unparsable);
+        try applyFrame(self.scratch.allocator(), self.run.allocator(), payload, &self.result, &self.calls, &self.unparsable);
         _ = self.scratch.reset(.retain_capacity);
     }
 };
@@ -1104,7 +1091,6 @@ test "a long stream costs the largest frame, not the sum of frames" {
     while (i < frames) : (i += 1) try sink.feed(payload);
 
     try std.testing.expectEqual(frames * 3, sink.result.content.items.len);
-    try std.testing.expectEqual(frames * 3, sink.out_buf.items.len);
     // The work counter this test asserts on: scratch bytes retained after the
     // last frame. It must equal what one frame needed, not grow with the frame
     // count, which is what it did before the per-frame reset (20_000 frames'
@@ -1135,6 +1121,11 @@ test "tool call fragments merge by index across frames" {
     defer bom_sink.deinit();
     try bom_sink.feed("\u{feff}" ++ frames[0]);
     try std.testing.expectEqual(@as(usize, 1), bom_sink.calls.items.len);
+    try bom_sink.feed("\u{feff}" ++ "{\"choices\":[],\"usage\":{\"total_tokens\":42}}");
+    try std.testing.expectEqual(42, bom_sink.result.total_tokens);
+    try bom_sink.feed("\u{feff}" ++ "{\"choices\":[{\"delta\":{\"content\":\"first\"}},{\"delta\":{\"content\":\"second\"}}]}");
+    try std.testing.expectEqualStrings("first", bom_sink.result.content.items);
+    try std.testing.expectEqual(0, bom_sink.unparsable);
     // And a lone surrogate reads as unparsable rather than reaching text the
     // run re-encodes: the parser refuses it and the count carries it.
     const unparsable_before = bom_sink.unparsable;
@@ -1157,8 +1148,6 @@ test "a frame that empties a field releases the one before it" {
     defer result.deinit(gpa);
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
     defer chat_mod.deinitCalls(gpa, &calls);
-    var out_buf: std.ArrayList(u8) = .empty;
-    defer out_buf.deinit(gpa);
     var unparsable: usize = 0;
 
     const frames = [_][]const u8{
@@ -1167,7 +1156,7 @@ test "a frame that empties a field releases the one before it" {
         \\{"choices":[{"finish_reason":"","delta":{"tool_calls":[{"index":0,"id":"","function":{"name":""}}]}}]}
     };
     for (frames) |f| {
-        try applyFrame(scratch_state.allocator(), gpa, f, &result, &calls, &out_buf, &unparsable);
+        try applyFrame(scratch_state.allocator(), gpa, f, &result, &calls, &unparsable);
         _ = scratch_state.reset(.retain_capacity);
     }
 
@@ -1194,7 +1183,6 @@ test "streamed argument fragments cost linear arena bytes" {
 
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
 
     const fragments: usize = 2000;
@@ -1205,7 +1193,7 @@ test "streamed argument fragments cost linear arena bytes" {
             u8,
             &.{ "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"", "0123456789abcdef", "\"}}]}}]}" },
         );
-        try applyFrame(frame_state.allocator(), run_state.allocator(), frame, &result, &calls, &out_buf, &unparsable);
+        try applyFrame(frame_state.allocator(), run_state.allocator(), frame, &result, &calls, &unparsable);
         _ = frame_state.reset(.retain_capacity);
     }
     try std.testing.expectEqual(@as(usize, 0), unparsable);
@@ -1294,13 +1282,11 @@ test "a response that never stops sending cannot grow the run without bound" {
     // content buffer means: the counter and the bytes are one state, not two.
     result.streamed = max_response_bytes;
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
 
     const payload = "{\"choices\":[{\"delta\":{\"content\":\"more\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}";
-    try applyFrame(gpa, gpa, payload, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(gpa, gpa, payload, &result, &calls, &unparsable);
     try std.testing.expectEqual(max_response_bytes, result.content.items.len);
-    try std.testing.expectEqual(@as(usize, 0), out_buf.items.len);
     try std.testing.expectEqualStrings("bash", calls.items[0].name);
     // The response has nothing left for arguments, so the call the provider
     // named arrives without them rather than on top of a full allowance.
@@ -1399,8 +1385,6 @@ test "the response ceiling is exact, and lands on a code point boundary" {
     // "日" is three bytes, so one byte of room takes none of it.
     try std.testing.expectEqual(max_response_bytes - 1, sink.result.content.items.len);
     try std.testing.expect(std.unicode.utf8ValidateSlice(sink.result.content.items));
-    // What the terminal got is the same bytes the turn carries.
-    try std.testing.expectEqualSlices(u8, sink.result.content.items, sink.out_buf.items);
 
     // Enough room for two of the three: the cut is at the boundary, not short
     // of it, and never inside a character.
@@ -1453,7 +1437,6 @@ test "the argument ceiling is spent across the response, not handed to each call
 
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
 
     // Fill the budget with one call, exactly as a stream of fragments would.
@@ -1461,12 +1444,12 @@ test "the argument ceiling is spent across the response, not handed to each call
     try full.appendSlice(gpa, "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"");
     try full.appendNTimes(gpa, 'x', max_response_bytes);
     try full.appendSlice(gpa, "\"}}]}}]}");
-    try applyFrame(gpa, gpa, full.items, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(gpa, gpa, full.items, &result, &calls, &unparsable);
     try std.testing.expectEqual(max_response_bytes, calls.items[0].args.items.len);
 
     // A second call in the same response gets nothing: the budget is gone.
     const next = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"bash\",\"arguments\":\"{}\"}}]}}]}";
-    try applyFrame(gpa, gpa, next, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(gpa, gpa, next, &result, &calls, &unparsable);
     try std.testing.expectEqual(@as(usize, 2), calls.items.len);
     try std.testing.expectEqualStrings("bash", calls.items[1].name);
     try std.testing.expectEqual(@as(usize, 0), calls.items[1].args.items.len);
@@ -1714,13 +1697,12 @@ test "a frame that cannot be parsed for want of memory is not counted as bad JSO
 
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
 
     var failing: std.testing.FailingAllocator = .init(arena, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
-        applyFrame(failing.allocator(), arena, "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", &result, &calls, &out_buf, &unparsable),
+        applyFrame(failing.allocator(), arena, "{\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}", &result, &calls, &unparsable),
     );
     try std.testing.expectEqual(@as(usize, 0), unparsable);
     try std.testing.expectEqual(@as(usize, 0), result.content.items.len);
@@ -1734,12 +1716,11 @@ test "a gap in the tool-call indexes leaves no nameless call behind" {
 
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
     // Index 2 arrives with no 0 and no 1, so the frame parser has to size the
     // list to index 2 and leave two slots behind it.
     const payload = "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}";
-    try applyFrame(arena, arena, payload, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(arena, arena, payload, &result, &calls, &unparsable);
     try std.testing.expectEqual(@as(usize, 3), calls.items.len);
 
     _ = keepRunnableCalls(arena, &calls);
@@ -1755,7 +1736,7 @@ test "a gap in the tool-call indexes leaves no nameless call behind" {
         "{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}," ++
         "{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}" ++
         "]}}]}";
-    try applyFrame(arena, arena, two, &result, &named, &out_buf, &unparsable);
+    try applyFrame(arena, arena, two, &result, &named, &unparsable);
     try std.testing.expectEqual(@as(usize, 2), named.items.len);
     const dropped = keepRunnableCalls(arena, &named);
     try std.testing.expectEqual(@as(usize, 2), named.items.len);
@@ -1773,9 +1754,8 @@ const KeptCallIds = struct { before: [][]const u8, after: [][]const u8 };
 fn foldCallIds(arena: std.mem.Allocator, payload: []const u8) !KeptCallIds {
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
-    try applyFrame(arena, arena, payload, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(arena, arena, payload, &result, &calls, &unparsable);
     try std.testing.expectEqual(@as(usize, 2), calls.items.len);
     const before = try arena.alloc([]const u8, calls.items.len);
     for (calls.items, before) |call, *id| id.* = call.id;
@@ -1854,9 +1834,8 @@ test "a tool call the stream delivered twice is dispatched once" {
         "]}}]}";
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
-    try applyFrame(arena, arena, payload, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(arena, arena, payload, &result, &calls, &unparsable);
     try std.testing.expectEqual(@as(usize, 3), calls.items.len);
 
     const dropped = keepRunnableCalls(arena, &calls);
@@ -1872,7 +1851,7 @@ test "a tool call the stream delivered twice is dispatched once" {
         "{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.zig\\\"}\"}}" ++
         "]}}]}";
     var second: std.ArrayList(chat_mod.ToolCall) = .empty;
-    try applyFrame(arena, arena, twice, &result, &second, &out_buf, &unparsable);
+    try applyFrame(arena, arena, twice, &result, &second, &unparsable);
     const kept = keepRunnableCalls(arena, &second);
     try std.testing.expectEqual(@as(usize, 0), kept.duplicate);
     try std.testing.expectEqual(@as(usize, 2), second.items.len);
@@ -1898,9 +1877,8 @@ test "a dropped tool call is reported, and a turn that dropped none is not" {
     ;
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
-    try applyFrame(arena, arena, malformed, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(arena, arena, malformed, &result, &calls, &unparsable);
     const dropped = keepRunnableCalls(arena, &calls);
     try std.testing.expectEqual(@as(usize, 3), dropped.unusable());
     try std.testing.expectEqual(@as(usize, 0), calls.items.len);
@@ -1920,7 +1898,7 @@ test "a dropped tool call is reported, and a turn that dropped none is not" {
         "{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.zig\"}}" ++
         "]}}]}";
     var cut: std.ArrayList(chat_mod.ToolCall) = .empty;
-    try applyFrame(arena, arena, cut_twice, &result, &cut, &out_buf, &unparsable);
+    try applyFrame(arena, arena, cut_twice, &result, &cut, &unparsable);
     const cut_dropped = keepRunnableCalls(arena, &cut);
     try std.testing.expectEqual(@as(usize, 1), cut_dropped.duplicate);
     try std.testing.expectEqual(@as(usize, 0), cut_dropped.invalid_arguments);
@@ -1932,7 +1910,7 @@ test "a dropped tool call is reported, and a turn that dropped none is not" {
         "{\"index\":1,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a.zig\\\"}\"}}" ++
         "]}}]}";
     var second: std.ArrayList(chat_mod.ToolCall) = .empty;
-    try applyFrame(arena, arena, twice, &result, &second, &out_buf, &unparsable);
+    try applyFrame(arena, arena, twice, &result, &second, &unparsable);
     const kept = keepRunnableCalls(arena, &second);
     try std.testing.expectEqual(@as(usize, 0), kept.unusable());
     try std.testing.expect(droppedCallNotice(arena, "http://x/v1/chat/completions", kept, 0) == null);
@@ -1951,14 +1929,12 @@ test "sparse indices and blank continuation metadata preserve a valid call" {
         defer result.deinit(gpa);
         var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
         defer chat_mod.deinitCalls(gpa, &calls);
-        var out: std.ArrayList(u8) = .empty;
-        defer out.deinit(gpa);
         var unparsable: usize = 0;
         const second = try scratch.allocator().print(
             \\{{"usage":{s},"choices":[{{"delta":{{"tool_calls":[{{"index":2,"id":"","function":{{"name":"","arguments":"th\":\"file.zig\"}}"}}}}]}}}}]}}
         , .{usage});
-        try applyFrame(scratch.allocator(), gpa, first, &result, &calls, &out, &unparsable);
-        try applyFrame(scratch.allocator(), gpa, second, &result, &calls, &out, &unparsable);
+        try applyFrame(scratch.allocator(), gpa, first, &result, &calls, &unparsable);
+        try applyFrame(scratch.allocator(), gpa, second, &result, &calls, &unparsable);
         try std.testing.expectEqual(@as(usize, 0), unparsable);
         const dropped = keepRunnableCalls(gpa, &calls);
         try std.testing.expect(droppedCallNotice(scratch.allocator(), "http://x", dropped, 0) == null);
@@ -1985,9 +1961,8 @@ test "a slot the stream announced twice keeps the arguments the provider sent" {
     const framed = [_][]const u8{ one, one, one };
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
-    for (framed) |payload| try applyFrame(arena, arena, payload, &result, &calls, &out_buf, &unparsable);
+    for (framed) |payload| try applyFrame(arena, arena, payload, &result, &calls, &unparsable);
 
     const dropped = keepRunnableCalls(arena, &calls);
     try std.testing.expectEqual(@as(usize, 0), dropped.unusable());
@@ -2036,10 +2011,9 @@ test "a call streamed in fragments still reads as one argument object" {
         "]}}]}";
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
-    try applyFrame(arena, arena, head, &result, &calls, &out_buf, &unparsable);
-    try applyFrame(arena, arena, tail, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(arena, arena, head, &result, &calls, &unparsable);
+    try applyFrame(arena, arena, tail, &result, &calls, &unparsable);
 
     const dropped = keepRunnableCalls(arena, &calls);
     try std.testing.expectEqual(@as(usize, 0), dropped.unusable());
@@ -2074,9 +2048,8 @@ test "a tool call past the parallel-call ceiling is counted and reported" {
         "]}}}}]}}", .{max_tool_calls}) catch unreachable;
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
-    try applyFrame(arena, arena, past, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(arena, arena, past, &result, &calls, &unparsable);
     // The call past the cap is not retained and cannot grow the call list.
     try std.testing.expectEqual(@as(usize, 1), calls.items.len);
     try std.testing.expectEqual(@as(usize, 1), result.over_cap_fragments);
@@ -2091,7 +2064,7 @@ test "a tool call past the parallel-call ceiling is counted and reported" {
         const part = std.mem.print(&buf, "{{\"choices\":[{{\"delta\":{{\"tool_calls\":[" ++
             "{{\"index\":{d},\"function\":{{\"arguments\":\"[1, 2\"}}}}" ++
             "]}}}}]}}", .{max_tool_calls}) catch unreachable;
-        try applyFrame(arena, arena, part, &result, &calls, &out_buf, &unparsable);
+        try applyFrame(arena, arena, part, &result, &calls, &unparsable);
     }
     try std.testing.expectEqual(@as(usize, 4), result.over_cap_fragments);
     result.over_cap_fragments = 0;
@@ -2394,12 +2367,11 @@ test "a response releases the copies it made of a tool call" {
 
     var result: chat_mod.ChatResult = .{};
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
-    var out_buf: std.ArrayList(u8) = .empty;
     var unparsable: usize = 0;
     const payload = "{\"choices\":[{\"delta\":{\"tool_calls\":[" ++
         "{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}" ++
         "]}}]}";
-    try applyFrame(scratch_state.allocator(), gpa, payload, &result, &calls, &out_buf, &unparsable);
+    try applyFrame(scratch_state.allocator(), gpa, payload, &result, &calls, &unparsable);
     result.calls = calls;
     try std.testing.expectEqualStrings("call_1", result.calls.items[0].id);
     try std.testing.expectEqualStrings("read", result.calls.items[0].name);
@@ -2940,7 +2912,7 @@ test "the declared and generic parses fold one frame the same way" {
         .{ .declared = "{\"choices\":[{\"delta\":null,\"finish_reason\":\"stop\"}]}", .generic = "{\"choices\":[{\"delta\":null,\"finish_reason\":\"stop\"}" ++ refuse ++ "]}" },
         .{ .declared = "{\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}]}", .generic = "{\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"name\":\"\",\"arguments\":\"\"}}]}}" ++ refuse ++ "]}" },
         .{ .declared = "{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"prompt_cache_hit_tokens\":0},\"choices\":[{\"delta\":{\"content\":\"caf\\u00e9 \\ud83d\\ude80\"}}]}", .generic = "{\"usage\":{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":0,\"prompt_cache_hit_tokens\":0},\"choices\":[{\"delta\":{\"content\":\"caf\\u00e9 \\ud83d\\ude80\"}}" ++ refuse ++ "]}" },
-        .{ .declared = "{\"choices\":[{\"delta\":{\"tool_calls\":[]}},{\"delta\":{\"content\":\"second-choice\"}}]}", .generic = "{\"choices\":[{\"delta\":{\"tool_calls\":[]}}" ++ refuse ++ "]}" },
+        .{ .declared = "{\"choices\":[{\"delta\":{\"tool_calls\":[]}}]}", .generic = "{\"choices\":[{\"delta\":{\"tool_calls\":[]}}" ++ refuse ++ "]}" },
     };
     for (cases) |case| {
         var a = FrameSink.init(gpa);
@@ -2953,7 +2925,6 @@ test "the declared and generic parses fold one frame the same way" {
         try std.testing.expectEqual(@as(usize, 0), b.unparsable);
         try std.testing.expectEqualStrings(a.result.content.items, b.result.content.items);
         try std.testing.expectEqualStrings(a.result.reasoning_content.items, b.result.reasoning_content.items);
-        try std.testing.expectEqualStrings(a.out_buf.items, b.out_buf.items);
         try std.testing.expectEqualStrings(a.result.served_model, b.result.served_model);
         try std.testing.expectEqualStrings(a.result.fingerprint, b.result.fingerprint);
         try std.testing.expectEqualStrings(a.result.finish_reason, b.result.finish_reason);
@@ -3031,7 +3002,6 @@ test "the generic parse keeps its type guards on frames the declared shapes refu
         defer sink.deinit();
         try sink.feed(case.payload);
         try std.testing.expectEqualStrings(case.content, sink.result.content.items);
-        try std.testing.expectEqualStrings(case.content, sink.out_buf.items);
         try std.testing.expectEqual(case.prompt, sink.result.prompt_tokens);
         try std.testing.expectEqual(case.completion, sink.result.completion_tokens);
         try std.testing.expectEqual(case.reasoning, sink.result.reasoning_tokens);
@@ -3114,4 +3084,28 @@ test "the declared and generic parses agree on every field one frame moves" {
         try std.testing.expectEqualStrings(ca.args.items, cb.args.items);
         try std.testing.expectEqual(ca.received, cb.received);
     }
+}
+
+test "a borrowed delta needs a complete frame and falls back without duplicating content" {
+    var sink = FrameSink.init(std.testing.allocator);
+    defer sink.deinit();
+    try sink.feed(
+        \\{"choices":[{"delta":{"content":"a"}}]}
+    );
+    try sink.feed(
+        \\{"choices":[{"delta":{"content":"b\\c"}}]}
+    );
+    try sink.feed(
+        \\{"choices":[{"delta":{"content":"d"}},{"delta":{"content":"ignored"}}]}
+    );
+    try sink.feed(
+        \\{"choices":[{"delta":{"content":"e"}}],"model":"served","usage":{"total_tokens":8}}
+    );
+    try sink.feed(
+        \\{"choices":[{"delta":{"content":"broken"}}]}{"choices":[{"delta":{"content":"trailing"}}]}
+    );
+    try std.testing.expectEqualStrings("ab\\cde", sink.result.content.items);
+    try std.testing.expectEqualStrings("served", sink.result.served_model);
+    try std.testing.expectEqual(8, sink.result.total_tokens);
+    try std.testing.expectEqual(1, sink.unparsable);
 }

@@ -650,6 +650,13 @@ fn wordAllPrintable(s: []const u8, i: usize) bool {
 /// invalid sequence in a tool result fails the whole request with a 400.
 pub fn writeJsonString(w: *Io.Writer, s: []const u8) !void {
     try w.writeByte('"');
+    _ = try writeJsonContent(w, s);
+    try w.writeByte('"');
+}
+
+/// Return the decoded byte length, including replacements for invalid UTF-8.
+pub fn writeJsonContent(w: *Io.Writer, s: []const u8) !usize {
+    var decoded = s.len;
     var i: usize = 0;
     var start: usize = 0;
     while (i < s.len) {
@@ -697,6 +704,7 @@ pub fn writeJsonString(w: *Io.Writer, s: []const u8) !void {
         if (len == 0) {
             try w.writeAll(s[start..i]);
             try w.writeAll("\u{fffd}");
+            decoded += 2;
             i += 1;
             start = i;
             continue;
@@ -704,7 +712,7 @@ pub fn writeJsonString(w: *Io.Writer, s: []const u8) !void {
         i += len;
     }
     try w.writeAll(s[start..i]);
-    try w.writeByte('"');
+    return decoded;
 }
 
 fn jsonNeedsEscape(c: u8) bool {
@@ -1479,7 +1487,7 @@ pub fn safeTextAll(arena: std.mem.Allocator, s: []const u8) []const u8 {
 /// escape rather than acting.
 ///
 /// The whole text is returned unallocated when it is already safe, which is
-/// the ordinary case: a streamed answer is budgeted in `writeOutPrefix`'s
+/// the ordinary case: a streamed answer is budgeted in `AnswerWriter`'s
 /// arena and allocating a second whole copy per chunk would double it.
 pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
     var needs: ?usize = null;

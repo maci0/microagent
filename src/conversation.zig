@@ -145,6 +145,7 @@ const system_message_json = blk: {
     break :blk out ++ system_prompt[run_start..] ++ "\"}";
 };
 
+/// Reference implementation for the parsed-message tests.
 /// Replaces the oldest tool results longer than `threshold` with a marker, oldest
 /// first, and answers how many bytes that took out of the conversation. Stops
 /// once it has taken `target` bytes out, a budget the caller splits across both
@@ -216,167 +217,86 @@ fn elideToolResults(
     return size;
 }
 
-/// Replaces the content of the oldest large tool results with a marker once the
-/// conversation outgrows `conversation_soft_limit`, down to half of it.
-///
-/// Tool results are surgical targets: the assistant messages and the task
-/// instruction stay verbatim, so the agent keeps its plan and its recent
-/// evidence while the pile of file dumps it already acted on stops being
-/// re-sent every turn. Messages are never dropped, so `tool_call_id` pairing
-/// stays valid.
-///
-/// A run whose first pass stops short of the target has nothing large left to
-/// replace, and a prompt that grows a turn at a time is a run that eventually
-/// asks for a context the provider refuses. So such a pass is followed by one
-/// that takes any result longer than its own marker, however small, which is
-/// the smallest replacement that still takes bytes out. Both passes share the
-/// one target, so the conversation still lands where the first pass alone would
-/// have put it.
-///
-/// `floor` is the length the conversation has to grow past before another pass
-/// is worth its parse. Finding out what is elidable means parsing the whole
-/// conversation, and a conversation of nothing but the model's own words is
-/// never elidable at either threshold: the same pass would re-parse and re-walk
-/// a growing conversation on every remaining turn to learn the same thing, which
-/// is quadratic in the run. One more soft limit of appended conversation is far
-/// more than enough to have made something elidable again, so the run pays one
-/// wasted parse per soft limit rather than one per turn.
-///
-/// A conversation this cannot read back is left exactly as it is rather than
-/// rewritten, but it is not left quiet: compaction is what keeps a long run's
-/// prompt bounded, so a buffer that stops being compactable is a run whose
-/// cost grows turn after turn. The buffer is one this program wrote, so a parse
-/// that fails on it is said on stderr rather than swallowed.
-pub fn compactMessages(
-    io: Io,
-    gpa: std.mem.Allocator,
-    msgs: *std.ArrayList(u8),
-    scratch: std.mem.Allocator,
-    floor: *usize,
-) !void {
-    return compactMessagesAt(io, gpa, msgs, scratch, floor, conversation_soft_limit, conversation_soft_limit / 4);
-}
+/// Only tool content can be elided. Offsets stay valid when the conversation grows.
+pub const ToolIndex = struct {
+    const Span = struct { start: usize, end: usize, decoded: usize };
+    spans: std.ArrayList(Span) = .empty,
+    has_tools: bool = false,
 
-pub fn compactMessagesAt(
-    io: Io,
-    gpa: std.mem.Allocator,
-    msgs: *std.ArrayList(u8),
-    scratch: std.mem.Allocator,
-    floor: *usize,
-    soft_limit: usize,
-    target: usize,
-) !void {
-    if (msgs.items.len <= soft_limit) return;
-    if (msgs.items.len <= floor.*) return;
-    // Clamped rather than asserted only: a target past the limit asks to
-    // land past where compaction already stops, which is the limit itself.
-    const clamped_target = @min(target, soft_limit);
+    pub fn deinit(self: *ToolIndex, gpa: std.mem.Allocator) void {
+        self.spans.deinit(gpa);
+    }
 
-    var arena_state = std.heap.ArenaAllocator.init(scratch);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    pub fn append(self: *ToolIndex, gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), id: []const u8, text: []const u8, suffix: []const u8) !void {
+        try msgs.ensureUnusedCapacity(gpa, text.len + suffix.len + id.len + 64);
+        const before = msgs.items.len;
+        var msg = Io.Writer.Allocating.fromArrayList(gpa, msgs);
+        defer msgs.* = msg.toArrayList();
+        errdefer msg.writer.end = before;
+        const w = &msg.writer;
+        if (before > 1) try w.writeByte(',');
+        try w.writeAll("{\"role\":\"tool\",\"tool_call_id\":");
+        try chat_mod.writeJsonString(w, id);
+        try w.writeAll(",\"content\":\"");
+        const start = w.end;
+        var decoded = try chat_mod.writeJsonContent(w, text);
+        if (suffix.len != 0) decoded += try chat_mod.writeJsonContent(w, suffix);
+        const end = w.end;
+        try w.writeAll("\"}");
+        if (decoded > min_marker_bytes and (suffix.len != 0 or !isElisionMarker(text))) {
+            try self.spans.append(gpa, .{ .start = start, .end = end, .decoded = decoded });
+        }
+        self.has_tools = true;
+    }
 
-    // The buffer is the array `buildBody` closes when it writes the request, so
-    // the `]` the run never appends is added here to read the whole thing back,
-    // and taken off again before the rewrite below to leave the buffer the
-    // shape the request builder expects. `std.json` reads a complete document,
-    // and an array that stops at the end of its input sends its parser to a
-    // token type it has no case for. Every test that drove this closed the
-    // buffer itself and so never reached that.
-    //
-    // The byte is appended in place rather than into a copy of the
-    // conversation: the conversation is the largest thing the run holds, and
-    // copying all of it to add one byte is a copy per compaction that nothing
-    // reads. The parse's strings point into the buffer when they need no
-    // escape, and taking the byte back only lowers a length, so nothing parsed
-    // out of it is invalidated before the rewrite replaces it.
-    try msgs.ensureUnusedCapacity(gpa, 1);
-    msgs.appendAssumeCapacity(']');
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, msgs.items, .{}) catch |err| {
-        msgs.items.len -= 1;
-        net.note(io, arena, "microagent: the {d} byte conversation could not be read back for compaction ({s}); it is sent as it stands\n", .{
-            msgs.items.len, @errorName(err),
-        });
-        // A buffer this program wrote does not change between turns except
-        // by appending, so a parse that failed once fails every later turn
-        // until it grows by a soft limit. Floor the next attempt one soft
-        // limit out, as the nothing-elidable arm below does, instead of
-        // re-parsing the whole growing conversation each turn to learn
-        // the same failure (quadratic in the run).
-        floor.* = msgs.items.len +| soft_limit;
-        return;
-    };
-    msgs.items.len -= 1;
-    const array = switch (parsed.value) {
-        .array => |a| a,
-        else => {
-            net.note(io, arena, "microagent: the conversation is not a message array; it is sent as it stands\n", .{});
-            floor.* = msgs.items.len +| soft_limit;
+    // Move each retained range at most once per pass. No allocation can fail after the first move.
+    fn elide(self: *ToolIndex, msgs: *std.ArrayList(u8), threshold: usize, target: usize) void {
+        var read: usize = 0;
+        var removed: usize = 0;
+        var kept: usize = 0;
+        for (self.spans.items) |span| {
+            if (msgs.items.len - removed > target and span.decoded > threshold) {
+                var buf: [64]u8 = undefined;
+                const marker = std.mem.print(&buf, elision_marker, .{span.decoded}) catch unreachable;
+                if (marker.len < span.decoded) {
+                    if (removed != 0) @memmove(msgs.items[read - removed ..][0 .. span.start - read], msgs.items[read..span.start]);
+                    @memcpy(msgs.items[span.start - removed ..][0..marker.len], marker);
+                    removed += span.end - span.start - marker.len;
+                    read = span.end;
+                    continue;
+                }
+            }
+            self.spans.items[kept] = .{ .start = span.start - removed, .end = span.end - removed, .decoded = span.decoded };
+            kept += 1;
+        }
+        if (removed != 0) {
+            @memmove(msgs.items[read - removed ..][0 .. msgs.items.len - read], msgs.items[read..]);
+            msgs.items.len -= removed;
+        }
+        self.spans.items.len = kept;
+    }
+
+    pub fn compact(self: *ToolIndex, io: Io, msgs: *std.ArrayList(u8), scratch: std.mem.Allocator, floor: *usize, limit: usize, target: usize) void {
+        const before = msgs.items.len;
+        if (before <= limit or before <= floor.*) return;
+        floor.* = before +| limit;
+        // The internally written array stays open between requests.
+        if (msgs.items[0] != '[' or msgs.items[before - 1] != '}') {
+            net.note(io, scratch, "microagent: the {d} byte conversation could not be read back for compaction (incomplete array); it is sent as it stands\n", .{before});
             return;
-        },
-    };
-
-    var size = msgs.items.len;
-    // Saturating: `target` past the buffer length would wrap a plain
-    // subtraction to a usize near maxInt in release, and the passes below
-    // would elide without the intended stop. Nothing to take out is zero.
-    const wanted = msgs.items.len -| clamped_target;
-    size -= try elideToolResults(arena, array, min_elided_bytes, wanted);
-    if (size > soft_limit) {
-        // The pass above stopped short of the target, which it only does when
-        // it ran out of eligible results: stopping at the target elides at
-        // least `wanted` bytes, which lands the conversation at the target
-        // and never reaches here. So every result over
-        // `min_elided_bytes` is already a marker, and a prompt that grows a
-        // turn at a time with no ceiling is a run that eventually asks for a
-        // context the provider refuses. Anything longer than the marker it
-        // becomes is worth replacing, and the model is told the results are
-        // gone rather than finding an elision it never saw.
-        net.note(io, arena, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ size, min_elided_bytes, soft_limit });
-        size -= try elideToolResults(arena, array, min_marker_bytes, wanted -| (msgs.items.len - size));
+        }
+        if (target >= before) return;
+        const goal = @min(target, limit);
+        self.elide(msgs, min_elided_bytes, goal);
+        if (msgs.items.len > limit) {
+            net.note(io, scratch, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ msgs.items.len, min_elided_bytes, limit });
+            self.elide(msgs, min_marker_bytes, goal);
+        }
+        if (before == msgs.items.len) {
+            net.note(io, scratch, "microagent: the conversation is {d} bytes and holds no tool output to elide, so it is sent whole from here; every further turn re-sends all of it\n", .{before});
+        } else floor.* = limit;
     }
-    if (size == msgs.items.len) {
-        // Nothing either pass may replace: the conversation is the model's own
-        // words, and those stay whatever the prompt costs. The run keeps
-        // sending it, and an operator watching a bill needs to know the prompt
-        // is no longer bounded rather than finding out in the provider's error.
-        net.note(io, arena, "microagent: the conversation is {d} bytes and holds no tool output to elide, so it is sent whole from here; every further turn re-sends all of it\n", .{msgs.items.len});
-        floor.* = msgs.items.len +| soft_limit;
-        return;
-    }
-    // Something was elided, so the next turn starts from the usual threshold
-    // and the run compacts on the schedule it did before.
-    floor.* = soft_limit;
-
-    // The elided size is what the message list is about to be rewritten to, so
-    // the buffer is sized before the first byte rather than walking the doubling
-    // ladder to reach a size the pass above already computed. The extra byte is
-    // the closing bracket the parse was given and the rewrite does not keep.
-    var jb = chat_mod.JsonBuf.initCapacity(gpa, @max(size +| 1, 1));
-    defer jb.deinit();
-    try std.json.Stringify.value(parsed.value, .{}, jb.writer());
-    const written = jb.items();
-    // The rewrite is a closed array and what goes back in the buffer is the open
-    // one `buildBody` closes, so the `]` just written is dropped rather than
-    // left to close the array twice and make every request after a compaction a
-    // syntax error at the provider. A rewrite that is not an array cannot be
-    // opened, so it is not written at all rather than corrupting the buffer for
-    // the rest of the run.
-    if (!std.mem.endsWith(u8, written, "]")) {
-        net.note(io, arena, "microagent: the compacted conversation is not a message array; it is sent as it stands\n", .{});
-        floor.* = msgs.items.len +| soft_limit;
-        return;
-    }
-    const rewritten = written[0 .. written.len - 1];
-    // The room is taken before the old conversation is dropped, so the copy
-    // below cannot fail. Clearing first and appending second hands the whole
-    // conversation to an allocation that had no room for it: the `try` returns
-    // with `msgs` empty, and the run dies of `OutOfMemory` on a prompt that is
-    // the empty string rather than the one it had spent the run building.
-    try msgs.ensureTotalCapacity(gpa, rewritten.len);
-    msgs.clearRetainingCapacity();
-    msgs.appendSliceAssumeCapacity(rewritten);
-}
+};
 
 pub fn appendMessage(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), role: []const u8, content: []const u8) !void {
     if (msgs.items.len > 1) try msgs.append(gpa, ',');
@@ -412,6 +332,8 @@ test "a long run keeps the conversation bounded and the cache alive between comp
     defer scratch_state.deinit();
 
     var msgs: std.ArrayList(u8) = .empty;
+    var index: ToolIndex = .{};
+    defer index.deinit(arena);
     try msgs.appendSlice(arena, "[");
     try appendMessage(arena, &msgs, "system", system_prompt);
     try appendMessage(arena, &msgs, "user", "fix the failing test in the parser");
@@ -431,9 +353,7 @@ test "a long run keeps the conversation bounded and the cache alive between comp
         try appendMessage(arena, &msgs, "assistant", "looking at the parser");
         var t: usize = 0;
         while (t < 2) : (t += 1) {
-            try msgs.appendSlice(arena, ",{\"role\":\"tool\",\"tool_call_id\":\"c\",\"content\":\"");
-            try msgs.appendNTimes(arena, 'x', 8 * 1024);
-            try msgs.appendSlice(arena, "\"}");
+            try index.append(arena, &msgs, "c", chat_mod.repeat(8192, "x"), "");
         }
 
         // Under the soft limit compaction returns before it reads anything, so
@@ -447,7 +367,7 @@ test "a long run keeps the conversation bounded and the cache alive between comp
             while (shared < previous.len and shared < msgs.items.len and previous[shared] == msgs.items[shared]) shared += 1;
             cacheable = shared;
 
-            try compactMessages(std.testing.io, arena, &msgs, scratch_state.allocator(), &floor);
+            index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 4);
 
             // Compaction rewrote the conversation, so what survived it is the
             // real figure: on those turns it is next to nothing.
@@ -503,23 +423,10 @@ pub fn openConversation(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), system
     try appendMessage(gpa, msgs, "user", user);
 }
 
-pub fn appendToolResults(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), count: usize, blob: []const u8) !void {
-    var i: usize = 0;
-    while (i < count) : (i += 1) {
-        if (msgs.items.len > 1) try msgs.append(gpa, ',');
-        // Written straight into `msgs`, on `appendMessage`'s rule: a scratch
-        // buffer here copied every result twice before its bytes landed, and
-        // this helper is what sizes the compaction tests with 120 results at
-        // a time. Adoption emptied `msgs`, so a failed write hands it back.
-        var msg = Io.Writer.Allocating.fromArrayList(gpa, msgs);
-        errdefer msgs.* = msg.toArrayList();
-        defer msg.deinit();
-        try msg.writer.writeAll("{\"role\":\"tool\",\"tool_call_id\":\"call_");
-        try msg.writer.print("{d}", .{i});
-        try msg.writer.writeAll("\",\"content\":");
-        try chat_mod.writeJsonString(&msg.writer, blob);
-        try msg.writer.writeAll("}");
-        msgs.* = msg.toArrayList();
+pub fn appendToolResults(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), index: *ToolIndex, count: usize, blob: []const u8) !void {
+    for (0..count) |i| {
+        var id: [32]u8 = undefined;
+        try index.append(gpa, msgs, try std.mem.print(&id, "call_{d}", .{i}), blob, "");
     }
 }
 
@@ -557,22 +464,19 @@ test "a result a marker cannot shrink is left as it stands" {
 // and elided without the stop the target was meant to give. A target past
 // the soft limit is likewise the limit itself.
 test "a compaction target above the buffer length elides nothing" {
+    const gpa = std.testing.allocator;
     var msgs: std.ArrayList(u8) = .empty;
-    defer msgs.deinit(std.testing.allocator);
-    const content = chat_mod.repeat(8192, "x");
-    try msgs.appendSlice(std.testing.allocator, "[{\"role\":\"user\",\"content\":\"look\"},");
-    try msgs.appendSlice(std.testing.allocator, "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"call_0\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},");
-    try msgs.appendSlice(std.testing.allocator, "{\"role\":\"tool\",\"tool_call_id\":\"call_0\",\"content\":\"" ++ content ++ "\"}]");
-
+    defer msgs.deinit(gpa);
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
+    try openConversation(gpa, &msgs, "", "look");
+    try index.append(gpa, &msgs, "call_0", chat_mod.repeat(8192, "x"), "");
     const before = try std.testing.allocator.dupe(u8, msgs.items);
     defer std.testing.allocator.free(before);
     var floor: usize = 0;
     var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer scratch_state.deinit();
-    // soft_limit below the buffer so compaction runs; target past both,
-    // which the clamped target turns into the limit and the saturating
-    // subtraction into nothing to take out.
-    try compactMessagesAt(std.testing.io, std.testing.allocator, &msgs, scratch_state.allocator(), &floor, 1000, 100000);
+    index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, 1000, 100000);
     try std.testing.expectEqualStrings(before, msgs.items);
 }
 
@@ -691,16 +595,18 @@ test "a result that reads like a marker is elided rather than skipped" {
 test "compaction can reuse the conversation buffer when further growth is unavailable" {
     const gpa = std.testing.allocator;
     var msgs: std.ArrayList(u8) = .empty;
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
     defer msgs.deinit(gpa);
     try openConversation(gpa, &msgs, "system", "task");
-    try appendToolResults(gpa, &msgs, 80, chat_mod.repeat(8192, "x"));
+    try appendToolResults(gpa, &msgs, &index, 80, chat_mod.repeat(8192, "x"));
     try msgs.append(gpa, ']');
     try msgs.shrinkAndFreePrecise(gpa, msgs.items.len);
     msgs.items.len -= 1;
     const before = msgs.items.len;
-    var limited = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1, .resize_fail_index = 0 });
+    var limited = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0, .resize_fail_index = 0 });
     var floor: usize = 0;
-    try compactMessages(std.testing.io, limited.allocator(), &msgs, gpa, &floor);
+    index.compact(std.testing.io, &msgs, limited.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 4);
     try std.testing.expect(msgs.items.len < before / 2);
     var read_state = std.heap.ArenaAllocator.init(gpa);
     defer read_state.deinit();
@@ -717,16 +623,18 @@ test "compaction elides old tool output and keeps the recent turns" {
     defer read_state.deinit();
 
     var msgs: std.ArrayList(u8) = .empty;
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
     defer msgs.deinit(gpa);
 
     const blob = chat_mod.repeat(8192, "x");
     try openConversation(gpa, &msgs, "you are a coding agent", "fix the bug");
-    try appendToolResults(gpa, &msgs, 120, blob);
+    try appendToolResults(gpa, &msgs, &index, 120, blob);
     const before = msgs.items.len;
     try std.testing.expect(before > conversation_soft_limit);
 
     var floor: usize = 0;
-    try compactMessages(std.testing.io, gpa, &msgs, scratch_state.allocator(), &floor);
+    index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 4);
     // Something was elided, so the next pass waits for the ordinary threshold
     // rather than for the conversation to grow another soft limit.
     try std.testing.expectEqual(conversation_soft_limit, floor);
@@ -841,17 +749,19 @@ test "a conversation of small tool results is still bounded" {
     defer read_state.deinit();
 
     var msgs: std.ArrayList(u8) = .empty;
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
     defer msgs.deinit(gpa);
 
     const blob = chat_mod.repeat(1024, "x");
     try openConversation(gpa, &msgs, "you are a coding agent", "fix the bug");
-    try appendToolResults(gpa, &msgs, 500, blob);
+    try appendToolResults(gpa, &msgs, &index, 500, blob);
     const before = msgs.items.len;
     try std.testing.expect(before > conversation_soft_limit);
     try std.testing.expect(blob.len < min_elided_bytes);
 
     var floor: usize = 0;
-    try compactMessages(std.testing.io, gpa, &msgs, scratch_state.allocator(), &floor);
+    index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 4);
 
     // The bound is the point: a run that cannot elide a large result is still
     // brought under the limit rather than left growing.
@@ -885,6 +795,8 @@ test "a conversation with nothing to elide is not re-parsed every turn" {
     defer scratch_state.deinit();
 
     var msgs: std.ArrayList(u8) = .empty;
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
     defer msgs.deinit(gpa);
 
     // No message here carries tool output, so neither pass of compaction has
@@ -896,21 +808,21 @@ test "a conversation with nothing to elide is not re-parsed every turn" {
     try std.testing.expect(before > conversation_soft_limit);
 
     var floor: usize = 0;
-    try compactMessages(std.testing.io, gpa, &msgs, scratch_state.allocator(), &floor);
+    index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 4);
     try std.testing.expectEqual(before, msgs.items.len);
     try std.testing.expectEqual(before + conversation_soft_limit, floor);
 
     // Still over the soft limit, but below the floor: the turn is skipped
     // rather than paying the parse again.
     try appendMessage(gpa, &msgs, "assistant", chat_mod.repeat(8192, "y"));
-    try compactMessages(std.testing.io, gpa, &msgs, scratch_state.allocator(), &floor);
+    index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 4);
     try std.testing.expect(msgs.items.len > before);
     try std.testing.expectEqual(before + conversation_soft_limit, floor);
 
     // Past the floor, a tool result big enough to elide is picked up again.
-    while (msgs.items.len <= floor) try appendMessage(gpa, &msgs, "tool", chat_mod.repeat(8192, "z"));
+    while (msgs.items.len <= floor) try index.append(gpa, &msgs, "c", chat_mod.repeat(8192, "z"), "");
     const grown = msgs.items.len;
-    try compactMessages(std.testing.io, gpa, &msgs, scratch_state.allocator(), &floor);
+    index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 4);
     try std.testing.expectEqual(conversation_soft_limit, floor);
     try std.testing.expect(msgs.items.len < grown);
 }
@@ -935,6 +847,8 @@ test "compaction leaves the cached prefix byte-identical" {
     defer scratch_state.deinit();
 
     var msgs: std.ArrayList(u8) = .empty;
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
     defer msgs.deinit(gpa);
 
     const blob = chat_mod.repeat(8192, "x");
@@ -943,13 +857,13 @@ test "compaction leaves the cached prefix byte-identical" {
     try openConversation(gpa, &msgs, "you are a coding agent: \"a\\b\"\n\u{7} caf\u{00e9}", "fix the bug");
     const prefix = try gpa.dupe(u8, msgs.items);
     defer gpa.free(prefix);
-    try appendToolResults(gpa, &msgs, 120, blob);
+    try appendToolResults(gpa, &msgs, &index, 120, blob);
     const before = msgs.items.len;
 
     try std.testing.expect(msgs.items.len > conversation_soft_limit);
 
     var floor: usize = 0;
-    try compactMessages(std.testing.io, gpa, &msgs, scratch_state.allocator(), &floor);
+    index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 4);
 
     // The pass ran: a compaction that returned without rewriting anything
     // leaves the buffer longer than the prefix and its prefix equal, which is
@@ -1047,10 +961,12 @@ fn fuzzBody(_: void, smith: *std.testing.Smith) !void {
     const arena = state.allocator();
 
     var msgs: std.ArrayList(u8) = .empty;
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
     defer msgs.deinit(gpa);
     try openConversation(gpa, &msgs, text, text);
     try appendMessage(gpa, &msgs, "assistant", text);
-    try appendToolResults(gpa, &msgs, count, text);
+    try appendToolResults(gpa, &msgs, &index, count, text);
     try appendMessage(gpa, &msgs, "", "");
 
     // What the request builder closes and sends. A body that is not a JSON
@@ -1159,6 +1075,8 @@ fn fuzzElide(_: void, smith: *std.testing.Smith) !void {
     const result = if (blob.items.len > 32 * 1024) blob.items[0 .. 32 * 1024] else blob.items;
 
     var msgs: std.ArrayList(u8) = .empty;
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
     defer msgs.deinit(gpa);
     // The messages a turn adds, in the order it adds them: the task and the
     // model's own words are not the run's to elide, and the tool output
@@ -1167,11 +1085,11 @@ fn fuzzElide(_: void, smith: *std.testing.Smith) !void {
     // that open array is the buffer the run hands the walk.
     try msgs.append(gpa, '[');
     try appendMessage(gpa, &msgs, "user", "fix the bug");
-    try appendToolResults(gpa, &msgs, 1, result);
-    try appendToolResults(gpa, &msgs, 1, "a result too small to elide");
+    try appendToolResults(gpa, &msgs, &index, 1, result);
+    try appendToolResults(gpa, &msgs, &index, 1, "a result too small to elide");
     try appendMessage(gpa, &msgs, "assistant", text);
-    try appendToolResults(gpa, &msgs, 1, result);
-    try appendToolResults(gpa, &msgs, 1, result);
+    try appendToolResults(gpa, &msgs, &index, 1, result);
+    try appendToolResults(gpa, &msgs, &index, 1, result);
     try appendMessage(gpa, &msgs, "assistant", "");
 
     var state = std.heap.ArenaAllocator.init(gpa);
@@ -1194,6 +1112,15 @@ fn fuzzElide(_: void, smith: *std.testing.Smith) !void {
         const threshold = if (passes == 0) min_elided_bytes else min_marker_bytes;
         const before = try messageTexts(arena, array);
         const reported = try elideToolResults(arena, array, threshold, std.math.maxInt(usize));
+        index.elide(&msgs, threshold, 0);
+        const indexed = try parseConversation(arena, &msgs);
+        const actual = try messageTexts(arena, indexed.value.array);
+        const expected = try messageTexts(arena, array);
+        try std.testing.expectEqual(expected.len, actual.len);
+        for (expected, actual) |want, got| {
+            try std.testing.expectEqualStrings(want.role, got.role);
+            try std.testing.expectEqualStrings(want.content, got.content);
+        }
         if (reported == 0) break;
         const after = try messageTexts(arena, array);
         // Nothing is ever dropped: a message the walk removed would leave the
@@ -1240,9 +1167,11 @@ test "a conversation that cannot be compacted is sent as it stands" {
     defer scratch_state.deinit();
 
     var msgs: std.ArrayList(u8) = .empty;
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
     defer msgs.deinit(gpa);
     try openConversation(gpa, &msgs, "you are a coding agent", "fix the bug");
-    try appendToolResults(gpa, &msgs, 120, chat_mod.repeat(8192, "x"));
+    try appendToolResults(gpa, &msgs, &index, 120, chat_mod.repeat(8192, "x"));
     try std.testing.expect(msgs.items.len > conversation_soft_limit);
     // What a truncated write would leave: a buffer past the limit that is not
     // the message array it is supposed to be.
@@ -1250,7 +1179,7 @@ test "a conversation that cannot be compacted is sent as it stands" {
 
     const before = msgs.items.len;
     var floor: usize = 0;
-    try compactMessages(std.testing.io, gpa, &msgs, scratch_state.allocator(), &floor);
+    index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 4);
     try std.testing.expectEqual(before, msgs.items.len);
 }
 
@@ -1272,4 +1201,31 @@ test "the comptime system message is what the runtime escaper builds" {
     defer msgs.deinit(gpa);
     try appendMessage(gpa, &msgs, "system", system_prompt);
     try std.testing.expectEqualStrings(msgs.items, system_message_json);
+}
+
+test "tool index survives escaped content, a moved tail and another compaction" {
+    const gpa = std.testing.allocator;
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(gpa);
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
+    try openConversation(gpa, &msgs, "", "look");
+    const raw = chat_mod.repeat(100, "\n") ++ "\xff";
+    try index.append(gpa, &msgs, "a", raw, "end");
+    try appendMessage(gpa, &msgs, "assistant", "preserve \"me\"");
+    try index.append(gpa, &msgs, "b", chat_mod.repeat(200, "x"), "");
+    index.elide(&msgs, min_marker_bytes, msgs.items.len - 1);
+    try std.testing.expectEqual(1, index.spans.items.len);
+    try index.append(gpa, &msgs, "c", "small", "");
+    index.elide(&msgs, min_marker_bytes, 0);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const parsed = try parseConversation(arena.allocator(), &msgs);
+    defer parsed.deinit();
+    const items = parsed.value.array.items;
+    try std.testing.expectEqualStrings("[earlier tool output elided: 106 bytes]", items[1].object.get("content").?.string);
+    try std.testing.expectEqualStrings("preserve \"me\"", items[2].object.get("content").?.string);
+    try std.testing.expectEqualStrings("[earlier tool output elided: 200 bytes]", items[3].object.get("content").?.string);
+    try std.testing.expectEqualStrings("small", items[4].object.get("content").?.string);
+    try std.testing.expect(index.has_tools and index.spans.items.len == 0);
 }

@@ -1566,7 +1566,7 @@ pub fn gapMs(delta: i128) u64 {
 
 /// Runs `operation(args)` as a task raced against the clock, and returns its
 /// payload, `error.Timeout` when the clock won, or whatever the operation
-/// failed with. Both tasks are joined before this returns, so nothing writes
+/// failed with. The task is joined before this returns, so nothing writes
 /// into the caller's buffers after they move. A caller whose operation hands
 /// back ownership when the clock wins needs its own race rather than this one.
 pub fn withDeadline(
@@ -1575,31 +1575,21 @@ pub fn withDeadline(
     comptime operation: anytype,
     args: anytype,
 ) !payloadOf(@typeInfo(@TypeOf(operation)).@"fn".return_type.?) {
-    const Outcome = union(enum) {
-        answered: @typeInfo(@TypeOf(operation)).@"fn".return_type.?,
-        expired: Io.Cancelable!void,
+    // Wait on the caller's thread instead of starting a timer task for every read.
+    const Worker = struct {
+        fn run(task_io: Io, done: *Io.Event, params: std.meta.ArgsTuple(@TypeOf(operation))) @typeInfo(@TypeOf(operation)).@"fn".return_type.? {
+            defer done.set(task_io);
+            return @call(.auto, operation, params);
+        }
     };
-    var slots: [2]Outcome = undefined;
-    var select: Io.Select(Outcome) = .init(io, &slots);
-    // A completed operation is not discarded when the clock wins at the same
-    // instant: `cancelDiscard` would drop the payload -- and for the
-    // borrowed views these callers hand back, the value itself -- so a turn
-    // that finished inside its stall budget is reported as a timeout and
-    // retried. Reclaiming it there is a leak of a different shape, and the
-    // callers that hand back ownership (the request openers) already drain
-    // their selects the same way.
-    defer while (select.cancel()) |outcome| switch (outcome) {
-        .answered => |answer| {
-            _ = answer catch {};
-        },
-        .expired => {},
+    var done: Io.Event = .unset;
+    const deadline = timeout.toDeadline(io);
+    var task = try io.concurrent(Worker.run, .{ io, &done, args });
+    done.waitTimeout(io, deadline) catch |err| {
+        _ = task.cancel(io) catch {};
+        return err;
     };
-    try select.concurrent(.answered, operation, args);
-    try select.concurrent(.expired, Io.Timeout.sleep, .{ timeout, io });
-    return switch (try select.await()) {
-        .answered => |answer| answer,
-        .expired => error.Timeout,
-    };
+    return task.await(io);
 }
 
 /// What `withDeadline` returns for an operation returning `R`: the payload of

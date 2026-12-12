@@ -28,7 +28,7 @@ export SOURCE_DATE_EPOCH ?= $(shell git log -1 --format=%at 2>/dev/null)
 
 .PHONY: test-cli
 
-.PHONY: default help preflight lintenv version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets check-delegated-tools zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-install check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions overhead install release-assets checksums check-checksums sbom sha256-of clean
+.PHONY: default help preflight lintenv version build musl test watch test-sanitize python-floor fmt fmt-check fmt-python check-zig lint lint-versions lint-versions-selftest lint-lock lint-ci check-sbom check-refs check-targets check-delegated-tools zig-version zig-release-version required-zig-version required-shellcheck-version required-uv-version release-targets check-assets check-hardening check-asset-run check-binary check-install check-changelog check-changelog-links check-changelog-sections check-unreleased check-changelog-history check-changelog-tags check-readme check-help check-man check-release check-reproducible lint-shell lint-python lint-yaml lint-toml lint-md check bench gauntlet instructions memory overhead install release-assets checksums check-checksums sbom sha256-of clean
 
 # The Harbor adapter's directory, the one place that path is written down.
 # lint-lock.sh and lint-versions.sh both take it as an argument rather than
@@ -258,6 +258,7 @@ help:
 	  'bench AGENTS=...      three coding tasks through each harness, on the ReleaseSmall (shipped) build' \
 	  'gauntlet AGENTS=...   the same gauntlet review on a fresh clone, per harness, on the ReleaseSmall build' \
 	  'instructions [CHECK=--check]  retired instructions per unit, against bench/instructions.baseline' \
+	  'memory                check ReleaseSmall loopback peak RSS on x86_64 Linux' \
 	  'overhead              startup and first-request cost per harness, on the ReleaseSmall build' \
 	  'install               install the binary, man page and license into ~/.local, or PREFIX= and DESTDIR= elsewhere' \
 	  'release-assets        cross-build every published target into dist/' \
@@ -972,6 +973,10 @@ BIN_DIR := $(dir $(abspath $(BIN)))
 bench:
 	$(MAKE) --no-print-directory build OPT=ReleaseSmall
 	PATH="$(BIN_DIR):$$PATH" sh bench/run.sh $(or $(AGENTS),microagent)
+
+memory:
+	$(MAKE) --no-print-directory build OPT=ReleaseSmall
+	python3 bench/memory.py "$(BIN)"
 
 # Startup latency and first-request cost per installed harness.
 overhead:

@@ -139,7 +139,8 @@ def run(script: Path, *args: str, env: dict[str, str], **changes: str) -> subpro
 
 def commit_fixture(fixture: Path, detail: str) -> None:
     git = shutil.which("git")
-    expect(git is not None, detail)
+    if git is None:
+        raise AssertionError(detail)
     # because: initialize only this private temporary checkout for the real benchmark clone
     subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
     # because: stage the synthetic checkout, without touching this project's index
@@ -1528,7 +1529,8 @@ def check_changelog_order(directory: Path, env: dict[str, str]) -> None:
     shutil.copy2(ROOT / "Makefile", fixture / "Makefile")
     shutil.copy2(ROOT / "build.zig.zon", fixture / "build.zig.zon")
     git = shutil.which("git")
-    expect(git is not None, "Git is required for the changelog fixture")
+    if git is None:
+        raise AssertionError("Git is required for the changelog fixture")
     # because: the Makefile reads its file lists through git, in a private temporary checkout
     subprocess.run([git, "init", "-q", str(fixture)], check=True)  # noqa: S603
     # The 0.y rule is not what this checks, so the copy carries one section
@@ -1560,7 +1562,8 @@ def check_changelog_order(directory: Path, env: dict[str, str]) -> None:
     )
     bsd_sort.chmod(0o700)
     make = shutil.which("make")
-    expect(make is not None, "make is required to run the changelog target")
+    if make is None:
+        raise AssertionError("make is required to run the changelog target")
     made = dict(env, PATH=f"{directory / 'bin'}{os.pathsep}{env['PATH']}")
     # because: this repository's own target, over a synthetic changelog in a temporary directory
     result = subprocess.run(  # noqa: S603
@@ -1605,7 +1608,8 @@ def check_python_floor(directory: Path, env: dict[str, str]) -> None:
     shutil.copy2(ROOT / "Makefile", fixture / "Makefile")
     shutil.copy2(ROOT / "ruff.toml", fixture / "ruff.toml")
     make = shutil.which("make")
-    expect(make is not None, "make is required to run the Python floor target")
+    if make is None:
+        raise AssertionError("make is required to run the Python floor target")
     old = directory / "old-python"
     old.mkdir()
     (old / "python3").write_text(
@@ -1839,7 +1843,8 @@ def check_man(directory: Path, env: dict[str, str]) -> None:
     (fixture / "docs").mkdir()
     shutil.copy2(ROOT / "docs/microagent.1", fixture / "docs/microagent.1")
     make = shutil.which("make")
-    expect(make is not None, "make is required to run the man page target")
+    if make is None:
+        raise AssertionError("make is required to run the man page target")
     failing = directory / "failing-microagent"
     failing.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     failing.chmod(0o700)
@@ -2216,10 +2221,8 @@ def check_cache_key_inputs() -> None:
     hashed = set(re.findall(r"'([^']+)'", hash_list))
     build_zig = (ROOT / "build.zig").read_text(encoding="utf-8")
     fixed = re.search(r"const fixed_inputs = \[_\]\[\]const u8\{(.*?)\};", build_zig, re.DOTALL)
-    expect(
-        fixed is not None,
-        "build.zig no longer names its fixed test inputs in a fixed_inputs list",
-    )
+    if fixed is None:
+        raise AssertionError("build.zig no longer names its fixed test inputs in a fixed_inputs list")
     build_inputs = {p for p in re.findall(r'"([^"]+)"', fixed.group(1)) if not p.startswith("src/")}
     expect(
         {"docs/usage.md", "docs/microagent.1", "config.example.toml"} <= hashed,
@@ -2249,7 +2252,11 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
     fixture = directory / "checkout"
     (fixture / "bench").mkdir(parents=True)
     (fixture / ".zig-cache/c/options").mkdir(parents=True)
-    (fixture / ".zig-cache/c/options/options.zig").touch()
+    (fixture / "build.zig.zon").write_text('.version = "1.2.3",\n')
+    (fixture / "config.example.toml").write_text("# config\n")
+    (fixture / ".zig-cache/c/options/options.zig").write_text(
+        'pub const version: []const u8 = "1.2.3";\npub const config_template: []const u8 = "# config\\n";\n'
+    )
     instructions = fixture / "bench/instructions.sh"
     instructions.write_bytes((ROOT / "bench/instructions.sh").read_bytes())
     (fixture / "bench/instructions.baseline").write_bytes((ROOT / "bench/instructions.baseline").read_bytes())
@@ -2903,11 +2910,12 @@ if __name__ == "__main__":
         if _name.startswith("check_") and callable(_fn):
             _wired_originals[_name] = _fn
 
-            def _counting(fn: object = _fn, label: str = _name) -> object:
+            def _counting(
+                fn: collections.abc.Callable[..., object] = _fn, label: str = _name
+            ) -> collections.abc.Callable[..., object]:
                 def _wrapper(*args: object, **kwargs: object) -> object:
                     _wired_ran.append(label)
-                    # because: each wrapped check takes its own declared arguments, forwarded unchanged
-                    return fn(*args, **kwargs)  # type: ignore[operator,arg-type]
+                    return fn(*args, **kwargs)
 
                 return _wrapper
 

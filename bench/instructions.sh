@@ -334,9 +334,11 @@ while IFS= read -r candidate; do
 			gsub(/\\n/, "\n", line)
 			gsub(/\\"/, "\"", line)
 			gsub(/\001/, "\\", line)
-			printf "%s", line
+			printf "%s.", line
 			exit
 		}' "$candidate")
+	# The sentinel keeps command substitution from stripping trailing newlines.
+	cand_template=${cand_template%.}
 	[ -n "$cand_template" ] || continue
 	printf '%s' "$cand_template" >"$work/candidate-template"
 	cmp -s "$work/candidate-template" "$root/config.example.toml" || continue

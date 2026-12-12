@@ -11,14 +11,16 @@ reasons unrelated to the code. `bench/instructions.sh --check` is the gate that 
 ## The short version
 
 The harness is not the bottleneck. A run is 47 s to 720 s, and the harness's own share is under 1%
-per turn: about 83,000 instructions before the first byte reaches the provider, and about 4,100
+per turn: about 83,000 instructions before the first byte reaches the provider, and about 2,100
 instructions per streamed content frame. The model and the tool subprocesses are the run.
 
-So the levers worth pulling are not in the CPU. They are in the bytes on the wire, in what the run
-waits for, and in what it holds resident, none of which a profiler or an instruction counter shows.
+The largest changes in the December instruction benchmark came from borrowing plain
+content directly from a validated frame and indexing tool results as they enter the
+conversation. The first reduced instructions per content frame from 3,507 to 2,094.
+The second cut the cost of compacting 1 MB from 23.3 million to 4.5 million instructions.
 
-What it holds resident is the headline: 0.6 MB at `--version`, 0.9 MB for the first response,
-1.6 MB after 50,000 streamed frames, on the build that ships. The other agent CLIs hold 25 MB to
+What it holds resident is the headline: 0.7 MB at `--version`, 0.9 MB for one frame,
+1.0 MB after 50,000 streamed frames on the December ReleaseSmall build. The other agent CLIs hold 25 MB to
 326 MB at `--version`; the table, the method and the three build modes are in
 [docs/benchmark.md](benchmark.md#memory-footprint). The release build is `ReleaseSmall` because it
 holds the least of the three release modes. The CPU rows below are measured on `ReleaseFast`, where
@@ -27,10 +29,9 @@ gate names the mode it counts in.
 
 ## Where the work goes
 
-Measured with `perf stat -e instructions`, median of three, net of a baseline binary. The
+Measured with `perf stat -e instructions`, three runs with the cold sample discarded, net of a baseline binary. The
 per-frame, compaction, body and ranged-read rows are the committed
-`bench/instructions.baseline` snapshot (Zig 0.16.0, ReleaseFast, header of that file). They are not
-a fresh measurement on Zig 0.17.1. `bench/instructions.sh` gates each of
+`bench/instructions.baseline` snapshot (Zig 0.17.1, ReleaseFast, 2026-12-12). `bench/instructions.sh` gates each of
 these rows on its per-unit value inside a 10% band (`TOLERANCE`). The `--version` and
 pre-request rows are the "after" column of the change table below, not gated rows.
 
@@ -38,18 +39,18 @@ pre-request rows are the "after" column of the change table below, not gated row
 | --- | --- | --- |
 | process start, arg parse (`--version`) | 33,030 | n/a |
 | everything before the first request is sent | 82,786 | n/a |
-| a streamed content frame (47 B) | n/a | 4,065 |
-| a streamed tool-argument frame | n/a | 9,147 |
-| compaction of a 1 MB conversation | 31,047,373 | one call |
-| building the request body (the row measures 40 of them) | 2,764,240 | 69,106 |
-| a ranged read of a 512 KB line | 7,884,035 | one call |
+| a streamed content frame (47 B) | n/a | 2,094 |
+| a streamed tool-argument frame | n/a | 6,916 |
+| compaction of a 1 MB conversation | 4,488,951 | one call |
+| building the request body (the row measures 40 of them) | 3,026,640 | 75,666 |
+| a ranged read of a 512 KB line | 3,746,776 | one call |
 | the session log's share of a run (ReleaseFast) | 332,061 | once per run |
 | one more turn of the loop (ReleaseFast) | 47,552 | a tool call that runs nothing |
 
 The body's total is the baseline's per-unit count times 40.
 
 Against a 284 s review and roughly 20,000 frames, the streaming path is on the order of ten
-milliseconds of CPU in total. Changing it is not worth the risk.
+milliseconds of CPU in total. Network and provider latency still dominate elapsed time.
 
 Syscalls, which no instruction count carries: 17 for `--version`, 109 for the whole pre-request
 path, and nothing per turn beyond one session-log write and one stdout write per chunk.
@@ -117,7 +118,7 @@ build flag to reach for either.
 | resident memory while waiting on a model, HTTPS | 1,530 kB (handshake stack stays dirty) | **1,324 kB** | historical measurement with manual stack page reclamation. The optimization was removed because it discarded live stack data in optimized builds |
 | a full run's copies, shipped build | 92,000 of 255,644 instr in `memcpy` | **8,000 of 171,991** | Zig's compiler runtime copies a byte at a time in `ReleaseSmall`, about four instructions a byte, and the request body goes through several writers; `src/copy.zig` is a word-at-a-time `memcpy`, built with `-fno-builtin` so LLVM cannot turn its loop back into a call to itself, and linked only where the runtime's is the slow one |
 | the stream's error check, shipped build | 54.3 M instr for 5,000 frames | **37.8 M** | `std.mem.indexOf` for `"error":` made a call per position, 128,042 calls in a 3,000-frame stream; the needle is one machine word, so each position is a load and a compare. `ReleaseFast` inlined the call and does not change (26.9 M) |
-| the stock system prompt | escaped per run (about 12 instr per byte) | **escaped at compile time** | a run with no reply style and no skills sent the same 3 KB every time. Superseded: `systemText`, `src/main.zig:1272` now always appends the working-directory sentence, so no run sends the stock prompt alone and the compile-time copy (`system_message_json` in `src/conversation.zig`) is reached only by tests |
+| the stock system prompt | escaped per run (about 12 instr per byte) | **escaped at compile time** | a run with no reply style and no skills sent the same 3 KB every time. Superseded: `systemText`, `src/main.zig:1257` now always appends the working-directory sentence, so no run sends the stock prompt alone and the compile-time copy (`system_message_json` in `src/conversation.zig`) is reached only by tests |
 | a JSON string's plain runs | one table lookup per byte | **a word at a time** | after a plain byte, eight bytes are tested at once; compaction of a 1 MB conversation fell 37.2 M to 31.0 M instr, and the byte loop is unchanged for text that is mostly escapes or non-ASCII |
 | the sandbox path check | a `realpath` of `.` per `write` and `edit` | **none** | the working directory is `writable_roots[0]`, taken at startup; a `realpath` is an `openat`, a `readlink` and a `close` |
 | a connection to a host with several addresses, all four presets on | 4,607 ms before the first request | **2,820 ms** | `std.net.HostName.connect` dials every address a name resolves to as its own async task and keeps the first, and `Io.Threaded` runs a task inline when every async slot is busy. With four slots for four handshakes and their fan-out, a connection cost the sum of the host's addresses instead of the fastest and the handshakes queued behind each other. Sixteen slots is the measured knee; the wait is per connection and a run opens several |
@@ -146,8 +147,6 @@ Kept out on the numbers, not on taste:
 - **Parallel tool calls.** `rg` costs 6.1 ms and `git log` 1.7 ms on this repository, so a
   parallel batch saves about 5 ms, and the tools that are actually slow are the ones unsafe to run
   concurrently.
-- **A byte-level compaction rewrite.** Compaction is 4.7 ms per megabyte, about 0.02% of a run, and
-  the replacement would hand-rewrite the exact bytes the prompt cache depends on.
 - **A stack buffer in front of the per-frame arena.** 1.5% fewer instructions on a 5,000-frame
   stream once the frame parse was leaky, and CPU time inside the noise, for another allocator on
   the one path carrying the model's output. Measured again on a 20,000-frame stream with an 8 KB
@@ -191,7 +190,7 @@ the row failing.
 
 ## Four classes a profiler cannot see
 
-None of the defects worth finding were CPU. The categories generalize past this repository:
+The instruction benchmark also misses several costs that matter in a full run.
 
 | class | why a profiler misses it | example |
 | --- | --- | --- |
@@ -210,39 +209,37 @@ uncached prefill does not depend on the limit; what moves is the size of the cac
 turn, whose cost in time and tokens is the provider's. The arithmetic is in
 [docs/benchmark.md](benchmark.md#prompt-cache).
 
-### Compaction is the CPU when tool results are large
+## Conversation storage
 
-The sentence that used to sit here, that compaction is inert at benchmark scale and binds only on
-long runs, is true of the benchmark's conversations (72 to 143 KB against a 400 KB limit) and false
-of a run whose tool results are near the 24 KB ceiling. A loop that calls `read` on a 200 KB file
-every turn, whose result is clamped to 24 KB, costs about 1.7 M client instructions per turn; the
-same loop with a 5 KB result costs 315 k. The difference is not the tool. The profile of the first
-loop puts 16% of its cycles in `json.Scanner.next`, nearly all of it under `compactMessages`, and a
-large share of the arena allocation beside it: each turn adds 24 KB, crosses the 400 KB limit, and
-pays for a scan of the whole conversation to elide a few results.
+Each tool result is escaped directly into the message array. The index stores the
+start and end of its escaped content and its decoded byte length. Offsets survive
+buffer growth. The first compaction pass replaces the oldest large results until
+the target is met. If the conversation still exceeds the limit, the second pass
+can replace smaller results. Both passes move retained bytes forward and update
+the offsets of surviving spans. The marker reports decoded bytes, while the
+compaction budget counts the bytes actually removed from the request.
 
-Two fixes are measured and not taken.
+The parsed-message implementation remains a reference for the fuzz test.
+REPL and ACP sessions retain assistant answers. A one-shot answer needs no
+history entry unless a follow-up is possible, including a verification turn
+after an edit.
 
-- **Throttling it, or raising the limit, trades CPU for prompt tokens.** A slack of a quarter of the
-  limit would cut the compactions about fivefold and add up to 100 KB of uncached prompt to every
-  turn between them, roughly 25 k tokens a turn. That is money and latency on the wire; the CPU it
-  saves is about half a millisecond a turn. This file's whole ordering says the wire comes first,
-  and the trade goes the other way.
-- **A byte-level rewrite was refused here before**, because it hands the exact bytes the prompt
-  cache depends on to a hand-written scanner. The safer shape of the same idea was sized and is
-  also not taken: `finishTurn` knows where each tool result's content value starts and ends as it
-  writes it, so those byte ranges could be recorded and markers spliced into them without parsing
-  the conversation at all. It removes the scan, but it means a second elision path that has to
-  reproduce `elideToolResults`' two thresholds, its target and its floor exactly, on the one path
-  where a mistake corrupts every request after it. What it buys is about a third of a millisecond a
-  turn in the worst case, less than 0.1% of a run measured in minutes. That is under this file's
-  bar, which already refuses a change worth ten milliseconds. The design is written down here for a
-  run whose shape shows it matters, not built on the chance that one does.
+## Linux code layout
 
-One thing was taken from this path anyway, and it is small and changes no behavior: the closing `]`
-the parser needs is appended to the conversation in place and taken back afterwards, rather than the
-whole conversation being copied to add one byte. That is 532.7 M instructions to 530.8 M on the
-300-turn loop above.
+For Linux x86_64 ReleaseSmall, `build.zig` enables function sections and uses
+`src/linux-x86_64.ld` to place startup and streaming functions together. LLD
+keeps unmatched functions in the usual sections. The profile is checked in so
+builds need neither a running provider nor a local profiler.
+
+To refresh it after a compiler or large source change, build the same target
+without the linker script, keep the object from Zig's verbose link command and
+relink it with LLD's `-Map` option. Run that mapped executable under Valgrind
+Lackey with `--trace-superblocks=yes` against the loopback stub for one and
+1,200 frames. For each `SB` address, find its containing input text section
+in the map. List the sections once in first-use order, short trace first,
+replacing literal brackets in names with `?` for LLD glob matching. Recheck
+`make memory` and the CLI suite. A changed generated function suffix can
+reduce locality without breaking the link.
 
 ## Are these fixes still guarded?
 

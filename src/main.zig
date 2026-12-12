@@ -99,15 +99,6 @@ comptime {
     _ = @import("copy");
 }
 
-test {
-    _ = @import("acp.zig");
-    // `copy` is imported by name above so its exports link, but that does not
-    // collect its tests in a filtered run of this binary: it needs its own
-    // reference here, or its tests run nowhere, since no standalone binary
-    // over the copy module remains beside this one.
-    _ = @import("copy");
-}
-
 /// The model a run uses when neither the command line, the environment nor the
 /// config file named one. The base url has no such default: an endpoint is a
 /// choice about whose account the tokens are billed to, so one of the three
@@ -120,16 +111,6 @@ const base_url_var = "MICROAGENT_BASE_URL";
 /// so a reader is sent to the source they wrote rather than to a variable the
 /// command line never carried.
 const base_url_flag = "--base-url";
-/// Room for one whole tool message: the capped result plus the keys, the id
-/// and the JSON punctuation around it. The result arrives unescaped, and a
-/// result at the cap also carries the truncation note `toolResult` appends, so
-/// this is a reservation rather than a bound; the buffer still grows when a
-/// result needs more, which is what a control byte in the output does.
-const tool_result_message_bytes = chat_mod.max_tool_output + tool_result_message_scaffolding_bytes;
-/// Everything in a tool message that is not the result: the role, the
-/// tool_call_id, the content key and the braces. An id is a provider-assigned
-/// string of no stated width, so this is headroom rather than a bound.
-const tool_result_message_scaffolding_bytes = 512;
 /// Ceiling on what one turn's tool results may add to the conversation.
 /// `max_tool_output` bounds one result and `max_tool_calls` bounds how many one
 /// response may ask for, and their product is 1.5 MB, nearly four times
@@ -588,7 +569,10 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
         const gpa = gpa_state.allocator();
         var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
         defer arena.deinit();
-        var threaded: std.Io.Threaded = .init(gpa, ioOptions(minimal));
+        // Reuse worker allocations across reads. The bucket allocator releases
+        // a bucket when the last task in it exits.
+        const io_gpa = if (builtin.mode == .debug) gpa else std.heap.smp_allocator;
+        var threaded: std.Io.Threaded = .init(io_gpa, ioOptions(minimal));
         defer threaded.deinit();
         // In the run arena: the map lives as long as the process, so its ~100 strings are bumps that
         // one `arena.deinit` releases, not an allocation and a free apiece.
@@ -867,6 +851,7 @@ fn runMain(init: std.process.Init) !u8 {
     var line: Io.Writer.Allocating = .init(gpa);
     defer line.deinit();
     var context: ContextEstimate = .{};
+    defer context.tools.deinit(gpa);
 
     while (true) {
         if (opts.prompt.len == 0) {
@@ -4415,10 +4400,7 @@ fn run(
         if (turn + 1 == opts.max_turns)
             net.note(io, arena, "microagent: last turn (--max-turns {d})\n", .{opts.max_turns});
         if (opts.context_window == null) {
-            try conversation_mod.compactMessages(io, gpa, msgs, turn_arena, &compaction_floor);
-            // Compaction rewrites the conversation in place, so a memo of
-            // its contents from before cannot stand after it.
-            context.tool_history = null;
+            context.tools.compact(io, msgs, turn_arena, &compaction_floor, conversation_mod.conversation_soft_limit, conversation_mod.conversation_soft_limit / 4);
         }
         // `.wants_tools` keeps the loop going, and `.cut_off` is the budget
         // ending the run mid-turn, so neither is a finished run.
@@ -4822,43 +4804,16 @@ fn repeatedTurn(calls: []const chat_mod.ToolCall, history: *CallHistory, rounds:
 /// Provider usage is a baseline for messages that stay byte-identical. Estimate
 /// only the appended bytes until compaction or a model change resets it.
 const ContextEstimate = struct {
+    tools: conversation_mod.ToolIndex = .{},
     message_bytes: usize = 0,
     prompt_tokens: u64 = 0,
     received_response: bool = false,
-    /// Whether the conversation held a tool message the last time it was
-    /// asked, and the length it held then, so a second ask at a length
-    /// already asked in this turn keeps its answer instead of passing over
-    /// the whole conversation again. A different length is asked fresh,
-    /// so an append or a compaction between asks cannot keep a stale
-    /// answer.
-    tool_history: ?bool = null,
-    tool_history_at: usize = 0,
-
-    fn estimate(self: ContextEstimate, framing_bytes: usize, message_bytes: usize) u64 {
+    fn estimate(self: *const ContextEstimate, framing_bytes: usize, message_bytes: usize) u64 {
         if (self.prompt_tokens != 0 and message_bytes >= self.message_bytes)
             return self.prompt_tokens +| chat_mod.ceilDiv(message_bytes - self.message_bytes, chat_mod.Usage.bytes_per_est_token);
         return chat_mod.ceilDiv(framing_bytes +| message_bytes, chat_mod.Usage.bytes_per_est_token);
     }
 };
-
-fn hasToolHistory(messages: []const u8) bool {
-    return std.mem.indexOf(u8, messages, "\"role\":\"tool\"") != null;
-}
-
-/// `ContextEstimate`'s memo of `hasToolHistory`, keyed by the length it
-/// was measured at: a length already asked keeps its answer, and any
-/// other length is asked fresh and remembered. Callers append to the
-/// conversation or rewrite it in place between asks, so no length is
-/// assumed to keep its answer past the ask that measured it.
-fn memoizedToolHistory(context: *ContextEstimate, messages: []const u8) bool {
-    if (context.tool_history) |found| {
-        if (context.tool_history_at == messages.len) return found;
-    }
-    const found = hasToolHistory(messages);
-    context.tool_history = found;
-    context.tool_history_at = messages.len;
-    return found;
-}
 
 /// One request and everything its answer causes: the completion, the assistant
 /// message and tool results it appends, the usage line, and the session record.
@@ -4901,31 +4856,20 @@ fn runTurn(
     // as `names_cache_model`; the rest stays on `opts`.
     const lowered_markers = @min(@backingInt(opts.cache_markers), @backingInt(ep.refused.markers));
     const framing_bytes = prefix.len + body_close.len + if (names_cache_model and lowered_markers != @backingInt(Markers.none) and opts.prompt_cache != null) cached_system_extra else 0;
-    // One scan of the conversation per turn where the gate below scans:
-    // the windowed gate and the context-rejection retry ask the same
-    // question within one turn, and compaction elides tool results in place
-    // without removing a tool message, so the gate's answer stands for the
-    // retry. Two scans made each a full pass over every byte a long
-    // conversation holds.
-    var msg_has_tool_history: ?bool = null;
     if (opts.context_window) |window| {
         const margin = @min(window / 100, 16_384);
         const reserved = @min(request_opts.max_tokens, window / 2);
         const trigger: u32 = compaction_at.?;
         const input_budget = @min(trigger, window - reserved - margin);
         const estimate = context.estimate(framing_bytes, msgs.items.len);
-        if (estimate > input_budget and blk: {
-            const found = memoizedToolHistory(context, msgs.items);
-            msg_has_tool_history = found;
-            break :blk found;
-        }) {
+        if (estimate > input_budget and context.tools.has_tools) {
             // Translate the token excess into bytes to remove from the
             // current conversation, then leave an eighth of the remaining budget free for subsequent turns.
             const excess: usize = @intCast(@min(estimate - input_budget, msgs.items.len));
             const before = msgs.items.len;
             const limit = before -| (excess *| @as(usize, @intCast(bytes_per_token)));
             var floor: usize = 0;
-            try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, limit, limit - limit / 8);
+            context.tools.compact(io, msgs, arena, &floor, limit, limit - limit / 8);
             if (msgs.items.len != before) context.prompt_tokens = 0;
         }
         const prompt_estimate = context.estimate(framing_bytes, msgs.items.len);
@@ -4941,15 +4885,6 @@ fn runTurn(
     // change to the request. No completion or tools ran on that HTTP 400.
     const asked = Io.Timestamp.now(io, model_clock).nanoseconds;
     var retried_context = false;
-    // The context-retry arm below is the only reader of whether this
-    // conversation holds a tool message, so scanning for it here would
-    // make every turn pay a full pass over every byte of a growing
-    // conversation for a rejection that almost never comes. Reused from
-    // the windowed gate above when that gate scanned (compaction elides
-    // tool results in place but never removes a tool message, so the
-    // answer stands); scanned inside the retry arm only when no window
-    // named one.
-    const has_tool_history = msg_has_tool_history;
     var billed: chat_mod.ChatResult = .{};
     var result = while (true) {
         const request_prefix = if (request_opts.max_tokens == opts.max_tokens) prefix else try withMaxTokens(arena, prefix, opts.max_tokens, request_opts.max_tokens);
@@ -4958,8 +4893,8 @@ fn runTurn(
                 const before = msgs.items.len;
                 const limit = before -| 1;
                 var floor: usize = 0;
-                if (has_tool_history orelse memoizedToolHistory(context, msgs.items))
-                    try conversation_mod.compactMessagesAt(io, gpa, msgs, arena, &floor, limit, limit - limit / 8);
+                if (context.tools.has_tools)
+                    context.tools.compact(io, msgs, arena, &floor, limit, limit - limit / 8);
                 if (msgs.items.len != before or request_opts.max_tokens > 1) {
                     if (msgs.items.len != before) context.prompt_tokens = 0 else request_opts.max_tokens = @max(request_opts.max_tokens / 2, 1);
                     retried_context = true;
@@ -5011,12 +4946,14 @@ fn runTurn(
     // a ceiling fed zeros never fires (`msgs` here is still the request as
     // sent, before `finishTurn` appends this turn to it).
     spent.* +|= chat_mod.Usage.billedTokens(&result, msgs.items.len);
-    // `finishTurn` judges each call's edit-ness once for `Progress`; the
-    // slice it fills is the loop detector's `known` below, so an `ast`
-    // call's arguments are parsed once for the turn, not once per reader.
     var known_edit_buf: [stream_mod.max_tool_calls]bool = undefined;
     var known_edit_count: usize = 0;
-    try finishTurn(io, arena, gpa, msgs, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink, opts.session_pinned_ns != null, opts.otel, &known_edit_buf, &known_edit_count);
+    // Only a terminal one-shot answer is never read back. A verification
+    // prompt after an untested edit still needs the preceding answer.
+    if (opts.repl or opts.acp_sink != null or (progress.edited and !progress.tested) or
+        result.calls.items.len != 0 or result.unusable_calls != 0 or result.over_cap_fragments != 0)
+        try appendAssistantMessage(gpa, msgs, &result);
+    try finishTurn(io, arena, gpa, msgs, &context.tools, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink, opts.session_pinned_ns != null, opts.otel, &known_edit_buf, &known_edit_count);
     for (result.tool_records.items) |rec| if (rec.outcome == .failed) {
         failed_tools.* +|= 1;
     };
@@ -6076,7 +6013,6 @@ fn applyStreamLine(
     raw: []const u8,
     result: *chat_mod.ChatResult,
     calls: *std.ArrayList(chat_mod.ToolCall),
-    out_buf: *std.ArrayList(u8),
     unparsable: *usize,
 ) !bool {
     const line = std.mem.trimEnd(u8, raw, "\r");
@@ -6084,7 +6020,7 @@ fn applyStreamLine(
     const payload = std.mem.trim(u8, line[5..], " ");
     if (payload.len == 0) return false;
     if (std.mem.eql(u8, payload, "[DONE]")) return true;
-    try stream_mod.applyFrame(frames.allocator(), gpa, payload, result, calls, out_buf, unparsable);
+    try stream_mod.applyFrame(frames.allocator(), gpa, payload, result, calls, unparsable);
     _ = frames.reset(.retain_capacity);
     return false;
 }
@@ -6275,12 +6211,8 @@ fn streamChatOnce(
     var frame_arena_state = std.heap.ArenaAllocator.init(arena);
     defer frame_arena_state.deinit();
 
-    // stdout is buffered per read chunk rather than written per token: one
-    // write per chunk the provider sent. Tokens that arrived in the same chunk
-    // are drawn in the same tick either way, so streaming latency is unchanged
-    // while the syscall count per completion drops by orders of magnitude.
-    var out_buf: std.ArrayList(u8) = .empty;
-    defer out_buf.deinit(gpa);
+    // Keep an offset across reallocations. A borrowed slice is valid only until the next frame.
+    var printed: usize = 0;
 
     // Chunked reads, split into lines here rather than with the reader's
     // delimiter helpers: those stall on a chunked body reader (they hand back
@@ -6292,9 +6224,10 @@ fn streamChatOnce(
     var unparsable: usize = 0;
     // Whether stdout is a terminal does not change while a turn streams, but
     // `isTty` is a syscall: asked once here rather than once per read chunk in
-    // `writeOutPrefix` below (and once more by the final flush's `Emit`), and
+    // the output writer, and
     // skipped entirely when an ACP sink takes the bytes instead.
     const stdout_tty = opts.acp_sink == null and (std.Io.File.stdout().isTty(io) catch false);
+    var emit: AnswerWriter = .{ .io = io, .arena = arena, .sink = opts.acp_sink, .tty = stdout_tty, .url = shown_url };
     while (!done and !result.dropped) {
         // A client that cancelled the prompt must not wait for the whole
         // billable completion. The check sits beside the budget check for the
@@ -6323,7 +6256,7 @@ fn streamChatOnce(
             // is not a truncated one, and reading it as one costs the run the
             // turn and a retry of everything up to it.
             if (pending.items.len != 0 and
-                try applyStreamLine(&frame_arena_state, gpa, pending.items, &result, &calls, &out_buf, &unparsable)) done = true;
+                try applyStreamLine(&frame_arena_state, gpa, pending.items, &result, &calls, &unparsable)) done = true;
             break;
         }
         pending.items.len += n;
@@ -6332,7 +6265,7 @@ fn streamChatOnce(
         while (net.nextLineEnd(pending.items, &scanned)) |pos| {
             const raw = pending.items[start..pos];
             start = pos + 1;
-            if (try applyStreamLine(&frame_arena_state, gpa, raw, &result, &calls, &out_buf, &unparsable)) {
+            if (try applyStreamLine(&frame_arena_state, gpa, raw, &result, &calls, &unparsable)) {
                 done = true;
                 break;
             }
@@ -6354,16 +6287,7 @@ fn streamChatOnce(
             });
             return error.StreamTruncated;
         }
-        // Write every whole character in the buffer and keep a trailing partial
-        // one for the next chunk. The chunk boundary is the transport's, not
-        // the text's: a `\xe6\x97\xa5` split as `\xe6\x97` and `\xa5` across two
-        // reads is a legal chunking of a legal answer, and writing each half as
-        // it arrives puts a replacement glyph and then a broken byte on the
-        // operator's screen. What is held back is at most three bytes, so
-        // nothing waits on it that would not have waited on the next read
-        // anyway, and the run's last flush holds the same tail back.
-        const held = chat_mod.partialTailLen(out_buf.items);
-        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - held, shown_url, stdout_tty);
+        printed += try writeWhole(result.content.items[printed..], &emit);
     }
 
     if (unparsable > 0)
@@ -6372,12 +6296,7 @@ fn streamChatOnce(
     // Discard every call from the incomplete turn. `dropped` preserves exact
     // cap answers and UTF-8 cuts just below the cap.
     if (result.dropped) {
-        try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len - chat_mod.partialTailLen(out_buf.items), shown_url, stdout_tty);
-        out_buf.clearRetainingCapacity();
-        if (result.content.items.len != 0) {
-            try out_buf.append(gpa, '\n');
-            try writeOutPrefix(io, arena, opts.acp_sink, &out_buf, out_buf.items.len, shown_url, stdout_tty);
-        }
+        try flushAnswer(result.content.items[printed..], result.content.items.len != 0, &emit);
         net.note(io, arena, "microagent: the completion stream from {s} passed the {d} byte ceiling for one turn with {d} tool call(s); the turn is discarded, its calls are not dispatched, and what is on stdout is a prefix of the answer\n", .{
             shown_url, stream_mod.max_response_bytes, calls.items.len,
         });
@@ -6425,35 +6344,7 @@ fn streamChatOnce(
         net.note(io, arena, "microagent: the response from {s} hit the generation ceiling (max_tokens {d}) after {d} byte(s) of content and {d} tool call(s); the turn is incomplete\n", .{
             shown_url, opts.max_tokens, result.content.items.len, calls.items.len,
         });
-    // The last flush goes out through the same writer every other byte of the
-    // answer did, and says what `writeOutPrefix` says when stdout refuses it.
-    // The buffer it drains is the stream's, and nothing reads it after this.
-    const Emit = struct {
-        fn write(itself: *@This(), bytes: []const u8) !void {
-            if (bytes.len == 0) return;
-            if (itself.sink) |s| {
-                s.emitContent(bytes);
-                return;
-            }
-            // The same terminal rule as `writeOutPrefix`: the tail of an
-            // answer is model text too, and it reaches the operator's screen
-            // by this flush rather than by the streaming writes.
-            const shown = if (itself.stdout_tty)
-                chat_mod.terminalSafeAnswer(itself.arena, bytes) catch bytes
-            else
-                bytes;
-            try net.writeOut(itself.io, shown);
-        }
-        io: Io,
-        arena: std.mem.Allocator,
-        sink: ?*acp_mod.Sink,
-        stdout_tty: bool,
-    };
-    var emit: Emit = .{ .io = io, .arena = arena, .sink = opts.acp_sink, .stdout_tty = stdout_tty };
-    flushAnswer(arena, &out_buf, result.content.items.len > 0, &emit) catch |err| {
-        net.note(io, arena, "microagent: the text streamed from {s} could not be written to stdout ({s}); the rest of this run's output is not on it either, and the run fails rather than finishing with a partial answer\n", .{ shown_url, @errorName(err) });
-        return err;
-    };
+    try flushAnswer(result.content.items[printed..], result.content.items.len != 0, &emit);
     result.calls = calls;
     // Whatever the filter took out is named, one reason at a time. A turn is
     // still complete without those calls, and a run that silently ran every call
@@ -6468,30 +6359,15 @@ fn streamChatOnce(
     return result;
 }
 
-/// The last flush of a turn: what the answer holds is handed to `emit`, and
-/// the newline that ends it goes after.
-///
-/// The tail is held back on the same rule as every read in the loop above: a
-/// stream that ends partway through a character leaves that character
-/// unfinished for good, and there is no next read to finish it, so writing it
-/// would put a broken byte on the operator's screen and nothing after it would
-/// replace it.
-///
-/// The newline is written after that flush and not appended to the buffer
-/// first. Appended first, it moved the tail the count was taken from: a buffer
-/// ending in the two bytes of a three-byte character held two back, the newline
-/// made it four long, and the count then cut it at two, so the flush wrote the
-/// first byte of that character and dropped the newline the terminal's prompt
-/// needed. The count has to be taken on the bytes the flush writes.
-fn flushAnswer(arena: std.mem.Allocator, out_buf: *std.ArrayList(u8), has_content: bool, writer: anytype) !void {
-    const held = chat_mod.partialTailLen(out_buf.items);
-    if (out_buf.items.len > held) try writer.write(out_buf.items[0 .. out_buf.items.len - held]);
-    if (!has_content) return;
-    // What the flush held back is dropped rather than kept, so the newline is
-    // not appended to a buffer whose last bytes are half of a character.
-    out_buf.clearRetainingCapacity();
-    try out_buf.appendSlice(arena, "\n");
-    try writer.write(out_buf.items);
+fn writeWhole(bytes: []const u8, writer: anytype) !usize {
+    const len = bytes.len - chat_mod.partialTailLen(bytes);
+    if (len != 0) try writer.write(bytes[0..len]);
+    return len;
+}
+
+fn flushAnswer(bytes: []const u8, has_content: bool, writer: anytype) !void {
+    _ = try writeWhole(bytes, writer);
+    if (has_content) try writer.write("\n");
 }
 
 // The other half of the stream loop's flush: what the writer writes, and what
@@ -6505,6 +6381,8 @@ test "a character split across two reads is written once it is whole" {
     var written: std.ArrayList(u8) = .empty;
     defer written.deinit(std.testing.allocator);
     var taken: usize = 0;
+    var printed: usize = 0;
+    var collect: CollectingWriter = .{ .out = &written, .gpa = std.testing.allocator };
 
     // The transport's chunking, not the text's: the reads below cut the answer
     // in the middle of a three-byte character and of a four-byte one.
@@ -6512,14 +6390,10 @@ test "a character split across two reads is written once it is whole" {
         const take = @min(chunk, answer.len - taken);
         try buf.appendSlice(std.testing.allocator, answer[taken..][0..take]);
         taken += take;
-        const held = chat_mod.partialTailLen(buf.items);
-        try written.appendSlice(std.testing.allocator, buf.items[0 .. buf.items.len - held]);
-        net.dropPending(&buf, null, buf.items.len - held);
+        printed += try writeWhole(buf.items[printed..], &collect);
     }
-    try written.appendSlice(std.testing.allocator, buf.items);
-
     try std.testing.expectEqualStrings(answer, written.items);
-    try std.testing.expectEqual(@as(usize, 0), buf.items.len);
+    try std.testing.expectEqual(answer.len, printed);
 }
 
 /// What `flushAnswer` writes, kept rather than sent to stdout, so the bytes it
@@ -6551,7 +6425,7 @@ test "the last flush cuts a half character and still writes the newline" {
     defer written.deinit(gpa);
     var collect: CollectingWriter = .{ .out = &written, .gpa = gpa };
 
-    try flushAnswer(gpa, &buf, true, &collect);
+    try flushAnswer(buf.items, true, &collect);
 
     // Everything written is whole characters, and the turn still ends on a
     // line: a broken byte on stdout is what the hold-back exists to prevent,
@@ -6566,7 +6440,7 @@ test "the last flush cuts a half character and still writes the newline" {
     var nothing: std.ArrayList(u8) = .empty;
     defer nothing.deinit(gpa);
     var collect_empty: CollectingWriter = .{ .out = &nothing, .gpa = gpa };
-    try flushAnswer(gpa, &empty, false, &collect_empty);
+    try flushAnswer(empty.items, false, &collect_empty);
     try std.testing.expectEqualStrings("", nothing.items);
 
     // A turn whose answer ended whole has no tail to hold back, and the
@@ -6577,50 +6451,26 @@ test "the last flush cuts a half character and still writes the newline" {
     var whole_out: std.ArrayList(u8) = .empty;
     defer whole_out.deinit(gpa);
     var collect_whole: CollectingWriter = .{ .out = &whole_out, .gpa = gpa };
-    try flushAnswer(gpa, &whole, true, &collect_whole);
+    try flushAnswer(whole.items, true, &collect_whole);
     try std.testing.expectEqualStrings("ok \u{1f600}\n", whole_out.items);
 }
 
-/// Hands the buffered tokens to stdout, and says so when stdout refuses them.
-/// A closed pipe and a full disk both arrive as a failed write, and the turn is
-/// given up on either: continuing would put a partial answer on stdout under an
-/// exit status that says the run finished. The reason is on stderr before the
-/// run ends, and the error is re-raised so the caller fails the run.
-///
-/// Writes the first `len` bytes of the buffer and keeps the rest at its front,
-/// so the bytes that were not written are the ones the next call starts from.
-fn writeOutPrefix(
+const AnswerWriter = struct {
     io: Io,
     arena: std.mem.Allocator,
     sink: ?*acp_mod.Sink,
-    out_buf: *std.ArrayList(u8),
-    len: usize,
-    shown_url: []const u8,
-    stdout_tty: bool,
-) !void {
-    if (len == 0) return;
-    if (sink) |s| {
-        s.emitContent(out_buf.items[0..len]);
-    } else {
-        // Model text to a terminal is escaped the way every diagnostic here
-        // is: a provider (or a prompt-injected tool result the model quotes
-        // back) that streams an ESC hyperlink or CSI sequence must not act
-        // on the operator's terminal. Piped stdout keeps the bytes exactly,
-        // so a caller parsing the answer sees what the model sent.
-        // `stdout_tty` is sampled once per stream by the caller: this runs
-        // per read chunk, and an isatty syscall per chunk is work the
-        // stream's own lifetime makes redundant.
-        const shown = if (stdout_tty)
-            chat_mod.terminalSafeAnswer(arena, out_buf.items[0..len]) catch out_buf.items[0..len]
-        else
-            out_buf.items[0..len];
-        net.writeOut(io, shown) catch |err| {
-            net.note(io, arena, "microagent: the text streamed from {s} could not be written to stdout ({s}); the rest of this run's output is not on it either, and the run fails rather than finishing with a partial answer\n", .{ shown_url, @errorName(err) });
+    tty: bool,
+    url: []const u8,
+
+    fn write(self: *const AnswerWriter, bytes: []const u8) !void {
+        if (self.sink) |sink| return sink.emitContent(bytes);
+        const shown = if (self.tty) chat_mod.terminalSafeAnswer(self.arena, bytes) catch bytes else bytes;
+        net.writeOut(self.io, shown) catch |err| {
+            net.note(self.io, self.arena, "microagent: the text streamed from {s} could not be written to stdout ({s}); the rest of this run's output is not on it either, and the run fails rather than finishing with a partial answer\n", .{ self.url, @errorName(err) });
             return err;
         };
     }
-    net.dropPending(out_buf, null, len);
-}
+};
 
 /// What one dispatched call left behind on stderr, as the answer to the three
 /// questions a reader of a run asks about it: did it succeed, how long did it
@@ -6791,6 +6641,7 @@ fn finishTurn(
     arena: std.mem.Allocator,
     gpa: std.mem.Allocator,
     msgs: *std.ArrayList(u8),
+    tools: *conversation_mod.ToolIndex,
     result: *chat_mod.ChatResult,
     usage: *chat_mod.Usage,
     budget: Budget,
@@ -6807,9 +6658,6 @@ fn finishTurn(
     known_edits: []bool,
     known_edit_count: *usize,
 ) !void {
-    try msgs.appendSlice(gpa, ",");
-    try msgs.appendSlice(gpa, try assistantMessage(arena, result));
-
     var carried: usize = 0;
     var capped = false;
     var capped_said = false;
@@ -6899,75 +6747,37 @@ fn finishTurn(
             if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (outcome == .failed) .failed else .completed, answer);
             break :blk answer;
         };
-        // A tool result is capped at `max_tool_output`, so the message holding
-        // it is bounded before the first byte is written. Reserving that now
-        // keeps a full-size result from walking the doubling ladder, which on
-        // the turn arena leaves every intermediate block behind. A short result
-        // is the ordinary one, so the reservation is the result's own size
-        // under that ceiling: a turn of two dozen `git status` calls otherwise
-        // reserves the whole cap for each of them.
-        //
-        // The turn's own ceiling is a second one, and it is the one a
-        // 64-call response hits: the calls all run, and what a result costs is
-        // carried forward to every later turn, so past the ceiling the call
-        // keeps its place in the conversation and loses its output.
-        const result_bytes = carriedToolResult(try chat_mod.toolResult(arena, output), &carried, &capped);
+        const kept = chat_mod.clamp(output, chat_mod.max_tool_output);
+        const suffix = if (kept.len == output.len) "" else try chat_mod.truncationNote(arena, "", chat_mod.max_tool_output, output.len);
+        const fits = carryToolResult(kept.len + suffix.len, &carried, &capped);
         if (capped and !capped_said) {
             capped_said = true;
             net.note(io, arena, "microagent: this turn's tool results reached the {d} byte ceiling ({d} carried so far); results that do not fit the remaining room are markers, the calls themselves still ran, and the model is told which\n", .{ max_turn_tool_output, carried });
         }
-        // Written straight into the conversation, on `appendMessage`'s
-        // rule: a scratch buffer here copied every tool message twice
-        // (encode, then appendSlice) on the per-turn path. The spare
-        // capacity is taken first, sized at the result's length under the
-        // ceiling, so a full-size result stays off the doubling ladder.
-        // Adoption emptied the list, so a failed write hands it back.
-        try msgs.ensureUnusedCapacity(gpa, @min(tool_result_message_bytes, result_bytes.len + tool_result_message_scaffolding_bytes));
-        var tool_msg = Io.Writer.Allocating.fromArrayList(gpa, msgs);
-        errdefer msgs.* = tool_msg.toArrayList();
-        defer tool_msg.deinit();
-        try tool_msg.writer.writeAll(",{\"role\":\"tool\",\"tool_call_id\":");
-        try chat_mod.writeJsonString(&tool_msg.writer, call.id);
-        try tool_msg.writer.writeAll(",\"content\":");
-        try chat_mod.writeJsonString(&tool_msg.writer, result_bytes);
-        try tool_msg.writer.writeAll("}");
-        msgs.* = tool_msg.toArrayList();
+        try tools.append(gpa, msgs, call.id, if (fits) kept else turn_output_capped_marker, if (fits) suffix else "");
     }
     try logUsage(io, arena, usage, result, acp_sink);
 }
 
-/// What one call's result is carried into the conversation as: the result
-/// itself when the turn has room for it, and `turn_output_capped_marker` when
-/// it does not. A result that does not fit whole is not carried partly: half a
-/// file read is not evidence of anything, and the marker says the output is
-/// gone where a truncated one would read as the whole of it.
-///
-/// `carried` is what this turn's results have added so far and `capped`
-/// whether the marker has been written, both handed back so the caller can
-/// name the ceiling once for the turn instead of once per call past it.
-fn carriedToolResult(
-    result: []const u8,
+/// Only whole results spend the turn budget. Every other call gets a marker.
+fn carryToolResult(
+    len: usize,
     carried: *usize,
     capped: *bool,
-) []const u8 {
-    if (carried.* +| result.len <= max_turn_tool_output) {
-        carried.* += result.len;
-        return result;
+) bool {
+    if (carried.* +| len <= max_turn_tool_output) {
+        carried.* += len;
+        return true;
     }
     capped.* = true;
-    return turn_output_capped_marker;
+    return false;
 }
 
 /// The assistant turn as the request body spells it. Plain content when the
 /// response called no tool, else the call list: `arguments` is whatever the
 /// provider streamed, as a string, whether or not it is JSON yet.
-fn assistantMessage(arena: std.mem.Allocator, result: *const chat_mod.ChatResult) ![]u8 {
-    // Every byte written below is a byte that arrived over the wire this turn,
-    // and the surrounding JSON adds a fixed amount per call, so the message is
-    // sized before the first write. On the request arena a buffer grown to that
-    // size leaves every intermediate block behind. It is a starting size rather
-    // than a bound, since escaping can make a message longer, which is what
-    // `JsonBuf.initCapacity` is for.
+fn appendAssistantMessage(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), result: *const chat_mod.ChatResult) !void {
+    // Write into history directly so the turn arena never holds a second serialized answer.
     const json_per_call: usize = 64;
     const json_per_message: usize = 32;
     var bytes: usize = result.content.items.len + result.reasoning_content.items.len + json_per_message;
@@ -6975,34 +6785,39 @@ fn assistantMessage(arena: std.mem.Allocator, result: *const chat_mod.ChatResult
     for (result.calls.items) |call| {
         bytes += call.id.len + call.name.len + call.args.items.len + json_per_call;
     }
-    var msg = chat_mod.JsonBuf.initCapacity(arena, bytes);
-    try msg.writer().writeAll("{\"role\":\"assistant\",\"content\":");
+    try msgs.ensureUnusedCapacity(gpa, bytes + 1);
+    const start = msgs.items.len;
+    var msg = Io.Writer.Allocating.fromArrayList(gpa, msgs);
+    defer msgs.* = msg.toArrayList();
+    errdefer msg.writer.end = start;
+    const w = &msg.writer;
+    try w.writeByte(',');
+    try w.writeAll("{\"role\":\"assistant\",\"content\":");
     if (result.content.items.len == 0 and result.calls.items.len > 0) {
-        try msg.writer().writeAll("null");
+        try w.writeAll("null");
     } else {
-        try chat_mod.writeJsonString(msg.writer(), result.content.items);
+        try chat_mod.writeJsonString(w, result.content.items);
     }
     if (result.has_reasoning_content) {
-        try msg.writer().writeAll(",\"reasoning_content\":");
-        try chat_mod.writeJsonString(msg.writer(), result.reasoning_content.items);
+        try w.writeAll(",\"reasoning_content\":");
+        try chat_mod.writeJsonString(w, result.reasoning_content.items);
     }
     if (result.calls.items.len == 0) {
-        try msg.writer().writeAll("}");
-        return msg.items();
+        try w.writeAll("}");
+        return;
     }
-    try msg.writer().writeAll(",\"tool_calls\":[");
+    try w.writeAll(",\"tool_calls\":[");
     for (result.calls.items, 0..) |call, idx| {
-        if (idx > 0) try msg.writer().writeAll(",");
-        try msg.writer().writeAll("{\"id\":");
-        try chat_mod.writeJsonString(msg.writer(), call.id);
-        try msg.writer().writeAll(",\"type\":\"function\",\"function\":{\"name\":");
-        try chat_mod.writeJsonString(msg.writer(), call.name);
-        try msg.writer().writeAll(",\"arguments\":");
-        try chat_mod.writeJsonString(msg.writer(), call.args.items);
-        try msg.writer().writeAll("}}");
+        if (idx > 0) try w.writeAll(",");
+        try w.writeAll("{\"id\":");
+        try chat_mod.writeJsonString(w, call.id);
+        try w.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
+        try chat_mod.writeJsonString(w, call.name);
+        try w.writeAll(",\"arguments\":");
+        try chat_mod.writeJsonString(w, call.args.items);
+        try w.writeAll("}}");
     }
-    try msg.writer().writeAll("]}");
-    return msg.items();
+    try w.writeAll("]}");
 }
 
 // One machine-readable line per response: gauntlet reads these for live
@@ -7130,6 +6945,8 @@ fn waitMs(io: Io, ms: u64) !void {
 // Import every module here so filtered runs collect its tests even when no
 // selected main test references it.
 test {
+    // The instruction benchmark counts this single unfiltered reference block.
+    _ = @import("copy");
     _ = acp_mod;
     _ = chat_mod;
     _ = clispec;
@@ -8895,7 +8712,7 @@ test "a turn's tool results stop at the turn's ceiling and every call still answ
     // More calls than fit, so the ceiling is reached inside this loop and the
     // rest of the turn is markers.
     for (0..stream_mod.max_tool_calls + 1) |_| {
-        const carried_bytes = carriedToolResult(full, &carried, &capped);
+        const carried_bytes = if (carryToolResult(full.len, &carried, &capped)) full else turn_output_capped_marker;
         if (std.mem.eql(u8, carried_bytes, turn_output_capped_marker)) {
             markers += 1;
         } else {
@@ -8920,7 +8737,7 @@ test "a turn's tool results stop at the turn's ceiling and every call still answ
     // A result that still fits the turn's remaining room is carried, so a turn
     // of many small results never meets the ceiling, and the total stays under
     // it either way.
-    const after = carriedToolResult("small", &carried, &capped);
+    const after: []const u8 = if (carryToolResult("small".len, &carried, &capped)) "small" else turn_output_capped_marker;
     try std.testing.expectEqualStrings("small", after);
     try std.testing.expect(carried <= max_turn_tool_output);
 }
@@ -8942,13 +8759,15 @@ test "compaction reads and rewrites the open array a run carries" {
     defer msgs.deinit(gpa);
 
     try conversation_mod.openConversation(gpa, &msgs, "you are a coding agent", "fix the bug");
-    try conversation_mod.appendToolResults(gpa, &msgs, 120, chat_mod.repeat(8192, "x"));
+    var index: conversation_mod.ToolIndex = .{};
+    defer index.deinit(gpa);
+    try conversation_mod.appendToolResults(gpa, &msgs, &index, 120, chat_mod.repeat(8192, "x"));
     try std.testing.expectEqual(@as(u8, '}'), msgs.items[msgs.items.len - 1]);
 
     const before = msgs.items.len;
     try std.testing.expect(before > conversation_mod.conversation_soft_limit);
     var floor: usize = 0;
-    try conversation_mod.compactMessages(std.testing.io, gpa, &msgs, scratch_state.allocator(), &floor);
+    index.compact(std.testing.io, &msgs, scratch_state.allocator(), &floor, conversation_mod.conversation_soft_limit, conversation_mod.conversation_soft_limit / 4);
 
     // It elided, and it is still open, and it still parses once the run's own
     // bracket is written back.
@@ -10249,17 +10068,15 @@ test "a last line with no newline after it is read as a line" {
     defer result.deinit(gpa);
     var calls: std.ArrayList(chat_mod.ToolCall) = .empty;
     defer chat_mod.deinitCalls(gpa, &calls);
-    var out_buf: std.ArrayList(u8) = .empty;
-    defer out_buf.deinit(gpa);
     var unparsable: usize = 0;
 
     // The tail a split leaves behind at the end of a stream, newline absent.
     try std.testing.expect(
-        try applyStreamLine(&frames, gpa, "data: [DONE]", &result, &calls, &out_buf, &unparsable),
+        try applyStreamLine(&frames, gpa, "data: [DONE]", &result, &calls, &unparsable),
     );
     // The same frame the tail ends in when the newline did arrive.
     try std.testing.expect(
-        try applyStreamLine(&frames, gpa, "data: [DONE]\r", &result, &calls, &out_buf, &unparsable),
+        try applyStreamLine(&frames, gpa, "data: [DONE]\r", &result, &calls, &unparsable),
     );
     // A line that is not the terminator says so, and a content frame in the
     // same position is applied rather than reported as the end of the stream.
@@ -10269,14 +10086,13 @@ test "a last line with no newline after it is read as a line" {
         "data: {\"choices\":[{\"delta\":{\"content\":\"tail\"}}]}",
         &result,
         &calls,
-        &out_buf,
         &unparsable,
     ));
     try std.testing.expectEqualStrings("tail", result.content.items);
     // A comment or a blank tail is not a frame, and the end of the stream is
     // not a terminator the reader may claim it saw.
-    try std.testing.expect(!try applyStreamLine(&frames, gpa, ": ping", &result, &calls, &out_buf, &unparsable));
-    try std.testing.expect(!try applyStreamLine(&frames, gpa, "data:", &result, &calls, &out_buf, &unparsable));
+    try std.testing.expect(!try applyStreamLine(&frames, gpa, ": ping", &result, &calls, &unparsable));
+    try std.testing.expect(!try applyStreamLine(&frames, gpa, "data:", &result, &calls, &unparsable));
 }
 
 fn fuzzStream(_: void, smith: *std.testing.Smith) !void {
@@ -10316,8 +10132,7 @@ fn fuzzStream(_: void, smith: *std.testing.Smith) !void {
     var msgs: std.ArrayList(u8) = .empty;
     defer msgs.deinit(gpa);
     try conversation_mod.openConversation(gpa, &msgs, conversation_mod.system_prompt, "fix the bug");
-    try msgs.appendSlice(gpa, ",");
-    try msgs.appendSlice(gpa, try assistantMessage(arena, &sink.result));
+    try appendAssistantMessage(gpa, &msgs, &sink.result);
     for (sink.calls.items) |call| {
         var tool_msg = chat_mod.JsonBuf.init(arena);
         try msgs.appendSlice(gpa, ",{\"role\":\"tool\",\"tool_call_id\":");
@@ -13299,6 +13114,7 @@ fn acpErrorFor(conn: *AcpConn, request: acp_mod.Request, err: anyerror) void {
 fn acpEndSession(io: Io, gpa: std.mem.Allocator, session: *AcpSession) void {
     session.opts.mcp.shutdown(io);
     session_mod.close(io, &session.log);
+    session.context.tools.deinit(gpa);
     session.msgs.deinit(gpa);
     // Last, after everything that read the arena's slices: the map key
     // naming this session is one of them, which is why every caller
@@ -14376,7 +14192,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
                     continue;
                 };
                 if (!std.mem.eql(u8, session.opts.model, chosen)) {
-                    session.context = .{};
+                    session.context = .{ .tools = session.context.tools };
                     // The cached prefix spells the old model; the next
                     // prompt rebuilds it for the chosen one.
                     session.cached_prefix = null;

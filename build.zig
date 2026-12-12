@@ -62,6 +62,11 @@ pub fn build(b: *std.Build) void {
     // build error rather than a weaker binary. A canary arrives with the libc
     // link, not before.
     exe.pie = false;
+    // Group the code reached by short and streamed loopback requests.
+    if (optimize == .small and target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) {
+        exe.link_function_sections = true;
+        exe.setLinkerScript(b.path("src/linux-x86_64.ld"));
+    }
     // The release version comes from build.zig.zon, so `--version` and the
     // update check compare against the same number the release was tagged with.
     const build_options = b.addOptions();
