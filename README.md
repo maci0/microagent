@@ -53,6 +53,8 @@ a container that has nothing installed. microagent is the other shape:
 
 ![Billion-scale SSE streaming, conversation compaction, and SIMD throughput](docs/charts/billion-scale.svg)
 
+![CPU instruction flamegraph for 5,000-frame loopback run](docs/charts/flamegraph-loopback.svg)
+
 | Workload (`ReleaseFast`, x86_64 Linux, Zig 0.17.1) | Scale | Time | Throughput | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
 | SSE content frames (`stream.applyFrame`) | 1,000,000,000 frames (49 GB) | 36.09 s | 27.71 M frames/s (1.36 GB/s) | 1.63 MB (flat) |

@@ -30,6 +30,8 @@ gate names the mode it counts in.
 
 ![Hot-path CPU speedups from v0.42.0 to v0.51.0](charts/optimization-speedups.svg)
 
+![CPU instruction flamegraph for 5,000-frame loopback run](charts/flamegraph-loopback.svg)
+
 ## Where the work goes
 
 Measured with `perf stat -e instructions`, three runs with the cold sample discarded, net of a baseline binary. The
