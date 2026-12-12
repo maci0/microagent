@@ -1177,6 +1177,13 @@ pub fn clamp(s: []const u8, max: usize) []const u8 {
                 back = prev;
             }
             if (run % 2 == 0) break;
+            // Odd: dropping this letter leaves the rest of the run even,
+            // which the outer walk would recount letter by letter only to
+            // break keeping it whole. Keep that even remainder now — it is
+            // a whole number of flags — and stop, exactly as the recount
+            // would: only a run of one falls through to the `end = start`
+            // below, where the letter before the run is judged next.
+            if (run > 1) return s[0..start];
         }
         end = start;
     }
@@ -1223,9 +1230,13 @@ pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}
     var out: std.ArrayList(u8) = .empty;
     try out.ensureTotalCapacity(arena, s.len);
     try out.appendSlice(arena, s[0..first]);
+    // Frame-constant for this call: hoisted verbatim once, so the loop's
+    // bounds read the local rather than re-reading the slice header —
+    // `s` never changes under the loop, so every use below is this value.
+    const total = s.len;
     var i: usize = first;
-    while (i < s.len) {
-        if (s[i] == '%' and s.len - i > 2) {
+    while (i < total) {
+        if (s[i] == '%' and total - i > 2) {
             // `charToDigit` reads both hex spellings of a value, the way the
             // escape reader below already reads a `\uXXXX`.
             const hi = std.fmt.charToDigit(s[i + 1], 16) catch {
@@ -1242,7 +1253,7 @@ pub fn percentDecode(arena: std.mem.Allocator, s: []const u8) error{OutOfMemory}
             i += 3;
             continue;
         }
-        const next = std.mem.indexOfScalarPos(u8, s, i + 1, '%') orelse s.len;
+        const next = std.mem.indexOfScalarPos(u8, s, i + 1, '%') orelse total;
         try out.appendSlice(arena, s[i..next]);
         i = next;
     }
