@@ -154,6 +154,13 @@ const Lines = struct {
 /// A null value removes the setting, restoring its built-in default.
 pub fn setValue(arena: std.mem.Allocator, text: []const u8, table: []const u8, key: []const u8, value: ?[]const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    // One reservation for the whole document: the rewrite copies nearly
+    // every byte of `text` once, so growing `out` by doubling paid a
+    // retained over-allocation (the arena never gives a superseded
+    // growth back) of up to twice the file, plus a copy per doubling.
+    // Reserving the input size up front bounds both; the replacement
+    // line, when longer than the one it stands in for, grows it once more.
+    try out.ensureTotalCapacity(arena, text.len);
     var lines: Lines = .{ .rest = chat.stripBom(text) };
     try out.appendSlice(arena, text[0 .. text.len - lines.rest.len]);
     var in_table = table.len == 0;
@@ -209,6 +216,10 @@ pub fn setValue(arena: std.mem.Allocator, text: []const u8, table: []const u8, k
         // allocated the line only for the next call to copy it again.
         if (insertion) |at| {
             var joined: std.ArrayList(u8) = .empty;
+            // The splice carries the whole document plus the inserted
+            // line: reserve it in one allocation instead of retaining
+            // every doubling's superseded copy in the arena.
+            try joined.ensureTotalCapacity(arena, out.items.len + key.len + v.len + 5);
             try joined.appendSlice(arena, out.items[0..at]);
             if (table.len != 0 and at != 0 and out.items[at - 1] != '\n') try joined.append(arena, '\n');
             try joined.appendSlice(arena, key);

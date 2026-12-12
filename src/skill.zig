@@ -463,20 +463,16 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, entry.name), @errorName(err) });
             continue;
         };
-        const stat = dir.statFile(io, rel, .{}) catch |err| {
-            if (err != error.FileNotFound)
-                net.note(io, arena, "microagent: skill {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, entry.name), @errorName(err) });
-            continue;
-        };
-        if (stat.kind != .file) {
-            net.note(io, arena, "microagent: skill {s} is skipped: SKILL.md is not a regular file\n", .{chat.safeTextAll(arena, entry.name)});
-            continue;
-        }
-        if (stat.size > max_skill_bytes) {
-            net.note(io, arena, "microagent: skill {s} is skipped: it is larger than the {d} bytes a skill may hold\n", .{ chat.safeTextAll(arena, entry.name), max_skill_bytes });
-            continue;
-        }
-        const text = readHead(io, scratch, dir, rel, entry.name, stat.size) orelse continue;
+        // No statFile here: `readHead` stats the opened handle (`fstat`)
+        // and refuses a non-file or an over-cap file from that same
+        // handle, so a path stat before the open judged a different name
+        // than the read that followed (the `load` TOCTOU shape) and cost
+        // one `fstatat` per directory on the common path -- every
+        // directory in a mispointed root, skill or not. The caps move
+        // into `readHead`'s call, whose errors already name both cases:
+        // a non-file reads "is not a regular file" and an over-cap file
+        // is refused before any byte is read.
+        const text = readHead(io, scratch, dir, rel, entry.name) orelse continue;
         // One split for both readers: `skillName` and `skillDescription`
         // each cut the same frontmatter, so the head was walked twice and
         // the closing-delimiter search repeated for every skill.
@@ -606,7 +602,6 @@ fn readHead(
     dir: std.Io.Dir,
     rel: []const u8,
     dir_name: []const u8,
-    size: u64,
 ) ?[]const u8 {
     var file = openNoBlock(io, dir, rel) catch |err| {
         if (err != error.FileNotFound)
@@ -615,8 +610,9 @@ fn readHead(
     };
     defer file.close(io);
     // The open above cannot block on a pipe, but a pipe it did open is
-    // still not a file to read a head from: name it the way the stat
-    // that preceded the open would have.
+    // still not a file to read a head from: this fstat names it, and
+    // judges the opened handle rather than a name a swap could replace
+    // between a stat and the open.
     const opened = file.stat(io) catch |err| {
         net.note(io, arena, "microagent: skill {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, dir_name), @errorName(err) });
         return null;
@@ -625,7 +621,11 @@ fn readHead(
         net.note(io, arena, "microagent: skill {s} is skipped: SKILL.md is not a regular file\n", .{chat.safeTextAll(arena, dir_name)});
         return null;
     }
-    const head = arena.alloc(u8, @intCast(@min(@min(size, opened.size), skill_head_bytes))) catch |err| {
+    if (opened.size > max_skill_bytes) {
+        net.note(io, arena, "microagent: skill {s} is skipped: it is larger than the {d} bytes a skill may hold\n", .{ chat.safeTextAll(arena, dir_name), max_skill_bytes });
+        return null;
+    }
+    const head = arena.alloc(u8, @intCast(@min(opened.size, skill_head_bytes))) catch |err| {
         net.note(io, arena, "microagent: skill {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, dir_name), @errorName(err) });
         return null;
     };
@@ -1260,7 +1260,7 @@ test "a head cut at its byte cap ends on a character boundary" {
         @memcpy(body[body.len - tail.len ..], tail);
         try tmp.dir.writeFile(io, .{ .sub_path = "SKILL.md", .data = body });
 
-        const head = readHead(io, arena, tmp.dir, "SKILL.md", "cut", body.len).?;
+        const head = readHead(io, arena, tmp.dir, "SKILL.md", "cut").?;
         // The property, spelled directly: what the listing reads is text,
         // whatever byte the cap fell on.
         try std.testing.expect(std.unicode.utf8ValidateSlice(head));
