@@ -48,6 +48,14 @@ fn canonical(io: Io, arena: std.mem.Allocator, path: []const u8) []const u8 {
 /// write to `/tmp/out.txt` on a host that keeps one behind the other. The resolved form stays
 /// first, because a Seatbelt `subpath` reads a resolved path.
 fn appendRoot(io: Io, arena: std.mem.Allocator, roots: *std.ArrayList([]const u8), resolved: []const u8) !void {
+    // A root already recorded under this spelling needs no second
+    // realpath: a session dir naming the cwd (or a custom root naming
+    // `/tmp` again) paid that walk plus an arena copy of its answer
+    // for a duplicate `appendRootOnce` then refused. The resolved
+    // spelling's twin is still recorded below when it is new.
+    for (roots.items) |seen| {
+        if (std.mem.eql(u8, seen, resolved)) return;
+    }
     const real = canonical(io, arena, resolved);
     try appendRootOnce(arena, roots, real);
     if (!std.mem.eql(u8, real, resolved)) try appendRootOnce(arena, roots, resolved);

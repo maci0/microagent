@@ -1555,6 +1555,22 @@ pub fn terminalSafeAnswer(arena: std.mem.Allocator, s: []const u8) ![]const u8 {
         const c = s[i];
         if ((c >= 0x20 and c < 0x7f) or c == '\n' or c == '\t' or c == '\r') {
             var end = i + 1;
+            // The newline/tab/CR run the first pass took whole is taken
+            // whole here too, before the word step: `allPrintable` refuses
+            // every word holding one, so starting the word step on a run
+            // refused it word by word and the byte tail below walked the
+            // run a byte at a time -- the cost the first pass's run branch
+            // exists to avoid, paid again on every chunk needing an
+            // escape somewhere after a blank-lines run.
+            if (c == '\n' or c == '\t' or c == '\r') {
+                while (end < s.len) : (end += 1) {
+                    const d = s[end];
+                    if (d != '\n' and d != '\t' and d != '\r') break;
+                }
+                try out.appendSlice(arena, s[i..end]);
+                i = end;
+                continue;
+            }
             while (end + word_bytes <= s.len) {
                 if (!wordAllPrintable(s, end)) break;
                 end += word_bytes;
