@@ -227,7 +227,11 @@ pub fn build(b: *std.Build) void {
     for (fixed_inputs) |path| {
         run_tests.addFileInput(b.path(path));
         run_safety.addFileInput(b.path(path));
-        run_clispec.addFileInput(b.path(path));
+        // `run_clispec` takes none of these: `clispec_check` reads no
+        // tracked file (its only input is the binary argv), and every
+        // source behind that binary is already the exe step's input, so
+        // hashing them here re-ran the whole clispec spawn sequence on
+        // any docs/config edit that could not change its outcome.
     }
 
     // The import-graph test iterates src/ itself, so the set of files there
@@ -265,7 +269,6 @@ pub fn build(b: *std.Build) void {
             if (listed) continue;
             run_tests.addFileInput(b.path(path));
             run_safety.addFileInput(b.path(path));
-            run_clispec.addFileInput(b.path(path));
         }
     }
 
