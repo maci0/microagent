@@ -266,24 +266,6 @@ def _ordinary_run_end(value: str, index: int, value_len: int) -> int:
     return plain_end
 
 
-def _run_step(
-    value: str, index: int, value_len: int, *, in_single: bool, in_double: bool
-) -> tuple[int, bool, bool] | object:
-    """Advance over the ordinary run at `index`, or take the tail step at it.
-
-    A run that reaches the end consumes the rest of the body. A run of zero
-    length leaves its special in hand for the caller's checks and tail step,
-    in their original order, so the tail step is taken here instead.
-    """
-    plain_end = _ordinary_run_end(value, index, value_len)
-    if plain_end >= value_len:
-        return value_len, in_single, in_double
-    if plain_end == index:
-        index, in_single, in_double, _ = _step_tail(value, index, value_len, in_single=in_single, in_double=in_double)
-        return index, in_single, in_double
-    return plain_end, in_single, in_double
-
-
 def substitute_expressions(value: str) -> str:
     """`value` with every `${{ ... }}` expression replaced by its stand-in.
 
@@ -333,8 +315,15 @@ def substitute_expressions(value: str) -> str:
         # `$` is the only ordinary character that can open arithmetic or an
         # expression: both are taken in one helper so this loop's branch
         # count stays at the cap, and the helper says whether it opened
-        # arithmetic for the count below.
-        if value[index] == "$":
+        # arithmetic for the count below. Only the two openings reach it: a
+        # plain `$HOME` or `$(cmd)` opens neither (`_dollar` answers None for
+        # both, after a regex match attempt), so asking here first keeps that
+        # attempt off every plain expansion, which are the common `$` in a
+        # body. The arithmetic opening is skipped inside single quotes, where
+        # `_dollar` would not open it either.
+        if value[index] == "$" and (
+            value.startswith("${{", index) or (not in_single and value.startswith("$((", index))
+        ):
             dollar = _dollar(value, out, start, index, (in_single, in_double))
             if dollar is not None:
                 index, start, opened = dollar
@@ -366,9 +355,7 @@ def substitute_expressions(value: str) -> str:
         # only change at a newline, which is among the specials, so quote
         # state carries across the jump unchanged and no heredoc body is
         # entered by crossing one.
-        # `_run_step`'s decision spelled here, so a step does not pay that
-        # call on top of `_ordinary_run_end`'s: a special at `index` steps
-        # through `_step_tail` exactly as `_run_step` did, and a run lands
+        # A special at `index` steps through `_step_tail`, and a run lands
         # where `_ordinary_run_end` stopped, quote state carried unchanged.
         plain_end = _ordinary_run_end(value, index, value_len)
         stepped = (
