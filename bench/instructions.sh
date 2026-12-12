@@ -294,7 +294,7 @@ opts_candidates=$(printf '%s\n' "$opts_candidates_raw" | sort -rn)
 # tree without them falls back to the newest candidate, as before.
 want_version=
 want_version_raw=
-[ -f "$root/build.zig.zon" ] && want_version_raw=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p' "$root/build.zig.zon") && want_version=$(printf '%s\n' "$want_version_raw" | head -n 1)
+[ -f "$root/build.zig.zon" ] && want_version_raw=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)".*/\1/p; T; s/.*//; q' "$root/build.zig.zon") && want_version=$(printf '%s' "$want_version_raw")
 have_fingerprint=0
 if [ -n "$want_version" ] && [ -f "$root/config.example.toml" ]; then
 	have_fingerprint=1
@@ -309,8 +309,8 @@ while IFS=' ' read -r _mtime candidate; do
 		[ -n "$opts" ] || opts=$candidate
 		continue
 	fi
-	cand_version_raw=$(sed -n 's/^pub const version: \[\]const u8 = "\([^"]*\)".*/\1/p' "$candidate")
-	cand_version=$(printf '%s\n' "$cand_version_raw" | head -n 1)
+	cand_version_raw=$(sed -n 's/^pub const version: \[\]const u8 = "\([^"]*\)".*/\1/p; T; s/.*//; q' "$candidate")
+	cand_version=$(printf '%s' "$cand_version_raw")
 	[ "$cand_version" = "$want_version" ] || continue
 	# The template is embedded as one escaped string literal. Decode it with
 	# awk's own escapes (`\n`, `\"`, `\\` are the forms zig emits for this
@@ -793,9 +793,17 @@ if [ "${1:-}" = --check ]; then
 	# naming one is a stale record, not a note. A reading either side
 	# fails to give -- a header with no Zig named, a compiler with no
 	# version line -- names nothing and the verdict stands as it did.
-	# because: head may close the pipe early, so sed's exit is the pipeline's masked half and only the first Zig line is read
-	# shellcheck disable=SC2312
-	recorded_zig=$(sed -n 's/.*Zig \([0-9][0-9.]*\).*/\1/p' "$root/bench/instructions.baseline" | head -n 1)
+	# One pass over the small record prints both header facts (toolchain and
+	# level) the two `sed | head` pipelines walked it for, first match of
+	# each only, as `head` read them: the old pipelines took the first Zig
+	# line and the first mcpu line, and a second spelling in a comment
+	# beside the header named nothing then either.
+	recorded_header=$(awk '
+		!zig_done && /Zig [0-9]/ { rest = $0; v = ""; while (match(rest, /Zig [0-9][0-9.]*/)) { v = substr(rest, RSTART + 4, RLENGTH - 4); rest = substr(rest, RSTART + RLENGTH) } print "zig\t" v; zig_done = 1 }
+		!mcpu_done && /mcpu=/ { rest = $0; v = ""; while (match(rest, /mcpu=[^ ,.]*/)) { v = substr(rest, RSTART + 5, RLENGTH - 5); rest = substr(rest, RSTART + RLENGTH) } print "mcpu\t" v; mcpu_done = 1 }
+	' "$root/bench/instructions.baseline")
+	recorded_zig_raw=$(printf '%s\n' "$recorded_header" | sed -n 's/^zig\t//p')
+	recorded_zig=$(printf '%s' "$recorded_zig_raw")
 	candidate_zig=$("$zig" version 2>/dev/null) || candidate_zig=
 	candidate_zig=${candidate_zig%%-*}
 	if [ -n "$recorded_zig" ] && [ -n "$candidate_zig" ] && [ "$recorded_zig" != "$candidate_zig" ]; then
@@ -808,9 +816,8 @@ if [ "${1:-}" = --check ]; then
 	# them, so it gates nothing this script builds. Only the level the
 	# builds below pin is comparable; a header naming none is the old
 	# record's silence and stands until it is re-recorded with one.
-	# because: head may close the pipe early, so sed's exit is the pipeline's masked half and only the first mcpu line is read
-	# shellcheck disable=SC2312
-	recorded_mcpu=$(sed -n 's/.*mcpu=\([^ ,.]*\).*/\1/p' "$root/bench/instructions.baseline" | head -n 1)
+	recorded_mcpu_raw=$(printf '%s\n' "$recorded_header" | sed -n 's/^mcpu\t//p')
+	recorded_mcpu=$(printf '%s' "$recorded_mcpu_raw")
 	if [ -n "$recorded_mcpu" ] && [ "$recorded_mcpu" != baseline ]; then
 		printf 'bench/instructions.sh: bench/instructions.baseline was recorded at -mcpu=%s, not the shipped baseline level this script builds at, so its counts compare against no candidate here; re-record it at mcpu=baseline\n' "$recorded_mcpu" >&2
 		exit 2

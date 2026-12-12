@@ -131,6 +131,44 @@ _WIDE_RE = re.compile(
 )
 
 
+_BINARY_MAGICS = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca")
+
+
+# because: objdump comes from shutil.which and argv is fixed, over the operator's own binary
+def _scan_for_wide(objdump: str, source: Path) -> tuple[bool, int]:
+    """Stream objdump line by line, stopping at the first wide line.
+
+    Searched as it arrives rather than captured whole: a shipped binary
+    disassembly is tens of megabytes, held only to search for one wide
+    mnemonic. A refused binary costs no more than the refusing line; a
+    clean one pays the whole scan a line at a time. An undecodable line
+    kills the scan and lets the exit code decide. Returns (wide, rc)."""
+    # because: objdump comes from shutil.which and argv is fixed, over the operator's own binary
+    with subprocess.Popen(  # noqa: S603
+        [objdump, "-d", str(source)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ) as scan:
+        if scan.stdout is None:
+            return False, scan.wait(timeout=120)
+        wide_found = False
+        try:
+            for line in scan.stdout:
+                if _WIDE_RE.search(line):
+                    wide_found = True
+                    break
+        except UnicodeDecodeError:
+            scan.kill()
+        if wide_found:
+            scan.kill()
+            scan.wait()
+        else:
+            scan.wait(timeout=120)
+        rc = scan.returncode
+        return wide_found, rc if rc is not None else -1
+
+
 def check_shipped_mode(source: Path, version_line: str) -> None:
     """Refuse a scored run in a mode (or level) nothing ships.
 
@@ -166,13 +204,7 @@ def check_shipped_mode(source: Path, version_line: str) -> None:
             magic = handle.read(4)
     except OSError:
         magic = b""
-    is_binary = magic[:4] in (
-        b"\x7fELF",
-        b"\xcf\xfa\xed\xfe",
-        b"\xce\xfa\xed\xfe",
-        b"\xca\xfe\xba\xbe",
-        b"\xbe\xba\xfe\xca",
-    )
+    is_binary = magic[:4] in _BINARY_MAGICS
     objdump = shutil.which("objdump")
     if objdump is None:
         if is_binary:
@@ -183,14 +215,16 @@ def check_shipped_mode(source: Path, version_line: str) -> None:
                 "(zig build -Doptimize=ReleaseSmall -Dcpu=baseline) for a shipped-level figure"
             )
         return
+    _refuse_scan(source, version_line, is_binary=is_binary, objdump=objdump)
+
+
+# because: is_binary is classified from magic in the caller, not a literal here
+def _refuse_scan(source: Path, version_line: str, is_binary: bool, objdump: str) -> None:  # noqa: FBT001
+    """Refuse on the streamed scan's verdict: a failed scan over a real
+    binary, or a wide instruction in a completed one. A failed scan over
+    a stand-in stands alone and the badge decides."""
     try:
-        scan = subprocess.run(
-            [objdump, "-d", str(source)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-            check=False,
-        )
+        wide_found, returncode = _scan_for_wide(objdump, source)
     except (OSError, subprocess.TimeoutExpired) as exc:
         if is_binary:
             raise RuntimeError(
@@ -200,16 +234,16 @@ def check_shipped_mode(source: Path, version_line: str) -> None:
                 "for a shipped-level figure"
             ) from exc
         return
-    if scan.returncode != 0:
+    if returncode != 0:
         if is_binary:
             raise RuntimeError(
                 f"microagent binary at {source} built {version_line.strip()!r} with no CPU level checked: "
-                f"objdump exited {scan.returncode} disassembling it; "
+                f"objdump exited {returncode} disassembling it; "
                 "rebuild with `make musl` (zig build -Doptimize=ReleaseSmall -Dcpu=baseline) "
                 "for a shipped-level figure"
             )
         return
-    if _WIDE_RE.search(scan.stdout):
+    if wide_found:
         raise RuntimeError(
             f"microagent binary at {source} built {version_line.strip()!r} with YMM/ZMM registers "
             "past the baseline CPU level; rebuild with `make musl` "

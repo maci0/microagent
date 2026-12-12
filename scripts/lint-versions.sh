@@ -35,12 +35,43 @@ test -f "$manifest" || { echo "no $manifest, so the interpreter the Harbor lock 
 harbor_readme="$(dirname "$manifest")/README.md"
 test -f "$harbor_readme" || { echo "no $harbor_readme, so the interpreter the benchmark venv is built for cannot be checked" >&2; exit 1; }
 
+# The `newline` word below backs `single_line`; it is spelled here, before
+# the banner reads that use it to cut a multi-line banner at its first line.
+newline='
+'
+# The version word of each tool's one-line banner, read in shell expansions
+# rather than a `printf | awk` fork per tool: the banner is one short line
+# and the expansions below are awk's own fields ($2 for ruff, $NF for
+# yamllint, the word after `version:` for shellcheck). A banner with no
+# such word reads empty, as the awk printed nothing over it.
 have_ruff="$(ruff --version)"
-have_ruff="$(printf '%s\n' "$have_ruff" | awk '{print $2}')"
+case "$have_ruff" in
+  *" "*) have_ruff="${have_ruff#* }"; have_ruff="${have_ruff%% *}" ;;
+  *) have_ruff="" ;;
+esac
 have_yamllint="$(yamllint --version)"
-have_yamllint="$(printf '%s\n' "$have_yamllint" | awk '{print $NF}')"
-have_shellcheck="$(shellcheck --version)"
-have_shellcheck="$(printf '%s\n' "$have_shellcheck" | awk '/^version:/ {print $2}')"
+case "$have_yamllint" in
+  *" "*) have_yamllint="${have_yamllint##* }" ;;
+  *) have_yamllint="" ;;
+esac
+_sc_banner="$(shellcheck --version)"
+# The `version:` line's second word, as the awk printed it: walk the banner
+# a line at a time rather than pattern-matching across a newline, which a
+# case pattern cannot do portably. No such line reads empty.
+have_shellcheck=""
+_sc_rest="$_sc_banner"
+while [ -n "$_sc_rest" ]; do
+  case "$_sc_rest" in
+    *"$newline"*) _sc_line="${_sc_rest%%"$newline"*}"; _sc_rest="${_sc_rest#*"$newline"}" ;;
+    *) _sc_line="$_sc_rest"; _sc_rest="" ;;
+  esac
+  case "$_sc_line" in
+    "version: "*)
+      have_shellcheck="${_sc_line#version: }"
+      have_shellcheck="${have_shellcheck%% *}"
+      break ;;
+  esac
+done
 bad=0
 [ "$have_ruff" = "$RUFF_VERSION" ] || {
   echo "ruff $have_ruff, the gate runs $RUFF_VERSION: install it with 'uv tool install ruff@$RUFF_VERSION'" >&2; bad=1; }
@@ -48,8 +79,6 @@ bad=0
   echo "yamllint $have_yamllint, the gate runs $YAMLLINT_VERSION: install it with 'uv tool install yamllint==$YAMLLINT_VERSION'" >&2; bad=1; }
 [ "$have_shellcheck" = "$SHELLCHECK_VERSION" ] || {
   echo "shellcheck ${have_shellcheck:-no version read}, the gate runs $SHELLCHECK_VERSION: install it as setup-linters does, from the v$SHELLCHECK_VERSION release assets" >&2; bad=1; }
-newline='
-'
 single_line() {
   case "$1" in
     *"$newline"*) printf '' ;;
@@ -60,9 +89,23 @@ single_line() {
 # whole file to print one line, so one pass prints both, tagged, and the
 # tag split below reads the same values the two scans printed.
 pins="$(sed -n 's/^ruff==\([^ ;\\]*\).*/ruff \1/p; s/^yamllint==\([^ ;\\]*\).*/yamllint \1/p' lint-requirements.txt)"
-ruff_pin_raw="$(printf '%s\n' "$pins" | sed -n 's/^ruff //p')"
+# The tagged lines the one scan printed, split in shell expansions rather
+# than a `printf | sed` fork per pin: a second matching line stays on its
+# own tagged line, which `single_line` blanks below.
+ruff_pin_raw=""
+yamllint_pin_raw=""
+_pins_rest="$pins"
+while [ -n "$_pins_rest" ]; do
+  case "$_pins_rest" in
+    *"$newline"*) _pins_line="${_pins_rest%%"$newline"*}"; _pins_rest="${_pins_rest#*"$newline"}" ;;
+    *) _pins_line="$_pins_rest"; _pins_rest="" ;;
+  esac
+  case "$_pins_line" in
+    "ruff "*) ruff_pin_raw="${ruff_pin_raw:+$ruff_pin_raw$newline}${_pins_line#ruff }" ;;
+    "yamllint "*) yamllint_pin_raw="${yamllint_pin_raw:+$yamllint_pin_raw$newline}${_pins_line#yamllint }" ;;
+  esac
+done
 ruff_pin="$(single_line "$ruff_pin_raw")"
-yamllint_pin_raw="$(printf '%s\n' "$pins" | sed -n 's/^yamllint //p')"
 yamllint_pin="$(single_line "$yamllint_pin_raw")"
 { [ "$ruff_pin" = "$RUFF_VERSION" ] && [ "$yamllint_pin" = "$YAMLLINT_VERSION" ]; } || {
   echo "lint-requirements.txt pins ruff==$ruff_pin and yamllint==$yamllint_pin, not $RUFF_VERSION and $YAMLLINT_VERSION: CI installs that file, so a bump here has to bump the Makefile too, and the file is recompiled from lint-requirements.in with: uv pip compile --generate-hashes --python-version 3.12 --universal -o lint-requirements.txt lint-requirements.in" >&2; bad=1; }
@@ -75,14 +118,43 @@ for source in lint-requirements.in lint-requirements.txt; do
   test -f "$source" || { echo "no $source, so the linter pins cannot be checked" >&2; exit 1; }
 done
 source_pins="$(sed -n 's/^ruff==\([^ ;\\]*\).*/ruff \1/p; s/^yamllint==\([^ ;\\]*\).*/yamllint \1/p' lint-requirements.in)"
-ruff_source_raw="$(printf '%s\n' "$source_pins" | sed -n 's/^ruff //p')"
+ruff_source_raw=""
+yamllint_source_raw=""
+_pins_rest="$source_pins"
+while [ -n "$_pins_rest" ]; do
+  case "$_pins_rest" in
+    *"$newline"*) _pins_line="${_pins_rest%%"$newline"*}"; _pins_rest="${_pins_rest#*"$newline"}" ;;
+    *) _pins_line="$_pins_rest"; _pins_rest="" ;;
+  esac
+  case "$_pins_line" in
+    "ruff "*) ruff_source_raw="${ruff_source_raw:+$ruff_source_raw$newline}${_pins_line#ruff }" ;;
+    "yamllint "*) yamllint_source_raw="${yamllint_source_raw:+$yamllint_source_raw$newline}${_pins_line#yamllint }" ;;
+  esac
+done
 ruff_source="$(single_line "$ruff_source_raw")"
-yamllint_source_raw="$(printf '%s\n' "$source_pins" | sed -n 's/^yamllint //p')"
 yamllint_source="$(single_line "$yamllint_source_raw")"
 { [ -n "$ruff_source" ] && [ -n "$yamllint_source" ] && [ "$ruff_source" = "$ruff_pin" ] && [ "$yamllint_source" = "$yamllint_pin" ] && [ "$ruff_source" = "$RUFF_VERSION" ] && [ "$yamllint_source" = "$YAMLLINT_VERSION" ]; } || {
   echo "lint-requirements.in names ruff==$ruff_source and yamllint==$yamllint_source, where lint-requirements.txt names ruff==$ruff_pin and yamllint==$yamllint_pin, and the gate runs $RUFF_VERSION and $YAMLLINT_VERSION: the manifest uv compiles from has to name the versions CI installs, or the next recompile lands a linter bump no run gated" >&2;
   echo "a bump to either has to bump RUFF_VERSION or YAMLLINT_VERSION, lint-requirements.in, and lint-requirements.txt, in the same change" >&2; bad=1; }
-ruff_required_raw="$(sed -n 's/^required-version = "\(.*\)"/\1/p' ruff.toml)"
+# One scan of ruff.toml for both facts it records (the required-version and
+# target-version pins): the two seds below each walked the whole file, so one
+# pass prints both, tagged, and the tag split reads the same values they
+# printed. A second matching line stays on its own tagged line, which
+# `single_line` blanks below.
+ruff_facts="$(sed -n 's/^required-version = "\(.*\)"/required \1/p; s/^target-version = "\(py[0-9]*\)"/target \1/p' ruff.toml)"
+ruff_required_raw=""
+ruff_target_raw=""
+_pins_rest="$ruff_facts"
+while [ -n "$_pins_rest" ]; do
+  case "$_pins_rest" in
+    *"$newline"*) _pins_line="${_pins_rest%%"$newline"*}"; _pins_rest="${_pins_rest#*"$newline"}" ;;
+    *) _pins_line="$_pins_rest"; _pins_rest="" ;;
+  esac
+  case "$_pins_line" in
+    "required "*) ruff_required_raw="${ruff_required_raw:+$ruff_required_raw$newline}${_pins_line#required }" ;;
+    "target "*) ruff_target_raw="${ruff_target_raw:+$ruff_target_raw$newline}${_pins_line#target }" ;;
+  esac
+done
 ruff_required="$(single_line "$ruff_required_raw")"
 [ "$ruff_required" = "$RUFF_VERSION" ] || {
   echo "ruff.toml requires ruff $ruff_required, not $RUFF_VERSION: a contributor running 'ruff check --config ruff.toml' directly is told nothing by the gate, and 'required-version' is the one pin ruff reads there" >&2;
@@ -96,7 +168,6 @@ ruff_required="$(single_line "$ruff_required_raw")"
 # interpreters and the gate stayed green, which is the drift this whole script
 # exists to catch. A manifest with no --python-version line is reported rather
 # than skipped, so a reworded comment cannot silently turn the check off.
-ruff_target_raw="$(sed -n 's/^target-version = "\(py[0-9]*\)"/\1/p' ruff.toml)"
 ruff_target="$(single_line "$ruff_target_raw")"
 # A lock's --python-version is X.Y[.Z]; ruff's target is pyXY. Dropping every
 # dot made 3.1.2 read as py312 (a false accept against a py312 target) and
@@ -262,12 +333,27 @@ harbor_venv_py="$(python_py "$harbor_venv_target")"
 # target checks it. Read by the same sed shape, so a reworded or duplicated
 # pin is reported rather than skipped.
 test -f .tool-versions || { echo "no .tool-versions, so the mise/asdf toolchain pins cannot be checked" >&2; exit 1; }
-tool_zig_raw="$(sed -n 's/^zig[[:space:]]\{1,\}\([^[:space:]#]*\).*/\1/p' .tool-versions)"
+# One scan of .tool-versions for both pins it records (zig and python): the
+# two seds below each walked the whole file, so one pass prints both,
+# tagged, and the tag split reads the same values they printed.
+tool_facts="$(sed -n 's/^zig[[:space:]]\{1,\}\([^[:space:]#]*\).*/zig \1/p; s/^python[[:space:]]\{1,\}\([^[:space:]#]*\).*/python \1/p' .tool-versions)"
+tool_zig_raw=""
+tool_py_raw=""
+_pins_rest="$tool_facts"
+while [ -n "$_pins_rest" ]; do
+  case "$_pins_rest" in
+    *"$newline"*) _pins_line="${_pins_rest%%"$newline"*}"; _pins_rest="${_pins_rest#*"$newline"}" ;;
+    *) _pins_line="$_pins_rest"; _pins_rest="" ;;
+  esac
+  case "$_pins_line" in
+    "zig "*) tool_zig_raw="${tool_zig_raw:+$tool_zig_raw$newline}${_pins_line#zig }" ;;
+    "python "*) tool_py_raw="${tool_py_raw:+$tool_py_raw$newline}${_pins_line#python }" ;;
+  esac
+done
 tool_zig="$(single_line "$tool_zig_raw")"
 [ "$tool_zig" = "$ZIG_VERSION" ] || {
   echo ".tool-versions installs zig ${tool_zig:-none}, not $ZIG_VERSION, the version build.zig.zon declares and setup-zig installs: a contributor following it builds with a compiler no release was built with, and nothing else in the gate reads the line" >&2;
   echo "a bump to .minimum_zig_version has to bump the zig line in .tool-versions with it" >&2; bad=1; }
-tool_py_raw="$(sed -n 's/^python[[:space:]]\{1,\}\([^[:space:]#]*\).*/\1/p' .tool-versions)"
 tool_py_target="$(single_line "$tool_py_raw")"
 tool_py="$(python_py "$tool_py_target")"
 { [ -n "$ruff_target" ] && [ -n "$tool_py_target" ] && [ "$ruff_target" = "$tool_py" ]; } || {

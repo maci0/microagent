@@ -55,6 +55,11 @@ mkdir "$defs_dir"
 trap 'rm -rf "$defs_dir"; rm -f "$tmp" "$tmp.refs" "$tmp.rewritten" "$tmp.resolved" "$tmp.defiles" "$tmp.defiles.paths" "$tmp.fixes" "${stage:-}"' EXIT
 unfixed=0
 stage=
+# The field separator for the bare-citation rows below, spelled once here
+# rather than as a command substitution on every row the loop reads: the
+# loop runs once per bare citation, and a per-row command substitution
+# forked a printf for a constant the whole run shares.
+TAB="$(printf '\t')"
 
 # Where each function and constant is defined, per file: the line whose last
 # word is the name, and which is a declaration rather than a call. A Zig
@@ -459,7 +464,7 @@ for file in "$@"; do
         for (ln = $3; ln <= $4; ln++) if (iscode[$1 SUBSEP ln]) { code = 1; break }
         print $0 "\t" code
       }' "$tmp.bare" > "$tmp.bare.out"
-    while IFS="$(printf '\t')" read -r _bpath _bspan _bwant _bend _bbody; do
+    while IFS="$TAB" read -r _bpath _bspan _bwant _bend _bbody; do
       [ -n "$_bpath" ] || continue
       if [ "$_bbody" != 1 ]; then
         # because: the backticks are literal Markdown in the message, not a command substitution
