@@ -1404,13 +1404,28 @@ fn promptString(arena: std.mem.Allocator, lines: *Lines, value_text: []const u8)
         var body: std.ArrayList(u8) = .empty;
         var segment = value_text[delim.len..];
         while (true) {
+            // The joined text drops a leading newline below, so the cap
+            // decides on the stripped length: refusing on the unstripped
+            // length would refuse a value landing exactly on the cap. The
+            // stripped newline is the body's first byte, or, before the
+            // first segment lands, this segment's.
+            const slack: usize = if (std.mem.startsWith(u8, body.items, "\n") or
+                (body.items.len == 0 and std.mem.startsWith(u8, segment, "\n"))) 1 else 0;
             if (std.mem.indexOf(u8, segment, delim)) |end| {
+                // Refuse before copying a segment that closes past the cap:
+                // appending it first retained up to the segment's whole size
+                // in the run arena (a single line past the cap is the whole
+                // file) only to be discarded by the length check below.
+                if (body.items.len + end - slack > max_system_prompt_extra_bytes) return null;
                 body.appendSlice(arena, segment[0..end]) catch return null;
                 break;
             }
+            // Same refusal before the copy for a segment that does not
+            // close on this line: the joined length is known before either
+            // append, so an over-cap value pays no copy at all.
+            if (body.items.len + segment.len + 1 - slack > max_system_prompt_extra_bytes) return null;
             body.appendSlice(arena, segment) catch return null;
             body.append(arena, '\n') catch return null;
-            if (body.items.len > max_system_prompt_extra_bytes) return null;
             segment = std.mem.trimEnd(u8, lines.next() orelse return null, "\r");
         }
         const text = if (std.mem.startsWith(u8, body.items, "\n")) body.items[1..] else body.items;
@@ -1572,9 +1587,13 @@ fn completedValue(arena: std.mem.Allocator, lines: *Lines, first: []const u8) ?[
         if (peeked.opens_table) return null;
         lines.skipPeeked(peeked.line);
         const next = std.mem.trim(u8, peeked.line, " \t\r");
+        // Refuse before copying a line that carries the joined value past
+        // the cap: the appends landed the whole line in the run arena only
+        // for the length check to discard them, on a value one long line
+        // can carry as far past the cap as the file itself is long.
+        if (joined.items.len + 1 + next.len > max_value_bytes) return null;
         joined.append(arena, '\n') catch return null;
         joined.appendSlice(arena, next) catch return null;
-        if (joined.items.len > max_value_bytes) return null;
         // Balance the new line only, continuing where the joined value left
         // off: rescanning the whole joined value per line made a value over
         // N lines cost O(N^2) on its way to the 64K cap.
@@ -2305,6 +2324,14 @@ test "system_prompt_extra past its bound is refused" {
 
     const multi = try arena.print("system_prompt_extra = \"\"\"\n{s}\"\"\"\n", .{chat.repeat((max_system_prompt_extra_bytes + 1), "a")});
     try std.testing.expectEqual(Problem.Kind.bad_value, parse(arena, multi).problem.?.kind);
+
+    // A multi-line value landing exactly on the cap through the newline
+    // the reader drops after the opening quotes fits, the way the
+    // single-line value above does.
+    const multi_fits = try arena.print("system_prompt_extra = \"\"\"\n{s}\"\"\"\n", .{chat.repeat(max_system_prompt_extra_bytes, "a")});
+    const at_limit_multi = parse(arena, multi_fits);
+    try std.testing.expect(at_limit_multi.problem == null);
+    try std.testing.expectEqual(max_system_prompt_extra_bytes, at_limit_multi.system_prompt_extra.len);
 }
 
 test "model, base_url and api_key are quoted strings, and a bad one keeps the default" {

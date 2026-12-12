@@ -117,6 +117,10 @@ pub const Skills = struct {
     pub fn prompt(self: Skills, arena: std.mem.Allocator) ![]const u8 {
         if (self.items.len == 0) return "";
         var buf: std.ArrayList(u8) = .empty;
+        // Reserve the whole block up front: it is bounded by
+        // `max_prompt_bytes`, so one reservation replaces a doubling per
+        // appended line (each superseded copy retained in the run arena).
+        try buf.ensureTotalCapacity(arena, max_prompt_bytes);
         try buf.appendSlice(arena, "\n\nSKILLS\n" ++
             "Skills are procedures the operator installed. When a task matches one, call " ++
             "`" ++ tool_name ++ "` with its name first and follow what it returns; the listing " ++
