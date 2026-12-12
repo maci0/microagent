@@ -1082,11 +1082,11 @@ const FastFrameParser = struct {
         try self.expectByte(']');
     }
 
-    fn parseRoot(self: *FastFrameParser) Error!FastFrame {
+    fn parseRoot(self: *FastFrameParser, frame: *FastFrame) Error!void {
         self.skipWs();
         try self.expectByte('{');
         self.skipWs();
-        var frame: FastFrame = .{};
+        frame.* = .{};
         if (self.pos < self.s.len and self.s[self.pos] == '}') {
             self.pos += 1;
         } else {
@@ -1100,7 +1100,7 @@ const FastFrameParser = struct {
                         if (std.mem.eql(u8, key, "model")) {
                             frame.model = try self.parseOptionalString();
                         } else if (std.mem.eql(u8, key, "usage")) {
-                            try self.parseUsage(&frame);
+                            try self.parseUsage(frame);
                         } else if (std.mem.eql(u8, key, "error")) {
                             try self.expectNull();
                         } else {
@@ -1109,7 +1109,7 @@ const FastFrameParser = struct {
                     },
                     7 => {
                         if (std.mem.eql(u8, key, "choices")) {
-                            try self.parseChoices(&frame);
+                            try self.parseChoices(frame);
                         } else {
                             try self.skipValue(0);
                         }
@@ -1135,7 +1135,6 @@ const FastFrameParser = struct {
         }
         self.skipWs();
         if (self.pos != self.s.len) return error.Fallback;
-        return frame;
     }
 };
 
@@ -1198,7 +1197,8 @@ fn applyDeclared(
     // cleanly to `std.json.parseFromSliceLeaky` below.
     var unescape_buf: [1024]u8 = undefined;
     var fast_parser: FastFrameParser = .{ .s = stripped, .unescape_buf = &unescape_buf };
-    if (fast_parser.parseRoot()) |ff| {
+    var ff: FastFrame = undefined;
+    if (fast_parser.parseRoot(&ff)) |_| {
         try chat_mod.recordServed(gpa, result, ff.model, ff.system_fingerprint);
         if (ff.has_usage) applyFastUsage(result, ff.usage);
         if (!ff.has_choice) return true;
@@ -1218,6 +1218,18 @@ fn applyDeclared(
         return true;
     } else |_| {}
 
+    return applyDeclaredSlow(scratch, gpa, stripped, result, calls, unparsable);
+}
+
+noinline fn applyDeclaredSlow(
+    scratch: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    stripped: []const u8,
+    result: *chat_mod.ChatResult,
+    calls: *std.ArrayList(chat_mod.ToolCall),
+    unparsable: *usize,
+) !bool {
+    @branchHint(.cold);
     // A frame the shapes cannot hold is the slow path's job. An allocation that
     // failed is not a frame that would not parse, so it is not answered with
     // "that is not JSON": the run cannot pay for another parse, and the two
@@ -1843,21 +1855,14 @@ fn applyCallDelta(
 
 // Borrow only a complete, unescaped, content-only delta. Extra fields and
 // partial strings have to reach the full parser before anything is applied.
-fn plainDelta(scratch: std.mem.Allocator, json: []const u8) !?[]const u8 {
-    var scanner = std.json.Scanner.initCompleteInput(scratch, json);
-    defer scanner.deinit();
-    inline for (.{ "choices", "delta", "content" }, 0..) |key, i| {
-        if (try scanner.next() != .object_begin) return null;
-        const name = try scanner.next();
-        if (name != .string or !std.mem.eql(u8, name.string, key)) return null;
-        if (i == 0 and try scanner.next() != .array_begin) return null;
-    }
-    const value = try scanner.next();
-    if (value != .string) return null;
-    inline for (.{ .object_end, .object_end, .array_end, .object_end, .end_of_document }) |tag| {
-        if (try scanner.next() != tag) return null;
-    }
-    return value.string;
+fn plainDelta(json: []const u8) ?[]const u8 {
+    const prefix = "{\"choices\":[{\"delta\":{\"content\":\"";
+    const suffix = "\"}}]}";
+    if (json.len < prefix.len + suffix.len) return null;
+    if (!std.mem.startsWith(u8, json, prefix) or !std.mem.endsWith(u8, json, suffix)) return null;
+    const inner = json[prefix.len .. json.len - suffix.len];
+    if (scanAsciiJsonString(inner, 0) != inner.len) return null;
+    return inner;
 }
 
 /// Folds one SSE payload into the response being built.
@@ -1881,13 +1886,7 @@ pub fn applyFrame(
     unparsable: *usize,
 ) !void {
     const json = chat_mod.stripBom(payload);
-    if (std.mem.startsWith(u8, json, "{\"choices\":") and std.mem.endsWith(u8, json, "\"}}]}")) {
-        const text = plainDelta(scratch, json) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => null,
-        };
-        if (text) |t| return appendStreamed(gpa, t, result);
-    }
+    if (plainDelta(json)) |t| return appendStreamed(gpa, t, result);
     if (try applyDeclared(scratch, gpa, json, result, calls, unparsable)) return;
 
     const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {

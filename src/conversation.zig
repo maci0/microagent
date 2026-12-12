@@ -249,22 +249,49 @@ pub const ToolIndex = struct {
         self.has_tools = true;
     }
 
+    fn formatElisionMarker(buf: *[64]u8, decoded: usize) []const u8 {
+        const head = "[earlier tool output elided: ";
+        const tail = " bytes]";
+        @memcpy(buf[0..head.len], head);
+        var digits: [24]u8 = undefined;
+        var n = decoded;
+        var dlen: usize = 0;
+        while (true) {
+            digits[dlen] = @intCast('0' + (n % 10));
+            dlen += 1;
+            n /= 10;
+            if (n == 0) break;
+        }
+        var pos: usize = head.len;
+        while (dlen > 0) {
+            dlen -= 1;
+            buf[pos] = digits[dlen];
+            pos += 1;
+        }
+        @memcpy(buf[pos..][0..tail.len], tail);
+        return buf[0 .. pos + tail.len];
+    }
+
     // Move each retained range at most once per pass. No allocation can fail after the first move.
     fn elide(self: *ToolIndex, msgs: *std.ArrayList(u8), threshold: usize, target: usize) void {
         var read: usize = 0;
         var removed: usize = 0;
         var kept: usize = 0;
         for (self.spans.items) |span| {
-            if (msgs.items.len - removed > target and span.decoded > threshold) {
-                var buf: [64]u8 = undefined;
-                const marker = std.mem.print(&buf, elision_marker, .{span.decoded}) catch unreachable;
-                if (marker.len < span.decoded) {
-                    if (removed != 0) @memmove(msgs.items[read - removed ..][0 .. span.start - read], msgs.items[read..span.start]);
-                    @memcpy(msgs.items[span.start - removed ..][0..marker.len], marker);
-                    removed += span.end - span.start - marker.len;
-                    read = span.end;
-                    continue;
+            if (msgs.items.len - removed > target) {
+                if (span.decoded > threshold) {
+                    var buf: [64]u8 = undefined;
+                    const marker = formatElisionMarker(&buf, span.decoded);
+                    if (marker.len < span.decoded) {
+                        if (removed != 0) @memmove(msgs.items[read - removed ..][0 .. span.start - read], msgs.items[read..span.start]);
+                        @memcpy(msgs.items[span.start - removed ..][0..marker.len], marker);
+                        removed += span.end - span.start - marker.len;
+                        read = span.end;
+                        continue;
+                    }
                 }
+            } else if (removed == 0) {
+                return;
             }
             self.spans.items[kept] = .{ .start = span.start - removed, .end = span.end - removed, .decoded = span.decoded };
             kept += 1;
@@ -299,7 +326,8 @@ pub const ToolIndex = struct {
 };
 
 pub fn appendMessage(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), role: []const u8, content: []const u8) !void {
-    if (msgs.items.len > 1) try msgs.append(gpa, ',');
+    try msgs.ensureUnusedCapacity(gpa, role.len + content.len + 32);
+    if (msgs.items.len > 1) msgs.appendAssumeCapacity(',');
     // Write straight into `msgs` through an Allocating writer over its spare
     // capacity, adopted back afterwards: encoding into a scratch buffer here
     // copied every message twice (encode, then appendSlice) on the per-turn

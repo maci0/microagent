@@ -5417,18 +5417,34 @@ const MsgSpan = struct { start: usize, end: usize };
 fn systemContentSpan(msgs: []const u8) ?SystemSpan {
     const head = "[{\"role\":\"system\",\"content\":\"";
     if (!std.mem.startsWith(u8, msgs, head)) return null;
+    const Vec = @Vector(16, u8);
+    const quote_vec: Vec = @splat('"');
+    const slash_vec: Vec = @splat('\\');
     var i = head.len;
-    while (i < msgs.len) : (i += 1) switch (msgs[i]) {
-        '\\' => i += 1,
-        '"' => {
-            const split = if (std.mem.indexOf(u8, msgs[head.len..i], system_cwd_marker)) |rel|
-                if (rel > 0) head.len + rel else null
-            else
-                null;
-            return .{ .start = head.len, .end = i, .split = split };
-        },
-        else => {},
-    };
+    while (i < msgs.len) {
+        while (msgs.len - i >= 16) {
+            const v: Vec = msgs[i..][0..16].*;
+            const hit = (v == quote_vec) | (v == slash_vec);
+            const mask: u16 = @bitCast(hit);
+            if (mask != 0) {
+                i += @ctz(mask);
+                break;
+            }
+            i += 16;
+        }
+        if (i >= msgs.len) break;
+        switch (msgs[i]) {
+            '\\' => i += 2,
+            '"' => {
+                const split = if (std.mem.indexOf(u8, msgs[head.len..i], system_cwd_marker)) |rel|
+                    if (rel > 0) head.len + rel else null
+                else
+                    null;
+                return .{ .start = head.len, .end = i, .split = split };
+            },
+            else => i += 1,
+        }
+    }
     return null;
 }
 
@@ -5438,10 +5454,11 @@ fn systemContentSpan(msgs: []const u8) ?SystemSpan {
 fn lastContentSpan(msgs: []const u8, min_start: usize) ?MsgSpan {
     if (msgs.len < 2 or msgs[msgs.len - 1] != '}' or msgs[msgs.len - 2] != '"') return null;
     const end = msgs.len - 2;
-    var i = end;
-    while (i > min_start) {
-        i -= 1;
-        if (msgs[i] != '"') continue;
+    var search_end = end;
+    while (search_end > min_start) {
+        const rel = std.mem.lastIndexOfScalar(u8, msgs[min_start..search_end], '"') orelse return null;
+        const i = min_start + rel;
+        search_end = i;
         // Count preceding backslashes to distinguish an unescaped quote.
         var bs: usize = 0;
         var j = i;
