@@ -85,6 +85,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Fixed
 
+- `scripts/lint-lock.sh` reads a manifest's pins on macOS: its sed used
+  the GNU-only `\?`, `\+` and bracketed `\t`, which BSD sed reads as
+  literals, so every manifest read as pinning no package. It now uses
+  `sed -E` with POSIX classes, matching the same lines.
 - `bench/instructions.sh` finds the cached `options.zig` on macOS: it listed
   candidates with GNU `find -printf` and read versions with GNU sed's `T`,
   both refused there in silence, so every run asked for `zig build test`

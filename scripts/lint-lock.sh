@@ -106,8 +106,8 @@ lock_norm="$(printf '%s\n' "$lock_text" | awk '{ sub(/\r$/, ""); print }')"
 # empty version is not a pin either: `ruff==` asked the lock for an empty
 # version and passed when the lock spelled one, though uv installs no such
 # requirement, so the version carries one character at least on both reads.
-pinned_lines="$(printf '%s\n' "$manifest_norm" | sed -n 's/^[ \t]*\([A-Za-z0-9_.-]*\(\[[^]]*\]\)\?==[A-Za-z0-9_.!+-]\+\)\(.*\)/\1/p')"
-requirement_lines="$(printf '%s\n' "$manifest_norm" | sed -n 's/^[ \t]*\([^# \t][^ \t]*\)/\1/p')"
+pinned_lines="$(printf '%s\n' "$manifest_norm" | sed -nE 's/^[[:blank:]]*([A-Za-z0-9_.-]*(\[[^]]*\])?==[A-Za-z0-9_.!+-]+)(.*)/\1/p')"
+requirement_lines="$(printf '%s\n' "$manifest_norm" | sed -nE 's/^[[:blank:]]*([^#[:blank:]][^[:blank:]]*)/\1/p')"
 unexact="$(printf '%s\n' "$requirement_lines" | grep -vE '^[A-Za-z0-9_.-]+\[[^]]+\]==[A-Za-z0-9_.!+-]+$|^[A-Za-z0-9_.-]+==[A-Za-z0-9_.!+-]+$' || true)"
 if [ -n "$unexact" ]; then
   echo "$manifest does not pin every requirement to an exact version:" >&2;
