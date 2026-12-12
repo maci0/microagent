@@ -153,16 +153,14 @@ inline fn isJsonSpace(c: u8) bool {
 inline fn scanAsciiJsonString(s: []const u8, start: usize) usize {
     var i = start;
     const Vec = @Vector(16, u8);
+    const IVec = @Vector(16, i8);
     const quote_v: Vec = @splat('"');
     const slash_v: Vec = @splat('\\');
-    const ctrl_v: Vec = @splat(0x20);
-    const high_v: Vec = @splat(0x80);
+    const ctrl_v: IVec = @splat(0x20);
     while (i + 16 <= s.len) : (i += 16) {
         const chunk: Vec = s[i..][0..16].*;
-        const mask: u16 = @as(u16, @bitCast(chunk == quote_v)) |
-            @as(u16, @bitCast(chunk == slash_v)) |
-            @as(u16, @bitCast(chunk < ctrl_v)) |
-            @as(u16, @bitCast(chunk >= high_v));
+        const sv: IVec = @bitCast(chunk);
+        const mask: u16 = @bitCast((sv < ctrl_v) | (chunk == quote_v) | (chunk == slash_v));
         if (mask != 0) return i + @ctz(mask);
     }
     while (i < s.len) : (i += 1) {
@@ -524,7 +522,7 @@ const FastFrame = struct {
     model: ?[]const u8 = null,
     system_fingerprint: ?[]const u8 = null,
     has_usage: bool = false,
-    usage: FastUsage = .{},
+    usage: FastUsage = undefined,
     has_choice: bool = false,
     finish_reason: ?[]const u8 = null,
     has_delta: bool = false,
@@ -586,15 +584,21 @@ const FastFrameParser = struct {
         if (self.s[cur] != '\\') return error.Fallback;
 
         const out_start = self.unescape_pos;
+        var out_pos = out_start;
         const prefix_len = cur - start;
-        if (prefix_len > self.unescape_buf.len - self.unescape_pos) return error.Fallback;
-        @memcpy(self.unescape_buf[self.unescape_pos..][0..prefix_len], self.s[start..cur]);
-        self.unescape_pos += prefix_len;
+        if (prefix_len > self.unescape_buf.len - out_pos) return error.Fallback;
+        @memcpy(self.unescape_buf[out_pos..][0..prefix_len], self.s[start..cur]);
+        out_pos += prefix_len;
 
+        // Tight scalar unescape loop: tool-call argument JSON fragments have
+        // short 1..8 byte runs between `\"` escapes, so copying inline avoids
+        // repeated SIMD setup and memcpy calls per escape.
+        const s = self.s;
+        const out = self.unescape_buf;
         while (true) {
             cur += 1;
-            if (cur >= self.s.len) return error.Fallback;
-            const decoded: u8 = switch (self.s[cur]) {
+            if (cur >= s.len) return error.Fallback;
+            const decoded: u8 = switch (s[cur]) {
                 '"' => '"',
                 '\\' => '\\',
                 '/' => '/',
@@ -605,24 +609,24 @@ const FastFrameParser = struct {
                 't' => '\t',
                 else => return error.Fallback,
             };
-            if (self.unescape_pos >= self.unescape_buf.len) return error.Fallback;
-            self.unescape_buf[self.unescape_pos] = decoded;
-            self.unescape_pos += 1;
+            if (out_pos >= out.len) return error.Fallback;
+            out[out_pos] = decoded;
+            out_pos += 1;
             cur += 1;
 
-            const seg_start = cur;
-            cur = scanAsciiJsonString(self.s, seg_start);
-            if (cur >= self.s.len) return error.Fallback;
-            const seg_len = cur - seg_start;
-            if (seg_len > self.unescape_buf.len - self.unescape_pos) return error.Fallback;
-            @memcpy(self.unescape_buf[self.unescape_pos..][0..seg_len], self.s[seg_start..cur]);
-            self.unescape_pos += seg_len;
-
-            if (self.s[cur] == '"') {
-                self.pos = cur + 1;
-                return self.unescape_buf[out_start..self.unescape_pos];
-            }
-            if (self.s[cur] != '\\') return error.Fallback;
+            while (cur < s.len) : (cur += 1) {
+                const c = s[cur];
+                if (c == '"') {
+                    self.pos = cur + 1;
+                    self.unescape_pos = out_pos;
+                    return out[out_start..out_pos];
+                }
+                if (c == '\\') break;
+                if (c < 0x20 or c >= 0x80) return error.Fallback;
+                if (out_pos >= out.len) return error.Fallback;
+                out[out_pos] = c;
+                out_pos += 1;
+            } else return error.Fallback;
         }
     }
 
@@ -1185,12 +1189,11 @@ fn applyFastUsage(result: *chat_mod.ChatResult, u: FastUsage) void {
 fn applyDeclared(
     scratch: std.mem.Allocator,
     gpa: std.mem.Allocator,
-    payload: []const u8,
+    stripped: []const u8,
     result: *chat_mod.ChatResult,
     calls: *std.ArrayList(chat_mod.ToolCall),
     unparsable: *usize,
 ) !bool {
-    const stripped = chat_mod.stripBom(payload);
     // Single-pass, zero-allocation fast path for standard ASCII SSE frames.
     // Mutations are committed only after validating the closing `}` + EOF; any
     // non-ASCII byte, `\uXXXX` escape, unusual type, or syntax error falls back
@@ -1208,11 +1211,11 @@ fn applyDeclared(
         if (ff.content) |text| try appendStreamed(gpa, text, result);
         if (ff.tool_calls_len != 0) {
             for (ff.tool_calls[0..ff.tool_calls_len]) |tc| {
-                const idx_val: std.json.Value = if (tc.index) |n|
-                    .{ .integer = n }
+                const idx: usize = if (tc.index) |n|
+                    (if (n >= 0) std.math.cast(usize, n) orelse std.math.maxInt(usize) else std.math.maxInt(usize))
                 else
-                    .null;
-                try applyCallDelta(gpa, idx_val, tc.id, tc.name, tc.arguments, result, calls);
+                    0;
+                try applyCallDeltaIdx(gpa, idx, tc.id, tc.name, tc.arguments, result, calls);
             }
         }
         return true;
@@ -1784,6 +1787,18 @@ fn applyCallDelta(
         }
         break :blk chat_mod.numIndex(index);
     };
+    return applyCallDeltaIdx(gpa, idx, id, name, args, result, calls);
+}
+
+fn applyCallDeltaIdx(
+    gpa: std.mem.Allocator,
+    idx: usize,
+    id: ?[]const u8,
+    name: ?[]const u8,
+    args: ?[]const u8,
+    result: *chat_mod.ChatResult,
+    calls: *std.ArrayList(chat_mod.ToolCall),
+) !void {
     if (idx >= max_tool_calls) {
         // Discarded arguments still spend the response allowance. Fragments
         // may interleave, so report their count without calling it a call count.

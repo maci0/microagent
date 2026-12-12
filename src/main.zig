@@ -689,9 +689,11 @@ fn runMain(init: std.process.Init) !u8 {
     defer client.deinit();
     net.loadCaBundle(&client, io, gpa, opts.ca_bundle, init.arena.allocator());
     var telemetry: otel_mod.Telemetry = undefined;
-    if (try telemetryConfig(io, arena, init.environ_map)) |cfg| {
-        telemetry.start(gpa, io, cfg, opts.ca_bundle, arena);
-        opts.otel = &telemetry;
+    if (hasOtelEnv(init.environ_map)) {
+        if (try telemetryConfig(io, arena, init.environ_map)) |cfg| {
+            telemetry.start(gpa, io, cfg, opts.ca_bundle, arena);
+            opts.otel = &telemetry;
+        }
     }
     defer if (opts.otel) |t| t.finish();
 
@@ -726,20 +728,20 @@ fn runMain(init: std.process.Init) !u8 {
     // call, and each one would otherwise inherit the provider key.
     // The remote servers' keys are read first, from the environment as it
     // came, and then the variables that held them are scrubbed with the rest.
-    const remote_entries = try mcp_mod.withKeys(arena, init.environ_map, loaded.mcp);
+    const remote_entries: []const mcp_mod.Entry = if (loaded.mcp.len == 0) &.{} else try mcp_mod.withKeys(arena, init.environ_map, loaded.mcp);
     scrubSecrets(init.environ_map, remote_entries);
     const tool_env = init.environ_map;
     // Discovered before the trace and before the first request: the listing is
     // part of the system prompt, so a skill added between the two reads would
     // otherwise be advertised without a body to load.
     const skill_roots = skill_mod.roots(io, init.environ_map, arena, loaded.skills);
-    opts.skills = skill_mod.discover(io, arena, skill_roots);
+    opts.skills = if (skill_roots.len == 0) .{} else skill_mod.discover(io, arena, skill_roots);
     // The servers are connected before the first request for the same reason:
     // their tools are in the schema the request carries. A server that fails
     // to start or to answer is reported and skipped, so this cannot fail the
     // run, and the ones that did connect are shut down with the run.
-    opts.mcp = mcp_mod.connect(io, arena, tool_env, &client, remote_entries, version);
-    defer opts.mcp.shutdown(io);
+    opts.mcp = if (remote_entries.len == 0) .{} else mcp_mod.connect(io, arena, tool_env, &client, remote_entries, version);
+    defer if (opts.mcp.items.len != 0) opts.mcp.shutdown(io);
     traceConfig(io, arena, init.environ_map, opts, loaded, skill_roots, key.source);
     const skill_block = try opts.skills.prompt(arena);
     const agents_block = try agentsBlock(io, arena, std.Io.Dir.cwd(), loaded.agents_files);
@@ -2861,11 +2863,20 @@ fn scrubSecrets(env: *std.process.Environ.Map, remote: []const mcp_mod.Entry) vo
     for (remote) |entry| _ = env.swapRemove(entry.api_key_env);
 }
 
+fn hasOtelEnv(env: *const std.process.Environ.Map) bool {
+    var it = env.iterator();
+    while (it.next()) |entry| {
+        if (std.mem.startsWith(u8, entry.key_ptr.*, "OTEL_")) return true;
+    }
+    return false;
+}
+
 /// The exporter's configuration, or null when export is off; exit 2 naming the
 /// variable when it cannot be used. With export on, TRACEPARENT and TRACESTATE
 /// leave the tool environment: tool calls are not propagated, so a child would
 /// otherwise name the caller's span as its parent.
 fn telemetryConfig(io: Io, arena: std.mem.Allocator, env: *std.process.Environ.Map) !?otel_mod.Config {
+    @branchHint(.cold);
     var problem: []const u8 = "";
     const cfg = otel_mod.fromEnv(arena, env, &problem) catch |err| switch (err) {
         error.Invalid => return configError(io, "{s}", .{problem}),
@@ -3623,7 +3634,7 @@ fn loadConfig(io: Io, init: std.process.Init, arena: std.mem.Allocator, config: 
     // byte paths this program already has normalize what they print, and a
     // diagnostic is the third.
     // No file is the same as an empty one: built-ins on, remote presets off.
-    var parsed = config_mod.parse(arena, "");
+    var parsed: config_mod.Config = .{};
     var read_error: ?[]const u8 = null;
     if (source.path) |p| {
         // `readFileAlloc` refuses the moment the limit is reached, so a file of
@@ -6142,7 +6153,7 @@ fn applyStreamLine(
     if (payload.len == 0) return false;
     if (std.mem.eql(u8, payload, "[DONE]")) return true;
     try stream_mod.applyFrame(frames.allocator(), gpa, payload, result, calls, unparsable);
-    _ = frames.reset(.retain_capacity);
+    if (frames.state.used_list != null) _ = frames.reset(.retain_capacity);
     return false;
 }
 
@@ -6151,7 +6162,18 @@ fn readProviderError(io: Io, arena: std.mem.Allocator, timeout: u32, reader: *Io
         try arena.print("(the error body could not be read: {s})", .{@errorName(err)});
 }
 
-fn retryBadRequest(arena: std.mem.Allocator, opts: Options, body: []const u8) !?Shed {
+noinline fn readerDecompressingCold(
+    response: *std.http.Client.Response,
+    transfer: []u8,
+    decompress: *std.http.Decompress,
+    buf: []u8,
+) *Io.Reader {
+    @branchHint(.cold);
+    return response.readerDecompressing(transfer, decompress, buf);
+}
+
+noinline fn retryBadRequest(arena: std.mem.Allocator, opts: Options, body: []const u8) !?Shed {
+    @branchHint(.cold);
     if (jsonDepthExceeds(body, max_models_json_depth)) return shedOptional(opts);
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return shedOptional(opts);
     if (value != .object) return shedOptional(opts);
@@ -6282,7 +6304,7 @@ fn streamChatOnce(
         const body_reader = if (response.head.content_encoding == .identity)
             response.reader(&transfer)
         else
-            response.readerDecompressing(&transfer, &decompress, io_scratch[0..std.compress.flate.max_window_len]);
+            readerDecompressingCold(&response, &transfer, &decompress, io_scratch[0..std.compress.flate.max_window_len]);
         if (response.head.status != .ok) {
             // The resends the declaration above is for, on the status that
             // carries the refusal.
@@ -6790,6 +6812,33 @@ fn finishTurn(
     known_edits: []bool,
     known_edit_count: *usize,
 ) !void {
+    if (result.calls.items.len != 0) {
+        try runTurnTools(io, arena, gpa, msgs, tools, result, budget, tool_env, progress, skills, mcp, disabled, deny_commands, writable_roots, acp_sink, pinned, telemetry, known_edits, known_edit_count);
+    }
+    try logUsage(io, arena, usage, result, acp_sink);
+}
+
+noinline fn runTurnTools(
+    io: Io,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    msgs: *std.ArrayList(u8),
+    tools: *conversation_mod.ToolIndex,
+    result: *chat_mod.ChatResult,
+    budget: Budget,
+    tool_env: *const std.process.Environ.Map,
+    progress: *Progress,
+    skills: skill_mod.Skills,
+    mcp: *mcp_mod.Servers,
+    disabled: std.EnumSet(chat_mod.Tool),
+    deny_commands: []const []const u8,
+    writable_roots: []const []const u8,
+    acp_sink: ?*acp_mod.Sink,
+    pinned: bool,
+    telemetry: ?*otel_mod.Telemetry,
+    known_edits: []bool,
+    known_edit_count: *usize,
+) !void {
     var carried: usize = 0;
     var capped = false;
     var capped_said = false;
@@ -6888,7 +6937,6 @@ fn finishTurn(
         }
         try tools.append(gpa, msgs, call.id, if (fits) kept else turn_output_capped_marker, if (fits) suffix else "");
     }
-    try logUsage(io, arena, usage, result, acp_sink);
 }
 
 /// Only whole results spend the turn budget. Every other call gets a marker.

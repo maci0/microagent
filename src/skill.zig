@@ -331,6 +331,7 @@ fn resolvedRoot(env: *const std.process.Environ.Map, arena: std.mem.Allocator, p
 /// the operator installed and this run cannot read is a silent no-op
 /// otherwise.
 pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skills {
+    if (root_list.len == 0) return .{};
     var found: std.ArrayList(Skill) = .empty;
     // Names already taken, across every root, so the duplicate check below
     // is one hash lookup per skill rather than a scan of every skill found
@@ -362,12 +363,12 @@ pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skill
             // sort puts them in: an unsorted list is the one thing `sortByName`
             // exists to stop, and it does not matter that the run is ending.
             error.OutOfMemory => {
-                sortByName(found.items);
+                if (found.items.len > 1) sortByName(found.items);
                 return .{ .items = found.items };
             },
         };
     }
-    sortByName(found.items);
+    if (found.items.len > 1) sortByName(found.items);
     return .{ .items = found.items };
 }
 

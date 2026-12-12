@@ -792,10 +792,12 @@ inline fn firstNonAnswerSafe(s: []const u8, start: usize) usize {
     while (i + simd_len <= s.len) {
         const v: Vec = s[i..][0..simd_len].*;
         const sv: IVec = @bitCast(v +% @as(Vec, @splat(1)));
-        const non_printable = sv < @as(IVec, @splat(0x21));
-        const ws = (v == @as(Vec, @splat('\n'))) | (v == @as(Vec, @splat('\t'))) | (v == @as(Vec, @splat('\r')));
-        const mask: VecMask = @bitCast(non_printable & ~ws);
-        if (mask != 0) return i + @ctz(mask);
+        const np_mask: VecMask = @bitCast(sv < @as(IVec, @splat(0x21)));
+        if (np_mask != 0) {
+            const ws = (v == @as(Vec, @splat('\n'))) | (v == @as(Vec, @splat('\t'))) | (v == @as(Vec, @splat('\r')));
+            const mask = np_mask & ~@as(VecMask, @bitCast(ws));
+            if (mask != 0) return i + @ctz(mask);
+        }
         i += simd_len;
     }
     while (i < s.len) : (i += 1) {
