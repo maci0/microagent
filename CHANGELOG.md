@@ -14,6 +14,28 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.44.0] - 2026-12-12
+
+### Changed
+
+- Plain content SSE delta fast path (`src/stream.zig`): replaced `std.json.Scanner`
+  in `plainDelta` with a zero-allocation `@Vector(16, u8)` SIMD prefix/suffix/ASCII
+  check, outlined the `std.json.parseFromSliceLeaky` fallback into cold
+  `applyDeclaredSlow`, and passed `FastFrame` by out-pointer to `parseRoot`. Cuts
+  `stream content frame` `ReleaseFast` wall time to 1.88 ms (7.6x faster than
+  `v0.42.0`, ~97% net CPU reduction) and drops 50,000-frame peak RSS to 1596 kB.
+- Conversation compaction and message appending (`src/conversation.zig`): replaced
+  `std.mem.print` in `ToolIndex.elide` with a direct integer-to-ASCII marker writer,
+  added an early return when `removed == 0` at target, and pre-reserved buffer
+  capacity in `appendMessage`.
+- Prompt-cache span scanning (`src/main.zig`): vectorized `systemContentSpan` with
+  `@Vector(16, u8)` and switched `lastContentSpan` to SIMD `std.mem.lastIndexOfScalar`.
+
+### Fixed
+
+- Refreshed source line citations in `docs/threat-model.md`, `docs/performance.md`,
+  and `docs/usage.md` via `make check-refs FIX=1`.
+
 ## [0.43.0] - 2026-12-12
 
 ### Added
@@ -4364,7 +4386,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.43.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.44.0...HEAD
+[0.44.0]: https://github.com/maci0/microagent/compare/v0.43.0...v0.44.0
 [0.43.0]: https://github.com/maci0/microagent/compare/v0.42.0...v0.43.0
 [0.42.0]: https://github.com/maci0/microagent/compare/v0.41.0...v0.42.0
 [0.41.0]: https://github.com/maci0/microagent/compare/v0.40.0...v0.41.0
