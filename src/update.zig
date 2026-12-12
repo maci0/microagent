@@ -861,7 +861,7 @@ fn installIfVerified(io: std.Io, exe: []const u8, asset: []const u8, sidecar: []
     try replaceBinary(io, exe, asset);
 }
 
-const usage_text =
+const usage_text = chat.coldBytes(
     \\usage: microagent update [-c | --check]
     \\       microagent update -h | -V
     \\
@@ -894,7 +894,7 @@ const usage_text =
     \\  GITHUB_TOKEN=... microagent update
     \\                                 install it, past the anonymous rate limit
     \\
-;
+);
 
 const Parsed = union(enum) {
     install,

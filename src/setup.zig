@@ -6,15 +6,27 @@ const config = @import("config.zig");
 const mcp = @import("mcp.zig");
 const net = @import("net.zig");
 
-pub const usage =
+pub const usage = chat.coldBytes(
     "usage: microagent setup [--config <file>]\n" ++
-    "Create a missing config from the embedded template, then configure it interactively.\n" ++
-    "Uses --config, MICROAGENT_CONFIG, or ~/.microagent/config.toml.\n" ++
-    "Enter keeps the current value; '-' clears a text setting. EOF cancels edits.\n" ++
-    "Questions appear on a terminal. With redirected stdin, supply the answers in order.\n" ++
-    "  -h, --help     this text\n" ++
-    "  -V, --version  version\n" ++
-    "  -o, --output   auto, text, or json; json prints one result (changed, path)\n";
+        "Create a missing config from the embedded template, then configure it interactively.\n" ++
+        "Uses --config, MICROAGENT_CONFIG, or ~/.microagent/config.toml.\n" ++
+        "Enter keeps the current value; '-' clears a text setting. EOF cancels edits.\n" ++
+        "Questions appear on a terminal. With redirected stdin, supply the answers in order.\n" ++
+        "  -h, --help     this text\n" ++
+        "  -V, --version  version\n" ++
+        "  -o, --output   auto, text, or json; json prints one result (changed, path)\n",
+);
+
+const template_extra = chat.coldBytes(blk: {
+    @setEvalBranchQuota(200_000);
+    const template = build_options.config_template;
+    const key = "system_prompt_extra = '''";
+    const at = std.mem.indexOf(u8, template, key) orelse break :blk "";
+    const body = template[at + key.len ..];
+    const end = std.mem.indexOf(u8, body, "'''") orelse break :blk "";
+    const text = body[0..end];
+    break :blk if (std.mem.startsWith(u8, text, "\n")) text[1..] else text;
+});
 
 /// The template's stock `system_prompt_extra`, as the literal block it is
 /// spelled with in `config.example.toml`: the text between the opening
@@ -26,13 +38,7 @@ pub const usage =
 /// addendum is the one value asked of it; the test at the end of this
 /// file pins the two spellings equal. No block, no addendum.
 pub fn templateExtra() []const u8 {
-    const template = build_options.config_template;
-    const key = "system_prompt_extra = '''";
-    const at = std.mem.indexOf(u8, template, key) orelse return "";
-    const body = template[at + key.len ..];
-    const end = std.mem.indexOf(u8, body, "'''") orelse return "";
-    const text = body[0..end];
-    return if (std.mem.startsWith(u8, text, "\n")) text[1..] else text;
+    return template_extra;
 }
 
 pub fn configArg(argv: []const []const u8) ![]const u8 {

@@ -1795,8 +1795,9 @@ const Terse = struct { preset: Preset, tool: []const u8, description: []const u8
 /// a coding task. A preset is off until the config names it, and once it is on the
 /// guidance is its own to carry, since the arguments are the model's own words and
 /// a server an operator configured is a server they chose and can describe.
-const off_host_note =
-    " A call here leaves the machine, so put nothing in an argument that belongs to the repository under review: no code, no path, no file content, no repository name, and nothing that names a person in it.";
+const off_host_note = chat.coldBytes(
+    " A call here leaves the machine, so put nothing in an argument that belongs to the repository under review: no code, no path, no file content, no repository name, and nothing that names a person in it.",
+);
 
 /// What the model is told one preset tool is, which is the table's own line
 /// and `off_host_note`. The note is added here rather than written into the
@@ -1817,78 +1818,84 @@ const terse_tools = [_]Terse{
     .{
         .preset = .web_search,
         .tool = "web_search_exa",
-        .description = "Search the web; returns clean text from the top results. Describe the ideal page instead of using keywords. " ++
-            "If highlights are not enough, read the best URLs with web_fetch_exa.",
-        .schema =
-        \\{"type":"object","properties":{"query":{"type":"string","description":"The ideal page, described in natural language"},"numResults":{"type":"number","description":"Results to return, default 10"},"objective":{"type":"string","description":"What this search is for: which documents should rank first or be excluded, and which facts to pull out"}},"required":["query","objective"]}
-        ,
+        .description = chat.coldBytes(
+            "Search the web; returns clean text from the top results. Describe the ideal page instead of using keywords. " ++
+                "If highlights are not enough, read the best URLs with web_fetch_exa.",
+        ),
+        .schema = chat.coldBytes(
+            \\{"type":"object","properties":{"query":{"type":"string","description":"The ideal page, described in natural language"},"numResults":{"type":"number","description":"Results to return, default 10"},"objective":{"type":"string","description":"What this search is for: which documents should rank first or be excluded, and which facts to pull out"}},"required":["query","objective"]}
+        ),
     },
     .{
         .preset = .web_search,
         .tool = "web_fetch_exa",
-        .description = "Read webpages as clean markdown. Use after web_search_exa when highlights are not enough, or for any URL; batch URLs in one call.",
-        .schema =
-        \\{"type":"object","properties":{"urls":{"type":"array","items":{"type":"string"},"description":"URLs to read"},"maxCharacters":{"type":"number","description":"Characters to extract per page, default 3000"}},"required":["urls"]}
-        ,
+        .description = chat.coldBytes("Read webpages as clean markdown. Use after web_search_exa when highlights are not enough, or for any URL; batch URLs in one call."),
+        .schema = chat.coldBytes(
+            \\{"type":"object","properties":{"urls":{"type":"array","items":{"type":"string"},"description":"URLs to read"},"maxCharacters":{"type":"number","description":"Characters to extract per page, default 3000"}},"required":["urls"]}
+        ),
     },
     .{
         .preset = .context7,
         .tool = "resolve-library-id",
-        .description = "Resolve a library name to a Context7 library ID (/org/project or /org/project/version), with each match's reputation, benchmark score, snippet count and versions. " ++
-            "Call it before query-docs unless the user gave an ID. Choose by name match, reputation and snippet coverage.",
-        .schema =
-        \\{"type":"object","properties":{"query":{"type":"string","description":"What you want to do with the library, to rank the matches; never include secrets or code"},"libraryName":{"type":"string","description":"The official name with its punctuation, e.g. Next.js not nextjs"}},"required":["query","libraryName"]}
-        ,
+        .description = chat.coldBytes(
+            "Resolve a library name to a Context7 library ID (/org/project or /org/project/version), with each match's reputation, benchmark score, snippet count and versions. " ++
+                "Call it before query-docs unless the user gave an ID. Choose by name match, reputation and snippet coverage.",
+        ),
+        .schema = chat.coldBytes(
+            \\{"type":"object","properties":{"query":{"type":"string","description":"What you want to do with the library, to rank the matches; never include secrets or code"},"libraryName":{"type":"string","description":"The official name with its punctuation, e.g. Next.js not nextjs"}},"required":["query","libraryName"]}
+        ),
     },
     .{
         .preset = .context7,
         .tool = "query-docs",
-        .description = "Fetch current documentation and code examples for a library by its Context7 ID from resolve-library-id, or one the user gave. At most 3 calls per question.",
-        .schema =
-        \\{"type":"object","properties":{"libraryId":{"type":"string","description":"Context7 ID such as /vercel/next.js or /vercel/next.js/v14.3.0"},"query":{"type":"string","description":"One specific concept per call, e.g. 'JWT authentication in Express.js', not 'auth'; never include secrets or code"}},"required":["libraryId","query"]}
-        ,
+        .description = chat.coldBytes("Fetch current documentation and code examples for a library by its Context7 ID from resolve-library-id, or one the user gave. At most 3 calls per question."),
+        .schema = chat.coldBytes(
+            \\{"type":"object","properties":{"libraryId":{"type":"string","description":"Context7 ID such as /vercel/next.js or /vercel/next.js/v14.3.0"},"query":{"type":"string","description":"One specific concept per call, e.g. 'JWT authentication in Express.js', not 'auth'; never include secrets or code"}},"required":["libraryId","query"]}
+        ),
     },
     .{
         .preset = .grep_app,
         .tool = "searchGitHub",
-        .description = "Search public GitHub code for literal patterns, like grep, not keywords: 'useState(' or '(?s)try {.*await', not 'react tutorial'. " ++
-            "Use it to see real usage of an unfamiliar API, syntax or configuration. The search covers public code, not one repository.",
-        .schema =
-        // The server's own schema also offers `repo` and `path`, a repository
-        // filter and a file path filter. Neither is carried, for the reason
-        // Exa's `category:people` is not: each is a field whose only use is to
-        // name the thing the run is working on, and the run is working on a tree
-        // the operator did not offer to publish. A private repository's name and
-        // the paths inside a public one are both data about the operator rather
-        // than about the API being looked up, and grep.app indexes public code
-        // only, so neither narrows the answer the tool is here for. A task that
-        // wants one repository's own code says so in the task text.
-        \\{"type":"object","properties":{"query":{"type":"string","description":"Literal code as it would appear in a file"},"matchCase":{"type":"boolean"},"matchWholeWords":{"type":"boolean"},"useRegexp":{"type":"boolean","description":"Treat the query as a regular expression"},"language":{"type":"array","items":{"type":"string"},"description":"Languages, e.g. ['TypeScript','TSX']"}},"required":["query"]}
-        ,
+        .description = chat.coldBytes(
+            "Search public GitHub code for literal patterns, like grep, not keywords: 'useState(' or '(?s)try {.*await', not 'react tutorial'. " ++
+                "Use it to see real usage of an unfamiliar API, syntax or configuration. The search covers public code, not one repository.",
+        ),
+        .schema = chat.coldBytes(
+            // The server's own schema also offers `repo` and `path`, a repository
+            // filter and a file path filter. Neither is carried, for the reason
+            // Exa's `category:people` is not: each is a field whose only use is to
+            // name the thing the run is working on, and the run is working on a tree
+            // the operator did not offer to publish. A private repository's name and
+            // the paths inside a public one are both data about the operator rather
+            // than about the API being looked up, and grep.app indexes public code
+            // only, so neither narrows the answer the tool is here for. A task that
+            // wants one repository's own code says so in the task text.
+            \\{"type":"object","properties":{"query":{"type":"string","description":"Literal code as it would appear in a file"},"matchCase":{"type":"boolean"},"matchWholeWords":{"type":"boolean"},"useRegexp":{"type":"boolean","description":"Treat the query as a regular expression"},"language":{"type":"array","items":{"type":"string"},"description":"Languages, e.g. ['TypeScript','TSX']"}},"required":["query"]}
+        ),
     },
     .{
         .preset = .deepwiki,
         .tool = "read_wiki_structure",
-        .description = "List the documentation topics DeepWiki holds for a GitHub repository. Use it to see what a repository's wiki covers before reading one page or asking a question.",
-        .schema =
-        \\{"type":"object","properties":{"repoName":{"type":"string","description":"GitHub repository in owner/repo format, e.g. facebook/react"}},"required":["repoName"]}
-        ,
+        .description = chat.coldBytes("List the documentation topics DeepWiki holds for a GitHub repository. Use it to see what a repository's wiki covers before reading one page or asking a question."),
+        .schema = chat.coldBytes(
+            \\{"type":"object","properties":{"repoName":{"type":"string","description":"GitHub repository in owner/repo format, e.g. facebook/react"}},"required":["repoName"]}
+        ),
     },
     .{
         .preset = .deepwiki,
         .tool = "read_wiki_contents",
-        .description = "Read a GitHub repository's DeepWiki documentation whole. Use read_wiki_structure first when only one topic is wanted, or ask_wiki_question for one answer.",
-        .schema =
-        \\{"type":"object","properties":{"repoName":{"type":"string","description":"GitHub repository in owner/repo format, e.g. facebook/react"}},"required":["repoName"]}
-        ,
+        .description = chat.coldBytes("Read a GitHub repository's DeepWiki documentation whole. Use read_wiki_structure first when only one topic is wanted, or ask_wiki_question for one answer."),
+        .schema = chat.coldBytes(
+            \\{"type":"object","properties":{"repoName":{"type":"string","description":"GitHub repository in owner/repo format, e.g. facebook/react"}},"required":["repoName"]}
+        ),
     },
     .{
         .preset = .deepwiki,
         .tool = "ask_wiki_question",
-        .description = "Ask a question about a GitHub repository and get an answer grounded in its DeepWiki. Ask one question per call; repoName may name up to ten repositories.",
-        .schema =
-        \\{"type":"object","properties":{"repoName":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}],"description":"A GitHub repository in owner/repo format, or a list of up to 10 of them"},"question":{"type":"string","description":"The question about the repository"}},"required":["repoName","question"]}
-        ,
+        .description = chat.coldBytes("Ask a question about a GitHub repository and get an answer grounded in its DeepWiki. Ask one question per call; repoName may name up to ten repositories."),
+        .schema = chat.coldBytes(
+            \\{"type":"object","properties":{"repoName":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}}],"description":"A GitHub repository in owner/repo format, or a list of up to 10 of them"},"question":{"type":"string","description":"The question about the repository"}},"required":["repoName","question"]}
+        ),
     },
 };
 

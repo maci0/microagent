@@ -61,7 +61,7 @@ pub fn parseMode(value: []const u8) ?OutputMode {
     return null;
 }
 
-pub const schema_usage =
+pub const schema_usage = chat.coldBytes(
     \\usage: microagent schema [command]
     \\
     \\Print the CLI Spec 0.3 document for this program on stdout and exit 0.
@@ -72,7 +72,7 @@ pub const schema_usage =
     \\  -V, --version  version
     \\  -o, --output   accepted; the document is JSON either way
     \\
-;
+);
 
 const CommandKind = enum { schema, help, setup, update, acp };
 
@@ -701,7 +701,7 @@ fn writeDocument(doc: *Doc, filter: []const u8) !bool {
     try doc.fieldStr("clispec", "0.3");
     try doc.fieldStr("name", "microagent");
     try doc.fieldStr("version", version);
-    try doc.fieldStr("description", "Tiny OpenAI-compatible coding agent. The default invocation is microagent [flags] \"<prompt>\" and is not a named subcommand: a bare word other than help, schema, setup, update, or acp is the task. The default invocation also accepts --prompt-file PATH for up to 32 MiB of UTF-8 text, or --prompt-file - for stdin. That run's stdout is the model's text plus one {\"type\":\"usage\"} line per response, and -o does not re-encode it. A retry is not safe, because the run edits the tree and calls tools, and there is no idempotency key.");
+    try doc.fieldStr("description", chat.coldBytes("Tiny OpenAI-compatible coding agent. The default invocation is microagent [flags] \"<prompt>\" and is not a named subcommand: a bare word other than help, schema, setup, update, or acp is the task. The default invocation also accepts --prompt-file PATH for up to 32 MiB of UTF-8 text, or --prompt-file - for stdin. That run's stdout is the model's text plus one {\"type\":\"usage\"} line per response, and -o does not re-encode it. A retry is not safe, because the run edits the tree and calls tools, and there is no idempotency key."));
     try doc.field("output");
     try doc.beginObj();
     try doc.fieldStr("tty", "text");
@@ -751,16 +751,16 @@ fn writeOutputArg(doc: *Doc) !void {
     try doc.elemStr("json");
     try doc.endArr();
     try doc.fieldStr("default", "auto");
-    try doc.fieldStr("description", "auto and text keep the text a command already prints. json asks --version, setup, and update for one JSON document. Schema always prints JSON. ACP frames and the default run output keep their existing formats. Accepted before the subcommand.");
+    try doc.fieldStr("description", chat.coldBytes("auto and text keep the text a command already prints. json asks --version, setup, and update for one JSON document. Schema always prints JSON. ACP frames and the default run output keep their existing formats. Accepted before the subcommand."));
     try doc.endObj();
 }
 
-fn writeErr(doc: *Doc, kind: []const u8, code: i64, retryable: bool, description: []const u8) !void {
+fn writeErr(doc: *Doc, kind: []const u8, code: i64, retryable: bool, comptime description: []const u8) !void {
     try doc.beginElemObj();
     try doc.fieldStr("kind", kind);
     try doc.fieldInt("exit_code", code);
     try doc.fieldBool("retryable", retryable);
-    try doc.fieldStr("description", description);
+    try doc.fieldStr("description", chat.coldBytes(description));
     try doc.endObj();
 }
 

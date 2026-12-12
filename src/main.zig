@@ -629,76 +629,7 @@ fn runMain(init: std.process.Init) !u8 {
     // position, which is why the help text has to say so: anywhere else the word
     // is a task, the way `help` is a task after `-p`.
     if (argv.len > 1 and subcommandArg(argv[1])) {
-        if (std.mem.eql(u8, argv[1], "schema")) {
-            const rest = argv[2..];
-            if (rest.len == 1 and isFlag(rest[0], "-h", "--help")) {
-                return if (writeText(io, clispec.schema_usage)) 0 else 1;
-            }
-            if (rest.len == 1 and isFlag(rest[0], "-V", "--version")) {
-                return if (writeAction(io, .version)) 0 else 1;
-            }
-            const filter = try joinCommandPath(init.arena.allocator(), rest);
-            clispec.writeSchema(io, init.arena.allocator(), filter) catch |err| switch (err) {
-                error.NoMatch => {
-                    const shown = clip(filter);
-                    const near_word = if (rest.len == 1) rest[0] else "";
-                    if (net.nearestFlag(near_word, &.{ "--help", "-h", "--version", "-V", "schema", "help", "setup", "update", "upgrade", "acp" })) |near|
-                        return usageError(io, "schema has no command '{s}'; did you mean {s}?", .{ shown, near });
-                    return usageError(io, "schema has no command '{s}'", .{shown});
-                },
-                else => {
-                    // The cause is the one thing an operator can act on: a
-                    // closed stdout and an out-of-memory are the same sentence
-                    // without it, and the envelope keeps its own wording so a
-                    // reader of the structured error sees one kind and not
-                    // two.
-                    net.note(io, init.arena.allocator(), "microagent: could not write the schema ({s})\n", .{@errorName(err)});
-                    if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write the schema", "");
-                    return 1;
-                },
-            };
-            return 0;
-        }
-        if (std.mem.eql(u8, argv[1], "setup")) {
-            const rest = argv[2..];
-            if (rest.len == 1 and isFlag(rest[0], "-h", "--help")) {
-                return if (writeText(io, setup_mod.usage)) 0 else 1;
-            }
-            if (rest.len == 1 and isFlag(rest[0], "-V", "--version")) {
-                return if (writeAction(io, .version)) 0 else 1;
-            }
-            const flag = setup_mod.configArg(rest) catch {
-                for (rest) |arg| {
-                    if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or
-                        std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V") or
-                        std.mem.eql(u8, arg, "--config") or std.mem.startsWith(u8, arg, "--config=")) continue;
-                    if (net.nearestFlag(arg, &.{ "--config", "--help", "-h", "--version", "-V" })) |near|
-                        return usageError(io, "unknown argument '{s}'; did you mean {s}?", .{ clip(arg), near });
-                    break;
-                }
-                return usageError(io, "setup takes --config <file>, --help, or --version", .{});
-            };
-            const arena = init.arena.allocator();
-            const source = configSource(init.environ_map, arena, flag);
-            const path = source.path orelse return configError(io, "setup needs a config path: pass --config <file> or set HOME (MICROAGENT_CONFIG must not be empty)", .{});
-            const created = writeDefaultConfig(io, arena, init.environ_map, source);
-            const changed = setup_mod.run(io, arena, path, default_model, max_config_bytes) catch |err| {
-                net.note(io, arena, "microagent: setup: {s}; configuration edits were not saved\n", .{@errorName(err)});
-                if (clispec.jsonMode()) {
-                    if (err == error.ConfigChangedDuringSetup)
-                        clispec.writeError(io, "conflict", "the config changed while setup was running", "Review the current config before running setup again.")
-                    else
-                        clispec.writeError(io, "failure", "setup did not save the configuration", "EOF cancels; a terminal is not required");
-                }
-                return 1;
-            };
-            if (clispec.jsonMode()) clispec.writeSetup(io, arena, created or changed, path) catch {
-                clispec.writeError(io, "failure", "could not write the setup result", "");
-                return 1;
-            };
-            return 0;
-        }
-        return update_mod.run(io, gpa, init.arena.allocator(), init.environ_map, argv[2..]);
+        return runSubcommand(init, argv);
     }
 
     // `microagent help update` is the subcommand's own text, which is where a
@@ -709,26 +640,7 @@ fn runMain(init: std.process.Init) !u8 {
     // same silence with a longer wait. `-h` after `help` asks for this text,
     // which is what it asks for on its own.
     if (argv.len > 2 and std.mem.eql(u8, argv[1], help_word)) {
-        const rest = argv[2..];
-        if (helpTarget(rest)) |target| switch (target) {
-            // The request `help` already is, so the scan below answers it.
-            .self_text => {},
-            .update => return if (update_mod.printUsage(io)) 0 else 1,
-            .setup => return if (writeText(io, setup_mod.usage)) 0 else 1,
-            .schema => return if (writeText(io, clispec.schema_usage)) 0 else 1,
-            .acp => return if (writeText(io, acp_usage)) 0 else 1,
-        } else if (rest.len == 1) {
-            if (net.nearestFlag(rest[0], &.{ "setup", "update", "upgrade", "schema", "acp", "--help", "-h" })) |near|
-                return usageError(io, "help takes no argument '{s}'; did you mean {s}?; subcommands are setup, update (or upgrade), schema, and acp", .{ clip(rest[0]), near });
-            return usageError(io, "help takes no argument '{s}'; subcommands are setup, update (or upgrade), schema, and acp", .{clip(rest[0])});
-        } else
-        // The word that names no subcommand is named, the way the
-        // single-argument case above names it: a count sends the reader
-        // back to the command line to work out which of the words is
-        // wrong, and a flag is the usual one. The count is kept because
-        // "help a b c" is a reader who passed a whole phrase and the
-        // number is what tells them so.
-        return usageError(io, "help takes at most one argument, the subcommand it documents; '{s}' names none, and {d} were given", .{ clip(helpOffender(rest)), rest.len });
+        if (runHelpSubcommand(io, argv[2..])) |code| return code;
     }
 
     // `--help` and `--version` before the environment is read, so a variable
@@ -906,6 +818,105 @@ fn runMain(init: std.process.Init) !u8 {
         if (!opts.repl) return 0;
         opts.prompt = "";
     }
+}
+
+noinline fn runSubcommand(init: std.process.Init, argv: []const []const u8) !u8 {
+    @branchHint(.cold);
+    const gpa = init.gpa;
+    const io = init.io;
+    if (std.mem.eql(u8, argv[1], "schema")) {
+        const rest = argv[2..];
+        if (rest.len == 1 and isFlag(rest[0], "-h", "--help")) {
+            return if (writeText(io, clispec.schema_usage)) 0 else 1;
+        }
+        if (rest.len == 1 and isFlag(rest[0], "-V", "--version")) {
+            return if (writeAction(io, .version)) 0 else 1;
+        }
+        const filter = try joinCommandPath(init.arena.allocator(), rest);
+        clispec.writeSchema(io, init.arena.allocator(), filter) catch |err| switch (err) {
+            error.NoMatch => {
+                const shown = clip(filter);
+                const near_word = if (rest.len == 1) rest[0] else "";
+                if (net.nearestFlag(near_word, &.{ "--help", "-h", "--version", "-V", "schema", "help", "setup", "update", "upgrade", "acp" })) |near|
+                    return usageError(io, "schema has no command '{s}'; did you mean {s}?", .{ shown, near });
+                return usageError(io, "schema has no command '{s}'", .{shown});
+            },
+            else => {
+                // The cause is the one thing an operator can act on: a
+                // closed stdout and an out-of-memory are the same sentence
+                // without it, and the envelope keeps its own wording so a
+                // reader of the structured error sees one kind and not
+                // two.
+                net.note(io, init.arena.allocator(), "microagent: could not write the schema ({s})\n", .{@errorName(err)});
+                if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write the schema", "");
+                return 1;
+            },
+        };
+        return 0;
+    }
+    if (std.mem.eql(u8, argv[1], "setup")) {
+        const rest = argv[2..];
+        if (rest.len == 1 and isFlag(rest[0], "-h", "--help")) {
+            return if (writeText(io, setup_mod.usage)) 0 else 1;
+        }
+        if (rest.len == 1 and isFlag(rest[0], "-V", "--version")) {
+            return if (writeAction(io, .version)) 0 else 1;
+        }
+        const flag = setup_mod.configArg(rest) catch {
+            for (rest) |arg| {
+                if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h") or
+                    std.mem.eql(u8, arg, "--version") or std.mem.eql(u8, arg, "-V") or
+                    std.mem.eql(u8, arg, "--config") or std.mem.startsWith(u8, arg, "--config=")) continue;
+                if (net.nearestFlag(arg, &.{ "--config", "--help", "-h", "--version", "-V" })) |near|
+                    return usageError(io, "unknown argument '{s}'; did you mean {s}?", .{ clip(arg), near });
+                break;
+            }
+            return usageError(io, "setup takes --config <file>, --help, or --version", .{});
+        };
+        const arena = init.arena.allocator();
+        const source = configSource(init.environ_map, arena, flag);
+        const path = source.path orelse return configError(io, "setup needs a config path: pass --config <file> or set HOME (MICROAGENT_CONFIG must not be empty)", .{});
+        const created = writeDefaultConfig(io, arena, init.environ_map, source);
+        const changed = setup_mod.run(io, arena, path, default_model, max_config_bytes) catch |err| {
+            net.note(io, arena, "microagent: setup: {s}; configuration edits were not saved\n", .{@errorName(err)});
+            if (clispec.jsonMode()) {
+                if (err == error.ConfigChangedDuringSetup)
+                    clispec.writeError(io, "conflict", "the config changed while setup was running", "Review the current config before running setup again.")
+                else
+                    clispec.writeError(io, "failure", "setup did not save the configuration", "EOF cancels; a terminal is not required");
+            }
+            return 1;
+        };
+        if (clispec.jsonMode()) clispec.writeSetup(io, arena, created or changed, path) catch {
+            clispec.writeError(io, "failure", "could not write the setup result", "");
+            return 1;
+        };
+        return 0;
+    }
+    return update_mod.run(io, gpa, init.arena.allocator(), init.environ_map, argv[2..]);
+}
+
+noinline fn runHelpSubcommand(io: Io, rest: []const []const u8) ?u8 {
+    @branchHint(.cold);
+    if (helpTarget(rest)) |target| switch (target) {
+        // The request `help` already is, so the scan below answers it.
+        .self_text => return null,
+        .update => return if (update_mod.printUsage(io)) 0 else 1,
+        .setup => return if (writeText(io, setup_mod.usage)) 0 else 1,
+        .schema => return if (writeText(io, clispec.schema_usage)) 0 else 1,
+        .acp => return if (writeText(io, acp_usage)) 0 else 1,
+    } else if (rest.len == 1) {
+        if (net.nearestFlag(rest[0], &.{ "setup", "update", "upgrade", "schema", "acp", "--help", "-h" })) |near|
+            return usageError(io, "help takes no argument '{s}'; did you mean {s}?; subcommands are setup, update (or upgrade), schema, and acp", .{ clip(rest[0]), near });
+        return usageError(io, "help takes no argument '{s}'; subcommands are setup, update (or upgrade), schema, and acp", .{clip(rest[0])});
+    } else
+    // The word that names no subcommand is named, the way the
+    // single-argument case above names it: a count sends the reader
+    // back to the command line to work out which of the words is
+    // wrong, and a flag is the usual one. The count is kept because
+    // "help a b c" is a reader who passed a whole phrase and the
+    // number is what tells them so.
+    return usageError(io, "help takes at most one argument, the subcommand it documents; '{s}' names none, and {d} were given", .{ clip(helpOffender(rest)), rest.len });
 }
 
 const max_prompt_bytes = acp_mod.max_prompt_bytes;
@@ -1340,34 +1351,25 @@ fn toolConfigError(arena: std.mem.Allocator, loaded: LoadedConfig) ?[]const u8 {
     return null;
 }
 
+const coldBytes = chat_mod.coldBytes;
+
 /// Injected once when a run that already edited the tree stops without having
 /// run any test runner. The measured failure mode: a SWE-bench instance that
 /// ended after 20 turns and zero test commands, against 5-15 test commands in
 /// every instance that passed.
-const verify_push =
+const verify_push = coldBytes(
     "Nothing in this session has run a test, so nothing verifies the change. Run the tests that " ++
-    "cover what you changed, using the project's own test command, and fix whatever they report. " ++
-    "If the project has no test for this code, run the closest thing that exercises the changed " ++
-    "line and say what it proved.";
+        "cover what you changed, using the project's own test command, and fix whatever they report. " ++
+        "If the project has no test for this code, run the closest thing that exercises the changed " ++
+        "line and say what it proved.",
+);
 
 /// Injected when the wall-clock budget runs out: the model has done its
 /// reading, so it is asked for the edit rather than another investigation.
-const final_push =
+const final_push = coldBytes(
     "Your budget is exhausted. Apply the single most important fix now, using what you already " ++
-    "know, with one edit or one write. Do not search again. Then stop.";
-
-/// Places large cold read-only blobs (help text, config template, subcommand
-/// usage) into `.rodata.cold` on ELF targets so they do not inflate the merged
-/// `.rodata.str1.1` string pool faulted in on normal runs.
-fn coldBytes(comptime text: []const u8) []const u8 {
-    if (builtin.object_format == .elf) {
-        const S = struct {
-            const data: [text.len]u8 linksection(".rodata.cold") = text[0..text.len].*;
-        };
-        return &S.data;
-    }
-    return text;
-}
+        "know, with one edit or one write. Do not search again. Then stop.",
+);
 
 const help_text = coldBytes(
     \\microagent - tiny OpenAI-compatible coding agent

@@ -11,7 +11,22 @@
 //! program did not choose, and they are normalized once.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
+
+/// Places large cold read-only blobs (help text, config templates, subcommand
+/// usage, CLI schema descriptions) into `.rodata.cold` on ELF targets so they
+/// do not inflate the merged `.rodata.str1.1` string pool faulted in on normal
+/// runs.
+pub fn coldBytes(comptime text: []const u8) []const u8 {
+    if (builtin.object_format == .elf) {
+        const S = struct {
+            const data: [text.len]u8 linksection(".rodata.cold") = text[0..text.len].*;
+        };
+        return &S.data;
+    }
+    return text;
+}
 
 /// A string of `count` copies of `value`, built once at compile time. Tests
 /// across the tree need the same long input, and one copy of the helper is
