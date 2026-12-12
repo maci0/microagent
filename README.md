@@ -22,14 +22,14 @@ Agent CLIs are built for a person at a terminal: a TUI, a node or python runtime
 plugins, session state. None of that helps when a script calls the agent in a loop or drops it into
 a container that has nothing installed. microagent is the other shape:
 
-- **~0.5 MB peak memory.** On x86_64 Linux (`ReleaseSmall`), peak resident memory is **540 kB**
-  (0.54 MB; 464 kB at `v0.49.0`) for a single streamed frame, **668 kB** for 5,000 frames,
-  **1.05 MB** for 50,000 streamed frames, and **704 kB** for `--version` in a
+- **~0.5 MB peak memory.** On x86_64 Linux (`ReleaseSmall`), peak resident memory is **468 kB**
+  (0.47 MB) for a single streamed frame, **536 kB** for 5,000 frames, **920 kB** for 50,000
+  streamed frames, and **704 kB** for `--version` in a
   [loopback benchmark](docs/benchmark.md#memory-footprint) — 35x to 460x smaller than other agent CLIs.
 - **Billion-scale linear throughput.** Parses **1,000,000,000 SSE frames** (49 GB of JSON) in
-  **37.8 s** (26.5 M frames/s, 1.30 GB/s) at a flat **1.64 MB** peak RSS, compacts a **1.06 GB**
+  **36.1 s** (27.7 M frames/s, 1.36 GB/s) at a flat **1.63 MB** peak RSS, compacts a **1.06 GB**
   (128,000-message) conversation in **16.5 ms** (64.2 GB/s), and runs SIMD JSON/terminal escaping
-  at **14.4–25.4 GB/s** ([billion-scale benchmarks](docs/benchmark.md#billion-scale-benchmarks)).
+  at **22.2–25.4 GB/s** ([billion-scale benchmarks](docs/benchmark.md#billion-scale-benchmarks)).
 - **Nothing to install.** One Zig binary of about 1.2 MB with no runtime. On Linux it links no C
   library at all, so the one static file runs in any Linux container of its architecture.
 - **Starts in microseconds.** The harness is under 1% of a turn; the model and the tools are the
@@ -55,11 +55,12 @@ a container that has nothing installed. microagent is the other shape:
 
 | Workload (`ReleaseFast`, x86_64 Linux, Zig 0.17.1) | Scale | Time | Throughput | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| SSE content frames (`stream.applyFrame`) | 1,000,000,000 frames (49 GB) | 37.79 s | 26.46 M frames/s (1.30 GB/s) | 1.64 MB (flat) |
+| SSE content frames (`stream.applyFrame`) | 1,000,000,000 frames (49 GB) | 36.09 s | 27.71 M frames/s (1.36 GB/s) | 1.63 MB (flat) |
 | SSE tool-argument frames (`stream.applyFrame`) | 100,000,000 frames (12 GB) | 28.45 s | 3.52 M frames/s (0.42 GB/s) | 1.61 MB (flat) |
 | Conversation compaction (`ToolIndex.compact`) | 1.06 GB (128,000 msgs) | 16.45 ms | 64.19 GB/s | 1.04 GB (input) |
 | SIMD terminal sanitization (`chat.terminalSafe`) | 1,000,000,000 bytes (1 GB) | 39 ms | 25.41 GB/s | O(1) |
-| SIMD JSON escaping (`chat.writeJsonContent`) | 1,000,000,000 bytes (1 GB) | 46 ms | 21.61 GB/s | O(1) |
+| SIMD answer sanitization (`chat.terminalSafeAnswer`) | 1,000,000,000 bytes (1 GB) | 44 ms | 22.58 GB/s | O(1) |
+| SIMD JSON escaping (`chat.writeJsonContent`) | 1,000,000,000 bytes (1 GB) | 45 ms | 22.23 GB/s | O(1) |
 
 ## What it looks like
 
@@ -68,9 +69,9 @@ A fresh build on this machine (x86_64 Linux, Zig 0.17.1):
 ```console
 $ zig build -Doptimize=ReleaseSmall
 $ make memory                                                 # loopback peak resident kB
-    1 frames: 540 kB median, limit 1050 kB, samples [540, 540, 540, 540, 540]
- 5000 frames: 668 kB median, limit 1200 kB, samples [668, 540, 540, 668, 668]
-50000 frames: 1052 kB median, limit 1600 kB, samples [1052, 1052, 1052, 1052, 1052]
+    1 frames: 468 kB median, limit 1050 kB, samples [464, 468, 464, 468, 624]
+ 5000 frames: 536 kB median, limit 1200 kB, samples [488, 536, 536, 536, 752]
+50000 frames: 920 kB median, limit 1600 kB, samples [920, 920, 1136, 920, 920]
 $ python3 bench/maxrss.py ./zig-out/bin/microagent --version  # peak resident kB
 704
 ```
@@ -102,7 +103,7 @@ in a release. Each asset also carries a SLSA provenance attestation from the
 release workflow, verifiable with `gh attestation verify`. Pick your machine's target:
 
 ```sh
-v=v0.51.0 t=x86_64-linux-musl
+v=v0.52.0 t=x86_64-linux-musl
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t.sha256
 # GNU coreutils spells it sha256sum, macOS ships shasum; both read the same
@@ -189,7 +190,7 @@ and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_
 
 ## Status
 
-Version 0.51.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
+Version 0.52.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; an interactive session with `--repl`; repository instructions read
 from `AGENTS.md`; skills; MCP servers over stdio and over HTTP; the Agent Client Protocol
 (`microagent acp`) for editor and harness clients; the session log; OpenTelemetry export;

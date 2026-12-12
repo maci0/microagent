@@ -14,6 +14,28 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.52.0] - 2026-12-12
+
+### Changed
+
+- Billion-scale hotpaths & `.hot` compaction (`src/stream.zig`, `src/chat.zig`, `src/skill.zig`,
+  `src/main.zig`, `src/linux-x86_64.ld`):
+  - Eliminated 112-byte `FastUsage` stack zeroing per SSE frame, removed redundant BOM
+    stripping in `applyDeclared`, bypassed `std.json.Value` boxing and index parsing via
+    `applyCallDeltaIdx`, upgraded `scanAsciiJsonString` to signed `i8` SIMD, and skipped
+    `ArenaAllocator.reset` in `applyStreamLine` when zero scratch bytes were allocated
+    (1,000,000,000 SSE content frames in **36.09 s** / **27.71 M frames/s** / **1.36 GB/s**
+    at **1.63 MB** flat peak RSS).
+  - Gated `\n`/`\t`/`\r` SIMD comparisons in `chat.firstNonAnswerSafe` behind a non-zero
+    printable mask, boosting `chat.terminalSafeAnswer` on 1 GB from **14.42 GB/s → 22.58 GB/s**
+    (**+56.6%**).
+  - Removed 46.6 kB of zero-work cold code from `.hot` (`250.3 kB → 203.7 kB`): skipped
+    `config.parse(arena, "")` on empty config, guarded `telemetryConfig` (`hasOtelEnv`),
+    `mcp.withKeys`/`connect`/`shutdown`, and `skill.discover`/`sortByName` on empty inputs,
+    and outlined `readerDecompressingCold`, `retryBadRequest`, and `runTurnTools` (from
+    `finishTurn`). Refreshed `src/linux-x86_64.ld`, dropping `make memory` peak RSS to
+    **468 kB** (1 frame), **536 kB** (5,000 frames), and **920 kB** (50,000 frames).
+
 ## [0.51.0] - 2026-12-12
 
 ### Fixed
@@ -4514,7 +4536,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.51.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.52.0...HEAD
+[0.52.0]: https://github.com/maci0/microagent/compare/v0.51.0...v0.52.0
 [0.51.0]: https://github.com/maci0/microagent/compare/v0.50.0...v0.51.0
 [0.50.0]: https://github.com/maci0/microagent/compare/v0.49.0...v0.50.0
 [0.49.0]: https://github.com/maci0/microagent/compare/v0.48.0...v0.49.0
