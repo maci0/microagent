@@ -774,7 +774,7 @@ fn toolKind(name: []const u8) []const u8 {
         .bash => "execute",
         .read => "read",
         .write, .edit, .multi_edit => "edit",
-        .search, .ast, .git => "search",
+        .search, .ast, .git, .outline => "search",
         .todo => "other",
     };
 }

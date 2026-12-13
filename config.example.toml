@@ -276,4 +276,8 @@ runnable check behind for non-trivial logic.
 # ~200x faster on write/edit/multi_edit); set true for strict power-loss sync.
 # fsync = false
 
+# Opt-in built-in `fetch` tool for reading public HTTP/HTTPS pages (HTML stripped,
+# private/loopback hosts blocked). Default false (0 kB RSS overhead when off).
+# fetch = false
+
 

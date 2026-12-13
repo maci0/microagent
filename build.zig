@@ -287,23 +287,39 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    const bench_imports: []const std.Build.Module.Import = &.{
+        .{ .name = "tool", .module = tool_bench_mod },
+    };
     const bench_tools_exe = b.addExecutable(.{
         .name = "bench-tools",
         .root_module = b.createModule(.{
             .root_source_file = b.path("bench/tools.zig"),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "tool", .module = tool_bench_mod }},
+            .imports = bench_imports,
         }),
     });
     const run_bench_tools = b.addRunArtifact(bench_tools_exe);
-    const bench_tools_step = b.step("bench-tools", "Run per-tool microbenchmarks for all built-in tools");
+    const bench_tools_step = b.step("bench-tools", "Run per-tool microbenchmarks for all tools");
     bench_tools_step.dependOn(&run_bench_tools.step);
 
     const run_bench_tools_sweep = b.addRunArtifact(bench_tools_exe);
     run_bench_tools_sweep.addArg("--sweep");
-    const bench_tools_sweep_step = b.step("bench-tools-sweep", "Sweep all 9 built-in tools from 10 to 10B (10x steps)");
+    const bench_tools_sweep_step = b.step("bench-tools-sweep", "Sweep all 14 tools from 1 to 100B (10x steps)");
     bench_tools_sweep_step.dependOn(&run_bench_tools_sweep.step);
+
+    const bench_concurrent_exe = b.addExecutable(.{
+        .name = "bench-concurrent-all",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/concurrent_all.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = bench_imports,
+        }),
+    });
+    const run_bench_concurrent = b.addRunArtifact(bench_concurrent_exe);
+    const bench_concurrent_step = b.step("bench-concurrent-all", "Run all 14 tools concurrently across 1->100B scale");
+    bench_concurrent_step.dependOn(&run_bench_concurrent.step);
 }
 
 /// Zig loses the pipes and PID when a POSIX child reports an exec error.

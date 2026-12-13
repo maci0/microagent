@@ -130,6 +130,8 @@ usage: microagent [options] "<prompt>"
                          appending to the same session log
       --fork <id>        load a saved session's conversation history into
                          a new session log (cannot be combined with --resume)
+      --image <path>     attach a local PNG, JPEG, WebP or GIF image to
+                         the prompt (repeatable, up to 8 images)
   -o, --output <format> auto, text, or json (default auto). Before the
                          subcommand. auto is text, because the pipe
                          contract is the model's text. json asks --version,
@@ -514,7 +516,7 @@ first run and every run after it send the same system prompt. A path named by `-
 `MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr: at the default path the run continues on the
 defaults, but a path named by flag or environment stops the run before the first request rather than
-silently falling back (`namedConfigError`, `src/main.zig:3839`). A
+silently falling back (`namedConfigError`, `src/main.zig:3907`). A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
@@ -854,7 +856,7 @@ limit the file asked for. What a remote server returns is untrusted text like an
 ### Tool set
 
 `[tools.<name>]` switches a tool on or off and sets what a remote tool takes. The names are the
-built-ins (`bash`, `read`, `write`, `edit`, `multi_edit`, `search`, `ast`, `git`, `todo`) and the
+built-ins (`bash`, `read`, `write`, `edit`, `multi_edit`, `search`, `ast`, `git`, `todo`, `outline`) and the
 four presets (`web_search`, `context7`, `grep_app`, `deepwiki`).
 
 ```toml
@@ -931,7 +933,7 @@ nothing belonging to the repository under review goes in one. A public repositor
 different thing from the tree under review and is what the DeepWiki tools are for: a repository name
 is how that wiki is addressed.
 
-**Mistakes.** A table name that is not one of the thirteen above, a value a key cannot take, and a
+**Mistakes.** A table name that is not one of the fourteen above, a value a key cannot take, and a
 config that disables every built-in stop the run before any request, with exit status 2 and a message
 naming the config path and the bad name or key; the message for a bad name lists the valid ones. A
 misspelled name never leaves a tool in a state the file did not ask for. A key the table does not
@@ -1019,6 +1021,7 @@ them off ([tool set](#tool-set)).
 | `ast` | `ast-grep run` for a structural match, or `--rewrite --update-all` to apply one; credentials files excluded, and a `rewrite` refuses a path outside the sandbox roots when enabled. |
 | `git` | read-only `status`, `diff`, `log`, `show`, `blame`, capped at 400 lines; a credentials path is refused, `show` is asked for the hash, date and subject rather than the author and committer header lines, and the name on a `blame` line is cut out of it. |
 | `todo` | keeps the steps of a long task: the whole list, each `pending`, `doing` or `done`, replaces the last one and is returned. |
+| `outline` | extracts compact symbol signatures (`L<line>: <sig>`) for a file or directory repo-map (Zig, Rust, Go, C/C++, Python, JS/TS, Shell, Markdown). Refuses credentials files. |
 
 A config can add two more kinds: the `skill` tool when a skills root held something, and one
 `mcp__<server>__<tool>` per tool an MCP server reported, local, `url` or preset.
@@ -1457,7 +1460,7 @@ pass `--config` explicitly to set up a file in that case.
 A missing file is created from the embedded `config.example.toml` template
 with mode 600. Questions cover the provider API base URL, model, optional API
 key, system prompt addendum, repository instructions, skills, workspace
-sandbox, the nine built-in tools and the four remote tool presets. Enabling a
+sandbox, the ten built-in tools and the four remote tool presets. Enabling a
 remote preset also asks for its endpoint and optional API key environment
 variable. URLs must use HTTPS or HTTP on loopback, without embedded credentials.
 

@@ -1,0 +1,1067 @@
+//! Fast, zero-dependency symbol outline and repository map generator.
+//!
+//! Single-pass line scanner designed for high throughput with minimal
+//! allocations, plus a bounded recursive directory walker for repo maps.
+
+const std = @import("std");
+const Io = std.Io;
+
+/// Supported source languages for symbol outline extraction.
+pub const Lang = enum {
+    zig,
+    rust,
+    go,
+    c_cpp,
+    python,
+    js_ts,
+    shell,
+    markdown,
+    unknown,
+};
+
+/// Maximum signature length emitted per outline line (in bytes).
+const max_signature_bytes: usize = 120;
+/// Maximum file size read when outlining from disk (512 KiB).
+const max_file_bytes: usize = 512 * 1024;
+/// Maximum recursion depth for directory walks.
+const max_walk_depth: usize = 6;
+/// Prefix window inspected for NUL bytes to detect binary files.
+const binary_sniff_bytes: usize = 4096;
+
+/// Detects the language of a file path from its file extension.
+pub fn detectLang(path: []const u8) Lang {
+    const ext = std.fs.path.extension(path);
+    if (ext.len < 2 or ext[0] != '.') return .unknown;
+
+    if (std.ascii.eqlIgnoreCase(ext, ".zig")) return .zig;
+    if (std.ascii.eqlIgnoreCase(ext, ".rs")) return .rust;
+    if (std.ascii.eqlIgnoreCase(ext, ".go")) return .go;
+    if (std.ascii.eqlIgnoreCase(ext, ".c") or
+        std.ascii.eqlIgnoreCase(ext, ".h") or
+        std.ascii.eqlIgnoreCase(ext, ".cc") or
+        std.ascii.eqlIgnoreCase(ext, ".cpp") or
+        std.ascii.eqlIgnoreCase(ext, ".hpp")) return .c_cpp;
+    if (std.ascii.eqlIgnoreCase(ext, ".py")) return .python;
+    if (std.ascii.eqlIgnoreCase(ext, ".js") or
+        std.ascii.eqlIgnoreCase(ext, ".ts") or
+        std.ascii.eqlIgnoreCase(ext, ".jsx") or
+        std.ascii.eqlIgnoreCase(ext, ".tsx") or
+        std.ascii.eqlIgnoreCase(ext, ".mjs") or
+        std.ascii.eqlIgnoreCase(ext, ".cjs")) return .js_ts;
+    if (std.ascii.eqlIgnoreCase(ext, ".sh") or
+        std.ascii.eqlIgnoreCase(ext, ".bash")) return .shell;
+    if (std.ascii.eqlIgnoreCase(ext, ".md")) return .markdown;
+
+    return .unknown;
+}
+
+/// Extracts a compact symbol outline from `content` in a single pass.
+///
+/// Emits `L<line>: <signature>\n` lines with 1-based line numbers, trimming
+/// trailing `{` / `:` and whitespace, and clamping signatures to 120 bytes.
+/// Stops after `max_symbols` symbols (`0` means unlimited).
+pub fn extractOutline(
+    allocator: std.mem.Allocator,
+    lang: Lang,
+    content: []const u8,
+    max_symbols: usize,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var pos: usize = 0;
+    var line_no: usize = 0;
+    var symbols: usize = 0;
+    var prefix_buf: [32]u8 = undefined;
+
+    while (pos < content.len) {
+        line_no += 1;
+        const nl = std.mem.indexOfScalarPos(u8, content, pos, '\n');
+        const line_end = nl orelse content.len;
+        const raw_line = content[pos..line_end];
+        pos = if (nl) |idx| idx + 1 else content.len;
+
+        const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+            raw_line[0 .. raw_line.len - 1]
+        else
+            raw_line;
+
+        if (line.len == 0) continue;
+
+        const indent_end = skipIndent(line);
+        const trimmed_left = line[indent_end..];
+        if (trimmed_left.len == 0) continue;
+
+        const trimmed = trimRightSpaces(trimmed_left);
+        if (trimmed.len == 0) continue;
+
+        if (!matchesSymbol(lang, line, indent_end, trimmed)) continue;
+
+        const cleaned = trimTrailingSyntax(trimmed);
+        if (cleaned.len == 0) continue;
+
+        const prefix = formatLinePrefix(&prefix_buf, line_no);
+
+        if (lang == .python) {
+            const indent_spaces = @min(visualIndent(line[0..indent_end]), 4);
+            const sig_cap = max_signature_bytes - indent_spaces;
+            const sig = clampUtf8(cleaned, sig_cap);
+            try out.ensureUnusedCapacity(allocator, prefix.len + indent_spaces + sig.len + 1);
+            out.appendSliceAssumeCapacity(prefix);
+            for (0..indent_spaces) |_| out.appendAssumeCapacity(' ');
+            out.appendSliceAssumeCapacity(sig);
+            out.appendAssumeCapacity('\n');
+        } else {
+            const sig = clampUtf8(cleaned, max_signature_bytes);
+            try out.ensureUnusedCapacity(allocator, prefix.len + sig.len + 1);
+            out.appendSliceAssumeCapacity(prefix);
+            out.appendSliceAssumeCapacity(sig);
+            out.appendAssumeCapacity('\n');
+        }
+
+        symbols += 1;
+        if (max_symbols != 0 and symbols >= max_symbols) break;
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+/// Outlines a single file or recursively maps a directory relative to `root_dir`.
+pub noinline fn outlinePath(
+    io: Io,
+    allocator: std.mem.Allocator,
+    root_dir: []const u8,
+    rel_path: []const u8,
+    max_files: usize,
+    max_symbols_per_file: usize,
+    max_output_bytes: usize,
+) ![]u8 {
+    @branchHint(.cold);
+
+    var base_dir = if (std.fs.path.isAbsolute(root_dir))
+        try Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true })
+    else
+        try Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
+    defer base_dir.close(io);
+
+    const is_root_rel = rel_path.len == 0 or std.mem.eql(u8, rel_path, ".");
+    const is_dir = if (is_root_rel) true else blk: {
+        const stat = try base_dir.statFile(io, rel_path, .{});
+        break :blk stat.kind == .directory;
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    if (!is_dir) {
+        const content = try base_dir.readFileAlloc(io, rel_path, allocator, .limited(max_file_bytes));
+        defer allocator.free(content);
+
+        if (!isBinary(content)) {
+            const lang = detectLang(rel_path);
+            const outline = try extractOutline(allocator, lang, content, max_symbols_per_file);
+            defer allocator.free(outline);
+
+            _ = try appendFileSection(allocator, &out, rel_path, outline, max_output_bytes);
+        }
+        return out.toOwnedSlice(allocator);
+    }
+
+    var target_dir = if (is_root_rel)
+        base_dir
+    else
+        try base_dir.openDir(io, rel_path, .{ .iterate = true });
+    defer if (!is_root_rel) target_dir.close(io);
+
+    const prefix = if (is_root_rel) "" else std.mem.trimEnd(u8, rel_path, "/\\");
+    var state: WalkState = .{
+        .io = io,
+        .allocator = allocator,
+        .out = &out,
+        .max_files = max_files,
+        .max_symbols_per_file = max_symbols_per_file,
+        .max_output_bytes = max_output_bytes,
+    };
+
+    try walkDir(&state, target_dir, prefix, 0);
+    return out.toOwnedSlice(allocator);
+}
+
+const WalkState = struct {
+    io: Io,
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    max_files: usize,
+    max_symbols_per_file: usize,
+    max_output_bytes: usize,
+    files_emitted: usize = 0,
+    stopped: bool = false,
+};
+
+const DirEntryItem = struct {
+    name: []u8,
+    kind: Io.File.Kind,
+
+    fn lessThan(_: void, a: DirEntryItem, b: DirEntryItem) bool {
+        return std.mem.order(u8, a.name, b.name) == .lt;
+    }
+};
+
+fn walkDir(
+    state: *WalkState,
+    dir: Io.Dir,
+    rel_prefix: []const u8,
+    depth: usize,
+) !void {
+    if (state.stopped) return;
+
+    var entries: std.ArrayList(DirEntryItem) = .empty;
+    defer {
+        for (entries.items) |item| state.allocator.free(item.name);
+        entries.deinit(state.allocator);
+    }
+
+    var it = dir.iterate();
+    while (it.next(state.io) catch null) |entry| {
+        if (entry.name.len == 0) continue;
+        if (entry.kind == .directory) {
+            if (shouldSkipDir(entry.name)) continue;
+        } else if (entry.kind == .file) {
+            if (detectLang(entry.name) == .unknown) continue;
+        } else {
+            continue;
+        }
+
+        try entries.append(state.allocator, .{
+            .name = try state.allocator.dupe(u8, entry.name),
+            .kind = entry.kind,
+        });
+    }
+
+    std.mem.sort(DirEntryItem, entries.items, {}, DirEntryItem.lessThan);
+
+    // Emit files in this directory first, then recurse into subdirectories.
+    for (entries.items) |item| {
+        if (state.stopped) return;
+        if (item.kind != .file) continue;
+
+        if (state.max_files != 0 and state.files_emitted >= state.max_files) {
+            state.stopped = true;
+            return;
+        }
+
+        const content = dir.readFileAlloc(state.io, item.name, state.allocator, .limited(max_file_bytes)) catch continue;
+        defer state.allocator.free(content);
+
+        if (isBinary(content)) continue;
+
+        const lang = detectLang(item.name);
+        const outline = try extractOutline(state.allocator, lang, content, state.max_symbols_per_file);
+        defer state.allocator.free(outline);
+
+        if (outline.len == 0) continue;
+
+        const display_path = if (rel_prefix.len == 0)
+            item.name
+        else
+            try std.fmt.allocPrint(state.allocator, "{s}/{s}", .{ rel_prefix, item.name });
+        defer if (rel_prefix.len != 0) state.allocator.free(display_path);
+
+        const wrote = try appendFileSection(
+            state.allocator,
+            state.out,
+            display_path,
+            outline,
+            state.max_output_bytes,
+        );
+        if (!wrote) {
+            state.stopped = true;
+            return;
+        }
+
+        state.files_emitted += 1;
+        if (state.max_files != 0 and state.files_emitted >= state.max_files) {
+            state.stopped = true;
+            return;
+        }
+        if (state.max_output_bytes != 0 and state.out.items.len >= state.max_output_bytes) {
+            state.stopped = true;
+            return;
+        }
+    }
+
+    if (depth >= max_walk_depth) return;
+
+    for (entries.items) |item| {
+        if (state.stopped) return;
+        if (item.kind != .directory) continue;
+
+        var sub = dir.openDir(state.io, item.name, .{ .iterate = true }) catch continue;
+        defer sub.close(state.io);
+
+        const next_prefix = if (rel_prefix.len == 0)
+            item.name
+        else
+            try std.fmt.allocPrint(state.allocator, "{s}/{s}", .{ rel_prefix, item.name });
+        defer if (rel_prefix.len != 0) state.allocator.free(next_prefix);
+
+        try walkDir(state, sub, next_prefix, depth + 1);
+    }
+}
+
+fn appendFileSection(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    display_path: []const u8,
+    outline: []const u8,
+    max_output_bytes: usize,
+) !bool {
+    const header_len = 3 + display_path.len + 4; // "== " + path + " ==\n"
+    if (max_output_bytes != 0) {
+        if (out.items.len >= max_output_bytes) return false;
+        const remaining = max_output_bytes - out.items.len;
+        if (remaining <= header_len) {
+            // If nothing has been written yet (single-file mode), clamp the header.
+            if (out.items.len == 0) {
+                var header_buf: std.ArrayList(u8) = .empty;
+                defer header_buf.deinit(allocator);
+                try header_buf.ensureTotalCapacity(allocator, header_len);
+                header_buf.appendSliceAssumeCapacity("== ");
+                header_buf.appendSliceAssumeCapacity(display_path);
+                header_buf.appendSliceAssumeCapacity(" ==\n");
+                try out.appendSlice(allocator, clampUtf8(header_buf.items, remaining));
+                return true;
+            }
+            return false;
+        }
+        const body_budget = remaining - header_len;
+        const body = if (outline.len <= body_budget) outline else clampAtLineBoundary(outline, body_budget);
+
+        try out.ensureUnusedCapacity(allocator, header_len + body.len);
+        out.appendSliceAssumeCapacity("== ");
+        out.appendSliceAssumeCapacity(display_path);
+        out.appendSliceAssumeCapacity(" ==\n");
+        out.appendSliceAssumeCapacity(body);
+        return true;
+    }
+
+    try out.ensureUnusedCapacity(allocator, header_len + outline.len);
+    out.appendSliceAssumeCapacity("== ");
+    out.appendSliceAssumeCapacity(display_path);
+    out.appendSliceAssumeCapacity(" ==\n");
+    out.appendSliceAssumeCapacity(outline);
+    return true;
+}
+
+fn clampAtLineBoundary(text: []const u8, limit: usize) []const u8 {
+    if (text.len <= limit) return text;
+    if (std.mem.lastIndexOfScalar(u8, text[0..limit], '\n')) |nl| {
+        return text[0 .. nl + 1];
+    }
+    return clampUtf8(text, limit);
+}
+
+fn shouldSkipDir(name: []const u8) bool {
+    if (name.len == 0 or name[0] == '.') return true;
+    const skipped = [_][]const u8{
+        "zig-out",
+        "node_modules",
+        "target",
+        "dist",
+        "build",
+        "__pycache__",
+    };
+    for (skipped) |s| {
+        if (std.mem.eql(u8, name, s)) return true;
+    }
+    return false;
+}
+
+fn isBinary(content: []const u8) bool {
+    const window = content[0..@min(content.len, binary_sniff_bytes)];
+    return std.mem.indexOfScalar(u8, window, 0) != null;
+}
+
+fn skipIndent(line: []const u8) usize {
+    var i: usize = 0;
+    while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
+    return i;
+}
+
+fn visualIndent(indent: []const u8) usize {
+    var spaces: usize = 0;
+    for (indent) |c| {
+        spaces += if (c == '\t') 4 else 1;
+    }
+    return spaces;
+}
+
+fn trimRightSpaces(s: []const u8) []const u8 {
+    var end = s.len;
+    while (end > 0 and (s[end - 1] == ' ' or s[end - 1] == '\t' or s[end - 1] == '\r')) : (end -= 1) {}
+    return s[0..end];
+}
+
+fn trimTrailingSyntax(s: []const u8) []const u8 {
+    var end = s.len;
+    while (end > 0) {
+        const c = s[end - 1];
+        if (c == ' ' or c == '\t' or c == '\r' or c == '{' or c == ':') {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    return s[0..end];
+}
+
+fn clampUtf8(s: []const u8, limit: usize) []const u8 {
+    if (s.len <= limit) return s;
+    var end = limit;
+    while (end > 0 and (s[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return s[0..end];
+}
+
+fn formatLinePrefix(buf: *[32]u8, line_no: usize) []const u8 {
+    var digits: [24]u8 = undefined;
+    var n = line_no;
+    var dlen: usize = 0;
+    if (n == 0) {
+        digits[0] = '0';
+        dlen = 1;
+    } else {
+        while (n > 0) : (n /= 10) {
+            digits[dlen] = @intCast('0' + (n % 10));
+            dlen += 1;
+        }
+    }
+    buf[0] = 'L';
+    for (0..dlen) |i| {
+        buf[1 + i] = digits[dlen - 1 - i];
+    }
+    buf[1 + dlen] = ':';
+    buf[2 + dlen] = ' ';
+    return buf[0 .. 3 + dlen];
+}
+
+fn matchesSymbol(lang: Lang, raw_line: []const u8, indent_end: usize, trimmed: []const u8) bool {
+    return switch (lang) {
+        .zig => matchZig(trimmed),
+        .rust => matchRust(trimmed),
+        .go => matchGo(trimmed),
+        .c_cpp => matchCCpp(raw_line, indent_end, trimmed),
+        .python => matchPython(trimmed),
+        .js_ts => matchJsTs(trimmed),
+        .shell => matchShell(trimmed),
+        .markdown => matchMarkdown(trimmed),
+        .unknown => matchUnknown(trimmed),
+    };
+}
+
+fn matchZig(t: []const u8) bool {
+    if (std.mem.startsWith(u8, t, "pub fn ") or
+        std.mem.startsWith(u8, t, "fn ") or
+        std.mem.startsWith(u8, t, "export fn ") or
+        std.mem.startsWith(u8, t, "pub export fn ") or
+        std.mem.startsWith(u8, t, "pub inline fn ") or
+        std.mem.startsWith(u8, t, "inline fn ") or
+        std.mem.startsWith(u8, t, "pub noinline fn ") or
+        std.mem.startsWith(u8, t, "noinline fn ") or
+        std.mem.startsWith(u8, t, "extern fn ") or
+        std.mem.startsWith(u8, t, "pub extern fn ") or
+        std.mem.startsWith(u8, t, "test \""))
+    {
+        return true;
+    }
+
+    const after_const = if (std.mem.startsWith(u8, t, "pub const "))
+        t["pub const ".len..]
+    else if (std.mem.startsWith(u8, t, "const "))
+        t["const ".len..]
+    else
+        return false;
+
+    const eq_idx = std.mem.indexOf(u8, after_const, " = ") orelse return false;
+    if (eq_idx == 0) return false;
+    // Ensure the name before ` = ` is a single identifier (no spaces).
+    if (std.mem.indexOfScalar(u8, after_const[0..eq_idx], ' ') != null) return false;
+
+    const rhs = after_const[eq_idx + 3 ..];
+    return startsWithKeyword(rhs, "struct") or
+        startsWithKeyword(rhs, "enum") or
+        startsWithKeyword(rhs, "union") or
+        std.mem.startsWith(u8, rhs, "packed struct") or
+        std.mem.startsWith(u8, rhs, "extern struct") or
+        std.mem.startsWith(u8, rhs, "packed union") or
+        std.mem.startsWith(u8, rhs, "extern union");
+}
+
+fn matchRust(t: []const u8) bool {
+    if (std.mem.startsWith(u8, t, "pub fn ") or
+        std.mem.startsWith(u8, t, "fn ") or
+        std.mem.startsWith(u8, t, "pub async fn ") or
+        std.mem.startsWith(u8, t, "async fn ") or
+        std.mem.startsWith(u8, t, "pub struct ") or
+        std.mem.startsWith(u8, t, "struct ") or
+        std.mem.startsWith(u8, t, "pub enum ") or
+        std.mem.startsWith(u8, t, "enum ") or
+        std.mem.startsWith(u8, t, "pub trait ") or
+        std.mem.startsWith(u8, t, "trait ") or
+        std.mem.startsWith(u8, t, "impl ") or
+        std.mem.startsWith(u8, t, "impl<"))
+    {
+        return true;
+    }
+    if (std.mem.startsWith(u8, t, "pub(")) {
+        if (std.mem.indexOfScalar(u8, t, ')')) |close_idx| {
+            if (close_idx + 2 < t.len and t[close_idx + 1] == ' ') {
+                const rest = t[close_idx + 2 ..];
+                return std.mem.startsWith(u8, rest, "fn ") or
+                    std.mem.startsWith(u8, rest, "async fn ") or
+                    std.mem.startsWith(u8, rest, "struct ") or
+                    std.mem.startsWith(u8, rest, "enum ") or
+                    std.mem.startsWith(u8, rest, "trait ");
+            }
+        }
+    }
+    return false;
+}
+
+fn matchGo(t: []const u8) bool {
+    if (std.mem.startsWith(u8, t, "func ")) return true;
+    if (!std.mem.startsWith(u8, t, "type ")) return false;
+
+    const rest = t["type ".len..];
+    const sp = std.mem.indexOfScalar(u8, rest, ' ') orelse return false;
+    if (sp == 0) return false;
+    var rhs = rest[sp + 1 ..];
+    while (rhs.len > 0 and rhs[0] == ' ') : (rhs = rhs[1..]) {}
+    return startsWithKeyword(rhs, "struct") or startsWithKeyword(rhs, "interface");
+}
+
+fn matchPython(t: []const u8) bool {
+    return std.mem.startsWith(u8, t, "def ") or
+        std.mem.startsWith(u8, t, "async def ") or
+        std.mem.startsWith(u8, t, "class ");
+}
+
+fn matchJsTs(t: []const u8) bool {
+    if (std.mem.startsWith(u8, t, "export ") or
+        std.mem.startsWith(u8, t, "function ") or
+        std.mem.startsWith(u8, t, "async function ") or
+        std.mem.startsWith(u8, t, "class ") or
+        std.mem.startsWith(u8, t, "interface ") or
+        std.mem.startsWith(u8, t, "type "))
+    {
+        return true;
+    }
+    if (std.mem.startsWith(u8, t, "const ")) {
+        const rest = t["const ".len..];
+        const eq = std.mem.indexOf(u8, rest, " = ") orelse return false;
+        if (eq == 0) return false;
+        const rhs = rest[eq + 3 ..];
+        if (std.mem.startsWith(u8, rhs, "(") or
+            std.mem.startsWith(u8, rhs, "async (") or
+            std.mem.indexOf(u8, rhs, "=>") != null)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn matchCCpp(raw_line: []const u8, indent_end: usize, t: []const u8) bool {
+    if (std.mem.startsWith(u8, t, "struct ") or
+        std.mem.startsWith(u8, t, "enum ") or
+        std.mem.startsWith(u8, t, "class ") or
+        std.mem.startsWith(u8, t, "typedef ") or
+        std.mem.startsWith(u8, t, "#define "))
+    {
+        return true;
+    }
+
+    // Non-indented function definition containing '(' and ending with '{' or ')'.
+    if (indent_end != 0 or raw_line.len == 0) return false;
+    if (t[0] == '/' or t[0] == '*' or t[0] == '#' or t[0] == '{' or t[0] == '}') return false;
+    const last = t[t.len - 1];
+    if (last != '{' and last != ')') return false;
+    if (std.mem.indexOfScalar(u8, t, '(') == null) return false;
+
+    const excluded = [_][]const u8{
+        "if ",     "if(",
+        "for ",    "for(",
+        "while ",  "while(",
+        "switch ", "switch(",
+        "return ", "else",
+    };
+    for (excluded) |kw| {
+        if (std.mem.startsWith(u8, t, kw)) return false;
+    }
+    return true;
+}
+
+fn matchShell(t: []const u8) bool {
+    if (std.mem.startsWith(u8, t, "function ")) return true;
+    if (t.len < 3 or !isShellIdentStart(t[0])) return false;
+
+    var i: usize = 1;
+    while (i < t.len and isShellIdentCont(t[i])) : (i += 1) {}
+    while (i < t.len and (t[i] == ' ' or t[i] == '\t')) : (i += 1) {}
+    if (i + 1 >= t.len or t[i] != '(' or t[i + 1] != ')') return false;
+    const after = t[i + 2 ..];
+    return after.len == 0 or after[0] == ' ' or after[0] == '\t' or after[0] == '{';
+}
+
+fn matchMarkdown(t: []const u8) bool {
+    return std.mem.startsWith(u8, t, "# ") or
+        std.mem.startsWith(u8, t, "## ") or
+        std.mem.startsWith(u8, t, "### ");
+}
+
+fn matchUnknown(t: []const u8) bool {
+    return std.mem.startsWith(u8, t, "fn ") or
+        std.mem.startsWith(u8, t, "func ") or
+        std.mem.startsWith(u8, t, "def ") or
+        std.mem.startsWith(u8, t, "class ") or
+        std.mem.startsWith(u8, t, "struct ") or
+        std.mem.startsWith(u8, t, "interface ");
+}
+
+fn startsWithKeyword(s: []const u8, kw: []const u8) bool {
+    if (!std.mem.startsWith(u8, s, kw)) return false;
+    if (s.len == kw.len) return true;
+    const next = s[kw.len];
+    return next == ' ' or next == '\t' or next == '{' or next == '(' or next == '[';
+}
+
+fn isShellIdentStart(c: u8) bool {
+    return (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or c == '_';
+}
+
+fn isShellIdentCont(c: u8) bool {
+    return isShellIdentStart(c) or (c >= '0' and c <= '9') or c == '-';
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "detectLang maps extensions accurately" {
+    try std.testing.expectEqual(Lang.zig, detectLang("src/outline.zig"));
+    try std.testing.expectEqual(Lang.rust, detectLang("lib.rs"));
+    try std.testing.expectEqual(Lang.go, detectLang("cmd/server.go"));
+    try std.testing.expectEqual(Lang.c_cpp, detectLang("main.c"));
+    try std.testing.expectEqual(Lang.c_cpp, detectLang("hdr.h"));
+    try std.testing.expectEqual(Lang.c_cpp, detectLang("impl.cc"));
+    try std.testing.expectEqual(Lang.c_cpp, detectLang("impl.cpp"));
+    try std.testing.expectEqual(Lang.c_cpp, detectLang("hdr.hpp"));
+    try std.testing.expectEqual(Lang.python, detectLang("script.py"));
+    try std.testing.expectEqual(Lang.js_ts, detectLang("app.js"));
+    try std.testing.expectEqual(Lang.js_ts, detectLang("app.ts"));
+    try std.testing.expectEqual(Lang.js_ts, detectLang("view.jsx"));
+    try std.testing.expectEqual(Lang.js_ts, detectLang("view.tsx"));
+    try std.testing.expectEqual(Lang.js_ts, detectLang("mod.mjs"));
+    try std.testing.expectEqual(Lang.js_ts, detectLang("mod.cjs"));
+    try std.testing.expectEqual(Lang.shell, detectLang("run.sh"));
+    try std.testing.expectEqual(Lang.shell, detectLang("run.bash"));
+    try std.testing.expectEqual(Lang.markdown, detectLang("README.md"));
+    try std.testing.expectEqual(Lang.unknown, detectLang("data.json"));
+    try std.testing.expectEqual(Lang.unknown, detectLang("Makefile"));
+}
+
+test "extractOutline zig" {
+    const src =
+        \\const std = @import("std");
+        \\
+        \\pub const Config = struct {
+        \\    value: usize,
+        \\
+        \\    pub fn init(v: usize) Config {
+        \\        return .{ .value = v };
+        \\    }
+        \\};
+        \\
+        \\const Flags = packed struct(u8) {
+        \\    a: u8,
+        \\};
+        \\
+        \\pub const Mode = enum { fast, slow };
+        \\const Data = union(enum) { int: i32 };
+        \\const CHeader = extern struct { x: u32 };
+        \\
+        \\export fn c_entry() void {}
+        \\fn helper() void {}
+        \\
+        \\test "basic zig test" {
+        \\    try std.testing.expect(true);
+        \\}
+    ;
+    const out = try extractOutline(std.testing.allocator, .zig, src, 0);
+    defer std.testing.allocator.free(out);
+
+    const expected =
+        \\L3: pub const Config = struct
+        \\L6: pub fn init(v: usize) Config
+        \\L11: const Flags = packed struct(u8)
+        \\L15: pub const Mode = enum { fast, slow };
+        \\L16: const Data = union(enum) { int: i32 };
+        \\L17: const CHeader = extern struct { x: u32 };
+        \\L19: export fn c_entry() void {}
+        \\L20: fn helper() void {}
+        \\L22: test "basic zig test"
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "extractOutline rust" {
+    const src =
+        \\use std::io;
+        \\
+        \\pub struct Server {
+        \\    port: u16,
+        \\}
+        \\
+        \\enum State {
+        \\    Ready,
+        \\}
+        \\
+        \\pub trait Handler {
+        \\    fn handle(&self);
+        \\}
+        \\
+        \\impl Server {
+        \\    pub async fn run(&self) -> io::Result<()> {
+        \\        Ok(())
+        \\    }
+        \\    async fn internal() {}
+        \\}
+    ;
+    const out = try extractOutline(std.testing.allocator, .rust, src, 0);
+    defer std.testing.allocator.free(out);
+
+    const expected =
+        \\L3: pub struct Server
+        \\L7: enum State
+        \\L11: pub trait Handler
+        \\L12: fn handle(&self);
+        \\L15: impl Server
+        \\L16: pub async fn run(&self) -> io::Result<()>
+        \\L19: async fn internal() {}
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "extractOutline go" {
+    const src =
+        \\package main
+        \\
+        \\type Config struct {
+        \\    Port int
+        \\}
+        \\
+        \\type Runner interface {
+        \\    Run() error
+        \\}
+        \\
+        \\func (c *Config) Start() error {
+        \\    return nil
+        \\}
+        \\
+        \\func main() {
+        \\}
+    ;
+    const out = try extractOutline(std.testing.allocator, .go, src, 0);
+    defer std.testing.allocator.free(out);
+
+    const expected =
+        \\L3: type Config struct
+        \\L7: type Runner interface
+        \\L11: func (c *Config) Start() error
+        \\L15: func main()
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "extractOutline python preserves indentation up to 4 spaces" {
+    const src =
+        \\import os
+        \\
+        \\class Worker:
+        \\    def __init__(self, name: str):
+        \\        self.name = name
+        \\
+        \\    async def run(self):
+        \\        def inner():
+        \\            pass
+        \\        return inner()
+        \\
+        \\def top_level(x):
+        \\    return x
+    ;
+    const out = try extractOutline(std.testing.allocator, .python, src, 0);
+    defer std.testing.allocator.free(out);
+
+    const expected =
+        \\L3: class Worker
+        \\L4:     def __init__(self, name: str)
+        \\L7:     async def run(self)
+        \\L8:     def inner()
+        \\L12: def top_level(x)
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "extractOutline js_ts" {
+    const src =
+        \\import { x } from './x';
+        \\
+        \\export interface Options {
+        \\    retries: number;
+        \\}
+        \\
+        \\type ID = string;
+        \\
+        \\class Client {
+        \\}
+        \\
+        \\async function fetchAll(url: string) {
+        \\    return url;
+        \\}
+        \\
+        \\function helper() {
+        \\}
+        \\
+        \\const add = (a: number, b: number) => a + b;
+        \\const inc = x => x + 1;
+        \\const plain = 42;
+    ;
+    const out = try extractOutline(std.testing.allocator, .js_ts, src, 0);
+    defer std.testing.allocator.free(out);
+
+    const expected =
+        \\L3: export interface Options
+        \\L7: type ID = string;
+        \\L9: class Client
+        \\L12: async function fetchAll(url: string)
+        \\L16: function helper()
+        \\L19: const add = (a: number, b: number) => a + b;
+        \\L20: const inc = x => x + 1;
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "extractOutline c_cpp" {
+    const src =
+        \\#include <stdio.h>
+        \\#define MAX_ITEMS 64
+        \\
+        \\typedef unsigned long u64;
+        \\
+        \\struct Point {
+        \\    int x;
+        \\};
+        \\
+        \\enum Color { RED, BLUE };
+        \\
+        \\class Engine {
+        \\};
+        \\
+        \\static int compute(int a, int b)
+        \\{
+        \\    if (a > b) {
+        \\        return a;
+        \\    }
+        \\    return b;
+        \\}
+        \\
+        \\int main(int argc, char **argv) {
+        \\    return 0;
+        \\}
+    ;
+    const out = try extractOutline(std.testing.allocator, .c_cpp, src, 0);
+    defer std.testing.allocator.free(out);
+
+    const expected =
+        \\L2: #define MAX_ITEMS 64
+        \\L4: typedef unsigned long u64;
+        \\L6: struct Point
+        \\L10: enum Color { RED, BLUE };
+        \\L12: class Engine
+        \\L15: static int compute(int a, int b)
+        \\L23: int main(int argc, char **argv)
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "extractOutline shell" {
+    const src =
+        \\#!/usr/bin/env bash
+        \\set -euo pipefail
+        \\
+        \\function deploy {
+        \\    echo "deploying"
+        \\}
+        \\
+        \\build_all() {
+        \\    echo "building"
+        \\}
+        \\
+        \\# comment() {
+    ;
+    const out = try extractOutline(std.testing.allocator, .shell, src, 0);
+    defer std.testing.allocator.free(out);
+
+    const expected =
+        \\L4: function deploy
+        \\L8: build_all()
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "extractOutline markdown" {
+    const src =
+        \\# Title
+        \\Some body text.
+        \\## Overview
+        \\### Details
+        \\#### Too deep
+    ;
+    const out = try extractOutline(std.testing.allocator, .markdown, src, 0);
+    defer std.testing.allocator.free(out);
+
+    const expected =
+        \\L1: # Title
+        \\L3: ## Overview
+        \\L4: ### Details
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "extractOutline unknown fallback" {
+    const src =
+        \\// header
+        \\fn alpha() {}
+        \\func beta() {}
+        \\def gamma():
+        \\class Delta {}
+        \\struct Epsilon {}
+        \\interface Zeta {}
+        \\let ignored = 1
+    ;
+    const out = try extractOutline(std.testing.allocator, .unknown, src, 0);
+    defer std.testing.allocator.free(out);
+
+    const expected =
+        \\L2: fn alpha() {}
+        \\L3: func beta() {}
+        \\L4: def gamma()
+        \\L5: class Delta {}
+        \\L6: struct Epsilon {}
+        \\L7: interface Zeta {}
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected, out);
+}
+
+test "extractOutline respects max_symbols cap and clamps long signatures" {
+    const long_name: [150]u8 = @splat('a');
+    const src = "pub fn " ++ &long_name ++ "() void {\n}\npub fn second() void {}\npub fn third() void {}\n";
+
+    const capped = try extractOutline(std.testing.allocator, .zig, src, 2);
+    defer std.testing.allocator.free(capped);
+
+    const nl1 = std.mem.indexOfScalar(u8, capped, '\n').?;
+    const first_line = capped[0..nl1];
+    try std.testing.expect(std.mem.startsWith(u8, first_line, "L1: pub fn "));
+    // "L1: " is 4 bytes + 120 bytes max signature = 124 bytes.
+    try std.testing.expectEqual(@as(usize, 4 + max_signature_bytes), first_line.len);
+
+    const rest = capped[nl1 + 1 ..];
+    try std.testing.expectEqualStrings("L3: pub fn second() void {}\n", rest);
+}
+
+test "outlinePath handles single file and recursive directory walk with skips and caps" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "main.zig",
+        .data = "pub fn main() void {}\nfn helper() void {}\n",
+    });
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "sub/app.py",
+        .data = "class App:\n    def run(self):\n        pass\n",
+    });
+    // Binary file with .zig extension should be skipped.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "binary.zig",
+        .data = "pub fn nope() void {}\x00\x01\x02",
+    });
+    // Unknown extension should be skipped in directory walk.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "notes.txt",
+        .data = "fn ignored() {}\n",
+    });
+    // Skipped directories: hidden and node_modules.
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = ".git/hook.sh",
+        .data = "function should_skip {\n}\n",
+    });
+    try tmp.dir.createDirPath(io, "node_modules");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "node_modules/pkg.js",
+        .data = "export function skipped() {}\n",
+    });
+
+    // Single file mode.
+    const single = try outlinePath(io, std.testing.allocator, root_path, "main.zig", 10, 10, 4096);
+    defer std.testing.allocator.free(single);
+    try std.testing.expectEqualStrings(
+        "== main.zig ==\nL1: pub fn main() void {}\nL2: fn helper() void {}\n",
+        single,
+    );
+
+    // Directory walk mode.
+    const walked = try outlinePath(io, std.testing.allocator, root_path, ".", 10, 10, 4096);
+    defer std.testing.allocator.free(walked);
+    try std.testing.expectEqualStrings(
+        "== main.zig ==\nL1: pub fn main() void {}\nL2: fn helper() void {}\n== sub/app.py ==\nL1: class App\nL2:     def run(self)\n",
+        walked,
+    );
+
+    // max_files = 1 stops after first file.
+    const one_file = try outlinePath(io, std.testing.allocator, root_path, ".", 1, 10, 4096);
+    defer std.testing.allocator.free(one_file);
+    try std.testing.expectEqualStrings(
+        "== main.zig ==\nL1: pub fn main() void {}\nL2: fn helper() void {}\n",
+        one_file,
+    );
+
+    // max_symbols_per_file = 1 caps symbols per file.
+    const one_sym = try outlinePath(io, std.testing.allocator, root_path, ".", 10, 1, 4096);
+    defer std.testing.allocator.free(one_sym);
+    try std.testing.expectEqualStrings(
+        "== main.zig ==\nL1: pub fn main() void {}\n== sub/app.py ==\nL1: class App\n",
+        one_sym,
+    );
+
+    // max_output_bytes caps total output.
+    const small_cap = try outlinePath(io, std.testing.allocator, root_path, ".", 10, 10, 45);
+    defer std.testing.allocator.free(small_cap);
+    try std.testing.expect(small_cap.len <= 45);
+    try std.testing.expect(std.mem.startsWith(u8, small_cap, "== main.zig ==\n"));
+}

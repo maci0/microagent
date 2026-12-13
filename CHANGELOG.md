@@ -14,6 +14,33 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.56.0] - 2026-12-12
+
+### Added
+
+- **Built-in `outline` tool** (`src/outline.zig`, `src/tool.zig`, `src/chat.zig`, `src/main.zig`):
+  - Zero-dependency multi-language symbol outline and repo-map tool (`Zig`, `Rust`, `Go`, `C/C++`,
+    `Python`, `JS/TS`, `Shell`, `Markdown`) emitting compact `L<line>: <signature>` summaries for
+    single files or bounded directory trees while refusing credential paths.
+  - Eligible for parallel read-only tool batching; cold-guarded for zero default-run RSS overhead.
+- **Opt-in built-in `fetch` tool** (`src/fetch.zig`, `src/config.zig`, `src/tool.zig`, `src/main.zig`):
+  - Enable via `fetch = true` in `config.toml` (off by default, 0 kB RSS overhead when disabled).
+  - Zero-libc HTTP/HTTPS GET with SSRF protection (blocks loopback, RFC1918, link-local, CGNAT,
+    multicast, IPv4-mapped IPv6, and `.local`/`.internal` hostnames across redirect hops),
+    bounded body reads, and a 16-byte SIMD HTML-to-text extractor (`0.65 GB/s`, 2.93x faster
+    after Callgrind profiling).
+- **Multimodal `--image <path>` flag** (`src/image.zig`, `src/main.zig`, `docs/microagent.1`,
+  `docs/usage.md`):
+  - Repeatable flag (up to 8 attachments) that validates magic bytes (`PNG`, `JPEG`, `WebP`,
+    `GIF`, 10 MiB cap), base64-encodes data URIs, and emits OpenAI `image_url` content parts,
+    guarded on `image_count != 0` so text-only runs pay 0 kB.
+- **14-tool microbenchmarks and concurrent `1 -> 100B` harness** (`bench/tools.zig`,
+  `bench/concurrent_all.zig`, `build.zig`):
+  - Added `outline`, `fetch`, `image`, `subagent`, and `lsp` kernels to both `bench-tools` and
+    `bench-concurrent-all` (14 barrier-synchronized threads, flat 9.05 MB `VmHWM` through 10B).
+  - Callgrind-guided SIMD optimizations cut `lsp.formatPublishDiagnostics` by 3.68x
+    (`15.46 us -> 4.17 us`) and `fetch.stripHtmlToText` by 2.93x (`63.65 us -> 22.74 us`).
+
 ## [0.55.0] - 2026-12-12
 
 ### Added
@@ -4630,7 +4657,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.55.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.56.0...HEAD
+[0.56.0]: https://github.com/maci0/microagent/compare/v0.55.0...v0.56.0
 [0.55.0]: https://github.com/maci0/microagent/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/maci0/microagent/compare/v0.53.0...v0.54.0
 [0.53.0]: https://github.com/maci0/microagent/compare/v0.52.0...v0.53.0

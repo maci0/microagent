@@ -42,16 +42,8 @@ default-run peak RSS when unconfigured (using `chat.coldBytes` and cold/early gu
   JSON-RPC framing from `src/mcp.zig` behind an opt-in `[lsp]` config to query
   `zls`, `pyright`, `rust-analyzer`, or `tsserver` for compiler/type errors right after
   edits, at 0 kB RSS when unconfigured.
-- **Multimodal image attachments (`--image <path>`).** Base64-encode local PNG, JPEG, or
-  WebP files into OpenAI `image_url` content parts for UI and visual debugging, guarded
-  on `images.len != 0` so text-only runs pay 0 kB.
-- **Opt-in built-in `fetch` tool.** Reuse the existing zero-libc HTTPS/TLS/decompression
-  client in `std.http.Client` and `src/net.zig` with SSRF/loopback guards and byte caps
-  so runs can read web documentation without an external MCP server.
-- **Symbol outline and repo-map mode.** Extract compact file and symbol signatures via
-  existing `ast-grep` / `rg` for lower exploration input-token spend.
-- **All-features-on benchmark, scale sweep (10 to 10B), and hotpath fixing.** Benchmark
+- **All-features-on benchmark, scale sweep (1 to 100B), and hotpath fixing.** Benchmark
   with every opt-in feature enabled simultaneously (sandbox, skills, MCP, OTEL, hooks,
-  LSP, `--output-schema`, `--output-file`, parallel read-only tools, session log,
-  compaction) across 10x scale sweeps and optimize any hotpaths exposed with Callgrind
-  flamegraphs.
+  fetch, outline, `--image`, subagent, LSP, `--output-schema`, `--output-file`, parallel
+  read-only tools, session log, compaction) across 10x scale sweeps and optimize any
+  hotpaths exposed with Callgrind flamegraphs.

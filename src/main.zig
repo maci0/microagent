@@ -19,7 +19,7 @@
 //!                           symlink resolution, the atomic whole-file writer, reaping helpers
 //! sandbox   <- net, chat    which directories a run may write under, and the kernel rules
 //! session   <- net, chat    the per-run JSONL log: naming, pruning, appending
-//! tool      <- net, chat, sandbox   every tool and the process runner they share
+//! tool      <- fetch, outline, net, chat, sandbox   every tool and the process runner they share
 //! skill     <- net, chat    named instruction documents and the tool that loads one
 //! mcp       <- tool, net, chat      the MCP servers, over a child's pipes or over HTTP
 //! config    <- mcp, chat    the one config file: the prompt addendum, skills, MCP servers, the tool set
@@ -32,6 +32,11 @@
 //! update    <- clispec, net, chat    verified self-update
 //! setup     <- config, mcp, net, chat   interactive configuration; it writes through `net`
 //! hooks     <- chat         lifecycle hooks configured under [hooks] in config.toml
+//! fetch                     opt-in SSRF-guarded HTTP/HTTPS fetch and HTML-to-text extractor
+//! outline                   zero-dependency multi-language symbol outline and repo-map
+//! image     <- chat         multimodal --image base64 data-URI attachment encoder
+//! subagent                  scoped self-exec child agent with nesting depth cap
+//! lsp                       opt-in lightweight stdio JSON-RPC LSP diagnostics client
 //! main      <- all of the above
 //! ```
 //!
@@ -76,8 +81,13 @@ const chat_mod = @import("chat.zig");
 const clispec = @import("clispec.zig");
 const config_mod = @import("config.zig");
 const conversation_mod = @import("conversation.zig");
+const fetch_mod = @import("fetch.zig");
 const hooks_mod = @import("hooks.zig");
+const image_mod = @import("image.zig");
+const lsp_mod = @import("lsp.zig");
 const mcp_mod = @import("mcp.zig");
+const outline_mod = @import("outline.zig");
+const subagent_mod = @import("subagent.zig");
 const net = @import("net.zig");
 const otel_mod = @import("otel.zig");
 const session_mod = @import("session.zig");
@@ -226,9 +236,19 @@ const tools_json =
     \\{"type":"function","function":{"name":"search","description":"Search file contents with ripgrep; returns file:line:text matches. Skips credentials files.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression"},"path":{"type":"string","description":"Directory or file, default ."},"glob":{"type":"string","description":"Glob filter, e.g. *.zig"}},"required":["pattern"]}}},
     \\{"type":"function","function":{"name":"ast","description":"Structural search or rewrite with ast-grep, matching syntax, not text. `lang` is one ast-grep supports, and Zig is not among them, so use `search` on a Zig tree. Skips credentials files. Set rewrite to apply it to every match; a rewrite whose result the pattern still matches is refused.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"ast-grep pattern with metavariables, e.g. $A == $A"},"lang":{"type":"string","description":"Language, e.g. python, javascript, go, rust"},"path":{"type":"string","description":"Directory or file, default ."},"rewrite":{"type":"string","description":"Replacement pattern; when set the matches are rewritten in place"}},"required":["pattern","lang"]}}},
     \\{"type":"function","function":{"name":"git","description":"Read repository state: status, diff, log, show, blame. Refuses a credentials file as path or rev. Use it instead of git through bash.","parameters":{"type":"object","properties":{"cmd":{"type":"string","enum":["status","diff","log","show","blame"],"description":"What to read"},"path":{"type":"string","description":"File or directory to scope to"},"rev":{"type":"string","description":"Revision for diff/log/show/blame, e.g. HEAD~3"},"limit":{"type":"integer","description":"Max output lines, default 400; every cmd including blame is cut at it"}},"required":["cmd"]}}},
-    \\{"type":"function","function":{"name":"todo","description":"Keep the steps of a long task. Send the whole list each time: it replaces the last one and is returned.","parameters":{"type":"object","properties":{"items":{"type":"array","description":"The whole list, not a delta","items":{"type":"object","properties":{"text":{"type":"string","description":"What the step is to do"},"status":{"type":"string","enum":["pending","doing","done"],"description":"Where the step stands"}},"required":["text","status"]}}},"required":["items"]}}}
+    \\{"type":"function","function":{"name":"todo","description":"Keep the steps of a long task. Send the whole list each time: it replaces the last one and is returned.","parameters":{"type":"object","properties":{"items":{"type":"array","description":"The whole list, not a delta","items":{"type":"object","properties":{"text":{"type":"string","description":"What the step is to do"},"status":{"type":"string","enum":["pending","doing","done"],"description":"Where the step stands"}},"required":["text","status"]}}},"required":["items"]}}},
+    \\{"type":"function","function":{"name":"outline","description":"Extract compact symbol signatures for a file or directory repo-map (Zig, Rust, Go, C/C++, Python, JS/TS, Shell, Markdown). Skips credentials files.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File or directory, e.g. . or src/main.zig"},"max_files":{"type":"integer","description":"Max files to scan in directory mode, default 40"},"max_symbols":{"type":"integer","description":"Max symbols per file, default 60"}},"required":["path"]}}}
     \\]
 ;
+
+const fetch_tool_json_raw =
+    \\{"type":"function","function":{"name":"fetch","description":"Fetch a public HTTP/HTTPS URL and return plain text (HTML stripped, private/loopback hosts blocked).","parameters":{"type":"object","properties":{"url":{"type":"string","description":"HTTP or HTTPS URL"},"max_bytes":{"type":"integer","description":"Max response bytes, default 32768"}},"required":["url"]}}}
+;
+var runtime_fetch_enabled: bool = false;
+
+fn fetchToolJson() []const u8 {
+    return chat_mod.coldBytes(fetch_tool_json_raw);
+}
 
 /// What the command line asked the binary to do before it does any work.
 const Action = enum { run, help, version };
@@ -286,6 +306,9 @@ const Options = struct {
     output_file: ?[]const u8 = null,
     resume_session: ?[]const u8 = null,
     fork_session: ?[]const u8 = null,
+    image_paths: [image_mod.max_images][]const u8 = undefined,
+    image_count: usize = 0,
+    fetch_enabled: bool = false,
     repl: bool = false,
     model: []const u8 = default_model,
     /// Every model an ACP session may switch to, `model` among them; empty
@@ -730,6 +753,8 @@ fn runMain(init: std.process.Init) !u8 {
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
     opts.hooks = loaded.hooks;
+    opts.fetch_enabled = loaded.fetch;
+    runtime_fetch_enabled = loaded.fetch;
     net.setSyncWrites(loaded.fsync);
     if (opts.sandbox.enabled) {
         try ensureSessionDir(io, arena, init.environ_map, opts.session_dir);
@@ -807,7 +832,16 @@ fn runMain(init: std.process.Init) !u8 {
                 return 1;
             }) orelse return 0;
         }
-        if (msgs.items.len == 0) {
+        if (opts.image_count != 0) {
+            appendPromptWithImages(io, arena, gpa, &msgs, system_text, opts.prompt, opts.image_paths[0..opts.image_count]) catch |err| {
+                const msg = try arena.print("microagent: could not attach --image: {s}\n", .{@errorName(err)});
+                net.writeErr(io, msg);
+                if (clispec.jsonMode()) clispec.writeError(io, "usage", msg, "");
+                return 2;
+            };
+            opts.image_count = 0;
+            if (session == null) session = sessionFromOpts(io, arena, init.environ_map, &opts);
+        } else if (msgs.items.len == 0) {
             try conversation_mod.openConversation(gpa, &msgs, system_text, opts.prompt);
             if (session == null) session = sessionFromOpts(io, arena, init.environ_map, &opts);
         } else {
@@ -858,6 +892,27 @@ fn runMain(init: std.process.Init) !u8 {
         if (!opts.repl) return 0;
         opts.prompt = "";
     }
+}
+
+noinline fn appendPromptWithImages(
+    io: Io,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    msgs: *std.ArrayList(u8),
+    system_text: []const u8,
+    prompt: []const u8,
+    paths: []const []const u8,
+) !void {
+    @branchHint(.cold);
+    var loaded: [image_mod.max_images]image_mod.ImageAttachment = undefined;
+    for (paths, 0..) |p, idx| {
+        loaded[idx] = try image_mod.loadImage(io, arena, p);
+    }
+    if (msgs.items.len == 0) {
+        try conversation_mod.appendMessage(gpa, msgs, "system", system_text);
+    }
+    if (msgs.items.len != 0) try msgs.append(gpa, ',');
+    try image_mod.appendUserMessageJson(gpa, msgs, prompt, loaded[0..paths.len]);
 }
 
 noinline fn restoreSession(
@@ -1579,6 +1634,8 @@ const help_text = coldBytes(
     \\                         appending to the same session log
     \\      --fork <id>        load a saved session's conversation history into
     \\                         a new session log (cannot be combined with --resume)
+    \\      --image <path>     attach a local PNG, JPEG, WebP or GIF image to
+    \\                         the prompt (repeatable, up to 8 images)
     \\  -o, --output <format> auto, text, or json (default auto). Before the
     \\                         subcommand. auto is text, because the pipe
     \\                         contract is the model's text. json asks --version,
@@ -2338,7 +2395,7 @@ fn envProblemMessage(buf: []u8, problem: EnvProblem) []const u8 {
         // values the provider refuses, and the base url is checked where the
         // run uses it rather than where it is read. The name is the one line
         // that is true of any of them.
-        .prompt, .prompt_file, .output_schema, .output_file, .resume_session, .fork_session, .model, .base_url, .api_key, .ca_bundle, .config => {},
+        .prompt, .prompt_file, .output_schema, .output_file, .resume_session, .fork_session, .image, .model, .base_url, .api_key, .ca_bundle, .config => {},
     }
     return problem.name;
 }
@@ -2440,6 +2497,7 @@ const ValuedOption = enum {
     output_file,
     resume_session,
     fork_session,
+    image,
     model,
     base_url,
     api_key,
@@ -2476,6 +2534,7 @@ const valued_flags = [_]ValuedFlag{
     .{ .short = null, .long = "--output-file", .noun = "a path", .option = .output_file },
     .{ .short = null, .long = "--resume", .noun = "a session id or last", .option = .resume_session },
     .{ .short = null, .long = "--fork", .noun = "a session id", .option = .fork_session },
+    .{ .short = null, .long = "--image", .noun = "an image path", .option = .image },
     .{ .short = "-m", .long = "--model", .noun = "a model id", .option = .model },
     .{ .short = "-b", .long = "--base-url", .noun = "a url", .option = .base_url },
     .{ .short = "-k", .long = "--api-key", .noun = "a key", .option = .api_key },
@@ -2541,6 +2600,12 @@ fn setValued(
             if (trimmed.len == 0) return "--fork needs a session id";
             if (opts.resume_session != null) return "--resume and --fork cannot be used together";
             opts.fork_session = trimmed;
+        },
+        .image => {
+            if (trimmed.len == 0) return "--image needs an image path";
+            if (opts.image_count >= image_mod.max_images) return "too many --image attachments (max 8)";
+            opts.image_paths[opts.image_count] = trimmed;
+            opts.image_count += 1;
         },
         .model => opts.model = trimmed,
         .base_url => opts.base_url = trimmed,
@@ -2717,6 +2782,7 @@ const known_words = [_][]const u8{
     "--output-file",
     "--resume",
     "--fork",
+    "--image",
     "--model",
     "--base-url",
     "--api-key",
@@ -3065,6 +3131,7 @@ const LoadedConfig = struct {
     model_limits_problem: ?[]const u8,
     discover_models: bool,
     fsync: bool = false,
+    fetch: bool = false,
     base_url: []const u8,
     api_key: []const u8,
     reasoning_effort: []const u8,
@@ -3115,6 +3182,7 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .model_limits_problem = parsed.model_limits_problem,
         .discover_models = parsed.discover_models,
         .fsync = parsed.fsync,
+        .fetch = parsed.fetch,
         .base_url = parsed.base_url,
         .api_key = parsed.api_key,
         .reasoning_effort = parsed.reasoning_effort,
@@ -5306,11 +5374,12 @@ fn builtinToolsJson(arena: std.mem.Allocator, disabled: std.EnumSet(chat_mod.Too
 /// `skill` tool, or one a connected MCP server lists. A run that offers none
 /// sends no `tools` member and no coding-agent prompt (`systemText`).
 fn offersTools(opts: Options) bool {
-    return opts.disabled_tools.count() != chat_mod.tools().len or opts.skills.items.len != 0 or opts.mcp.toolCount() != 0;
+    return opts.disabled_tools.count() != chat_mod.tools().len or opts.skills.items.len != 0 or opts.mcp.toolCount() != 0 or opts.fetch_enabled;
 }
 
 fn extraToolsJson(arena: std.mem.Allocator, opts: Options) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
+    if (opts.fetch_enabled) try parts.append(arena, fetchToolJson());
     if (opts.skills.items.len != 0) try parts.append(arena, skill_mod.tool_json);
     const remote = try opts.mcp.toolsJson(arena);
     if (remote.len != 0) try parts.append(arena, remote);
@@ -5357,8 +5426,8 @@ fn writeBodyPrefix(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options) !
 fn writeBodyPrefixWithTtl(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options, ttl: ?config_mod.CacheTtl) !void {
     try w.writeAll("{\"model\":");
     try chat_mod.writeJsonString(w, opts.model);
-    // Common fast path: default built-in tools, no MCP/skills, no cache breakpoint on tools.
-    if (opts.disabled_tools.count() == 0 and opts.mcp.items.len == 0 and opts.skills.items.len == 0 and ttl == null) {
+    // Common fast path: default built-in tools, no MCP/skills/fetch, no cache breakpoint on tools.
+    if (opts.disabled_tools.count() == 0 and opts.mcp.items.len == 0 and opts.skills.items.len == 0 and !opts.fetch_enabled and ttl == null) {
         try w.writeAll(",\"tools\":");
         try w.writeAll(tools_json);
         try w.writeAll(if (opts.impersonate == .opencode)
@@ -6953,6 +7022,10 @@ fn dispatchCall(
     }
     if (std.mem.eql(u8, call.name, skill_mod.tool_name))
         return skill_mod.call(io, arena, call.args.items, skills);
+    if (std.mem.eql(u8, call.name, "fetch")) {
+        if (!runtime_fetch_enabled) return "error: fetch is disabled; set fetch = true in config.toml";
+        return tool_mod.runFetchTool(io, arena, call.args.items, tool_env);
+    }
     return tool_mod.runTool(io, arena, call, ceiling_ms, tool_env, deny_commands, writable_roots);
 }
 
@@ -7184,6 +7257,8 @@ fn isParallelReadOnly(name: []const u8, edit: bool) bool {
         std.mem.eql(u8, name, "search") or
         std.mem.eql(u8, name, "git") or
         std.mem.eql(u8, name, "ast") or
+        std.mem.eql(u8, name, "outline") or
+        std.mem.eql(u8, name, "fetch") or
         std.mem.eql(u8, name, skill_mod.tool_name);
 }
 
@@ -7498,7 +7573,12 @@ test {
     _ = chat_mod;
     _ = clispec;
     _ = config_mod;
+    _ = fetch_mod;
     _ = hooks_mod;
+    _ = image_mod;
+    _ = lsp_mod;
+    _ = outline_mod;
+    _ = subagent_mod;
     _ = mcp_mod;
     _ = net;
     _ = otel_mod;
@@ -8769,6 +8849,7 @@ test "conversation and tool schema serialize as one valid request body" {
         .{ "ast", "error: missing pattern" },
         .{ "git", "error: missing cmd" },
         .{ "bash", "error: missing command" },
+        .{ "outline", "error: missing path" },
     });
 
     const tools = root.get("tools").?.array;
@@ -12222,7 +12303,7 @@ test "the import graph is a DAG with no edge from a module to one above it" {
         .{ .name = "net", .imports = &.{"chat"} },
         .{ .name = "sandbox", .imports = &.{ "net", "chat" } },
         .{ .name = "session", .imports = &.{ "net", "chat" } },
-        .{ .name = "tool", .imports = &.{ "net", "chat", "sandbox" } },
+        .{ .name = "tool", .imports = &.{ "fetch", "image", "lsp", "outline", "subagent", "net", "chat", "sandbox" } },
         .{ .name = "skill", .imports = &.{ "net", "chat" } },
         .{ .name = "mcp", .imports = &.{ "tool", "net", "chat" } },
         .{ .name = "config", .imports = &.{ "mcp", "chat" } },
@@ -12234,7 +12315,12 @@ test "the import graph is a DAG with no edge from a module to one above it" {
         .{ .name = "update", .imports = &.{ "clispec", "net", "chat" } },
         .{ .name = "setup", .imports = &.{ "config", "mcp", "net", "chat" } },
         .{ .name = "hooks", .imports = &.{"chat"} },
-        .{ .name = "main", .imports = &.{ "acp", "chat", "clispec", "config", "conversation", "hooks", "mcp", "net", "otel", "session", "setup", "sandbox", "skill", "stream", "tool", "update" } },
+        .{ .name = "fetch", .imports = &.{} },
+        .{ .name = "outline", .imports = &.{} },
+        .{ .name = "image", .imports = &.{"chat"} },
+        .{ .name = "subagent", .imports = &.{} },
+        .{ .name = "lsp", .imports = &.{} },
+        .{ .name = "main", .imports = &.{ "acp", "chat", "clispec", "config", "conversation", "fetch", "hooks", "image", "lsp", "mcp", "net", "otel", "outline", "session", "setup", "sandbox", "skill", "stream", "subagent", "tool", "update" } },
     };
     var src_dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
     defer src_dir.close(io);
@@ -12291,15 +12377,20 @@ test "the import graph is a DAG with no edge from a module to one above it" {
                     .{ .stem = "clispec", .ref = "clispec" },
                     .{ .stem = "config", .ref = "config_mod" },
                     .{ .stem = "conversation", .ref = "conversation_mod" },
+                    .{ .stem = "fetch", .ref = "fetch_mod" },
                     .{ .stem = "hooks", .ref = "hooks_mod" },
+                    .{ .stem = "image", .ref = "image_mod" },
+                    .{ .stem = "lsp", .ref = "lsp_mod" },
                     .{ .stem = "mcp", .ref = "mcp_mod" },
                     .{ .stem = "net", .ref = "net" },
                     .{ .stem = "otel", .ref = "otel_mod" },
+                    .{ .stem = "outline", .ref = "outline_mod" },
                     .{ .stem = "sandbox", .ref = "sandbox_mod" },
                     .{ .stem = "session", .ref = "session_mod" },
                     .{ .stem = "setup", .ref = "setup_mod" },
                     .{ .stem = "skill", .ref = "skill_mod" },
                     .{ .stem = "stream", .ref = "stream_mod" },
+                    .{ .stem = "subagent", .ref = "subagent_mod" },
                     .{ .stem = "tool", .ref = "tool_mod" },
                     .{ .stem = "update", .ref = "update_mod" },
                 };
@@ -12591,7 +12682,7 @@ test "the built-in schema is the constant unless the config turned a tool off" {
     const body = try std.mem.concat(arena, u8, &.{ prefix, "[]}" });
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
     const tools = parsed.object.get("tools").?.array;
-    const expected = [_][]const u8{ "read", "write", "edit", "multi_edit", "search", "git" };
+    const expected = [_][]const u8{ "read", "write", "edit", "multi_edit", "search", "git", "outline" };
     try std.testing.expectEqual(expected.len, tools.items.len);
     for (expected, tools.items) |name, entry| {
         try std.testing.expectEqualStrings(name, entry.object.get("function").?.object.get("name").?.string);
@@ -12617,7 +12708,7 @@ test "the built-in schema is the constant unless the config turned a tool off" {
     };
     const extras_body = try buildBody(arena, with_extras, "[");
     const extras = (try std.json.parseFromSliceLeaky(std.json.Value, arena, extras_body, .{})).object.get("tools").?.array;
-    const extra_names = [_][]const u8{ "read", "write", "edit", "multi_edit", "search", "git", "skill", "mcp__srv__echo" };
+    const extra_names = [_][]const u8{ "read", "write", "edit", "multi_edit", "search", "git", "outline", "skill", "mcp__srv__echo" };
     try std.testing.expectEqual(extra_names.len, extras.items.len);
     for (extra_names, extras.items) |name, entry| {
         try std.testing.expectEqualStrings(name, entry.object.get("function").?.object.get("name").?.string);
@@ -12684,7 +12775,7 @@ test "a config the tool tables make unusable stops the run with the fix named" {
     const typo = toolConfigError(arena, load(arena, "[tools.serach]\nenabled = false\n")).?;
     try std.testing.expect(std.mem.indexOf(u8, typo, "/home/u/.microagent/config.toml") != null);
     try std.testing.expect(std.mem.indexOf(u8, typo, "[tools.serach] is not a tool") != null);
-    try std.testing.expect(std.mem.indexOf(u8, typo, "bash, read, write, edit, multi_edit, search, ast, git, todo, web_search, context7, grep_app") != null);
+    try std.testing.expect(std.mem.indexOf(u8, typo, "bash, read, write, edit, multi_edit, search, ast, git, todo, outline, web_search, context7, grep_app") != null);
 
     const bad = toolConfigError(arena, load(arena, "[tools.grep_app]\nenabled = true\ntimeout = 0\n")).?;
     try std.testing.expect(std.mem.indexOf(u8, bad, "timeout in [tools.grep_app]") != null);
@@ -14302,6 +14393,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     if (opts.prompt.len != 0 or opts.prompt_file != null or opts.repl) return usageError(io, "acp takes no prompt; it reads one from its client", .{});
     if (opts.output_schema != null or opts.output_file != null) return usageError(io, "acp does not accept --output-schema or --output-file", .{});
     if (opts.resume_session != null or opts.fork_session != null) return usageError(io, "acp does not accept --resume or --fork", .{});
+    if (opts.image_count != 0) return usageError(io, "acp does not accept --image", .{});
     if (env_problem) |problem| reportEnvProblem(io, arena, problem, opts.from_flag, &err_buf);
     // The long-lived mode: a client that kills this process with SIGINT or
     // SIGTERM must take every tool subprocess and MCP server group with it.

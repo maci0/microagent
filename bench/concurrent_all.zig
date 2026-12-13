@@ -1,23 +1,29 @@
 //! All-tools concurrent scaling benchmark (`1` -> `100B` bytes per tool, 12 x 10x steps).
 //!
-//! Spawns all 9 built-in tools simultaneously on 9 concurrent OS threads
-//! (`read`, `write`, `edit`, `multi_edit`, `todo`, `search`, `ast`, `git`, `bash`),
-//! synchronized at a per-scale start barrier so all 9 tools are active at once.
-//! At the `100B` step, all 9 threads process `9 x 100B = 900,000,000,000` (900B)
+//! Spawns all 14 built-in tools simultaneously on 14 concurrent OS threads
+//! (`read`, `write`, `edit`, `multi_edit`, `todo`, `search`, `ast`, `git`, `bash`,
+//! `outline`, `fetch`, `image`, `subagent`, `lsp`),
+//! synchronized at a per-scale start barrier so all 14 tools are active at once.
+//! At the `100B` step, all 14 threads process `14 x 100B = 1,400,000,000,000` (1.4T)
 //! aggregate bytes concurrently.
 //!
 //! Build & run:
-//!   zig build-exe -OReleaseFast -target x86_64-native -mcpu baseline \
-//!     --dep tool -Mroot=bench/concurrent_all.zig \
-//!     -OReleaseFast -target x86_64-native -mcpu baseline -Mtool=src/tool.zig \
-//!     -femit-bin=/tmp/bench-concurrent-all
-//!   /tmp/bench-concurrent-all
+//!   zig build bench-concurrent-all -Doptimize=ReleaseFast -- --max 100000000
 
 const std = @import("std");
 const tool = @import("tool");
+const outline = tool.outline;
+const fetch = tool.fetch;
+const image = tool.image;
+const subagent = tool.subagent;
+const lsp = tool.lsp;
 
-const num_tools = 9;
+const num_tools = 14;
 const chunk_cap: usize = 1024 * 1024;
+const outline_chunk_cap: usize = 16 * 1024;
+const html_chunk_cap: usize = 64 * 1024;
+const png_chunk_cap: usize = 64 * 1024;
+const subagent_chunk_cap: usize = 32 * 1024;
 
 const ToolKind = enum(usize) {
     read = 0,
@@ -29,6 +35,11 @@ const ToolKind = enum(usize) {
     ast = 6,
     git = 7,
     bash = 8,
+    outline = 9,
+    fetch = 10,
+    image = 11,
+    subagent = 12,
+    lsp = 13,
 };
 
 const all_tools = [num_tools]ToolKind{
@@ -41,6 +52,11 @@ const all_tools = [num_tools]ToolKind{
     .ast,
     .git,
     .bash,
+    .outline,
+    .fetch,
+    .image,
+    .subagent,
+    .lsp,
 };
 
 const scales = [_]u64{
@@ -123,18 +139,18 @@ fn formatScale(buf: []u8, scale: u64) []const u8 {
 
 fn formatAggScale(buf: []u8, agg: u64) []const u8 {
     return switch (agg) {
-        9 => "9",
-        90 => "90",
-        900 => "900",
-        9_000 => "9K",
-        90_000 => "90K",
-        900_000 => "900K",
-        9_000_000 => "9M",
-        90_000_000 => "90M",
-        900_000_000 => "900M",
-        9_000_000_000 => "9B",
-        90_000_000_000 => "90B",
-        900_000_000_000 => "900B",
+        14 => "14",
+        140 => "140",
+        1_400 => "1.4K",
+        14_000 => "14K",
+        140_000 => "140K",
+        1_400_000 => "1.4M",
+        14_000_000 => "14M",
+        140_000_000 => "140M",
+        1_400_000_000 => "1.4B",
+        14_000_000_000 => "14B",
+        140_000_000_000 => "140B",
+        1_400_000_000_000 => "1.4T",
         else => std.fmt.bufPrint(buf, "{d}", .{agg}) catch "?",
     };
 }
@@ -146,6 +162,11 @@ const SharedState = struct {
     blame_buf: []const u8,
     cmd_buf: []const u8,
     todo_big: []const u8,
+    outline_buf: []const u8,
+    html_buf: []const u8,
+    png_buf: []const u8,
+    lsp_big: []const u8,
+    lsp_small: []const u8,
 
     // Barrier & step coordination
     ready_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -320,6 +341,63 @@ fn workerMain(args: WorkerArgs) void {
                     rem -= cmd_n;
                 }
             },
+            .outline => {
+                var rem: u64 = scale;
+                while (rem > 0) {
+                    const n: usize = @intCast(@min(rem, outline_chunk_cap));
+                    const out = outline.extractOutline(arena_state.allocator(), .zig, shared.outline_buf[0..n], 60) catch "";
+                    sink +%= out.len;
+                    _ = arena_state.reset(.retain_capacity);
+                    rem -= n;
+                }
+            },
+            .fetch => {
+                var rem: u64 = scale;
+                while (rem > 0) {
+                    const n: usize = @intCast(@min(rem, html_chunk_cap));
+                    if (fetch.isBlockedHost("docs.example.com")) sink +%= 1;
+                    const text = fetch.stripHtmlToText(arena_state.allocator(), shared.html_buf[0..n]) catch "";
+                    sink +%= text.len;
+                    _ = arena_state.reset(.retain_capacity);
+                    rem -= n;
+                }
+            },
+            .image => {
+                var rem: u64 = scale;
+                while (rem > 0) {
+                    const n: usize = @intCast(@min(rem, png_chunk_cap));
+                    const slice = shared.png_buf[0..n];
+                    const mime = image.sniffMime(slice) orelse "image/png";
+                    const uri = image.encodeDataUri(arena_state.allocator(), mime, slice) catch "";
+                    sink +%= uri.len;
+                    _ = arena_state.reset(.retain_capacity);
+                    rem -= n;
+                }
+            },
+            .subagent => {
+                var rem: u64 = scale;
+                while (rem > 0) {
+                    const n: usize = @intCast(@min(rem, subagent_chunk_cap));
+                    const depth = subagent.parseDepth("1") catch 0;
+                    const formatted = subagent.formatSubagentResult(arena_state.allocator(), 0, shared.line_buf[0..n], "", 32768) catch "";
+                    sink +%= formatted.len +% depth;
+                    _ = arena_state.reset(.retain_capacity);
+                    rem -= n;
+                }
+            },
+            .lsp => {
+                var rem: u64 = scale;
+                while (rem > 0) {
+                    const frame = if (rem < shared.lsp_big.len) shared.lsp_small else shared.lsp_big;
+                    if (lsp.parseFrameHeader(frame)) |hdr| {
+                        const body = frame[hdr.body_start..@min(frame.len, hdr.body_start + hdr.content_length)];
+                        const diag = lsp.formatPublishDiagnostics(arena_state.allocator(), body, 64) catch "";
+                        sink +%= diag.len;
+                    }
+                    _ = arena_state.reset(.retain_capacity);
+                    rem -|= frame.len;
+                }
+            },
         }
 
         std.mem.doNotOptimizeAway(sink);
@@ -332,6 +410,29 @@ fn workerMain(args: WorkerArgs) void {
             futexWake(&shared.done_count.raw, 1);
         }
     }
+}
+
+fn buildLspFrame(gpa: std.mem.Allocator, num_diags: usize) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    try body.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///workspace/src/main.zig\",\"diagnostics\":[");
+    for (0..num_diags) |k| {
+        if (k != 0) try body.append(gpa, ',');
+        var item_buf: [256]u8 = undefined;
+        const sev: usize = (k % 4) + 1;
+        const item = try std.fmt.bufPrint(
+            &item_buf,
+            "{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"severity\":{d},\"message\":\"unused local constant value_{d}\"}}",
+            .{ k * 3 + 10, 4, k * 3 + 10, 12, sev, k },
+        );
+        try body.appendSlice(gpa, item);
+    }
+    try body.appendSlice(gpa, "]}}");
+
+    var frame: std.ArrayList(u8) = .empty;
+    errdefer frame.deinit(gpa);
+    try lsp.writeFrame(gpa, &frame, body.items);
+    return frame.toOwnedSlice(gpa);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -401,12 +502,65 @@ pub fn main(init: std.process.Init) !void {
     }
     try todo_json_list.appendSlice(gpa, "]}");
 
+    const outline_buf = try gpa.alloc(u8, outline_chunk_cap);
+    defer gpa.free(outline_buf);
+    {
+        const block =
+            \\/// Computes a rolling checksum for the current block.
+            \\pub fn computeBlock(data: []const u8, seed: u64) u64 {
+            \\    var acc: u64 = seed;
+            \\    for (data, 0..) |b, i| {
+            \\        acc = (acc *% 31) +% b +% i;
+            \\    }
+            \\    return acc;
+            \\}
+            \\
+            \\
+        ;
+        var pos: usize = 0;
+        while (pos + block.len <= outline_buf.len) : (pos += block.len) {
+            @memcpy(outline_buf[pos .. pos + block.len], block);
+        }
+        @memset(outline_buf[pos..], ' ');
+    }
+
+    const html_buf = try gpa.alloc(u8, html_chunk_cap);
+    defer gpa.free(html_buf);
+    {
+        const block = "<article><h2>Section</h2><p>Hello &amp; welcome to <b>microagent</b> &mdash; zero-libc tool.</p><script>var x=1;</script><style>.a{color:red}</style></article>\n";
+        var pos: usize = 0;
+        while (pos + block.len <= html_buf.len) : (pos += block.len) {
+            @memcpy(html_buf[pos .. pos + block.len], block);
+        }
+        @memset(html_buf[pos..], ' ');
+    }
+
+    const png_buf = try gpa.alloc(u8, png_chunk_cap);
+    defer gpa.free(png_buf);
+    {
+        const sig = "\x89PNG\r\n\x1a\n";
+        @memcpy(png_buf[0..sig.len], sig);
+        for (png_buf[sig.len..], 0..) |*b, i| {
+            b.* = @truncate((i *% 131) +% 17);
+        }
+    }
+
+    const lsp_big = try buildLspFrame(gpa, 25);
+    defer gpa.free(lsp_big);
+    const lsp_small = try buildLspFrame(gpa, 1);
+    defer gpa.free(lsp_small);
+
     var shared = SharedState{
         .io = io,
         .line_buf = line_buf,
         .blame_buf = blame_buf,
         .cmd_buf = cmd_buf,
         .todo_big = todo_json_list.items,
+        .outline_buf = outline_buf,
+        .html_buf = html_buf,
+        .png_buf = png_buf,
+        .lsp_big = lsp_big,
+        .lsp_small = lsp_small,
     };
 
     var threads: [num_tools]std.Thread = undefined;
@@ -417,7 +571,7 @@ pub fn main(init: std.process.Init) !void {
         }});
     }
 
-    try w.print("\nAll-9-tools concurrent sweep: 1 -> 100B per tool (9 -> 900B aggregate) on 9 threads (Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
+    try w.print("\nAll-14-tools concurrent sweep: 1 -> 100B per tool (14 -> 1.4T aggregate) on 14 threads (Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
     try w.print("{s:>6} | {s:>6} | {s:>12} | {s:>11} | {s:>19} | {s:>19} | {s:>9}\n", .{
         "scale", "agg", "wall ms", "agg GB/s", "fastest (ms)", "slowest (ms)", "VmHWM kB",
     });

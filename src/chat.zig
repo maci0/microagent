@@ -166,6 +166,7 @@ pub const Tool = enum {
     ast,
     git,
     todo,
+    outline,
 
     /// The name as the wire spells it, which is the one the schema advertises
     /// and the one the provider's stream carries.
@@ -193,7 +194,7 @@ pub const Tool = enum {
 /// Every tool, in the order the schema advertises them. One list, so the tools
 /// a run offers and the ones a caller iterates cannot be two lists.
 pub inline fn tools() []const Tool {
-    return &.{ .bash, .read, .write, .edit, .multi_edit, .search, .ast, .git, .todo };
+    return &.{ .bash, .read, .write, .edit, .multi_edit, .search, .ast, .git, .todo, .outline };
 }
 
 /// Token counters as gauntlet wants to read them: cumulative for the run, so
@@ -291,7 +292,7 @@ test "only the tools that change a file say they write" {
     // expected answers are spelled out in the order `tools()` advertises them
     // rather than recomputed from the rule under test, so a variant added to
     // the enum and to the schema but left out of `writes` fails here.
-    const by_schema_order = [_]bool{ false, false, true, true, true, false, false, false, false };
+    const by_schema_order = [_]bool{ false, false, true, true, true, false, false, false, false, false };
     try std.testing.expectEqual(by_schema_order.len, tools().len);
     for (tools(), by_schema_order) |tool, writes| {
         try std.testing.expectEqual(writes, tool.writes());

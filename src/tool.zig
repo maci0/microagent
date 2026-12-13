@@ -10,8 +10,15 @@ const builtin = @import("builtin");
 const Io = std.Io;
 
 const chat = @import("chat.zig");
+pub const fetch = @import("fetch.zig");
+const fetch_mod = fetch;
+pub const image = @import("image.zig");
+pub const lsp = @import("lsp.zig");
 const net = @import("net.zig");
+pub const outline = @import("outline.zig");
+const outline_mod = outline;
 const sandbox = @import("sandbox.zig");
+pub const subagent = @import("subagent.zig");
 
 /// The multiple of `max_tool_output` each of a child's two streams is captured
 /// at, so a cut falls on the combined result rather than on one stream of it.
@@ -1440,6 +1447,7 @@ pub fn runTool(
         .ast => toolAst(io, arena, args, ceiling_ms, environ_map, writable_roots),
         .git => toolGit(io, arena, args, ceiling_ms, environ_map),
         .todo => toolTodo(arena, args),
+        .outline => toolOutline(io, arena, args, environ_map),
     };
 }
 
@@ -4249,6 +4257,64 @@ fn toolTodo(arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
     }
     try out.print(arena, "{d} of {d} done", .{ done, list.len });
     return out.items;
+}
+
+/// Extracts compact symbol signatures for a file or directory repo-map.
+/// Refuses credential paths and caps output size.
+noinline fn toolOutline(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, env: ?*const std.process.Environ.Map) ![]const u8 {
+    @branchHint(.cold);
+    const path = chat.str(args.get("path")) orelse return "error: missing path";
+    if (path.len == 0) return "error: missing path";
+    if (isCredentialPath(path)) return "error: refusing to read credentials file";
+    const max_files: usize = blk: {
+        const v = countArg(args.get("max_files")) orelse 40;
+        break :blk @intCast(@max(1, @min(v, 200)));
+    };
+    const max_symbols: usize = blk: {
+        const v = countArg(args.get("max_symbols")) orelse 60;
+        break :blk @intCast(@max(1, @min(v, 200)));
+    };
+    _ = env;
+    const out = outline_mod.outlinePath(io, arena, ".", path, max_files, max_symbols, chat.max_tool_output) catch |err| {
+        return arena.print("error: outline failed ({s})", .{@errorName(err)});
+    };
+    if (out.len == 0) return "(no symbols found)";
+    return out;
+}
+
+/// Dispatches the opt-in `fetch` tool (HTTP/HTTPS GET with SSRF guard and HTML-to-text).
+pub noinline fn runFetchTool(
+    io: Io,
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) ![]const u8 {
+    @branchHint(.cold);
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch
+        return "error: tool arguments are not valid JSON";
+    const args = switch (parsed.value) {
+        .object => |o| o,
+        else => return "error: tool arguments must be an object",
+    };
+    const url = chat.str(args.get("url")) orelse return "error: missing url";
+    if (url.len == 0) return "error: missing url";
+    const bold = (if (environ_map) |e| net.colorEnabled(e) else true) and (Io.File.stderr().isTty(io) catch false);
+    const shown = chat.safeText(arena, url, max_detail_bytes);
+    const gutter = if (bold)
+        try arena.print("\u{23fa} \u{1b}[1mfetch\u{1b}[0m: {s}\n", .{shown})
+    else
+        try arena.print("\u{23fa} fetch: {s}\n", .{shown});
+    net.writeErr(io, gutter);
+    const max_bytes: usize = blk: {
+        const v = countArg(args.get("max_bytes")) orelse fetch_mod.default_max_bytes;
+        break :blk @intCast(@max(256, @min(v, fetch_mod.max_allowed_bytes)));
+    };
+    return fetch_mod.fetchUrl(io, arena, url, max_bytes, false) catch |err| switch (err) {
+        error.BlockedHost => "error: refusing to fetch private or loopback host",
+        error.UnsupportedScheme => "error: url must use http:// or https://",
+        error.TooManyRedirects => "error: too many redirects",
+        else => arena.print("error: fetch failed ({s})", .{@errorName(err)}),
+    };
 }
 
 inline fn skipJsonWs(s: []const u8, pos: *usize) void {

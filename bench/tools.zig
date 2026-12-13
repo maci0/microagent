@@ -1,13 +1,19 @@
-//! Per-tool microbenchmark suite covering every built-in tool:
-//! `todo`, `read`, `write`, `edit`, `multi_edit`, `search`, `ast`, `git`, `bash`.
+//! Per-tool microbenchmark suite covering all 14 built-in tools:
+//! `todo`, `read`, `write`, `edit`, `multi_edit`, `search`, `ast`, `git`, `bash`,
+//! `outline`, `fetch`, `image`, `subagent`, `lsp`.
 //!
 //! Usage:
 //!   zig build bench-tools -Doptimize=ReleaseFast              # per-tool latency table
 //!   zig build bench-tools -Doptimize=ReleaseFast -- --sweep   # 1 -> 100B (10x) sweep of every tool
-//!   zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool bash --max 10000000
+//!   zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool lsp --max 100000000
 
 const std = @import("std");
 const tool = @import("tool");
+const outline = tool.outline;
+const fetch = tool.fetch;
+const image = tool.image;
+const subagent = tool.subagent;
+const lsp = tool.lsp;
 
 fn nowNs() i128 {
     var ts: std.os.linux.timespec = undefined;
@@ -95,6 +101,152 @@ fn runBench(
         .ops_per_sec = ops,
         .note = note,
     };
+}
+
+const KernelKind = enum { outline, fetch, image, subagent, lsp };
+
+const KernelInputs = struct {
+    outline_sample: []const u8,
+    html_sample: []const u8,
+    png_sample: []const u8,
+    subagent_sample: []const u8,
+    lsp_frame: []const u8,
+};
+
+fn execKernel(kind: KernelKind, arena: std.mem.Allocator, in: KernelInputs) !usize {
+    return switch (kind) {
+        .outline => (try outline.extractOutline(arena, .zig, in.outline_sample, 60)).len,
+        .fetch => blk: {
+            const blocked: usize = @intFromBool(fetch.isBlockedHost("docs.example.com"));
+            const text = try fetch.stripHtmlToText(arena, in.html_sample);
+            break :blk text.len +% blocked;
+        },
+        .image => blk: {
+            const mime = image.sniffMime(in.png_sample) orelse "image/png";
+            const uri = try image.encodeDataUri(arena, mime, in.png_sample);
+            break :blk uri.len;
+        },
+        .subagent => blk: {
+            const depth = subagent.parseDepth("1") catch 0;
+            const formatted = try subagent.formatSubagentResult(arena, 0, in.subagent_sample, "", 32768);
+            break :blk formatted.len +% depth;
+        },
+        .lsp => blk: {
+            const hdr = lsp.parseFrameHeader(in.lsp_frame) orelse break :blk 0;
+            const body = in.lsp_frame[hdr.body_start..@min(in.lsp_frame.len, hdr.body_start + hdr.content_length)];
+            const diag = try lsp.formatPublishDiagnostics(arena, body, 64);
+            break :blk diag.len;
+        },
+    };
+}
+
+fn runKernelBench(
+    gpa: std.mem.Allocator,
+    name: []const u8,
+    kind: KernelKind,
+    in: KernelInputs,
+    warmup: usize,
+    iters: usize,
+) !BenchRow {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+
+    for (0..warmup) |_| {
+        const res = try execKernel(kind, arena_state.allocator(), in);
+        std.mem.doNotOptimizeAway(res);
+        _ = arena_state.reset(.retain_capacity);
+    }
+
+    const samples = try gpa.alloc(u64, iters);
+    defer gpa.free(samples);
+    var total_ns: u128 = 0;
+
+    for (0..iters) |i| {
+        const t0 = nowNs();
+        const res = try execKernel(kind, arena_state.allocator(), in);
+        std.mem.doNotOptimizeAway(res);
+        const dt: u64 = @intCast(@max(0, nowNs() - t0));
+        samples[i] = dt;
+        total_ns += dt;
+        _ = arena_state.reset(.retain_capacity);
+    }
+
+    std.mem.sort(u64, samples, {}, std.sort.asc(u64));
+    const median_ns = samples[iters / 2];
+    const median_us = @as(f64, @floatFromInt(median_ns)) / 1000.0;
+    const mean_us = (@as(f64, @floatFromInt(total_ns)) / @as(f64, @floatFromInt(iters))) / 1000.0;
+    const ops = if (mean_us > 0) 1_000_000.0 / mean_us else 0;
+    return .{
+        .name = name,
+        .iters = iters,
+        .median_us = median_us,
+        .mean_us = mean_us,
+        .ops_per_sec = ops,
+    };
+}
+
+fn fillOutlineBuf(buf: []u8) void {
+    const block =
+        \\/// Computes a rolling checksum for the current block.
+        \\pub fn computeBlock(data: []const u8, seed: u64) u64 {
+        \\    var acc: u64 = seed;
+        \\    for (data, 0..) |b, i| {
+        \\        acc = (acc *% 31) +% b +% i;
+        \\    }
+        \\    return acc;
+        \\}
+        \\
+        \\
+    ;
+    var pos: usize = 0;
+    while (pos + block.len <= buf.len) : (pos += block.len) {
+        @memcpy(buf[pos .. pos + block.len], block);
+    }
+    @memset(buf[pos..], ' ');
+}
+
+fn fillHtmlBuf(buf: []u8) void {
+    const block = "<article><h2>Section</h2><p>Hello &amp; welcome to <b>microagent</b> &mdash; zero-libc tool.</p><script>var x=1;</script><style>.a{color:red}</style></article>\n";
+    var pos: usize = 0;
+    while (pos + block.len <= buf.len) : (pos += block.len) {
+        @memcpy(buf[pos .. pos + block.len], block);
+    }
+    @memset(buf[pos..], ' ');
+}
+
+fn fillPngBuf(buf: []u8) void {
+    const sig = "\x89PNG\r\n\x1a\n";
+    if (buf.len >= sig.len) {
+        @memcpy(buf[0..sig.len], sig);
+        for (buf[sig.len..], 0..) |*b, i| {
+            b.* = @truncate((i *% 131) +% 17);
+        }
+    } else {
+        @memset(buf, 0x89);
+    }
+}
+
+fn buildLspFrame(gpa: std.mem.Allocator, num_diags: usize) ![]u8 {
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    try body.appendSlice(gpa, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///workspace/src/main.zig\",\"diagnostics\":[");
+    for (0..num_diags) |k| {
+        if (k != 0) try body.append(gpa, ',');
+        var item_buf: [256]u8 = undefined;
+        const sev: usize = (k % 4) + 1;
+        const item = try std.fmt.bufPrint(
+            &item_buf,
+            "{{\"range\":{{\"start\":{{\"line\":{d},\"character\":{d}}},\"end\":{{\"line\":{d},\"character\":{d}}}}},\"severity\":{d},\"message\":\"unused local constant value_{d}\"}}",
+            .{ k * 3 + 10, 4, k * 3 + 10, 12, sev, k },
+        );
+        try body.appendSlice(gpa, item);
+    }
+    try body.appendSlice(gpa, "]}}");
+
+    var frame: std.ArrayList(u8) = .empty;
+    errdefer frame.deinit(gpa);
+    try lsp.writeFrame(gpa, &frame, body.items);
+    return frame.toOwnedSlice(gpa);
 }
 
 fn formatScale(buf: []u8, scale: u64) []const u8 {
@@ -188,13 +340,35 @@ fn runSweep(io: std.Io, gpa: std.mem.Allocator, env: *const std.process.Environ.
 
     const path_sample = "src/components/editor/viewport/rendering/line_buffer.zig";
 
+    const outline_chunk_cap: usize = 16 * 1024;
+    const outline_buf = try gpa.alloc(u8, outline_chunk_cap);
+    defer gpa.free(outline_buf);
+    fillOutlineBuf(outline_buf);
+
+    const html_chunk_cap: usize = 64 * 1024;
+    const html_buf = try gpa.alloc(u8, html_chunk_cap);
+    defer gpa.free(html_buf);
+    fillHtmlBuf(html_buf);
+
+    const png_chunk_cap: usize = 64 * 1024;
+    const png_buf = try gpa.alloc(u8, png_chunk_cap);
+    defer gpa.free(png_buf);
+    fillPngBuf(png_buf);
+
+    const subagent_chunk_cap: usize = 32 * 1024;
+
+    const lsp_big = try buildLspFrame(gpa, 25);
+    defer gpa.free(lsp_big);
+    const lsp_small = try buildLspFrame(gpa, 1);
+    defer gpa.free(lsp_small);
+
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
 
-    const ToolKind = enum { read, edit, multi_edit, write, todo, search, ast, git, bash };
-    const all_tools = [_]ToolKind{ .read, .edit, .multi_edit, .write, .todo, .search, .ast, .git, .bash };
+    const ToolKind = enum { read, edit, multi_edit, write, todo, search, ast, git, bash, outline, fetch, image, subagent, lsp };
+    const all_tools = [_]ToolKind{ .read, .edit, .multi_edit, .write, .todo, .search, .ast, .git, .bash, .outline, .fetch, .image, .subagent, .lsp };
 
-    try w.print("\n1 -> 100B (10x sweep) across all 9 tools (Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
+    try w.print("\n1 -> 100B (10x sweep) across all 14 tools (Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
     try w.print("{s:<12} | {s:>6} | {s:>12} | {s:>11} | {s:>9}\n", .{ "tool", "scale", "elapsed ms", "GB/s", "VmHWM kB" });
     try w.print("{s:-<12}-+-{s:-<6}-+-{s:-<12}-+-{s:-<11}-+-{s:-<9}\n", .{ "", "", "", "", "" });
     try w.flush();
@@ -202,7 +376,15 @@ fn runSweep(io: std.Io, gpa: std.mem.Allocator, env: *const std.process.Environ.
     for (all_tools) |tk| {
         const tname = @tagName(tk);
         if (filter_tool) |flt| {
-            if (!std.mem.eql(u8, flt, tname)) continue;
+            var matched = false;
+            var it = std.mem.splitScalar(u8, flt, ',');
+            while (it.next()) |part| {
+                if (std.mem.eql(u8, part, tname)) {
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) continue;
         }
         for (scales) |scale| {
             if (scale > max_scale) break;
@@ -325,6 +507,68 @@ fn runSweep(io: std.Io, gpa: std.mem.Allocator, env: *const std.process.Environ.
                         rem -= cmd_n;
                     }
                 },
+                .outline => {
+                    // Single-pass Zig symbol outline extraction (cap 60 symbols/chunk) across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, outline_chunk_cap));
+                        const out = try outline.extractOutline(arena_state.allocator(), .zig, outline_buf[0..n], 60);
+                        sink +%= out.len;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -= n;
+                    }
+                },
+                .fetch => {
+                    // SSRF host check + single-pass HTML-to-text extraction across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, html_chunk_cap));
+                        if (fetch.isBlockedHost("docs.example.com")) sink +%= 1;
+                        const text = try fetch.stripHtmlToText(arena_state.allocator(), html_buf[0..n]);
+                        sink +%= text.len;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -= n;
+                    }
+                },
+                .image => {
+                    // Magic-byte MIME sniffing + base64 data-URI encoding across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, png_chunk_cap));
+                        const slice = png_buf[0..n];
+                        const mime = image.sniffMime(slice) orelse "image/png";
+                        const uri = try image.encodeDataUri(arena_state.allocator(), mime, slice);
+                        sink +%= uri.len;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -= n;
+                    }
+                },
+                .subagent => {
+                    // Depth guard + UTF-8-safe subagent result formatting across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, subagent_chunk_cap));
+                        const depth = subagent.parseDepth("1") catch 0;
+                        const formatted = try subagent.formatSubagentResult(arena_state.allocator(), 0, line_buf[0..n], "", 32768);
+                        sink +%= formatted.len +% depth;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -= n;
+                    }
+                },
+                .lsp => {
+                    // Content-Length frame parsing + publishDiagnostics JSON formatting across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const frame = if (rem < lsp_big.len) lsp_small else lsp_big;
+                        if (lsp.parseFrameHeader(frame)) |hdr| {
+                            const body = frame[hdr.body_start..@min(frame.len, hdr.body_start + hdr.content_length)];
+                            const diag = try lsp.formatPublishDiagnostics(arena_state.allocator(), body, 64);
+                            sink +%= diag.len;
+                        }
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -|= frame.len;
+                    }
+                },
             }
 
             std.mem.doNotOptimizeAway(sink);
@@ -421,7 +665,25 @@ pub fn main(init: std.process.Init) !void {
     const git_args = "{\"cmd\":\"status\"}";
     const bash_args = "{\"command\":\"echo ok\"}";
 
-    try w.print("\nPer-tool microbenchmarks (Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
+    const outline_sample = try arena.alloc(u8, 16 * 1024);
+    fillOutlineBuf(outline_sample);
+    const html_sample = try arena.alloc(u8, 16 * 1024);
+    fillHtmlBuf(html_sample);
+    const png_sample = try arena.alloc(u8, 16 * 1024);
+    fillPngBuf(png_sample);
+    const subagent_sample = try arena.alloc(u8, 16 * 1024);
+    fillOutlineBuf(subagent_sample);
+    const lsp_sample = try buildLspFrame(gpa, 25);
+    defer gpa.free(lsp_sample);
+    const kernel_inputs = KernelInputs{
+        .outline_sample = outline_sample,
+        .html_sample = html_sample,
+        .png_sample = png_sample,
+        .subagent_sample = subagent_sample,
+        .lsp_frame = lsp_sample,
+    };
+
+    try w.print("\nPer-tool microbenchmarks (14 tools, Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
     try w.print("{s:<26} | {s:>6} | {s:>10} | {s:>10} | {s:>11} | {s}\n", .{ "tool", "iters", "median us", "mean us", "ops/s", "note" });
     try w.print("{s:-<26}-+-{s:-<6}-+-{s:-<10}-+-{s:-<10}-+-{s:-<11}-+-{s:-<24}\n", .{ "", "", "", "", "", "" });
 
@@ -435,6 +697,11 @@ pub fn main(init: std.process.Init) !void {
         try runBench(io, gpa, env, "ast (ast-grep pattern)", "ast", ast_args, null, 2, 20),
         try runBench(io, gpa, env, "git (status)", "git", git_args, null, 3, 30),
         try runBench(io, gpa, env, "bash (echo ok)", "bash", bash_args, null, 3, 30),
+        try runKernelBench(gpa, "outline (16 KiB .zig, 60)", .outline, kernel_inputs, 20, 1000),
+        try runKernelBench(gpa, "fetch (16 KiB HTML+SSRF)", .fetch, kernel_inputs, 20, 1000),
+        try runKernelBench(gpa, "image (16 KiB PNG b64)", .image, kernel_inputs, 20, 1000),
+        try runKernelBench(gpa, "subagent (16 KiB fmt)", .subagent, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "lsp (4 KiB diag frame)", .lsp, kernel_inputs, 20, 2000),
     };
 
     for (rows) |r| {

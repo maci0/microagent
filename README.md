@@ -114,7 +114,7 @@ in a release. Each asset also carries a SLSA provenance attestation from the
 release workflow, verifiable with `gh attestation verify`. Pick your machine's target:
 
 ```sh
-v=v0.55.0 t=x86_64-linux-musl
+v=v0.56.0 t=x86_64-linux-musl
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t.sha256
 # GNU coreutils spells it sha256sum, macOS ships shasum; both read the same
@@ -201,7 +201,7 @@ and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_
 
 ## Status
 
-Version 0.55.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
+Version 0.56.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; parallel read-only tool calls (`read`, `search`, `git`, `ast`,
 `skill`); structured output (`--output-schema`) and atomic answer capture (`--output-file`);
 session resume and fork (`--resume <id|last>`, `--fork <id>`); lifecycle hooks (`[hooks]`);

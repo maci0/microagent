@@ -1,7 +1,7 @@
 .\" Man page for microagent. `make check-man` checks that every flag
 .\" `microagent --help` and `microagent update --help` list appears here, and
 .\" the unit suite checks that every environment variable the binary reads does.
-.TH MICROAGENT 1 "2026-12-12" "microagent 0.55.0" "User Commands"
+.TH MICROAGENT 1 "2026-12-12" "microagent 0.56.0" "User Commands"
 .SH NAME
 microagent \- tiny OpenAI-compatible coding agent
 .SH SYNOPSIS
@@ -70,7 +70,7 @@ says did you mean
 A word close to none of them is reported plainly, since naming the least bad of
 a dozen is worse than naming none.
 .PP
-Tools: bash, read, write, edit, multi_edit, search, ast, git, todo, and the
+Tools: bash, read, write, edit, multi_edit, search, ast, git, todo, outline, and the
 .B skill
 loader. The search, ast and git tools call
 .BR rg (1),
@@ -247,6 +247,10 @@ same session log. Cannot be combined with
 Load a saved session's conversation history into a new session log. Cannot be
 combined with
 .BR \-\-resume .
+.TP
+.BI \-\-image " path"
+Attach a local PNG, JPEG, WebP or GIF image (base64 data URI) to the prompt.
+May be repeated up to 8 times.
 .TP
 .BR \-o ", " \-\-output " format"
 .BR auto ,

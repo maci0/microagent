@@ -344,6 +344,8 @@ pub const Config = struct {
     /// Synchronous `fsync()` + directory sync on file edits and session logs.
     /// Default `false` uses the kernel writeback cache (nonblocking).
     fsync: bool = false,
+    /// Opt-in built-in `fetch` tool for reading HTTP/HTTPS pages (SSRF-guarded).
+    fetch: bool = false,
     base_url: []const u8 = "",
     api_key: []const u8 = "",
     /// Optional reasoning level, overridden by the environment and CLI.
@@ -1066,6 +1068,11 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     }
     if (std.mem.eql(u8, key, "fsync")) {
         config.fsync = parseBool(value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
+    if (std.mem.eql(u8, key, "fetch")) {
+        config.fetch = parseBool(value_text) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
         return;
     }
