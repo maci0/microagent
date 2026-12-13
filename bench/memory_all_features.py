@@ -118,12 +118,30 @@ def main() -> int:
         out_file = work / "answer.txt"
         sess_dir = work / "sessions"
         sess_dir.mkdir()
+        img_file = work / "pixel.png"
+        img_file.write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+            b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
         cfg_file = work / "config.toml"
         cfg_file.write_text(
             f'system_prompt_extra = "Be concise."\n'
             f'agents_files = ["AGENTS.md"]\n'
             f'skills = ["{work / "skills"}"]\n'
             f'deny_commands = ["sudo", "rm -rf /"]\n'
+            f'fetch = true\n'
+            f'subagent = true\n'
+            f'\n'
+            f'[hooks]\n'
+            f'pre_tool = ":"\n'
+            f'post_tool = ":"\n'
+            f'on_edit = ":"\n'
+            f'timeout_ms = 5000\n'
+            f'\n'
+            f'[lsp]\n'
+            f'command = "zls"\n'
+            f'timeout_ms = 5000\n'
             f'\n'
             f'[sandbox]\n'
             f'enabled = true\n'
@@ -158,6 +176,8 @@ def main() -> int:
                         sys.executable,
                         str(probe),
                         str(binary),
+                        "--image",
+                        str(img_file),
                         "--output-schema",
                         str(schema_file),
                         "--output-file",

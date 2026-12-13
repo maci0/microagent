@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Generate per-tool and core-engine 1 -> 100B SVG charts and Markdown docs.
+"""Generate per-tool, concurrent-all, and core-engine SVG charts and Markdown docs.
 
 Reads the 12-scale (1 -> 100B, 10x steps) sweep logs:
-  - /tmp/sweep-tool-<tool>.txt  for the 9 built-in tools
+  - /tmp/sweep-tool-<tool>.txt  for all 14 built-in tools
   - /tmp/res_<kernel>.txt       for the 6 core engine kernels
+  - /tmp/sweep-concurrent-*.txt for the all-14-tools concurrent sweep (optional)
 
 Outputs:
-  - docs/charts/tools/<tool>.svg   (9 per-tool two-panel charts)
-  - docs/charts/tools/core-100b.svg (6-kernel core engine summary chart)
-  - docs/benchmarks/<tool>.md      (9 per-tool markdown subfiles)
-  - docs/benchmarks/core.md        (6 core engine kernels markdown subfile)
-  - docs/benchmarks/README.md      (index table linking all subfiles & charts)
+  - docs/charts/tools/<tool>.svg      (14 per-tool two-panel charts)
+  - docs/charts/tools/concurrent-all.svg (all-14-tools concurrent chart)
+  - docs/charts/tools/core-100b.svg   (6-kernel core engine summary chart)
+  - docs/benchmarks/<tool>.md         (14 per-tool markdown subfiles)
+  - docs/benchmarks/concurrent-all.md (all-14-tools concurrent markdown subfile)
+  - docs/benchmarks/core.md           (6 core engine kernels markdown subfile)
+  - docs/benchmarks/README.md         (index table linking all subfiles & charts)
 """
 
 from __future__ import annotations
@@ -96,6 +99,36 @@ TOOL_META: list[tuple[str, str, str, str]] = [
         "#ff7b72",
         "tool.benchBashScan",
         "Shell command-safety scanner (credential + deny-list matcher) across 4 KiB command buffers.",
+    ),
+    (
+        "outline",
+        "#56d364",
+        "outline.extractOutline",
+        "SIMD-accelerated single-pass Zig symbol outline extraction (cap 60 symbols/chunk) across 16 KiB source buffers.",
+    ),
+    (
+        "fetch",
+        "#ffa657",
+        "fetch.isBlockedHost + fetch.stripHtmlToText",
+        "SSRF host guard paired with SIMD single-pass HTML-to-text tag/script/entity stripping across 64 KiB HTML chunks.",
+    ),
+    (
+        "image",
+        "#f778ba",
+        "image.sniffMime + image.encodeDataUri",
+        "Magic-byte MIME sniffing paired with base64 data-URI encoding across 64 KiB PNG chunks.",
+    ),
+    (
+        "subagent",
+        "#a5d6ff",
+        "subagent.parseDepth + subagent.formatSubagentResult",
+        "Recursion depth-guard parsing paired with UTF-8-safe bounded subagent result formatting across 32 KiB chunks.",
+    ),
+    (
+        "lsp",
+        "#e3b341",
+        "lsp.parseFrameHeader + lsp.formatPublishDiagnostics",
+        "LSP Content-Length framing parser paired with SIMD publishDiagnostics JSON formatting across ~4 KiB frames.",
     ),
 ]
 
@@ -695,8 +728,389 @@ def render_tool_md(
             "",
             "```sh",
             f"zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool {tool}",
-            "# Or sweep all 9 built-in tools:",
+            "# Or sweep all 14 built-in tools:",
             "zig build bench-tools-sweep -Doptimize=ReleaseFast",
+            "```",
+            "",
+            "[All tool benchmarks](README.md)",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+@dataclass
+class ConcurrentRow:
+    scale: str
+    agg_label: str
+    bytes_per_tool: int
+    agg_bytes: int
+    wall_ms: float
+    agg_gbps: float
+    fastest_tool: str
+    fastest_ms: float
+    slowest_tool: str
+    slowest_ms: float
+    vmhwm_kb: int
+
+
+@dataclass
+class ConcurrentBreakdownRow:
+    tool: str
+    elapsed_ms: float
+    gbps: float
+    pct_wall: str
+
+
+@dataclass
+class ConcurrentSweep:
+    num_tools: int
+    rows: list[ConcurrentRow]
+    breakdown: list[ConcurrentBreakdownRow]
+
+
+def parse_concurrent_log(path: pathlib.Path) -> ConcurrentSweep:
+    rows: list[ConcurrentRow] = []
+    breakdown: list[ConcurrentBreakdownRow] = []
+    in_breakdown = False
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("Per-tool concurrent breakdown"):
+            in_breakdown = True
+            continue
+        if "|" not in line or line.startswith("-"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if not in_breakdown:
+            if parts[0] == "scale" or len(parts) != 7:
+                continue
+            scale, agg_lbl, wall_s, gbps_s, fast_s, slow_s, kb_s = parts
+            fast_tool, fast_ms_s = fast_s.split()
+            slow_tool, slow_ms_s = slow_s.split()
+            per_tool_b = SCALE_BYTES[scale]
+            rows.append(
+                ConcurrentRow(
+                    scale=scale,
+                    agg_label=agg_lbl,
+                    bytes_per_tool=per_tool_b,
+                    agg_bytes=per_tool_b * len(TOOL_META),
+                    wall_ms=float(wall_s),
+                    agg_gbps=float(gbps_s),
+                    fastest_tool=fast_tool,
+                    fastest_ms=float(fast_ms_s),
+                    slowest_tool=slow_tool,
+                    slowest_ms=float(slow_ms_s),
+                    vmhwm_kb=int(kb_s),
+                )
+            )
+        else:
+            if parts[0] == "tool" or len(parts) != 4:
+                continue
+            tname, ms_s, gbps_s, pct_s = parts
+            breakdown.append(
+                ConcurrentBreakdownRow(
+                    tool=tname,
+                    elapsed_ms=float(ms_s),
+                    gbps=float(gbps_s),
+                    pct_wall=pct_s,
+                )
+            )
+    if not rows or not breakdown:
+        raise ValueError(f"{path}: incomplete concurrent sweep log ({len(rows)} rows, {len(breakdown)} breakdown)")
+    num_tools = len(breakdown)
+    for r in rows:
+        r.agg_bytes = r.bytes_per_tool * num_tools
+    return ConcurrentSweep(num_tools=num_tools, rows=rows, breakdown=breakdown)
+
+
+def render_concurrent_svg(data: ConcurrentSweep) -> str:
+    w, h = 960, 472
+    color = "#58a6ff"
+    rows = data.rows
+    n_tools = data.num_tools
+    peak_row = max(rows, key=lambda r: r.agg_gbps)
+    end_row = rows[-1]
+    min_kb = min(r.vmhwm_kb for r in rows)
+    max_kb = max(r.vmhwm_kb for r in rows)
+
+    lx, ly, lw, lh = 20, 70, 475, 382
+    plot_l = 76.0
+    plot_r = 478.0
+    plot_t = 138.0
+    plot_b = 382.0
+    plot_w = plot_r - plot_l
+    plot_h = plot_b - plot_t
+
+    y_max, y_ticks = nice_axis_max(peak_row.agg_gbps, ticks=4)
+    n = len(rows)
+    slot_w = plot_w / n
+    bar_w = min(22.0, slot_w * 0.62)
+
+    left_grid_lines: list[str] = []
+    for tick in y_ticks:
+        ty = plot_b - (tick / y_max) * plot_h
+        cls = "axis" if tick == 0 else "grid"
+        left_grid_lines.append(
+            f'  <line class="{cls}" x1="{plot_l:.1f}" y1="{ty:.1f}" x2="{plot_r:.1f}" y2="{ty:.1f}"/>'
+        )
+        left_grid_lines.append(
+            f'  <text class="axis-txt" x="{plot_l - 8:.1f}" y="{ty + 3.5:.1f}" text-anchor="end">{fmt_tick(tick)}</text>'
+        )
+
+    bar_elems: list[str] = []
+    x_labels: list[str] = []
+    poly_pts: list[str] = []
+    peak_idx = rows.index(peak_row)
+
+    for i, r in enumerate(rows):
+        cx = plot_l + slot_w * (i + 0.5)
+        bh = max(1.5, (r.agg_gbps / y_max) * plot_h) if r.agg_gbps > 0 else 1.5
+        by = plot_b - bh
+        bx = cx - bar_w / 2.0
+        opacity = "0.95" if (i == n - 1 or i == peak_idx) else "0.52"
+        bar_elems.append(
+            f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" fill="{color}" fill-opacity="{opacity}"/>'
+        )
+        poly_pts.append(f"{cx:.1f},{by:.1f}")
+        x_labels.append(
+            f'  <text class="axis-txt-sm" x="{cx:.1f}" y="{plot_b + 16:.1f}" text-anchor="middle">{r.scale}</text>'
+        )
+
+    annot_elems: list[str] = []
+    peak_cx = plot_l + slot_w * (peak_idx + 0.5)
+    peak_y = plot_b - (peak_row.agg_gbps / y_max) * plot_h
+    end_cx = plot_l + slot_w * (n - 0.5)
+    end_y = plot_b - (end_row.agg_gbps / y_max) * plot_h
+
+    annot_elems.append(
+        f'  <circle cx="{peak_cx:.1f}" cy="{peak_y:.1f}" r="3.5" fill="{color}" stroke="#0d1117" stroke-width="1.5"/>'
+    )
+    if peak_idx != n - 1:
+        annot_elems.append(
+            f'  <circle cx="{end_cx:.1f}" cy="{end_y:.1f}" r="3.5" fill="#f0f6fc" stroke="{color}" stroke-width="1.5"/>'
+        )
+
+    peak_lbl_x = max(plot_l + 42.0, min(plot_r - 42.0, peak_cx))
+    peak_lbl_y = max(plot_t - 4.0, peak_y - 10.0)
+    if peak_idx == n - 1:
+        annot_elems.append(
+            f'  <text class="val-accent" x="{plot_r:.1f}" y="{peak_lbl_y:.1f}" text-anchor="end">Peak &amp; {end_row.agg_label}: {fmt_gbps(end_row.agg_gbps)}</text>'
+        )
+    else:
+        anchor = "middle"
+        if peak_idx >= n - 3:
+            anchor = "end"
+            peak_lbl_x = min(plot_r, peak_cx + 12.0)
+        elif peak_idx <= 2:
+            anchor = "start"
+            peak_lbl_x = max(plot_l, peak_cx - 12.0)
+        annot_elems.append(
+            f'  <text class="val-accent" x="{peak_lbl_x:.1f}" y="{peak_lbl_y:.1f}" text-anchor="{anchor}">Peak {fmt_gbps(peak_row.agg_gbps)} ({peak_row.scale})</text>'
+        )
+        end_lbl_y = end_y - 10.0
+        if abs(end_cx - peak_lbl_x) < 120 and abs(end_lbl_y - peak_lbl_y) < 18:
+            end_lbl_y = min(plot_b - 10.0, end_y + 18.0)
+        else:
+            end_lbl_y = max(plot_t + 12.0, end_lbl_y)
+        annot_elems.append(
+            f'  <text class="val" x="{plot_r:.1f}" y="{end_lbl_y:.1f}" text-anchor="end">{end_row.agg_label}: {fmt_gbps(end_row.agg_gbps)}</text>'
+        )
+
+    # Right panel: Combined Peak RSS (VmHWM) + Summary Card
+    rx, ry, rw, rh = 510, 70, 430, 382
+    m_l = 566.0
+    m_r = 922.0
+    m_t = 138.0
+    m_b = 252.0
+    m_w = m_r - m_l
+    m_h = m_b - m_t
+
+    max_mb = max_kb / 1000.0
+    mem_y_max = int(math.ceil((max_mb + 1.5) / 2.0) * 2)
+    if mem_y_max < 10:
+        mem_y_max = 10
+    mem_ticks = [0, mem_y_max / 2.0, float(mem_y_max)]
+
+    mem_grid: list[str] = []
+    for mt in mem_ticks:
+        ty = m_b - (mt / mem_y_max) * m_h
+        cls = "axis" if mt == 0 else "grid"
+        mem_grid.append(
+            f'  <line class="{cls}" x1="{m_l:.1f}" y1="{ty:.1f}" x2="{m_r:.1f}" y2="{ty:.1f}"/>'
+        )
+        lbl = "0" if mt == 0 else f"{mt:g} MB"
+        mem_grid.append(
+            f'  <text class="axis-txt" x="{m_l - 8:.1f}" y="{ty + 3.5:.1f}" text-anchor="end">{lbl}</text>'
+        )
+
+    m_slot = m_w / (n - 1)
+    mem_pts: list[str] = []
+    mem_dots: list[str] = []
+    mem_x_labels: list[str] = []
+    show_x_idx = {0, 3, 6, 9, 11} if n == 12 else {0, 3, 6, 8, n - 1}
+    for i, r in enumerate(rows):
+        mx = m_l + m_slot * i
+        my = m_b - ((r.vmhwm_kb / 1000.0) / mem_y_max) * m_h
+        mem_pts.append(f"{mx:.1f},{my:.1f}")
+        mem_dots.append(
+            f'  <circle cx="{mx:.1f}" cy="{my:.1f}" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>'
+        )
+        if i in show_x_idx:
+            mem_x_labels.append(
+                f'  <text class="axis-txt-sm" x="{mx:.1f}" y="{m_b + 15:.1f}" text-anchor="middle">{r.scale}</text>'
+            )
+
+    area_pts = f"{m_l:.1f},{m_b:.1f} " + " ".join(mem_pts) + f" {m_r:.1f},{m_b:.1f}"
+    mem_end_y = m_b - ((end_row.vmhwm_kb / 1000.0) / mem_y_max) * m_h
+
+    aria = html.escape(
+        f"microagent all {n_tools} built-in tools concurrent 1 to {end_row.scale} scaling benchmark "
+        f"({end_row.agg_label} aggregate): {fmt_gbps(end_row.agg_gbps)} aggregate at {end_row.agg_label} bytes "
+        f"in {fmt_elapsed(end_row.wall_ms)}, peak {fmt_gbps(peak_row.agg_gbps)}, "
+        f"combined {n_tools}-thread peak RSS {fmt_mb(max_kb)}"
+    )
+
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{aria}">
+
+  <style>
+    .bg {{ fill: #0d1117; stroke: #30363d; stroke-width: 1; }}
+    .card {{ fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }}
+    .inset {{ fill: #0d1117; stroke: #238636; stroke-width: 1; rx: 8; }}
+    .title {{ fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
+    .subtitle {{ fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
+    .panel-title {{ fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
+    .val {{ fill: #e6edf3; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .val-accent {{ fill: {color}; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .val-green {{ fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .inset-title {{ fill: #3fb950; font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
+    .inset-lbl {{ fill: #8b949e; font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
+    .inset-val {{ fill: #f0f6fc; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+    .inset-green {{ fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+    .inset-accent {{ fill: {color}; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+    .inset-cmd {{ fill: #8b949e; font: 500 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+    .axis-txt {{ fill: #8b949e; font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+    .axis-txt-sm {{ fill: #8b949e; font: 500 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
+    .grid {{ stroke: #21262d; stroke-width: 1; }}
+    .axis {{ stroke: #30363d; stroke-width: 1; }}
+    .trend {{ fill: none; stroke: {color}; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; opacity: 0.9; }}
+    .mem-line {{ fill: none; stroke: #3fb950; stroke-width: 2; stroke-linejoin: round; }}
+  </style>
+
+  <rect class="bg" x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/>
+  <text class="title" x="24" y="34">All {n_tools} Built-In Tools Concurrent — 1 → {end_row.scale} / Tool ({end_row.agg_label} Aggregate)</text>
+  <text class="subtitle" x="24" y="54">{n_tools} OS threads synchronized at futex start barrier (all {n_tools} built-in tools) · Zig 0.17.1, ReleaseFast</text>
+
+  <!-- Left panel: Aggregate Throughput (GB/s) -->
+  <rect class="card" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>
+  <text class="panel-title" x="{lx + 16}" y="{ly + 26}">Aggregate Throughput: {rows[0].agg_label} → {end_row.agg_label} Bytes (GB/s)</text>
+  <text class="subtitle" x="{lx + 16}" y="{ly + 44}">0 → {fmt_tick(y_max)} GB/s linear Y-axis · {n_tools} × scale / wall-clock time</text>
+
+  <line class="axis" x1="{plot_l:.1f}" y1="{plot_t:.1f}" x2="{plot_l:.1f}" y2="{plot_b:.1f}"/>
+{chr(10).join(left_grid_lines)}
+{chr(10).join(bar_elems)}
+  <polyline class="trend" points="{' '.join(poly_pts)}"/>
+{chr(10).join(annot_elems)}
+{chr(10).join(x_labels)}
+  <text class="axis-txt" x="{lx + 16}" y="434">Per-tool scale (bytes, 10x steps; {n_tools}× aggregate) · Y-axis: GB/s</text>
+
+  <!-- Right panel: Combined Peak Resident Memory (VmHWM) + Summary Card -->
+  <rect class="card" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>
+  <text class="panel-title" x="{rx + 16}" y="{ry + 26}">Combined {n_tools}-Thread Peak RSS (VmHWM): 1 → {end_row.scale}</text>
+  <text class="subtitle" x="{rx + 16}" y="{ry + 44}">Bounded O(1) VmHWM: {fmt_mb(min_kb)} → {fmt_mb(max_kb)} across {n_tools} concurrent threads</text>
+
+  <line class="axis" x1="{m_l:.1f}" y1="{m_t:.1f}" x2="{m_l:.1f}" y2="{m_b:.1f}"/>
+{chr(10).join(mem_grid)}
+  <polygon points="{area_pts}" fill="#3fb950" fill-opacity="0.14"/>
+  <polyline class="mem-line" points="{' '.join(mem_pts)}"/>
+{chr(10).join(mem_dots)}
+  <text class="val-green" x="{m_r:.1f}" y="{max(m_t + 12.0, mem_end_y - 10.0):.1f}" text-anchor="end">{fmt_mb(min_kb)} → {fmt_mb(max_kb)} ({n_tools} threads, O(1) cap)</text>
+{chr(10).join(mem_x_labels)}
+
+  <!-- Summary stats card -->
+  <rect class="inset" x="526" y="282" width="398" height="154"/>
+  <text class="inset-title" x="540" y="302">{end_row.agg_label} Concurrent Summary (All {n_tools} Tools Active)</text>
+  <line class="axis" x1="540" y1="311" x2="910" y2="311"/>
+
+  <text class="inset-lbl" x="540" y="331">{end_row.agg_label} Wall-Clock Time</text>
+  <text class="inset-val" x="910" y="331" text-anchor="end">{fmt_elapsed(end_row.wall_ms)} ({end_row.wall_ms:.1f} ms)</text>
+
+  <text class="inset-lbl" x="540" y="352">{end_row.agg_label} Aggregate Throughput</text>
+  <text class="inset-accent" x="910" y="352" text-anchor="end">{fmt_gbps(end_row.agg_gbps)} (peak {fmt_gbps(peak_row.agg_gbps)})</text>
+
+  <text class="inset-lbl" x="540" y="373">Fastest / Slowest ({end_row.scale})</text>
+  <text class="inset-val" x="910" y="373" text-anchor="end">{end_row.fastest_tool} {fmt_elapsed(end_row.fastest_ms)} / {end_row.slowest_tool} {fmt_elapsed(end_row.slowest_ms)}</text>
+
+  <text class="inset-lbl" x="540" y="394">Combined Peak RSS ({n_tools} threads)</text>
+  <text class="inset-green" x="910" y="394" text-anchor="end">{fmt_mb(max_kb)} ({max_kb:,} kB)</text>
+
+  <line class="axis" x1="540" y1="406" x2="910" y2="406"/>
+  <text class="inset-cmd" x="540" y="424">$ bench/concurrent_all.zig ({n_tools} threads × 1 → {end_row.scale})</text>
+</svg>
+"""
+
+
+def render_concurrent_md(data: ConcurrentSweep) -> str:
+    rows = data.rows
+    end_row = rows[-1]
+    peak_row = max(rows, key=lambda r: r.agg_gbps)
+    min_kb = min(r.vmhwm_kb for r in rows)
+    max_kb = max(r.vmhwm_kb for r in rows)
+    n_tools = data.num_tools
+    tool_list = ", ".join(f"`{b.tool}`" for b in data.breakdown)
+    repro_cmd = (
+        f"/tmp/bench-concurrent-all --max {end_row.bytes_per_tool}"
+        if end_row.bytes_per_tool < 100_000_000_000
+        else "/tmp/bench-concurrent-all"
+    )
+
+    lines = [
+        f"# All {n_tools} Built-In Tools Concurrent — 1 → {end_row.scale} Scaling Benchmark ({end_row.agg_label} Aggregate)",
+        "",
+        f"![All {n_tools} built-in tools concurrent 1 to {end_row.scale} benchmark](../charts/tools/concurrent-all.svg)",
+        "",
+        f"- **Workload:** All {n_tools} built-in tools ({tool_list}) running simultaneously on {n_tools} OS threads, synchronized at a futex start barrier per scale step (`Zig 0.17.1`, `ReleaseFast`, `x86_64` Linux, 2 vCPU).",
+        f"- **{end_row.agg_label} wall-clock time (`{end_row.scale}` per tool × {n_tools}):** `{fmt_elapsed(end_row.wall_ms)}` (`{end_row.wall_ms:.3f} ms`)",
+        f"- **{end_row.agg_label} aggregate throughput:** `{fmt_gbps(end_row.agg_gbps)}` (peak `{fmt_gbps(peak_row.agg_gbps)}` at `{peak_row.scale}` / `{peak_row.agg_label}` aggregate)",
+        f"- **Fastest / slowest tool at `{end_row.scale}`:** `{end_row.fastest_tool}` (`{fmt_elapsed(end_row.fastest_ms)}`) / `{end_row.slowest_tool}` (`{fmt_elapsed(end_row.slowest_ms)}`)",
+        f"- **Combined {n_tools}-thread Peak RSS (`VmHWM`):** `{fmt_mb(min_kb)}` → `{fmt_mb(max_kb)}` (`{max_kb:,} kB`, bounded `O(1)` across {len(rows)} orders of magnitude)",
+        "",
+        f"## Full 1 → {end_row.scale} Sweep Table ({rows[0].agg_label} → {end_row.agg_label} Aggregate)",
+        "",
+        "| Scale / Tool | Aggregate Bytes | Wall-Clock (ms) | Aggregate (GB/s) | Fastest Tool (ms) | Slowest Tool (ms) | Combined Peak RSS (`VmHWM`) |",
+        "| --- | ---: | ---: | ---: | --- | --- | ---: |",
+    ]
+    for r in rows:
+        lines.append(
+            f"| `{r.scale}` | {r.agg_bytes:,} (`{r.agg_label}`) | {r.wall_ms:.3f} | {r.agg_gbps:.2f} | `{r.fastest_tool}` ({r.fastest_ms:.3f}) | `{r.slowest_tool}` ({r.slowest_ms:.3f}) | {r.vmhwm_kb:,} kB ({fmt_mb(r.vmhwm_kb)}) |"
+        )
+
+    lines.extend(
+        [
+            "",
+            f"## Per-Tool Concurrent Breakdown at `{end_row.scale}` (`{end_row.agg_label}` Aggregate)",
+            "",
+            "| Tool | Concurrent Elapsed (ms) | Per-Tool Throughput (GB/s) | % of Wall-Clock |",
+            "| --- | ---: | ---: | ---: |",
+        ]
+    )
+    for b in data.breakdown:
+        lines.append(
+            f"| `{b.tool}` | {b.elapsed_ms:.3f} | {b.gbps:.2f} | {b.pct_wall} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Reproduce",
+            "",
+            "```sh",
+            "zig build-exe -OReleaseFast -target x86_64-native -mcpu baseline \\",
+            "  --dep tool -Mroot=bench/concurrent_all.zig \\",
+            "  -OReleaseFast -target x86_64-native -mcpu baseline -Mtool=src/tool.zig \\",
+            "  -femit-bin=/tmp/bench-concurrent-all",
+            repro_cmd,
             "```",
             "",
             "[All tool benchmarks](README.md)",
@@ -783,13 +1197,15 @@ def render_core_md(core_data: dict[str, list[SweepRow]]) -> str:
 def render_index_md(
     tool_data: dict[str, list[SweepRow]],
     core_data: dict[str, list[SweepRow]],
+    concurrent_data: ConcurrentSweep | None = None,
 ) -> str:
+    n_tools = len(TOOL_META)
     lines = [
         "# Per-Tool & Core Engine 1 → 100B Benchmarks",
         "",
         "Complete 12-order-of-magnitude (`1` → `100B` bytes, 10x steps) sweep results and charts for every built-in tool and core engine hotpath (`Zig 0.17.1`, `ReleaseFast`, `x86_64` Linux).",
         "",
-        "## Built-In Tools (9 Tools)",
+        f"## Built-In Tools ({n_tools} Tools)",
         "",
         "| Tool | 100B Elapsed | 100B Steady-State | Peak Throughput | Flat / Peak `VmHWM` | Chart |",
         "| --- | ---: | ---: | ---: | ---: | --- |",
@@ -807,6 +1223,16 @@ def render_index_md(
         )
         lines.append(
             f"| [`{tname}`]({tname}.md) | {fmt_elapsed(end_row.elapsed_ms)} | {fmt_gbps(end_row.gbps)} | {fmt_gbps(peak_row.gbps)} ({peak_row.scale}) | {mem_s} | [`{tname}.svg`](../charts/tools/{tname}.svg) |"
+        )
+
+    if concurrent_data is not None:
+        c_end = concurrent_data.rows[-1]
+        c_peak = max(concurrent_data.rows, key=lambda r: r.agg_gbps)
+        c_min_kb = min(r.vmhwm_kb for r in concurrent_data.rows)
+        c_max_kb = max(r.vmhwm_kb for r in concurrent_data.rows)
+        c_n = concurrent_data.num_tools
+        lines.append(
+            f"| [**All {c_n} concurrent** ({c_end.agg_label} agg)](concurrent-all.md) | {fmt_elapsed(c_end.wall_ms)} | {fmt_gbps(c_end.agg_gbps)} (agg) | {fmt_gbps(c_peak.agg_gbps)} ({c_peak.scale} / {c_peak.agg_label} agg) | {fmt_mb(c_min_kb)} → {fmt_mb(c_max_kb)} ({c_n}t) | [`concurrent-all.svg`](../charts/tools/concurrent-all.svg) |"
         )
 
     lines.extend(
@@ -835,7 +1261,7 @@ def render_index_md(
             "## Reproduce",
             "",
             "```sh",
-            "# Sweep all 9 built-in tools (1 -> 100B, 10x steps)",
+            f"# Sweep all {n_tools} built-in tools (1 -> 100B, 10x steps)",
             "zig build bench-tools-sweep -Doptimize=ReleaseFast",
             "",
             "# Sweep a single tool",
@@ -854,6 +1280,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Generate per-tool benchmark SVGs and Markdown docs.")
     parser.add_argument("--tool-dir", type=pathlib.Path, default=pathlib.Path("/tmp"))
     parser.add_argument("--core-dir", type=pathlib.Path, default=pathlib.Path("/tmp"))
+    parser.add_argument(
+        "--concurrent-log",
+        type=pathlib.Path,
+        default=pathlib.Path("/tmp/sweep-concurrent-10b.txt"),
+    )
     args = parser.parse_args()
 
     CHARTS_DIR.mkdir(parents=True, exist_ok=True)
@@ -873,6 +1304,20 @@ def main() -> None:
         md_path = DOCS_DIR / f"{tname}.md"
         md_path.write_text(render_tool_md(tname, kernel_name, desc, rows), encoding="utf-8")
 
+    concurrent_data: ConcurrentSweep | None = None
+    svg_count = len(tool_data) + 1
+    md_count = len(tool_data) + 2
+    if args.concurrent_log and args.concurrent_log.exists():
+        concurrent_data = parse_concurrent_log(args.concurrent_log)
+        conc_svg_path = CHARTS_DIR / "concurrent-all.svg"
+        conc_svg_path.write_text(render_concurrent_svg(concurrent_data), encoding="utf-8")
+        ET.parse(conc_svg_path)
+        (DOCS_DIR / "concurrent-all.md").write_text(
+            render_concurrent_md(concurrent_data), encoding="utf-8"
+        )
+        svg_count += 1
+        md_count += 1
+
     core_data: dict[str, list[SweepRow]] = {}
     for kname, _, _, _ in CORE_META:
         log_path = args.core_dir / f"res_{kname}.txt"
@@ -883,10 +1328,12 @@ def main() -> None:
     ET.parse(core_svg_path)
 
     (DOCS_DIR / "core.md").write_text(render_core_md(core_data), encoding="utf-8")
-    (DOCS_DIR / "README.md").write_text(render_index_md(tool_data, core_data), encoding="utf-8")
+    (DOCS_DIR / "README.md").write_text(
+        render_index_md(tool_data, core_data, concurrent_data), encoding="utf-8"
+    )
 
-    print(f"Generated {len(tool_data) + 1} SVGs in {CHARTS_DIR}")
-    print(f"Generated {len(tool_data) + 2} Markdown files in {DOCS_DIR}")
+    print(f"Generated {svg_count} SVGs in {CHARTS_DIR}")
+    print(f"Generated {md_count} Markdown files in {DOCS_DIR}")
 
 
 if __name__ == "__main__":

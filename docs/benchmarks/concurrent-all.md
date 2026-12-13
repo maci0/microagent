@@ -1,43 +1,47 @@
-# All 9 Built-In Tools Concurrent — 1 → 100B Scaling Benchmark (900B Aggregate)
+# All 14 Built-In Tools Concurrent — 1 → 10B Scaling Benchmark (140B Aggregate)
 
-![All 9 built-in tools concurrent 1 to 100B benchmark](../charts/tools/concurrent-all.svg)
+![All 14 built-in tools concurrent 1 to 10B benchmark](../charts/tools/concurrent-all.svg)
 
-- **Workload:** All 9 built-in tools (`read`, `write`, `edit`, `multi_edit`, `todo`, `search`, `ast`, `git`, `bash`) running simultaneously on 9 OS threads, synchronized at a futex start barrier per scale step (`Zig 0.17.1`, `ReleaseFast`, `x86_64` Linux, 2 vCPU).
-- **900B wall-clock time (`100B` per tool × 9):** `288.48 s` (`288475.641 ms`)
-- **900B aggregate throughput:** `3.12 GB/s` (peak `3.15 GB/s` at `1B` / `9B` aggregate)
-- **Fastest / slowest tool at `100B`:** `write` (`1.21 s`) / `bash` (`288.48 s`)
-- **Combined 9-thread Peak RSS (`VmHWM`):** `5.42 MB` → `7.52 MB` (`7,516 kB`, bounded `O(1)` across 12 orders of magnitude)
+- **Workload:** All 14 built-in tools (`read`, `write`, `edit`, `multi_edit`, `todo`, `search`, `ast`, `git`, `bash`, `outline`, `fetch`, `image`, `subagent`, `lsp`) running simultaneously on 14 OS threads, synchronized at a futex start barrier per scale step (`Zig 0.17.1`, `ReleaseFast`, `x86_64` Linux, 2 vCPU).
+- **140B wall-clock time (`10B` per tool × 14):** `61.93 s` (`61931.448 ms`)
+- **140B aggregate throughput:** `2.26 GB/s` (peak `2.42 GB/s` at `100M` / `1.4B` aggregate)
+- **Fastest / slowest tool at `10B`:** `write` (`113.6 ms`) / `bash` (`61.91 s`)
+- **Combined 14-thread Peak RSS (`VmHWM`):** `7.03 MB` → `9.28 MB` (`9,276 kB`, bounded `O(1)` across 11 orders of magnitude)
 
-## Full 1 → 100B Sweep Table (9 → 900B Aggregate)
+## Full 1 → 10B Sweep Table (14 → 140B Aggregate)
 
 | Scale / Tool | Aggregate Bytes | Wall-Clock (ms) | Aggregate (GB/s) | Fastest Tool (ms) | Slowest Tool (ms) | Combined Peak RSS (`VmHWM`) |
 | --- | ---: | ---: | ---: | --- | --- | ---: |
-| `1` | 9 (`9`) | 0.387 | 0.00 | `read` (0.000) | `todo` (0.015) | 5,416 kB (5.42 MB) |
-| `10` | 90 (`90`) | 0.266 | 0.00 | `read` (0.000) | `multi_edit` (0.014) | 5,428 kB (5.43 MB) |
-| `100` | 900 (`900`) | 0.076 | 0.01 | `read` (0.000) | `write` (0.003) | 5,428 kB (5.43 MB) |
-| `1K` | 9,000 (`9K`) | 0.291 | 0.03 | `read` (0.001) | `bash` (0.004) | 5,428 kB (5.43 MB) |
-| `10K` | 90,000 (`90K`) | 0.215 | 0.42 | `ast` (0.001) | `git` (0.110) | 5,444 kB (5.44 MB) |
-| `100K` | 900,000 (`900K`) | 0.811 | 1.11 | `write` (0.003) | `bash` (0.352) | 5,668 kB (5.67 MB) |
-| `1M` | 9,000,000 (`9M`) | 3.475 | 2.59 | `write` (0.005) | `bash` (2.476) | 7,428 kB (7.43 MB) |
-| `10M` | 90,000,000 (`90M`) | 30.195 | 2.98 | `write` (0.022) | `bash` (24.447) | 7,516 kB (7.52 MB) |
-| `100M` | 900,000,000 (`900M`) | 301.683 | 2.98 | `write` (0.174) | `bash` (301.331) | 7,516 kB (7.52 MB) |
-| `1B` | 9,000,000,000 (`9B`) | 2856.725 | 3.15 | `write` (1.755) | `bash` (2848.128) | 7,516 kB (7.52 MB) |
-| `10B` | 90,000,000,000 (`90B`) | 32130.973 | 2.80 | `write` (89.382) | `bash` (32123.540) | 7,516 kB (7.52 MB) |
-| `100B` | 900,000,000,000 (`900B`) | 288475.641 | 3.12 | `write` (1209.410) | `bash` (288475.347) | 7,516 kB (7.52 MB) |
+| `1` | 14 (`14`) | 0.224 | 0.00 | `git` (0.001) | `fetch` (0.013) | 7,028 kB (7.03 MB) |
+| `10` | 140 (`140`) | 0.275 | 0.00 | `read` (0.000) | `multi_edit` (0.013) | 7,040 kB (7.04 MB) |
+| `100` | 1,400 (`1.4K`) | 0.277 | 0.01 | `subagent` (0.000) | `outline` (0.013) | 7,048 kB (7.05 MB) |
+| `1K` | 14,000 (`14K`) | 0.241 | 0.06 | `read` (0.000) | `bash` (0.007) | 7,048 kB (7.05 MB) |
+| `10K` | 140,000 (`140K`) | 1.015 | 0.14 | `ast` (0.002) | `git` (0.525) | 7,064 kB (7.06 MB) |
+| `100K` | 1,400,000 (`1.4M`) | 1.065 | 1.31 | `write` (0.004) | `image` (0.631) | 7,376 kB (7.38 MB) |
+| `1M` | 14,000,000 (`14M`) | 6.908 | 2.03 | `search` (0.004) | `fetch` (3.490) | 9,188 kB (9.19 MB) |
+| `10M` | 140,000,000 (`140M`) | 65.448 | 2.14 | `write` (0.019) | `bash` (63.390) | 9,276 kB (9.28 MB) |
+| `100M` | 1,400,000,000 (`1.4B`) | 579.600 | 2.42 | `write` (0.177) | `todo` (574.866) | 9,276 kB (9.28 MB) |
+| `1B` | 14,000,000,000 (`14B`) | 6046.781 | 2.32 | `write` (1.755) | `bash` (6030.414) | 9,276 kB (9.28 MB) |
+| `10B` | 140,000,000,000 (`140B`) | 61931.448 | 2.26 | `write` (113.614) | `bash` (61909.946) | 9,276 kB (9.28 MB) |
 
-## Per-Tool Concurrent Breakdown at `100B` (`900B` Aggregate)
+## Per-Tool Concurrent Breakdown at `10B` (`140B` Aggregate)
 
 | Tool | Concurrent Elapsed (ms) | Per-Tool Throughput (GB/s) | % of Wall-Clock |
 | --- | ---: | ---: | ---: |
-| `read` | 33361.227 | 3.00 | 11.56% |
-| `write` | 1209.410 | 82.68 | 0.42% |
-| `edit` | 36958.014 | 2.71 | 12.81% |
-| `multi_edit` | 78981.358 | 1.27 | 27.38% |
-| `todo` | 229812.544 | 0.44 | 79.66% |
-| `search` | 1771.609 | 56.45 | 0.61% |
-| `ast` | 1546.588 | 64.66 | 0.54% |
-| `git` | 4316.184 | 23.17 | 1.50% |
-| `bash` | 288475.347 | 0.35 | 100.00% |
+| `read` | 6782.967 | 1.47 | 10.95% |
+| `write` | 113.614 | 88.02 | 0.18% |
+| `edit` | 7796.062 | 1.28 | 12.59% |
+| `multi_edit` | 20676.714 | 0.48 | 33.39% |
+| `todo` | 58692.641 | 0.17 | 94.77% |
+| `search` | 150.613 | 66.40 | 0.24% |
+| `ast` | 131.434 | 76.08 | 0.21% |
+| `git` | 605.811 | 16.51 | 0.98% |
+| `bash` | 61909.946 | 0.16 | 99.97% |
+| `outline` | 31606.434 | 0.32 | 51.03% |
+| `fetch` | 47564.313 | 0.21 | 76.80% |
+| `image` | 38280.353 | 0.26 | 61.81% |
+| `subagent` | 3316.811 | 3.01 | 5.36% |
+| `lsp` | 46120.808 | 0.22 | 74.47% |
 
 ## Reproduce
 
@@ -46,7 +50,7 @@ zig build-exe -OReleaseFast -target x86_64-native -mcpu baseline \
   --dep tool -Mroot=bench/concurrent_all.zig \
   -OReleaseFast -target x86_64-native -mcpu baseline -Mtool=src/tool.zig \
   -femit-bin=/tmp/bench-concurrent-all
-/tmp/bench-concurrent-all
+/tmp/bench-concurrent-all --max 10000000000
 ```
 
 [All tool benchmarks](README.md)

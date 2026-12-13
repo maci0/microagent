@@ -29,7 +29,7 @@
 
 ```sh
 zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool search
-# Or sweep all 9 built-in tools:
+# Or sweep all 14 built-in tools:
 zig build bench-tools-sweep -Doptimize=ReleaseFast
 ```
 

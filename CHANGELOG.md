@@ -14,6 +14,32 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.57.0] - 2026-12-12
+
+### Added
+
+- **Opt-in scoped `subagent` tool via self-exec** (`src/subagent.zig`, `src/config.zig`,
+  `src/tool.zig`, `src/main.zig`):
+  - Enable via `subagent = true` in `config.toml` (off by default, 0 kB RSS overhead when disabled).
+  - Spawns a child `microagent` with isolated context, capped turn budget (`1..32`, default `8`),
+    timeout kill in an isolated process group, and `MICROAGENT_SUBAGENT_DEPTH` nesting limit
+    (max depth 2) to prevent recursive fork bombs.
+- **Opt-in lightweight `[lsp]` diagnostics tool** (`src/lsp.zig`, `src/config.zig`,
+  `src/tool.zig`, `src/main.zig`):
+  - Configure `[lsp]` (`command = "zls"` / `pyright-langserver --stdio` / `rust-analyzer`,
+    `timeout_ms = 10000`) in `config.toml` (unconfigured by default, 0 kB RSS overhead).
+  - Queries compiler/type diagnostics over bounded stdio JSON-RPC (`Content-Length` framing) with
+    a single-pass 16-byte SIMD `textDocument/publishDiagnostics` parser (`4.17 us` per 4 KiB
+    frame, `0.74 GB/s`).
+- **All-features-on benchmark and 14-tool `1 -> 100B` benchmark suite**
+  (`bench/memory_all_features.py`, `docs/benchmarks/`, `docs/charts/tools/`):
+  - Expanded `bench/memory_all_features.py` to enable every opt-in feature simultaneously
+    (Landlock sandbox, `AGENTS.md`, `SKILL.md`, live HTTP MCP, OTLP OTEL, `[hooks]`, `fetch`,
+    `subagent`, `[lsp]`, `--image`, `--output-schema`, `--output-file`, `deny_commands`,
+    and session logs).
+  - Added `1 -> 100B` per-tool benchmark docs and SVGs for `outline`, `fetch`, `image`,
+    `subagent`, and `lsp`, and expanded the concurrent all-tools benchmark to all 14 tools.
+
 ## [0.56.0] - 2026-12-12
 
 ### Added
@@ -4657,7 +4683,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.56.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.57.0...HEAD
+[0.57.0]: https://github.com/maci0/microagent/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/maci0/microagent/compare/v0.55.0...v0.56.0
 [0.55.0]: https://github.com/maci0/microagent/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/maci0/microagent/compare/v0.53.0...v0.54.0

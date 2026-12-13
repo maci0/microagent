@@ -280,4 +280,14 @@ runnable check behind for non-trivial logic.
 # private/loopback hosts blocked). Default false (0 kB RSS overhead when off).
 # fetch = false
 
+# Opt-in scoped `subagent` tool via self-exec (depth-capped, isolated context).
+# Default false (0 kB RSS overhead when off).
+# subagent = false
+
+# Opt-in lightweight LSP diagnostics server (stdio JSON-RPC).
+# Default unconfigured (0 kB RSS overhead when off).
+# [lsp]
+# command = "zls"
+# timeout_ms = 10000
+
 

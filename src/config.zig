@@ -346,6 +346,8 @@ pub const Config = struct {
     fsync: bool = false,
     /// Opt-in built-in `fetch` tool for reading HTTP/HTTPS pages (SSRF-guarded).
     fetch: bool = false,
+    /// Opt-in scoped `subagent` tool via self-exec (depth-capped, isolated context).
+    subagent: bool = false,
     base_url: []const u8 = "",
     api_key: []const u8 = "",
     /// Optional reasoning level, overridden by the environment and CLI.
@@ -387,6 +389,8 @@ pub const Config = struct {
     sandbox: Sandbox = .{},
     /// Lifecycle hook commands run around tool calls and session stop.
     hooks: Hooks = .{},
+    /// Opt-in lightweight LSP diagnostics server (`[lsp]`).
+    lsp: Lsp = .{},
     /// The first `[sandbox]` line the reader could not use, which the run stops
     /// on and which is not also `problem`: that one is reported as a default
     /// kept, and a run that does not start has kept nothing.
@@ -436,6 +440,16 @@ pub const Hooks = struct {
 
     pub fn anyEnabled(self: Hooks) bool {
         return self.pre_tool != null or self.post_tool != null or self.on_edit != null or self.on_stop != null;
+    }
+};
+
+/// Opt-in lightweight LSP diagnostics server configured under `[lsp]`.
+pub const Lsp = struct {
+    command: ?[]const u8 = null,
+    timeout_ms: u32 = 10_000,
+
+    pub fn isEnabled(self: Lsp) bool {
+        return self.command != null;
     }
 };
 
@@ -562,7 +576,7 @@ pub const Problem = struct {
 };
 
 /// The section the lines after a header belong to.
-const Section = enum { top, sandbox, hooks, mcp, tool, model_limits, other };
+const Section = enum { top, sandbox, hooks, lsp, mcp, tool, model_limits, other };
 
 /// Whether `name` was already declared as a table in this file, recording it
 /// when it was not. `[[mcp]]` is an array of tables and is not asked about
@@ -635,6 +649,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             const is_model_limits = std.mem.startsWith(u8, header.name, "model_limits.") or std.mem.eql(u8, header.name, "model_limits");
             const is_sandbox = std.mem.eql(u8, header.name, "sandbox");
             const is_hooks = std.mem.eql(u8, header.name, "hooks");
+            const is_lsp = std.mem.eql(u8, header.name, "lsp");
             const is_tools = std.mem.eql(u8, header.name, "tools") or std.mem.startsWith(u8, header.name, "tools.");
             // A table declared twice says two things about one setting, and only
             // the last of them is in force. `[[mcp]]` is an array of tables, so
@@ -661,6 +676,14 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
                     section = .other;
                 } else {
                     section = .hooks;
+                }
+            } else if (is_lsp) {
+                open = null;
+                if (header.array) {
+                    config.note(.{ .key = line, .kind = .unknown_key });
+                    section = .other;
+                } else {
+                    section = .lsp;
                 }
             } else if (is_model_limits) {
                 open = null;
@@ -772,6 +795,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             .top => topKey(&config, arena, &lines, key, value),
             .sandbox => sandboxOnly(&config, arena, key, value),
             .hooks => hooksKey(&config, arena, key, value),
+            .lsp => lspKey(&config, arena, key, value),
             .mcp => if (open) |server| serverKey(&config, arena, server, key, value),
             .tool => if (open_tool) |target| toolKey(arena, &config, target, &presets, key, value),
             // The `.other` lines are already past the guard above, so there is
@@ -1076,6 +1100,11 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
             return config.note(.{ .key = key, .kind = .bad_value });
         return;
     }
+    if (std.mem.eql(u8, key, "subagent")) {
+        config.subagent = parseBool(value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
     if (std.mem.eql(u8, key, "base_url")) return topString(arena, config, key, value_text, &config.base_url);
     if (std.mem.eql(u8, key, "api_key")) return topString(arena, config, key, value_text, &config.api_key);
     if (std.mem.eql(u8, key, "reasoning_effort")) return topString(arena, config, key, value_text, &config.reasoning_effort);
@@ -1223,6 +1252,31 @@ noinline fn hooksKey(config: *Config, arena: std.mem.Allocator, key: []const u8,
         if (number < 100 or number > 60_000)
             return config.note(.{ .key = key, .kind = .bad_value });
         config.hooks.timeout_ms = number;
+        return;
+    }
+    config.note(.{ .key = key, .kind = .unknown_key });
+}
+
+/// A key under `[lsp]`. Cold and out-of-line so default configs without `[lsp]`
+/// do not pull its parsing logic into the hot text pages.
+noinline fn lspKey(config: *Config, arena: std.mem.Allocator, key: []const u8, value_text: []const u8) void {
+    @branchHint(.cold);
+    if (std.mem.eql(u8, key, "command")) {
+        const value = stringValue(arena, value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        if (std.mem.indexOfScalar(u8, value, 0) != null)
+            return config.note(.{ .key = key, .kind = .bad_value });
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        config.lsp.command = if (trimmed.len == 0) null else trimmed;
+        return;
+    }
+    if (std.mem.eql(u8, key, "timeout_ms")) {
+        const raw = std.mem.trim(u8, stripComment(value_text), " \t");
+        const number = parseDecimalU32(raw) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        if (number < 100 or number > 60_000)
+            return config.note(.{ .key = key, .kind = .bad_value });
+        config.lsp.timeout_ms = number;
         return;
     }
     config.note(.{ .key = key, .kind = .unknown_key });

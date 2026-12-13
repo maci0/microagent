@@ -2,7 +2,7 @@
 
 Complete 12-order-of-magnitude (`1` → `100B` bytes, 10x steps) sweep results and charts for every built-in tool and core engine hotpath (`Zig 0.17.1`, `ReleaseFast`, `x86_64` Linux).
 
-## Built-In Tools (9 Tools)
+## Built-In Tools (14 Tools)
 
 | Tool | 100B Elapsed | 100B Steady-State | Peak Throughput | Flat / Peak `VmHWM` | Chart |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -15,7 +15,12 @@ Complete 12-order-of-magnitude (`1` → `100B` bytes, 10x steps) sweep results a
 | [`ast`](ast.md) | 519.4 ms | 192.5 GB/s | 408.6 GB/s (100M) | 3.03 MB → 3.12 MB | [`ast.svg`](../charts/tools/ast.svg) |
 | [`git`](git.md) | 2.50 s | 39.93 GB/s | 93.54 GB/s (1M) | 3.09 MB → 3.12 MB | [`git.svg`](../charts/tools/git.svg) |
 | [`bash`](bash.md) | 547.38 s | 0.18 GB/s | 0.36 GB/s (10K) | 3.10 MB (3,096 kB) | [`bash.svg`](../charts/tools/bash.svg) |
-| [**All 9 concurrent** (900B agg)](concurrent-all.md) | 288.48 s | 3.12 GB/s (agg) | 3.15 GB/s (1B / 9B agg) | 5.42 MB → 7.52 MB (9t) | [`concurrent-all.svg`](../charts/tools/concurrent-all.svg) |
+| [`outline`](outline.md) | 77.03 s | 1.30 GB/s | 1.30 GB/s (10B) | 3.25 MB → 3.31 MB | [`outline.svg`](../charts/tools/outline.svg) |
+| [`fetch`](fetch.md) | 141.67 s | 0.71 GB/s | 0.74 GB/s (10M) | 3.31 MB → 3.41 MB | [`fetch.svg`](../charts/tools/fetch.svg) |
+| [`image`](image.md) | 97.53 s | 1.03 GB/s | 1.05 GB/s (100M) | 3.24 MB → 3.42 MB | [`image.svg`](../charts/tools/image.svg) |
+| [`subagent`](subagent.md) | 5.68 s | 17.60 GB/s | 18.42 GB/s (1M) | 3.25 MB → 3.36 MB | [`subagent.svg`](../charts/tools/subagent.svg) |
+| [`lsp`](lsp.md) | 123.23 s | 0.81 GB/s | 0.85 GB/s (100K) | 3.31 MB → 3.38 MB | [`lsp.svg`](../charts/tools/lsp.svg) |
+| [**All 14 concurrent** (140B agg)](concurrent-all.md) | 61.93 s | 2.26 GB/s (agg) | 2.42 GB/s (100M / 1.4B agg) | 7.03 MB → 9.28 MB (14t) | [`concurrent-all.svg`](../charts/tools/concurrent-all.svg) |
 
 ## Core Engine Hotpaths (6 Kernels)
 
@@ -33,7 +38,7 @@ See [Core Engine 1 → 100B Benchmarks](core.md) and [`core-100b.svg`](../charts
 ## Reproduce
 
 ```sh
-# Sweep all 9 built-in tools (1 -> 100B, 10x steps)
+# Sweep all 14 built-in tools (1 -> 100B, 10x steps)
 zig build bench-tools-sweep -Doptimize=ReleaseFast
 
 # Sweep a single tool

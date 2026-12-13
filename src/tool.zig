@@ -4317,6 +4317,112 @@ pub noinline fn runFetchTool(
     };
 }
 
+/// Dispatches the opt-in scoped `subagent` tool via self-exec with a capped
+/// turn budget and nesting-depth guard (`MICROAGENT_SUBAGENT_DEPTH`).
+pub noinline fn runSubagentTool(
+    io: Io,
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) ![]const u8 {
+    @branchHint(.cold);
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch
+        return "error: tool arguments are not valid JSON";
+    const args = switch (parsed.value) {
+        .object => |o| o,
+        else => return "error: tool arguments must be an object",
+    };
+    const prompt = chat.str(args.get("prompt")) orelse return "error: missing prompt";
+    if (prompt.len == 0) return "error: missing prompt";
+    const bold = (if (environ_map) |e| net.colorEnabled(e) else true) and (Io.File.stderr().isTty(io) catch false);
+    const shown = chat.safeText(arena, prompt, max_detail_bytes);
+    const gutter = if (bold)
+        try arena.print("\u{23fa} \u{1b}[1msubagent\u{1b}[0m: {s}\n", .{shown})
+    else
+        try arena.print("\u{23fa} subagent: {s}\n", .{shown});
+    net.writeErr(io, gutter);
+    const max_turns: u32 = blk: {
+        const v = countArg(args.get("max_turns")) orelse subagent.default_max_turns;
+        break :blk @intCast(@max(1, @min(v, subagent.max_allowed_turns)));
+    };
+    const timeout_ms: u32 = blk: {
+        const v = countArg(args.get("timeout_ms")) orelse subagent.default_timeout_ms;
+        break :blk @intCast(@max(1_000, @min(v, 300_000)));
+    };
+    const env_map = environ_map orelse return "error: subagent requires process environment";
+    const depth = subagent.parseDepth(env_map.get(subagent.depth_env_var)) catch
+        return "error: maximum subagent nesting depth exceeded";
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe_len = std.process.executablePath(io, &exe_buf) catch |err|
+        return arena.print("error: could not locate microagent binary ({s})", .{@errorName(err)});
+    return subagent.run(io, arena, exe_buf[0..exe_len], prompt, max_turns, timeout_ms, depth, env_map) catch |err| switch (err) {
+        error.MaxSubagentDepthExceeded => "error: maximum subagent nesting depth exceeded",
+        error.EmptyPrompt => "error: missing prompt",
+        else => arena.print("error: subagent failed ({s})", .{@errorName(err)}),
+    };
+}
+
+fn lspLanguageId(path: []const u8) []const u8 {
+    return switch (outline_mod.detectLang(path)) {
+        .zig => "zig",
+        .rust => "rust",
+        .go => "go",
+        .c_cpp => if (std.mem.endsWith(u8, path, ".c") or std.mem.endsWith(u8, path, ".h")) "c" else "cpp",
+        .python => "python",
+        .js_ts => if (std.mem.endsWith(u8, path, ".ts") or std.mem.endsWith(u8, path, ".tsx")) "typescript" else "javascript",
+        .shell => "shellscript",
+        .markdown => "markdown",
+        .unknown => "plaintext",
+    };
+}
+
+/// Dispatches the opt-in `lsp` diagnostics tool against the configured `[lsp]` server.
+pub noinline fn runLspTool(
+    io: Io,
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+    server_cmd: []const u8,
+    timeout_ms: u32,
+    environ_map: ?*const std.process.Environ.Map,
+) ![]const u8 {
+    @branchHint(.cold);
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch
+        return "error: tool arguments are not valid JSON";
+    const args = switch (parsed.value) {
+        .object => |o| o,
+        else => return "error: tool arguments must be an object",
+    };
+    const path = chat.str(args.get("path")) orelse return "error: missing path";
+    if (path.len == 0) return "error: missing path";
+    if (isCredentialPath(path)) return "error: refusing to read credentials file";
+    const bold = (if (environ_map) |e| net.colorEnabled(e) else true) and (Io.File.stderr().isTty(io) catch false);
+    const shown = chat.safeText(arena, path, max_detail_bytes);
+    const gutter = if (bold)
+        try arena.print("\u{23fa} \u{1b}[1mlsp\u{1b}[0m: {s}\n", .{shown})
+    else
+        try arena.print("\u{23fa} lsp: {s}\n", .{shown});
+    net.writeErr(io, gutter);
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(512 * 1024)) catch |err|
+        return arena.print("error: could not read file ({s})", .{@errorName(err)});
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd_len = std.process.currentPath(io, &cwd_buf) catch |err|
+        return arena.print("error: could not resolve cwd ({s})", .{@errorName(err)});
+    const cwd = cwd_buf[0..cwd_len];
+    const root_uri = try arena.print("file://{s}", .{cwd});
+    const file_uri = if (std.fs.path.isAbsolute(path))
+        try arena.print("file://{s}", .{path})
+    else
+        try arena.print("file://{s}/{s}", .{ cwd, path });
+    var argv: std.ArrayList([]const u8) = .empty;
+    var tok = std.mem.tokenizeAny(u8, server_cmd, " \t");
+    while (tok.next()) |part| try argv.append(arena, part);
+    if (argv.items.len == 0) return "error: [lsp] command is empty";
+    const diags = lsp.queryDiagnostics(io, arena, argv.items, root_uri, file_uri, lspLanguageId(path), content, timeout_ms) catch |err|
+        return arena.print("error: lsp failed ({s})", .{@errorName(err)});
+    if (diags.len == 0) return "(no diagnostics)";
+    return diags;
+}
+
 inline fn skipJsonWs(s: []const u8, pos: *usize) void {
     var i = pos.*;
     while (i < s.len) : (i += 1) {

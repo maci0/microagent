@@ -31,19 +31,8 @@ record rejected proposals and their reasons under
 
 ## Zero-footprint roadmap candidates
 
-Because `.rodata.hot` (< 64 kB), `.rodata.cold`, `.hot`, and zero-work startup guards keep
-untriggered code and strings off resident pages, each opt-in feature below adds 0 kB to
-default-run peak RSS when unconfigured (using `chat.coldBytes` and cold/early guards):
-
-- **Scoped subagents via self-exec.** Spawn a sandboxed child `microagent` (~0.5 MB RSS,
-  ~130 us startup) with a capped turn/token budget and isolated context that returns to
-  0 kB on exit.
-- **Lightweight LSP diagnostics (reusing stdio JSON-RPC).** Reuse the bounded stdio
-  JSON-RPC framing from `src/mcp.zig` behind an opt-in `[lsp]` config to query
-  `zls`, `pyright`, `rust-analyzer`, or `tsserver` for compiler/type errors right after
-  edits, at 0 kB RSS when unconfigured.
-- **All-features-on benchmark, scale sweep (1 to 100B), and hotpath fixing.** Benchmark
-  with every opt-in feature enabled simultaneously (sandbox, skills, MCP, OTEL, hooks,
-  fetch, outline, `--image`, subagent, LSP, `--output-schema`, `--output-file`, parallel
-  read-only tools, session log, compaction) across 10x scale sweeps and optimize any
-  hotpaths exposed with Callgrind flamegraphs.
+All 9 zero-footprint roadmap features (`parallel read-only tools`, `--output-schema`,
+`--output-file`, `--resume`/`--fork`, `[hooks]`, `outline`, opt-in `fetch`, `--image`,
+opt-in `subagent`, and opt-in `[lsp]` diagnostics) plus the all-features-on benchmark and
+1 -> 100B scale sweeps have shipped across `v0.54.0`–`v0.57.0` (see
+[CHANGELOG.md](../CHANGELOG.md)).

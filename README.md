@@ -22,14 +22,14 @@ Agent CLIs are built for a person at a terminal: a TUI, a node or python runtime
 plugins, session state. None of that helps when a script calls the agent in a loop or drops it into
 a container that has nothing installed. microagent is the other shape:
 
-- **~0.4 MB peak memory (1.4 MB with every feature on).** On x86_64 Linux (`ReleaseSmall`), peak
-  resident memory is **408 kB** (0.40 MB) for a single streamed frame, **536 kB** for 5,000 frames,
-  **920 kB** for 50,000 streamed frames, **700 kB** (0.68 MB) for `--version`, and **1,436 kB**
-  (1.40 MB) with every opt-in feature enabled simultaneously (Landlock sandbox, `AGENTS.md`,
-  `SKILL.md`, live MCP server, OTLP OpenTelemetry, `--output-schema`, `--output-file`,
-  `deny_commands`, and session log via `bench/memory_all_features.py`) in a
+- **~0.4–0.5 MB peak memory (1.62 MB with every feature on).** On x86_64 Linux (`ReleaseSmall`),
+  peak resident memory is **408–528 kB** (0.40–0.52 MB) for a single streamed frame, **536–656 kB**
+  for 5,000 frames, **700 kB** (0.68 MB) for `--version`, and **1,660 kB** (1.62 MB) with every
+  opt-in feature enabled simultaneously (Landlock sandbox, `AGENTS.md`, `SKILL.md`, live MCP server,
+  OTLP OpenTelemetry, `[hooks]`, `fetch`, `subagent`, `[lsp]`, `--image`, `--output-schema`,
+  `--output-file`, `deny_commands`, and session log via `bench/memory_all_features.py`) in a
   [loopback benchmark](docs/benchmark.md#memory-footprint) — 36x to 479x smaller at `--version`,
-  up to 815x smaller for a 1-frame run, and still 17.6x to 232x smaller with every feature on than
+  up to 815x smaller for a 1-frame run, and still 15.2x to 201x smaller with every feature on than
   other agent CLIs at `--version`.
 - **Billion-scale linear throughput.** Parses **1,000,000,000 SSE frames** (49 GB of JSON) in
   **36.09 s** (27.71 M frames/s, 1.36 GB/s) at a flat **1.63 MB** peak RSS, compacts a **1.06 GB**
@@ -82,7 +82,7 @@ $ make memory                                                 # loopback peak re
 $ python3 bench/maxrss.py ./zig-out/bin/microagent --version  # peak resident kB
 700
 $ python3 bench/memory_all_features.py ./zig-out/bin/microagent
-all-features (   1 frames): 1436 kB median (1.40 MB)
+all-features (   1 frames): 1660 kB median (1.62 MB)
 ```
 
 The release assets and `make` use `ReleaseSmall`, the release mode with the smallest footprint;
@@ -114,7 +114,7 @@ in a release. Each asset also carries a SLSA provenance attestation from the
 release workflow, verifiable with `gh attestation verify`. Pick your machine's target:
 
 ```sh
-v=v0.56.0 t=x86_64-linux-musl
+v=v0.57.0 t=x86_64-linux-musl
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t.sha256
 # GNU coreutils spells it sha256sum, macOS ships shasum; both read the same
@@ -201,19 +201,22 @@ and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_
 
 ## Status
 
-Version 0.56.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
+Version 0.57.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; parallel read-only tool calls (`read`, `search`, `git`, `ast`,
-`skill`); structured output (`--output-schema`) and atomic answer capture (`--output-file`);
-session resume and fork (`--resume <id|last>`, `--fork <id>`); lifecycle hooks (`[hooks]`);
-an interactive session with `--repl`; repository instructions read
-from `AGENTS.md`; skills; MCP servers over stdio and over HTTP; the Agent Client Protocol
-(`microagent acp`) for editor and harness clients; the session log; OpenTelemetry export;
-verified self-update; reproducible release builds for Linux and macOS.
+`outline`, `fetch`, `lsp`, `skill`); symbol outline and repo-map (`outline`); opt-in SSRF-guarded
+web fetch (`fetch = true`); multimodal image attachments (`--image <path>`); structured output
+(`--output-schema`) and atomic answer capture (`--output-file`); session resume and fork
+(`--resume <id|last>`, `--fork <id>`); lifecycle hooks (`[hooks]`); opt-in scoped self-exec
+subagents (`subagent = true`); opt-in lightweight stdio LSP diagnostics (`[lsp]`); nonblocking
+kernel writeback (`fsync = false` default); an interactive session with `--repl`; repository
+instructions read from `AGENTS.md`; skills; MCP servers over stdio and over HTTP; the Agent
+Client Protocol (`microagent acp`) for editor and harness clients; the session log;
+OpenTelemetry export; verified self-update; reproducible release builds for Linux and macOS.
 
-Deliberately absent: a TUI and Windows builds. Not built yet: subagents and
-language-server tools; [docs/todo.md](docs/todo.md) says what would settle each.
-What the harness costs, and which optimizations were measured and rejected, is in
-[docs/performance.md](docs/performance.md).
+Deliberately absent: a TUI and Windows builds. Future candidates are tracked in
+[docs/todo.md](docs/todo.md). What the harness costs, and which optimizations were measured and
+rejected, is in [docs/performance.md](docs/performance.md), with per-tool and all-14-tools
+concurrent `1 -> 100B` sweeps in [docs/benchmarks/](docs/benchmarks/README.md).
 
 Known limits: credential protection is a filename rule, so a key file with an unrecognized name, or
 a path a command builds at run time, is still readable. [docs/threat-model.md](docs/threat-model.md)

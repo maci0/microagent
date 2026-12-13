@@ -244,10 +244,24 @@ const tools_json =
 const fetch_tool_json_raw =
     \\{"type":"function","function":{"name":"fetch","description":"Fetch a public HTTP/HTTPS URL and return plain text (HTML stripped, private/loopback hosts blocked).","parameters":{"type":"object","properties":{"url":{"type":"string","description":"HTTP or HTTPS URL"},"max_bytes":{"type":"integer","description":"Max response bytes, default 32768"}},"required":["url"]}}}
 ;
+const subagent_tool_json_raw =
+    \\{"type":"function","function":{"name":"subagent","description":"Run a scoped child microagent with isolated context and capped turn budget for exploration or subtasks.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"Task prompt for the child agent"},"max_turns":{"type":"integer","description":"Max turns for child agent (1-32, default 8)"},"timeout_ms":{"type":"integer","description":"Timeout in ms (default 60000)"}},"required":["prompt"]}}}
+;
+const lsp_tool_json_raw =
+    \\{"type":"function","function":{"name":"lsp","description":"Query the configured [lsp] language server for compiler/type diagnostics on a file.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Source file path to check"}},"required":["path"]}}}
+;
 var runtime_fetch_enabled: bool = false;
+var runtime_subagent_enabled: bool = false;
+var runtime_lsp: config_mod.Lsp = .{};
 
 fn fetchToolJson() []const u8 {
     return chat_mod.coldBytes(fetch_tool_json_raw);
+}
+fn subagentToolJson() []const u8 {
+    return chat_mod.coldBytes(subagent_tool_json_raw);
+}
+fn lspToolJson() []const u8 {
+    return chat_mod.coldBytes(lsp_tool_json_raw);
 }
 
 /// What the command line asked the binary to do before it does any work.
@@ -309,6 +323,8 @@ const Options = struct {
     image_paths: [image_mod.max_images][]const u8 = undefined,
     image_count: usize = 0,
     fetch_enabled: bool = false,
+    subagent_enabled: bool = false,
+    lsp: config_mod.Lsp = .{},
     repl: bool = false,
     model: []const u8 = default_model,
     /// Every model an ACP session may switch to, `model` among them; empty
@@ -754,7 +770,11 @@ fn runMain(init: std.process.Init) !u8 {
     opts.sandbox = loaded.sandbox;
     opts.hooks = loaded.hooks;
     opts.fetch_enabled = loaded.fetch;
+    opts.subagent_enabled = loaded.subagent;
+    opts.lsp = loaded.lsp;
     runtime_fetch_enabled = loaded.fetch;
+    runtime_subagent_enabled = loaded.subagent;
+    runtime_lsp = loaded.lsp;
     net.setSyncWrites(loaded.fsync);
     if (opts.sandbox.enabled) {
         try ensureSessionDir(io, arena, init.environ_map, opts.session_dir);
@@ -3132,6 +3152,8 @@ const LoadedConfig = struct {
     discover_models: bool,
     fsync: bool = false,
     fetch: bool = false,
+    subagent: bool = false,
+    lsp: config_mod.Lsp = .{},
     base_url: []const u8,
     api_key: []const u8,
     reasoning_effort: []const u8,
@@ -3183,6 +3205,8 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .discover_models = parsed.discover_models,
         .fsync = parsed.fsync,
         .fetch = parsed.fetch,
+        .subagent = parsed.subagent,
+        .lsp = parsed.lsp,
         .base_url = parsed.base_url,
         .api_key = parsed.api_key,
         .reasoning_effort = parsed.reasoning_effort,
@@ -5374,12 +5398,14 @@ fn builtinToolsJson(arena: std.mem.Allocator, disabled: std.EnumSet(chat_mod.Too
 /// `skill` tool, or one a connected MCP server lists. A run that offers none
 /// sends no `tools` member and no coding-agent prompt (`systemText`).
 fn offersTools(opts: Options) bool {
-    return opts.disabled_tools.count() != chat_mod.tools().len or opts.skills.items.len != 0 or opts.mcp.toolCount() != 0 or opts.fetch_enabled;
+    return opts.disabled_tools.count() != chat_mod.tools().len or opts.skills.items.len != 0 or opts.mcp.toolCount() != 0 or opts.fetch_enabled or opts.subagent_enabled or opts.lsp.isEnabled();
 }
 
 fn extraToolsJson(arena: std.mem.Allocator, opts: Options) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     if (opts.fetch_enabled) try parts.append(arena, fetchToolJson());
+    if (opts.subagent_enabled) try parts.append(arena, subagentToolJson());
+    if (opts.lsp.isEnabled()) try parts.append(arena, lspToolJson());
     if (opts.skills.items.len != 0) try parts.append(arena, skill_mod.tool_json);
     const remote = try opts.mcp.toolsJson(arena);
     if (remote.len != 0) try parts.append(arena, remote);
@@ -5426,8 +5452,8 @@ fn writeBodyPrefix(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options) !
 fn writeBodyPrefixWithTtl(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options, ttl: ?config_mod.CacheTtl) !void {
     try w.writeAll("{\"model\":");
     try chat_mod.writeJsonString(w, opts.model);
-    // Common fast path: default built-in tools, no MCP/skills/fetch, no cache breakpoint on tools.
-    if (opts.disabled_tools.count() == 0 and opts.mcp.items.len == 0 and opts.skills.items.len == 0 and !opts.fetch_enabled and ttl == null) {
+    // Common fast path: default built-in tools, no MCP/skills/fetch/subagent/lsp, no cache breakpoint on tools.
+    if (opts.disabled_tools.count() == 0 and opts.mcp.items.len == 0 and opts.skills.items.len == 0 and !opts.fetch_enabled and !opts.subagent_enabled and !opts.lsp.isEnabled() and ttl == null) {
         try w.writeAll(",\"tools\":");
         try w.writeAll(tools_json);
         try w.writeAll(if (opts.impersonate == .opencode)
@@ -7026,6 +7052,14 @@ fn dispatchCall(
         if (!runtime_fetch_enabled) return "error: fetch is disabled; set fetch = true in config.toml";
         return tool_mod.runFetchTool(io, arena, call.args.items, tool_env);
     }
+    if (std.mem.eql(u8, call.name, "subagent")) {
+        if (!runtime_subagent_enabled) return "error: subagent is disabled; set subagent = true in config.toml";
+        return tool_mod.runSubagentTool(io, arena, call.args.items, tool_env);
+    }
+    if (std.mem.eql(u8, call.name, "lsp")) {
+        const cmd = runtime_lsp.command orelse return "error: lsp is not configured; set [lsp] command in config.toml";
+        return tool_mod.runLspTool(io, arena, call.args.items, cmd, runtime_lsp.timeout_ms, tool_env);
+    }
     return tool_mod.runTool(io, arena, call, ceiling_ms, tool_env, deny_commands, writable_roots);
 }
 
@@ -7259,6 +7293,7 @@ fn isParallelReadOnly(name: []const u8, edit: bool) bool {
         std.mem.eql(u8, name, "ast") or
         std.mem.eql(u8, name, "outline") or
         std.mem.eql(u8, name, "fetch") or
+        std.mem.eql(u8, name, "lsp") or
         std.mem.eql(u8, name, skill_mod.tool_name);
 }
 

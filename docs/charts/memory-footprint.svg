@@ -56,8 +56,8 @@
   <text class="val-blue" x="210" y="178">0.68 MB</text>
 
   <text class="label-bold" x="194" y="206" text-anchor="end">microagent (all features on)</text>
-  <rect x="202" y="194" width="2.5" height="16" rx="0.8" fill="#d2a8ff"/>
-  <text class="val-purple" x="210" y="206">1.40 MB</text>
+  <rect x="202" y="194" width="2.8" height="16" rx="0.8" fill="#d2a8ff"/>
+  <text class="val-purple" x="210" y="206">1.62 MB</text>
 
   <text class="label" x="194" y="234" text-anchor="end">grok 1.0.41</text>
   <rect x="202" y="222" width="14.8" height="16" rx="3" fill="#6e7681"/>
@@ -89,14 +89,14 @@
   <text class="inset-title" x="308" y="150">microagent footprint</text>
   <text class="inset-green" x="308" y="169">1-frame:</text><text class="inset-green" x="474" y="169" text-anchor="end">0.40 MB</text>
   <text class="inset-blue" x="308" y="185">--version:</text><text class="inset-blue" x="474" y="185" text-anchor="end">0.68 MB</text>
-  <text class="inset-purple" x="308" y="201">all features:</text><text class="inset-purple" x="474" y="201" text-anchor="end">1.40 MB</text>
+  <text class="inset-purple" x="308" y="201">all features:</text><text class="inset-purple" x="474" y="201" text-anchor="end">1.62 MB</text>
   <line class="axis" x1="308" y1="211" x2="474" y2="211"/>
   <text class="inset-txt" x="308" y="227">vs claude:</text>
-  <text x="474" y="227" text-anchor="end"><tspan class="inset-green">92x</tspan><tspan class="inset-txt"> · </tspan><tspan class="inset-purple">26x</tspan></text>
+  <text x="474" y="227" text-anchor="end"><tspan class="inset-green">92x</tspan><tspan class="inset-txt"> · </tspan><tspan class="inset-purple">23x</tspan></text>
   <text class="inset-txt" x="308" y="244">vs opencode:</text>
-  <text x="474" y="244" text-anchor="end"><tspan class="inset-green">495x</tspan><tspan class="inset-txt"> · </tspan><tspan class="inset-purple">141x</tspan></text>
+  <text x="474" y="244" text-anchor="end"><tspan class="inset-green">495x</tspan><tspan class="inset-txt"> · </tspan><tspan class="inset-purple">122x</tspan></text>
   <text class="inset-txt" x="308" y="261">vs kimi:</text>
-  <text x="474" y="261" text-anchor="end"><tspan class="inset-green">815x</tspan><tspan class="inset-txt"> · </tspan><tspan class="inset-purple">232x</tspan></text>
+  <text x="474" y="261" text-anchor="end"><tspan class="inset-green">815x</tspan><tspan class="inset-txt"> · </tspan><tspan class="inset-purple">201x</tspan></text>
   <text class="inset-muted" x="308" y="282">smaller (1-frame · all features)</text>
 
   <text class="axis-txt" x="36" y="433">Competitors: --version · microagent: 1-frame, --version &amp; all-features</text>
