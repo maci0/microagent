@@ -312,10 +312,22 @@ fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, s
 }
 
 fn createSessionLogShown(io: Io, arena: std.mem.Allocator, session_dir: []const u8, pre_shown: ?[]const u8, stamp: u128) ?CreatedLog {
+    return createSessionLogImpl(io, arena, session_dir, pre_shown, stamp, false) catch null;
+}
+
+fn createSessionLogImpl(
+    io: Io,
+    arena: std.mem.Allocator,
+    session_dir: []const u8,
+    pre_shown: ?[]const u8,
+    stamp: u128,
+    ensure_dir_on_missing: bool,
+) error{DirFailed}!?CreatedLog {
     // The directory the notes below name is `MICROAGENT_SESSION_DIR` or a
     // path under `$HOME`: whatever the shell, a wrapper script or a container
     // image put there. It is escaped lazily only when a note is actually
     // written (or reused from `openAt`), so a clean open allocates nothing for it.
+    var dir_ensured = false;
     var attempt: usize = 0;
     while (attempt < session_name_attempts) : (attempt += 1) {
         var suffix_buf: [max_session_suffix_bytes]u8 = undefined;
@@ -340,6 +352,23 @@ fn createSessionLogShown(io: Io, arena: std.mem.Allocator, session_dir: []const 
         };
         var file = std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode, .lock = .exclusive }) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
+            error.FileNotFound, error.NotDir => |e| blk: {
+                if (ensure_dir_on_missing and !dir_ensured) {
+                    dir_ensured = true;
+                    ensureDir(io, arena, session_dir, "microagent: the session directory {s} could not be created ({s}); the rest of this run is not recorded\n") catch return error.DirFailed;
+                    break :blk std.Io.Dir.createFileAbsolute(io, path, .{ .exclusive = true, .permissions = log_file_mode, .lock = .exclusive }) catch |retry_err| switch (retry_err) {
+                        error.PathAlreadyExists => continue,
+                        else => |re| {
+                            const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
+                            net.note(io, arena, "microagent: a session log under {s} could not be created ({s}); this run records no usage\n", .{ shown, @errorName(re) });
+                            return null;
+                        },
+                    };
+                }
+                const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
+                net.note(io, arena, "microagent: a session log under {s} could not be created ({s}); this run records no usage\n", .{ shown, @errorName(e) });
+                return null;
+            },
             else => |e| {
                 const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
                 net.note(io, arena, "microagent: a session log under {s} could not be created ({s}); this run records no usage\n", .{ shown, @errorName(e) });
@@ -437,18 +466,11 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
     // watcher happens to read the store. It comes from the run arena because a
     // directory that is resolved and then not used, by a log that could not be
     // opened, has no owner to free it.
-    // Escaped once for the notes below, for the reason `createSessionLog`
-    // gives: the directory is a variable or a path under `$HOME`, and a value
-    // that is not text is written as the characters it is.
-    const shown = chat.safeTextAll(arena, session_dir);
     const resolved = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch |err| {
-        net.note(io, arena, "microagent: the working directory could not be read ({s}), so no session log is kept under {s}\n", .{ @errorName(err), shown });
+        net.note(io, arena, "microagent: the working directory could not be read ({s}), so no session log is kept under {s}\n", .{ @errorName(err), chat.safeTextAll(arena, session_dir) });
         return null;
     };
     const cwd = recordCwd(io, arena, env, resolved);
-    ensureDir(io, arena, session_dir, "microagent: the session directory {s} could not be created ({s}); the rest of this run is not recorded\n") catch {
-        return null;
-    };
     const stamp = logStamp(now_ns);
     // The comment ahead of this call is where the lock a prune takes is
     // described; the create and the prune are not one locked section: two
@@ -465,13 +487,13 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
     // clock set before 1970 reads zero, so every later run collides on the same
     // names. The prune below runs on that path too, so the retention window is
     // applied whether or not a log was opened.
-    const created = createSessionLogShown(io, arena, session_dir, shown, stamp);
-    _ = pruneSessionsToShown(io, arena, session_dir, shown, max_session_logs, now_ns);
+    const created = createSessionLogImpl(io, arena, session_dir, null, stamp, true) catch return null;
+    _ = pruneSessionsToShown(io, arena, session_dir, null, max_session_logs, now_ns);
     const opened = created orelse {
-        net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{shown});
+        net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{chat.safeTextAll(arena, session_dir)});
         return null;
     };
-    return .{ .file = opened.file, .id = opened.id, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .cwd_spelled_from = cwd, .model_spelled_from = model, .pinned_ns = now_ns, .pinned = .init(true), .scratch_arena = arena };
+    return .{ .file = opened.file, .id = opened.id, .cwd = cwd, .model = model, .dir = session_dir, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .cwd_spelled_from = cwd, .model_spelled_from = model, .pinned_ns = now_ns, .pinned = .init(true), .scratch_arena = arena };
 }
 
 const msgs_file_suffix = ".msgs.json";
@@ -568,24 +590,20 @@ fn saveConversationImpl(io: Io, arena: std.mem.Allocator, session: *const ?Sessi
     var closed = false;
     errdefer if (!closed) file.close(io);
     const write_ok = blk: {
+        var write_buf: [4096]u8 = undefined;
+        var fw = file.writerStreaming(io, &write_buf);
+        const w = &fw.interface;
+        w.writeAll("[") catch break :blk false;
+        w.writeAll(msgs) catch break :blk false;
         if (assistant_content) |content| {
-            var write_buf: [4096]u8 = undefined;
-            var fw = file.writerStreaming(io, &write_buf);
-            const w = &fw.interface;
-            w.writeAll("[") catch break :blk false;
-            w.writeAll(msgs) catch break :blk false;
             if (msgs.len > 0) w.writeAll(",") catch break :blk false;
             w.writeAll("{\"role\":\"assistant\",\"content\":") catch break :blk false;
             chat.writeJsonString(w, content) catch break :blk false;
-            w.writeAll("}]") catch break :blk false;
-            w.flush() catch break :blk false;
-            break :blk true;
-        } else {
-            file.writeStreamingAll(io, "[") catch break :blk false;
-            file.writeStreamingAll(io, msgs) catch break :blk false;
-            file.writeStreamingAll(io, "]") catch break :blk false;
-            break :blk true;
+            w.writeAll("}") catch break :blk false;
         }
+        w.writeAll("]") catch break :blk false;
+        w.flush() catch break :blk false;
+        break :blk true;
     };
     if (!write_ok) {
         file.close(io);
@@ -809,7 +827,22 @@ fn spelledAs(spelling: []const u8, text: []const u8, from: []const u8) bool {
 
 fn recordCwd(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, resolved: []const u8) []const u8 {
     const home = net.homeDir(env) orelse return resolved;
-    const root = homeSpelling(io, arena, net.trimEnvValue(home));
+    const raw_home = net.trimEnvValue(home);
+    const trimmed = std.mem.trimEnd(u8, raw_home, std.fs.path.sep_str);
+    // Fast path: `resolved` is already a `realpath`, so when it already equals
+    // or lies under the trimmed `$HOME` spelling, no extra `realpath($HOME)`
+    // syscall is needed (symlinked or APFS-normalized homes fall through to
+    // `homeSpelling` below).
+    if (trimmed.len > 0 and std.fs.path.isAbsolute(trimmed)) {
+        if (std.mem.eql(u8, resolved, trimmed)) return home_marker;
+        if (std.mem.startsWith(u8, resolved, trimmed)) {
+            const tail = resolved[trimmed.len..];
+            if (tail[0] == std.fs.path.sep) {
+                return arena.print("{s}{s}{s}", .{ home_marker, std.fs.path.sep_str, tail[1..] }) catch resolved;
+            }
+        }
+    }
+    const root = homeSpelling(io, arena, raw_home);
     if (root.len == 0 or !std.fs.path.isAbsolute(root)) return resolved;
     if (std.mem.eql(u8, resolved, root)) return home_marker;
     if (!std.mem.startsWith(u8, resolved, root)) return resolved;

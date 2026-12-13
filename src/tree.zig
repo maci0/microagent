@@ -16,7 +16,7 @@ pub const default_max_entries: usize = 200;
 ///
 /// Format: `<prefix><|-- |`-- ><name>[/][ (<human_size>)]\n`
 /// Designed for zero intermediate allocations and minimal overhead.
-pub fn formatTreeEntry(
+pub inline fn formatTreeEntry(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
     prefix: []const u8,
@@ -27,12 +27,13 @@ pub fn formatTreeEntry(
 ) !void {
     // Upper bound: prefix + 4 (connector) + name + 1 ('/') + 30 (" (<u64>.9 GB)") + 1 ('\n').
     const max_len = prefix.len + name.len + 36;
-    if (out.capacity - out.items.len < max_len) {
+    const len = out.items.len;
+    if (out.capacity - len < max_len) {
         @branchHint(.cold);
-        try out.ensureUnusedCapacity(allocator, max_len);
+        try growOut(allocator, out, max_len);
     }
 
-    const base: [*]u8 = out.items.ptr + out.items.len;
+    const base: [*]u8 = out.items.ptr + len;
     copySmall(base, prefix);
     var pos: usize = prefix.len;
 
@@ -57,16 +58,23 @@ pub fn formatTreeEntry(
         pos += 1;
     }
 
-    out.items.len += pos;
+    out.items.len = len + pos;
+}
+
+noinline fn growOut(allocator: std.mem.Allocator, out: *std.ArrayList(u8), max_len: usize) !void {
+    @branchHint(.cold);
+    try out.ensureUnusedCapacity(allocator, max_len);
 }
 
 inline fn copySmall(dst: [*]u8, src: []const u8) void {
     const n = src.len;
-    if (n <= 16) {
-        if (n >= 8) {
-            dst[0..8].* = src[0..8].*;
-            dst[n - 8 ..][0..8].* = src[n - 8 ..][0..8].*;
-        } else if (n >= 4) {
+    if (n >= 8 and n <= 16) {
+        dst[0..8].* = src[0..8].*;
+        dst[n - 8 ..][0..8].* = src[n - 8 ..][0..8].*;
+        return;
+    }
+    if (n < 8) {
+        if (n >= 4) {
             dst[0..4].* = src[0..4].*;
             dst[n - 4 ..][0..4].* = src[n - 4 ..][0..4].*;
         } else if (n >= 2) {
@@ -104,18 +112,25 @@ pub noinline fn renderTree(
     const depth_limit: usize = if (max_depth == 0) default_max_depth else max_depth;
     const entry_limit: usize = if (max_entries == 0) default_max_entries else max_entries;
 
-    var base_dir = if (std.fs.path.isAbsolute(root_dir))
-        try Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true })
-    else
-        try Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
-    defer base_dir.close(io);
-
     const is_root_rel = rel_path.len == 0 or std.mem.eql(u8, rel_path, ".");
-    var target_dir = if (is_root_rel)
-        base_dir
-    else
-        try base_dir.openDir(io, rel_path, .{ .iterate = true });
-    defer if (!is_root_rel) target_dir.close(io);
+    const is_cwd_root = std.mem.eql(u8, root_dir, ".");
+
+    var target_dir: Io.Dir = undefined;
+    if (is_cwd_root and !is_root_rel) {
+        target_dir = try Io.Dir.cwd().openDir(io, rel_path, .{ .iterate = true });
+    } else {
+        var base_dir = if (std.fs.path.isAbsolute(root_dir))
+            try Io.Dir.openDirAbsolute(io, root_dir, .{ .iterate = true })
+        else
+            try Io.Dir.cwd().openDir(io, root_dir, .{ .iterate = true });
+        if (is_root_rel) {
+            target_dir = base_dir;
+        } else {
+            defer base_dir.close(io);
+            target_dir = try base_dir.openDir(io, rel_path, .{ .iterate = true });
+        }
+    }
+    defer target_dir.close(io);
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -160,11 +175,14 @@ const WalkState = struct {
 };
 
 const DirEntryItem = struct {
-    name: []u8,
+    name_start: u32,
+    name_len: u32,
     kind: Io.File.Kind,
 
-    fn lessThan(_: void, a: DirEntryItem, b: DirEntryItem) bool {
-        return std.mem.order(u8, a.name, b.name) == .lt;
+    fn lessThan(buf: []const u8, a: DirEntryItem, b: DirEntryItem) bool {
+        const an = buf[a.name_start .. a.name_start + a.name_len];
+        const bn = buf[b.name_start .. b.name_start + b.name_len];
+        return std.mem.order(u8, an, bn) == .lt;
     }
 };
 
@@ -176,10 +194,10 @@ fn walkDir(
     if (state.truncated) return;
 
     var entries: std.ArrayList(DirEntryItem) = .empty;
-    defer {
-        for (entries.items) |item| state.allocator.free(item.name);
-        entries.deinit(state.allocator);
-    }
+    defer entries.deinit(state.allocator);
+
+    var name_buf: std.ArrayList(u8) = .empty;
+    defer name_buf.deinit(state.allocator);
 
     var it = dir.iterate();
     while (it.next(state.io) catch null) |entry| {
@@ -192,13 +210,16 @@ fn walkDir(
             continue;
         }
 
+        const name_start: u32 = @intCast(name_buf.items.len);
+        try name_buf.appendSlice(state.allocator, entry.name);
         try entries.append(state.allocator, .{
-            .name = try state.allocator.dupe(u8, entry.name),
+            .name_start = name_start,
+            .name_len = @intCast(entry.name.len),
             .kind = entry.kind,
         });
     }
 
-    std.mem.sort(DirEntryItem, entries.items, {}, DirEntryItem.lessThan);
+    std.mem.sort(DirEntryItem, entries.items, name_buf.items, DirEntryItem.lessThan);
 
     for (entries.items, 0..) |item, idx| {
         if (state.entries_emitted >= state.max_entries) {
@@ -206,10 +227,11 @@ fn walkDir(
             return;
         }
 
+        const name = name_buf.items[item.name_start .. item.name_start + item.name_len];
         const is_last = idx + 1 == entries.items.len;
         const is_dir = item.kind == .directory;
         const size: ?u64 = if (state.show_sizes and !is_dir) blk: {
-            const st = dir.statFile(state.io, item.name, .{}) catch break :blk null;
+            const st = dir.statFile(state.io, name, .{}) catch break :blk null;
             break :blk st.size;
         } else null;
 
@@ -218,14 +240,14 @@ fn walkDir(
             state.out,
             state.prefix.items,
             is_last,
-            item.name,
+            name,
             is_dir,
             size,
         );
         state.entries_emitted += 1;
 
         if (is_dir and depth < state.max_depth) {
-            var sub = dir.openDir(state.io, item.name, .{ .iterate = true }) catch continue;
+            var sub = dir.openDir(state.io, name, .{ .iterate = true }) catch continue;
             defer sub.close(state.io);
 
             const prev_len = state.prefix.items.len;
@@ -247,25 +269,25 @@ const digit_pairs: [200]u8 = blk: {
     break :blk tbl;
 };
 
-inline fn writeSmallUint(dst: [*]u8, v: u64) usize {
+inline fn writeSmallUint(dst: [*]u8, v: u16) usize {
     if (v < 10) {
         dst[0] = @intCast('0' + v);
         return 1;
     }
     if (v < 100) {
-        const idx: usize = @intCast(v * 2);
+        const idx: usize = @as(usize, v) * 2;
         dst[0..2].* = digit_pairs[idx..][0..2].*;
         return 2;
     }
     if (v < 1000) {
-        const q: usize = @intCast(v / 100);
-        const r: usize = @intCast((v % 100) * 2);
+        const q: u16 = v / 100;
+        const r: usize = @as(usize, v - q * 100) * 2;
         dst[0] = @intCast('0' + q);
         dst[1..3].* = digit_pairs[r..][0..2].*;
         return 3;
     }
     // 1000..1023
-    const r: usize = @intCast((v - 1000) * 2);
+    const r: usize = @as(usize, v - 1000) * 2;
     dst[0..2].* = "10".*;
     dst[2..4].* = digit_pairs[r..][0..2].*;
     return 4;
@@ -286,43 +308,9 @@ fn writeU64(dst: [*]u8, value: u64) usize {
     return len;
 }
 
-inline fn writeHumanSizeSuffix(dst: [*]u8, bytes: u64) usize {
-    const kb: u64 = 1024;
-    const mb: u64 = 1024 * 1024;
+noinline fn writeGbSuffix(dst: [*]u8, bytes: u64) usize {
+    @branchHint(.cold);
     const gb: u64 = 1024 * 1024 * 1024;
-
-    if (bytes < kb) {
-        const p = writeSmallUint(dst, bytes);
-        dst[p..][0..4].* = " B)\n".*;
-        return p + 4;
-    }
-
-    if (bytes < mb) {
-        const tenths = (bytes * 10 + (kb / 2)) >> 10;
-        if (tenths >= 10240) {
-            dst[0..8].* = "1.0 MB)\n".*;
-            return 8;
-        }
-        const p = writeSmallUint(dst, tenths / 10);
-        dst[p] = '.';
-        dst[p + 1] = @intCast('0' + (tenths % 10));
-        dst[p + 2 ..][0..5].* = " KB)\n".*;
-        return p + 7;
-    }
-
-    if (bytes < gb) {
-        const tenths = (bytes * 10 + (mb / 2)) >> 20;
-        if (tenths >= 10240) {
-            dst[0..8].* = "1.0 GB)\n".*;
-            return 8;
-        }
-        const p = writeSmallUint(dst, tenths / 10);
-        dst[p] = '.';
-        dst[p + 1] = @intCast('0' + (tenths % 10));
-        dst[p + 2 ..][0..5].* = " MB)\n".*;
-        return p + 7;
-    }
-
     var whole = bytes >> 30;
     const rem = bytes & (gb - 1);
     var frac = (rem * 10 + (gb / 2)) >> 30;
@@ -330,11 +318,55 @@ inline fn writeHumanSizeSuffix(dst: [*]u8, bytes: u64) usize {
         whole += 1;
         frac = 0;
     }
-    const p = if (whole < 1024) writeSmallUint(dst, whole) else writeU64(dst, whole);
+    const p = if (whole < 1024) writeSmallUint(dst, @intCast(whole)) else writeU64(dst, whole);
     dst[p] = '.';
     dst[p + 1] = @intCast('0' + frac);
     dst[p + 2 ..][0..5].* = " GB)\n".*;
     return p + 7;
+}
+
+inline fn writeHumanSizeSuffix(dst: [*]u8, bytes: u64) usize {
+    const kb: u64 = 1024;
+    const mb: u64 = 1024 * 1024;
+    const gb: u64 = 1024 * 1024 * 1024;
+
+    if (bytes < kb) {
+        const p = writeSmallUint(dst, @intCast(bytes));
+        dst[p..][0..4].* = " B)\n".*;
+        return p + 4;
+    }
+
+    if (bytes < mb) {
+        const tenths: u16 = @intCast((bytes * 10 + (kb / 2)) >> 10);
+        if (tenths >= 10240) {
+            dst[0..8].* = "1.0 MB)\n".*;
+            return 8;
+        }
+        const whole: u16 = tenths / 10;
+        const frac: u8 = @intCast(tenths - whole * 10);
+        const p = writeSmallUint(dst, whole);
+        dst[p] = '.';
+        dst[p + 1] = '0' + frac;
+        dst[p + 2 ..][0..5].* = " KB)\n".*;
+        return p + 7;
+    }
+
+    if (bytes < gb) {
+        const tenths: u16 = @intCast((bytes * 10 + (mb / 2)) >> 20);
+        if (tenths >= 10240) {
+            dst[0..8].* = "1.0 GB)\n".*;
+            return 8;
+        }
+        const whole: u16 = tenths / 10;
+        const frac: u8 = @intCast(tenths - whole * 10);
+        const p = writeSmallUint(dst, whole);
+        dst[p] = '.';
+        dst[p + 1] = '0' + frac;
+        dst[p + 2 ..][0..5].* = " MB)\n".*;
+        return p + 7;
+    }
+
+    return writeGbSuffix(dst, bytes);
 }
 
 fn shouldSkipDir(name: []const u8) bool {

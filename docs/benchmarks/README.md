@@ -17,24 +17,24 @@ Complete 12-order-of-magnitude (`1` → `100B` bytes, 10x steps) sweep results a
 | [`bash`](bash.md) | 31.67 s | 3.16 GB/s | 3.25 GB/s (100K) | 3.58 MB (3,584 kB) | [`bash.svg`](../charts/tools/bash.svg) |
 | [`outline`](outline.md) | 29.12 s | 3.43 GB/s | 3.56 GB/s (1M) | 3.61 MB → 3.62 MB | [`outline.svg`](../charts/tools/outline.svg) |
 | [`fetch`](fetch.md) | 10.77 s (10B) | 0.93 GB/s | 0.94 GB/s (100M) | 3.68 MB → 3.71 MB | [`fetch.svg`](../charts/tools/fetch.svg) |
-| [`image`](image.md) | 52.43 s | 1.91 GB/s | 1.93 GB/s (10M) | 3.63 MB → 3.73 MB | [`image.svg`](../charts/tools/image.svg) |
+| [`image`](image.md) | 49.14 s | 2.03 GB/s | 2.05 GB/s (10M) | 3.72 MB → 3.82 MB | [`image.svg`](../charts/tools/image.svg) |
 | [`subagent`](subagent.md) | 5.68 s | 17.60 GB/s | 18.42 GB/s (1M) | 3.25 MB → 3.36 MB | [`subagent.svg`](../charts/tools/subagent.svg) |
-| [`lsp`](lsp.md) | 39.52 s | 2.53 GB/s | 2.62 GB/s (100K) | 3.67 MB → 3.68 MB | [`lsp.svg`](../charts/tools/lsp.svg) |
-| [`glob`](glob.md) | 69.97 s | 1.43 GB/s | 1.52 GB/s (1M) | 3.63 MB (3,632 kB) | [`glob.svg`](../charts/tools/glob.svg) |
-| [`tree`](tree.md) | 43.75 s | 2.29 GB/s | 2.32 GB/s (1B) | 3.64 MB → 3.72 MB | [`tree.svg`](../charts/tools/tree.svg) |
-| [`read_many`](read_many.md) | 28.00 s | 3.57 GB/s | 3.69 GB/s (1M) | 3.52 MB (3,524 kB) | [`read_many.svg`](../charts/tools/read_many.svg) |
-| [`diff`](diff.md) | 51.71 s | 1.93 GB/s | 1.96 GB/s (10M) | 3.58 MB (3,576 kB) | [`diff.svg`](../charts/tools/diff.svg) |
+| [`lsp`](lsp.md) | 23.80 s | 4.20 GB/s | 4.31 GB/s (100K) | 3.72 MB (3,724 kB) | [`lsp.svg`](../charts/tools/lsp.svg) |
+| [`glob`](glob.md) | 41.63 s | 2.40 GB/s | 2.48 GB/s (1M) | 3.61 MB (3,612 kB) | [`glob.svg`](../charts/tools/glob.svg) |
+| [`tree`](tree.md) | 16.59 s | 6.03 GB/s | 6.03 GB/s (100B) | 3.61 MB → 3.69 MB | [`tree.svg`](../charts/tools/tree.svg) |
+| [`read_many`](read_many.md) | 6.33 s | 15.81 GB/s | 15.81 GB/s (100B) | 3.68 MB (3,676 kB) | [`read_many.svg`](../charts/tools/read_many.svg) |
+| [`diff`](diff.md) | 13.96 s | 7.16 GB/s | 7.26 GB/s (100M) | 3.62 MB (3,620 kB) | [`diff.svg`](../charts/tools/diff.svg) |
 | [`apply_patch`](apply_patch.md) | 8.89 s | 11.24 GB/s | 11.24 GB/s (100B) | 3.71 MB → 3.73 MB | [`apply_patch.svg`](../charts/tools/apply_patch.svg) |
 | [`json_edit`](json_edit.md) | 26.74 s | 3.74 GB/s | 3.74 GB/s (100B) | 3.71 MB → 3.71 MB | [`json_edit.svg`](../charts/tools/json_edit.svg) |
 | [`memory`](memory.md) | 20.90 s | 4.78 GB/s | 4.84 GB/s (100K) | 3.58 MB (3,580 kB) | [`memory.svg`](../charts/tools/memory.svg) |
 | [`bg_process`](bg_process.md) | 7.85 s | 12.73 GB/s | 13.46 GB/s (1M) | 3.52 MB → 3.53 MB | [`bg_process.svg`](../charts/tools/bg_process.svg) |
-| [`file_ops`](file_ops.md) | 25.29 s | 3.95 GB/s | 3.95 GB/s (100B) | 3.65 MB (3,648 kB) | [`file_ops.svg`](../charts/tools/file_ops.svg) |
-| [`stat`](stat.md) | 17.03 s | 5.87 GB/s | 5.87 GB/s (100B) | 3.57 MB (3,572 kB) | [`stat.svg`](../charts/tools/stat.svg) |
-| [`find_symbol`](find_symbol.md) | 22.73 s | 4.40 GB/s | 4.62 GB/s (1M) | 3.71 MB → 3.72 MB | [`find_symbol.svg`](../charts/tools/find_symbol.svg) |
+| [`file_ops`](file_ops.md) | 23.13 s | 4.32 GB/s | 4.55 GB/s (1M) | 3.61 MB (3,612 kB) | [`file_ops.svg`](../charts/tools/file_ops.svg) |
+| [`stat`](stat.md) | 16.94 s | 5.90 GB/s | 5.90 GB/s (100B) | 3.66 MB → 3.66 MB | [`stat.svg`](../charts/tools/stat.svg) |
+| [`find_symbol`](find_symbol.md) | 28.41 s | 3.52 GB/s | 3.68 GB/s (1M) | 3.72 MB → 3.80 MB | [`find_symbol.svg`](../charts/tools/find_symbol.svg) |
 | [`think`](think.md) | 5.22 s | 19.15 GB/s | 20.14 GB/s (1M) | 3.64 MB (3,636 kB) | [`think.svg`](../charts/tools/think.svg) |
 | [`http`](http.md) | 6.12 s | 16.35 GB/s | 16.52 GB/s (100M) | 3.64 MB → 3.68 MB | [`http.svg`](../charts/tools/http.svg) |
 | [`ask_user`](ask_user.md) | 8.81 s | 11.35 GB/s | 11.95 GB/s (1M) | 3.64 MB (3,636 kB) | [`ask_user.svg`](../charts/tools/ask_user.svg) |
-| [**All 28 concurrent** (280B agg)](concurrent-all.md) | 36.51 s | 7.67 GB/s (agg) | 7.88 GB/s (100M / 2.8B agg) | 11.91 MB → 14.28 MB (28t) | [`concurrent-all.svg`](../charts/tools/concurrent-all.svg) |
+| [**All 28 concurrent** (280B agg)](concurrent-all.md) | 29.46 s | 9.50 GB/s (agg) | 9.50 GB/s (10B / 280B agg) | 11.93 MB → 14.30 MB (28t) | [`concurrent-all.svg`](../charts/tools/concurrent-all.svg) |
 
 ## Core Engine Hotpaths (6 Kernels)
 
@@ -48,6 +48,18 @@ See [Core Engine 1 → 100B Benchmarks](core.md) and [`core-100b.svg`](../charts
 | [`terminal_safe_answer`](core.md) | 13.85 s | 7.22 GB/s | 20.68 GB/s (10M) | 1.96 MB (1,956 kB) |
 | [`sse_content`](core.md) | 14.75 s | 6.78 GB/s | 6.98 GB/s (1B) | 1.64 MB (1,644 kB) |
 | [`sse_tool_args`](core.md) | 74.58 s | 1.34 GB/s | 1.43 GB/s (100K) | 0.96 MB (960 kB) |
+
+## Peak Resident Memory (`ReleaseSmall`, v0.62.0)
+
+Measured via `make memory` and `bench/memory_all_features.py` (`x86_64` Linux, `Zig 0.17.1`, `ReleaseSmall`):
+
+| Workload | v0.61.0 Peak RSS | v0.62.0 Peak RSS | Delta |
+| --- | ---: | ---: | ---: |
+| Default (1 frame) | 448 kB (0.44 MB) | **392 kB** (0.38 MB) | -12.5% |
+| Default (5,000 frames) | 576 kB (0.56 MB) | **520 kB** (0.51 MB) | -9.7% |
+| Default (50,000 frames) | 960 kB (0.94 MB) | **904 kB** (0.88 MB) | -5.8% |
+| All features enabled (1 frame) | 1,856 kB (1.81 MB) | **1,652 kB** (1.61 MB) | -11.0% |
+| All features enabled (5,000 frames) | 1,948 kB (1.90 MB) | **1,672 kB** (1.63 MB) | -14.2% |
 
 ## Reproduce
 

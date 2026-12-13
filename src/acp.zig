@@ -575,41 +575,7 @@ fn writeSessionUpdatePrefix(w: *std.Io.Writer) !void {
 /// caller keeps one buffer for the prompt and every chunk lands in it, so a
 /// prompt that streams thousands of chunks allocates the frame once instead of
 /// once per chunk.
-const MessagePrefixCache = struct {
-    raw_id_buf: [128]u8 = undefined,
-    raw_id_len: usize = 0,
-    kind: MessageKind = .agent_message_chunk,
-    valid: bool = false,
-    encoded_buf: [1024]u8 = undefined,
-    encoded_len: usize = 0,
-};
-
-threadlocal var msg_prefix_cache: MessagePrefixCache = .{};
-
 pub fn writeMessageUpdateNotification(w: *std.Io.Writer, session_id: []const u8, kind: MessageKind, text: []const u8) !void {
-    if (session_id.len <= msg_prefix_cache.raw_id_buf.len) {
-        const cache = &msg_prefix_cache;
-        if (!cache.valid or cache.kind != kind or cache.raw_id_len != session_id.len or
-            !std.mem.eql(u8, cache.raw_id_buf[0..cache.raw_id_len], session_id))
-        {
-            var fw: std.Io.Writer = .fixed(&cache.encoded_buf);
-            writeSessionUpdatePrefix(&fw) catch unreachable;
-            fw.writeAll("{\"sessionId\":") catch unreachable;
-            chat.writeJsonString(&fw, session_id) catch unreachable;
-            fw.writeAll(",\"update\":{\"sessionUpdate\":\"") catch unreachable;
-            fw.writeAll(@tagName(kind)) catch unreachable;
-            fw.writeAll("\",\"content\":{\"type\":\"text\",\"text\":") catch unreachable;
-            @memcpy(cache.raw_id_buf[0..session_id.len], session_id);
-            cache.raw_id_len = session_id.len;
-            cache.kind = kind;
-            cache.encoded_len = fw.buffered().len;
-            cache.valid = true;
-        }
-        try w.writeAll(cache.encoded_buf[0..cache.encoded_len]);
-        try chat.writeJsonString(w, text);
-        try w.writeAll("}}}}\n");
-        return;
-    }
     try writeSessionUpdatePrefix(w);
     try writeMessageUpdate(w, session_id, kind, text);
     try w.writeAll("}\n");

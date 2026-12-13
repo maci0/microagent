@@ -44,33 +44,39 @@ pub noinline fn run(
     if (std.mem.indexOfScalar(u8, cmd, 0) != null)
         return .{ .allowed = false, .output = chat.coldBytes("hook command contains NUL byte") };
 
-    var env = base_env.clone(arena) catch
-        return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
+    var child = blk: {
+        var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
 
-    const safe_name = stripNul(arena, tool_name) catch
-        return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
-    const safe_args = stripNul(arena, chat.clamp(tool_args, max_tool_args_bytes)) catch
-        return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
-    const safe_outcome = stripNul(arena, tool_outcome) catch
-        return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
+        var env = base_env.clone(scratch) catch
+            return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
 
-    env.put("MICROAGENT_HOOK_EVENT", @tagName(event)) catch
-        return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
-    env.put("MICROAGENT_TOOL_NAME", safe_name) catch
-        return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
-    env.put("MICROAGENT_TOOL_ARGS", safe_args) catch
-        return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
-    env.put("MICROAGENT_TOOL_OUTCOME", safe_outcome) catch
-        return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
+        const safe_name = stripNul(scratch, tool_name) catch
+            return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
+        const safe_args = stripNul(scratch, chat.clamp(tool_args, max_tool_args_bytes)) catch
+            return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
+        const safe_outcome = stripNul(scratch, tool_outcome) catch
+            return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
 
-    var child = std.process.spawn(io, .{
-        .argv = &.{ "/bin/sh", "-c", cmd },
-        .pgid = 0,
-        .stdin = .ignore,
-        .stdout = .pipe,
-        .stderr = .pipe,
-        .environ_map = &env,
-    }) catch return .{ .allowed = false, .output = chat.coldBytes("hook failed: could not spawn /bin/sh") };
+        env.put("MICROAGENT_HOOK_EVENT", @tagName(event)) catch
+            return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
+        env.put("MICROAGENT_TOOL_NAME", safe_name) catch
+            return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
+        env.put("MICROAGENT_TOOL_ARGS", safe_args) catch
+            return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
+        env.put("MICROAGENT_TOOL_OUTCOME", safe_outcome) catch
+            return .{ .allowed = false, .output = chat.coldBytes("hook failed: out of memory") };
+
+        break :blk std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", cmd },
+            .pgid = 0,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .environ_map = &env,
+        }) catch return .{ .allowed = false, .output = chat.coldBytes("hook failed: could not spawn /bin/sh") };
+    };
 
     const pgid: std.posix.pid_t = @intCast(child.id.?);
     defer {

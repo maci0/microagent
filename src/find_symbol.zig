@@ -50,10 +50,26 @@ pub fn findInContent(
     if (query.len == 0 or content.len == 0) return 0;
     if (std.mem.indexOfScalar(u8, query, '\n') != null) return 0;
 
+    const needle = Needle.init(query, exact);
+    return findInContentWithNeedle(allocator, lang, path, content, needle, max_hits, out);
+}
+
+inline fn findInContentWithNeedle(
+    allocator: std.mem.Allocator,
+    lang: outline.Lang,
+    path: []const u8,
+    content: []const u8,
+    needle: Needle,
+    max_hits: usize,
+    out: *std.ArrayList(u8),
+) !usize {
+    const query = needle.needle;
+    const exact = needle.exact;
+    if (query.len == 0 or content.len == 0) return 0;
+
     var hits: usize = 0;
     var search_pos: usize = 0;
     var search_line_no: usize = 1;
-    const needle = Needle.init(query, exact);
 
     while (search_pos < content.len) {
         const hit = needle.indexOfPosCountLines(content, search_pos) orelse break;
@@ -148,7 +164,7 @@ pub noinline fn findInDir(
 ) ![]u8 {
     @branchHint(.cold);
 
-    if (query.len == 0) {
+    if (query.len == 0 or std.mem.indexOfScalar(u8, query, '\n') != null) {
         return std.fmt.allocPrint(allocator, "no symbols matching '{s}'\n", .{query});
     }
 
@@ -161,17 +177,24 @@ pub noinline fn findInDir(
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
 
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(allocator);
+
+    var path_buf: std.ArrayList(u8) = .empty;
+    defer path_buf.deinit(allocator);
+
     var state: WalkState = .{
         .io = io,
         .allocator = allocator,
-        .query = query,
-        .exact = exact,
+        .needle = Needle.init(query, exact),
         .max_results = max_results,
         .is_cred = is_cred,
         .out = &out,
+        .scratch = &scratch,
+        .path_buf = &path_buf,
     };
 
-    try walkDir(&state, base_dir, "", 0);
+    try walkDir(&state, base_dir, 0);
 
     if (state.hits == 0) {
         out.deinit(allocator);
@@ -184,88 +207,169 @@ pub noinline fn findInDir(
 const WalkState = struct {
     io: Io,
     allocator: std.mem.Allocator,
-    query: []const u8,
-    exact: bool,
+    needle: Needle,
     max_results: usize,
     is_cred: *const fn ([]const u8) bool,
     out: *std.ArrayList(u8),
+    scratch: *std.ArrayList(u8),
+    path_buf: *std.ArrayList(u8),
     hits: usize = 0,
     stopped: bool = false,
 };
 
 const DirEntryItem = struct {
-    name: []u8,
+    name_start: u32,
+    name_len: u32,
     kind: Io.File.Kind,
+    lang: outline.Lang,
 
-    fn lessThan(_: void, a: DirEntryItem, b: DirEntryItem) bool {
-        return std.mem.order(u8, a.name, b.name) == .lt;
+    fn lessThan(buf: []const u8, a: DirEntryItem, b: DirEntryItem) bool {
+        const an = buf[a.name_start .. a.name_start + a.name_len];
+        const bn = buf[b.name_start .. b.name_start + b.name_len];
+        return std.mem.order(u8, an, bn) == .lt;
     }
 };
+
+/// Reads up to `max_file_bytes` from `name` into the reusable `scratch` buffer,
+/// sniffing the first `binary_sniff_bytes` (4 KiB) for NUL bytes before reading
+/// the rest of the file. Returns `null` for empty, binary, unreadable, or
+/// oversized files.
+fn readTextFileSniffed(
+    io: Io,
+    allocator: std.mem.Allocator,
+    dir: Io.Dir,
+    name: []const u8,
+    scratch: *std.ArrayList(u8),
+) !?[]const u8 {
+    var file = dir.openFile(io, name, .{}) catch return null;
+    defer file.close(io);
+
+    scratch.clearRetainingCapacity();
+    try scratch.ensureTotalCapacity(allocator, binary_sniff_bytes);
+
+    // Phase 1: sniff up to the first 4 KiB directly into `scratch`.
+    const dst0 = scratch.allocatedSlice()[0..binary_sniff_bytes];
+    var sniff_len: usize = 0;
+    var hit_eof = false;
+    while (sniff_len < binary_sniff_bytes) {
+        var bufs = [_][]u8{dst0[sniff_len..]};
+        const n = file.readStreaming(io, &bufs) catch |err| switch (err) {
+            error.EndOfStream => {
+                hit_eof = true;
+                break;
+            },
+            else => return null,
+        };
+        if (n == 0) {
+            hit_eof = true;
+            break;
+        }
+        sniff_len += n;
+    }
+
+    if (sniff_len == 0) return null;
+    if (std.mem.indexOfScalar(u8, dst0[0..sniff_len], 0) != null) return null;
+    scratch.items.len = sniff_len;
+
+    if (hit_eof) return scratch.items;
+
+    // Phase 2: file is > 4 KiB and non-binary in its prefix; check size to skip
+    // oversized files without reading up to 512 KiB and pre-size `scratch`.
+    if (file.stat(io)) |st| {
+        if (st.size > max_file_bytes) return null;
+        if (st.size > scratch.capacity) {
+            try scratch.ensureTotalCapacity(allocator, @intCast(st.size));
+        }
+    } else |_| {}
+
+    while (true) {
+        const remaining_cap = max_file_bytes + 1 - scratch.items.len;
+        if (remaining_cap == 0) return null;
+
+        const want = @min(remaining_cap, 64 * 1024);
+        if (scratch.capacity - scratch.items.len < want) {
+            try scratch.ensureUnusedCapacity(allocator, want);
+        }
+        const avail = @min(scratch.capacity - scratch.items.len, remaining_cap);
+        var bufs = [_][]u8{scratch.allocatedSlice()[scratch.items.len .. scratch.items.len + avail]};
+        const n = file.readStreaming(io, &bufs) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return null,
+        };
+        if (n == 0) break;
+        scratch.items.len += n;
+        if (scratch.items.len > max_file_bytes) return null;
+    }
+
+    return scratch.items;
+}
 
 fn walkDir(
     state: *WalkState,
     dir: Io.Dir,
-    rel_prefix: []const u8,
     depth: usize,
 ) !void {
     if (state.stopped) return;
 
     var entries: std.ArrayList(DirEntryItem) = .empty;
-    defer {
-        for (entries.items) |item| state.allocator.free(item.name);
-        entries.deinit(state.allocator);
-    }
+    defer entries.deinit(state.allocator);
+
+    var name_buf: std.ArrayList(u8) = .empty;
+    defer name_buf.deinit(state.allocator);
 
     var it = dir.iterate();
     while (it.next(state.io) catch null) |entry| {
         if (entry.name.len == 0) continue;
+        var lang: outline.Lang = .unknown;
         if (entry.kind == .directory) {
             if (shouldSkipDir(entry.name)) continue;
         } else if (entry.kind == .file) {
-            if (outline.detectLang(entry.name) == .unknown) continue;
+            lang = outline.detectLang(entry.name);
+            if (lang == .unknown) continue;
         } else {
             continue;
         }
 
+        const name_start: u32 = @intCast(name_buf.items.len);
+        try name_buf.appendSlice(state.allocator, entry.name);
         try entries.append(state.allocator, .{
-            .name = try state.allocator.dupe(u8, entry.name),
+            .name_start = name_start,
+            .name_len = @intCast(entry.name.len),
             .kind = entry.kind,
+            .lang = lang,
         });
     }
 
-    std.mem.sort(DirEntryItem, entries.items, {}, DirEntryItem.lessThan);
+    std.mem.sort(DirEntryItem, entries.items, name_buf.items, DirEntryItem.lessThan);
+
+    const base_path_len = state.path_buf.items.len;
 
     // Search files in this directory first, then recurse into subdirectories.
     for (entries.items) |item| {
         if (state.stopped) return;
         if (item.kind != .file) continue;
 
-        const rel_path = if (rel_prefix.len == 0)
-            item.name
-        else
-            try std.fmt.allocPrint(state.allocator, "{s}/{s}", .{ rel_prefix, item.name });
-        defer if (rel_prefix.len != 0) state.allocator.free(rel_path);
+        const name = name_buf.items[item.name_start .. item.name_start + item.name_len];
+        state.path_buf.shrinkRetainingCapacity(base_path_len);
+        if (base_path_len != 0) try state.path_buf.append(state.allocator, '/');
+        try state.path_buf.appendSlice(state.allocator, name);
+        const rel_path = state.path_buf.items;
 
         if (state.is_cred(rel_path)) continue;
 
-        const content = dir.readFileAlloc(state.io, item.name, state.allocator, .limited(max_file_bytes)) catch continue;
-        defer state.allocator.free(content);
-
-        if (isBinary(content)) continue;
+        const content = (try readTextFileSniffed(state.io, state.allocator, dir, name, state.scratch)) orelse continue;
 
         const remaining = if (state.max_results == 0)
             0
         else
             state.max_results - state.hits;
 
-        const lang = outline.detectLang(item.name);
-        const found = try findInContent(
+        const found = try findInContentWithNeedle(
             state.allocator,
-            lang,
+            item.lang,
             rel_path,
             content,
-            state.query,
-            state.exact,
+            state.needle,
             remaining,
             state.out,
         );
@@ -277,25 +381,26 @@ fn walkDir(
         }
     }
 
+    state.path_buf.shrinkRetainingCapacity(base_path_len);
     if (depth >= max_walk_depth) return;
 
     for (entries.items) |item| {
         if (state.stopped) return;
         if (item.kind != .directory) continue;
 
-        const next_prefix = if (rel_prefix.len == 0)
-            item.name
-        else
-            try std.fmt.allocPrint(state.allocator, "{s}/{s}", .{ rel_prefix, item.name });
-        defer if (rel_prefix.len != 0) state.allocator.free(next_prefix);
+        const name = name_buf.items[item.name_start .. item.name_start + item.name_len];
+        state.path_buf.shrinkRetainingCapacity(base_path_len);
+        if (base_path_len != 0) try state.path_buf.append(state.allocator, '/');
+        try state.path_buf.appendSlice(state.allocator, name);
 
-        if (state.is_cred(next_prefix)) continue;
+        if (state.is_cred(state.path_buf.items)) continue;
 
-        var sub = dir.openDir(state.io, item.name, .{ .iterate = true }) catch continue;
+        var sub = dir.openDir(state.io, name, .{ .iterate = true }) catch continue;
         defer sub.close(state.io);
 
-        try walkDir(state, sub, next_prefix, depth + 1);
+        try walkDir(state, sub, depth + 1);
     }
+    state.path_buf.shrinkRetainingCapacity(base_path_len);
 }
 
 fn shouldSkipDir(name: []const u8) bool {
@@ -312,11 +417,6 @@ fn shouldSkipDir(name: []const u8) bool {
         if (std.mem.eql(u8, name, s)) return true;
     }
     return false;
-}
-
-fn isBinary(content: []const u8) bool {
-    const window = content[0..@min(content.len, binary_sniff_bytes)];
-    return std.mem.indexOfScalar(u8, window, 0) != null;
 }
 
 fn isIdentChar(c: u8) bool {

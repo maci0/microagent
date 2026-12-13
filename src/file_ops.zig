@@ -3,12 +3,13 @@
 //! Standalone leaf module importing only `std`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Maximum number of bytes copied by a single `cp` operation (64 MiB).
 pub const max_copy_bytes: u64 = 64 * 1024 * 1024;
 
-/// Stack buffer size used for streaming file copies (16 KiB).
-const copy_chunk_bytes: usize = 16 * 1024;
+/// Stack buffer size used for streaming file copies (64 KiB).
+const copy_chunk_bytes: usize = 64 * 1024;
 
 pub const Op = enum { mv, cp, rm, mkdir };
 
@@ -97,8 +98,13 @@ pub noinline fn run(io: std.Io, allocator: std.mem.Allocator, opts: Options) ![]
             const dest = opts.dest orelse return error.MissingDestination;
             if (!validatePath(dest)) return error.InvalidPath;
 
-            try ensureParentDir(io, cwd, dest);
-            try cwd.rename(opts.path, cwd, dest, io);
+            cwd.rename(opts.path, cwd, dest, io) catch |err| switch (err) {
+                error.FileNotFound => {
+                    try ensureParentDir(io, cwd, dest);
+                    try cwd.rename(opts.path, cwd, dest, io);
+                },
+                else => return err,
+            };
             return std.fmt.allocPrint(allocator, "ok: mv {s} -> {s}", .{ opts.path, dest });
         },
         .cp => {
@@ -111,14 +117,42 @@ pub noinline fn run(io: std.Io, allocator: std.mem.Allocator, opts: Options) ![]
             const st = try src_file.stat(io);
             if (st.size > max_copy_bytes) return error.FileTooLarge;
 
-            try ensureParentDir(io, cwd, dest);
-
-            var dst_file = try cwd.createFile(io, dest, .{ .truncate = true });
+            var dst_file = cwd.createFile(io, dest, .{ .truncate = true }) catch |err| switch (err) {
+                error.FileNotFound => blk: {
+                    try ensureParentDir(io, cwd, dest);
+                    break :blk try cwd.createFile(io, dest, .{ .truncate = true });
+                },
+                else => return err,
+            };
             var dst_closed = false;
             defer if (!dst_closed) dst_file.close(io);
 
-            var buf: [copy_chunk_bytes]u8 = undefined;
             var total: u64 = 0;
+
+            if (builtin.os.tag == .linux) {
+                while (true) {
+                    const remaining: usize = @intCast(max_copy_bytes + 1 - total);
+                    const rc = std.os.linux.copy_file_range(src_file.handle, null, dst_file.handle, null, remaining, 0);
+                    switch (std.os.linux.errno(rc)) {
+                        .SUCCESS => {
+                            if (rc == 0) {
+                                return std.fmt.allocPrint(allocator, "ok: cp {s} -> {s} ({d} bytes)", .{ opts.path, dest, total });
+                            }
+                            total += rc;
+                            if (total > max_copy_bytes) {
+                                dst_file.close(io);
+                                dst_closed = true;
+                                cwd.deleteFile(io, dest) catch {};
+                                return error.FileTooLarge;
+                            }
+                        },
+                        .INTR => continue,
+                        else => break,
+                    }
+                }
+            }
+
+            var buf: [copy_chunk_bytes]u8 = undefined;
             while (true) {
                 var bufs = [_][]u8{&buf};
                 const n = src_file.readStreaming(io, &bufs) catch |err| switch (err) {

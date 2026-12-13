@@ -21,13 +21,38 @@ pub const FrameHeader = struct {
     content_length: usize,
 };
 
+inline fn readU64(ptr: [*]const u8) u64 {
+    return @bitCast(ptr[0..8].*);
+}
+
+inline fn eqlBytes(comptime N: usize, ptr: [*]const u8, comptime lit: *const [N]u8) bool {
+    if (N == 16) {
+        const a: @Vector(16, u8) = ptr[0..16].*;
+        const b: @Vector(16, u8) = lit.*;
+        return @as(u16, @bitCast(a == b)) == 0xffff;
+    }
+    if (N == 26) {
+        const a0: @Vector(16, u8) = ptr[0..16].*;
+        const b0: @Vector(16, u8) = lit[0..16].*;
+        const a1: @Vector(16, u8) = ptr[10..26].*;
+        const b1: @Vector(16, u8) = lit[10..26].*;
+        return @as(u16, @bitCast((a0 == b0) & (a1 == b1))) == 0xffff;
+    }
+    if (N >= 8 and N < 16) {
+        const d0 = readU64(ptr) ^ comptime readU64(lit[0..8]);
+        const d1 = readU64(ptr + (N - 8)) ^ comptime readU64(lit[N - 8 ..]);
+        return (d0 | d1) == 0;
+    }
+    return std.mem.eql(u8, ptr[0..N], lit);
+}
+
 /// Single-pass parser for LSP stdio framing (`Content-Length: <N>\r\n...\r\n\r\n`).
 /// Header names are matched case-insensitively and `content_length` is validated
 /// against `max_frame_bytes`. Returns `null` if the header block is incomplete
 /// or malformed.
 pub fn parseFrameHeader(buf: []const u8) ?FrameHeader {
     // Fast path for standard "Content-Length: <N>\r\n\r\n" header.
-    if (buf.len >= 21 and std.mem.eql(u8, buf[0..16], "Content-Length: ")) {
+    if (buf.len >= 21 and eqlBytes(16, buf.ptr, "Content-Length: ")) {
         var i: usize = 16;
         var n: usize = 0;
         const start = i;
@@ -38,8 +63,7 @@ pub fn parseFrameHeader(buf: []const u8) ?FrameHeader {
             if (n > max_frame_bytes) return null;
         }
         if (i > start and i + 4 <= buf.len and
-            buf[i] == '\r' and buf[i + 1] == '\n' and
-            buf[i + 2] == '\r' and buf[i + 3] == '\n')
+            @as(u32, @bitCast(buf[i..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "\r\n\r\n".*))))
         {
             return .{
                 .body_start = i + 4,
@@ -109,6 +133,7 @@ const digit_pairs: [200]u8 = ("00010203040506070809" ++
     "90919293949596979899").*;
 
 /// Writes `val` as base-10 ASCII digits directly to `dst` and returns bytes written.
+/// Uses narrow `u16` arithmetic for the common `< 10000` range to avoid 64-bit div/mod.
 inline fn writeUintDec(dst: [*]u8, val: u64) usize {
     if (val < 10) {
         dst[0] = @intCast('0' + val);
@@ -116,45 +141,66 @@ inline fn writeUintDec(dst: [*]u8, val: u64) usize {
     }
     if (val < 100) {
         const idx: usize = @intCast(val * 2);
-        dst[0] = digit_pairs[idx];
-        dst[1] = digit_pairs[idx + 1];
+        dst[0..2].* = digit_pairs[idx..][0..2].*;
         return 2;
     }
     if (val < 1000) {
-        const q = val / 100;
-        const r: usize = @intCast((val % 100) * 2);
+        const v: u16 = @intCast(val);
+        const q: u16 = v / 100;
+        const r: usize = @as(usize, v - q * 100) * 2;
         dst[0] = @intCast('0' + q);
-        dst[1] = digit_pairs[r];
-        dst[2] = digit_pairs[r + 1];
+        dst[1..3].* = digit_pairs[r..][0..2].*;
         return 3;
     }
     if (val < 10000) {
-        const q: usize = @intCast((val / 100) * 2);
-        const r: usize = @intCast((val % 100) * 2);
-        dst[0] = digit_pairs[q];
-        dst[1] = digit_pairs[q + 1];
-        dst[2] = digit_pairs[r];
-        dst[3] = digit_pairs[r + 1];
+        const v: u16 = @intCast(val);
+        const q: u16 = v / 100;
+        const r: usize = @as(usize, v - q * 100) * 2;
+        const q_idx: usize = @as(usize, q) * 2;
+        dst[0..2].* = digit_pairs[q_idx..][0..2].*;
+        dst[2..4].* = digit_pairs[r..][0..2].*;
         return 4;
     }
-    var n = val;
+    return writeUintDecLarge(dst, val);
+}
+
+noinline fn writeUintDecLarge(dst: [*]u8, val: u64) usize {
+    @branchHint(.cold);
     var tmp: [24]u8 = undefined;
     var t: usize = tmp.len;
-    while (n >= 100) {
-        const r: usize = @intCast((n % 100) * 2);
-        n /= 100;
-        t -= 2;
-        tmp[t] = digit_pairs[r];
-        tmp[t + 1] = digit_pairs[r + 1];
-    }
-    if (n >= 10) {
-        const r: usize = @intCast(n * 2);
-        t -= 2;
-        tmp[t] = digit_pairs[r];
-        tmp[t + 1] = digit_pairs[r + 1];
+    if (val <= std.math.maxInt(u32)) {
+        var n: u32 = @intCast(val);
+        while (n >= 100) {
+            const q = n / 100;
+            const r: usize = @as(usize, n - q * 100) * 2;
+            n = q;
+            t -= 2;
+            tmp[t..][0..2].* = digit_pairs[r..][0..2].*;
+        }
+        if (n >= 10) {
+            const r: usize = @as(usize, n) * 2;
+            t -= 2;
+            tmp[t..][0..2].* = digit_pairs[r..][0..2].*;
+        } else {
+            t -= 1;
+            tmp[t] = @intCast('0' + n);
+        }
     } else {
-        t -= 1;
-        tmp[t] = @intCast('0' + n);
+        var n = val;
+        while (n >= 100) {
+            const r: usize = @intCast((n % 100) * 2);
+            n /= 100;
+            t -= 2;
+            tmp[t..][0..2].* = digit_pairs[r..][0..2].*;
+        }
+        if (n >= 10) {
+            const r: usize = @intCast(n * 2);
+            t -= 2;
+            tmp[t..][0..2].* = digit_pairs[r..][0..2].*;
+        } else {
+            t -= 1;
+            tmp[t] = @intCast('0' + n);
+        }
     }
     const len = tmp.len - t;
     @memcpy(dst[0..len], tmp[t..]);
@@ -275,7 +321,7 @@ pub noinline fn queryDiagnostics(
         defer pending.deinit(allocator);
         var pending_head: usize = 0;
 
-        var read_buf: [8192]u8 = undefined;
+        var read_buf: [64 * 1024]u8 = undefined;
         var vec: [1][]u8 = .{&read_buf};
         var storage: [1]Io.Operation.Storage = undefined;
         var batch: Io.Batch = .init(&storage);
@@ -630,107 +676,226 @@ fn parseParamsSinglePass(
     return .ok;
 }
 
-inline fn readFastUint(src: []const u8, pos: *usize) ?u64 {
-    var i = pos.*;
-    if (i >= src.len) return null;
-    const c0 = src[i];
-    if (c0 < '0' or c0 > '9') return null;
-    var val: u64 = c0 - '0';
-    i += 1;
-    while (i < src.len) : (i += 1) {
-        const c = src[i];
-        if (c < '0' or c > '9') break;
-        val = val *| 10 +| (c - '0');
+const simd_lanes: usize = std.simd.suggestVectorLength(u8) orelse 16;
+
+const ParsedDiag = struct {
+    line: u64,
+    character: u64,
+    severity: u8,
+    message_raw: []const u8,
+    message_escaped: bool,
+};
+
+inline fn copySmall(dst: [*]u8, src: []const u8) void {
+    const n = src.len;
+    if (n <= 32) {
+        if (n >= 16) {
+            dst[0..16].* = src[0..16].*;
+            dst[n - 16 ..][0..16].* = src[n - 16 ..][0..16].*;
+        } else if (n >= 8) {
+            dst[0..8].* = src[0..8].*;
+            dst[n - 8 ..][0..8].* = src[n - 8 ..][0..8].*;
+        } else if (n >= 4) {
+            dst[0..4].* = src[0..4].*;
+            dst[n - 4 ..][0..4].* = src[n - 4 ..][0..4].*;
+        } else if (n >= 2) {
+            dst[0..2].* = src[0..2].*;
+            dst[n - 2 ..][0..2].* = src[n - 2 ..][0..2].*;
+        } else if (n == 1) {
+            dst[0] = src[0];
+        }
+        return;
     }
-    if (i < src.len and (src[i] == '.' or src[i] == 'e' or src[i] == 'E')) return null;
+    if (n <= 64) {
+        dst[0..32].* = src[0..32].*;
+        dst[n - 32 ..][0..32].* = src[n - 32 ..][0..32].*;
+        return;
+    }
+    @memcpy(dst[0..n], src);
+}
+
+inline fn findCloseBrace(src: []const u8, start: usize) ?usize {
+    const Vec = @Vector(simd_lanes, u8);
+    const MaskInt = @Int(.unsigned, simd_lanes);
+    const brace_vec: Vec = @splat('}');
+    var i = start;
+    while (i + simd_lanes <= src.len) : (i += simd_lanes) {
+        const chunk: Vec = src[i..][0..simd_lanes].*;
+        const mask: MaskInt = @bitCast(chunk == brace_vec);
+        if (mask != 0) return i + @ctz(mask);
+    }
+    if (simd_lanes > 16 and i + 16 <= src.len) {
+        const chunk16: @Vector(16, u8) = src[i..][0..16].*;
+        const mask16: u16 = @bitCast(chunk16 == @as(@Vector(16, u8), @splat('}')));
+        if (mask16 != 0) return i + @ctz(mask16);
+        i += 16;
+    }
+    while (i < src.len) : (i += 1) {
+        if (src[i] == '}') return i;
+    }
+    return null;
+}
+
+/// Reads a non-negative integer of up to 9 ASCII digits from `ptr` starting at `pos.*`.
+/// Caller must guarantee at least 10 readable bytes remain at `ptr + pos.*` and
+/// validate the terminating byte (e.g. `,` or `}`).
+inline fn readFastUint9(ptr: [*]const u8, pos: *usize) ?u32 {
+    var i = pos.*;
+    const c0 = ptr[i] -% '0';
+    if (c0 > 9) return null;
+    var val: u32 = c0;
+    i += 1;
+    const c1 = ptr[i] -% '0';
+    if (c1 <= 9) {
+        val = val * 10 + c1;
+        i += 1;
+        const c2 = ptr[i] -% '0';
+        if (c2 <= 9) {
+            @branchHint(.cold);
+            val = val * 10 + c2;
+            i += 1;
+            var rem: usize = 6;
+            while (rem > 0) : (rem -= 1) {
+                const c = ptr[i] -% '0';
+                if (c > 9) break;
+                val = val * 10 + c;
+                i += 1;
+            }
+        }
+    }
     pos.* = i;
     return val;
 }
 
-inline fn skipFastUint(src: []const u8, pos: *usize) bool {
-    var i = pos.*;
-    if (i >= src.len or src[i] < '0' or src[i] > '9') return false;
-    i += 1;
-    while (i < src.len and src[i] >= '0' and src[i] <= '9') : (i += 1) {}
-    if (i < src.len and (src[i] == '.' or src[i] == 'e' or src[i] == 'E')) return false;
-    pos.* = i;
-    return true;
-}
-
-inline fn parseCompactDiagnostic(
-    cursor: *JsonCursor,
-    line: *u64,
-    character: *u64,
-    severity: *u8,
-    message_raw: *[]const u8,
-    message_escaped: *bool,
-) bool {
+inline fn parseCompactDiagnostic(cursor: *JsonCursor) ?ParsedDiag {
     const src = cursor.src;
     const saved_pos = cursor.pos;
     var p = saved_pos;
 
-    const pfx_range = "{\"range\":{\"start\":{\"line\":";
-    if (p + pfx_range.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_range.len], pfx_range)) {
-        return false;
-    }
-    p += pfx_range.len;
+    // Single hoisted bounds check covers pfx_range (26) + line (<=9) +
+    // pfx_char (13) + character (<=9) + pfx_end_open (9) = 66 bytes.
+    if (src.len - p < 70) return null;
+    const ptr = src.ptr;
 
-    const l = readFastUint(src, &p) orelse return false;
+    if (!eqlBytes(26, ptr + p, "{\"range\":{\"start\":{\"line\":")) return null;
+    p += 26;
 
-    const pfx_char = ",\"character\":";
-    if (p + pfx_char.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_char.len], pfx_char)) {
-        return false;
-    }
-    p += pfx_char.len;
+    const l = readFastUint9(ptr, &p) orelse return null;
 
-    const ch = readFastUint(src, &p) orelse return false;
+    if (!eqlBytes(13, ptr + p, ",\"character\":")) return null;
+    p += 13;
 
-    const pfx_end = "},\"end\":{\"line\":";
-    if (p + pfx_end.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_end.len], pfx_end)) {
-        return false;
-    }
-    p += pfx_end.len;
+    const ch = readFastUint9(ptr, &p) orelse return null;
 
-    if (!skipFastUint(src, &p)) return false;
+    if (!eqlBytes(9, ptr + p, "},\"end\":{")) return null;
+    p += 9;
 
-    if (p + pfx_char.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_char.len], pfx_char)) {
-        return false;
-    }
-    p += pfx_char.len;
+    // Skip `"end":{...}` in one SIMD scan for the closing '}'.
+    const end_close = findCloseBrace(src, p) orelse return null;
+    p = end_close + 1;
 
-    if (!skipFastUint(src, &p)) return false;
+    // Single hoisted bounds check covers `},"severity":` (13) + sev (1) + `,"message":` (11) + `""}` (3) = 28 bytes.
+    if (src.len - p < 28) return null;
 
-    const pfx_sev = "}},\"severity\":";
-    if (p + pfx_sev.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_sev.len], pfx_sev)) {
-        return false;
-    }
-    p += pfx_sev.len;
+    if (!eqlBytes(13, ptr + p, "},\"severity\":")) return null;
+    p += 13;
 
-    const sev = readFastUint(src, &p) orelse return false;
+    const sev = ptr[p] -% '0';
+    if (sev > 9) return null;
+    p += 1;
 
-    const pfx_msg = ",\"message\":";
-    if (p + pfx_msg.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_msg.len], pfx_msg)) {
-        return false;
-    }
-    p += pfx_msg.len;
+    if (!eqlBytes(11, ptr + p, ",\"message\":")) return null;
+    p += 11;
 
     cursor.pos = p;
     const msg_info = cursor.readRawStringInfo() orelse {
         cursor.pos = saved_pos;
-        return false;
+        return null;
     };
-    if (cursor.pos < src.len and src[cursor.pos] == '}') {
+    if (cursor.pos < src.len and ptr[cursor.pos] == '}') {
         cursor.pos += 1;
-        line.* = l;
-        character.* = ch;
-        severity.* = if (sev <= 255) @intCast(sev) else 0;
-        message_raw.* = msg_info.slice;
-        message_escaped.* = msg_info.has_escape;
-        return true;
+        return .{
+            .line = l,
+            .character = ch,
+            .severity = sev,
+            .message_raw = msg_info.slice,
+            .message_escaped = msg_info.has_escape,
+        };
     }
     cursor.pos = saved_pos;
-    return false;
+    return null;
 }
+
+noinline fn parseDiagnosticSlow(cursor: *JsonCursor) ?ParsedDiag {
+    @branchHint(.cold);
+    if (!cursor.consume('{')) return null;
+
+    var diag: ParsedDiag = .{
+        .line = 0,
+        .character = 0,
+        .severity = 1,
+        .message_raw = "",
+        .message_escaped = false,
+    };
+
+    cursor.skipWs();
+    if (!cursor.consume('}')) {
+        while (true) {
+            cursor.skipWs();
+            const key = cursor.readRawString() orelse break;
+            cursor.skipWs();
+            if (!cursor.consume(':')) break;
+            cursor.skipWs();
+
+            switch (key.len) {
+                5 => if (std.mem.eql(u8, key, "range")) {
+                    parseRangeStart(cursor, &diag.line, &diag.character);
+                } else if (!cursor.skipValue(0)) break,
+                7 => if (std.mem.eql(u8, key, "message")) {
+                    if (cursor.readRawStringInfo()) |info| {
+                        diag.message_raw = info.slice;
+                        diag.message_escaped = info.has_escape;
+                    } else {
+                        diag.message_raw = "";
+                        diag.message_escaped = false;
+                    }
+                } else if (!cursor.skipValue(0)) break,
+                8 => if (std.mem.eql(u8, key, "severity")) {
+                    if (cursor.readUint()) |sev| {
+                        diag.severity = if (sev <= 255) @intCast(sev) else 0;
+                    } else {
+                        _ = cursor.skipValue(0);
+                    }
+                } else if (!cursor.skipValue(0)) break,
+                else => if (!cursor.skipValue(0)) break,
+            }
+
+            cursor.skipWs();
+            if (cursor.consume(',')) continue;
+            if (cursor.consume('}')) break;
+            break;
+        }
+    }
+    return diag;
+}
+
+noinline fn growOut(allocator: std.mem.Allocator, out: *std.ArrayList(u8), needed: usize) !void {
+    @branchHint(.cold);
+    try out.ensureUnusedCapacity(allocator, needed);
+}
+
+const SevEntry = struct {
+    bytes: [16]u8,
+    len: u8,
+};
+
+const sev_table: [5]SevEntry = .{
+    .{ .bytes = ": [info]        ".*, .len = 9 },
+    .{ .bytes = ": [error]       ".*, .len = 10 },
+    .{ .bytes = ": [warning]     ".*, .len = 12 },
+    .{ .bytes = ": [info]        ".*, .len = 9 },
+    .{ .bytes = ": [hint]        ".*, .len = 9 },
+};
 
 fn streamDiagnosticsArray(
     allocator: std.mem.Allocator,
@@ -745,94 +910,217 @@ fn streamDiagnosticsArray(
     cursor.skipWs();
     if (cursor.consume(']')) return true;
 
-    try out.ensureTotalCapacity(allocator, @max(@min(payload_len, 8192), 256));
+    const est = @min(payload_len / 2 + 256, max_items *| 256);
+    try out.ensureTotalCapacityPrecise(allocator, @max(est, 256));
 
+    // Preload display_path into registers when <= 32 bytes to avoid per-item reloads/branches.
+    const dp_len = display_path.len;
+    const dp_fast16 = dp_len >= 16 and dp_len <= 32;
+    const dp_lo: @Vector(16, u8) = if (dp_fast16) display_path[0..16].* else @splat(0);
+    const dp_hi: @Vector(16, u8) = if (dp_fast16) display_path[dp_len - 16 ..][0..16].* else @splat(0);
+
+    var base = out.items.ptr;
+    var pos = out.items.len;
+    var cap = out.capacity;
     var count: usize = 0;
+
+    // Fused fast path for compact LSP diagnostics: keeps cursor position in a
+    // local register and stores the already-loaded SIMD message chunk directly
+    // into `out` without a second load or `copySmall` dispatch.
+    if (simd_lanes >= 32) {
+        const src = cursor.src;
+        const ptr = src.ptr;
+        var p = cursor.pos;
+        const Vec32 = @Vector(32, u8);
+        const q_vec: Vec32 = @splat('"');
+        const bs_vec: Vec32 = @splat('\\');
+        const fast_needed = dp_len + 72;
+
+        while (count < max_items) {
+            const saved_p = p;
+            if (src.len - p < 70) break;
+            if (!eqlBytes(26, ptr + p, "{\"range\":{\"start\":{\"line\":")) break;
+            p += 26;
+
+            const l = readFastUint9(ptr, &p) orelse {
+                p = saved_p;
+                break;
+            };
+            if (!eqlBytes(13, ptr + p, ",\"character\":")) {
+                p = saved_p;
+                break;
+            }
+            p += 13;
+
+            const ch = readFastUint9(ptr, &p) orelse {
+                p = saved_p;
+                break;
+            };
+            if (!eqlBytes(9, ptr + p, "},\"end\":{")) {
+                p = saved_p;
+                break;
+            }
+            p += 9;
+
+            const end_close = findCloseBrace(src, p) orelse {
+                p = saved_p;
+                break;
+            };
+            p = end_close + 1;
+
+            if (src.len - p < 28) {
+                p = saved_p;
+                break;
+            }
+            if (!eqlBytes(13, ptr + p, "},\"severity\":")) {
+                p = saved_p;
+                break;
+            }
+            p += 13;
+
+            const sev = ptr[p] -% '0';
+            if (sev > 9) {
+                p = saved_p;
+                break;
+            }
+            p += 1;
+
+            if (!eqlBytes(11, ptr + p, ",\"message\":")) {
+                p = saved_p;
+                break;
+            }
+            p += 11;
+
+            if (p + 34 > src.len or ptr[p] != '"') {
+                p = saved_p;
+                break;
+            }
+            p += 1;
+
+            const chunk: Vec32 = ptr[p..][0..32].*;
+            const mask: u32 = @bitCast((chunk == q_vec) | (chunk == bs_vec));
+            if (mask == 0) {
+                p = saved_p;
+                break;
+            }
+            const bit = @ctz(mask);
+            if (ptr[p + bit] != '"' or ptr[p + bit + 1] != '}') {
+                p = saved_p;
+                break;
+            }
+            p += bit + 2;
+
+            if (cap - pos < fast_needed) {
+                @branchHint(.cold);
+                out.items.len = pos;
+                try growOut(allocator, out, fast_needed);
+                base = out.items.ptr;
+                cap = out.capacity;
+            }
+
+            if (dp_fast16) {
+                base[pos..][0..16].* = dp_lo;
+                base[pos + dp_len - 16 ..][0..16].* = dp_hi;
+            } else {
+                copySmall(base + pos, display_path);
+            }
+            pos += dp_len;
+            base[pos] = ':';
+            pos += 1;
+            pos += writeUintDec(base + pos, @as(u64, l) + 1);
+            base[pos] = ':';
+            pos += 1;
+            pos += writeUintDec(base + pos, @as(u64, ch) + 1);
+
+            const sev_entry = sev_table[if (sev <= 4) sev else 0];
+            base[pos..][0..16].* = sev_entry.bytes;
+            pos += sev_entry.len;
+
+            base[pos..][0..32].* = chunk;
+            base[pos + bit] = '\n';
+            pos += bit + 1;
+
+            count += 1;
+            if (p < src.len) {
+                const next_ch = ptr[p];
+                if (next_ch == ',') {
+                    p += 1;
+                    if (count < max_items) continue;
+                    cursor.pos = p;
+                    if (must_finish_array) {
+                        while (true) {
+                            cursor.skipWs();
+                            if (!cursor.skipValue(0)) {
+                                out.items.len = pos;
+                                return false;
+                            }
+                            cursor.skipWs();
+                            if (cursor.consume(',')) continue;
+                            if (cursor.consume(']')) break;
+                            out.items.len = pos;
+                            return false;
+                        }
+                    }
+                    out.items.len = pos;
+                    return true;
+                }
+                if (next_ch == ']') {
+                    cursor.pos = p + 1;
+                    out.items.len = pos;
+                    return true;
+                }
+            }
+            cursor.pos = p;
+            out.items.len = pos;
+            return true;
+        }
+        cursor.pos = p;
+    }
+
     while (count < max_items) {
         cursor.skipWs();
 
-        var line: u64 = 0;
-        var character: u64 = 0;
-        var severity: u8 = 1;
-        var message_raw: []const u8 = "";
-        var message_escaped = false;
+        const diag = parseCompactDiagnostic(cursor) orelse
+            (parseDiagnosticSlow(cursor) orelse break);
 
-        if (!parseCompactDiagnostic(cursor, &line, &character, &severity, &message_raw, &message_escaped)) {
-            if (!cursor.consume('{')) break;
+        const sev_entry = sev_table[if (diag.severity <= 4) diag.severity else 0];
 
-            cursor.skipWs();
-            if (!cursor.consume('}')) {
-                while (true) {
-                    cursor.skipWs();
-                    const key = cursor.readRawString() orelse break;
-                    cursor.skipWs();
-                    if (!cursor.consume(':')) break;
-                    cursor.skipWs();
-
-                    switch (key.len) {
-                        5 => if (std.mem.eql(u8, key, "range")) {
-                            parseRangeStart(cursor, &line, &character);
-                        } else if (!cursor.skipValue(0)) break,
-                        7 => if (std.mem.eql(u8, key, "message")) {
-                            if (cursor.readRawStringInfo()) |info| {
-                                message_raw = info.slice;
-                                message_escaped = info.has_escape;
-                            } else {
-                                message_raw = "";
-                                message_escaped = false;
-                            }
-                        } else if (!cursor.skipValue(0)) break,
-                        8 => if (std.mem.eql(u8, key, "severity")) {
-                            if (cursor.readUint()) |sev| {
-                                severity = if (sev <= 255) @intCast(sev) else 0;
-                            } else {
-                                _ = cursor.skipValue(0);
-                            }
-                        } else if (!cursor.skipValue(0)) break,
-                        else => if (!cursor.skipValue(0)) break,
-                    }
-
-                    cursor.skipWs();
-                    if (cursor.consume(',')) continue;
-                    if (cursor.consume('}')) break;
-                    break;
-                }
-            }
-        }
-
-        const sev_suffix: []const u8 = switch (severity) {
-            1 => ": [error] ",
-            2 => ": [warning] ",
-            3 => ": [info] ",
-            4 => ": [hint] ",
-            else => ": [info] ",
-        };
-
-        const needed = display_path.len + 1 + 20 + 1 + 20 + sev_suffix.len + message_raw.len + 1;
-        if (out.capacity - out.items.len < needed) {
-            try out.ensureUnusedCapacity(allocator, needed);
-        }
-        const base = out.items.ptr;
-        var pos = out.items.len;
-        @memcpy(base[pos .. pos + display_path.len], display_path);
-        pos += display_path.len;
-        base[pos] = ':';
-        pos += 1;
-        pos += writeUintDec(base + pos, line +| 1);
-        base[pos] = ':';
-        pos += 1;
-        pos += writeUintDec(base + pos, character +| 1);
-        @memcpy(base[pos .. pos + sev_suffix.len], sev_suffix);
-        pos += sev_suffix.len;
-        if (!message_escaped) {
-            @memcpy(base[pos .. pos + message_raw.len], message_raw);
-            pos += message_raw.len;
-            base[pos] = '\n';
-            out.items.len = pos + 1;
-        } else {
+        const needed = dp_len + 1 + 20 + 1 + 20 + 16 + diag.message_raw.len + 1;
+        if (cap - pos < needed) {
+            @branchHint(.cold);
             out.items.len = pos;
-            try appendUnescapedJsonString(allocator, out, message_raw);
+            try growOut(allocator, out, needed);
+            base = out.items.ptr;
+            cap = out.capacity;
+        }
+        if (dp_fast16) {
+            base[pos..][0..16].* = dp_lo;
+            base[pos + dp_len - 16 ..][0..16].* = dp_hi;
+        } else {
+            copySmall(base + pos, display_path);
+        }
+        pos += dp_len;
+        base[pos] = ':';
+        pos += 1;
+        pos += writeUintDec(base + pos, diag.line +| 1);
+        base[pos] = ':';
+        pos += 1;
+        pos += writeUintDec(base + pos, diag.character +| 1);
+        base[pos..][0..16].* = sev_entry.bytes;
+        pos += sev_entry.len;
+        if (!diag.message_escaped) {
+            copySmall(base + pos, diag.message_raw);
+            pos += diag.message_raw.len;
+            base[pos] = '\n';
+            pos += 1;
+        } else {
+            @branchHint(.cold);
+            out.items.len = pos;
+            try appendUnescapedJsonString(allocator, out, diag.message_raw);
             try out.append(allocator, '\n');
+            base = out.items.ptr;
+            pos = out.items.len;
+            cap = out.capacity;
         }
 
         count += 1;
@@ -843,10 +1131,14 @@ fn streamDiagnosticsArray(
             if (must_finish_array) {
                 while (true) {
                     cursor.skipWs();
-                    if (!cursor.skipValue(0)) return false;
+                    if (!cursor.skipValue(0)) {
+                        out.items.len = pos;
+                        return false;
+                    }
                     cursor.skipWs();
                     if (cursor.consume(',')) continue;
                     if (cursor.consume(']')) break;
+                    out.items.len = pos;
                     return false;
                 }
             }
@@ -856,6 +1148,7 @@ fn streamDiagnosticsArray(
         break;
     }
 
+    out.items.len = pos;
     return true;
 }
 
@@ -958,6 +1251,29 @@ const JsonCursor = struct {
         var i = start;
         var has_escape = false;
 
+        if (simd_lanes > 16) {
+            const WideVec = @Vector(simd_lanes, u8);
+            const WideMask = @Int(.unsigned, simd_lanes);
+            const q_wide: WideVec = @splat('"');
+            const bs_wide: WideVec = @splat('\\');
+            while (i + simd_lanes <= src.len) {
+                const chunk: WideVec = src[i..][0..simd_lanes].*;
+                const mask: WideMask = @bitCast((chunk == q_wide) | (chunk == bs_wide));
+                if (mask != 0) {
+                    const found = i + @ctz(mask);
+                    if (src[found] == '"') {
+                        self.pos = found + 1;
+                        return .{ .slice = src[start..found], .has_escape = has_escape };
+                    }
+                    has_escape = true;
+                    i = found + 2;
+                    if (i > src.len) return null;
+                    continue;
+                }
+                i += simd_lanes;
+            }
+        }
+
         const Vec = @Vector(16, u8);
         const quote_vec: Vec = @splat('"');
         const bs_vec: Vec = @splat('\\');
@@ -979,14 +1295,19 @@ const JsonCursor = struct {
             i += 16;
         }
 
-        while (std.mem.indexOfAnyPos(u8, src, i, "\"\\")) |found| {
-            if (src[found] == '"') {
-                self.pos = found + 1;
-                return .{ .slice = src[start..found], .has_escape = has_escape };
+        while (i < src.len) {
+            const c = src[i];
+            if (c == '"') {
+                self.pos = i + 1;
+                return .{ .slice = src[start..i], .has_escape = has_escape };
             }
-            has_escape = true;
-            i = found + 2;
-            if (i > src.len) return null;
+            if (c == '\\') {
+                has_escape = true;
+                i += 2;
+                if (i > src.len) return null;
+                continue;
+            }
+            i += 1;
         }
         return null;
     }

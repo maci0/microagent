@@ -41,58 +41,217 @@ pub fn sniffMime(bytes: []const u8) ?[]const u8 {
 
 const b64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-const b64_pair_lut: [4096]u16 = blk: {
-    @setEvalBranchQuota(10000);
-    var table: [4096]u16 = undefined;
-    for (0..64) |hi| {
-        for (0..64) |lo| {
-            table[(hi << 6) | lo] = @bitCast([2]u8{ b64_alphabet[hi], b64_alphabet[lo] });
-        }
-    }
-    break :blk table;
+const b64_offset_lut16: @Vector(16, u8) = .{
+    71, // 0: 'a' - 26 (indices 26..51)
+    252, 252, 252, 252, 252, 252, 252, 252, 252, 252, // 1..10: '0' - 52 = -4 (indices 52..61)
+    237, // 11: '+' - 62 = -19 (index 62)
+    240, // 12: '/' - 63 = -16 (index 63)
+    65, // 13: 'A' - 0 (indices 0..25)
+    0,
+    0,
 };
 
-/// Fast RFC 4648 standard base64 encoder using a 4096-entry 2-char LUT and
-/// 12-bytes-to-16-bytes unrolled 64-bit loads/stores.
+inline fn encode32Avx2(in0: @Vector(16, u8), in1: @Vector(16, u8)) @Vector(32, u8) {
+    const Vec32 = @Vector(32, u8);
+    const IVec32 = @Vector(32, i8);
+    const Vec16u16 = @Vector(16, u16);
+    const Vec8u32 = @Vector(8, u32);
+
+    const in32: Vec32 = std.simd.join(in0, in1);
+    const shuf = @shuffle(u8, in32, undefined, [32]i32{
+        1,  0,  2,  1,  4,  3,  5,  4,  7,  6,  8,  7,  10, 9,  11, 10,
+        17, 16, 18, 17, 20, 19, 21, 20, 23, 22, 24, 23, 26, 25, 27, 26,
+    });
+
+    const v32: Vec8u32 = @bitCast(shuf);
+
+    const t0: Vec16u16 = @bitCast(v32 & @as(Vec8u32, @splat(0x0fc0_fc00)));
+    const mul_hi: Vec16u16 = .{
+        0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400,
+        0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400,
+    };
+    const t1 = asm ("vpmulhuw %[m], %[a], %[out]"
+        : [out] "=x" (-> Vec16u16),
+        : [a] "x" (t0),
+          [m] "x" (mul_hi),
+    );
+
+    const t2: Vec16u16 = @bitCast(v32 & @as(Vec8u32, @splat(0x003f_03f0)));
+    const mul_lo: Vec16u16 = .{
+        0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100,
+        0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100,
+    };
+    const t3 = asm ("vpmullw %[m], %[a], %[out]"
+        : [out] "=x" (-> Vec16u16),
+        : [a] "x" (t2),
+          [m] "x" (mul_lo),
+    );
+
+    const indices: Vec32 = @bitCast(t1 | t3);
+    const s: IVec32 = @bitCast(indices);
+
+    const sat: Vec32 = indices -| @as(Vec32, @splat(51));
+    const lut_idx: Vec32 = sat | @select(u8, s < @as(IVec32, @splat(26)), @as(Vec32, @splat(13)), @as(Vec32, @splat(0)));
+    const lut32: Vec32 = std.simd.join(b64_offset_lut16, b64_offset_lut16);
+    const offsets = asm ("vpshufb %[idx], %[tbl], %[out]"
+        : [out] "=x" (-> Vec32),
+        : [tbl] "x" (lut32),
+          [idx] "x" (lut_idx),
+    );
+    return indices +% offsets;
+}
+
+inline fn encode16Ssse3(in: @Vector(16, u8)) @Vector(16, u8) {
+    const Vec16 = @Vector(16, u8);
+    const IVec16 = @Vector(16, i8);
+    const Vec8u16 = @Vector(8, u16);
+    const Vec4u32 = @Vector(4, u32);
+
+    const shuf = @shuffle(u8, in, undefined, [16]i32{
+        1,  0, 2,  1,
+        4,  3, 5,  4,
+        7,  6, 8,  7,
+        10, 9, 11, 10,
+    });
+
+    const v32: Vec4u32 = @bitCast(shuf);
+
+    const t0: Vec8u16 = @bitCast(v32 & @as(Vec4u32, @splat(0x0fc0_fc00)));
+    const mul_hi: Vec8u16 = .{ 0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400, 0x0040, 0x0400 };
+    const t1 = asm ("pmulhuw %[m], %[a]"
+        : [out] "=x" (-> Vec8u16),
+        : [a] "0" (t0),
+          [m] "x" (mul_hi),
+    );
+
+    const t2: Vec8u16 = @bitCast(v32 & @as(Vec4u32, @splat(0x003f_03f0)));
+    const mul_lo: Vec8u16 = .{ 0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100, 0x0010, 0x0100 };
+    const t3 = asm ("pmullw %[m], %[a]"
+        : [out] "=x" (-> Vec8u16),
+        : [a] "0" (t2),
+          [m] "x" (mul_lo),
+    );
+
+    const indices: Vec16 = @bitCast(t1 | t3);
+    const s: IVec16 = @bitCast(indices);
+
+    const sat: Vec16 = indices -| @as(Vec16, @splat(51));
+    const lut_idx: Vec16 = sat | @select(u8, s < @as(IVec16, @splat(26)), @as(Vec16, @splat(13)), @as(Vec16, @splat(0)));
+    const offsets = asm ("pshufb %[idx], %[tbl]"
+        : [out] "=x" (-> Vec16),
+        : [tbl] "0" (b64_offset_lut16),
+          [idx] "x" (lut_idx),
+    );
+    return indices +% offsets;
+}
+
+inline fn encode16Sse2(src_ptr: [*]const u8) @Vector(16, u8) {
+    const Vec16 = @Vector(16, u8);
+    const IVec16 = @Vector(16, i8);
+    const Vec4u32 = @Vector(4, u32);
+
+    // Load 4 overlapping big-endian 32-bit words covering 12 input bytes (reads 13 bytes).
+    // Avoids cross-byte vector shuffle on SSE2 targets without pshufb.
+    const v: Vec4u32 = .{
+        std.mem.readInt(u32, src_ptr[0..4], .big),
+        std.mem.readInt(u32, src_ptr[3..7], .big),
+        std.mem.readInt(u32, src_ptr[6..10], .big),
+        std.mem.readInt(u32, src_ptr[9..13], .big),
+    };
+
+    const idx0 = v >> @splat(26);
+    const idx1 = (v >> @splat(12)) & @as(Vec4u32, @splat(0x0000_3f00));
+    const idx2 = (v << @splat(2)) & @as(Vec4u32, @splat(0x003f_0000));
+    const idx3 = (v << @splat(16)) & @as(Vec4u32, @splat(0x3f00_0000));
+
+    const indices: Vec16 = @bitCast((idx0 | idx1) | (idx2 | idx3));
+    const s: IVec16 = @bitCast(indices);
+
+    // Portable branchless SIMD offset mapping (SSE2 / NEON / WASM):
+    // 0..25 -> +65, 26..51 -> +71, 52..61 -> -4, 62 -> -19, 63 -> -16.
+    const d_lt26: Vec16 = @select(u8, s < @as(IVec16, @splat(26)), @as(Vec16, @splat(@bitCast(@as(i8, -6)))), @as(Vec16, @splat(0)));
+    const d_gt51: Vec16 = @select(u8, s > @as(IVec16, @splat(51)), @as(Vec16, @splat(@bitCast(@as(i8, -75)))), @as(Vec16, @splat(0)));
+    const d_eq62: Vec16 = @select(u8, s == @as(IVec16, @splat(62)), @as(Vec16, @splat(@bitCast(@as(i8, -15)))), @as(Vec16, @splat(0)));
+    const d_eq63: Vec16 = @select(u8, s == @as(IVec16, @splat(63)), @as(Vec16, @splat(@bitCast(@as(i8, -12)))), @as(Vec16, @splat(0)));
+    return (indices +% @as(Vec16, @splat(71))) +% (d_lt26 +% d_gt51) +% (d_eq62 +% d_eq63);
+}
+
+/// Fast RFC 4648 standard base64 encoder using SIMD 12-bytes-to-16-bytes
+/// (and 24-to-32 AVX2 / 2x unrolled) Muła-Lemire vector encoding with a scalar tail.
 noinline fn encodeBase64Fast(dst: []u8, src: []const u8) void {
-    const is_little = comptime @import("builtin").cpu.arch.endian() == .little;
+    const builtin = @import("builtin");
+    const is_little = comptime builtin.cpu.arch.endian() == .little;
+    const has_avx2 = comptime builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx2);
+    const has_ssse3 = comptime builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3);
+
     const dst_ptr = dst.ptr;
     const src_ptr = src.ptr;
     var i: usize = 0;
     var out_i: usize = 0;
 
     if (is_little) {
-        while (i + 14 <= src.len) : ({
-            i += 12;
-            out_i += 16;
-        }) {
-            const w0 = std.mem.readInt(u64, src_ptr[i..][0..8], .big);
-            const w1 = std.mem.readInt(u64, src_ptr[i + 6 ..][0..8], .big);
+        const Vec16 = @Vector(16, u8);
 
-            const o0: u64 = @as(u64, b64_pair_lut[w0 >> 52]) |
-                (@as(u64, b64_pair_lut[(w0 >> 40) & 0xfff]) << 16) |
-                (@as(u64, b64_pair_lut[(w0 >> 28) & 0xfff]) << 32) |
-                (@as(u64, b64_pair_lut[(w0 >> 16) & 0xfff]) << 48);
-
-            const o1: u64 = @as(u64, b64_pair_lut[w1 >> 52]) |
-                (@as(u64, b64_pair_lut[(w1 >> 40) & 0xfff]) << 16) |
-                (@as(u64, b64_pair_lut[(w1 >> 28) & 0xfff]) << 32) |
-                (@as(u64, b64_pair_lut[(w1 >> 16) & 0xfff]) << 48);
-
-            dst_ptr[out_i..][0..8].* = @bitCast(o0);
-            dst_ptr[out_i + 8 ..][0..8].* = @bitCast(o1);
-        }
-
-        while (i + 8 <= src.len) : ({
-            i += 6;
-            out_i += 8;
-        }) {
-            const w = std.mem.readInt(u64, src_ptr[i..][0..8], .big);
-            const o: u64 = @as(u64, b64_pair_lut[w >> 52]) |
-                (@as(u64, b64_pair_lut[(w >> 40) & 0xfff]) << 16) |
-                (@as(u64, b64_pair_lut[(w >> 28) & 0xfff]) << 32) |
-                (@as(u64, b64_pair_lut[(w >> 16) & 0xfff]) << 48);
-            dst_ptr[out_i..][0..8].* = @bitCast(o);
+        if (has_avx2) {
+            // 2x unrolled AVX2: 48 input bytes -> 64 output bytes per iteration.
+            while (i + 52 <= src.len) : ({
+                i += 48;
+                out_i += 64;
+            }) {
+                const a0: Vec16 = src_ptr[i..][0..16].*;
+                const a1: Vec16 = src_ptr[i + 12 ..][0..16].*;
+                const b0: Vec16 = src_ptr[i + 24 ..][0..16].*;
+                const b1: Vec16 = src_ptr[i + 36 ..][0..16].*;
+                dst_ptr[out_i..][0..32].* = encode32Avx2(a0, a1);
+                dst_ptr[out_i + 32 ..][0..32].* = encode32Avx2(b0, b1);
+            }
+            while (i + 28 <= src.len) : ({
+                i += 24;
+                out_i += 32;
+            }) {
+                const in0: Vec16 = src_ptr[i..][0..16].*;
+                const in1: Vec16 = src_ptr[i + 12 ..][0..16].*;
+                dst_ptr[out_i..][0..32].* = encode32Avx2(in0, in1);
+            }
+            while (i + 16 <= src.len) : ({
+                i += 12;
+                out_i += 16;
+            }) {
+                const in: Vec16 = src_ptr[i..][0..16].*;
+                dst_ptr[out_i..][0..16].* = encode16Ssse3(in);
+            }
+        } else if (has_ssse3) {
+            while (i + 28 <= src.len) : ({
+                i += 24;
+                out_i += 32;
+            }) {
+                const in0: Vec16 = src_ptr[i..][0..16].*;
+                const in1: Vec16 = src_ptr[i + 12 ..][0..16].*;
+                dst_ptr[out_i..][0..16].* = encode16Ssse3(in0);
+                dst_ptr[out_i + 16 ..][0..16].* = encode16Ssse3(in1);
+            }
+            while (i + 16 <= src.len) : ({
+                i += 12;
+                out_i += 16;
+            }) {
+                const in: Vec16 = src_ptr[i..][0..16].*;
+                dst_ptr[out_i..][0..16].* = encode16Ssse3(in);
+            }
+        } else {
+            // 2x unrolled SSE2 / portable SIMD: 24 input bytes -> 32 output bytes.
+            while (i + 25 <= src.len) : ({
+                i += 24;
+                out_i += 32;
+            }) {
+                dst_ptr[out_i..][0..16].* = encode16Sse2(src_ptr + i);
+                dst_ptr[out_i + 16 ..][0..16].* = encode16Sse2(src_ptr + i + 12);
+            }
+            while (i + 13 <= src.len) : ({
+                i += 12;
+                out_i += 16;
+            }) {
+                dst_ptr[out_i..][0..16].* = encode16Sse2(src_ptr + i);
+            }
         }
     }
 
@@ -100,9 +259,13 @@ noinline fn encodeBase64Fast(dst: []u8, src: []const u8) void {
         i += 3;
         out_i += 4;
     }) {
-        const v: u32 = (@as(u32, src_ptr[i]) << 16) | (@as(u32, src_ptr[i + 1]) << 8) | src_ptr[i + 2];
-        dst_ptr[out_i..][0..2].* = @bitCast(b64_pair_lut[v >> 12]);
-        dst_ptr[out_i + 2 ..][0..2].* = @bitCast(b64_pair_lut[v & 0xfff]);
+        const b0 = src_ptr[i];
+        const b1 = src_ptr[i + 1];
+        const b2 = src_ptr[i + 2];
+        dst_ptr[out_i] = b64_alphabet[b0 >> 2];
+        dst_ptr[out_i + 1] = b64_alphabet[((b0 & 0x03) << 4) | (b1 >> 4)];
+        dst_ptr[out_i + 2] = b64_alphabet[((b1 & 0x0f) << 2) | (b2 >> 6)];
+        dst_ptr[out_i + 3] = b64_alphabet[b2 & 0x3f];
     }
 
     const rem = src.len - i;
@@ -125,7 +288,6 @@ noinline fn encodeBase64Fast(dst: []u8, src: []const u8) void {
 /// Encodes `bytes` as a `data:<mime>;base64,<base64>` URI in a single
 /// allocation.
 pub noinline fn encodeDataUri(allocator: std.mem.Allocator, mime: []const u8, bytes: []const u8) ![]u8 {
-    @branchHint(.cold);
     const prefix = "data:";
     const mid = ";base64,";
     const b64_len = std.base64.standard.Encoder.calcSize(bytes.len);
@@ -149,16 +311,58 @@ pub noinline fn loadImage(io: std.Io, allocator: std.mem.Allocator, path: []cons
     var file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
+    var expected_size: usize = 0;
     if (file.stat(io)) |st| {
-        if (st.kind == .file and st.size > max_image_bytes) {
-            return error.ImageTooLarge;
+        if (st.kind == .file) {
+            if (st.size > max_image_bytes) {
+                return error.ImageTooLarge;
+            }
+            expected_size = @intCast(st.size);
         }
     } else |_| {}
+
+    // Read the first chunk (at least 12 bytes for WebP header, or until EOF)
+    // and sniff MIME magic bytes before allocating or reading the rest of the file.
+    var buf: [64 * 1024]u8 = undefined;
+    var first_len: usize = 0;
+    var eof = false;
+    while (first_len < 12) {
+        const slice = buf[first_len..];
+        const n = file.readStreaming(io, &.{slice}) catch |err| switch (err) {
+            error.EndOfStream => {
+                eof = true;
+                break;
+            },
+            else => return err,
+        };
+        if (n == 0) {
+            eof = true;
+            break;
+        }
+        first_len += n;
+    }
+
+    if (first_len == 0) {
+        return error.EmptyImage;
+    }
+
+    const mime = sniffMime(buf[0..first_len]) orelse return error.UnsupportedImageFormat;
+
+    if (eof) {
+        const data_uri = try encodeDataUri(allocator, mime, buf[0..first_len]);
+        return .{
+            .path = path,
+            .mime = mime,
+            .data_uri = data_uri,
+        };
+    }
 
     var raw: std.ArrayList(u8) = .empty;
     defer raw.deinit(allocator);
 
-    var buf: [64 * 1024]u8 = undefined;
+    try raw.ensureTotalCapacity(allocator, @max(expected_size, first_len));
+    raw.appendSliceAssumeCapacity(buf[0..first_len]);
+
     while (true) {
         const remaining = (max_image_bytes + 1) - raw.items.len;
         const slice = buf[0..@min(buf.len, remaining)];
@@ -173,11 +377,6 @@ pub noinline fn loadImage(io: std.Io, allocator: std.mem.Allocator, path: []cons
         try raw.appendSlice(allocator, slice[0..n]);
     }
 
-    if (raw.items.len == 0) {
-        return error.EmptyImage;
-    }
-
-    const mime = sniffMime(raw.items) orelse return error.UnsupportedImageFormat;
     const data_uri = try encodeDataUri(allocator, mime, raw.items);
     return .{
         .path = path,
@@ -333,4 +532,35 @@ test "appendUserMessageJson emits valid OpenAI-compatible JSON with escaping" {
 
     try std.testing.expectEqualStrings("image_url", content[2].object.get("type").?.string);
     try std.testing.expectEqualStrings(uri2, content[2].object.get("image_url").?.object.get("url").?.string);
+}
+
+test "encodeBase64Fast matches std.base64 across lengths 0..4096 and all byte values" {
+    var input: [4096]u8 = undefined;
+    for (&input, 0..) |*b, idx| {
+        b.* = @truncate((idx *% 131 +% 17) ^ (idx >> 2));
+    }
+
+    var actual: [std.base64.standard.Encoder.calcSize(4096)]u8 = undefined;
+    var expected: [std.base64.standard.Encoder.calcSize(4096)]u8 = undefined;
+
+    for (0..input.len + 1) |len| {
+        const src = input[0..len];
+        const out_len = std.base64.standard.Encoder.calcSize(len);
+        encodeBase64Fast(actual[0..out_len], src);
+        const std_out = std.base64.standard.Encoder.encode(expected[0..out_len], src);
+        try std.testing.expectEqualStrings(std_out, actual[0..out_len]);
+    }
+
+    // Also test all 256 byte values in every lane alignment (0, 1, 2).
+    var all_bytes: [256 + 2]u8 = undefined;
+    for (0..256) |b| all_bytes[b] = @intCast(b);
+    all_bytes[256] = 0x55;
+    all_bytes[257] = 0xaa;
+    for (0..3) |offset| {
+        const src = all_bytes[offset .. offset + 256];
+        const out_len = std.base64.standard.Encoder.calcSize(src.len);
+        encodeBase64Fast(actual[0..out_len], src);
+        const std_out = std.base64.standard.Encoder.encode(expected[0..out_len], src);
+        try std.testing.expectEqualStrings(std_out, actual[0..out_len]);
+    }
 }

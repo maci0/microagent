@@ -14,6 +14,61 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.62.0] - 2026-12-13
+
+### Changed
+
+- **Peak RSS cut below 400 kB (`392 kB` / `0.38 MB`, down `-56 kB`) and all-features RSS
+  cut by `-204..-276 kB`** (`src/main.zig`, `src/mcp.zig`, `src/otel.zig`, `src/skill.zig`,
+  `src/session.zig`, `src/acp.zig`, `src/hooks.zig`, `src/config.zig`, `src/linux-x86_64.ld`):
+  - Removed 64 KiB `io_scratch` and `std.http.Decompress` from `streamChatOnce`'s stack
+    frame (reusing `transfer[0..8 KiB]` for `sendRequest` and allocating decompress state
+    lazily on `arena` only for compressed responses), arena-allocated `otel_mod.Telemetry`
+    and `readPromptFile`'s 64 KiB buffer only in their cold branches, and outlined cold
+    retry/error/config helpers (`waitBeforeRetry` non-generic `RetryCause`, `handleSendError`,
+    `handleHeadError`, `handleNonOkResponse`, `traceConfig`, `writeTemperatureCold`, etc.),
+    shrinking `.hot` by `-33.3 KiB` (`216.5 -> 183.2 KiB`) and `.rodata.hot` by `-4.7 KiB`.
+  - Replaced `Io.Select` + `Io.Timeout.sleep` in `openChatRequest` with `Io.Event`
+    wait-on-caller (eliminating the `clock_nanosleep` timer thread and `SIGIO`), kept
+    `streamChat` unbudgeted/uncancellable fast-path thread-free, and fast-pathed buffered
+    SSE reads before arming `withStallTimeout`.
+  - Default `ReleaseSmall` peak RSS: **`392 kB`** (1 frame, samples down to `360 kB`),
+    **`520 kB`** (5,000 frames), **`904 kB`** (50,000 frames). Startup `--version` median
+    wall `0.576 ms -> 0.392 ms` (`1.47x` faster); 1-frame loopback wall `2.642 ms -> 2.257 ms`.
+  - All-features `ReleaseSmall` peak RSS: **`1,652 kB`** (1 frame, down `-204 kB` / `-11.0%`)
+    and **`1,672 kB`** (5,000 frames, down `-276 kB` / `-14.2%`) by gating MCP CA-bundle
+    loading on `https://`, inlining 1-server HTTP MCP handshakes, moving MCP decompress
+    buffers to cold paths, replacing the OTEL 100 ms sleep-poll with `Io.Event`, removing
+    the 1,168-byte `.tbss` `threadlocal` cache in `acp.zig`, and cutting redundant startup
+    syscalls and arena leaks in `session`, `skill`, `hooks`, and `config`.
+- **SIMD & zero-allocation I/O speedups across 9 tools (`280B` concurrent sweep `1.24x`
+  faster at `9.50 GB/s`)** (`src/read_many.zig`, `src/diff.zig`, `src/tree.zig`, `src/glob.zig`,
+  `src/lsp.zig`, `src/image.zig`, `src/file_ops.zig`, `src/stat.zig`, `src/find_symbol.zig`):
+  - `read_many` (100B): `3.57 -> 15.81 GB/s` (`28.00 s -> 6.33 s`, **`4.43x`** baseline;
+    `32.58 GB/s` / `9.13x` native) via SIMD newline popcount in `sliceLines` and streaming
+    16 KiB stack reads (zero arena leak).
+  - `diff` (100B): `1.93 -> 7.16 GB/s` (`51.71 s -> 13.96 s`, **`3.71x`** baseline;
+    `10.19 GB/s` native) via fused 64B SIMD prefix/newline scan, 64B SIMD suffix/split,
+    and stack buffers for `<= 64`-line windows.
+  - `tree` (100B): `2.29 -> 6.03 GB/s` (`43.75 s -> 16.59 s`, **`2.63x`**) via inlined
+    `formatTreeEntry`, narrow `u16` formatting, and flat per-directory name buffers.
+  - `glob` (100B): `1.43 -> 2.40 GB/s` (`69.97 s -> 41.63 s`, **`1.68x`**) via
+    `CompiledGlob` single-pass dispatch, directory prefix pruning (`canMatchUnderDir`), and
+    reusable `rel_buf`.
+  - `lsp` (100B): `2.53 -> 4.20 GB/s` (`39.52 s -> 23.80 s`, **`1.66x`**) via hoisted bounds
+    checks, 16B/word key compares, SIMD `findCloseBrace`, narrow `u16`/`u32` decimal
+    formatting, and 64 KiB pipe `read_buf`.
+  - `image` (100B): `1.91 -> 2.03 GB/s` baseline (**`9.33 GB/s` / `4.88x`** AVX2/native)
+    via 3-tier Muła–Lemire SIMD Base64 encoder (dropping the 8 KiB `.rodata` LUT) and early
+    12-byte MIME sniffing in `loadImage`.
+  - `file_ops` (100B): `3.95 -> 4.32 GB/s` (**`1.09x`**) plus 64 KiB copy buffer, Linux
+    `copy_file_range` fast path, and lazy `ensureParentDir` on `error.FileNotFound`.
+  - `stat` & `find_symbol`: 0-heap 64 KiB streaming line count in `stat` (saves up to 4 MiB
+    arena RSS + 1 `fstat`), and reusable scratch buffer + early 4 KiB NUL sniff in
+    `find_symbol`.
+  - All-28-tools concurrent sweep: `28B` in **`2.95 s`** (`9.49 GB/s`, **`1.22x`**) and
+    `280B` in **`29.46 s`** (**`9.50 GB/s`**, **`1.24x`**, flat `14.30 MB` VmHWM).
+
 ## [0.61.0] - 2026-12-12
 
 ### Changed
@@ -4841,7 +4896,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.61.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.62.0...HEAD
+[0.62.0]: https://github.com/maci0/microagent/compare/v0.61.0...v0.62.0
 [0.61.0]: https://github.com/maci0/microagent/compare/v0.60.0...v0.61.0
 [0.60.0]: https://github.com/maci0/microagent/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/maci0/microagent/compare/v0.58.0...v0.59.0

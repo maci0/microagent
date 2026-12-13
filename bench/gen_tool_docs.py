@@ -1355,6 +1355,18 @@ def render_index_md(
     lines.extend(
         [
             "",
+            "## Peak Resident Memory (`ReleaseSmall`, v0.62.0)",
+            "",
+            "Measured via `make memory` and `bench/memory_all_features.py` (`x86_64` Linux, `Zig 0.17.1`, `ReleaseSmall`):",
+            "",
+            "| Workload | v0.61.0 Peak RSS | v0.62.0 Peak RSS | Delta |",
+            "| --- | ---: | ---: | ---: |",
+            "| Default (1 frame) | 448 kB (0.44 MB) | **392 kB** (0.38 MB) | -12.5% |",
+            "| Default (5,000 frames) | 576 kB (0.56 MB) | **520 kB** (0.51 MB) | -9.7% |",
+            "| Default (50,000 frames) | 960 kB (0.94 MB) | **904 kB** (0.88 MB) | -5.8% |",
+            "| All features enabled (1 frame) | 1,856 kB (1.81 MB) | **1,652 kB** (1.61 MB) | -11.0% |",
+            "| All features enabled (5,000 frames) | 1,948 kB (1.90 MB) | **1,672 kB** (1.63 MB) | -14.2% |",
+            "",
             "## Reproduce",
             "",
             "```sh",

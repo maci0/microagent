@@ -924,8 +924,6 @@ pub const Server = struct {
         var response = try req.receiveHead(&no_redirect);
 
         var transfer: [http_transfer_bytes]u8 = undefined;
-        var decompress: std.http.Decompress = undefined;
-        var decompress_buffer: [decompress_window_bytes]u8 = undefined;
         const status = response.head.status;
         // Only the refusing classes are refusals. A `202` to a request is the
         // transport saying it has accepted the request and will answer it out
@@ -933,11 +931,11 @@ pub const Server = struct {
         // treating it as a fault refuses a call the server did answer. A `1xx`
         // is answered by the client itself and never reaches here.
         if (status.class() != .success) {
-            const err_reader = if (response.head.content_encoding == .identity)
-                response.reader(&transfer)
-            else
-                response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
-            try self.noteRefusal(scratch, err_reader, status);
+            if (response.head.content_encoding == .identity) {
+                try self.noteRefusal(scratch, response.reader(&transfer), status);
+            } else {
+                try self.noteRefusalDecompressing(scratch, &response, &transfer, status);
+            }
             connection.closing = true;
             return error.HttpStatus;
         }
@@ -961,14 +959,42 @@ pub const Server = struct {
         }
 
         // Bypass the decompressing reader when the response is uncompressed
-        // (`.identity`); otherwise inflate through the shared window above.
-        const reader = if (response.head.content_encoding == .identity)
-            response.reader(&transfer)
-        else
-            response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
+        // (`.identity`); otherwise inflate in a cold helper so the 64 KiB
+        // window is never allocated on the `.identity` fast path's stack.
         var stopped_early = false;
         defer connection.closing = connection.closing or stopped_early;
-        return try self.readAnswer(scratch, reader, is_sse, want, &stopped_early);
+        if (response.head.content_encoding == .identity) {
+            return try self.readAnswer(scratch, response.reader(&transfer), is_sse, want, &stopped_early);
+        }
+        return try self.readAnswerDecompressing(scratch, &response, &transfer, is_sse, want, &stopped_early);
+    }
+
+    noinline fn noteRefusalDecompressing(
+        self: *Server,
+        scratch: std.mem.Allocator,
+        response: *std.http.Client.Response,
+        transfer: []u8,
+        status: std.http.Status,
+    ) !void {
+        @branchHint(.cold);
+        var decompress: std.http.Decompress = undefined;
+        var decompress_buffer: [decompress_window_bytes]u8 = undefined;
+        try self.noteRefusal(scratch, response.readerDecompressing(transfer, &decompress, &decompress_buffer), status);
+    }
+
+    noinline fn readAnswerDecompressing(
+        self: *Server,
+        scratch: std.mem.Allocator,
+        response: *std.http.Client.Response,
+        transfer: []u8,
+        is_sse: bool,
+        want: u64,
+        stopped_early: *bool,
+    ) !std.json.Value {
+        @branchHint(.cold);
+        var decompress: std.http.Decompress = undefined;
+        var decompress_buffer: [decompress_window_bytes]u8 = undefined;
+        return try self.readAnswer(scratch, response.readerDecompressing(transfer, &decompress, &decompress_buffer), is_sse, want, stopped_early);
     }
 
     /// Reads the response body until `id` is answered, as a whole JSON value
@@ -2419,18 +2445,26 @@ pub fn connect(
     @memset(ready, false);
     // One thread fills the shared client's trust store before the parallel
     // handshakes below race its first TLS request (see `ensureCaBundle`).
-    // Skipped when no remote server will actually be spoken to now. A lazy
-    // preset counts as spoken-to later: its first call handshakes over this
-    // same client, and `call` runs inline on the dispatch thread where the
-    // stdlib's own first-fill handles the timestamp unsynchronized, so
-    // pre-warming for it here too keeps that later handshake on the locked
-    // fast path rather than in the racing fill.
+    // Only HTTPS endpoints need the CA bundle: plain `http://` servers never
+    // perform TLS, so skipping `ensureCaBundle` avoids reading and parsing
+    // `/etc/ssl/certs/ca-certificates.crt` on local HTTP MCP runs.
     for (spawned.items) |*server| {
-        if (server.transport == .http) {
+        if (server.transport == .http and std.ascii.eqlIgnoreCase(server.transport.http.uri.scheme, "https")) {
             ensureCaBundle(io, client);
             break;
         }
     }
+    var non_lazy_http_count: usize = 0;
+    var stdio_count: usize = 0;
+    for (spawned.items) |*server| {
+        switch (server.transport) {
+            .http => if (!server.lazy) {
+                non_lazy_http_count += 1;
+            },
+            .stdio => stdio_count += 1,
+        }
+    }
+    const inline_remote = non_lazy_http_count == 1 and stdio_count == 0;
     var remote: Io.Group = .init;
     defer remote.cancel(io);
     for (spawned.items, ready) |*server, *ok| {
@@ -2443,8 +2477,12 @@ pub fn connect(
             ok.* = true;
             continue;
         }
-        // Without a thread to run it on, the handshake runs here instead.
-        remote.concurrent(io, handshakeInto, .{ io, arena, server, client_version, ok }) catch handshakeInto(io, arena, server, client_version, ok);
+        if (inline_remote) {
+            handshakeInto(io, arena, server, client_version, ok);
+        } else {
+            // Without a thread to run it on, the handshake runs here instead.
+            remote.concurrent(io, handshakeInto, .{ io, arena, server, client_version, ok }) catch handshakeInto(io, arena, server, client_version, ok);
+        }
     }
     for (spawned.items, ready) |*server, *ok| {
         if (server.transport == .http) continue;
@@ -2457,17 +2495,19 @@ pub fn connect(
     // and its ready slot, and the loop below reads both (and reaps, and
     // copies) as if joined. `await` on an already-cancelled io reports the
     // cancellation again, so retry until it joins or the tasks are done.
-    remote.await(io) catch {
-        remote.cancel(io);
-        var joined = false;
-        while (!joined) {
-            remote.await(io) catch |err| {
-                if (err != error.Canceled) joined = true;
-                continue;
-            };
-            joined = true;
-        }
-    };
+    if (non_lazy_http_count > 0 and !inline_remote) {
+        remote.await(io) catch {
+            remote.cancel(io);
+            var joined = false;
+            while (!joined) {
+                remote.await(io) catch |err| {
+                    if (err != error.Canceled) joined = true;
+                    continue;
+                };
+                joined = true;
+            }
+        };
+    }
 
     var connected: std.ArrayList(Server) = .empty;
     for (spawned.items, ready) |*server, ok| {
@@ -2904,16 +2944,18 @@ fn spawnOne(
 
     // The server inherits the scrubbed environment the tool children get --
     // the provider key is not in it -- plus whatever the entry names, which is
-    // how a server is handed its own configuration. A server started with a
-    // partly built environment is one whose own configuration silently is not
-    // the one the config file declared, so an entry that cannot be copied is
-    // named and the server is not started at all.
-    var env: std.process.Environ.Map = .init(arena);
-    var it = environ_map.iterator();
-    while (it.next()) |pair| env.put(pair.key_ptr.*, pair.value_ptr.*) catch |err|
-        return skipped(io, arena, shown, "the environment it would inherit could not be built", err);
-    for (entry.env) |pair| env.put(pair[0], pair[1]) catch |err|
-        return skipped(io, arena, shown, "the environment it names could not be built", err);
+    // how a server is handed its own configuration. When the entry declares no
+    // overrides, pass the scrubbed map directly without cloning it.
+    var cloned_env: std.process.Environ.Map = undefined;
+    const spawn_env: *const std.process.Environ.Map = if (entry.env.len == 0) environ_map else blk: {
+        cloned_env = .init(arena);
+        var it = environ_map.iterator();
+        while (it.next()) |pair| cloned_env.put(pair.key_ptr.*, pair.value_ptr.*) catch |err|
+            return skipped(io, arena, shown, "the environment it would inherit could not be built", err);
+        for (entry.env) |pair| cloned_env.put(pair[0], pair[1]) catch |err|
+            return skipped(io, arena, shown, "the environment it names could not be built", err);
+        break :blk &cloned_env;
+    };
 
     const child = std.process.spawn(io, .{
         .argv = argv.items,
@@ -2927,7 +2969,7 @@ fn spawnOne(
         // compromised server's escape sequences on the operator's terminal
         // unescaped, the one untrusted byte path this program did not scrub.
         .stderr = .pipe,
-        .environ_map = &env,
+        .environ_map = spawn_env,
     }) catch |err| {
         net.note(io, arena, "microagent: MCP server {s}: cannot run {s}: {s}; it is skipped\n", .{ shown, chat.safeTextAll(arena, entry.command), @errorName(err) });
         return;

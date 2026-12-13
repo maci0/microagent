@@ -7,13 +7,8 @@ const std = @import("std");
 /// Maximum file size (4 MiB) for which `statPath` reads contents to count lines.
 pub const max_line_count_bytes: u64 = 4 * 1024 * 1024;
 
-/// Counts lines in `bytes` using a 16-byte SIMD (`@Vector(16, u8)`) newline scan.
-///
-/// Returns `0` for empty input. Counts every `'\n'` byte and adds `1` if the
-/// buffer is non-empty and does not end with `'\n'`.
-pub fn countLines(bytes: []const u8) usize {
-    if (bytes.len == 0) return 0;
-
+/// Counts `'\n'` bytes in `bytes` using a 16-byte SIMD (`@Vector(16, u8)`) scan.
+fn countNewlines(bytes: []const u8) usize {
     const Vec = @Vector(16, u8);
     const nl: Vec = @splat('\n');
 
@@ -30,6 +25,17 @@ pub fn countLines(bytes: []const u8) usize {
         if (b == '\n') count += 1;
     }
 
+    return count;
+}
+
+/// Counts lines in `bytes` using a 16-byte SIMD (`@Vector(16, u8)`) newline scan.
+///
+/// Returns `0` for empty input. Counts every `'\n'` byte and adds `1` if the
+/// buffer is non-empty and does not end with `'\n'`.
+pub fn countLines(bytes: []const u8) usize {
+    if (bytes.len == 0) return 0;
+
+    var count = countNewlines(bytes);
     if (bytes[bytes.len - 1] != '\n') {
         count += 1;
     }
@@ -120,9 +126,35 @@ pub noinline fn statPath(
 
     var lines: ?usize = null;
     if (st.kind == .file and count_lines and st.size <= max_line_count_bytes) {
-        if (cwd.readFileAlloc(io, path, allocator, .limited(max_line_count_bytes))) |data| {
-            defer allocator.free(data);
-            lines = countLines(data);
+        if (cwd.openFile(io, path, .{})) |file| {
+            defer file.close(io);
+            var read_buf: [64 * 1024]u8 = undefined;
+            var total_read: u64 = 0;
+            var newline_count: usize = 0;
+            var last_byte: u8 = '\n';
+            var ok = true;
+            while (true) {
+                var bufs = [_][]u8{&read_buf};
+                const n = file.readStreaming(io, &bufs) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    else => {
+                        ok = false;
+                        break;
+                    },
+                };
+                if (n == 0) break;
+                total_read += n;
+                if (total_read > max_line_count_bytes) {
+                    ok = false;
+                    break;
+                }
+                const chunk = read_buf[0..n];
+                newline_count += countNewlines(chunk);
+                last_byte = chunk[n - 1];
+            }
+            if (ok) {
+                lines = if (total_read == 0) 0 else newline_count + @intFromBool(last_byte != '\n');
+            }
         } else |_| {}
     }
 

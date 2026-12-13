@@ -16,6 +16,156 @@ pub const max_allowed_results: usize = 2000;
 /// Maximum recursion depth for `findFiles`.
 const max_walk_depth: usize = 12;
 
+/// Precompiled glob pattern for high-throughput repeated matching and
+/// directory-prefix pruning during recursive walks.
+pub const CompiledGlob = union(enum) {
+    /// Matches any path (e.g. `**`, `**/*`).
+    any_all,
+    /// Exact literal match with no wildcards (e.g. `src/main.zig`).
+    exact: []const u8,
+    /// Matches any path ending with `suffix` (e.g. `**/*.zig` -> `.zig`).
+    ext_any: []const u8,
+    /// Matches `<prefix>/**/*<suffix>` (e.g. `src/**/*.zig`).
+    prefix_ext: struct {
+        prefix: []const u8,
+        suffix: []const u8,
+    },
+    /// Matches any path under `<prefix>/` (e.g. `src/**`, `src/**/*`).
+    prefix_only: []const u8,
+    /// Top-level single-segment suffix match `*<suffix>` (e.g. `*.zig`).
+    suffix_only: []const u8,
+    /// General non-backtracking wildcard pattern.
+    general: []const u8,
+
+    /// Returns true if `path` matches this compiled glob pattern.
+    pub fn matches(self: CompiledGlob, path: []const u8) bool {
+        return switch (self) {
+            .any_all => true,
+            .exact => |lit| std.mem.eql(u8, path, lit),
+            .ext_any => |suffix| std.mem.endsWith(u8, path, suffix),
+            .prefix_ext => |pe| path.len >= pe.prefix.len + 1 + pe.suffix.len and
+                path[pe.prefix.len] == '/' and
+                std.mem.startsWith(u8, path, pe.prefix) and
+                std.mem.endsWith(u8, path, pe.suffix),
+            .prefix_only => |prefix| path.len > prefix.len and
+                path[prefix.len] == '/' and
+                std.mem.startsWith(u8, path, prefix),
+            .suffix_only => |suffix| std.mem.endsWith(u8, path, suffix) and
+                std.mem.indexOfScalar(u8, path[0 .. path.len - suffix.len], '/') == null,
+            .general => |pattern| matchGlobGeneral(pattern, path),
+        };
+    }
+
+    /// Returns false if no file inside `dir_rel_path` (at `dir_rel_path/...`)
+    /// can possibly match this pattern, allowing `walkDir` to prune entire
+    /// subtrees without opening them.
+    pub fn canMatchUnderDir(self: CompiledGlob, dir_rel_path: []const u8) bool {
+        return switch (self) {
+            .any_all, .ext_any => true,
+            .suffix_only => false,
+            .exact => |lit| lit.len > dir_rel_path.len and
+                lit[dir_rel_path.len] == '/' and
+                std.mem.startsWith(u8, lit, dir_rel_path),
+            .prefix_only => |prefix| dirMatchesPrefix(dir_rel_path, prefix),
+            .prefix_ext => |pe| dirMatchesPrefix(dir_rel_path, pe.prefix),
+            .general => |pattern| blk: {
+                var last_slash: ?usize = null;
+                for (pattern, 0..) |c, idx| {
+                    if (c == '*' or c == '?') break;
+                    if (c == '/') last_slash = idx;
+                }
+                if (last_slash) |slash_idx| {
+                    if (slash_idx > 0) {
+                        break :blk dirMatchesPrefix(dir_rel_path, pattern[0..slash_idx]);
+                    }
+                }
+                break :blk true;
+            },
+        };
+    }
+};
+
+fn dirMatchesPrefix(dir_rel_path: []const u8, prefix: []const u8) bool {
+    if (dir_rel_path.len == prefix.len) {
+        return std.mem.eql(u8, dir_rel_path, prefix);
+    }
+    if (dir_rel_path.len < prefix.len) {
+        return prefix[dir_rel_path.len] == '/' and std.mem.startsWith(u8, prefix, dir_rel_path);
+    }
+    return dir_rel_path[prefix.len] == '/' and std.mem.startsWith(u8, dir_rel_path, prefix);
+}
+
+inline fn hasNoWildcardOrSlash(slice: []const u8) bool {
+    for (slice) |c| {
+        if (c == '*' or c == '?' or c == '/') return false;
+    }
+    return true;
+}
+
+/// Compiles `pattern` into a `CompiledGlob` in a single pass over `pattern`.
+pub fn compile(pattern: []const u8) CompiledGlob {
+    var i: usize = 0;
+    while (i < pattern.len) : (i += 1) {
+        const c = pattern[i];
+        if (c == '*') break;
+        if (c == '?') return .{ .general = pattern };
+    }
+    if (i == pattern.len) {
+        return .{ .exact = pattern };
+    }
+
+    // Pattern starts with `*`.
+    if (i == 0) {
+        if (pattern.len >= 2 and pattern[1] == '*') {
+            var j: usize = 2;
+            while (j < pattern.len and pattern[j] == '*') : (j += 1) {}
+            if (j == pattern.len) return .any_all;
+            if (pattern[j] == '/') {
+                j += 1;
+                if (j < pattern.len and pattern[j] == '*') {
+                    const suffix = pattern[j + 1 ..];
+                    if (suffix.len == 0) return .any_all;
+                    if (hasNoWildcardOrSlash(suffix)) {
+                        return .{ .ext_any = suffix };
+                    }
+                }
+            }
+            return .{ .general = pattern };
+        }
+        const suffix = pattern[1..];
+        if (hasNoWildcardOrSlash(suffix)) {
+            return .{ .suffix_only = suffix };
+        }
+        return .{ .general = pattern };
+    }
+
+    // Literal prefix followed by `/**` (e.g. `src/**`, `src/**/*`, `src/**/*.zig`).
+    if (pattern[i - 1] == '/' and i + 1 < pattern.len and pattern[i + 1] == '*') {
+        const prefix = pattern[0 .. i - 1];
+        if (prefix.len > 0) {
+            var j: usize = i + 2;
+            while (j < pattern.len and pattern[j] == '*') : (j += 1) {}
+            if (j == pattern.len) {
+                return .{ .prefix_only = prefix };
+            }
+            if (pattern[j] == '/') {
+                j += 1;
+                if (j < pattern.len and pattern[j] == '*') {
+                    const suffix = pattern[j + 1 ..];
+                    if (suffix.len == 0) {
+                        return .{ .prefix_only = prefix };
+                    }
+                    if (hasNoWildcardOrSlash(suffix)) {
+                        return .{ .prefix_ext = .{ .prefix = prefix, .suffix = suffix } };
+                    }
+                }
+            }
+        }
+    }
+
+    return .{ .general = pattern };
+}
+
 /// Matches `path` against a glob `pattern` supporting:
 /// - `*`: zero or more characters except `/`
 /// - `?`: any single character except `/`
@@ -23,32 +173,10 @@ const max_walk_depth: usize = 12;
 ///
 /// Iterative, allocation-free, and immune to exponential backtracking.
 pub fn matchGlob(pattern: []const u8, path: []const u8) bool {
-    // Fast paths for the most common coding-agent globs (`**/*.ext`, `dir/**`,
-    // `dir/**/*.ext`) to avoid per-byte scalar wildcard dispatch.
-    if (std.mem.startsWith(u8, pattern, "**/*")) {
-        const suffix = pattern[4..];
-        if (std.mem.indexOfAny(u8, suffix, "*?/") == null) {
-            return std.mem.endsWith(u8, path, suffix);
-        }
-    } else if (std.mem.indexOf(u8, pattern, "/**")) |dstar_idx| {
-        const prefix = pattern[0..dstar_idx];
-        if (std.mem.indexOfAny(u8, prefix, "*?") == null) {
-            const rest = pattern[dstar_idx + 3 ..];
-            if (rest.len == 0) {
-                return path.len > prefix.len and path[prefix.len] == '/' and std.mem.startsWith(u8, path, prefix);
-            }
-            if (std.mem.startsWith(u8, rest, "/*")) {
-                const suffix = rest[2..];
-                if (std.mem.indexOfAny(u8, suffix, "*?/") == null) {
-                    return path.len > prefix.len and
-                        path[prefix.len] == '/' and
-                        std.mem.startsWith(u8, path, prefix) and
-                        std.mem.endsWith(u8, path[prefix.len + 1 ..], suffix);
-                }
-            }
-        }
-    }
+    return compile(pattern).matches(path);
+}
 
+fn matchGlobGeneral(pattern: []const u8, path: []const u8) bool {
     const none = std.math.maxInt(usize);
 
     var p: usize = 0;
@@ -193,15 +321,20 @@ pub noinline fn findFiles(
         matches.deinit(allocator);
     }
 
+    var rel_buf: std.ArrayList(u8) = .empty;
+    defer rel_buf.deinit(allocator);
+    try rel_buf.ensureTotalCapacity(allocator, 256);
+
     var state: WalkState = .{
         .io = io,
         .allocator = allocator,
-        .pattern = norm_pattern,
+        .compiled = compile(norm_pattern),
         .max_results = effective_cap,
         .matches = &matches,
+        .rel_buf = &rel_buf,
     };
 
-    try walkDir(&state, base_dir, "", 0);
+    try walkDir(&state, base_dir, 0);
 
     std.mem.sort([]u8, matches.items, {}, lessThanSlice);
 
@@ -230,9 +363,10 @@ pub noinline fn findFiles(
 const WalkState = struct {
     io: Io,
     allocator: std.mem.Allocator,
-    pattern: []const u8,
+    compiled: CompiledGlob,
     max_results: usize,
     matches: *std.ArrayList([]u8),
+    rel_buf: *std.ArrayList(u8),
     truncated: bool = false,
 };
 
@@ -249,13 +383,32 @@ fn lessThanSlice(_: void, a: []u8, b: []u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
+fn appendRelSegment(
+    allocator: std.mem.Allocator,
+    rel_buf: *std.ArrayList(u8),
+    prefix_len: usize,
+    name: []const u8,
+) ![]const u8 {
+    rel_buf.items.len = prefix_len;
+    if (prefix_len > 0) {
+        try rel_buf.ensureUnusedCapacity(allocator, 1 + name.len);
+        rel_buf.appendAssumeCapacity('/');
+        rel_buf.appendSliceAssumeCapacity(name);
+    } else {
+        try rel_buf.appendSlice(allocator, name);
+    }
+    return rel_buf.items;
+}
+
 fn walkDir(
     state: *WalkState,
     dir: Io.Dir,
-    rel_prefix: []const u8,
     depth: usize,
 ) !void {
     if (state.truncated) return;
+
+    const prefix_len = state.rel_buf.items.len;
+    defer state.rel_buf.items.len = prefix_len;
 
     var entries: std.ArrayList(DirEntryItem) = .empty;
     defer {
@@ -267,9 +420,17 @@ fn walkDir(
     while (it.next(state.io) catch null) |entry| {
         if (entry.name.len == 0) continue;
         if (entry.kind == .directory) {
-            if (shouldSkipDir(entry.name)) continue;
+            if (depth >= max_walk_depth or shouldSkipDir(entry.name)) continue;
+            const rel_path = try appendRelSegment(state.allocator, state.rel_buf, prefix_len, entry.name);
+            const viable = state.compiled.canMatchUnderDir(rel_path);
+            state.rel_buf.items.len = prefix_len;
+            if (!viable) continue;
         } else if (entry.kind == .file) {
             if (isCredentialFile(entry.name)) continue;
+            const rel_path = try appendRelSegment(state.allocator, state.rel_buf, prefix_len, entry.name);
+            const matched = state.compiled.matches(rel_path);
+            state.rel_buf.items.len = prefix_len;
+            if (!matched) continue;
         } else {
             continue;
         }
@@ -285,32 +446,19 @@ fn walkDir(
     for (entries.items) |item| {
         if (state.truncated) return;
 
-        const rel_path = if (rel_prefix.len == 0)
-            try state.allocator.dupe(u8, item.name)
-        else
-            try std.fmt.allocPrint(state.allocator, "{s}/{s}", .{ rel_prefix, item.name });
+        const rel_path = try appendRelSegment(state.allocator, state.rel_buf, prefix_len, item.name);
 
         if (item.kind == .file) {
-            if (matchGlob(state.pattern, rel_path)) {
-                if (state.matches.items.len >= state.max_results) {
-                    state.allocator.free(rel_path);
-                    state.truncated = true;
-                    return;
-                }
-                try state.matches.append(state.allocator, rel_path);
-            } else {
-                state.allocator.free(rel_path);
+            if (state.matches.items.len >= state.max_results) {
+                state.truncated = true;
+                return;
             }
+            try state.matches.append(state.allocator, try state.allocator.dupe(u8, rel_path));
         } else if (item.kind == .directory) {
-            defer state.allocator.free(rel_path);
-            if (depth >= max_walk_depth) continue;
-
             var sub = dir.openDir(state.io, item.name, .{ .iterate = true }) catch continue;
             defer sub.close(state.io);
 
-            try walkDir(state, sub, rel_path, depth + 1);
-        } else {
-            state.allocator.free(rel_path);
+            try walkDir(state, sub, depth + 1);
         }
     }
 }
@@ -453,4 +601,88 @@ test "findFiles walks temp dir with skips, sorting, and truncation" {
     const capped = try findFiles(io, std.testing.allocator, root_path, "**/*.zig", 2);
     defer std.testing.allocator.free(capped);
     try std.testing.expectEqualStrings("root.zig\nsrc/a.zig\n[truncated]", capped);
+
+    // Prefix-pruned recursive glob.
+    const src_zig = try findFiles(io, std.testing.allocator, root_path, "src/**/*.zig", 50);
+    defer std.testing.allocator.free(src_zig);
+    try std.testing.expectEqualStrings("src/a.zig\nsrc/b.zig\nsrc/nested/c.zig", src_zig);
+}
+
+test "CompiledGlob classifies variants, matches matchGlobGeneral, and prunes directories" {
+    try std.testing.expectEqual(CompiledGlob.any_all, compile("**"));
+    try std.testing.expectEqual(CompiledGlob.any_all, compile("**/*"));
+    try std.testing.expect(std.meta.activeTag(compile("src/main.zig")) == .exact);
+    try std.testing.expect(std.meta.activeTag(compile("**/*.zig")) == .ext_any);
+    try std.testing.expect(std.meta.activeTag(compile("src/**/*.zig")) == .prefix_ext);
+    try std.testing.expect(std.meta.activeTag(compile("src/**")) == .prefix_only);
+    try std.testing.expect(std.meta.activeTag(compile("src/**/*")) == .prefix_only);
+    try std.testing.expect(std.meta.activeTag(compile("*.zig")) == .suffix_only);
+    try std.testing.expect(std.meta.activeTag(compile("foo/**/bar")) == .general);
+    try std.testing.expect(std.meta.activeTag(compile("a?c.txt")) == .general);
+
+    // Directory pruning checks.
+    const src_zig = compile("src/**/*.zig");
+    try std.testing.expect(src_zig.canMatchUnderDir("src"));
+    try std.testing.expect(src_zig.canMatchUnderDir("src/nested"));
+    try std.testing.expect(!src_zig.canMatchUnderDir("docs"));
+    try std.testing.expect(!src_zig.canMatchUnderDir("srcx"));
+
+    const deep = compile("src/nested/**/*.zig");
+    try std.testing.expect(deep.canMatchUnderDir("src"));
+    try std.testing.expect(deep.canMatchUnderDir("src/nested"));
+    try std.testing.expect(deep.canMatchUnderDir("src/nested/deeper"));
+    try std.testing.expect(!deep.canMatchUnderDir("src/other"));
+    try std.testing.expect(!deep.canMatchUnderDir("docs"));
+
+    const top_only = compile("*.zig");
+    try std.testing.expect(!top_only.canMatchUnderDir("src"));
+
+    const exact = compile("src/nested/c.zig");
+    try std.testing.expect(exact.canMatchUnderDir("src"));
+    try std.testing.expect(exact.canMatchUnderDir("src/nested"));
+    try std.testing.expect(!exact.canMatchUnderDir("src/other"));
+    try std.testing.expect(!exact.canMatchUnderDir("src/nested/c.zig"));
+
+    // Equivalence between CompiledGlob.matches and matchGlobGeneral across all patterns.
+    const patterns = [_][]const u8{
+        "",
+        "src/main.zig",
+        "**",
+        "**/*",
+        "**/*.zig",
+        "src/**",
+        "src/**/*",
+        "src/**/*.zig",
+        "src/a/**/*.zig",
+        "*.zig",
+        "*",
+        "a/**/*_test.zig",
+        "foo/**/bar",
+        "a?c.txt",
+    };
+    const paths = [_][]const u8{
+        "",
+        "main.zig",
+        ".zig",
+        "src",
+        "src/",
+        "src/.zig",
+        "src/main.zig",
+        "src/a/main.zig",
+        "src/a/b/c.zig",
+        "src/a/foo_test.zig",
+        "srcx/main.zig",
+        "other/main.zig",
+        "a/foo_test/bar_test.zig",
+        "foo/bar",
+        "foo/x/bar",
+        "abc.txt",
+        "a/c.txt",
+    };
+    for (patterns) |pat| {
+        const compiled = compile(pat);
+        for (paths) |p| {
+            try std.testing.expectEqual(matchGlobGeneral(pat, p), compiled.matches(p));
+        }
+    }
 }

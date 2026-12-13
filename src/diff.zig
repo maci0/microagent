@@ -16,6 +16,10 @@ const max_myers_d: usize = 1024;
 
 const no_newline_marker = "\\ No newline at end of file\n";
 
+/// Maximum line count per side (and Myers edit distance) handled entirely on
+/// the stack before spilling to heap allocations.
+const stack_window_limit: usize = 64;
+
 /// Computes a standard unified diff between `a_text` and `b_text` with
 /// `context_lines` lines of surrounding context.
 ///
@@ -29,9 +33,13 @@ pub fn unifiedDiff(
     b_text: []const u8,
     context_lines: usize,
 ) ![]u8 {
-    const diff_pos = std.mem.indexOfDiff(u8, a_text, b_text) orelse {
+    // Fused SIMD pass: locate the first differing byte while counting newlines
+    // in `a_text[0..diff_pos]` in a single pass.
+    const pd = fusedPrefixDiffAndNewlines(a_text, b_text) orelse {
         return allocator.alloc(u8, 0);
     };
+    const diff_pos = pd.diff_pos;
+    var line_offset = pd.nl_count;
 
     // Byte-level prefix/suffix windowing: only split lines inside the changed
     // window plus `context_lines + 1` surrounding lines, avoiding O(N) line-slice
@@ -44,9 +52,9 @@ pub fn unifiedDiff(
     var back: usize = 0;
     while (back < keep_ctx and win_start > 0) : (back += 1) {
         const prev = win_start - 1;
+        line_offset -= 1;
         win_start = if (std.mem.lastIndexOfScalar(u8, a_text[0..prev], '\n')) |nl| nl + 1 else 0;
     }
-    const line_offset = countNewlinesSimd(a_text[0..win_start]);
 
     const a_rem = a_text[win_start..];
     const b_rem = b_text[win_start..];
@@ -61,10 +69,13 @@ pub fn unifiedDiff(
     const a_win_at_eof = (win_start + a_win_end == a_text.len);
     const b_win_at_eof = (win_start + b_win_end == b_text.len);
 
-    const a_split = try splitLines(allocator, a_rem[0..a_win_end]);
-    defer allocator.free(a_split.lines);
-    const b_split = try splitLines(allocator, b_rem[0..b_win_end]);
-    defer allocator.free(b_split.lines);
+    var a_lines_stack: [stack_window_limit][]const u8 = undefined;
+    const a_split = try splitLinesInto(allocator, a_rem[0..a_win_end], &a_lines_stack);
+    defer a_split.deinit(allocator);
+
+    var b_lines_stack: [stack_window_limit][]const u8 = undefined;
+    const b_split = try splitLinesInto(allocator, b_rem[0..b_win_end], &b_lines_stack);
+    defer b_split.deinit(allocator);
 
     const a_lines = a_split.lines;
     const b_lines = b_split.lines;
@@ -92,7 +103,7 @@ pub fn unifiedDiff(
     const a_mid = a_lines[prefix .. a_lines.len - suffix];
     const b_mid = b_lines[prefix .. b_lines.len - suffix];
 
-    var changes: std.ArrayList(Change) = .empty;
+    var changes: ChangeList = .{};
     defer changes.deinit(allocator);
 
     if (a_mid.len == 0 and b_mid.len == 0) {
@@ -149,8 +160,9 @@ pub fn unifiedDiff(
     //   last line so it emits `\ No newline at end of file`.
     // - Trailing newline status changed on an untouched final line: append a
     //   change covering the final line.
-    if (changes.items.len > 0) {
-        const last = &changes.items[changes.items.len - 1];
+    if (changes.items().len > 0) {
+        const ch_items = changes.items();
+        const last = &ch_items[ch_items.len - 1];
         if (!b_has_nl and b_lines.len > 0 and last.b_start == last.b_end and last.b_end == b_lines.len and last.a_start > 0) {
             last.a_start -= 1;
             last.b_start -= 1;
@@ -169,8 +181,16 @@ pub fn unifiedDiff(
         }
     }
 
+    const change_slice = changes.items();
+
+    // Pre-size output buffer from estimated hunk size to avoid growth reallocs.
+    var est_bytes: usize = 10 + a_name.len + b_name.len + a_win_end + b_win_end +
+        a_lines.len + b_lines.len + change_slice.len * 40;
+    if (!a_has_nl or !b_has_nl) est_bytes += no_newline_marker.len * 2;
+
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, est_bytes);
 
     // Header.
     try out.appendSlice(allocator, "--- ");
@@ -182,11 +202,11 @@ pub fn unifiedDiff(
 
     // Group adjacent changes into unified-diff hunks.
     var i: usize = 0;
-    while (i < changes.items.len) {
+    while (i < change_slice.len) {
         const first = i;
         var last = i;
-        while (last + 1 < changes.items.len) {
-            const gap = changes.items[last + 1].a_start - changes.items[last].a_end;
+        while (last + 1 < change_slice.len) {
+            const gap = change_slice[last + 1].a_start - change_slice[last].a_end;
             if (gap <= 2 * context_lines) {
                 last += 1;
             } else {
@@ -194,10 +214,10 @@ pub fn unifiedDiff(
             }
         }
 
-        const hunk_a_start = changes.items[first].a_start - @min(changes.items[first].a_start, context_lines);
-        const hunk_a_end = @min(a_lines.len, changes.items[last].a_end + context_lines);
-        const hunk_b_start = changes.items[first].b_start - @min(changes.items[first].b_start, context_lines);
-        const hunk_b_end = @min(b_lines.len, changes.items[last].b_end + context_lines);
+        const hunk_a_start = change_slice[first].a_start - @min(change_slice[first].a_start, context_lines);
+        const hunk_a_end = @min(a_lines.len, change_slice[last].a_end + context_lines);
+        const hunk_b_start = change_slice[first].b_start - @min(change_slice[first].b_start, context_lines);
+        const hunk_b_end = @min(b_lines.len, change_slice[last].b_end + context_lines);
 
         const old_count = hunk_a_end - hunk_a_start;
         const new_count = hunk_b_end - hunk_b_start;
@@ -214,14 +234,14 @@ pub fn unifiedDiff(
         try out.appendSlice(allocator, hdr);
 
         // Leading context.
-        for (a_lines[hunk_a_start..changes.items[first].a_start]) |line| {
+        for (a_lines[hunk_a_start..change_slice[first].a_start]) |line| {
             try appendPrefixedLine(allocator, &out, ' ', line);
         }
 
         // Changes and inter-change context.
         var ci = first;
         while (ci <= last) : (ci += 1) {
-            const ch = changes.items[ci];
+            const ch = change_slice[ci];
             for (a_lines[ch.a_start..ch.a_end]) |line| {
                 try appendPrefixedLine(allocator, &out, '-', line);
             }
@@ -237,7 +257,7 @@ pub fn unifiedDiff(
             }
 
             if (ci < last) {
-                const next_ch = changes.items[ci + 1];
+                const next_ch = change_slice[ci + 1];
                 for (a_lines[ch.a_end..next_ch.a_start]) |line| {
                     try appendPrefixedLine(allocator, &out, ' ', line);
                 }
@@ -245,7 +265,7 @@ pub fn unifiedDiff(
         }
 
         // Trailing context.
-        const trail_start = changes.items[last].a_end;
+        const trail_start = change_slice[last].a_end;
         for (a_lines[trail_start..hunk_a_end]) |line| {
             try appendPrefixedLine(allocator, &out, ' ', line);
         }
@@ -259,15 +279,89 @@ pub fn unifiedDiff(
     return out.toOwnedSlice(allocator);
 }
 
+const PrefixDiff = struct {
+    diff_pos: usize,
+    nl_count: usize,
+};
+
+/// Fused 64B/32B SIMD scan that locates the first differing byte between `a`
+/// and `b` while simultaneously counting `'\n'` bytes in `a[0..diff_pos]`.
+/// Returns `null` when `a` and `b` are byte-for-byte identical.
+fn fusedPrefixDiffAndNewlines(a: []const u8, b: []const u8) ?PrefixDiff {
+    const min_len = @min(a.len, b.len);
+    const Vec = @Vector(32, u8);
+    const nl_vec: Vec = @splat('\n');
+    var i: usize = 0;
+    var nl_count: usize = 0;
+
+    while (i + 64 <= min_len) : (i += 64) {
+        const va0: Vec = a[i..][0..32].*;
+        const vb0: Vec = b[i..][0..32].*;
+        const va1: Vec = a[i + 32 ..][0..32].*;
+        const vb1: Vec = b[i + 32 ..][0..32].*;
+
+        const eq0: u32 = @bitCast(va0 == vb0);
+        const eq1: u32 = @bitCast(va1 == vb1);
+        if ((eq0 & eq1) != 0xffff_ffff) {
+            if (eq0 != 0xffff_ffff) {
+                const off: u5 = @intCast(@ctz(~eq0));
+                const nl0: u32 = @bitCast(va0 == nl_vec);
+                const before_mask: u32 = (@as(u32, 1) << off) - 1;
+                return .{ .diff_pos = i + off, .nl_count = nl_count + @popCount(nl0 & before_mask) };
+            }
+            const nl0: u32 = @bitCast(va0 == nl_vec);
+            const off: u5 = @intCast(@ctz(~eq1));
+            const nl1: u32 = @bitCast(va1 == nl_vec);
+            const before_mask: u32 = (@as(u32, 1) << off) - 1;
+            return .{ .diff_pos = i + 32 + off, .nl_count = nl_count + @popCount(nl0) + @popCount(nl1 & before_mask) };
+        }
+
+        const m64: u64 = @as(u64, @as(u32, @bitCast(va0 == nl_vec))) |
+            (@as(u64, @as(u32, @bitCast(va1 == nl_vec))) << 32);
+        nl_count += @popCount(m64);
+    }
+
+    if (i + 32 <= min_len) {
+        const va0: Vec = a[i..][0..32].*;
+        const vb0: Vec = b[i..][0..32].*;
+        const eq0: u32 = @bitCast(va0 == vb0);
+        if (eq0 != 0xffff_ffff) {
+            const off: u5 = @intCast(@ctz(~eq0));
+            const nl0: u32 = @bitCast(va0 == nl_vec);
+            const before_mask: u32 = (@as(u32, 1) << off) - 1;
+            return .{ .diff_pos = i + off, .nl_count = nl_count + @popCount(nl0 & before_mask) };
+        }
+        const nl0: u32 = @bitCast(va0 == nl_vec);
+        nl_count += @popCount(nl0);
+        i += 32;
+    }
+
+    while (i < min_len) : (i += 1) {
+        if (a[i] != b[i]) return .{ .diff_pos = i, .nl_count = nl_count };
+        if (a[i] == '\n') nl_count += 1;
+    }
+
+    if (a.len == b.len) return null;
+    return .{ .diff_pos = min_len, .nl_count = nl_count };
+}
+
 fn countNewlinesSimd(bytes: []const u8) usize {
     var count: usize = 0;
     var i: usize = 0;
-    const Vec = @Vector(16, u8);
+    const Vec = @Vector(32, u8);
     const nl_vec: Vec = @splat('\n');
-    while (i + 16 <= bytes.len) : (i += 16) {
-        const chunk: Vec = bytes[i..][0..16].*;
-        const mask: u16 = @bitCast(chunk == nl_vec);
+    while (i + 64 <= bytes.len) : (i += 64) {
+        const v0: Vec = bytes[i..][0..32].*;
+        const v1: Vec = bytes[i + 32 ..][0..32].*;
+        const m64: u64 = @as(u64, @as(u32, @bitCast(v0 == nl_vec))) |
+            (@as(u64, @as(u32, @bitCast(v1 == nl_vec))) << 32);
+        count += @popCount(m64);
+    }
+    if (i + 32 <= bytes.len) {
+        const v0: Vec = bytes[i..][0..32].*;
+        const mask: u32 = @bitCast(v0 == nl_vec);
         count += @popCount(mask);
+        i += 32;
     }
     while (i < bytes.len) : (i += 1) {
         if (bytes[i] == '\n') count += 1;
@@ -277,31 +371,69 @@ fn countNewlinesSimd(bytes: []const u8) usize {
 
 fn commonSuffixLen(a: []const u8, b: []const u8) usize {
     const max_len = @min(a.len, b.len);
+    const Vec = @Vector(32, u8);
     var suf: usize = 0;
-    while (suf + 16 <= max_len) {
-        const va: @Vector(16, u8) = a[a.len - suf - 16 ..][0..16].*;
-        const vb: @Vector(16, u8) = b[b.len - suf - 16 ..][0..16].*;
-        const eq_mask: u16 = @bitCast(va == vb);
-        if (eq_mask != 0xffff) break;
-        suf += 16;
+
+    while (suf + 64 <= max_len) : (suf += 64) {
+        const va0: Vec = a[a.len - suf - 32 ..][0..32].*;
+        const vb0: Vec = b[b.len - suf - 32 ..][0..32].*;
+        const va1: Vec = a[a.len - suf - 64 ..][0..32].*;
+        const vb1: Vec = b[b.len - suf - 64 ..][0..32].*;
+        const eq0: u32 = @bitCast(va0 == vb0);
+        const eq1: u32 = @bitCast(va1 == vb1);
+        if ((eq0 & eq1) != 0xffff_ffff) {
+            if (eq0 != 0xffff_ffff) return suf + @clz(~eq0);
+            return suf + 32 + @clz(~eq1);
+        }
     }
+
+    if (suf + 32 <= max_len) {
+        const va0: Vec = a[a.len - suf - 32 ..][0..32].*;
+        const vb0: Vec = b[b.len - suf - 32 ..][0..32].*;
+        const eq0: u32 = @bitCast(va0 == vb0);
+        if (eq0 != 0xffff_ffff) return suf + @clz(~eq0);
+        suf += 32;
+    }
+
     while (suf < max_len and a[a.len - 1 - suf] == b[b.len - 1 - suf]) {
         suf += 1;
     }
     return suf;
 }
 
+inline fn nthSetBit32(mask: u32, n_1based: usize) usize {
+    var bits = mask;
+    var k = n_1based - 1;
+    while (k > 0) : (k -= 1) {
+        bits &= bits - 1;
+    }
+    return @ctz(bits);
+}
+
 fn advanceLines(text: []const u8, start: usize, n_lines: usize) usize {
-    var pos = start;
+    if (n_lines == 0 or start >= text.len) return start;
+    const Vec = @Vector(32, u8);
+    const nl_vec: Vec = @splat('\n');
+    var i = start;
     var rem = n_lines;
-    while (rem > 0 and pos < text.len) : (rem -= 1) {
-        if (std.mem.indexOfScalarPos(u8, text, pos, '\n')) |nl| {
-            pos = nl + 1;
-        } else {
-            return text.len;
+
+    while (i + 32 <= text.len) : (i += 32) {
+        const chunk: Vec = text[i..][0..32].*;
+        const mask: u32 = @bitCast(chunk == nl_vec);
+        const c: usize = @popCount(mask);
+        if (c >= rem) {
+            return i + nthSetBit32(mask, rem) + 1;
+        }
+        rem -= c;
+    }
+
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\n') {
+            rem -= 1;
+            if (rem == 0) return i + 1;
         }
     }
-    return pos;
+    return text.len;
 }
 
 const Change = struct {
@@ -309,6 +441,43 @@ const Change = struct {
     a_end: usize,
     b_start: usize,
     b_end: usize,
+};
+
+const ChangeList = struct {
+    stack: [32]Change = undefined,
+    len: usize = 0,
+    use_heap: bool = false,
+    heap: std.ArrayList(Change) = .empty,
+
+    fn deinit(self: *ChangeList, allocator: std.mem.Allocator) void {
+        if (self.use_heap) self.heap.deinit(allocator);
+    }
+
+    inline fn items(self: *ChangeList) []Change {
+        return if (self.use_heap) self.heap.items else self.stack[0..self.len];
+    }
+
+    fn append(self: *ChangeList, allocator: std.mem.Allocator, ch: Change) !void {
+        if (!self.use_heap) {
+            if (self.len < self.stack.len) {
+                self.stack[self.len] = ch;
+                self.len += 1;
+                return;
+            }
+            try self.heap.ensureTotalCapacity(allocator, self.stack.len * 2);
+            self.heap.appendSliceAssumeCapacity(&self.stack);
+            self.use_heap = true;
+        }
+        try self.heap.append(allocator, ch);
+    }
+
+    fn clearRetainingCapacity(self: *ChangeList) void {
+        if (self.use_heap) {
+            self.heap.clearRetainingCapacity();
+        } else {
+            self.len = 0;
+        }
+    }
 };
 
 const EditStep = struct {
@@ -322,31 +491,69 @@ fn computeMyersChanges(
     a_mid: []const []const u8,
     b_mid: []const []const u8,
     prefix: usize,
-    changes: *std.ArrayList(Change),
+    changes: *ChangeList,
 ) !bool {
     const n = a_mid.len;
     const m = b_mid.len;
     const max_d = @min(n + m, max_myers_d);
 
-    // Pre-hash lines so inner snake comparisons reject mismatches in 1 compare.
-    const a_hashes = try allocator.alloc(u64, n);
-    defer allocator.free(a_hashes);
-    for (a_mid, 0..) |line, idx| {
-        a_hashes[idx] = hashLine(line);
-    }
-    const b_hashes = try allocator.alloc(u64, m);
-    defer allocator.free(b_hashes);
-    for (b_mid, 0..) |line, idx| {
-        b_hashes[idx] = hashLine(line);
+    // Skip Wyhash for small edit windows where direct slice/len comparison is faster.
+    const use_hashes = (n * m > 64);
+
+    var a_hash_stack: [stack_window_limit]u64 = undefined;
+    var a_hashes_heap: ?[]u64 = null;
+    defer if (a_hashes_heap) |h| allocator.free(h);
+
+    var b_hash_stack: [stack_window_limit]u64 = undefined;
+    var b_hashes_heap: ?[]u64 = null;
+    defer if (b_hashes_heap) |h| allocator.free(h);
+
+    var a_hashes: []u64 = &.{};
+    var b_hashes: []u64 = &.{};
+    if (use_hashes) {
+        if (n <= stack_window_limit) {
+            a_hashes = a_hash_stack[0..n];
+        } else {
+            const h = try allocator.alloc(u64, n);
+            a_hashes_heap = h;
+            a_hashes = h;
+        }
+        for (a_mid, 0..) |line, idx| {
+            a_hashes[idx] = hashLine(line);
+        }
+
+        if (m <= stack_window_limit) {
+            b_hashes = b_hash_stack[0..m];
+        } else {
+            const h = try allocator.alloc(u64, m);
+            b_hashes_heap = h;
+            b_hashes = h;
+        }
+        for (b_mid, 0..) |line, idx| {
+            b_hashes[idx] = hashLine(line);
+        }
     }
 
     const offset: isize = @intCast(max_d + 1);
-    const v = try allocator.alloc(i32, 2 * max_d + 3);
-    defer allocator.free(v);
+    const v_len = 2 * max_d + 3;
+    var v_stack: [2 * stack_window_limit + 3]i32 = undefined;
+    var v_heap: ?[]i32 = null;
+    defer if (v_heap) |vh| allocator.free(vh);
+
+    const v: []i32 = if (v_len <= v_stack.len) v_stack[0..v_len] else blk: {
+        const vh = try allocator.alloc(i32, v_len);
+        v_heap = vh;
+        break :blk vh;
+    };
     @memset(v, 0);
 
-    var trace: std.ArrayList(i32) = .empty;
-    defer trace.deinit(allocator);
+    // Stack-backed trace covers up to d <= stack_window_limit without heap allocation.
+    const trace_stack_cap = (stack_window_limit + 1) * (stack_window_limit + 2) / 2;
+    var trace_stack: [trace_stack_cap]i32 = undefined;
+    var trace_len: usize = 0;
+    var trace_use_heap = false;
+    var trace_heap: std.ArrayList(i32) = .empty;
+    defer if (trace_use_heap) trace_heap.deinit(allocator);
 
     var found_d: ?usize = null;
     const n_i32: i32 = @intCast(n);
@@ -368,14 +575,27 @@ fn computeMyersChanges(
             }
             var y: i32 = x - @as(i32, @intCast(k));
 
-            while (x < n_i32 and y < m_i32) {
-                const ux: usize = @intCast(x);
-                const uy: usize = @intCast(y);
-                if (a_hashes[ux] == b_hashes[uy] and std.mem.eql(u8, a_mid[ux], b_mid[uy])) {
-                    x += 1;
-                    y += 1;
-                } else {
-                    break;
+            if (use_hashes) {
+                while (x < n_i32 and y < m_i32) {
+                    const ux: usize = @intCast(x);
+                    const uy: usize = @intCast(y);
+                    if (a_hashes[ux] == b_hashes[uy] and std.mem.eql(u8, a_mid[ux], b_mid[uy])) {
+                        x += 1;
+                        y += 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                while (x < n_i32 and y < m_i32) {
+                    const ux: usize = @intCast(x);
+                    const uy: usize = @intCast(y);
+                    if (std.mem.eql(u8, a_mid[ux], b_mid[uy])) {
+                        x += 1;
+                        y += 1;
+                    } else {
+                        break;
+                    }
                 }
             }
 
@@ -388,11 +608,26 @@ fn computeMyersChanges(
         }
 
         // Snapshot the d+1 active diagonals for this step: k = -d, -d+2, ..., +d.
-        try trace.ensureUnusedCapacity(allocator, d + 1);
-        var sk: isize = -d_i;
-        while (sk <= d_i) : (sk += 2) {
-            const idx: usize = @intCast(offset + sk);
-            trace.appendAssumeCapacity(v[idx]);
+        const need = d + 1;
+        if (!trace_use_heap and trace_len + need <= trace_stack.len) {
+            var sk: isize = -d_i;
+            while (sk <= d_i) : (sk += 2) {
+                const idx: usize = @intCast(offset + sk);
+                trace_stack[trace_len] = v[idx];
+                trace_len += 1;
+            }
+        } else {
+            if (!trace_use_heap) {
+                try trace_heap.ensureTotalCapacity(allocator, @max(trace_len + need, trace_stack.len * 2));
+                trace_heap.appendSliceAssumeCapacity(trace_stack[0..trace_len]);
+                trace_use_heap = true;
+            }
+            try trace_heap.ensureUnusedCapacity(allocator, need);
+            var sk: isize = -d_i;
+            while (sk <= d_i) : (sk += 2) {
+                const idx: usize = @intCast(offset + sk);
+                trace_heap.appendAssumeCapacity(v[idx]);
+            }
         }
 
         if (found_d != null) break;
@@ -401,9 +636,18 @@ fn computeMyersChanges(
     const final_d = found_d orelse return false;
     if (final_d == 0) return true;
 
+    const trace_slice: []const i32 = if (trace_use_heap) trace_heap.items else trace_stack[0..trace_len];
+
     // Backtrack from (n, m) to (0, 0) to recover the shortest edit script.
-    const steps = try allocator.alloc(EditStep, final_d);
-    defer allocator.free(steps);
+    var steps_stack: [stack_window_limit]EditStep = undefined;
+    var steps_heap: ?[]EditStep = null;
+    defer if (steps_heap) |sh| allocator.free(sh);
+
+    const steps: []EditStep = if (final_d <= steps_stack.len) steps_stack[0..final_d] else blk: {
+        const sh = try allocator.alloc(EditStep, final_d);
+        steps_heap = sh;
+        break :blk sh;
+    };
 
     var x: i32 = n_i32;
     var y: i32 = m_i32;
@@ -417,12 +661,12 @@ fn computeMyersChanges(
         const prev_base = prev_d * (prev_d + 1) / 2;
 
         const prev_k: isize = if (k == -bd_i or (k != bd_i and
-            traceLookup(trace.items, prev_base, prev_d, k - 1) < traceLookup(trace.items, prev_base, prev_d, k + 1)))
+            traceLookup(trace_slice, prev_base, prev_d, k - 1) < traceLookup(trace_slice, prev_base, prev_d, k + 1)))
             k + 1
         else
             k - 1;
 
-        const prev_x = traceLookup(trace.items, prev_base, prev_d, prev_k);
+        const prev_x = traceLookup(trace_slice, prev_base, prev_d, prev_k);
         const prev_y = prev_x - @as(i32, @intCast(prev_k));
 
         while (x > prev_x and y > prev_y) {
@@ -453,8 +697,9 @@ fn computeMyersChanges(
     for (steps) |st| {
         const a_p = prefix + st.a_pos;
         const b_p = prefix + st.b_pos;
-        if (changes.items.len > 0) {
-            const cur = &changes.items[changes.items.len - 1];
+        const ch_items = changes.items();
+        if (ch_items.len > 0) {
+            const cur = &ch_items[ch_items.len - 1];
             if (cur.a_end == a_p and cur.b_end == b_p) {
                 if (st.is_insert) {
                     cur.b_end += 1;
@@ -502,6 +747,128 @@ const SplitResult = struct {
     has_trailing_nl: bool,
 };
 
+const StackSplitResult = struct {
+    lines: [][]const u8,
+    has_trailing_nl: bool,
+    heap_allocated: bool,
+
+    fn deinit(self: StackSplitResult, allocator: std.mem.Allocator) void {
+        if (self.heap_allocated) allocator.free(self.lines);
+    }
+};
+
+/// Fills `lines[start_idx..]` with line slices from `content[start_pos..]`
+/// using 32-byte SIMD newline bitmask extraction.
+fn fillSplitLines(content: []const u8, start_pos: usize, lines: [][]const u8, start_idx: usize) void {
+    const Vec = @Vector(32, u8);
+    const nl_vec: Vec = @splat('\n');
+    var idx = start_idx;
+    var line_start = start_pos;
+    var i = start_pos;
+
+    while (i + 32 <= content.len) : (i += 32) {
+        const chunk: Vec = content[i..][0..32].*;
+        var mask: u32 = @bitCast(chunk == nl_vec);
+        while (mask != 0) {
+            const bit: usize = @ctz(mask);
+            mask &= mask - 1;
+            const nl_pos = i + bit;
+            lines[idx] = content[line_start..nl_pos];
+            idx += 1;
+            line_start = nl_pos + 1;
+        }
+    }
+
+    while (i < content.len) : (i += 1) {
+        if (content[i] == '\n') {
+            lines[idx] = content[line_start..i];
+            idx += 1;
+            line_start = i + 1;
+        }
+    }
+
+    lines[idx] = content[line_start..content.len];
+}
+
+/// Splits `text` into line slices in a single 32B SIMD pass into `stack_buf`,
+/// spilling to a heap allocation only when the line count exceeds `stack_buf.len`.
+fn splitLinesInto(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    stack_buf: *[stack_window_limit][]const u8,
+) !StackSplitResult {
+    if (text.len == 0) {
+        return .{
+            .lines = stack_buf[0..0],
+            .has_trailing_nl = false,
+            .heap_allocated = false,
+        };
+    }
+
+    const has_trailing_nl = text[text.len - 1] == '\n';
+    const content = if (has_trailing_nl) text[0 .. text.len - 1] else text;
+
+    const Vec = @Vector(32, u8);
+    const nl_vec: Vec = @splat('\n');
+    var idx: usize = 0;
+    var line_start: usize = 0;
+    var i: usize = 0;
+
+    while (i + 32 <= content.len) : (i += 32) {
+        const chunk: Vec = content[i..][0..32].*;
+        var mask: u32 = @bitCast(chunk == nl_vec);
+        while (mask != 0) {
+            const bit: usize = @ctz(mask);
+            mask &= mask - 1;
+            const nl_pos = i + bit;
+            if (idx == stack_buf.len) {
+                const rem_nl = countNewlinesSimd(content[nl_pos + 1 ..]);
+                const total = idx + 1 + rem_nl + 1;
+                const lines = try allocator.alloc([]const u8, total);
+                @memcpy(lines[0..idx], stack_buf[0..idx]);
+                lines[idx] = content[line_start..nl_pos];
+                fillSplitLines(content, nl_pos + 1, lines, idx + 1);
+                return .{ .lines = lines, .has_trailing_nl = has_trailing_nl, .heap_allocated = true };
+            }
+            stack_buf[idx] = content[line_start..nl_pos];
+            idx += 1;
+            line_start = nl_pos + 1;
+        }
+    }
+
+    while (i < content.len) : (i += 1) {
+        if (content[i] == '\n') {
+            if (idx == stack_buf.len) {
+                const rem_nl = countNewlinesSimd(content[i + 1 ..]);
+                const total = idx + 1 + rem_nl + 1;
+                const lines = try allocator.alloc([]const u8, total);
+                @memcpy(lines[0..idx], stack_buf[0..idx]);
+                lines[idx] = content[line_start..i];
+                fillSplitLines(content, i + 1, lines, idx + 1);
+                return .{ .lines = lines, .has_trailing_nl = has_trailing_nl, .heap_allocated = true };
+            }
+            stack_buf[idx] = content[line_start..i];
+            idx += 1;
+            line_start = i + 1;
+        }
+    }
+
+    if (idx == stack_buf.len) {
+        const lines = try allocator.alloc([]const u8, idx + 1);
+        @memcpy(lines[0..idx], stack_buf[0..idx]);
+        lines[idx] = content[line_start..content.len];
+        return .{ .lines = lines, .has_trailing_nl = has_trailing_nl, .heap_allocated = true };
+    }
+
+    stack_buf[idx] = content[line_start..content.len];
+    idx += 1;
+    return .{
+        .lines = stack_buf[0..idx],
+        .has_trailing_nl = has_trailing_nl,
+        .heap_allocated = false,
+    };
+}
+
 fn splitLines(allocator: std.mem.Allocator, text: []const u8) !SplitResult {
     if (text.len == 0) {
         return .{
@@ -512,22 +879,10 @@ fn splitLines(allocator: std.mem.Allocator, text: []const u8) !SplitResult {
 
     const has_trailing_nl = text[text.len - 1] == '\n';
     const content = if (has_trailing_nl) text[0 .. text.len - 1] else text;
-
-    var count: usize = 1;
-    for (content) |b| {
-        if (b == '\n') count += 1;
-    }
+    const count = countNewlinesSimd(content) + 1;
 
     const lines = try allocator.alloc([]const u8, count);
-    var idx: usize = 0;
-    var pos: usize = 0;
-    while (pos <= content.len) {
-        const nl = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse content.len;
-        lines[idx] = content[pos..nl];
-        idx += 1;
-        if (nl == content.len) break;
-        pos = nl + 1;
-    }
+    fillSplitLines(content, 0, lines, 0);
 
     return .{
         .lines = lines,
@@ -777,4 +1132,59 @@ test "round-trip trailing newline edge cases" {
         defer gpa.free(applied);
         try std.testing.expectEqualStrings(c.b, applied);
     }
+}
+
+test "SIMD prefix/suffix boundaries and heap-spill large edit window round-trip" {
+    const gpa = std.testing.allocator;
+
+    // 1. Large prefix/suffix (> 128B) with single-byte edits at varied alignments.
+    var a_list: std.ArrayList(u8) = .empty;
+    defer a_list.deinit(gpa);
+    for (0..80) |i| {
+        var buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "line_{d:0>3}_0123456789abcdef\n", .{i});
+        try a_list.appendSlice(gpa, line);
+    }
+    const a_base = a_list.items;
+    const b_buf = try gpa.dupe(u8, a_base);
+    defer gpa.free(b_buf);
+
+    // Mutate bytes at offsets spanning 32B/64B vector boundaries.
+    const edit_positions = [_]usize{ 0, 31, 32, 63, 64, 512, a_base.len - 65, a_base.len - 33, a_base.len - 2 };
+    for (edit_positions) |pos| {
+        const orig = b_buf[pos];
+        if (orig == '\n') continue;
+        b_buf[pos] = if (orig == 'X') 'Y' else 'X';
+        defer b_buf[pos] = orig;
+
+        const diff = try unifiedDiff(gpa, "a/s.txt", "b/s.txt", a_base, b_buf, 3);
+        defer gpa.free(diff);
+        const applied = try testApplyUnifiedDiff(gpa, a_base, diff);
+        defer gpa.free(applied);
+        try std.testing.expectEqualStrings(b_buf, applied);
+    }
+
+    // 2. Large edit window (> 64 lines, > 32 distinct changes) exercising heap spills
+    // for splitLinesInto, a_hashes/b_hashes, v, trace, steps, and ChangeList.
+    var big_a: std.ArrayList(u8) = .empty;
+    defer big_a.deinit(gpa);
+    var big_b: std.ArrayList(u8) = .empty;
+    defer big_b.deinit(gpa);
+    for (0..120) |i| {
+        var buf: [64]u8 = undefined;
+        const la = try std.fmt.bufPrint(&buf, "row_{d:0>3}_orig\n", .{i});
+        try big_a.appendSlice(gpa, la);
+        if (i >= 10 and i < 110 and (i % 2 == 0)) {
+            const lb = try std.fmt.bufPrint(&buf, "row_{d:0>3}_MODIFIED\n", .{i});
+            try big_b.appendSlice(gpa, lb);
+        } else {
+            try big_b.appendSlice(gpa, la);
+        }
+    }
+
+    const big_diff = try unifiedDiff(gpa, "a/big.txt", "b/big.txt", big_a.items, big_b.items, 1);
+    defer gpa.free(big_diff);
+    const big_applied = try testApplyUnifiedDiff(gpa, big_a.items, big_diff);
+    defer gpa.free(big_applied);
+    try std.testing.expectEqualStrings(big_b.items, big_applied);
 }

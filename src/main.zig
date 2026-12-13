@@ -793,11 +793,11 @@ fn runMain(init: std.process.Init) !u8 {
     var client: std.http.Client = .{ .allocator = gpa, .io = io };
     defer client.deinit();
     net.loadCaBundle(&client, io, gpa, opts.ca_bundle, init.arena.allocator());
-    var telemetry: otel_mod.Telemetry = undefined;
     if (hasOtelEnv(init.environ_map)) {
         if (try telemetryConfig(io, arena, init.environ_map)) |cfg| {
+            const telemetry = try arena.create(otel_mod.Telemetry);
             telemetry.start(gpa, io, cfg, opts.ca_bundle, arena);
-            opts.otel = &telemetry;
+            opts.otel = telemetry;
         }
     }
     defer if (opts.otel) |t| t.finish();
@@ -1131,11 +1131,12 @@ noinline fn runHelpSubcommand(io: Io, rest: []const []const u8) ?u8 {
 
 const max_prompt_bytes = acp_mod.max_prompt_bytes;
 
-fn readPromptFile(io: Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+noinline fn readPromptFile(io: Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    @branchHint(.cold);
     if (!std.mem.eql(u8, path, "-"))
         return chat_mod.stripBom(try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_prompt_bytes + 1)));
-    var buffer: [64 * 1024]u8 = undefined;
-    var input = Io.File.stdin().readerStreaming(io, &buffer);
+    const buffer = try arena.alloc(u8, 64 * 1024);
+    var input = Io.File.stdin().readerStreaming(io, buffer);
     return chat_mod.stripBom(try input.interface.allocRemaining(arena, .limited(max_prompt_bytes + 1)));
 }
 
@@ -1194,7 +1195,8 @@ noinline fn writeOutputFile(
 const repl_help =
     "one prompt per line; /help lists these, /quit or /exit or EOF ends the session\n";
 
-fn replPrompt(io: Io, reader: *Io.Reader, line: *Io.Writer.Allocating) !?[]const u8 {
+noinline fn replPrompt(io: Io, reader: *Io.Reader, line: *Io.Writer.Allocating) !?[]const u8 {
+    @branchHint(.cold);
     const interactive = std.Io.File.stdin().isTty(io) catch false;
     if (interactive) net.writeErr(io, repl_help);
     while (true) {
@@ -3178,7 +3180,7 @@ fn hasOtelEnv(env: *const std.process.Environ.Map) bool {
 /// variable when it cannot be used. With export on, TRACEPARENT and TRACESTATE
 /// leave the tool environment: tool calls are not propagated, so a child would
 /// otherwise name the caller's span as its parent.
-fn telemetryConfig(io: Io, arena: std.mem.Allocator, env: *std.process.Environ.Map) !?otel_mod.Config {
+noinline fn telemetryConfig(io: Io, arena: std.mem.Allocator, env: *std.process.Environ.Map) !?otel_mod.Config {
     @branchHint(.cold);
     var problem: []const u8 = "";
     const cfg = otel_mod.fromEnv(arena, env, &problem) catch |err| switch (err) {
@@ -4022,7 +4024,8 @@ fn namedConfigError(loaded: LoadedConfig) ?[]const u8 {
 /// unchecked in exactly the way the file was the likelier one. The check reads
 /// the variable NAME, never the value: the value is the secret, and a line
 /// naming it is the disclosure this function exists to prevent.
-fn secretInReadableFile(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource, parsed: *const config_mod.Config) ?[]const u8 {
+noinline fn secretInReadableFile(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource, parsed: *const config_mod.Config) ?[]const u8 {
+    @branchHint(.cold);
     const path = source.path orelse return null;
     if (!holdsConfigSecret(parsed)) return null;
     // The group and other bits are the question, and 0o077 is exactly them: a
@@ -4114,7 +4117,8 @@ fn configSecretName(arena: std.mem.Allocator, parsed: *const config_mod.Config) 
 ///
 /// A sandbox that is on has said everything the list has to say, and an empty
 /// list is a key nobody wrote.
-fn inertWritableMessage(arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource, sandbox: config_mod.Sandbox) ?[]const u8 {
+noinline fn inertWritableMessage(arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource, sandbox: config_mod.Sandbox) ?[]const u8 {
+    @branchHint(.cold);
     if (sandbox.enabled or sandbox.writable.len == 0) return null;
     return arena.print("microagent: config {s}: [sandbox] writable names {d} path(s) the sandbox is not in force for, because enabled is not true\n", .{ configPathText(arena, env, source), sandbox.writable.len }) catch null;
 }
@@ -4123,7 +4127,8 @@ fn inertWritableMessage(arena: std.mem.Allocator, env: *const std.process.Enviro
 /// decides the sentence: a value the key does not take, a key the file does
 /// not define, and a `[[mcp]]` table with no server in it are different
 /// mistakes with different fixes.
-fn reportConfigProblem(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource, problem: config_mod.Problem) void {
+noinline fn reportConfigProblem(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource, problem: config_mod.Problem) void {
+    @branchHint(.cold);
     const key = chat_mod.safeText(arena, problem.key, net.quoted_value_bytes);
     switch (problem.kind) {
         .bad_value => net.note(io, arena, "microagent: config {s}: '{s}' is not a value this key takes; keeping the default\n", .{ configPathText(arena, env, source), key }),
@@ -4185,7 +4190,7 @@ fn configPathText(arena: std.mem.Allocator, env: *const std.process.Environ.Map,
 /// run resolved. Escaped whole rather than cut to `net.quoted_value_bytes`,
 /// because a truncated path names no directory and the trace exists to let a
 /// reader recognize the value the run resolved.
-fn traceConfig(
+noinline fn traceConfig(
     io: Io,
     arena: std.mem.Allocator,
     env: *const std.process.Environ.Map,
@@ -4194,6 +4199,7 @@ fn traceConfig(
     skill_roots: []const skill_mod.Root,
     key_source: []const u8,
 ) void {
+    @branchHint(.cold);
     if (!debugOn()) return;
     net.note(io, arena,
         \\[mdebug] model={s} base_url={s}
@@ -4277,7 +4283,8 @@ const config_template = coldBytes(build_options.config_template);
 /// first run's file and keeps it. Mode 0600, because the file may later hold an
 /// api key and a reader who has not decided that yet is better served by a
 /// tighter file than a looser one.
-fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource) bool {
+noinline fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, source: ConfigSource) bool {
+    @branchHint(.cold);
     const path = source.path orelse return false;
     const shown = configPathText(arena, env, source);
     if (std.fs.path.dirname(path)) |dir| {
@@ -5399,7 +5406,8 @@ const content_filter_notice = "the provider stopped generating this response (fi
 ///   * `length`: the response was cut at `max_tokens`, so what it said is a
 ///     prefix of the answer. With tool calls in it the loop continues and the
 ///     next turn says more, so only the toolless turn is an unfinished run.
-fn incompleteAnswer(arena: std.mem.Allocator, result: *const chat_mod.ChatResult, max_tokens: u32) ?[]const u8 {
+noinline fn incompleteAnswer(arena: std.mem.Allocator, result: *const chat_mod.ChatResult, max_tokens: u32) ?[]const u8 {
+    @branchHint(.cold);
     const reason = result.finish_reason;
     if (std.mem.eql(u8, reason, "content_filter")) return content_filter_notice;
     if (result.dropped) return "the answer was cut at the response byte ceiling, so what is on stdout is a prefix of it";
@@ -5439,7 +5447,8 @@ const tool_entry_prefix = "{\"type\":\"function\",\"function\":{\"name\":\"";
 
 /// `tools_json` less the tools in `disabled`, in the same shape: one entry per
 /// line, `[` first and `]` last, so what a run adds is appended the same way.
-fn builtinToolsJson(arena: std.mem.Allocator, disabled: std.EnumSet(chat_mod.Tool)) ![]const u8 {
+noinline fn builtinToolsJson(arena: std.mem.Allocator, disabled: std.EnumSet(chat_mod.Tool)) ![]const u8 {
+    @branchHint(.cold);
     var out: std.ArrayList(u8) = .empty;
     // The output is at most the constant it filters, so reserving that length
     // once keeps a disabled-tools run to one allocation instead of the
@@ -5469,7 +5478,8 @@ fn offersTools(opts: Options) bool {
     return opts.disabled_tools.count() != chat_mod.tools().len or opts.skills.items.len != 0 or opts.mcp.toolCount() != 0 or opts.fetch_enabled or opts.subagent_enabled or opts.bg_process_enabled or opts.http_enabled or opts.ask_user_enabled or opts.lsp.isEnabled();
 }
 
-fn extraToolsJson(arena: std.mem.Allocator, opts: Options) ![]const u8 {
+noinline fn extraToolsJson(arena: std.mem.Allocator, opts: Options) ![]const u8 {
+    @branchHint(.cold);
     var parts: std.ArrayList([]const u8) = .empty;
     if (opts.fetch_enabled) try parts.append(arena, fetchToolJson());
     if (opts.subagent_enabled) try parts.append(arena, subagentToolJson());
@@ -5582,17 +5592,7 @@ fn writeBodyPrefixWithTtl(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Opt
     // a handful of digits every JSON reader carries, so past a positional
     // spelling longer than any ordinary temperature's (nineteen digits at
     // most in [0, 2]) the exponent spelling goes on the wire instead.
-    if (opts.temperature) |t| {
-        var spelled: [400]u8 = undefined;
-        const positional = std.mem.print(&spelled, "{d}", .{t}) catch unreachable;
-        try w.writeAll(",\"temperature\":");
-        if (positional.len > 32) {
-            var exponent: [64]u8 = undefined;
-            try w.writeAll(std.mem.print(&exponent, "{e}", .{t}) catch unreachable);
-        } else {
-            try w.writeAll(positional);
-        }
-    }
+    if (opts.temperature) |t| try writeTemperatureCold(w, t);
     if (opts.output_schema_json) |schema_json| {
         try w.writeAll(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"response\",\"strict\":true,\"schema\":");
         try w.writeAll(schema_json);
@@ -5637,6 +5637,19 @@ fn writeBodyPrefixWithTtl(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Opt
         try w.writeAll(cacheControlJson(t, opts.cache_ttl_omit));
     };
     try w.writeAll(",\"messages\":");
+}
+
+noinline fn writeTemperatureCold(w: *std.Io.Writer, t: f64) !void {
+    @branchHint(.cold);
+    var spelled: [400]u8 = undefined;
+    const positional = std.mem.print(&spelled, "{d}", .{t}) catch unreachable;
+    try w.writeAll(",\"temperature\":");
+    if (positional.len > 32) {
+        var exponent: [64]u8 = undefined;
+        try w.writeAll(std.mem.print(&exponent, "{e}", .{t}) catch unreachable);
+    } else {
+        try w.writeAll(positional);
+    }
 }
 
 /// Write the `tools` JSON array, optionally attaching a `cache_control`
@@ -5703,7 +5716,9 @@ fn withMaxTokens(arena: std.mem.Allocator, prefix: []const u8, have: u32, want: 
     for ([_][]const u8{ "max_tokens", "max_completion_tokens" }) |key| {
         var head_buf: [64]u8 = undefined;
         const head = std.mem.print(&head_buf, ",\"{s}\":{s}", .{ key, spelled }) catch unreachable;
-        if (std.mem.indexOf(u8, prefix, head)) |found| {
+        // Scan backward: `max_tokens` sits after the multi-kilobyte tool schema,
+        // near the end of `prefix`.
+        if (std.mem.lastIndexOf(u8, prefix, head)) |found| {
             at = found;
             digits_at = found + head.len - spelled.len;
             break;
@@ -6344,7 +6359,7 @@ fn streamChatRetrying(
     while (true) {
         return streamChatOnce(client, io, gpa, arena, opts, ep, prefix, budget, msgs, &attempts, billed) catch |err| {
             if (err != error.StreamRetryable) return err;
-            if (waitBeforeRetry(io, arena, ep.shown_url, attempts.request, "", budget, &opts, "the provider failed this turn before any content from {s}", .{ep.shown_url})) continue;
+            if (waitBeforeRetry(io, arena, ep.shown_url, attempts.request, "", budget, &opts, .empty_stream_failure)) continue;
             return error.StreamError;
         };
     }
@@ -6392,6 +6407,23 @@ fn streamChat(
     if (net.interrupt_signal.load(.seq_cst) != 0) return error.Cancelled;
     const sink = opts.acp_sink;
     if (budget.deadline_ns == null and sink == null) return streamChatRetrying(client, io, gpa, arena, opts, ep, prefix, budget, msgs, billed);
+    return streamChatBudgetedCold(client, io, gpa, arena, opts, ep, prefix, budget, msgs, billed, sink);
+}
+
+noinline fn streamChatBudgetedCold(
+    client: *std.http.Client,
+    io: Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    opts: Options,
+    ep: Endpoint,
+    prefix: []const u8,
+    budget: Budget,
+    msgs: []const u8,
+    billed: *chat_mod.ChatResult,
+    sink: ?*acp_mod.Sink,
+) !chat_mod.ChatResult {
+    @branchHint(.cold);
     if (budget.expired(io)) return error.BudgetExhausted;
     if (sink) |s| if (s.isCancelled()) return error.Cancelled;
 
@@ -6444,25 +6476,36 @@ fn streamChat(
 /// Connection setup returns an owned request, so reclaim a completed request
 /// if the timer wins at the same instant as setup finishes.
 fn openChatRequest(client: *std.http.Client, uri: std.Uri, options: std.http.Client.RequestOptions, seconds: u32) !std.http.Client.Request {
-    const Outcome = union(enum) {
-        opened: std.http.Client.RequestError!std.http.Client.Request,
-        expired: Io.Cancelable!void,
+    const io = client.io;
+    const timeout = net.durationMs(@as(u64, seconds) * std.time.ms_per_s);
+    if (timeout == .none) return client.request(.POST, uri, options);
+    const deadline = timeout.toDeadline(io);
+    if (deadline.toDurationFromNow(io)) |left| {
+        if (left.raw.nanoseconds <= 0) return error.Timeout;
+    }
+    // Wait on the caller's thread instead of starting a timer task for every request.
+    const Worker = struct {
+        fn run(
+            task_io: Io,
+            done: *Io.Event,
+            c: *std.http.Client,
+            u: std.Uri,
+            opts: std.http.Client.RequestOptions,
+        ) std.http.Client.RequestError!std.http.Client.Request {
+            defer done.set(task_io);
+            return c.request(.POST, u, opts);
+        }
     };
-    var slots: [2]Outcome = undefined;
-    var select: Io.Select(Outcome) = .init(client.io, &slots);
-    defer while (select.cancel()) |outcome| switch (outcome) {
-        .opened => |answer| if (answer) |value| {
+    var done: Io.Event = .unset;
+    var task = try io.concurrent(Worker.run, .{ io, &done, client, uri, options });
+    done.waitTimeout(io, deadline) catch |err| {
+        if (task.cancel(io)) |value| {
             var request = value;
             request.deinit();
-        } else |_| {},
-        .expired => {},
+        } else |_| {}
+        return err;
     };
-    try select.concurrent(.opened, std.http.Client.request, .{ client, .POST, uri, options });
-    try select.concurrent(.expired, Io.Timeout.sleep, .{ net.durationMs(@as(u64, seconds) * std.time.ms_per_s), client.io });
-    return switch (try select.await()) {
-        .opened => |answer| answer,
-        .expired => error.Timeout,
-    };
+    return task.await(io);
 }
 
 /// One `data:` line of a completion stream, as the raw bytes between the line
@@ -6481,9 +6524,12 @@ fn applyStreamLine(
     calls: *std.ArrayList(chat_mod.ToolCall),
     unparsable: *usize,
 ) !bool {
-    const line = std.mem.trimEnd(u8, raw, "\r");
+    var line = raw;
+    while (line.len > 0 and line[line.len - 1] == '\r') line.len -= 1;
     if (!std.mem.startsWith(u8, line, "data:")) return false;
-    const payload = std.mem.trim(u8, line[5..], " ");
+    var payload = line[5..];
+    while (payload.len > 0 and payload[0] == ' ') payload = payload[1..];
+    while (payload.len > 0 and payload[payload.len - 1] == ' ') payload.len -= 1;
     if (payload.len == 0) return false;
     if (std.mem.eql(u8, payload, "[DONE]")) return true;
     try stream_mod.applyFrame(frames.allocator(), gpa, payload, result, calls, unparsable);
@@ -6491,18 +6537,20 @@ fn applyStreamLine(
     return false;
 }
 
-fn readProviderError(io: Io, arena: std.mem.Allocator, timeout: u32, reader: *Io.Reader) ![]const u8 {
+noinline fn readProviderError(io: Io, arena: std.mem.Allocator, timeout: u32, reader: *Io.Reader) ![]const u8 {
+    @branchHint(.cold);
     return withStallTimeout(io, timeout, Io.Reader.allocRemaining, .{ reader, arena, Io.Limit.limited(max_error_body_bytes) }) catch |err|
         try arena.print("(the error body could not be read: {s})", .{@errorName(err)});
 }
 
 noinline fn readerDecompressingCold(
+    arena: std.mem.Allocator,
     response: *std.http.Client.Response,
     transfer: []u8,
-    decompress: *std.http.Decompress,
-    buf: []u8,
-) *Io.Reader {
+) !*Io.Reader {
     @branchHint(.cold);
+    const decompress = try arena.create(std.http.Decompress);
+    const buf = try arena.alloc(u8, std.compress.flate.max_window_len);
     return response.readerDecompressing(transfer, decompress, buf);
 }
 
@@ -6526,6 +6574,204 @@ noinline fn retryBadRequest(arena: std.mem.Allocator, opts: Options, body: []con
         }
     }
     return shedOptional(opts);
+}
+
+noinline fn handleSendError(
+    io: Io,
+    arena: std.mem.Allocator,
+    open: *std.http.Client.Request,
+    shown_url: []const u8,
+    attempt: u32,
+    budget: Budget,
+    opts: *const Options,
+    body_sent: bool,
+    err: anyerror,
+) !void {
+    @branchHint(.cold);
+    const stage: request_stage = if (body_sent) .head else .sending;
+    const connection = open.connection.?;
+    connection.closing = true;
+    // The HTTP writer wraps socket errors as WriteFailed.
+    const cause: anyerror = if (err == error.WriteFailed) connection.stream_writer.err orelse err else err;
+    if (worthAnotherAttempt(stage, cause) and waitBeforeRetry(io, arena, shown_url, attempt, "", budget, opts, .{ .send_failed = @errorName(cause) })) return;
+    if (body_sent) {
+        noteTurnSentInFull(io, arena, shown_url, @errorName(cause));
+    } else {
+        net.note(io, arena, "microagent: sending the request body to {s} failed before it was complete ({s})\n", .{ shown_url, @errorName(cause) });
+    }
+    return cause;
+}
+
+noinline fn handleHeadError(
+    io: Io,
+    arena: std.mem.Allocator,
+    shown_url: []const u8,
+    attempt: u32,
+    budget: Budget,
+    opts: *const Options,
+    err: anyerror,
+) !void {
+    @branchHint(.cold);
+    // A clean close before any response headers can be a stale connection.
+    if (err == error.HttpConnectionClosing and
+        waitBeforeRetry(io, arena, shown_url, attempt, "", budget, opts, .{ .head_failed = @errorName(err) })) return;
+    noteTurnSentInFull(io, arena, shown_url, @errorName(err));
+    return err;
+}
+
+noinline fn handleNonOkResponse(
+    io: Io,
+    arena: std.mem.Allocator,
+    opts: *const Options,
+    shown_url: []const u8,
+    budget: Budget,
+    msgs: []const u8,
+    response: *const std.http.Client.Response,
+    body_reader: *Io.Reader,
+    attempts: *RetryAttempts,
+    req_opts: *Options,
+    shed_any: *bool,
+    prefix_now: *[]const u8,
+    req_ttl: *?config_mod.CacheTtl,
+    wire: *WireMessages,
+) !void {
+    @branchHint(.cold);
+    // The resends the declaration above is for, on the status that
+    // carries the refusal.
+    const bad_request_body = if (response.head.status == .bad_request)
+        try readProviderError(io, arena, opts.stall_timeout_s, body_reader)
+    else
+        null;
+    if (bad_request_body) |body| if (try retryBadRequest(arena, req_opts.*, body)) |shed| {
+        // The corrected body gets a fresh retry allowance.
+        attempts.* = .{};
+        req_opts.* = shed.opts;
+        shed_any.* = true;
+        prefix_now.* = try bodyPrefix(arena, req_opts.*);
+        req_ttl.* = cacheTtl(req_opts.*);
+        wire.* = WireMessages.init(msgs, req_ttl.*, req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
+        net.note(io, arena, "microagent: {s} answered HTTP 400; retrying without {s}\n", .{ shown_url, shed.fields });
+        return;
+    };
+    // `retryablePostStatus` rather than `retryableStatus`: the body is
+    // already on the wire by the time a status is in hand, and a 408
+    // or 425 is the server answering a request it has read. Sending it
+    // again is a second billable completion of the same turn, so those
+    // end the turn. A 5xx is the server failing before it produced
+    // anything, and a 429 is a rate
+    // limiter refusing before the model ran.
+    const limited = response.head.status == .too_many_requests;
+    if (limited) attempts.rate_limited += 1;
+    const attempt = if (limited) attempts.rate_limited else attempts.request;
+    if (net.retryablePostStatus(response.head.status) and
+        waitBeforeRetry(io, arena, shown_url, attempt, response.head.bytes, budget, opts, .{ .http_status = @backingInt(response.head.status) }))
+    {
+        if (limited) attempts.request -= 1;
+        return;
+    }
+    const err_body = bad_request_body orelse try readProviderError(io, arena, opts.stall_timeout_s, body_reader);
+    const msg = try arena.print("http {d}: {s}\n", .{
+        @backingInt(response.head.status),
+        chat_mod.terminalSafe(arena, err_body),
+    });
+    net.writeErr(io, msg);
+    return error.ApiError;
+}
+
+noinline fn noteBudgetExpired(io: Io, arena: std.mem.Allocator, content_len: usize, calls_len: usize, shown_url: []const u8) void {
+    @branchHint(.cold);
+    net.note(io, arena, "microagent: the time budget ran out after {d} byte(s) of content and {d} tool call(s) from {s}; the turn is discarded\n", .{
+        content_len, calls_len, shown_url,
+    });
+}
+
+noinline fn noteStreamReadFailed(io: Io, arena: std.mem.Allocator, shown_url: []const u8, content_len: usize, calls_len: usize, err_name: []const u8) void {
+    @branchHint(.cold);
+    net.note(io, arena, "microagent: reading the completion stream from {s} failed after {d} byte(s) of content and {d} tool call(s): {s}\n", .{
+        shown_url, content_len, calls_len, err_name,
+    });
+}
+
+noinline fn noteFrameOverran(io: Io, arena: std.mem.Allocator, shown_url: []const u8, pending_len: usize) void {
+    @branchHint(.cold);
+    net.note(io, arena, "microagent: a line of the completion stream from {s} passed {d} byte(s) without ending; the turn is discarded\n", .{
+        shown_url, pending_len,
+    });
+}
+
+noinline fn handleStreamEndCold(
+    io: Io,
+    arena: std.mem.Allocator,
+    shown_url: []const u8,
+    opts: *const Options,
+    result: *const chat_mod.ChatResult,
+    calls_len: usize,
+    printed: usize,
+    emit: *AnswerWriter,
+    unparsable: usize,
+    done: bool,
+) !void {
+    @branchHint(.cold);
+    if (unparsable > 0)
+        net.note(io, arena, "microagent: {d} frame(s) of the completion stream from {s} were not JSON, or carried a token count that is not a number; their content and their counts are not in this turn\n", .{ unparsable, shown_url });
+    // Stop at the first dropped byte, even if the provider keeps sending.
+    // Discard every call from the incomplete turn. `dropped` preserves exact
+    // cap answers and UTF-8 cuts just below the cap.
+    if (result.dropped) {
+        try flushAnswer(result.content.items[printed..], result.content.items.len != 0, emit);
+        net.note(io, arena, "microagent: the completion stream from {s} passed the {d} byte ceiling for one turn with {d} tool call(s); the turn is discarded, its calls are not dispatched, and what is on stdout is a prefix of the answer\n", .{
+            shown_url, stream_mod.max_response_bytes, calls_len,
+        });
+        return error.ResponseTooLarge;
+    }
+    // A failure the provider reported in the middle of the stream. It goes
+    // before the terminator check below, because a provider that reports a
+    // failure and then closes the stream cleanly is the case neither of the two
+    // notes names: the turn has text in it, the stream carried `[DONE]`, and
+    // what is on stdout is a prefix of an answer the provider abandoned. The
+    // provider's own words are the diagnostic, and a turn that has been given
+    // up on is not one the loop asks about again: the request is not a
+    // resumption, and a second one is a second billable completion.
+    if (result.stream_error.len != 0) {
+        // Only an empty failure without reported usage can be retried. Usage
+        // can report billable generation even when no visible text arrived.
+        if (result.streamed == 0 and calls_len == 0 and result.total_tokens == 0 and result.reasoning_tokens == 0 and unparsable == 0) {
+            net.note(io, arena, "microagent: the provider reported a failure before any content from {s}: {s}\n", .{
+                shown_url, chat_mod.terminalSafe(arena, result.stream_error),
+            });
+            return error.StreamRetryable;
+        }
+        net.note(io, arena, "microagent: the provider reported a failure part way through the completion stream from {s} after {d} byte(s) of content and {d} tool call(s): {s}; what is on stdout is a prefix of what it meant to send, and the turn is not retried\n", .{
+            shown_url, result.content.items.len, calls_len, chat_mod.terminalSafe(arena, result.stream_error),
+        });
+        return error.StreamError;
+    }
+    // The provider closes a finished stream with a `[DONE]` frame. A stream
+    // that ends without one was cut off partway, and the truncated turn below
+    // would otherwise be appended as a complete answer: a turn that lost its
+    // tail, tool calls and all, reads as one the model finished on purpose.
+    if (stream_mod.truncatedNotice(arena, shown_url, done, result.content.items.len, calls_len)) |notice| {
+        net.note(io, arena, "{s}\n", .{notice});
+        return error.StreamTruncated;
+    }
+    // `length` is the provider saying it stopped at `max_tokens`. The frame
+    // arrived and the stream terminated cleanly, so nothing here is broken: the
+    // response is simply the prefix of what the model meant to say, and a
+    // truncated tool call's arguments are not JSON the next turn can run them
+    // from, so the run fails and blames the model rather than calling a tool
+    // with half an argument.
+    // A run that printed it as a finished answer would be reporting a cut
+    // generation as the review's result.
+    if (std.mem.eql(u8, result.finish_reason, "length"))
+        net.note(io, arena, "microagent: the response from {s} hit the generation ceiling (max_tokens {d}) after {d} byte(s) of content and {d} tool call(s); the turn is incomplete\n", .{
+            shown_url, opts.max_tokens, result.content.items.len, calls_len,
+        });
+}
+
+noinline fn noteDroppedCallsCold(io: Io, arena: std.mem.Allocator, shown_url: []const u8, dropped: anytype, over_cap_fragments: usize) void {
+    @branchHint(.cold);
+    if (stream_mod.droppedCallNotice(arena, shown_url, dropped, over_cap_fragments)) |notice| net.note(io, arena, "{s}\n", .{notice});
+    if (dropped.duplicate > 0) net.note(io, arena, "microagent: the completion stream from {s} carried {d} tool call(s) whose id this response had already delivered; they are not dispatched a second time\n", .{ shown_url, dropped.duplicate });
 }
 
 /// Streams one completion, printing visible text as it arrives and accumulating
@@ -6557,12 +6803,12 @@ fn streamChatOnce(
     defer if (req_slot) |*r| r.deinit();
 
     var redirect_buffer: [8 * 1024]u8 = undefined;
+    // `transfer[0 .. 8 * 1024]` is used as `sendRequest`'s body chunk buffer
+    // before `receiveHead`, and the full `transfer` is handed to `response.reader`
+    // after `receiveHead` (disjoint lifetimes). Compressed responses allocate
+    // their decompressor and 64 KiB window lazily on `arena` inside
+    // `readerDecompressingCold`.
     var transfer: [16 * 1024]u8 = undefined;
-    var decompress: std.http.Decompress = undefined;
-    // `body_chunk` is only live during `sendRequest` before `receiveHead`, and
-    // `decompress_buffer` is only live after `receiveHead`, so one 64 KiB stack
-    // buffer serves both disjoint phases without faulting an extra 64 KiB of stack.
-    var io_scratch: [@max(64 * 1024, std.compress.flate.max_window_len)]u8 = undefined;
 
     // The optional request fields are the ones a provider may refuse without
     // the request being wrong: `reasoning` is ours, not theirs, and NVIDIA's
@@ -6600,7 +6846,7 @@ fn streamChatOnce(
             .headers = auth_headers,
             .extra_headers = ep.extra,
         }, opts.stall_timeout_s) catch |err| {
-            if (worthAnotherAttempt(.opened, err) and waitBeforeRetry(io, arena, shown_url, attempts.request, "", budget, &opts, "opening the request to {s} failed ({s})", .{ shown_url, @errorName(err) })) continue;
+            if (worthAnotherAttempt(.opened, err) and waitBeforeRetry(io, arena, shown_url, attempts.request, "", budget, &opts, .{ .open_failed = @errorName(err) })) continue;
             return err;
         };
         req_slot = req;
@@ -6610,76 +6856,25 @@ fn streamChatOnce(
         // billed, so the retry has to become the head rule rather than the
         // sending one.
         var body_sent = false;
-        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, io_scratch[0 .. 8 * 1024], prefix_now, wire, &body_sent }) catch |err| {
-            const stage: request_stage = if (body_sent) .head else .sending;
-            const connection = open.connection.?;
-            connection.closing = true;
-            // The HTTP writer wraps socket errors as WriteFailed.
-            const cause: anyerror = if (err == error.WriteFailed) connection.stream_writer.err orelse err else err;
-            if (worthAnotherAttempt(stage, cause) and waitBeforeRetry(io, arena, shown_url, attempts.request, "", budget, &opts, "sending the request body to {s} failed ({s})", .{ shown_url, @errorName(cause) })) continue;
-            if (body_sent) {
-                noteTurnSentInFull(io, arena, shown_url, @errorName(cause));
-            } else {
-                net.note(io, arena, "microagent: sending the request body to {s} failed before it was complete ({s})\n", .{ shown_url, @errorName(cause) });
-            }
-            return cause;
+        withStallTimeout(io, opts.stall_timeout_s, sendRequest, .{ open, transfer[0 .. 8 * 1024], prefix_now, wire, &body_sent }) catch |err| {
+            try handleSendError(io, arena, open, shown_url, attempts.request, budget, &opts, body_sent, err);
+            continue;
         };
         if (debug_enabled.load(.acquire)) std.debug.print("[mdebug] request sent, body={d} bytes\n", .{prefix_now.len + wire.len() + body_close.len});
 
         var response = withStallTimeout(io, opts.stall_timeout_s, std.http.Client.Request.receiveHead, .{ open, &redirect_buffer }) catch |err| {
-            // A clean close before any response headers can be a stale connection.
-            if (err == error.HttpConnectionClosing and
-                waitBeforeRetry(io, arena, shown_url, attempts.request, "", budget, &opts, "waiting for response headers from {s} failed ({s})", .{ shown_url, @errorName(err) })) continue;
-            noteTurnSentInFull(io, arena, shown_url, @errorName(err));
-            return err;
+            try handleHeadError(io, arena, shown_url, attempts.request, budget, &opts, err);
+            continue;
         };
         response_head_status = response.head.status;
         if (debug_enabled.load(.acquire)) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
         const body_reader = if (response.head.content_encoding == .identity)
             response.reader(&transfer)
         else
-            readerDecompressingCold(&response, &transfer, &decompress, io_scratch[0..std.compress.flate.max_window_len]);
+            try readerDecompressingCold(arena, &response, &transfer);
         if (response.head.status != .ok) {
-            // The resends the declaration above is for, on the status that
-            // carries the refusal.
-            const bad_request_body = if (response.head.status == .bad_request)
-                try readProviderError(io, arena, opts.stall_timeout_s, body_reader)
-            else
-                null;
-            if (bad_request_body) |body| if (try retryBadRequest(arena, req_opts, body)) |shed| {
-                // The corrected body gets a fresh retry allowance.
-                attempts.* = .{};
-                req_opts = shed.opts;
-                shed_any = true;
-                prefix_now = try bodyPrefix(arena, req_opts);
-                req_ttl = cacheTtl(req_opts);
-                wire = WireMessages.init(msgs, req_ttl, req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
-                net.note(io, arena, "microagent: {s} answered HTTP 400; retrying without {s}\n", .{ shown_url, shed.fields });
-                continue;
-            };
-            // `retryablePostStatus` rather than `retryableStatus`: the body is
-            // already on the wire by the time a status is in hand, and a 408
-            // or 425 is the server answering a request it has read. Sending it
-            // again is a second billable completion of the same turn, so those
-            // end the turn. A 5xx is the server failing before it produced
-            // anything, and a 429 is a rate
-            // limiter refusing before the model ran.
-            const limited = response.head.status == .too_many_requests;
-            if (limited) attempts.rate_limited += 1;
-            const attempt = if (limited) attempts.rate_limited else attempts.request;
-            if (net.retryablePostStatus(response.head.status) and
-                waitBeforeRetry(io, arena, shown_url, attempt, response.head.bytes, budget, &opts, "{s} answered HTTP {d}", .{ shown_url, @backingInt(response.head.status) }))
-            {
-                if (limited) attempts.request -= 1;
-                continue;
-            }
-            const err_body = bad_request_body orelse try readProviderError(io, arena, opts.stall_timeout_s, body_reader);
-            const msg = try arena.print("http {d}: {s}\n", .{
-                @backingInt(response.head.status),
-                chat_mod.terminalSafe(arena, err_body),
-            });
-            net.writeErr(io, msg);
-            return error.ApiError;
+            try handleNonOkResponse(io, arena, &opts, shown_url, budget, msgs, &response, body_reader, attempts, &req_opts, &shed_any, &prefix_now, &req_ttl, &wire);
+            continue;
         }
         if (shed_any) ep.refused.note(first_opts, req_opts);
         break :retry body_reader;
@@ -6724,17 +6919,22 @@ fn streamChatOnce(
         // Check between reads too, so a busy stream stops without waiting for
         // the budget task to cancel its next blocking operation.
         if (budget.expired(io)) {
-            net.note(io, arena, "microagent: the time budget ran out after {d} byte(s) of content and {d} tool call(s) from {s}; the turn is discarded\n", .{
-                result.content.items.len, calls.items.len, shown_url,
-            });
+            noteBudgetExpired(io, arena, result.content.items.len, calls.items.len, shown_url);
             return error.BudgetExhausted;
         }
         // Straight into the pending buffer, rather than into a stack chunk that
         // is appended after it: every byte of every completion passed through
         // that copy, and the line split below works on `pending` itself.
         try pending.ensureUnusedCapacity(gpa, stream_read_chunk);
-        const n = withStallTimeout(io, opts.stall_timeout_s, Io.Reader.readSliceShort, .{ reader, pending.unusedCapacitySlice() }) catch |err| {
-            net.note(io, arena, "microagent: reading the completion stream from {s} failed after {d} byte(s) of content and {d} tool call(s): {s}\n", .{ shown_url, result.content.items.len, calls.items.len, @errorName(err) });
+        const dest = pending.unusedCapacitySlice();
+        const n = if (reader.bufferedLen() > 0) blk: {
+            const buffered = reader.buffered();
+            const take = @min(buffered.len, dest.len);
+            @memcpy(dest[0..take], buffered[0..take]);
+            reader.toss(take);
+            break :blk take;
+        } else withStallTimeout(io, opts.stall_timeout_s, Io.Reader.readSliceShort, .{ reader, dest }) catch |err| {
+            noteStreamReadFailed(io, arena, shown_url, result.content.items.len, calls.items.len, @errorName(err));
             return err;
         };
         if (n == 0) {
@@ -6770,68 +6970,15 @@ fn streamChatOnce(
         // was refused for its own newline, and a short frame read alongside a
         // partial line counted the short frame against the long one.
         if (!result.dropped and frameOverran(pending.items)) {
-            net.note(io, arena, "microagent: a line of the completion stream from {s} passed {d} byte(s) without ending; the turn is discarded\n", .{
-                shown_url, pending.items.len,
-            });
+            noteFrameOverran(io, arena, shown_url, pending.items.len);
             return error.StreamTruncated;
         }
         printed += try writeWhole(result.content.items[printed..], &emit);
     }
 
-    if (unparsable > 0)
-        net.note(io, arena, "microagent: {d} frame(s) of the completion stream from {s} were not JSON, or carried a token count that is not a number; their content and their counts are not in this turn\n", .{ unparsable, shown_url });
-    // Stop at the first dropped byte, even if the provider keeps sending.
-    // Discard every call from the incomplete turn. `dropped` preserves exact
-    // cap answers and UTF-8 cuts just below the cap.
-    if (result.dropped) {
-        try flushAnswer(result.content.items[printed..], result.content.items.len != 0, &emit);
-        net.note(io, arena, "microagent: the completion stream from {s} passed the {d} byte ceiling for one turn with {d} tool call(s); the turn is discarded, its calls are not dispatched, and what is on stdout is a prefix of the answer\n", .{
-            shown_url, stream_mod.max_response_bytes, calls.items.len,
-        });
-        return error.ResponseTooLarge;
+    if (unparsable > 0 or result.dropped or result.stream_error.len != 0 or !done or std.mem.eql(u8, result.finish_reason, "length")) {
+        try handleStreamEndCold(io, arena, shown_url, &opts, &result, calls.items.len, printed, &emit, unparsable, done);
     }
-    // A failure the provider reported in the middle of the stream. It goes
-    // before the terminator check below, because a provider that reports a
-    // failure and then closes the stream cleanly is the case neither of the two
-    // notes names: the turn has text in it, the stream carried `[DONE]`, and
-    // what is on stdout is a prefix of an answer the provider abandoned. The
-    // provider's own words are the diagnostic, and a turn that has been given
-    // up on is not one the loop asks about again: the request is not a
-    // resumption, and a second one is a second billable completion.
-    if (result.stream_error.len != 0) {
-        // Only an empty failure without reported usage can be retried. Usage
-        // can report billable generation even when no visible text arrived.
-        if (result.streamed == 0 and calls.items.len == 0 and result.total_tokens == 0 and result.reasoning_tokens == 0 and unparsable == 0) {
-            net.note(io, arena, "microagent: the provider reported a failure before any content from {s}: {s}\n", .{
-                shown_url, chat_mod.terminalSafe(arena, result.stream_error),
-            });
-            return error.StreamRetryable;
-        }
-        net.note(io, arena, "microagent: the provider reported a failure part way through the completion stream from {s} after {d} byte(s) of content and {d} tool call(s): {s}; what is on stdout is a prefix of what it meant to send, and the turn is not retried\n", .{
-            shown_url, result.content.items.len, calls.items.len, chat_mod.terminalSafe(arena, result.stream_error),
-        });
-        return error.StreamError;
-    }
-    // The provider closes a finished stream with a `[DONE]` frame. A stream
-    // that ends without one was cut off partway, and the truncated turn below
-    // would otherwise be appended as a complete answer: a turn that lost its
-    // tail, tool calls and all, reads as one the model finished on purpose.
-    if (stream_mod.truncatedNotice(arena, shown_url, done, result.content.items.len, calls.items.len)) |notice| {
-        net.note(io, arena, "{s}\n", .{notice});
-        return error.StreamTruncated;
-    }
-    // `length` is the provider saying it stopped at `max_tokens`. The frame
-    // arrived and the stream terminated cleanly, so nothing here is broken: the
-    // response is simply the prefix of what the model meant to say, and a
-    // truncated tool call's arguments are not JSON the next turn can run them
-    // from, so the run fails and blames the model rather than calling a tool
-    // with half an argument.
-    // A run that printed it as a finished answer would be reporting a cut
-    // generation as the review's result.
-    if (std.mem.eql(u8, result.finish_reason, "length"))
-        net.note(io, arena, "microagent: the response from {s} hit the generation ceiling (max_tokens {d}) after {d} byte(s) of content and {d} tool call(s); the turn is incomplete\n", .{
-            shown_url, opts.max_tokens, result.content.items.len, calls.items.len,
-        });
     try flushAnswer(result.content.items[printed..], result.content.items.len != 0, &emit);
     result.calls = calls;
     // Whatever the filter took out is named, one reason at a time. A turn is
@@ -6842,8 +6989,9 @@ fn streamChatOnce(
     // assistant message that goes back names fewer calls than the stream did.
     const dropped = stream_mod.keepRunnableCalls(gpa, &result.calls);
     result.unusable_calls = dropped.unusable();
-    if (stream_mod.droppedCallNotice(arena, shown_url, dropped, result.over_cap_fragments)) |notice| net.note(io, arena, "{s}\n", .{notice});
-    if (dropped.duplicate > 0) net.note(io, arena, "microagent: the completion stream from {s} carried {d} tool call(s) whose id this response had already delivered; they are not dispatched a second time\n", .{ shown_url, dropped.duplicate });
+    if (result.unusable_calls != 0 or result.over_cap_fragments != 0 or dropped.duplicate != 0) {
+        noteDroppedCallsCold(io, arena, shown_url, dropped, result.over_cap_fragments);
+    }
     return result;
 }
 
@@ -7613,14 +7761,23 @@ fn worthAnotherAttempt(stage: request_stage, err: anyerror) bool {
 /// The operator's half of the head rule: a run that has lost a turn the
 /// provider may already have generated says so, rather than reporting a bare
 /// connection fault that reads as a fault nobody was billed for.
-fn noteTurnSentInFull(io: Io, arena: std.mem.Allocator, url: []const u8, err: []const u8) void {
+noinline fn noteTurnSentInFull(io: Io, arena: std.mem.Allocator, url: []const u8, err: []const u8) void {
+    @branchHint(.cold);
     net.note(io, arena, "microagent: the request to {s} was sent in full and its response never arrived ({s}); it may have been billed and will not be sent again\n", .{
         url, err,
     });
 }
 
+const RetryCause = union(enum) {
+    empty_stream_failure,
+    open_failed: []const u8,
+    send_failed: []const u8,
+    head_failed: []const u8,
+    http_status: u16,
+};
+
 /// Apply the shared attempt cap, provider delay, jitter and time budget.
-fn waitBeforeRetry(
+noinline fn waitBeforeRetry(
     io: Io,
     arena: std.mem.Allocator,
     url: []const u8,
@@ -7628,12 +7785,18 @@ fn waitBeforeRetry(
     head: []const u8,
     budget: Budget,
     opts: *const Options,
-    comptime cause_fmt: []const u8,
-    cause_args: anytype,
+    retry_cause: RetryCause,
 ) bool {
+    @branchHint(.cold);
     if (attempt >= opts.rate_limit_attempts) return false;
     const backoff = retryWaitMs(head, net.nowSeconds(io), attempt, opts.rate_limit_backoff_ms, nextJitter(io, opts));
-    const cause = arena.print(cause_fmt, cause_args) catch return false;
+    const cause = (switch (retry_cause) {
+        .empty_stream_failure => arena.print("the provider failed this turn before any content from {s}", .{url}),
+        .open_failed => |err_name| arena.print("opening the request to {s} failed ({s})", .{ url, err_name }),
+        .send_failed => |err_name| arena.print("sending the request body to {s} failed ({s})", .{ url, err_name }),
+        .head_failed => |err_name| arena.print("waiting for response headers from {s} failed ({s})", .{ url, err_name }),
+        .http_status => |code| arena.print("{s} answered HTTP {d}", .{ url, code }),
+    }) catch return false;
     if (!budget.canAffordWait(io, backoff)) {
         net.note(io, arena, "microagent: {s}, and the {d}ms wait before another attempt would pass the run's budget\n", .{ cause, backoff });
         return false;

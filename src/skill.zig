@@ -117,10 +117,10 @@ pub const Skills = struct {
     pub fn prompt(self: Skills, arena: std.mem.Allocator) ![]const u8 {
         if (self.items.len == 0) return "";
         var buf: std.ArrayList(u8) = .empty;
-        // Reserve the whole block up front: it is bounded by
-        // `max_prompt_bytes`, so one reservation replaces a doubling per
-        // appended line (each superseded copy retained in the run arena).
-        try buf.ensureTotalCapacity(arena, max_prompt_bytes);
+        // Reserve proportionally to the skill count (clamped by
+        // `max_prompt_bytes`), avoiding a full 8 KiB upfront allocation when
+        // only a handful of skills are installed.
+        try buf.ensureTotalCapacity(arena, @min(self.items.len *| 128 +| 192, max_prompt_bytes));
         try buf.appendSlice(arena, "\n\nSKILLS\n" ++
             "Skills are procedures the operator installed. When a task matches one, call " ++
             "`" ++ tool_name ++ "` with its name first and follow what it returns; the listing " ++
@@ -338,6 +338,8 @@ pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skill
     // so far: that scan made discovery quadratic in the number of skills
     // (200 skills is 20k name comparisons, each a string compare).
     var taken: std.StringHashMap(void) = .init(arena);
+    var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch_state.deinit();
     for (root_list) |root| {
         // `openDirAbsolute` asserts an absolute path, but `std.fs.path.resolve`
         // only normalizes lexically: it never absolutizes a relative root
@@ -358,7 +360,8 @@ pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skill
                 continue;
             };
         };
-        appendRootSkills(io, arena, dir, root.path, &found, &taken) catch |err| switch (err) {
+        _ = scratch_state.reset(.retain_capacity);
+        appendRootSkills(io, arena, scratch_state.allocator(), dir, root.path, &found, &taken) catch |err| switch (err) {
             // The roots already walked are still handed back in the order the
             // sort puts them in: an unsorted list is the one thing `sortByName`
             // exists to stop, and it does not matter that the run is ending.
@@ -376,23 +379,8 @@ pub fn discover(io: Io, arena: std.mem.Allocator, root_list: []const Root) Skill
 /// whatever happened. The handle is closed here rather than by a `defer` in the
 /// walk above, because that defer belongs to the whole function and every root
 /// in the list kept its handle open until the last one was read.
-fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []const u8, found: *std.ArrayList(Skill), taken: *std.StringHashMap(void)) error{OutOfMemory}!void {
+fn appendRootSkills(io: Io, arena: std.mem.Allocator, scratch: std.mem.Allocator, dir: Io.Dir, root_path: []const u8, found: *std.ArrayList(Skill), taken: *std.StringHashMap(void)) error{OutOfMemory}!void {
     defer dir.close(io);
-    // The head of each `SKILL.md` is read into this scratch arena and handed
-    // back per entry, because the run arena above never gives an allocation
-    // back: every head read for a skill that turned out invalid, duplicated
-    // or past `max_skills` would otherwise stay in it for the life of the
-    // process, up to `skill_head_bytes` a directory the root happened to
-    // hold. What a kept skill retains is copied out below (the name already
-    // was; the description now is, cut to what the listing can show). The
-    // same rule covers the entry's relative path, its joined full path and
-    // its name: built here and copied out only once the entry is kept, so
-    // a root holding directories that are not skills at all -- most of a
-    // mispointed root -- retains one join and one name a directory in the
-    // run arena, which no pass ever handed back.
-    var scratch_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
     // Directory names are gathered and sorted before any skill is read.
     // `Dir.iterate` order is the filesystem's, which is creation order on
     // one machine and hash order on another, so reading in that order made
@@ -404,17 +392,11 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
     // tree is: the listing is sorted at the end either way, but the sort
     // cannot un-read a skill the cap or a duplicate already dropped.
     // Entry names are copied out of the iterator (which reuses its path
-    // buffer) before the sort, into their own arena: the head scratch
-    // below resets per entry and would free them, and the run arena above
-    // never frees at all, so a root with more directories than skills
-    // kept would hold every name for the run. The listing arena lives
-    // exactly for this root's pass and is handed back at its end.
+    // buffer) before the sort, into the caller's single reusable scratch
+    // arena; `SKILL.md` heads are read into a single stack buffer below so
+    // no second arena is needed per root.
     const listed_entry = struct { name: []const u8, kind: Io.File.Kind };
-    var listing_state = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer listing_state.deinit();
-    const listing = listing_state.allocator();
     var entries: std.ArrayList(listed_entry) = .empty;
-    defer entries.deinit(listing);
     var listed = dir.iterate();
     while (true) {
         const entry = listed.next(io) catch |err| {
@@ -429,7 +411,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
         // whole pass. Only directories and links are listed; their relative
         // order is the sorted order either way.
         if (entry.kind != .directory and entry.kind != .sym_link) continue;
-        entries.append(listing, .{ .name = listing.dupe(u8, entry.name) catch |err| {
+        entries.append(scratch, .{ .name = scratch.dupe(u8, entry.name) catch |err| {
             net.note(io, arena, "microagent: skills directory {s} could not be listed ({s}); the skills after this point are not found\n", .{ chat.safeTextAll(arena, root_path), @errorName(err) });
             break;
         }, .kind = entry.kind }) catch |err| {
@@ -438,19 +420,14 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
         };
     }
     chat.sortByKey(listed_entry, "name", entries.items);
+    var head_buf: [skill_head_bytes]u8 = undefined;
+    var rel_buf: [512]u8 = undefined;
     for (entries.items) |listed_entry_item| {
         const entry = listed_entry_item;
         if (found.items.len >= max_skills) {
             net.note(io, arena, "microagent: skills directory {s} holds more than the {d} skills this run retains; the rest are not read\n", .{ chat.safeTextAll(arena, root_path), max_skills });
             break;
         }
-        // Retain the one page-sized chunk a head read needs instead of
-        // freeing every page per entry: freed pages go back to the OS and
-        // the next head re-mmaps them, so a root holding many directories
-        // paid a syscall pair per entry for a buffer that is reused at once.
-        // The retained capacity is bounded by the scratch arena's own high
-        // water mark (one head, one joined path), freed at the root's end.
-        _ = scratch_state.reset(.retain_capacity);
         // `Dir.iterate` reports a symlinked directory as a link, so an
         // operator who linked a skill into the root had it dropped in
         // silence: a skill installed and never offered. The link is
@@ -464,20 +441,25 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             };
             if (linked.kind != .directory) continue;
         }
-        const rel = std.fs.path.join(scratch, &.{ entry.name, "SKILL.md" }) catch |err| {
+        const rel = if (entry.name.len + 1 + "SKILL.md".len <= rel_buf.len) blk: {
+            @memcpy(rel_buf[0..entry.name.len], entry.name);
+            rel_buf[entry.name.len] = std.fs.path.sep;
+            @memcpy(rel_buf[entry.name.len + 1 ..][0.."SKILL.md".len], "SKILL.md");
+            break :blk rel_buf[0 .. entry.name.len + 1 + "SKILL.md".len];
+        } else std.fs.path.join(scratch, &.{ entry.name, "SKILL.md" }) catch |err| {
             net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, entry.name), @errorName(err) });
             continue;
         };
-        // No statFile here: `readHead` stats the opened handle (`fstat`)
+        // No statFile here: `readHeadInto` stats the opened handle (`fstat`)
         // and refuses a non-file or an over-cap file from that same
         // handle, so a path stat before the open judged a different name
         // than the read that followed (the `load` TOCTOU shape) and cost
         // one `fstatat` per directory on the common path -- every
         // directory in a mispointed root, skill or not. The caps move
-        // into `readHead`'s call, whose errors already name both cases:
+        // into `readHeadInto`'s call, whose errors already name both cases:
         // a non-file reads "is not a regular file" and an over-cap file
         // is refused before any byte is read.
-        const text = readHead(io, scratch, dir, rel, entry.name) orelse continue;
+        const text = readHeadInto(io, scratch, dir, rel, entry.name, &head_buf) orelse continue;
         // One split for both readers: `skillName` and `skillDescription`
         // each cut the same frontmatter, so the head was walked twice and
         // the closing-delimiter search repeated for every skill.
@@ -518,11 +500,7 @@ fn appendRootSkills(io: Io, arena: std.mem.Allocator, dir: Io.Dir, root_path: []
             net.note(io, arena, "microagent: skill {s}: its name could not be read ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
         };
-        const path_scratch = std.fs.path.join(scratch, &.{ root_path, entry.name, "SKILL.md" }) catch |err| {
-            net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
-            continue;
-        };
-        const path = arena.dupe(u8, path_scratch) catch |err| {
+        const path = std.fs.path.join(arena, &.{ root_path, entry.name, "SKILL.md" }) catch |err| {
             net.note(io, arena, "microagent: skill {s}: the path to its SKILL.md could not be built ({s}); it is skipped\n", .{ chat.safeTextAll(arena, name), @errorName(err) });
             continue;
         };
@@ -596,6 +574,22 @@ fn readHead(
     rel: []const u8,
     dir_name: []const u8,
 ) ?[]const u8 {
+    var buf: [skill_head_bytes]u8 = undefined;
+    const slice = readHeadInto(io, arena, dir, rel, dir_name, &buf) orelse return null;
+    return arena.dupe(u8, slice) catch |err| {
+        net.note(io, arena, "microagent: skill {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, dir_name), @errorName(err) });
+        return null;
+    };
+}
+
+fn readHeadInto(
+    io: Io,
+    arena: std.mem.Allocator,
+    dir: std.Io.Dir,
+    rel: []const u8,
+    dir_name: []const u8,
+    buf: *[skill_head_bytes]u8,
+) ?[]const u8 {
     var file = openNoBlock(io, dir, rel) catch |err| {
         if (err != error.FileNotFound)
             net.note(io, arena, "microagent: skill {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, dir_name), @errorName(err) });
@@ -618,10 +612,8 @@ fn readHead(
         net.note(io, arena, "microagent: skill {s} is skipped: it is larger than the {d} bytes a skill may hold\n", .{ chat.safeTextAll(arena, dir_name), max_skill_bytes });
         return null;
     }
-    const head = arena.alloc(u8, @intCast(@min(opened.size, skill_head_bytes))) catch |err| {
-        net.note(io, arena, "microagent: skill {s}: {s}; it is skipped\n", .{ chat.safeTextAll(arena, dir_name), @errorName(err) });
-        return null;
-    };
+    const want: usize = @intCast(@min(opened.size, skill_head_bytes));
+    const head = buf[0..want];
     var got: usize = 0;
     while (got < head.len) {
         const n = file.readStreaming(io, &.{head[got..]}) catch |err| {

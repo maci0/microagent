@@ -94,6 +94,7 @@ pub fn fromEnv(arena: std.mem.Allocator, env: *const std.process.Environ.Map, pr
         if (std.ascii.eqlIgnoreCase(v, "true")) return null;
         if (!std.ascii.eqlIgnoreCase(v, "false")) return fail(arena, problem, disabled_var ++ " is true or false", .{});
     }
+    const base = value(env, endpoint_var) orelse return null;
     for (env.keys()) |name| {
         const exporter = std.mem.startsWith(u8, name, "OTEL_EXPORTER_OTLP_") and !std.mem.startsWith(u8, name, "OTEL_EXPORTER_OTLP_LOGS_");
         if (!exporter or value(env, name) == null) continue;
@@ -105,7 +106,6 @@ pub fn fromEnv(arena: std.mem.Allocator, env: *const std.process.Environ.Map, pr
         if (!std.mem.eql(u8, p, "http/json"))
             return fail(arena, problem, protocol_var ++ " is {s}; only http/json is supported", .{chat.safeText(arena, p, net.quoted_value_bytes)});
     }
-    const base = value(env, endpoint_var) orelse return null;
     const traces = try exporterOn(arena, env, traces_exporter_var, problem);
     const metrics = try exporterOn(arena, env, metrics_exporter_var, problem);
     if (!traces and !metrics) return null;
@@ -336,6 +336,8 @@ pub const Telemetry = struct {
     /// Spans and observations lost to a full buffer since the last export.
     dropped: usize = 0,
     ticker: Io.Group = .init,
+    /// Signaled by `finish` to wake the ticker immediately instead of polling.
+    stop_event: Io.Event = .unset,
     /// Set under `mutex` by the first `endRoot` caller (the periodic tick on
     /// a signal, or `finish` at exit), so a second caller records no root.
     root_recorded: bool = false,
@@ -383,6 +385,7 @@ pub const Telemetry = struct {
         // the cancellation again, so retry until the task has joined or
         // finished on its own, as the MCP handshake join in mcp.zig does.
         // Only `ticker`'s task is ever cancelled.
+        t.stop_event.set(t.io);
         t.ticker.cancel(t.io);
         var joined = false;
         while (!joined) {
@@ -724,20 +727,20 @@ pub const Telemetry = struct {
         try w.writeAll("]}]}]}");
     }
 
-    /// Exports every `interval_ms`. On a SIGINT or SIGTERM the handler leaves
-    /// the exit here, so the spans held and the root span go out first.
+    /// Exports every `interval_ms`. Wakes immediately when `finish` sets
+    /// `stop_event` instead of polling at 10 Hz.
     fn tick(t: *Telemetry) Io.Cancelable!void {
-        var waited: u64 = 0;
         while (true) {
-            try net.durationMs(interrupt_poll_ms).sleep(t.io);
+            t.stop_event.waitTimeout(t.io, net.durationMs(t.cfg.interval_ms)) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return error.Canceled,
+            };
             if (net.interrupt_signal.load(.seq_cst) != 0) {
                 t.endRoot();
                 try t.flush();
                 std.process.exit(130);
             }
-            waited +|= interrupt_poll_ms;
-            if (waited < t.cfg.interval_ms) continue;
-            waited = 0;
+            if (t.stop_event.isSet()) return;
             try t.flush();
         }
     }

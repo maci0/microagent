@@ -1065,16 +1065,11 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     if (std.mem.eql(u8, key, "model")) return topString(arena, config, key, value_text, &config.model);
     if (std.mem.eql(u8, key, "models")) {
         var quoted_empty = false;
-        const raw_ids = stringArrayMarked(arena, value_text, &quoted_empty) orelse
+        const ids = stringArrayMarked(arena, value_text, &quoted_empty) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
         if (quoted_empty) return config.note(.{ .key = key, .kind = .bad_value });
-        // Each entry trimmed the way `model` is: `models = ["  a  "]` named
-        // a padded id no provider answers to, and `[" "]` a run whose first
-        // entry was one space.
-        const ids = arena.dupe([]const u8, raw_ids) catch return config.note(.{ .key = key, .kind = .bad_value });
-        // Trim and the empty test in one pass: the trimmed spelling is the
-        // stored one, and an empty-after-trim id refuses the value either
-        // way, so no caller sees a partially trimmed list on refusal.
+        // Each entry trimmed in-place the way `model` is: `ids` is freshly
+        // allocated by `stringArrayMarked`, so no extra copy is needed.
         for (ids) |*id| {
             id.* = std.mem.trim(u8, id.*, " \t\r\n");
             if (id.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
@@ -1153,10 +1148,9 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     }
     if (std.mem.eql(u8, key, "provider_order")) {
         var quoted_empty = false;
-        const raw_names = stringArrayMarked(arena, value_text, &quoted_empty) orelse
+        const names = stringArrayMarked(arena, value_text, &quoted_empty) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
         if (quoted_empty) return config.note(.{ .key = key, .kind = .bad_value });
-        const names = arena.dupe([]const u8, raw_names) catch return config.note(.{ .key = key, .kind = .bad_value });
         for (names) |*name| {
             name.* = std.mem.trim(u8, name.*, " \t\r\n");
             if (name.len == 0) return config.note(.{ .key = key, .kind = .bad_value });
@@ -1326,16 +1320,18 @@ fn addToList(
     list: []const []const u8,
 ) []const []const u8 {
     if (existing.len == 0) return list;
-    var merged: std.ArrayList([]const u8) = .empty;
-    merged.appendSlice(arena, existing) catch {
+    if (list.len == 0) return existing;
+    const total = std.math.add(usize, existing.len, list.len) catch {
         config.note(.{ .key = key, .kind = .list_truncated });
         return existing;
     };
-    merged.appendSlice(arena, list) catch {
+    const merged = arena.alloc([]const u8, total) catch {
         config.note(.{ .key = key, .kind = .list_truncated });
         return existing;
     };
-    return merged.items;
+    @memcpy(merged[0..existing.len], existing);
+    @memcpy(merged[existing.len..], list);
+    return merged;
 }
 
 /// A TOML decimal integer in the file's grammar, read as `u32`: an optional
@@ -1799,10 +1795,11 @@ fn stringArray(arena: std.mem.Allocator, raw: []const u8) ?[]const []const u8 {
 /// leaves. The flag is read off the same parts and the same `unquote` call,
 /// so a caller that needs it does not pay a second strip, split and unquote
 /// of the whole value for one boolean.
-fn stringArrayMarked(arena: std.mem.Allocator, raw: []const u8, quoted_empty: ?*bool) ?[]const []const u8 {
+fn stringArrayMarked(arena: std.mem.Allocator, raw: []const u8, quoted_empty: ?*bool) ?[][]const u8 {
     if (quoted_empty) |flag| flag.* = false;
     const parts = splitBracketed(arena, raw, '[', ']') orelse return null;
     var out: std.ArrayList([]const u8) = .empty;
+    out.ensureTotalCapacity(arena, parts.len) catch return null;
     for (parts) |part| {
         const item = unquote(arena, part) orelse return null;
         if (item.len == 0) {
@@ -1811,7 +1808,7 @@ fn stringArrayMarked(arena: std.mem.Allocator, raw: []const u8, quoted_empty: ?*
             }
             continue;
         }
-        out.append(arena, item) catch return null;
+        out.appendAssumeCapacity(item);
     }
     return out.items;
 }
@@ -2049,8 +2046,7 @@ fn splitBracketed(arena: std.mem.Allocator, raw: []const u8, open: u8, close: u8
         part_buf.appendSlice(arena, raw[run_start..]) catch return null;
         const text = std.mem.trimEnd(u8, part_buf.items, " \t");
         if (text.len == 0 or text[text.len - 1] != close) return null;
-        const kept = arena.dupe(u8, std.mem.trim(u8, text[0 .. text.len - 1], " \t\r\n")) catch return null;
-        out.append(arena, kept) catch return null;
+        out.append(arena, std.mem.trim(u8, text[0 .. text.len - 1], " \t\r\n")) catch return null;
     } else {
         const text = std.mem.trimEnd(u8, raw[part_start..], " \t");
         if (text.len == 0 or text[text.len - 1] != close) return null;
