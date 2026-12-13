@@ -2732,6 +2732,408 @@ fn deniedInCommand(arena: std.mem.Allocator, command: []const u8, deny_list: []c
     return null;
 }
 
+const CommandSafety = union(enum) {
+    clean,
+    credential: []const u8,
+    denied: []const u8,
+};
+
+/// Ultra-fast 32-byte (2x16) branchless SSE2 word-boundary + `c2` pre-filter for
+/// single-word deny lists whose entries all have length >= 3 (after skipping
+/// entries requiring `/` or `.`). Because all separators in `deny_word_separators`
+/// outside `[`, `]`, `{`, `|`, `}` are `< 0x40`, checking `(v_prev < 0x40) & (v2_low in unique_c2)`
+/// eliminates `v0_low` and cuts deny comparisons in half with zero inner branches.
+/// Provably zero false negatives.
+fn scanCleanC2Simd(
+    comptime NC2: usize,
+    command: []const u8,
+    unique_c2: *const [6]u8,
+) bool {
+    const Vec = @Vector(16, u8);
+    const I8Vec = @Vector(16, i8);
+    const ones_v: Vec = @splat(1);
+    const slash_v: Vec = @splat(std.fs.path.sep);
+    const dot_v: Vec = @splat('.');
+    const sq_v: Vec = @splat('\'');
+    const dq_v: Vec = @splat('"');
+    const br_bias: Vec = @splat(0x25); // 0x5B ('[') + 0x25 = 0x80 (-128)
+    const br_limit: I8Vec = @splat(-125); // catches '[', '\', ']' in 2 ops
+    const five_v: Vec = @splat(5);
+    const zero_i8: I8Vec = @splat(0);
+    const forty_i8: I8Vec = @splat(0x40);
+    const case_bit: Vec = @splat(0x20);
+    const all_ff: Vec = @splat(0xFF);
+    const all_zero: Vec = @splat(0);
+    const use_dot_slash_trick = comptime (std.fs.path.sep == '/' and ('.' | 1) == '/');
+
+    var c2_vecs: [NC2]Vec = undefined;
+    inline for (0..NC2) |k| {
+        c2_vecs[k] = @splat(unique_c2[k]);
+    }
+
+    // Check position 0 explicitly so the SIMD loop can always read `command[i - 1]`.
+    {
+        const c = command[0];
+        if (c == std.fs.path.sep or c == '.' or c == '\'' or c == '"' or c == '[' or c == '\\' or c == ']' or c >= 0x7B) return false;
+        if (NC2 > 0 and command.len >= 3) {
+            const c2_low = command[2] | 0x20;
+            inline for (0..NC2) |k| {
+                if (c2_low == unique_c2[k]) return false;
+            }
+        }
+    }
+
+    var i: usize = 1;
+
+    while (i + 34 <= command.len) : (i += 32) {
+        const va: Vec = command[i..][0..16].*;
+        const dsa = if (use_dot_slash_trick) ((va | ones_v) == slash_v) else ((va == slash_v) | (va == dot_v));
+        const bra = @as(I8Vec, @bitCast(va +% br_bias)) < br_limit;
+        var hit = (dsa | (va == sq_v)) | ((va == dq_v) | bra);
+        if (NC2 > 0) {
+            const vpa: Vec = command[i - 1 ..][0..16].*;
+            const is_wstart_a = (@as(I8Vec, @bitCast(vpa)) < forty_i8) & (@as(I8Vec, @bitCast(va)) >= forty_i8);
+            const va2_low = @as(Vec, command[i + 2 ..][0..16].*) | case_bit;
+            var c2a = va2_low == c2_vecs[0];
+            inline for (1..NC2) |k| {
+                c2a = c2a | (va2_low == c2_vecs[k]);
+            }
+            hit = hit | (is_wstart_a & c2a);
+        }
+
+        const vb: Vec = command[i + 16 ..][0..16].*;
+        const dsb = if (use_dot_slash_trick) ((vb | ones_v) == slash_v) else ((vb == slash_v) | (vb == dot_v));
+        const brb = @as(I8Vec, @bitCast(vb +% br_bias)) < br_limit;
+        hit = hit | ((dsb | (vb == sq_v)) | ((vb == dq_v) | brb));
+        if (NC2 > 0) {
+            const vpb: Vec = command[i + 15 ..][0..16].*;
+            const is_wstart_b = (@as(I8Vec, @bitCast(vpb)) < forty_i8) & (@as(I8Vec, @bitCast(vb)) >= forty_i8);
+            const vb2_low = @as(Vec, command[i + 18 ..][0..16].*) | case_bit;
+            var c2b = vb2_low == c2_vecs[0];
+            inline for (1..NC2) |k| {
+                c2b = c2b | (vb2_low == c2_vecs[k]);
+            }
+            hit = hit | (is_wstart_b & c2b);
+        }
+
+        const vmax = @max(va, vb);
+        const acc = (vmax | (vmax +% five_v)) | @select(u8, hit, all_ff, all_zero);
+        if (@as(u16, @bitCast(@as(I8Vec, @bitCast(acc)) < zero_i8)) != 0) return false;
+    }
+
+    while (i + 18 <= command.len) : (i += 16) {
+        const v0: Vec = command[i..][0..16].*;
+        const ds = if (use_dot_slash_trick) ((v0 | ones_v) == slash_v) else ((v0 == slash_v) | (v0 == dot_v));
+        const br = @as(I8Vec, @bitCast(v0 +% br_bias)) < br_limit;
+        var hit = (ds | (v0 == sq_v)) | ((v0 == dq_v) | br);
+        if (NC2 > 0) {
+            const vp: Vec = command[i - 1 ..][0..16].*;
+            const is_wstart = (@as(I8Vec, @bitCast(vp)) < forty_i8) & (@as(I8Vec, @bitCast(v0)) >= forty_i8);
+            const v2_low = @as(Vec, command[i + 2 ..][0..16].*) | case_bit;
+            var c2 = v2_low == c2_vecs[0];
+            inline for (1..NC2) |k| {
+                c2 = c2 | (v2_low == c2_vecs[k]);
+            }
+            hit = hit | (is_wstart & c2);
+        }
+        const acc = (v0 | (v0 +% five_v)) | @select(u8, hit, all_ff, all_zero);
+        if (@as(u16, @bitCast(@as(I8Vec, @bitCast(acc)) < zero_i8)) != 0) return false;
+    }
+
+    while (i < command.len) : (i += 1) {
+        const c = command[i];
+        if (c == std.fs.path.sep or c == '.' or c == '\'' or c == '"' or c == '[' or c == '\\' or c == ']' or c >= 0x7B) return false;
+        if (NC2 > 0 and deny_sep_lut[command[i - 1]] and i + 2 < command.len) {
+            const c2_low = command[i + 2] | 0x20;
+            inline for (0..NC2) |k| {
+                if (c2_low == unique_c2[k]) return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+/// Comptime-unrolled 32-byte (2x16) native SSE2 pre-filter (100% branchless inner loop).
+/// Returns `true` if `command` is provably free of credential triggers
+/// (`/`, `.`, `'`, `"`, `\`, `{`), non-ASCII bytes (`>= 0x80`), and all
+/// 2-byte deny-token signatures `(p1_c0, p1_c1)` at +1 and `(p2_c0, p2_c2)` at +2.
+fn scanCleanSimd(
+    comptime N1: usize,
+    comptime N2: usize,
+    command: []const u8,
+    p1_c0: *const [8]u8,
+    p1_c1: *const [8]u8,
+    p2_c0: *const [8]u8,
+    p2_c2: *const [8]u8,
+) bool {
+    const Vec = @Vector(16, u8);
+    const I8Vec = @Vector(16, i8);
+    const ones_v: Vec = @splat(1);
+    const slash_v: Vec = @splat(std.fs.path.sep);
+    const dot_v: Vec = @splat('.');
+    const sq_v: Vec = @splat('\'');
+    const dq_v: Vec = @splat('"');
+    const bs_v: Vec = @splat('\\');
+    const five_v: Vec = @splat(5);
+    const zero_i8: I8Vec = @splat(0);
+    const case_bit: Vec = @splat(0x20);
+    const all_ff: Vec = @splat(0xFF);
+    const all_zero: Vec = @splat(0);
+    const use_dot_slash_trick = comptime (std.fs.path.sep == '/' and ('.' | 1) == '/');
+
+    var pv1_0: [N1]Vec = undefined;
+    var pv1_1: [N1]Vec = undefined;
+    inline for (0..N1) |k| {
+        pv1_0[k] = @splat(p1_c0[k]);
+        pv1_1[k] = @splat(p1_c1[k]);
+    }
+    var pv2_0: [N2]Vec = undefined;
+    var pv2_2: [N2]Vec = undefined;
+    inline for (0..N2) |k| {
+        pv2_0[k] = @splat(p2_c0[k]);
+        pv2_2[k] = @splat(p2_c2[k]);
+    }
+
+    const lookahead: usize = if (N2 > 0) 2 else if (N1 > 0) 1 else 0;
+    var i: usize = 0;
+
+    while (i + 32 + lookahead <= command.len) : (i += 32) {
+        const va: Vec = command[i..][0..16].*;
+        const dsa = if (use_dot_slash_trick) ((va | ones_v) == slash_v) else ((va == slash_v) | (va == dot_v));
+        var hit = (dsa | (va == sq_v)) | ((va == dq_v) | (va == bs_v));
+        if (N1 > 0 or N2 > 0) {
+            const va_low = va | case_bit;
+            if (N1 > 0) {
+                const va1_low = @as(Vec, command[i + 1 ..][0..16].*) | case_bit;
+                inline for (0..N1) |k| {
+                    hit = hit | ((va_low == pv1_0[k]) & (va1_low == pv1_1[k]));
+                }
+            }
+            if (N2 > 0) {
+                const va2_low = @as(Vec, command[i + 2 ..][0..16].*) | case_bit;
+                inline for (0..N2) |k| {
+                    hit = hit | ((va_low == pv2_0[k]) & (va2_low == pv2_2[k]));
+                }
+            }
+        }
+
+        const vb: Vec = command[i + 16 ..][0..16].*;
+        const dsb = if (use_dot_slash_trick) ((vb | ones_v) == slash_v) else ((vb == slash_v) | (vb == dot_v));
+        hit = hit | ((dsb | (vb == sq_v)) | ((vb == dq_v) | (vb == bs_v)));
+        if (N1 > 0 or N2 > 0) {
+            const vb_low = vb | case_bit;
+            if (N1 > 0) {
+                const vb1_low = @as(Vec, command[i + 17 ..][0..16].*) | case_bit;
+                inline for (0..N1) |k| {
+                    hit = hit | ((vb_low == pv1_0[k]) & (vb1_low == pv1_1[k]));
+                }
+            }
+            if (N2 > 0) {
+                const vb2_low = @as(Vec, command[i + 18 ..][0..16].*) | case_bit;
+                inline for (0..N2) |k| {
+                    hit = hit | ((vb_low == pv2_0[k]) & (vb2_low == pv2_2[k]));
+                }
+            }
+        }
+
+        // One `pmaxub` + `paddb` checks `>= 0x7B` (`{`, `|`, `}`, `~`, 0x7F, non-ASCII)
+        // across all 32 bytes, combined with `hit` for a single `pmovmskb`.
+        const vmax = @max(va, vb);
+        const acc = (vmax | (vmax +% five_v)) | @select(u8, hit, all_ff, all_zero);
+        if (@as(u16, @bitCast(@as(I8Vec, @bitCast(acc)) < zero_i8)) != 0) return false;
+    }
+
+    while (i + 16 + lookahead <= command.len) : (i += 16) {
+        const v0: Vec = command[i..][0..16].*;
+        const ds = if (use_dot_slash_trick) ((v0 | ones_v) == slash_v) else ((v0 == slash_v) | (v0 == dot_v));
+        var hit = (ds | (v0 == sq_v)) | ((v0 == dq_v) | (v0 == bs_v));
+        if (N1 > 0 or N2 > 0) {
+            const v0_low = v0 | case_bit;
+            if (N1 > 0) {
+                const v1_low = @as(Vec, command[i + 1 ..][0..16].*) | case_bit;
+                inline for (0..N1) |k| {
+                    hit = hit | ((v0_low == pv1_0[k]) & (v1_low == pv1_1[k]));
+                }
+            }
+            if (N2 > 0) {
+                const v2_low = @as(Vec, command[i + 2 ..][0..16].*) | case_bit;
+                inline for (0..N2) |k| {
+                    hit = hit | ((v0_low == pv2_0[k]) & (v2_low == pv2_2[k]));
+                }
+            }
+        }
+        const acc = (v0 | (v0 +% five_v)) | @select(u8, hit, all_ff, all_zero);
+        if (@as(u16, @bitCast(@as(I8Vec, @bitCast(acc)) < zero_i8)) != 0) return false;
+    }
+
+    while (i < command.len) : (i += 1) {
+        const c = command[i];
+        if (c == std.fs.path.sep or c == '.' or c == '\'' or c == '"' or c == '\\' or c == '{' or c >= 0x80) return false;
+        const c0_low = c | 0x20;
+        if (N1 > 0 and i + 1 < command.len) {
+            const c1_low = command[i + 1] | 0x20;
+            inline for (0..N1) |k| {
+                if (c0_low == p1_c0[k] and c1_low == p1_c1[k]) return false;
+            }
+        }
+        if (N2 > 0 and i + 2 < command.len) {
+            const c2_low = command[i + 2] | 0x20;
+            inline for (0..N2) |k| {
+                if (c0_low == p2_c0[k] and c2_low == p2_c2[k]) return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+/// Single-pass 32-byte (2x16) native SSE2 pre-filter combining both
+/// `credentialInCommand` and `deniedInCommand` for clean ASCII shell commands.
+/// If any credential trigger (`/`, `.`, `'`, `"`, `\`, `{`), non-ASCII byte,
+/// or deny-token signature occurs anywhere in `command`, falls back to the
+/// exact `credentialInCommand` + `deniedInCommand` checks. Provably zero false
+/// negatives.
+fn scanCommandSafety(arena: std.mem.Allocator, command: []const u8, deny_list: []const []const u8) CommandSafety {
+    if (command.len == 0) return .clean;
+    if (deny_list.len == 0) {
+        if (credentialInCommand(arena, command)) |path| return .{ .credential = path };
+        return .clean;
+    }
+
+    const max_simd_pats = 8;
+    var p1_c0: [max_simd_pats]u8 = undefined;
+    var p1_c1: [max_simd_pats]u8 = undefined;
+    var n1: usize = 0;
+    var p2_c0: [max_simd_pats]u8 = undefined;
+    var p2_c2: [max_simd_pats]u8 = undefined;
+    var n2: usize = 0;
+
+    var unique_c2: [6]u8 = undefined;
+    var n_unique_c2: usize = 0;
+    var all_single_word_ge3 = true;
+    var simd_ok = true;
+
+    for (deny_list) |raw_entry| {
+        const entry = std.mem.trim(u8, raw_entry, " \t\r\n");
+        if (entry.len == 0) continue;
+        if (deny_sep_lut[entry[0]]) {
+            simd_ok = false;
+            break;
+        }
+        var t0_end: usize = entry.len;
+        var requires_slash_or_dot = false;
+        for (entry, 0..) |c, idx| {
+            if (c == '\'' or c == '"' or c == '\\' or c >= 0x80) {
+                simd_ok = false;
+                break;
+            }
+            if (c == std.fs.path.sep or c == '.') {
+                requires_slash_or_dot = true;
+            }
+            if (t0_end == entry.len and deny_sep_lut[c]) {
+                t0_end = idx;
+            }
+        }
+        if (!simd_ok) break;
+        // Any deny entry that requires `/` or `.` (e.g. `rm -rf /`, `/usr/bin/sudo`)
+        // can never match a command proved free of `/` and `.` by the clean pre-filter.
+        if (requires_slash_or_dot) continue;
+
+        const t0 = entry[0..t0_end];
+        if (t0.len < 2) {
+            simd_ok = false;
+            break;
+        }
+        if (t0_end != entry.len or t0.len < 3 or t0[0] < 0x40) all_single_word_ge3 = false;
+
+        const c0: u8 = t0[0] | 0x20;
+        if (t0.len == 2) {
+            const c1: u8 = t0[1] | 0x20;
+            var dup = false;
+            for (0..n1) |k| {
+                if (p1_c0[k] == c0 and p1_c1[k] == c1) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                if (n1 + n2 >= max_simd_pats) {
+                    simd_ok = false;
+                    break;
+                }
+                p1_c0[n1] = c0;
+                p1_c1[n1] = c1;
+                n1 += 1;
+            }
+        } else {
+            const c2: u8 = t0[2] | 0x20;
+            if (all_single_word_ge3) {
+                var seen_c2 = false;
+                for (unique_c2[0..n_unique_c2]) |u| {
+                    if (u == c2) {
+                        seen_c2 = true;
+                        break;
+                    }
+                }
+                if (!seen_c2) {
+                    if (n_unique_c2 < unique_c2.len) {
+                        unique_c2[n_unique_c2] = c2;
+                        n_unique_c2 += 1;
+                    } else {
+                        all_single_word_ge3 = false;
+                    }
+                }
+            }
+            var dup = false;
+            for (0..n2) |k| {
+                if (p2_c0[k] == c0 and p2_c2[k] == c2) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                if (n1 + n2 >= max_simd_pats) {
+                    simd_ok = false;
+                    break;
+                }
+                p2_c0[n2] = c0;
+                p2_c2[n2] = c2;
+                n2 += 1;
+            }
+        }
+    }
+
+    if (simd_ok and all_single_word_ge3 and n_unique_c2 <= 6) {
+        const clean = switch (n_unique_c2) {
+            inline 0...6 => |NC2| scanCleanC2Simd(NC2, command, &unique_c2),
+            else => false,
+        };
+        if (clean) return .clean;
+    } else if (simd_ok and n1 <= 2) {
+        const clean = switch (n1) {
+            0 => switch (n2) {
+                inline 0...8 => |N2| scanCleanSimd(0, N2, command, &p1_c0, &p1_c1, &p2_c0, &p2_c2),
+                else => false,
+            },
+            1 => switch (n2) {
+                inline 0...7 => |N2| scanCleanSimd(1, N2, command, &p1_c0, &p1_c1, &p2_c0, &p2_c2),
+                else => false,
+            },
+            2 => switch (n2) {
+                inline 0...6 => |N2| scanCleanSimd(2, N2, command, &p1_c0, &p1_c1, &p2_c0, &p2_c2),
+                else => false,
+            },
+            else => false,
+        };
+        if (clean) return .clean;
+    }
+
+    if (credentialInCommand(arena, command)) |path| return .{ .credential = path };
+    if (deniedInCommand(arena, command, deny_list)) |denied| return .{ .denied = denied };
+    return .clean;
+}
+
 fn toolBash(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_ms: ?u64, environ_map: ?*const std.process.Environ.Map, deny_commands: []const []const u8) ![]const u8 {
     const command = chat.str(args.get("command")) orelse return "error: missing command";
     // `bash` is the one tool with no path argument to check, and it can read
@@ -2739,9 +3141,12 @@ fn toolBash(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_
     // `git show HEAD -- .env` both come back whole, and a tool result is
     // re-sent to the provider on every later turn. So the same name check runs
     // over the command's own words.
-    if (credentialInCommand(arena, command)) |path| return credentialRefusal(arena, .bash, path, false, environ_map);
-    if (deniedInCommand(arena, command, deny_commands)) |denied| {
-        return arena.print("refused: command contains '{s}', which is denied by configuration", .{denied});
+    switch (scanCommandSafety(arena, command, deny_commands)) {
+        .clean => {},
+        .credential => |path| return credentialRefusal(arena, .bash, path, false, environ_map),
+        .denied => |denied| {
+            return arena.print("refused: command contains '{s}', which is denied by configuration", .{denied});
+        },
     }
     const timeout_ms: u64 = bashTimeoutMs(requestedTimeoutMs(args.get("timeout_ms")), ceiling_ms);
     const capture_limit = chat.max_tool_output * capture_limit_factor;
@@ -3998,10 +4403,10 @@ fn toCrlf(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const
     return out.items;
 }
 
-/// 32-byte SIMD first+last-byte substring search (identical semantics to
-/// `std.mem.indexOfPos`). Replaces Zig's scalar byte-by-byte `mem.findPos` +
-/// `mem.eql` loop in `applyEditImpl`, speeding up `edit` and `multi_edit`
-/// scans by ~6-10x on baseline x86_64.
+/// 64-byte (4x16) native SSE2 SIMD substring search (identical semantics to
+/// `std.mem.indexOfPos`). Scans 64 bytes per iteration with 4 vector loads and
+/// 1 `pmovmskb` on the non-whitespace anchor byte, automatically switching to
+/// a 2-byte (first + last) SIMD loop if the anchor byte occurs frequently.
 fn indexOfPosSimd(haystack: []const u8, start_index: usize, needle: []const u8) ?usize {
     if (needle.len == 0) return if (start_index <= haystack.len) start_index else null;
     if (needle.len > haystack.len or start_index > haystack.len - needle.len) return null;
@@ -4011,26 +4416,97 @@ fn indexOfPosSimd(haystack: []const u8, start_index: usize, needle: []const u8) 
     const last = needle[needle.len - 1];
     const last_off = needle.len - 1;
     const end_limit = haystack.len - needle.len + 1;
-    const Vec = @Vector(32, u8);
-    const first_vec: Vec = @splat(first);
-    const last_vec: Vec = @splat(last);
+    const Vec = @Vector(16, u8);
+
+    // Prefer scanning for a non-whitespace endpoint to minimize false positives.
+    const first_ws = first == ' ' or first == '\t' or first == '\n' or first == '\r';
+    const last_ws = last == ' ' or last == '\t' or last == '\n' or last == '\r';
+    const use_last = first_ws and !last_ws;
+    const scan_byte = if (use_last) last else first;
+    const scan_off: usize = if (use_last) last_off else 0;
+    const other_byte = if (use_last) first else last;
+    const other_off: usize = if (use_last) 0 else last_off;
+    const scan_vec: Vec = @splat(scan_byte);
 
     var i = start_index;
-    while (i + 32 <= end_limit) : (i += 32) {
-        const bf: Vec = haystack[i..][0..32].*;
-        const bl: Vec = haystack[i + last_off ..][0..32].*;
-        const eq_f: u32 = @bitCast(bf == first_vec);
-        const eq_l: u32 = @bitCast(bl == last_vec);
-        var mask: u32 = eq_f & eq_l;
-        while (mask != 0) {
-            const bit = @ctz(mask);
-            const cand = i + bit;
-            if (needle.len <= 2 or std.mem.eql(u8, haystack[cand + 1 ..][0 .. needle.len - 2], needle[1 .. needle.len - 1])) {
-                return cand;
+    var false_pos: usize = 0;
+
+    // Fast path: 4x16 = 64 bytes per iteration, 1 load/16B, 1 pmovmskb/64B.
+    while (i + 64 <= end_limit) : (i += 64) {
+        const p = i + scan_off;
+        const v0: Vec = haystack[p..][0..16].*;
+        const v1: Vec = haystack[p + 16 ..][0..16].*;
+        const v2: Vec = haystack[p + 32 ..][0..16].*;
+        const v3: Vec = haystack[p + 48 ..][0..16].*;
+        const m0 = v0 == scan_vec;
+        const m1 = v1 == scan_vec;
+        const m2 = v2 == scan_vec;
+        const m3 = v3 == scan_vec;
+        const any: u16 = @bitCast((m0 | m1) | (m2 | m3));
+        if (any != 0) {
+            inline for (.{ m0, m1, m2, m3 }, 0..) |m, lane| {
+                var bits: u16 = @bitCast(m);
+                while (bits != 0) {
+                    const bit = @ctz(bits);
+                    const cand = i + lane * 16 + bit;
+                    if (haystack[cand + other_off] == other_byte and
+                        (needle.len <= 2 or std.mem.eql(u8, haystack[cand + 1 ..][0 .. needle.len - 2], needle[1 .. needle.len - 1])))
+                    {
+                        return cand;
+                    }
+                    bits &= bits - 1;
+                }
             }
-            mask &= mask - 1;
+            false_pos += 1;
+            if (false_pos >= 4) {
+                i += 64;
+                break;
+            }
         }
     }
+
+    // Adaptive 2-byte (first + last) 64-byte SIMD fallback if anchor byte is frequent.
+    if (false_pos >= 4) {
+        const first_vec: Vec = @splat(first);
+        const last_vec: Vec = @splat(last);
+        while (i + 64 <= end_limit) : (i += 64) {
+            const m0 = (@as(Vec, haystack[i..][0..16].*) == first_vec) & (@as(Vec, haystack[i + last_off ..][0..16].*) == last_vec);
+            const m1 = (@as(Vec, haystack[i + 16 ..][0..16].*) == first_vec) & (@as(Vec, haystack[i + 16 + last_off ..][0..16].*) == last_vec);
+            const m2 = (@as(Vec, haystack[i + 32 ..][0..16].*) == first_vec) & (@as(Vec, haystack[i + 32 + last_off ..][0..16].*) == last_vec);
+            const m3 = (@as(Vec, haystack[i + 48 ..][0..16].*) == first_vec) & (@as(Vec, haystack[i + 48 + last_off ..][0..16].*) == last_vec);
+            const any: u16 = @bitCast((m0 | m1) | (m2 | m3));
+            if (any != 0) {
+                inline for (.{ m0, m1, m2, m3 }, 0..) |m, lane| {
+                    var bits: u16 = @bitCast(m);
+                    while (bits != 0) {
+                        const bit = @ctz(bits);
+                        const cand = i + lane * 16 + bit;
+                        if (needle.len <= 2 or std.mem.eql(u8, haystack[cand + 1 ..][0 .. needle.len - 2], needle[1 .. needle.len - 1])) {
+                            return cand;
+                        }
+                        bits &= bits - 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 16-byte SIMD tail.
+    while (i + 16 <= end_limit) : (i += 16) {
+        const v: Vec = haystack[i + scan_off ..][0..16].*;
+        var bits: u16 = @bitCast(v == scan_vec);
+        while (bits != 0) {
+            const bit = @ctz(bits);
+            const cand = i + bit;
+            if (haystack[cand + other_off] == other_byte and
+                (needle.len <= 2 or std.mem.eql(u8, haystack[cand + 1 ..][0 .. needle.len - 2], needle[1 .. needle.len - 1])))
+            {
+                return cand;
+            }
+            bits &= bits - 1;
+        }
+    }
+
     while (i < end_limit) : (i += 1) {
         if (haystack[i] == first and haystack[i + last_off] == last and
             (needle.len <= 2 or std.mem.eql(u8, haystack[i + 1 ..][0 .. needle.len - 2], needle[1 .. needle.len - 1])))
@@ -6104,7 +6580,7 @@ pub fn benchWriteCheck(path: []const u8) bool {
 }
 
 pub fn benchBashScan(arena: std.mem.Allocator, cmd: []const u8, deny: []const []const u8) bool {
-    return credentialInCommand(arena, cmd) != null or deniedInCommand(arena, cmd, deny) != null;
+    return scanCommandSafety(arena, cmd, deny) != .clean;
 }
 
 pub fn benchGitBlame(arena: std.mem.Allocator, text: []const u8, limit: usize) !usize {

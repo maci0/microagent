@@ -1689,7 +1689,110 @@ fn clampToResponseCap(result: *chat_mod.ChatResult, text: []const u8) []const u8
     return kept;
 }
 
+/// Inline fixed-length literal byte comparison without out-of-line `mem.eql` calls.
+/// Caller must ensure `p` points to at least `lit.len` readable bytes.
+inline fn eqlLit(comptime lit: []const u8, p: [*]const u8) bool {
+    if (lit.len == 0) return true;
+    if (lit.len == 1) return p[0] == lit[0];
+    if (lit.len == 2) {
+        const a: u16 = @bitCast(p[0..2].*);
+        const b: u16 = comptime @bitCast(lit[0..2].*);
+        return a == b;
+    }
+    if (lit.len == 3) {
+        const a: u16 = @bitCast(p[0..2].*);
+        const b: u16 = comptime @bitCast(lit[0..2].*);
+        return a == b and p[2] == lit[2];
+    }
+    if (lit.len == 4) {
+        const a: u32 = @bitCast(p[0..4].*);
+        const b: u32 = comptime @bitCast(lit[0..4].*);
+        return a == b;
+    }
+    if (lit.len <= 7) {
+        const a0: u32 = @bitCast(p[0..4].*);
+        const b0: u32 = comptime @bitCast(lit[0..4].*);
+        const a1: u32 = @bitCast(p[lit.len - 4 ..][0..4].*);
+        const b1: u32 = comptime @bitCast(lit[lit.len - 4 ..][0..4].*);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+    if (lit.len == 8) {
+        const a: u64 = @bitCast(p[0..8].*);
+        const b: u64 = comptime @bitCast(lit[0..8].*);
+        return a == b;
+    }
+    if (lit.len <= 15) {
+        const a0: u64 = @bitCast(p[0..8].*);
+        const b0: u64 = comptime @bitCast(lit[0..8].*);
+        const a1: u64 = @bitCast(p[lit.len - 8 ..][0..8].*);
+        const b1: u64 = comptime @bitCast(lit[lit.len - 8 ..][0..8].*);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+    const V16 = @Vector(16, u8);
+    if (lit.len == 16) {
+        const a: V16 = p[0..16].*;
+        const b: V16 = comptime lit[0..16].*;
+        return @as(u16, @bitCast(a == b)) == 0xFFFF;
+    }
+    if (lit.len <= 31) {
+        const a0: V16 = p[0..16].*;
+        const b0: V16 = comptime lit[0..16].*;
+        const a1: V16 = p[lit.len - 16 ..][0..16].*;
+        const b1: V16 = comptime lit[lit.len - 16 ..][0..16].*;
+        return @as(u16, @bitCast((a0 == b0) & (a1 == b1))) == 0xFFFF;
+    }
+    comptime var off: usize = 0;
+    inline while (off + 16 <= lit.len) : (off += 16) {
+        const a: V16 = p[off..][0..16].*;
+        const b: V16 = comptime lit[off..][0..16].*;
+        if (@as(u16, @bitCast(a == b)) != 0xFFFF) return false;
+    }
+    if (lit.len % 16 != 0) {
+        const a: V16 = p[lit.len - 16 ..][0..16].*;
+        const b: V16 = comptime lit[lit.len - 16 ..][0..16].*;
+        if (@as(u16, @bitCast(a == b)) != 0xFFFF) return false;
+    }
+    return true;
+}
+
+/// Fast inline copy for short slices (1..16 bytes) without an out-of-line `memcpy` call.
+inline fn copyFast(dst: [*]u8, src: []const u8) void {
+    const n = src.len;
+    if (n <= 16) {
+        if (n >= 8) {
+            dst[0..8].* = src[0..8].*;
+            dst[n - 8 ..][0..8].* = src[n - 8 ..][0..8].*;
+        } else if (n >= 4) {
+            dst[0..4].* = src[0..4].*;
+            dst[n - 4 ..][0..4].* = src[n - 4 ..][0..4].*;
+        } else if (n >= 2) {
+            dst[0..2].* = src[0..2].*;
+            dst[n - 1] = src[n - 1];
+        } else if (n == 1) {
+            dst[0] = src[0];
+        }
+        return;
+    }
+    @memcpy(dst[0..n], src);
+}
+
 fn appendStreamed(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.ChatResult) !void {
+    if (text.len == 0) return;
+    if (result.streamed <= max_response_bytes and
+        text.len <= max_response_bytes - result.streamed and
+        result.content.capacity - result.content.items.len >= text.len)
+    {
+        result.streamed += text.len;
+        const old_len = result.content.items.len;
+        result.content.items.len = old_len + text.len;
+        copyFast(result.content.items.ptr + old_len, text);
+        return;
+    }
+    return appendStreamedSlow(gpa, text, result);
+}
+
+noinline fn appendStreamedSlow(gpa: std.mem.Allocator, text: []const u8, result: *chat_mod.ChatResult) !void {
+    @branchHint(.cold);
     const kept = clampToResponseCap(result, text);
     if (kept.len == 0) return;
     if (result.content.capacity - result.content.items.len < kept.len) {
@@ -1801,6 +1904,73 @@ fn applyCallDelta(
     return applyCallDeltaIdx(gpa, idx, id, name, args, result, calls);
 }
 
+/// Fast inline equality for short slices (<= 16 bytes) such as tool call IDs and names,
+/// avoiding out-of-line `mem.eql` calls on the per-frame hot path.
+inline fn eqlShort(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    const n = a.len;
+    if (n == 0) return true;
+    if (n <= 8) {
+        if (n >= 4) {
+            const a0: u32 = @bitCast(a[0..4].*);
+            const b0: u32 = @bitCast(b[0..4].*);
+            const a1: u32 = @bitCast(a[n - 4 ..][0..4].*);
+            const b1: u32 = @bitCast(b[n - 4 ..][0..4].*);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        if (n >= 2) {
+            const a0: u16 = @bitCast(a[0..2].*);
+            const b0: u16 = @bitCast(b[0..2].*);
+            return a0 == b0 and a[n - 1] == b[n - 1];
+        }
+        return a[0] == b[0];
+    }
+    if (n <= 16) {
+        const a0: u64 = @bitCast(a[0..8].*);
+        const b0: u64 = @bitCast(b[0..8].*);
+        const a1: u64 = @bitCast(a[n - 8 ..][0..8].*);
+        const b1: u64 = @bitCast(b[n - 8 ..][0..8].*);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+    return std.mem.eql(u8, a, b);
+}
+
+noinline fn growCallsToIdx(gpa: std.mem.Allocator, calls: *std.ArrayList(chat_mod.ToolCall), idx: usize) !void {
+    @branchHint(.cold);
+    try calls.ensureTotalCapacity(gpa, idx + 1);
+    const new_len = idx + 1;
+    @memset(calls.items.ptr[calls.items.len..new_len], .{ .id = "", .name = "", .received = false });
+    calls.items.len = new_len;
+}
+
+noinline fn updateCallId(gpa: std.mem.Allocator, call: *chat_mod.ToolCall, value: []const u8) !void {
+    @branchHint(.cold);
+    if (value.len != 0 and call.id.len != 0) {
+        // `keepChanged` to "" is a release, not a copy: the empty
+        // next value gives `ownString` the shared empty slice and
+        // frees the field it held, which is the same release a
+        // direct free-and-empty does, with no second comparison of
+        // the name against "" on the way (`keepChanged` compared it
+        // already). Stated so the next reader does not "fix" it back
+        // into a copy that leaks a dupe of "" per new call.
+        const stale_name = call.name;
+        call.name = &.{};
+        if (stale_name.len != 0) gpa.free(stale_name);
+        call.args.clearRetainingCapacity();
+    }
+    try chat_mod.keepChanged(gpa, &call.id, value);
+}
+
+noinline fn updateCallName(gpa: std.mem.Allocator, call: *chat_mod.ToolCall, value: []const u8) !void {
+    @branchHint(.cold);
+    try chat_mod.keepChanged(gpa, &call.name, value);
+}
+
+noinline fn growCallArgs(gpa: std.mem.Allocator, call: *chat_mod.ToolCall, needed: usize) !void {
+    @branchHint(.cold);
+    try call.args.ensureUnusedCapacity(gpa, needed);
+}
+
 fn applyCallDeltaIdx(
     gpa: std.mem.Allocator,
     idx: usize,
@@ -1811,6 +1981,7 @@ fn applyCallDeltaIdx(
     calls: *std.ArrayList(chat_mod.ToolCall),
 ) !void {
     if (idx >= max_tool_calls) {
+        @branchHint(.cold);
         // Discarded arguments still spend the response allowance. Fragments
         // may interleave, so report their count without calling it a call count.
         // Whether the allowance is spent is the only question this branch
@@ -1830,10 +2001,7 @@ fn applyCallDeltaIdx(
     // sparse index asked for, on the per-frame path. `@memset` fills the
     // reserved span in one pass instead of a loop-carried append per slot.
     if (calls.items.len <= idx) {
-        try calls.ensureTotalCapacity(gpa, idx + 1);
-        const new_len = idx + 1;
-        @memset(calls.items.ptr[calls.items.len..new_len], .{ .id = "", .name = "", .received = false });
-        calls.items.len = new_len;
+        try growCallsToIdx(gpa, calls, idx);
     }
     const call = &calls.items[idx];
     call.received = true;
@@ -1841,28 +2009,20 @@ fn applyCallDeltaIdx(
     // A different ID starts a call with its own name and arguments.
     const argument_delta = args != null;
     if (id) |value| {
-        if ((value.len != 0 or !argument_delta) and !std.mem.eql(u8, call.id, value)) {
-            if (value.len != 0 and call.id.len != 0) {
-                // `keepChanged` to "" is a release, not a copy: the empty
-                // next value gives `ownString` the shared empty slice and
-                // frees the field it held, which is the same release a
-                // direct free-and-empty does, with no second comparison of
-                // the name against "" on the way (`keepChanged` compared it
-                // already). Stated so the next reader does not "fix" it back
-                // into a copy that leaks a dupe of "" per new call.
-                const stale_name = call.name;
-                call.name = &.{};
-                if (stale_name.len != 0) gpa.free(stale_name);
-                call.args.clearRetainingCapacity();
-            }
-            try chat_mod.keepChanged(gpa, &call.id, value);
+        if ((value.len != 0 or !argument_delta) and !eqlShort(call.id, value)) {
+            try updateCallId(gpa, call, value);
         }
     }
     if (name) |value| {
-        if (value.len != 0 or !argument_delta) try chat_mod.keepChanged(gpa, &call.name, value);
+        if ((value.len != 0 or !argument_delta) and !eqlShort(call.name, value)) {
+            try updateCallName(gpa, call, value);
+        }
     }
     if (args) |v| {
-        const piece = clampToResponseCap(result, v);
+        const piece = if (result.streamed <= max_response_bytes and v.len <= max_response_bytes - result.streamed) blk: {
+            result.streamed += v.len;
+            break :blk v;
+        } else clampToResponseCap(result, v);
         // A relay that reconnects replays the frames it already sent, so one
         // slot can be announced twice: the second delivery repeats the id and
         // the name and carries the whole argument string again, and appending
@@ -1884,29 +2044,176 @@ fn applyCallDeltaIdx(
             call.args.clearRetainingCapacity();
         }
         if (piece.len != 0) {
-            try call.args.ensureUnusedCapacity(gpa, piece.len);
-            call.args.appendSliceAssumeCapacity(piece);
+            if (call.args.capacity - call.args.items.len < piece.len) {
+                try growCallArgs(gpa, call, piece.len);
+            }
+            const old_len = call.args.items.len;
+            call.args.items.len = old_len + piece.len;
+            copyFast(call.args.items.ptr + old_len, piece);
         }
     }
 }
 
-// Borrow only a complete, unescaped, content-only delta. Extra fields and
+/// Returns true iff `buf[start..end]` contains only unescaped printable ASCII
+/// JSON string characters (`0x20..0x7F` excluding `"` and `\`).
+/// Caller guarantees `end >= 16` when `end > start` (e.g. preceded by a >= 33-byte prefix).
+inline fn isPlainAsciiJsonString(buf: []const u8, start: usize, end: usize) bool {
+    const len = end - start;
+    if (len == 0) return true;
+    if (comptime @import("builtin").cpu.arch.endian() == .little) {
+        if (len <= 16) {
+            const Vec = @Vector(16, u8);
+            const IVec = @Vector(16, i8);
+            const quote_v: Vec = @splat('"');
+            const slash_v: Vec = @splat('\\');
+            const ctrl_v: IVec = @splat(0x20);
+            const chunk: Vec = buf[end - 16 ..][0..16].*;
+            const sv: IVec = @bitCast(chunk);
+            const mask: u16 = @bitCast((sv < ctrl_v) | (chunk == quote_v) | (chunk == slash_v));
+            const shift: u4 = @intCast(16 - len);
+            return (mask >> shift) == 0;
+        }
+    }
+    return scanAsciiJsonString(buf[start..end], 0) == len;
+}
+
+inline fn scanShortPlainAscii(s: []const u8, start: usize) ?usize {
+    var i = start;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '"') return i;
+        if (@as(i8, @bitCast(c)) < 0x20 or c == '\\') return null;
+    }
+    return null;
+}
+
+/// Fast path for compact single-tool-call SSE frames:
+/// `{"choices":[{"delta":{"tool_calls":[<body>]}}]}`
+/// Returns true if fully validated and applied; false falls back to `FastFrameParser`.
+noinline fn applyCompactToolCall(
+    gpa: std.mem.Allocator,
+    body: []const u8,
+    result: *chat_mod.ChatResult,
+    calls: *std.ArrayList(chat_mod.ToolCall),
+) !bool {
+    if (body.len < 16 or !eqlLit("{\"index\":", body.ptr)) return false;
+    var p: usize = 9;
+    var idx: usize = undefined;
+    if (p + 1 < body.len and body[p] >= '0' and body[p] <= '9' and body[p + 1] == ',') {
+        idx = body[p] - '0';
+        p += 2;
+    } else {
+        if (p >= body.len or body[p] < '1' or body[p] > '9') return false;
+        var v: u64 = body[p] - '0';
+        p += 1;
+        while (p < body.len and body[p] >= '0' and body[p] <= '9') : (p += 1) {
+            const mul = @mulWithOverflow(v, 10);
+            if (mul[1] != 0) return false;
+            const add = @addWithOverflow(mul[0], @as(u64, body[p] - '0'));
+            if (add[1] != 0) return false;
+            v = add[0];
+        }
+        if (p >= body.len or body[p] != ',') return false;
+        p += 1;
+        idx = std.math.cast(usize, v) orelse std.math.maxInt(usize);
+    }
+
+    var id: ?[]const u8 = null;
+    if (p + 6 <= body.len and body[p + 1] == 'i' and eqlLit("\"id\":\"", body.ptr + p)) {
+        p += 6;
+        const id_start = p;
+        p = scanShortPlainAscii(body, p) orelse return false;
+        id = body[id_start..p];
+        p += 1;
+        if (p >= body.len or body[p] != ',') return false;
+        p += 1;
+    }
+
+    if (p + 18 <= body.len and body[p + 1] == 't' and eqlLit("\"type\":\"function\",", body.ptr + p)) {
+        p += 18;
+    }
+
+    if (p + 12 > body.len or !eqlLit("\"function\":{", body.ptr + p)) return false;
+    p += 12;
+
+    var name: ?[]const u8 = null;
+    if (p + 8 <= body.len and body[p + 1] == 'n' and eqlLit("\"name\":\"", body.ptr + p)) {
+        p += 8;
+        const name_start = p;
+        p = scanShortPlainAscii(body, p) orelse return false;
+        name = body[name_start..p];
+        p += 1;
+        if (p < body.len and body[p] == ',') {
+            p += 1;
+        } else {
+            if (p + 2 == body.len and body[p] == '}' and body[p + 1] == '}') {
+                try applyCallDeltaIdx(gpa, idx, id, name, null, result, calls);
+                return true;
+            }
+            return false;
+        }
+    }
+
+    if (p + 16 > body.len or !eqlLit("\"arguments\":\"", body.ptr + p)) return false;
+    p += 13;
+    if (!eqlLit("\"}}", body.ptr + body.len - 3)) return false;
+
+    const raw_args = body[p .. body.len - 3];
+    var unescape_buf: [512]u8 = undefined;
+    var args: []const u8 = raw_args;
+    var cur: usize = 0;
+    while (cur < raw_args.len) : (cur += 1) {
+        const c = raw_args[cur];
+        if (c == '\\') break;
+        if (c == '"' or @as(i8, @bitCast(c)) < 0x20) return false;
+    }
+    if (cur < raw_args.len) {
+        if (raw_args.len > unescape_buf.len) return false;
+        if (cur != 0) copyFast(&unescape_buf, raw_args[0..cur]);
+        var out_pos: usize = cur;
+        while (cur < raw_args.len) {
+            const c = raw_args[cur];
+            if (c == '\\') {
+                cur += 1;
+                if (cur >= raw_args.len) return false;
+                const esc = raw_args[cur];
+                const decoded: u8 = if (esc == '"') '"' else switch (esc) {
+                    '\\' => '\\',
+                    '/' => '/',
+                    'b' => 0x08,
+                    'f' => 0x0c,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    else => return false,
+                };
+                unescape_buf[out_pos] = decoded;
+                out_pos += 1;
+                cur += 1;
+            } else if (c == '"' or @as(i8, @bitCast(c)) < 0x20) {
+                return false;
+            } else {
+                unescape_buf[out_pos] = c;
+                out_pos += 1;
+                cur += 1;
+            }
+        }
+        args = unescape_buf[0..out_pos];
+    }
+
+    try applyCallDeltaIdx(gpa, idx, id, name, args, result, calls);
+    return true;
+}
+
+// Borrow only a complete, unescaped, content-only spaced delta. Extra fields and
 // partial strings have to reach the full parser before anything is applied.
-fn plainDelta(json: []const u8) ?[]const u8 {
-    const compact = "{\"choices\":[{\"delta\":{\"content\":\"";
+fn plainDeltaSpaced(json: []const u8) ?[]const u8 {
     const spaced = "{\"choices\": [{\"delta\": {\"content\": \"";
     const suffix = "\"}}]}";
-    const prefix_len: usize = if (std.mem.startsWith(u8, json, compact))
-        compact.len
-    else if (std.mem.startsWith(u8, json, spaced))
-        spaced.len
-    else
-        return null;
-    if (json.len < prefix_len + suffix.len) return null;
-    if (!std.mem.endsWith(u8, json, suffix)) return null;
-    const inner = json[prefix_len .. json.len - suffix.len];
-    if (scanAsciiJsonString(inner, 0) != inner.len) return null;
-    return inner;
+    if (json.len < spaced.len + suffix.len) return null;
+    if (!eqlLit(spaced, json.ptr) or !eqlLit(suffix, json.ptr + json.len - suffix.len)) return null;
+    if (!isPlainAsciiJsonString(json, spaced.len, json.len - suffix.len)) return null;
+    return json[spaced.len .. json.len - suffix.len];
 }
 
 /// Folds one SSE payload into the response being built.
@@ -1929,8 +2236,35 @@ pub fn applyFrame(
     calls: *std.ArrayList(chat_mod.ToolCall),
     unparsable: *usize,
 ) !void {
-    const json = chat_mod.stripBom(payload);
-    if (plainDelta(json)) |t| return appendStreamed(gpa, t, result);
+    const json = if (payload.len != 0 and payload[0] == '{') payload else chat_mod.stripBom(payload);
+    // Shared 23-byte prefix for compact OpenAI streaming deltas:
+    //   `{"choices":[{"delta":{"`
+    const compact_delta = "{\"choices\":[{\"delta\":{\"";
+    if (json.len >= 38 and eqlLit(compact_delta, json.ptr)) {
+        if (json[23] == 'c') {
+            if (eqlLit("content\":\"", json.ptr + 23) and eqlLit("\"}}]}", json.ptr + json.len - 5)) {
+                if (isPlainAsciiJsonString(json, 33, json.len - 5)) {
+                    return appendStreamed(gpa, json[33 .. json.len - 5], result);
+                }
+            }
+        } else if (json[23] == 't') {
+            if (json.len >= 43 and eqlLit("tool_calls\":[", json.ptr + 23) and eqlLit("]}}]}", json.ptr + json.len - 5)) {
+                if (try applyCompactToolCall(gpa, json[36 .. json.len - 5], result, calls)) return;
+            }
+        }
+    }
+    return applyFrameSlow(scratch, gpa, json, result, calls, unparsable);
+}
+
+noinline fn applyFrameSlow(
+    scratch: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    json: []const u8,
+    result: *chat_mod.ChatResult,
+    calls: *std.ArrayList(chat_mod.ToolCall),
+    unparsable: *usize,
+) !void {
+    if (plainDeltaSpaced(json)) |t| return appendStreamed(gpa, t, result);
     if (try applyDeclared(scratch, gpa, json, result, calls, unparsable)) return;
 
     const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{}) catch |err| switch (err) {

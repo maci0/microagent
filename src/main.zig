@@ -5477,7 +5477,7 @@ fn extraToolsJson(arena: std.mem.Allocator, opts: Options) ![]const u8 {
     if (opts.http_enabled) try parts.append(arena, httpToolJson());
     if (opts.ask_user_enabled) try parts.append(arena, askUserToolJson());
     if (opts.lsp.isEnabled()) try parts.append(arena, lspToolJson());
-    if (opts.skills.items.len != 0) try parts.append(arena, skill_mod.tool_json);
+    if (opts.skills.items.len != 0) try parts.append(arena, chat_mod.coldBytes(skill_mod.tool_json));
     const remote = try opts.mcp.toolsJson(arena);
     if (remote.len != 0) try parts.append(arena, remote);
     return std.mem.join(arena, ",", parts.items);
@@ -7120,27 +7120,27 @@ fn dispatchCall(
     if (std.mem.eql(u8, call.name, skill_mod.tool_name))
         return skill_mod.call(io, arena, call.args.items, skills);
     if (std.mem.eql(u8, call.name, "fetch")) {
-        if (!runtime_fetch_enabled) return "error: fetch is disabled; set fetch = true in config.toml";
+        if (!runtime_fetch_enabled) return chat_mod.coldBytes("error: fetch is disabled; set fetch = true in config.toml");
         return tool_mod.runFetchTool(io, arena, call.args.items, tool_env);
     }
     if (std.mem.eql(u8, call.name, "subagent")) {
-        if (!runtime_subagent_enabled) return "error: subagent is disabled; set subagent = true in config.toml";
+        if (!runtime_subagent_enabled) return chat_mod.coldBytes("error: subagent is disabled; set subagent = true in config.toml");
         return tool_mod.runSubagentTool(io, arena, call.args.items, tool_env);
     }
     if (std.mem.eql(u8, call.name, "bg_process")) {
-        if (!runtime_bg_process_enabled) return "error: bg_process is disabled; set bg_process = true in config.toml";
+        if (!runtime_bg_process_enabled) return chat_mod.coldBytes("error: bg_process is disabled; set bg_process = true in config.toml");
         return tool_mod.runBgProcessTool(io, arena, call.args.items, tool_env);
     }
     if (std.mem.eql(u8, call.name, "http")) {
-        if (!runtime_http_enabled) return "error: http is disabled; set http = true in config.toml";
+        if (!runtime_http_enabled) return chat_mod.coldBytes("error: http is disabled; set http = true in config.toml");
         return tool_mod.runHttpTool(io, arena, call.args.items, tool_env);
     }
     if (std.mem.eql(u8, call.name, "ask_user")) {
-        if (!runtime_ask_user_enabled) return "error: ask_user is disabled; set ask_user = true in config.toml";
+        if (!runtime_ask_user_enabled) return chat_mod.coldBytes("error: ask_user is disabled; set ask_user = true in config.toml");
         return tool_mod.runAskUserTool(io, arena, call.args.items, tool_env);
     }
     if (std.mem.eql(u8, call.name, "lsp")) {
-        const cmd = runtime_lsp.command orelse return "error: lsp is not configured; set [lsp] command in config.toml";
+        const cmd = runtime_lsp.command orelse return chat_mod.coldBytes("error: lsp is not configured; set [lsp] command in config.toml");
         return tool_mod.runLspTool(io, arena, call.args.items, cmd, runtime_lsp.timeout_ms, tool_env);
     }
     return tool_mod.runTool(io, arena, call, ceiling_ms, tool_env, deny_commands, writable_roots);

@@ -422,7 +422,7 @@ pub fn writeModesJson(w: *std.Io.Writer, mode: []const u8) !void {
     try w.writeAll("{\"currentModeId\":\"");
     try w.writeAll(current);
     try w.writeAll("\",\"availableModes\":");
-    try w.writeAll(mode_ids_json);
+    try w.writeAll(chat.coldBytes(mode_ids_json));
     try w.writeAll("}");
 }
 
@@ -437,9 +437,9 @@ pub fn writeConfigOptionsJson(w: *std.Io.Writer, model: []const u8, models: []co
     // `auto` and `code` are the modes `session/set_mode` accepts. Omitting
     // either leaves a client that reads only `configOptions` disagreeing
     // with the session's own mode.
-    try w.writeAll("[{\"id\":\"mode\",\"name\":\"Session Mode\",\"description\":\"Controls whether the agent may edit and run tools\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\"");
+    try w.writeAll(chat.coldBytes("[{\"id\":\"mode\",\"name\":\"Session Mode\",\"description\":\"Controls whether the agent may edit and run tools\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":\""));
     try w.writeAll(current);
-    try w.writeAll("\",\"options\":[{\"value\":\"auto\",\"name\":\"Auto\",\"description\":\"Read, edit and run commands with the configured tools\"},{\"value\":\"code\",\"name\":\"Code\",\"description\":\"Read, edit and run commands with the configured tools\"}]},{\"id\":\"model\",\"name\":\"Model\",\"description\":\"The model this session sends to the provider\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll(chat.coldBytes("\",\"options\":[{\"value\":\"auto\",\"name\":\"Auto\",\"description\":\"Read, edit and run commands with the configured tools\"},{\"value\":\"code\",\"name\":\"Code\",\"description\":\"Read, edit and run commands with the configured tools\"}]},{\"id\":\"model\",\"name\":\"Model\",\"description\":\"The model this session sends to the provider\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":"));
     try chat.writeJsonString(w, model);
     try w.writeAll(",\"options\":[");
     const ids: []const []const u8 = if (models.len == 0) &.{model} else models;

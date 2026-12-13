@@ -809,7 +809,7 @@ fn writeFields(doc: *Doc, fields: []const Field) !void {
 fn writeSchemaCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "schema");
-    try doc.fieldStr("description", "Print this document and exit 0. Reads no config, no credentials, and no network. A command path keeps that command and any command whose path starts with it. -o does not change the document.");
+    try doc.fieldStr("description", chat.coldBytes("Print this document and exit 0. Reads no config, no credentials, and no network. A command path keeps that command and any command whose path starts with it. -o does not change the document."));
     try doc.fieldStr("effects", "read_only");
     try doc.fieldStr("cardinality", "single");
     try doc.field("args");
@@ -817,14 +817,14 @@ fn writeSchemaCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "command");
     try doc.fieldStr("type", "string");
-    try doc.fieldStr("description", "Command path to keep. Omitted, every command is listed.");
+    try doc.fieldStr("description", chat.coldBytes("Command path to keep. Omitted, every command is listed."));
     try doc.endObj();
     try doc.endArr();
     try writeFields(doc, &.{
         .{ .name = "clispec", .typ = "string" },
         .{ .name = "name", .typ = "string" },
         .{ .name = "version", .typ = "string" },
-        .{ .name = "output", .typ = "object", .desc = "tty and piped default formats." },
+        .{ .name = "output", .typ = "object", .desc = chat.coldBytes("tty and piped default formats.") },
         .{ .name = "global_args", .typ = "array", .items = "object" },
         .{ .name = "commands", .typ = "array", .items = "object" },
         .{ .name = "errors", .typ = "array", .items = "object" },
@@ -836,7 +836,7 @@ fn writeSchemaCommand(doc: *Doc) !void {
 fn writeHelpCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "help");
-    try doc.fieldStr("description", "Print the usage text. With a subcommand name, print that command's usage text. -o json does not change these bytes.");
+    try doc.fieldStr("description", chat.coldBytes("Print the usage text. With a subcommand name, print that command's usage text. -o json does not change these bytes."));
     try doc.fieldStr("effects", "read_only");
     try doc.fieldStr("output_kind", "opaque");
     try doc.fieldStr("media_type", "text/plain");
@@ -845,7 +845,7 @@ fn writeHelpCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "command");
     try doc.fieldStr("type", "string");
-    try doc.fieldStr("description", "setup, update, schema, or acp. Omitted, the top-level usage text.");
+    try doc.fieldStr("description", chat.coldBytes("setup, update, schema, or acp. Omitted, the top-level usage text."));
     try doc.endObj();
     try doc.endArr();
     try writeKinds(doc, &.{ "usage", "failure" });
@@ -855,7 +855,7 @@ fn writeHelpCommand(doc: *Doc) !void {
 fn writeSetupCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "setup");
-    try doc.fieldStr("description", "Write the config the answers describe. The same answers leave the file unchanged and exit 0. A retry is safe. Reads answers from stdin. Questions are displayed only on a terminal.");
+    try doc.fieldStr("description", chat.coldBytes("Write the config the answers describe. The same answers leave the file unchanged and exit 0. A retry is safe. Reads answers from stdin. Questions are displayed only on a terminal."));
     try doc.fieldStr("effects", "idempotent");
     try doc.fieldStr("cardinality", "single");
     try doc.field("args");
@@ -863,11 +863,11 @@ fn writeSetupCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "--config");
     try doc.fieldStr("type", "path");
-    try doc.fieldStr("description", "Config file. Else MICROAGENT_CONFIG, else ~/.microagent/config.toml.");
+    try doc.fieldStr("description", chat.coldBytes("Config file. Else MICROAGENT_CONFIG, else ~/.microagent/config.toml."));
     try doc.endObj();
     try doc.endArr();
     try writeFields(doc, &.{
-        .{ .name = "changed", .typ = "boolean", .desc = "True when setup created or edited the config." },
+        .{ .name = "changed", .typ = "boolean", .desc = chat.coldBytes("True when setup created or edited the config.") },
         .{ .name = "path", .typ = "string" },
     });
     try writeKinds(doc, &.{ "usage", "config", "failure", "conflict", "interrupted" });
@@ -877,7 +877,7 @@ fn writeSetupCommand(doc: *Doc) !void {
 fn writeUpdateCommand(doc: *Doc, name: []const u8) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", name);
-    try doc.fieldStr("description", "Install the latest GitHub release when this build is older, and exit 0 when it is already current. --check reports and installs nothing. A retry is safe: the binary is replaced only after the checksum matches, and a current build is left in place.");
+    try doc.fieldStr("description", chat.coldBytes("Install the latest GitHub release when this build is older, and exit 0 when it is already current. --check reports and installs nothing. A retry is safe: the binary is replaced only after the checksum matches, and a current build is left in place."));
     try doc.fieldStr("effects", "idempotent");
     try doc.fieldStr("cardinality", "single");
     try doc.field("args");
@@ -886,17 +886,17 @@ fn writeUpdateCommand(doc: *Doc, name: []const u8) !void {
     try doc.fieldStr("name", "--check");
     try doc.fieldStr("short", "-c");
     try doc.fieldStr("type", "boolean");
-    try doc.fieldStr("description", "Report the latest release and install nothing.");
+    try doc.fieldStr("description", chat.coldBytes("Report the latest release and install nothing."));
     try doc.endObj();
     try doc.endArr();
     try writeFields(doc, &.{
-        .{ .name = "tag", .typ = "string", .desc = "Latest release tag." },
-        .{ .name = "page", .typ = "string", .desc = "Release page URL." },
-        .{ .name = "running", .typ = "string", .desc = "This build's version." },
-        .{ .name = "relation", .typ = "string", .enum_vals = &.{ "current", "older", "newer", "incomparable" }, .desc = "current: this build is the release. older: a newer release exists. newer: this build is ahead. incomparable: the tag is not a version triple." },
+        .{ .name = "tag", .typ = "string", .desc = chat.coldBytes("Latest release tag.") },
+        .{ .name = "page", .typ = "string", .desc = chat.coldBytes("Release page URL.") },
+        .{ .name = "running", .typ = "string", .desc = chat.coldBytes("This build's version.") },
+        .{ .name = "relation", .typ = "string", .enum_vals = &.{ "current", "older", "newer", "incomparable" }, .desc = chat.coldBytes("current: this build is the release. older: a newer release exists. newer: this build is ahead. incomparable: the tag is not a version triple.") },
         .{ .name = "current", .typ = "boolean" },
-        .{ .name = "changed", .typ = "boolean", .desc = "True only when this run replaced the binary." },
-        .{ .name = "path", .typ = "string", .nullable = true, .desc = "Installed path, or null when nothing was replaced." },
+        .{ .name = "changed", .typ = "boolean", .desc = chat.coldBytes("True only when this run replaced the binary.") },
+        .{ .name = "path", .typ = "string", .nullable = true, .desc = chat.coldBytes("Installed path, or null when nothing was replaced.") },
     });
     try writeKinds(doc, &.{ "usage", "failure" });
     try doc.endObj();
@@ -905,7 +905,7 @@ fn writeUpdateCommand(doc: *Doc, name: []const u8) !void {
 fn writeAcpCommand(doc: *Doc) !void {
     try doc.beginElemObj();
     try doc.fieldStr("name", "acp");
-    try doc.fieldStr("description", "Serve the Agent Client Protocol v1 on stdin and stdout until the client closes stdin, then exit 0. Frames are JSON-RPC, not this program's -o envelope, and -o does not change them. Accepts the run flags that configure a session (--config, --model, --base-url, --api-key, --ca-bundle, --reasoning-effort, --temperature, --budget, --max-spend-tokens, --max-turns, --max-tokens, --stall-timeout); a prompt, --print, --prompt-file, or --repl is refused. A terminal is not required. A retry is not safe: a session edits the tree and calls tools, and there is no idempotency key.");
+    try doc.fieldStr("description", chat.coldBytes("Serve the Agent Client Protocol v1 on stdin and stdout until the client closes stdin, then exit 0. Frames are JSON-RPC, not this program's -o envelope, and -o does not change them. Accepts the run flags that configure a session (--config, --model, --base-url, --api-key, --ca-bundle, --reasoning-effort, --temperature, --budget, --max-spend-tokens, --max-turns, --max-tokens, --stall-timeout); a prompt, --print, --prompt-file, or --repl is refused. A terminal is not required. A retry is not safe: a session edits the tree and calls tools, and there is no idempotency key."));
     try doc.fieldStr("effects", "non_idempotent");
     try doc.fieldStr("output_kind", "opaque");
     try doc.fieldStr("media_type", "application/json");

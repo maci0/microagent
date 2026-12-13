@@ -718,11 +718,14 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
             f'  <text class="val-green" x="{mx0 + bw + 7:.1f}" y="{cy + 4:.1f}">{fmt_mb(max_kb)}</text>'
         )
 
-    aria = (
-        "microagent core engine 100B scaling benchmarks across 6 kernels: "
-        "compact 38.40 GB/s, terminal_safe 9.75 GB/s, write_json_content 8.56 GB/s, "
-        "terminal_safe_answer 7.22 GB/s, sse_content 0.57 GB/s, sse_tool_args 0.28 GB/s; "
-        "all with O(1) bounded peak RSS under 10.3 MB"
+    aria_parts = [f"{kname} {fmt_gbps(end_row.gbps)}" for kname, _, _, end_row, _ in ordered]
+    max_core_kb = max(max_kb for _, _, _, _, max_kb in ordered)
+    sse_content_fps = core_data["sse_content"][-1].frames_per_sec
+    sse_tool_args_fps = core_data["sse_tool_args"][-1].frames_per_sec
+    aria = html.escape(
+        f"microagent core engine 100B scaling benchmarks across 6 kernels: "
+        f"{', '.join(aria_parts)}; "
+        f"all with O(1) bounded peak RSS under {fmt_mb(max_core_kb)}"
     )
 
     return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{aria}">
@@ -754,7 +757,7 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
 {chr(10).join(l_grid)}
   <line class="axis" x1="{x0:.1f}" y1="394" x2="{max_x:.1f}" y2="394"/>
 {chr(10).join(l_bars)}
-  <text class="axis-txt" x="{lx + 16}" y="436">SSE frames: sse_content 11.61 M/s · sse_tool_args 2.37 M/s</text>
+  <text class="axis-txt" x="{lx + 16}" y="436">SSE frames: sse_content {html.escape(sse_content_fps)} · sse_tool_args {html.escape(sse_tool_args_fps)}</text>
 
   <!-- Right panel: Peak RSS at 100B -->
   <rect class="card" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>
@@ -764,7 +767,7 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
 {chr(10).join(r_grid)}
   <line class="axis" x1="{mx0:.1f}" y1="394" x2="{m_max_x:.1f}" y2="394"/>
 {chr(10).join(r_bars)}
-  <text class="axis-txt" x="{rx + 16}" y="436">All 6 kernels stay ≤ 10.26 MB RSS across 1 → 100B bytes</text>
+  <text class="axis-txt" x="{rx + 16}" y="436">All 6 kernels stay ≤ {fmt_mb(max_core_kb)} RSS across 1 → 100B bytes</text>
 </svg>
 """
 

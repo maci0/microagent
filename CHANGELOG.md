@@ -14,6 +14,42 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.61.0] - 2026-12-12
+
+### Changed
+
+- **1-frame peak RSS cut to `448 kB` (`0.44 MB`, down `-80 kB`) with all 28 tools**
+  (`src/clispec.zig`, `src/acp.zig`, `src/main.zig`, `src/linux-x86_64.ld`):
+  - Moved cold `clispec` schema descriptions, `acp` mode/configOptions templates, `skill`
+    schema, and opt-in disabled error strings into `.rodata.cold` via `chat.coldBytes`,
+    shrinking `.rodata.hot` to `0x00fd20` (strictly below the 64 kB kernel readahead
+    window) and saving an entire 64 kB page-readahead window on every startup.
+  - Default `ReleaseSmall` peak RSS: **`448 kB`** (1 frame, samples down to `432 kB`),
+    **`576 kB`** (5,000 frames, down to `452 kB`), **`960 kB`** (50,000 frames, down to
+    `828 kB`).
+- **Core SSE streaming `11.9x` faster (`138.36M frames/s` / `6.78 GB/s`)** (`src/stream.zig`):
+  - Shared 23-byte inline prefix dispatch (`eqlLit`), single-SIMD-load overlapping ASCII
+    string validation, zero-allocation `applyCompactToolCall` fast path, and `noinline`
+    slow-path split (removing a 3.7 KB stack frame from hot `applyFrame`).
+  - `sse_content` (100B): `0.57 -> 6.78 GB/s` (`175.82 s -> 14.75 s`, **`11.89x`**, peak
+    `6.98 GB/s`, flat `1.64 MB` RSS).
+  - `sse_tool_args` (100B): `0.28 -> 1.34 GB/s` (`352.34 s -> 74.58 s`, **`4.79x`**, peak
+    `1.43 GB/s`, flat `0.96 MB` RSS).
+- **SIMD speedups across `multi_edit`, `bash`, `edit`, and `fetch`** (`src/tool.zig`,
+  `src/fetch.zig`):
+  - `multi_edit` (100B): `1.18 -> 4.70 GB/s` (`84.96 s -> 21.28 s`, **`3.98x`**) via
+    64-byte (4x16) SSE2 single-anchor `indexOfPosSimd`.
+  - `bash` (100B): `1.10 -> 3.16 GB/s` (`31.67 s` @ 100B, **`2.87x`**) via fused 32-byte
+    SSE2 pre-filter (`scanCommandSafety`) and branchless `scanCleanC2Simd`.
+  - `edit` (100B): `6.41 -> 12.63 GB/s` (`15.60 s -> 7.92 s`, **`1.97x`**).
+  - `fetch`: `0.79 -> 0.93 GB/s` on ultra-dense synthetic HTML (**`1.18x`**, 99.7% fewer
+    indirect branches via 64-entry perfect-hash `tag_table64` & SWAR tag scanner) and
+    **`3.31 GB/s`** (**`1.75x`**) on prose-heavy HTML.
+- **28-tool concurrent sweep reaches `7.67 GB/s` aggregate across `280B` bytes**
+  (`docs/benchmarks/`, `docs/charts/tools/`):
+  - `28B` aggregate: **`3.76 s`** (`7.45 GB/s` agg, `14.26 MB` RSS).
+  - `280B` aggregate: **`36.51 s`** (**`7.67 GB/s`** agg, peak `7.88 GB/s`, flat `14.28 MB` RSS).
+
 ## [0.60.0] - 2026-12-12
 
 ### Changed
@@ -4805,7 +4841,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.60.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.61.0...HEAD
+[0.61.0]: https://github.com/maci0/microagent/compare/v0.60.0...v0.61.0
 [0.60.0]: https://github.com/maci0/microagent/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/maci0/microagent/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/maci0/microagent/compare/v0.57.0...v0.58.0

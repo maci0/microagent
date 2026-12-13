@@ -295,31 +295,184 @@ const tag_char_class: [256]u8 = blk: {
     break :blk lut;
 };
 
-inline fn flushPending(
-    out_ptr: [*]u8,
-    out_len: *usize,
-    has_content: bool,
-    pending_newlines: *u8,
-    pending_space: *bool,
-    from_block: *bool,
-) void {
-    if (!has_content) return;
-    if (pending_newlines.* > 0) {
-        out_ptr[out_len.*] = '\n';
+const WsState = enum(u8) {
+    start = 0, // no content emitted yet
+    none = 1, // content emitted, no pending whitespace
+    space = 2, // pending single ' '
+    nl1_block = 3, // pending '\n' from block tag (absorbs one following literal \n)
+    nl1 = 4, // pending '\n'
+    nl2 = 5, // pending "\n\n"
+};
+
+/// Branchless whitespace state transition table indexed by `[tag_effect][ws]`:
+/// - `0`: inline/no-op tag (identity)
+/// - `1`: block tag (p, div, h1..h6, li, tr, section, article, pre, blockquote)
+/// - `2`: `<br>` tag
+const tag_ws_table = [3][6]WsState{
+    .{ .start, .none, .space, .nl1_block, .nl1, .nl2 },
+    .{ .start, .nl1_block, .nl1_block, .nl1_block, .nl1, .nl2 },
+    .{ .start, .nl1, .nl1, .nl2, .nl2, .nl2 },
+};
+
+const nl_ws_next = [6]WsState{ .start, .nl1, .nl1, .nl1, .nl2, .nl2 };
+
+const ws_flush_bytes = [6][2]u8{
+    .{ 0, 0 }, // start
+    .{ 0, 0 }, // none
+    .{ ' ', 0 }, // space
+    .{ '\n', 0 }, // nl1_block
+    .{ '\n', 0 }, // nl1
+    .{ '\n', '\n' }, // nl2
+};
+const ws_flush_len = [6]u8{ 0, 0, 1, 1, 1, 2 };
+
+/// Branchless flush when at least 2 bytes of spare room exist in `out_ptr`
+/// (always guaranteed inside the `i + 32 <= html.len` fast loop).
+inline fn flushWsFast(out_ptr: [*]u8, out_len: *usize, ws: *WsState) void {
+    const s = @backingInt(ws.*);
+    out_ptr[out_len.*..][0..2].* = ws_flush_bytes[s];
+    out_len.* += ws_flush_len[s];
+    ws.* = .none;
+}
+
+inline fn flushWs(out_ptr: [*]u8, out_len: *usize, ws: *WsState) void {
+    const s = @backingInt(ws.*);
+    if (s >= 2) {
+        out_ptr[out_len.*] = if (s == 2) ' ' else '\n';
         out_len.* += 1;
-        if (pending_newlines.* == 2) {
+        if (s == 5) {
             out_ptr[out_len.*] = '\n';
             out_len.* += 1;
         }
-        pending_newlines.* = 0;
-        pending_space.* = false;
-        from_block.* = false;
-    } else if (pending_space.*) {
-        out_ptr[out_len.*] = ' ';
-        out_len.* += 1;
-        pending_space.* = false;
     }
+    ws.* = .none;
 }
+
+inline fn trimTrailingSpaceIfNone(out_ptr: [*]u8, out_len: *usize, ws: WsState) void {
+    // Only `.none` can have a trailing space in `out_ptr`, and `out_ptr[0]` is a 0 sentinel.
+    out_len.* -= @as(usize, @intFromBool(ws == .none)) &
+        @as(usize, @intFromBool(out_ptr[out_len.* -| 1] == ' '));
+}
+
+const is_entity_start: [256]bool = blk: {
+    var lut: [256]bool = @splat(false);
+    lut['a'] = true;
+    lut['l'] = true;
+    lut['g'] = true;
+    lut['q'] = true;
+    lut['n'] = true;
+    lut['#'] = true;
+    break :blk lut;
+};
+
+const CloseTagSpec = struct {
+    expected: u64,
+    mask: u64,
+    case_or: u64,
+    len: u8,
+};
+
+const close_tag_specs = [4]CloseTagSpec{
+    // 0 -> skip_script (kind 3): "</script" (8 bytes)
+    .{
+        .expected = @bitCast(@as([8]u8, "</script".*)),
+        .mask = 0xffff_ffff_ffff_ffff,
+        .case_or = 0x2020_2020_2020_0000,
+        .len = 6,
+    },
+    // 1 -> skip_style (kind 4): "</style" (7 bytes)
+    .{
+        .expected = @bitCast(@as([8]u8, "</style\x00".*)),
+        .mask = 0x00ff_ffff_ffff_ffff,
+        .case_or = 0x0020_2020_2020_0000,
+        .len = 5,
+    },
+    // 2 -> skip_noscript (kind 5): "</noscri" (8 bytes, + "pt" checked)
+    .{
+        .expected = @bitCast(@as([8]u8, "</noscri".*)),
+        .mask = 0xffff_ffff_ffff_ffff,
+        .case_or = 0x2020_2020_2020_0000,
+        .len = 8,
+    },
+    // 3 -> skip_svg (kind 6): "</svg" (5 bytes)
+    .{
+        .expected = @bitCast(@as([8]u8, "</svg\x00\x00\x00".*)),
+        .mask = 0x0000_00ff_ffff_ffff,
+        .case_or = 0x0000_0020_2020_0000,
+        .len = 3,
+    },
+};
+
+inline fn findClosingTagInline(html: []const u8, from: usize, kind_idx: u8) usize {
+    const spec = close_tag_specs[kind_idx - 3];
+    const name_len: usize = spec.len;
+    const Vec = @Vector(16, u8);
+    const v_lt: Vec = @splat('<');
+    var pos = from;
+    while (pos + 2 + name_len < html.len) {
+        var rel: usize = pos;
+        while (rel + 32 <= html.len) {
+            const c0: Vec = html[rel..][0..16].*;
+            const m0: u16 = @bitCast(c0 == v_lt);
+            if (m0 != 0) {
+                rel += @ctz(m0);
+                break;
+            }
+            const c1: Vec = html[rel + 16 ..][0..16].*;
+            const m1: u16 = @bitCast(c1 == v_lt);
+            if (m1 != 0) {
+                rel += 16 + @ctz(m1);
+                break;
+            }
+            rel += 32;
+        } else {
+            while (rel + 16 <= html.len) {
+                const c0: Vec = html[rel..][0..16].*;
+                const m0: u16 = @bitCast(c0 == v_lt);
+                if (m0 != 0) {
+                    rel += @ctz(m0);
+                    break;
+                }
+                rel += 16;
+            } else {
+                while (rel < html.len and html[rel] != '<') : (rel += 1) {}
+                if (rel >= html.len) return html.len;
+            }
+        }
+        const name_end = rel + 2 + name_len;
+        if (name_end >= html.len) return html.len;
+        if (rel + 8 <= html.len) {
+            const w: u64 = @bitCast(html[rel..][0..8].*);
+            if (((w | spec.case_or) & spec.mask) == spec.expected) {
+                if (name_len != 8 or eqlLowerFixed("pt", html[rel + 8 ..][0..2])) {
+                    const after = html[name_end];
+                    if (after == '>') return name_end + 1;
+                    if (isTagNameEnd(after)) {
+                        const gt = findByteSimd(html, name_end, '>') orelse return html.len;
+                        return gt + 1;
+                    }
+                }
+            }
+        } else if (html[rel + 1] == '/') {
+            if (name_len == 3 and eqlLowerFixed("svg", html[rel + 2 ..][0..3])) {
+                const after = html[name_end];
+                if (after == '>') return name_end + 1;
+                if (isTagNameEnd(after)) {
+                    const gt = findByteSimd(html, name_end, '>') orelse return html.len;
+                    return gt + 1;
+                }
+            }
+        }
+        pos = rel + 1;
+    }
+    return html.len;
+}
+
+const LoopState = struct {
+    i: usize,
+    out_len: usize,
+    ws: WsState,
+};
 
 /// Fast single-pass HTML-to-text extractor.
 ///
@@ -336,148 +489,152 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
     if (html.len == 0) return allocator.alloc(u8, 0);
 
     // Extracted text never exceeds the input HTML byte length.
-    // Invariant: `out_len + pending_newlines + @intFromBool(pending_space) <= i`
-    // holds at all times, so `out_len + 16 <= html.len` whenever `i + 16 <= html.len`.
+    // Invariant: `out_len + pending_ws_bytes <= i` holds at all times, so
+    // `out_len + 32 <= html.len` whenever `i + 32 <= html.len`.
     const buf = try allocator.alloc(u8, html.len);
     errdefer allocator.free(buf);
     const out_ptr = buf.ptr;
+    out_ptr[0] = 0; // sentinel so `out_ptr[out_len -| 1] == ' '` is safe even when out_len == 0
     var out_len: usize = 0;
-
-    var has_content = false;
-    var pending_space = false;
-    var pending_newlines: u8 = 0;
-    var from_block = false;
+    var ws: WsState = .start;
 
     const Vec = @Vector(16, u8);
     const v_sp: Vec = @splat(' ');
     const v_lt: Vec = @splat('<');
-    const v_gt: Vec = @splat('>');
     const v_amp: Vec = @splat('&');
-    const v_sl: Vec = @splat('/');
-    const v_dq: Vec = @splat('"');
-    const v_sq: Vec = @splat('\'');
-    const v_tab: Vec = @splat('\t');
-    const v_nl: Vec = @splat('\n');
-    const v_cr: Vec = @splat('\r');
 
     var i: usize = 0;
-    while (i < html.len) {
+
+    // Hot loop: while >= 32 bytes remain, all 16/32-byte SIMD loads/stores,
+    // branchless 2-byte whitespace flushes, and SWAR u64 tag/entity checks are
+    // guaranteed in-bounds. Cold paths take/return state by value so hot vars
+    // stay in registers.
+    while (i + 32 <= html.len) {
         const c = html[i];
         if (c == '<') {
             var pos = i + 1;
-            if (pos >= html.len) break;
-
-            // HTML comment: `<!-- ... -->`
-            if (html[pos] == '!' and pos + 3 <= html.len and html[pos + 1] == '-' and html[pos + 2] == '-') {
-                if (std.mem.indexOfPos(u8, html, pos + 3, "-->")) |end_idx| {
-                    i = end_idx + 3;
-                } else {
-                    break;
-                }
+            const first = html[pos];
+            if (first == '!') {
+                @branchHint(.unlikely);
+                i = skipCommentOrBang(html, i);
                 continue;
             }
 
-            // Single-pass tag name scan & classification (skip tags + block tags).
-            const is_closing = html[pos] == '/';
-            if (is_closing) pos += 1;
-            const name_start = pos;
+            const is_closing = first == '/';
+            pos += @intFromBool(is_closing);
 
-            var name_end: usize = undefined;
-            var tag_end: usize = undefined;
-
-            // Fast 16-byte SIMD tag scan: handles tags whose closing `>` falls
-            // within 16 bytes of `name_start` without quotes in O(1).
-            if (pos + 16 <= html.len) {
-                const tchunk: Vec = html[pos..][0..16].*;
-                const gt_mask: u16 = @bitCast(tchunk == v_gt);
-                const q_mask: u16 = @bitCast((tchunk == v_dq) | (tchunk == v_sq));
-                if (gt_mask != 0 and (q_mask == 0 or @ctz(q_mask) > @ctz(gt_mask))) {
-                    const gt_off: usize = @ctz(gt_mask);
-                    const stop_mask: u16 = gt_mask | @as(u16, @bitCast(
-                        (tchunk == v_sl) | (tchunk == v_sp) | (tchunk == v_tab) | (tchunk == v_nl) | (tchunk == v_cr),
-                    ));
-                    name_end = name_start + @ctz(stop_mask);
-                    tag_end = name_start + gt_off;
-                } else {
-                    var has_quote = false;
-                    while (pos < html.len) : (pos += 1) {
-                        const cls = tag_char_class[html[pos]];
-                        if (cls != 0) {
-                            if (cls == 1) break;
-                            has_quote = true;
-                        }
-                    }
-                    name_end = pos;
-                    tag_end = if (!has_quote and pos < html.len and html[pos] == '>')
-                        pos
-                    else
-                        findTagEnd(html, if (has_quote) i + 1 else pos) orelse break;
+            // Pure-GPR SWAR tag scanner (zero XMM->GPR domain crossing):
+            // Load 8 bytes starting at `pos` and locate `>` (0x3e) in 4 GPR ops.
+            const w: u64 = @bitCast(html[pos..][0..8].*);
+            // Ultra-fast branchless 1-char tag path (`<p>`, `</p>`, `<b>`, `</b>`, `<a>`, `<i>`):
+            if ((w & 0xff00) == 0x3e00) {
+                const b0: u8 = @truncate(w);
+                if (b0 >= '0') {
+                    i = pos + 2;
+                    const is_p: u8 = @intFromBool((b0 | 0x20) == 'p');
+                    out_len -= @as(usize, @intFromBool(ws == .none)) &
+                        @as(usize, is_p) &
+                        @as(usize, @intFromBool(out_ptr[out_len -| 1] == ' '));
+                    ws = tag_ws_table[is_p][@backingInt(ws)];
+                    continue;
                 }
-            } else {
-                var has_quote = false;
-                while (pos < html.len) : (pos += 1) {
-                    const cls = tag_char_class[html[pos]];
-                    if (cls != 0) {
-                        if (cls == 1) break;
-                        has_quote = true;
-                    }
-                }
-                name_end = pos;
-                tag_end = if (!has_quote and pos < html.len and html[pos] == '>')
-                    pos
-                else
-                    findTagEnd(html, if (has_quote) i + 1 else pos) orelse break;
             }
 
-            const name = html[name_start..name_end];
-            const tag_kind = classifyTag(name, is_closing);
+            const gt_xor: u64 = w ^ 0x3e3e_3e3e_3e3e_3e3e;
+            const gt_has: u64 = (gt_xor -% 0x0101_0101_0101_0101) & ~gt_xor & 0x8080_8080_8080_8080;
 
-            switch (tag_kind) {
-                .skip_script, .skip_style, .skip_noscript, .skip_svg => {
-                    const self_closing = tag_end > name_end and html[tag_end - 1] == '/';
-                    i = tag_end + 1;
-                    if (!self_closing) {
-                        i = findClosingTag(html, i, tag_kind) orelse html.len;
+            if (gt_has != 0) {
+                const gt_lsb: u64 = gt_has & (0 -% gt_has);
+                const mask: u64 = (gt_lsb >> 7) -% 1;
+                const name_w: u64 = (w | 0x2020_2020_2020_2020) & mask;
+                const slot: usize = @truncate((name_w *% tag_hash_magic) >> 58);
+                const e = tag_table64[slot];
+                const gt_off: usize = @as(usize, @ctz(gt_has)) >> 3;
+
+                if (e.expected == name_w) {
+                    const kind = @backingInt(e.kind);
+                    i = pos + gt_off + 1;
+                    if (kind < 3) {
+                        trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
+                        ws = tag_ws_table[kind][@backingInt(ws)];
+                    } else if (!is_closing) {
+                        i = findClosingTagInline(html, i, kind);
                     }
-                },
-                .block => {
-                    i = tag_end + 1;
-                    if (has_content) {
-                        if (pending_newlines == 0) {
-                            pending_newlines = 1;
-                            from_block = true;
-                        }
-                        pending_space = false;
+                    continue;
+                }
+
+                // Pure inline tag fast path (`<span>`, `<td>`, `<ul>`, etc.):
+                const filled: u64 = (w & mask) | (~mask & 0x6161_6161_6161_6161);
+                const has_low: u64 = (filled -% 0x3030_3030_3030_3030) & ~filled & 0x8080_8080_8080_8080;
+                if (has_low == 0) {
+                    i = pos + gt_off + 1;
+                    continue;
+                }
+            }
+
+            // Attribute or >=8-byte tag fallback (`<div class="...">`, `<noscript>`, `<blockquote>`, `<br/>`).
+            const res = scanTagSlow(html, i, pos, w);
+            if (res.tag_end == html.len) {
+                i = html.len;
+                break;
+            }
+            const name_len = res.name_len;
+            const tag_end = res.tag_end;
+            i = tag_end + 1;
+            if (name_len > 0 and name_len <= 7) {
+                const shift: u6 = @intCast(name_len * 8);
+                const mask: u64 = (@as(u64, 1) << shift) -% 1;
+                const name_w: u64 = (w | 0x2020_2020_2020_2020) & mask;
+                const slot: usize = @truncate((name_w *% tag_hash_magic) >> 58);
+                const e = tag_table64[slot];
+                if (e.expected == name_w) {
+                    const kind = @backingInt(e.kind);
+                    if (kind < 3) {
+                        trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
+                        ws = tag_ws_table[kind][@backingInt(ws)];
+                    } else if (!is_closing and !(tag_end > pos + name_len and html[tag_end - 1] == '/')) {
+                        i = findClosingTagInline(html, i, kind);
                     }
-                },
-                .br => {
-                    i = tag_end + 1;
-                    if (has_content) {
-                        if (pending_newlines < 2) pending_newlines += 1;
-                        from_block = false;
-                        pending_space = false;
-                    }
-                },
-                .none => {
-                    i = tag_end + 1;
-                },
+                }
+            } else if (name_len == 8 and !is_closing and eqlLowerFixed("noscript", html[pos..][0..8])) {
+                if (!(tag_end > pos + 8 and html[tag_end - 1] == '/')) {
+                    i = findClosingTagInline(html, i, @backingInt(TagKind.skip_noscript));
+                }
+            } else if (name_len == 10 and eqlLowerFixed("blockquote", html[pos..][0..10])) {
+                trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
+                ws = tag_ws_table[1][@backingInt(ws)];
             }
             continue;
         }
 
         if (c > ' ' and c != '&') {
-            // Plain-text run: flush pending whitespace once, then stream 32 bytes
-            // (2x16-byte SIMD) directly into `out_ptr`. Single spaces followed by
-            // plain bytes are bridged directly inside the vector mask.
-            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-            has_content = true;
+            flushWsFast(out_ptr, &out_len, &ws);
 
+            // Peeled first 16-byte chunk: `i + 32 <= html.len` is already known and
+            // `c > ' '` guarantees no leading space. Short runs (<16B) finish in one
+            // vector without entering the 32-byte streaming loop.
+            const first_c: Vec = html[i..][0..16].*;
+            out_ptr[out_len..][0..16].* = first_c;
+            const fsp: u16 = @bitCast((first_c < v_sp) | (first_c == v_lt) | (first_c == v_amp));
+            const fws: u16 = @bitCast(first_c == v_sp);
+            const fm: u16 = fsp | (fws & (fws >> 1));
+            if (fm != 0) {
+                const step: usize = @ctz(fm);
+                i += step;
+                out_len += step;
+                continue;
+            }
+            i += 16;
+            out_len += 16;
+
+            // Zero-false-break 2x16-byte SIMD plain-text streamer for longer prose runs:
+            var prev_sp: u16 = fws >> 15;
             while (i + 32 <= html.len) {
                 const c0: Vec = html[i..][0..16].*;
                 out_ptr[out_len..][0..16].* = c0;
                 const sp0: u16 = @bitCast((c0 < v_sp) | (c0 == v_lt) | (c0 == v_amp));
                 const ws0: u16 = @bitCast(c0 == v_sp);
-                const m0: u16 = sp0 | (ws0 & ((ws0 >> 1) | (sp0 >> 1) | 0x8000));
+                const m0: u16 = sp0 | (ws0 & ((ws0 >> 1) | prev_sp));
                 if (m0 != 0) {
                     const step: usize = @ctz(m0);
                     i += step;
@@ -489,7 +646,7 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
                 out_ptr[out_len + 16 ..][0..16].* = c1;
                 const sp1: u16 = @bitCast((c1 < v_sp) | (c1 == v_lt) | (c1 == v_amp));
                 const ws1: u16 = @bitCast(c1 == v_sp);
-                const m1: u16 = sp1 | (ws1 & ((ws1 >> 1) | (sp1 >> 1) | 0x8000));
+                const m1: u16 = sp1 | (ws1 & ((ws1 >> 1) | (ws0 >> 15)));
                 if (m1 != 0) {
                     const step: usize = 16 + @ctz(m1);
                     i += step;
@@ -497,198 +654,62 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
                     break;
                 }
 
+                prev_sp = ws1 >> 15;
                 i += 32;
                 out_len += 32;
-            } else {
-                while (i + 16 <= html.len) {
-                    const chunk: Vec = html[i..][0..16].*;
-                    out_ptr[out_len..][0..16].* = chunk;
-                    const special: u16 = @bitCast((chunk < v_sp) | (chunk == v_lt) | (chunk == v_amp));
-                    const spaces: u16 = @bitCast(chunk == v_sp);
-                    const bad_space: u16 = spaces & ((spaces >> 1) | (special >> 1) | 0x8000);
-                    const mask: u16 = special | bad_space;
-                    if (mask == 0) {
-                        i += 16;
-                        out_len += 16;
-                        continue;
-                    }
-                    const step: usize = @ctz(mask);
-                    i += step;
-                    out_len += step;
-                    break;
-                } else {
-                    while (i < html.len) {
-                        const ch = html[i];
-                        if (ch <= ' ' or ch == '<' or ch == '&') break;
-                        out_ptr[out_len] = ch;
-                        out_len += 1;
-                        i += 1;
-                    }
-                }
+            }
+            continue;
+        }
+
+        if (c == ' ') {
+            if (ws == .none and out_ptr[out_len - 1] != ' ') {
+                ws = .space;
+            }
+            i += 1;
+            if (html[i] == ' ' or html[i] == '\t') {
+                @branchHint(.unlikely);
+                i = skipSpacesSimd(html, i + 1);
             }
             continue;
         }
 
         if (c == '&') {
-            if (i + 3 < html.len) {
-                switch (html[i + 1]) {
-                    'a' => {
-                        if (i + 4 < html.len and @as(u32, @bitCast(html[i + 1 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "amp;".*)))) {
-                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-                            out_ptr[out_len] = '&';
-                            out_len += 1;
-                            has_content = true;
-                            i += 5;
-                            continue;
-                        }
-                        if (i + 5 < html.len and @as(u32, @bitCast(html[i + 2 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "pos;".*)))) {
-                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-                            out_ptr[out_len] = '\'';
-                            out_len += 1;
-                            has_content = true;
-                            i += 6;
-                            continue;
-                        }
-                    },
-                    'l' => {
-                        if (html[i + 2] == 't' and html[i + 3] == ';') {
-                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-                            out_ptr[out_len] = '<';
-                            out_len += 1;
-                            has_content = true;
-                            i += 4;
-                            continue;
-                        }
-                    },
-                    'g' => {
-                        if (html[i + 2] == 't' and html[i + 3] == ';') {
-                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-                            out_ptr[out_len] = '>';
-                            out_len += 1;
-                            has_content = true;
-                            i += 4;
-                            continue;
-                        }
-                    },
-                    'q' => {
-                        if (i + 5 < html.len and @as(u32, @bitCast(html[i + 2 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "uot;".*)))) {
-                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-                            out_ptr[out_len] = '"';
-                            out_len += 1;
-                            has_content = true;
-                            i += 6;
-                            continue;
-                        }
-                    },
-                    'n' => {
-                        if (i + 5 < html.len and @as(u32, @bitCast(html[i + 2 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "bsp;".*)))) {
-                            if (has_content and pending_newlines == 0) {
-                                pending_space = true;
-                            }
-                            i += 6;
-                            continue;
-                        }
-                    },
-                    '#' => {
-                        if (decodeNumericEntity(html, i)) |decoded| {
-                            i = decoded.next;
-                            for (decoded.bytes[0..decoded.len]) |b| {
-                                switch (b) {
-                                    '\n', '\r' => {
-                                        if (has_content) {
-                                            if (from_block) {
-                                                from_block = false;
-                                            } else if (pending_newlines < 2) {
-                                                pending_newlines += 1;
-                                            }
-                                            pending_space = false;
-                                        }
-                                    },
-                                    ' ', '\t' => {
-                                        if (has_content and pending_newlines == 0) {
-                                            pending_space = true;
-                                        }
-                                    },
-                                    else => {
-                                        flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-                                        out_ptr[out_len] = b;
-                                        out_len += 1;
-                                        has_content = true;
-                                    },
-                                }
-                            }
-                            continue;
-                        }
-                    },
-                    else => {},
-                }
+            const next = html[i + 1];
+            const is_amp = @as(u32, @bitCast(html[i + 1 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "amp;".*)));
+            if (is_amp or !is_entity_start[next]) {
+                flushWsFast(out_ptr, &out_len, &ws);
+                out_ptr[out_len] = '&';
+                out_len += 1;
+                i += if (is_amp) @as(usize, 5) else 1;
+            } else {
+                const st = decodeEntitySlow(html, i, out_ptr, out_len, ws);
+                i = st.i;
+                out_len = st.out_len;
+                ws = st.ws;
             }
-            // Literal '&' (unrecognized entity).
-            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-            out_ptr[out_len] = '&';
-            out_len += 1;
-            has_content = true;
+            continue;
+        }
+
+        if (c == '\n') {
+            trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
+            ws = nl_ws_next[@backingInt(ws)];
             i += 1;
             continue;
         }
 
-        // c <= ' '
-        if (c == ' ' or c == '\t') {
-            if (has_content and pending_newlines == 0) {
-                pending_space = true;
-            }
-            i += 1;
-            if (i < html.len and (html[i] == ' ' or html[i] == '\t')) {
-                i += 1;
-                while (i + 16 <= html.len) {
-                    const wchunk: Vec = html[i..][0..16].*;
-                    const non_ws: u16 = @bitCast((wchunk != v_sp) & (wchunk != v_tab));
-                    if (non_ws != 0) {
-                        i += @ctz(non_ws);
-                        break;
-                    }
-                    i += 16;
-                } else {
-                    while (i < html.len and (html[i] == ' ' or html[i] == '\t')) : (i += 1) {}
-                }
-            }
-            continue;
-        }
-        if (c == '\n') {
-            if (has_content) {
-                if (from_block) {
-                    from_block = false;
-                } else if (pending_newlines < 2) {
-                    pending_newlines += 1;
-                }
-                pending_space = false;
-            }
-            i += 1;
-            continue;
-        }
-        if (c == '\r') {
-            if (i + 1 < html.len and html[i + 1] == '\n') {
-                i += 2;
-            } else {
-                i += 1;
-            }
-            if (has_content) {
-                if (from_block) {
-                    from_block = false;
-                } else if (pending_newlines < 2) {
-                    pending_newlines += 1;
-                }
-                pending_space = false;
-            }
-            continue;
-        }
-        // Other control characters (0x00..0x1f except \t, \n, \r): emit literally.
-        flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-        out_ptr[out_len] = c;
-        out_len += 1;
-        has_content = true;
-        i += 1;
+        const st = handleRareControl(html, i, c, out_ptr, out_len, ws);
+        i = st.i;
+        out_len = st.out_len;
+        ws = st.ws;
     }
+
+    if (i < html.len) {
+        const st = stripHtmlTail(html, i, out_ptr, out_len, ws);
+        out_len = st.out_len;
+        ws = st.ws;
+    }
+
+    trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
 
     if (out_len == html.len) return buf;
     if (allocator.resize(buf, out_len)) return buf[0..out_len];
@@ -698,14 +719,353 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
     return shrunk;
 }
 
-const TagKind = enum {
-    none,
-    block,
-    br,
-    skip_script,
-    skip_style,
-    skip_noscript,
-    skip_svg,
+noinline fn handleRareControl(html: []const u8, i_in: usize, c: u8, out_ptr: [*]u8, out_len_in: usize, ws_in: WsState) LoopState {
+    var i = i_in;
+    var out_len = out_len_in;
+    var ws = ws_in;
+    if (c == '\t') {
+        if (ws == .none and out_ptr[out_len - 1] != ' ') {
+            ws = .space;
+        }
+        i += 1;
+        if (i < html.len and (html[i] == ' ' or html[i] == '\t')) {
+            i = skipSpacesSimd(html, i + 1);
+        }
+    } else if (c == '\r') {
+        i += 1 + @as(usize, @intFromBool(i + 1 < html.len and html[i + 1] == '\n'));
+        trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
+        ws = nl_ws_next[@backingInt(ws)];
+    } else {
+        flushWsFast(out_ptr, &out_len, &ws);
+        out_ptr[out_len] = c;
+        out_len += 1;
+        i += 1;
+    }
+    return .{ .i = i, .out_len = out_len, .ws = ws };
+}
+
+const TagScanResult = struct {
+    name_len: usize,
+    tag_end: usize,
+};
+
+noinline fn skipCommentOrBang(html: []const u8, lt_pos: usize) usize {
+    const pos = lt_pos + 1;
+    if (pos + 3 <= html.len and html[pos + 1] == '-' and html[pos + 2] == '-') {
+        if (std.mem.indexOfPos(u8, html, pos + 3, "-->")) |end_idx| {
+            return end_idx + 3;
+        }
+        return html.len;
+    }
+    const end = findTagEnd(html, pos) orelse return html.len;
+    return end + 1;
+}
+
+noinline fn scanTagSlow(html: []const u8, lt_pos: usize, name_start: usize, w: u64) TagScanResult {
+    // SWAR fast path for tags with attributes (e.g. `<div class="...">`, `<a href="...">`):
+    // if a space appears within the first 8 bytes and no quote precedes it, skip the scalar loop.
+    if (w != 0) {
+        const sp_xor: u64 = w ^ 0x2020_2020_2020_2020;
+        const sp_has: u64 = (sp_xor -% 0x0101_0101_0101_0101) & ~sp_xor & 0x8080_8080_8080_8080;
+        if (sp_has != 0) {
+            const sp_lsb: u64 = sp_has & (0 -% sp_has);
+            const mask: u64 = (sp_lsb >> 7) -% 1;
+            const filled: u64 = (w & mask) | (~mask & 0x6161_6161_6161_6161);
+            const has_low: u64 = (filled -% 0x3030_3030_3030_3030) & ~filled & 0x8080_8080_8080_8080;
+            if (has_low == 0) {
+                const name_len: usize = @as(usize, @ctz(sp_has)) >> 3;
+                const tag_end = findTagEnd(html, name_start + name_len) orelse html.len;
+                return .{ .name_len = name_len, .tag_end = tag_end };
+            }
+        }
+    }
+    var pos = name_start;
+    var has_quote = false;
+    while (pos < html.len) : (pos += 1) {
+        const cls = tag_char_class[html[pos]];
+        if (cls != 0) {
+            if (cls == 1) break;
+            has_quote = true;
+        }
+    }
+    const name_len = pos - name_start;
+    const tag_end = if (!has_quote and pos < html.len and html[pos] == '>')
+        pos
+    else
+        findTagEnd(html, if (has_quote) lt_pos + 1 else pos) orelse html.len;
+    return .{ .name_len = name_len, .tag_end = tag_end };
+}
+
+noinline fn skipSpacesSimd(html: []const u8, start: usize) usize {
+    const Vec = @Vector(16, u8);
+    const v_sp: Vec = @splat(' ');
+    const v_tab: Vec = @splat('\t');
+    var i = start;
+    while (i + 16 <= html.len) {
+        const wchunk: Vec = html[i..][0..16].*;
+        const non_ws: u16 = @bitCast((wchunk != v_sp) & (wchunk != v_tab));
+        if (non_ws != 0) return i + @ctz(non_ws);
+        i += 16;
+    }
+    while (i < html.len and (html[i] == ' ' or html[i] == '\t')) : (i += 1) {}
+    return i;
+}
+
+noinline fn decodeEntitySlow(html: []const u8, i: usize, out_ptr: [*]u8, out_len_in: usize, ws_in: WsState) LoopState {
+    var out_len = out_len_in;
+    var ws = ws_in;
+    if (i + 3 < html.len) {
+        switch (html[i + 1]) {
+            'a' => {
+                if (i + 4 < html.len and @as(u32, @bitCast(html[i + 1 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "amp;".*)))) {
+                    flushWs(out_ptr, &out_len, &ws);
+                    out_ptr[out_len] = '&';
+                    out_len += 1;
+                    return .{ .i = i + 5, .out_len = out_len, .ws = ws };
+                }
+                if (i + 5 < html.len and @as(u32, @bitCast(html[i + 2 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "pos;".*)))) {
+                    flushWs(out_ptr, &out_len, &ws);
+                    out_ptr[out_len] = '\'';
+                    out_len += 1;
+                    return .{ .i = i + 6, .out_len = out_len, .ws = ws };
+                }
+            },
+            'l' => {
+                if (html[i + 2] == 't' and html[i + 3] == ';') {
+                    flushWs(out_ptr, &out_len, &ws);
+                    out_ptr[out_len] = '<';
+                    out_len += 1;
+                    return .{ .i = i + 4, .out_len = out_len, .ws = ws };
+                }
+            },
+            'g' => {
+                if (html[i + 2] == 't' and html[i + 3] == ';') {
+                    flushWs(out_ptr, &out_len, &ws);
+                    out_ptr[out_len] = '>';
+                    out_len += 1;
+                    return .{ .i = i + 4, .out_len = out_len, .ws = ws };
+                }
+            },
+            'q' => {
+                if (i + 5 < html.len and @as(u32, @bitCast(html[i + 2 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "uot;".*)))) {
+                    flushWs(out_ptr, &out_len, &ws);
+                    out_ptr[out_len] = '"';
+                    out_len += 1;
+                    return .{ .i = i + 6, .out_len = out_len, .ws = ws };
+                }
+            },
+            'n' => {
+                if (i + 5 < html.len and @as(u32, @bitCast(html[i + 2 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "bsp;".*)))) {
+                    if (ws == .none and out_ptr[out_len - 1] != ' ') {
+                        ws = .space;
+                    }
+                    return .{ .i = i + 6, .out_len = out_len, .ws = ws };
+                }
+            },
+            '#' => {
+                if (decodeNumericEntity(html, i)) |decoded| {
+                    for (decoded.bytes[0..decoded.len]) |b| {
+                        switch (b) {
+                            '\n', '\r' => {
+                                trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
+                                ws = nl_ws_next[@backingInt(ws)];
+                            },
+                            ' ', '\t' => {
+                                if (ws == .none and out_ptr[out_len - 1] != ' ') {
+                                    ws = .space;
+                                }
+                            },
+                            else => {
+                                flushWs(out_ptr, &out_len, &ws);
+                                out_ptr[out_len] = b;
+                                out_len += 1;
+                            },
+                        }
+                    }
+                    return .{ .i = decoded.next, .out_len = out_len, .ws = ws };
+                }
+            },
+            else => {},
+        }
+    }
+    flushWs(out_ptr, &out_len, &ws);
+    out_ptr[out_len] = '&';
+    out_len += 1;
+    return .{ .i = i + 1, .out_len = out_len, .ws = ws };
+}
+
+noinline fn stripHtmlTail(html: []const u8, start: usize, out_ptr: [*]u8, out_len_in: usize, ws_in: WsState) LoopState {
+    var i = start;
+    var out_len = out_len_in;
+    var ws = ws_in;
+    while (i < html.len) {
+        const c = html[i];
+        if (c == '<') {
+            var pos = i + 1;
+            if (pos >= html.len) break;
+
+            const first = html[pos];
+            if (first == '!') {
+                i = skipCommentOrBang(html, i);
+                continue;
+            }
+
+            const is_closing = first == '/';
+            if (is_closing) {
+                pos += 1;
+                if (pos >= html.len) break;
+            }
+            const name_start = pos;
+            const res = scanTagSlow(html, i, name_start, 0);
+            if (res.tag_end == html.len) break;
+
+            const name_end = name_start + res.name_len;
+            const tag_kind = classifyTag(html[name_start..name_end], is_closing);
+            i = res.tag_end + 1;
+            const kind = @backingInt(tag_kind);
+            if (kind < 3) {
+                const trim_bit: usize = @as(usize, @intFromBool(ws == .none)) &
+                    @as(usize, @intFromBool(kind != 0)) &
+                    @as(usize, @intFromBool(out_ptr[out_len -| 1] == ' '));
+                out_len -= trim_bit;
+                ws = tag_ws_table[kind][@backingInt(ws)];
+            } else if (!(res.tag_end > name_end and html[res.tag_end - 1] == '/')) {
+                i = findClosingTagInline(html, i, kind);
+            }
+            continue;
+        }
+
+        if (c > ' ' and c != '&') {
+            flushWs(out_ptr, &out_len, &ws);
+            while (i < html.len) {
+                const ch = html[i];
+                if (ch <= ' ' or ch == '<' or ch == '&') break;
+                out_ptr[out_len] = ch;
+                out_len += 1;
+                i += 1;
+            }
+            continue;
+        }
+
+        if (c == ' ' or c == '\t') {
+            if (ws == .none and out_ptr[out_len - 1] != ' ') {
+                ws = .space;
+            }
+            i += 1;
+            while (i < html.len and (html[i] == ' ' or html[i] == '\t')) : (i += 1) {}
+            continue;
+        }
+
+        if (c == '&') {
+            const st = decodeEntitySlow(html, i, out_ptr, out_len, ws);
+            i = st.i;
+            out_len = st.out_len;
+            ws = st.ws;
+            continue;
+        }
+
+        if (c == '\n') {
+            trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
+            ws = nl_ws_next[@backingInt(ws)];
+            i += 1;
+            continue;
+        }
+        if (c == '\r') {
+            if (i + 1 < html.len and html[i + 1] == '\n') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
+            ws = nl_ws_next[@backingInt(ws)];
+            continue;
+        }
+        flushWs(out_ptr, &out_len, &ws);
+        out_ptr[out_len] = c;
+        out_len += 1;
+        i += 1;
+    }
+    return .{ .i = i, .out_len = out_len, .ws = ws };
+}
+
+const TagKind = enum(u8) {
+    none = 0,
+    block = 1,
+    br = 2,
+    skip_script = 3,
+    skip_style = 4,
+    skip_noscript = 5,
+    skip_svg = 6,
+};
+
+/// 16-byte power-of-two entry for O(1) SWAR tag classification (lengths 1..7,
+/// including `h1`..`h6` directly). Empty slots use `expected = 0xffff_ffff_ffff_ffff`
+/// which can never equal any 1..7-byte masked `name_w` (whose top byte is always 0).
+const TagTable64Entry = extern struct {
+    expected: u64 = 0xffff_ffff_ffff_ffff,
+    kind: TagKind = .none,
+    _pad: [7]u8 = @splat(0),
+};
+
+const TagHashSpec = struct { name: []const u8, kind: TagKind };
+const tag_hash_specs = [_]TagHashSpec{
+    .{ .name = "p", .kind = .block },
+    .{ .name = "br", .kind = .br },
+    .{ .name = "li", .kind = .block },
+    .{ .name = "tr", .kind = .block },
+    .{ .name = "h1", .kind = .block },
+    .{ .name = "h2", .kind = .block },
+    .{ .name = "h3", .kind = .block },
+    .{ .name = "h4", .kind = .block },
+    .{ .name = "h5", .kind = .block },
+    .{ .name = "h6", .kind = .block },
+    .{ .name = "div", .kind = .block },
+    .{ .name = "pre", .kind = .block },
+    .{ .name = "svg", .kind = .skip_svg },
+    .{ .name = "style", .kind = .skip_style },
+    .{ .name = "script", .kind = .skip_script },
+    .{ .name = "section", .kind = .block },
+    .{ .name = "article", .kind = .block },
+};
+
+fn packTagLower(comptime s: []const u8) u64 {
+    var bytes: [8]u8 = @splat(0);
+    for (s, 0..) |ch, idx| {
+        bytes[idx] = ch | 0x20;
+    }
+    return @bitCast(bytes);
+}
+
+const tag_hash_magic: u64 = blk: {
+    @setEvalBranchQuota(100_000);
+    var seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    while (true) : (seed +%= 0x517c_c1b7_2722_0a95) {
+        var used: [64]bool = @splat(false);
+        var ok = true;
+        for (tag_hash_specs) |s| {
+            const key = packTagLower(s.name);
+            const slot: usize = @truncate((key *% seed) >> 58);
+            if (used[slot]) {
+                ok = false;
+                break;
+            }
+            used[slot] = true;
+        }
+        if (ok) break :blk seed;
+    }
+};
+
+const tag_table64: [64]TagTable64Entry = blk: {
+    var tbl: [64]TagTable64Entry = @splat(.{});
+    for (tag_hash_specs) |s| {
+        const key = packTagLower(s.name);
+        const slot: usize = @truncate((key *% tag_hash_magic) >> 58);
+        tbl[slot] = .{
+            .expected = key,
+            .kind = s.kind,
+        };
+    }
+    break :blk tbl;
 };
 
 inline fn isTagNameEnd(c: u8) bool {
@@ -802,40 +1162,6 @@ inline fn findByteSimd(haystack: []const u8, from: usize, needle: u8) ?usize {
     return null;
 }
 
-inline fn findClosingTag(html: []const u8, from: usize, kind: TagKind) ?usize {
-    const name_len: usize = switch (kind) {
-        .skip_svg => 3,
-        .skip_style => 5,
-        .skip_script => 6,
-        .skip_noscript => 8,
-        else => unreachable,
-    };
-    var pos = from;
-    while (pos + 2 + name_len <= html.len) {
-        const rel = findByteSimd(html, pos, '<') orelse return null;
-        const name_start = rel + 2;
-        const name_end = name_start + name_len;
-        if (name_end <= html.len and html[rel + 1] == '/') {
-            const matched = switch (kind) {
-                .skip_svg => eqlLowerFixed("svg", html[name_start..name_end]),
-                .skip_style => eqlLowerFixed("style", html[name_start..name_end]),
-                .skip_script => eqlLowerFixed("script", html[name_start..name_end]),
-                .skip_noscript => eqlLowerFixed("noscript", html[name_start..name_end]),
-                else => unreachable,
-            };
-            if (matched and name_end < html.len) {
-                if (html[name_end] == '>') return name_end + 1;
-                if (isTagNameEnd(html[name_end])) {
-                    const gt = findByteSimd(html, name_end, '>') orelse return null;
-                    return gt + 1;
-                }
-            }
-        }
-        pos = rel + 1;
-    }
-    return null;
-}
-
 fn findTagEnd(html: []const u8, start: usize) ?usize {
     var i = start;
     const Vec = @Vector(16, u8);
@@ -843,43 +1169,60 @@ fn findTagEnd(html: []const u8, start: usize) ?usize {
     const v_dq: Vec = @splat('"');
     const v_sq: Vec = @splat('\'');
 
-    while (i < html.len) {
-        while (i + 32 <= html.len) {
-            const c0: Vec = html[i..][0..16].*;
-            const m0: u16 = @bitCast((c0 == v_gt) | (c0 == v_dq) | (c0 == v_sq));
-            if (m0 != 0) {
-                i += @ctz(m0);
-                break;
-            }
-            const c1: Vec = html[i + 16 ..][0..16].*;
-            const m1: u16 = @bitCast((c1 == v_gt) | (c1 == v_dq) | (c1 == v_sq));
-            if (m1 != 0) {
-                i += 16 + @ctz(m1);
-                break;
-            }
-            i += 32;
-        } else {
-            while (i + 16 <= html.len) {
-                const chunk: Vec = html[i..][0..16].*;
-                const mask: u16 = @bitCast((chunk == v_gt) | (chunk == v_dq) | (chunk == v_sq));
-                if (mask != 0) {
-                    i += @ctz(mask);
-                    break;
-                }
-                i += 16;
-            } else {
-                while (i < html.len) : (i += 1) {
-                    const c = html[i];
-                    if (c == '>') return i;
-                    if (c == '"' or c == '\'') break;
-                }
-                if (i >= html.len) return null;
-            }
+    while (i + 16 <= html.len) {
+        const chunk: Vec = html[i..][0..16].*;
+        const gt_m: u16 = @bitCast(chunk == v_gt);
+        const dq_m: u16 = @bitCast(chunk == v_dq);
+        const sq_m: u16 = @bitCast(chunk == v_sq);
+        const q_m: u16 = dq_m | sq_m;
+
+        if (gt_m != 0 and (q_m == 0 or (q_m & ((gt_m & (0 -% gt_m)) -% 1)) == 0)) {
+            return i + @ctz(gt_m);
         }
+        if (q_m == 0) {
+            i += 16;
+            continue;
+        }
+
+        // Resolve quotes within this 16-byte chunk without reloading.
+        var pos_in_chunk: u5 = 0;
+        while (pos_in_chunk < 16) {
+            const active_mask: u16 = @as(u16, 0xffff) << @intCast(pos_in_chunk);
+            const g_rem: u16 = gt_m & active_mask;
+            const q_rem: u16 = q_m & active_mask;
+            if (g_rem != 0 and (q_rem == 0 or (q_rem & ((g_rem & (0 -% g_rem)) -% 1)) == 0)) {
+                return i + @ctz(g_rem);
+            }
+            if (q_rem == 0) {
+                i += 16;
+                break;
+            }
+            const q_off: u5 = @intCast(@ctz(q_rem));
+            const q_bit: u16 = @as(u16, 1) << @intCast(q_off);
+            const is_dq = (dq_m & q_bit) != 0;
+            if (q_off < 15) {
+                const after_q: u16 = @as(u16, 0xffff) << @intCast(q_off + 1);
+                const close_m: u16 = (if (is_dq) dq_m else sq_m) & after_q;
+                if (close_m != 0) {
+                    pos_in_chunk = @as(u5, @intCast(@ctz(close_m))) + 1;
+                    continue;
+                }
+            }
+            const close = findByteSimd(html, i + q_off + 1, if (is_dq) '"' else '\'') orelse return null;
+            i = close + 1;
+            break;
+        } else {
+            i += 16;
+        }
+    }
+
+    while (i < html.len) : (i += 1) {
         const c = html[i];
         if (c == '>') return i;
-        const close = findByteSimd(html, i + 1, c) orelse return null;
-        i = close + 1;
+        if (c == '"' or c == '\'') {
+            const close = findByteSimd(html, i + 1, c) orelse return null;
+            i = close;
+        }
     }
     return null;
 }

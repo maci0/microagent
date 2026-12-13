@@ -8,15 +8,15 @@ Complete 12-order-of-magnitude (`1` → `100B` bytes, 10x steps) sweep results a
 | --- | ---: | ---: | ---: | ---: | --- |
 | [`read`](read.md) | 17.97 s | 5.57 GB/s | 6.10 GB/s (100K) | 3.03 MB (3,028 kB) | [`read.svg`](../charts/tools/read.svg) |
 | [`write`](write.md) | 409.3 ms | 244.3 GB/s | 443.5 GB/s (100M) | 3.03 MB (3,028 kB) | [`write.svg`](../charts/tools/write.svg) |
-| [`edit`](edit.md) | 15.60 s | 6.41 GB/s | 6.41 GB/s (100B) | 3.10 MB → 4.12 MB | [`edit.svg`](../charts/tools/edit.svg) |
-| [`multi_edit`](multi_edit.md) | 84.96 s | 1.18 GB/s | 2.30 GB/s (10M) | 3.10 MB → 4.12 MB | [`multi_edit.svg`](../charts/tools/multi_edit.svg) |
+| [`edit`](edit.md) | 7.92 s | 12.63 GB/s | 12.63 GB/s (100B) | 3.52 MB → 4.54 MB | [`edit.svg`](../charts/tools/edit.svg) |
+| [`multi_edit`](multi_edit.md) | 21.28 s | 4.70 GB/s | 4.76 GB/s (10B) | 3.52 MB → 4.61 MB | [`multi_edit.svg`](../charts/tools/multi_edit.svg) |
 | [`todo`](todo.md) | 25.75 s | 3.88 GB/s | 4.01 GB/s (1M) | 3.58 MB (3,576 kB) | [`todo.svg`](../charts/tools/todo.svg) |
 | [`search`](search.md) | 581.4 ms | 172.0 GB/s | 360.9 GB/s (100M) | 3.03 MB → 3.04 MB | [`search.svg`](../charts/tools/search.svg) |
 | [`ast`](ast.md) | 519.4 ms | 192.5 GB/s | 408.6 GB/s (100M) | 3.03 MB → 3.12 MB | [`ast.svg`](../charts/tools/ast.svg) |
 | [`git`](git.md) | 2.50 s | 39.93 GB/s | 93.54 GB/s (1M) | 3.09 MB → 3.12 MB | [`git.svg`](../charts/tools/git.svg) |
-| [`bash`](bash.md) | 9.09 s (10B) | 1.10 GB/s | 1.15 GB/s (100K) | 3.64 MB → 3.65 MB | [`bash.svg`](../charts/tools/bash.svg) |
+| [`bash`](bash.md) | 31.67 s | 3.16 GB/s | 3.25 GB/s (100K) | 3.58 MB (3,584 kB) | [`bash.svg`](../charts/tools/bash.svg) |
 | [`outline`](outline.md) | 29.12 s | 3.43 GB/s | 3.56 GB/s (1M) | 3.61 MB → 3.62 MB | [`outline.svg`](../charts/tools/outline.svg) |
-| [`fetch`](fetch.md) | 12.61 s (10B) | 0.79 GB/s | 0.81 GB/s (100M) | 3.74 MB → 3.77 MB | [`fetch.svg`](../charts/tools/fetch.svg) |
+| [`fetch`](fetch.md) | 10.77 s (10B) | 0.93 GB/s | 0.94 GB/s (100M) | 3.68 MB → 3.71 MB | [`fetch.svg`](../charts/tools/fetch.svg) |
 | [`image`](image.md) | 52.43 s | 1.91 GB/s | 1.93 GB/s (10M) | 3.63 MB → 3.73 MB | [`image.svg`](../charts/tools/image.svg) |
 | [`subagent`](subagent.md) | 5.68 s | 17.60 GB/s | 18.42 GB/s (1M) | 3.25 MB → 3.36 MB | [`subagent.svg`](../charts/tools/subagent.svg) |
 | [`lsp`](lsp.md) | 39.52 s | 2.53 GB/s | 2.62 GB/s (100K) | 3.67 MB → 3.68 MB | [`lsp.svg`](../charts/tools/lsp.svg) |
@@ -34,7 +34,7 @@ Complete 12-order-of-magnitude (`1` → `100B` bytes, 10x steps) sweep results a
 | [`think`](think.md) | 5.22 s | 19.15 GB/s | 20.14 GB/s (1M) | 3.64 MB (3,636 kB) | [`think.svg`](../charts/tools/think.svg) |
 | [`http`](http.md) | 6.12 s | 16.35 GB/s | 16.52 GB/s (100M) | 3.64 MB → 3.68 MB | [`http.svg`](../charts/tools/http.svg) |
 | [`ask_user`](ask_user.md) | 8.81 s | 11.35 GB/s | 11.95 GB/s (1M) | 3.64 MB (3,636 kB) | [`ask_user.svg`](../charts/tools/ask_user.svg) |
-| [**All 28 concurrent** (280B agg)](concurrent-all.md) | 38.88 s | 7.20 GB/s (agg) | 7.20 GB/s (10B / 280B agg) | 12.07 MB → 14.44 MB (28t) | [`concurrent-all.svg`](../charts/tools/concurrent-all.svg) |
+| [**All 28 concurrent** (280B agg)](concurrent-all.md) | 36.51 s | 7.67 GB/s (agg) | 7.88 GB/s (100M / 2.8B agg) | 11.91 MB → 14.28 MB (28t) | [`concurrent-all.svg`](../charts/tools/concurrent-all.svg) |
 
 ## Core Engine Hotpaths (6 Kernels)
 
@@ -46,8 +46,8 @@ See [Core Engine 1 → 100B Benchmarks](core.md) and [`core-100b.svg`](../charts
 | [`terminal_safe`](core.md) | 10.25 s | 9.75 GB/s | 25.28 GB/s (10M) | 1.96 MB (1,960 kB) |
 | [`write_json_content`](core.md) | 11.68 s | 8.56 GB/s | 18.95 GB/s (10M) | 1.98 MB (1,976 kB) |
 | [`terminal_safe_answer`](core.md) | 13.85 s | 7.22 GB/s | 20.68 GB/s (10M) | 1.96 MB (1,956 kB) |
-| [`sse_content`](core.md) | 175.82 s | 0.57 GB/s | 1.29 GB/s (10K) | 1.64 MB (1,636 kB) |
-| [`sse_tool_args`](core.md) | 352.34 s | 0.28 GB/s | 0.50 GB/s (100K) | 0.95 MB (952 kB) |
+| [`sse_content`](core.md) | 14.75 s | 6.78 GB/s | 6.98 GB/s (1B) | 1.64 MB (1,644 kB) |
+| [`sse_tool_args`](core.md) | 74.58 s | 1.34 GB/s | 1.43 GB/s (100K) | 0.96 MB (960 kB) |
 
 ## Reproduce
 
