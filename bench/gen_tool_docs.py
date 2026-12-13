@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Generate per-tool, concurrent-all, and core-engine SVG charts and Markdown docs.
 
 Reads the 12-scale (1 -> 100B, 10x steps) sweep logs:
@@ -22,6 +21,7 @@ import argparse
 import html
 import math
 import pathlib
+import tempfile
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
@@ -104,13 +104,19 @@ TOOL_META: list[tuple[str, str, str, str]] = [
         "outline",
         "#56d364",
         "outline.extractOutline",
-        "SIMD-accelerated single-pass Zig symbol outline extraction (cap 60 symbols/chunk) across 16 KiB source buffers.",
+        (
+            "SIMD-accelerated single-pass Zig symbol outline extraction (cap 60 symbols/chunk) across "
+            "16 KiB source buffers."
+        ),
     ),
     (
         "fetch",
         "#ffa657",
         "fetch.isBlockedHost + fetch.stripHtmlToText",
-        "SSRF host guard paired with SIMD single-pass HTML-to-text tag/script/entity stripping across 64 KiB HTML chunks.",
+        (
+            "SSRF host guard paired with SIMD single-pass HTML-to-text tag/script/entity stripping "
+            "across 64 KiB HTML chunks."
+        ),
     ),
     (
         "image",
@@ -182,7 +188,10 @@ TOOL_META: list[tuple[str, str, str, str]] = [
         "file_ops",
         "#7ee787",
         "file_ops.validatePath",
-        "Zero-allocation path safety validation (rejecting root, NUL, and traversal) across 64 KiB workspace path lists.",
+        (
+            "Zero-allocation path safety validation (rejecting root, NUL, and traversal) across 64 "
+            "KiB workspace path lists."
+        ),
     ),
     (
         "stat",
@@ -271,7 +280,7 @@ def parse_tool_log(path: pathlib.Path) -> list[SweepRow]:
     rows: list[SweepRow] = []
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
-        if not line or "|" not in line or line.startswith("tool ") or line.startswith("-"):
+        if not line or "|" not in line or line.startswith(("tool ", "-")):
             continue
         parts = [p.strip() for p in line.split("|")]
         if len(parts) != 5:
@@ -296,7 +305,7 @@ def parse_core_log(path: pathlib.Path) -> list[SweepRow]:
     rows: list[SweepRow] = []
     for raw in path.read_text(encoding="utf-8").splitlines():
         line = raw.strip()
-        if not line or "|" not in line or line.startswith("kernel ") or line.startswith("-"):
+        if not line or "|" not in line or line.startswith(("kernel ", "-")):
             continue
         parts = [p.strip() for p in line.split("|")]
         if len(parts) != 6:
@@ -381,15 +390,16 @@ def fmt_tick(val: float) -> str:
     if val == 0:
         return "0"
     if val >= 10 and abs(val - round(val)) < 1e-6:
-        return f"{int(round(val))}"
+        return f"{round(val)}"
     if abs(val - round(val)) < 1e-6:
-        return f"{int(round(val))}"
+        return f"{round(val)}"
     if val >= 1:
         return f"{val:.1f}"
     return f"{val:.2f}"
 
 
-def render_tool_svg(
+# because: the chart layers share one coordinate system and draw in order
+def render_tool_svg(  # noqa: C901, PLR0912, PLR0915
     tool: str,
     color: str,
     kernel_name: str,
@@ -426,7 +436,8 @@ def render_tool_svg(
             f'  <line class="{cls}" x1="{plot_l:.1f}" y1="{ty:.1f}" x2="{plot_r:.1f}" y2="{ty:.1f}"/>'
         )
         left_grid_lines.append(
-            f'  <text class="axis-txt" x="{plot_l - 8:.1f}" y="{ty + 3.5:.1f}" text-anchor="end">{fmt_tick(tick)}</text>'
+            f'  <text class="axis-txt" x="{plot_l - 8:.1f}" y="{ty + 3.5:.1f}" '
+            f'text-anchor="end">{fmt_tick(tick)}</text>'
         )
 
     bar_elems: list[str] = []
@@ -439,10 +450,11 @@ def render_tool_svg(
         bh = max(1.5, (r.gbps / y_max) * plot_h) if r.gbps > 0 else 1.5
         by = plot_b - bh
         bx = cx - bar_w / 2.0
-        fill = color if i == n - 1 or i == peak_idx else color
+        fill = color
         opacity = "0.95" if (i == n - 1 or i == peak_idx) else "0.52"
         bar_elems.append(
-            f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" fill="{fill}" fill-opacity="{opacity}"/>'
+            f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" '
+            f'fill="{fill}" fill-opacity="{opacity}"/>'
         )
         poly_pts.append(f"{cx:.1f},{by:.1f}")
         x_labels.append(
@@ -469,7 +481,8 @@ def render_tool_svg(
     peak_lbl_y = max(plot_t - 4.0, peak_y - 10.0)
     if peak_idx == n - 1:
         annot_elems.append(
-            f'  <text class="val-accent" x="{plot_r:.1f}" y="{peak_lbl_y:.1f}" text-anchor="end">Peak &amp; {end_row.scale}: {fmt_gbps(end_row.gbps)}</text>'
+            f'  <text class="val-accent" x="{plot_r:.1f}" y="{peak_lbl_y:.1f}" text-anchor="end">Peak '
+            f"&amp; {end_row.scale}: {fmt_gbps(end_row.gbps)}</text>"
         )
     else:
         anchor = "middle"
@@ -480,7 +493,8 @@ def render_tool_svg(
             anchor = "start"
             peak_lbl_x = max(plot_l, peak_cx - 12.0)
         annot_elems.append(
-            f'  <text class="val-accent" x="{peak_lbl_x:.1f}" y="{peak_lbl_y:.1f}" text-anchor="{anchor}">Peak {fmt_gbps(peak_row.gbps)} ({peak_row.scale})</text>'
+            f'  <text class="val-accent" x="{peak_lbl_x:.1f}" y="{peak_lbl_y:.1f}" '
+            f'text-anchor="{anchor}">Peak {fmt_gbps(peak_row.gbps)} ({peak_row.scale})</text>'
         )
         # Place end-scale label safely away from peak label
         end_lbl_y = end_y - 10.0
@@ -489,7 +503,8 @@ def render_tool_svg(
         else:
             end_lbl_y = max(plot_t + 12.0, end_lbl_y)
         annot_elems.append(
-            f'  <text class="val" x="{plot_r:.1f}" y="{end_lbl_y:.1f}" text-anchor="end">{end_row.scale}: {fmt_gbps(end_row.gbps)}</text>'
+            f'  <text class="val" x="{plot_r:.1f}" y="{end_lbl_y:.1f}" '
+            f'text-anchor="end">{end_row.scale}: {fmt_gbps(end_row.gbps)}</text>'
         )
 
     # Right panel: Peak Resident Memory (VmHWM) + summary stats card
@@ -503,21 +518,16 @@ def render_tool_svg(
 
     max_mb = max_kb / 1000.0
     mem_y_max = math.ceil(max_mb + 1.2)
-    if mem_y_max < 5:
-        mem_y_max = 5
+    mem_y_max = max(mem_y_max, 5)
     mem_ticks = [0, mem_y_max / 2.0, float(mem_y_max)]
 
     mem_grid: list[str] = []
     for mt in mem_ticks:
         ty = m_b - (mt / mem_y_max) * m_h
         cls = "axis" if mt == 0 else "grid"
-        mem_grid.append(
-            f'  <line class="{cls}" x1="{m_l:.1f}" y1="{ty:.1f}" x2="{m_r:.1f}" y2="{ty:.1f}"/>'
-        )
+        mem_grid.append(f'  <line class="{cls}" x1="{m_l:.1f}" y1="{ty:.1f}" x2="{m_r:.1f}" y2="{ty:.1f}"/>')
         lbl = "0" if mt == 0 else f"{mt:g} MB"
-        mem_grid.append(
-            f'  <text class="axis-txt" x="{m_l - 8:.1f}" y="{ty + 3.5:.1f}" text-anchor="end">{lbl}</text>'
-        )
+        mem_grid.append(f'  <text class="axis-txt" x="{m_l - 8:.1f}" y="{ty + 3.5:.1f}" text-anchor="end">{lbl}</text>')
 
     m_slot = m_w / (n - 1)
     mem_pts: list[str] = []
@@ -539,9 +549,7 @@ def render_tool_svg(
     area_pts = f"{m_l:.1f},{m_b:.1f} " + " ".join(mem_pts) + f" {m_r:.1f},{m_b:.1f}"
     mem_end_y = m_b - ((end_row.vmhwm_kb / 1000.0) / mem_y_max) * m_h
     mem_badge_txt = (
-        f"Flat {fmt_mb(max_kb)} ({max_kb} kB)"
-        if flat_mem
-        else f"{fmt_mb(min_kb)} → {fmt_mb(max_kb)} (O(1) cap)"
+        f"Flat {fmt_mb(max_kb)} ({max_kb} kB)" if flat_mem else f"{fmt_mb(min_kb)} → {fmt_mb(max_kb)} (O(1) cap)"
     )
 
     mem_sub = (
@@ -557,20 +565,29 @@ def render_tool_svg(
         f"peak {fmt_gbps(peak_row.gbps)}, peak RSS {fmt_mb(max_kb)}"
     )
 
-    svg = f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{aria}">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img"
+    aria-label="{aria}">
 
   <style>
     .bg {{ fill: #0d1117; stroke: #30363d; stroke-width: 1; }}
     .card {{ fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }}
     .inset {{ fill: #0d1117; stroke: #238636; stroke-width: 1; rx: 8; }}
-    .title {{ fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .subtitle {{ fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .panel-title {{ fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .val {{ fill: #e6edf3; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
-    .val-accent {{ fill: {color}; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
-    .val-green {{ fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
-    .inset-title {{ fill: #3fb950; font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .inset-lbl {{ fill: #8b949e; font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
+    .title {{ fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica,
+      Arial, sans-serif; }}
+    .subtitle {{ fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica,
+      Arial, sans-serif; }}
+    .panel-title {{ fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Helvetica, Arial, sans-serif; }}
+    .val {{ fill: #e6edf3; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .val-accent {{ fill: {color}; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas,
+      monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .val-green {{ fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas,
+      monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .inset-title {{ fill: #3fb950; font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Helvetica, Arial, sans-serif; }}
+    .inset-lbl {{ fill: #8b949e; font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Helvetica, Arial, sans-serif; }}
     .inset-val {{ fill: #f0f6fc; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
     .inset-green {{ fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
     .inset-accent {{ fill: {color}; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
@@ -579,23 +596,26 @@ def render_tool_svg(
     .axis-txt-sm {{ fill: #8b949e; font: 500 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
     .grid {{ stroke: #21262d; stroke-width: 1; }}
     .axis {{ stroke: #30363d; stroke-width: 1; }}
-    .trend {{ fill: none; stroke: {color}; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; opacity: 0.9; }}
+    .trend {{ fill: none; stroke: {color}; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap:
+      round; opacity: 0.9; }}
     .mem-line {{ fill: none; stroke: #3fb950; stroke-width: 2; stroke-linejoin: round; }}
   </style>
 
   <rect class="bg" x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/>
   <text class="title" x="24" y="34">Tool Benchmark: {tool} — 1 → {end_row.scale} Bytes ({n} Orders of Magnitude)</text>
-  <text class="subtitle" x="24" y="54">Kernel: {escaped_kernel} · Zig 0.17.1, ReleaseFast, x86_64 Linux (10x sweep)</text>
+  <text class="subtitle" x="24" y="54">Kernel: {escaped_kernel} · Zig 0.17.1, ReleaseFast, x86_64 Linux (10x
+    sweep)</text>
 
   <!-- Left panel: Throughput (GB/s) across 1 -> {end_row.scale} -->
   <rect class="card" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>
   <text class="panel-title" x="{lx + 16}" y="{ly + 26}">Throughput: 1 → {end_row.scale} Bytes (linear GB/s)</text>
-  <text class="subtitle" x="{lx + 16}" y="{ly + 44}">0 → {fmt_tick(y_max)} GB/s linear Y-axis · cache-tier ramp to steady-state</text>
+  <text class="subtitle" x="{lx + 16}" y="{ly + 44}">0 → {fmt_tick(y_max)} GB/s linear Y-axis · cache-tier ramp to
+    steady-state</text>
 
   <line class="axis" x1="{plot_l:.1f}" y1="{plot_t:.1f}" x2="{plot_l:.1f}" y2="{plot_b:.1f}"/>
 {chr(10).join(left_grid_lines)}
 {chr(10).join(bar_elems)}
-  <polyline class="trend" points="{' '.join(poly_pts)}"/>
+  <polyline class="trend" points="{" ".join(poly_pts)}"/>
 {chr(10).join(annot_elems)}
 {chr(10).join(x_labels)}
   <text class="axis-txt" x="{lx + 16}" y="434">Input scale (bytes, 10x steps) · Y-axis: GB/s (true linear from 0)</text>
@@ -608,9 +628,10 @@ def render_tool_svg(
   <line class="axis" x1="{m_l:.1f}" y1="{m_t:.1f}" x2="{m_l:.1f}" y2="{m_b:.1f}"/>
 {chr(10).join(mem_grid)}
   <polygon points="{area_pts}" fill="#3fb950" fill-opacity="0.14"/>
-  <polyline class="mem-line" points="{' '.join(mem_pts)}"/>
+  <polyline class="mem-line" points="{" ".join(mem_pts)}"/>
 {chr(10).join(mem_dots)}
-  <text class="val-green" x="{m_r:.1f}" y="{max(m_t + 12.0, mem_end_y - 10.0):.1f}" text-anchor="end">{html.escape(mem_badge_txt)}</text>
+  <text class="val-green" x="{m_r:.1f}" y="{max(m_t + 12.0, mem_end_y - 10.0):.1f}"
+    text-anchor="end">{html.escape(mem_badge_txt)}</text>
 {chr(10).join(mem_x_labels)}
 
   <!-- Summary stats card -->
@@ -619,7 +640,8 @@ def render_tool_svg(
   <line class="axis" x1="540" y1="311" x2="910" y2="311"/>
 
   <text class="inset-lbl" x="540" y="331">{end_row.scale} Elapsed Time</text>
-  <text class="inset-val" x="910" y="331" text-anchor="end">{fmt_elapsed(end_row.elapsed_ms)} ({end_row.elapsed_ms:.3f} ms)</text>
+  <text class="inset-val" x="910" y="331" text-anchor="end">{fmt_elapsed(end_row.elapsed_ms)}
+    ({end_row.elapsed_ms:.3f} ms)</text>
 
   <text class="inset-lbl" x="540" y="352">{end_row.scale} Steady-State</text>
   <text class="inset-accent" x="910" y="352" text-anchor="end">{fmt_gbps(end_row.gbps)}</text>
@@ -634,7 +656,6 @@ def render_tool_svg(
   <text class="inset-cmd" x="540" y="424">$ zig build bench-tools-sweep -Doptimize=ReleaseFast</text>
 </svg>
 """
-    return svg
 
 
 def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
@@ -656,9 +677,7 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
         tx = x0 + tick * scale_x
         cls = "axis" if tick == 0 else "grid"
         l_grid.append(f'  <line class="{cls}" x1="{tx:.1f}" y1="134" x2="{tx:.1f}" y2="394"/>')
-        l_grid.append(
-            f'  <text class="axis-txt" x="{tx:.1f}" y="410" text-anchor="middle">{tick} GB/s</text>'
-        )
+        l_grid.append(f'  <text class="axis-txt" x="{tx:.1f}" y="410" text-anchor="middle">{tick} GB/s</text>')
 
     l_bars: list[str] = []
     y_start = 152.0
@@ -666,26 +685,22 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
     for i, (kname, color, _, end_row, _) in enumerate(ordered):
         cy = y_start + i * row_step
         bw = max(2.5, end_row.gbps * scale_x)
-        l_bars.append(
-            f'  <text class="label-bold" x="{x0 - 8:.1f}" y="{cy + 4:.1f}" text-anchor="end">{kname}</text>'
-        )
-        l_bars.append(
-            f'  <rect x="{x0:.1f}" y="{cy - 9:.1f}" width="{bw:.1f}" height="18" rx="3" fill="{color}"/>'
-        )
+        l_bars.append(f'  <text class="label-bold" x="{x0 - 8:.1f}" y="{cy + 4:.1f}" text-anchor="end">{kname}</text>')
+        l_bars.append(f'  <rect x="{x0:.1f}" y="{cy - 9:.1f}" width="{bw:.1f}" height="18" rx="3" fill="{color}"/>')
         val_txt = f"{fmt_gbps(end_row.gbps)} ({fmt_elapsed(end_row.elapsed_ms)})"
         val_x = x0 + bw + 7.0
         if val_x + 120 > lx + lw - 8:
             # Put inside or just right with shorter format
             l_bars.append(
-                f'  <text class="val" x="{lx + lw - 12:.1f}" y="{cy + 4:.1f}" text-anchor="end">{fmt_gbps(end_row.gbps)}</text>'
+                f'  <text class="val" x="{lx + lw - 12:.1f}" y="{cy + 4:.1f}" '
+                f'text-anchor="end">{fmt_gbps(end_row.gbps)}</text>'
             )
             l_bars.append(
-                f'  <text class="val-muted" x="{x0 + bw - 6:.1f}" y="{cy + 4:.1f}" text-anchor="end">{fmt_elapsed(end_row.elapsed_ms)}</text>'
+                f'  <text class="val-muted" x="{x0 + bw - 6:.1f}" y="{cy + 4:.1f}" '
+                f'text-anchor="end">{fmt_elapsed(end_row.elapsed_ms)}</text>'
             )
         else:
-            l_bars.append(
-                f'  <text class="val" x="{val_x:.1f}" y="{cy + 4:.1f}">{val_txt}</text>'
-            )
+            l_bars.append(f'  <text class="val" x="{val_x:.1f}" y="{cy + 4:.1f}">{val_txt}</text>')
 
     # Right panel: Peak RSS (VmHWM) at 100B (MB), linear 0 -> 12 MB
     rx, ry, rw, rh = 510, 70, 430, 382
@@ -699,24 +714,19 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
         tx = mx0 + tick * m_scale
         cls = "axis" if tick == 0 else "grid"
         r_grid.append(f'  <line class="{cls}" x1="{tx:.1f}" y1="134" x2="{tx:.1f}" y2="394"/>')
-        r_grid.append(
-            f'  <text class="axis-txt" x="{tx:.1f}" y="410" text-anchor="middle">{tick} MB</text>'
-        )
+        r_grid.append(f'  <text class="axis-txt" x="{tx:.1f}" y="410" text-anchor="middle">{tick} MB</text>')
 
     r_bars: list[str] = []
-    for i, (kname, color, _, end_row, max_kb) in enumerate(ordered):
+    for i, (kname, _, _, _, max_kb) in enumerate(ordered):
         cy = y_start + i * row_step
         mb = max_kb / 1000.0
         bw = max(3.0, mb * m_scale)
+        r_bars.append(f'  <text class="label-bold" x="{mx0 - 8:.1f}" y="{cy + 4:.1f}" text-anchor="end">{kname}</text>')
         r_bars.append(
-            f'  <text class="label-bold" x="{mx0 - 8:.1f}" y="{cy + 4:.1f}" text-anchor="end">{kname}</text>'
+            f'  <rect x="{mx0:.1f}" y="{cy - 9:.1f}" width="{bw:.1f}" height="18" rx="3" '
+            'fill="#3fb950" fill-opacity="0.85"/>'
         )
-        r_bars.append(
-            f'  <rect x="{mx0:.1f}" y="{cy - 9:.1f}" width="{bw:.1f}" height="18" rx="3" fill="#3fb950" fill-opacity="0.85"/>'
-        )
-        r_bars.append(
-            f'  <text class="val-green" x="{mx0 + bw + 7:.1f}" y="{cy + 4:.1f}">{fmt_mb(max_kb)}</text>'
-        )
+        r_bars.append(f'  <text class="val-green" x="{mx0 + bw + 7:.1f}" y="{cy + 4:.1f}">{fmt_mb(max_kb)}</text>')
 
     aria_parts = [f"{kname} {fmt_gbps(end_row.gbps)}" for kname, _, _, end_row, _ in ordered]
     max_core_kb = max(max_kb for _, _, _, _, max_kb in ordered)
@@ -728,17 +738,23 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
         f"all with O(1) bounded peak RSS under {fmt_mb(max_core_kb)}"
     )
 
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{aria}">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img"
+    aria-label="{aria}">
 
   <style>
     .bg {{ fill: #0d1117; stroke: #30363d; stroke-width: 1; }}
     .card {{ fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }}
-    .title {{ fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .subtitle {{ fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .panel-title {{ fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
+    .title {{ fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica,
+      Arial, sans-serif; }}
+    .subtitle {{ fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica,
+      Arial, sans-serif; }}
+    .panel-title {{ fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Helvetica, Arial, sans-serif; }}
     .label-bold {{ fill: #f0f6fc; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
-    .val {{ fill: #e6edf3; font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
-    .val-green {{ fill: #3fb950; font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .val {{ fill: #e6edf3; font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .val-green {{ fill: #3fb950; font: 700 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas,
+      monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
     .val-muted {{ fill: #0d1117; font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
     .axis-txt {{ fill: #8b949e; font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
     .grid {{ stroke: #21262d; stroke-width: 1; }}
@@ -747,7 +763,8 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
 
   <rect class="bg" x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/>
   <text class="title" x="24" y="34">Core Engine Hotpaths — 1 → 100B Bytes (6 Kernels, ReleaseFast)</text>
-  <text class="subtitle" x="24" y="54">100 billion bytes processed per kernel via bench/scale.zig · x86_64 Linux, true linear axes</text>
+  <text class="subtitle" x="24" y="54">100 billion bytes processed per kernel via bench/scale.zig · x86_64 Linux,
+    true linear axes</text>
 
   <!-- Left panel: 100B Throughput -->
   <rect class="card" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>
@@ -757,7 +774,8 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
 {chr(10).join(l_grid)}
   <line class="axis" x1="{x0:.1f}" y1="394" x2="{max_x:.1f}" y2="394"/>
 {chr(10).join(l_bars)}
-  <text class="axis-txt" x="{lx + 16}" y="436">SSE frames: sse_content {html.escape(sse_content_fps)} · sse_tool_args {html.escape(sse_tool_args_fps)}</text>
+  <text class="axis-txt" x="{lx + 16}" y="436">SSE frames: sse_content {html.escape(sse_content_fps)} · sse_tool_args
+    {html.escape(sse_tool_args_fps)}</text>
 
   <!-- Right panel: Peak RSS at 100B -->
   <rect class="card" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>
@@ -767,7 +785,8 @@ def render_core_svg(core_data: dict[str, list[SweepRow]]) -> str:
 {chr(10).join(r_grid)}
   <line class="axis" x1="{mx0:.1f}" y1="394" x2="{m_max_x:.1f}" y2="394"/>
 {chr(10).join(r_bars)}
-  <text class="axis-txt" x="{rx + 16}" y="436">All 6 kernels stay ≤ {fmt_mb(max_core_kb)} RSS across 1 → 100B bytes</text>
+  <text class="axis-txt" x="{rx + 16}" y="436">All 6 kernels stay ≤ {fmt_mb(max_core_kb)} RSS across 1 → 100B
+    bytes</text>
 </svg>
 """
 
@@ -804,10 +823,13 @@ def render_tool_md(
         "| Scale | Bytes | Elapsed (ms) | Throughput (GB/s) | Peak RSS (`VmHWM`) |",
         "| --- | ---: | ---: | ---: | ---: |",
     ]
-    for r in rows:
-        lines.append(
-            f"| `{r.scale}` | {r.bytes_count:,} | {r.elapsed_ms:.3f} | {r.gbps:.2f} | {r.vmhwm_kb:,} kB ({fmt_mb(r.vmhwm_kb)}) |"
+    lines.extend(
+        (
+            f"| `{r.scale}` | {r.bytes_count:,} | {r.elapsed_ms:.3f} | {r.gbps:.2f} | {r.vmhwm_kb:,} "
+            f"kB ({fmt_mb(r.vmhwm_kb)}) |"
         )
+        for r in rows
+    )
     repro_tool_cmd = (
         f"zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool {tool} --max {end_row.bytes_count}"
         if end_row.bytes_count < 100_000_000_000
@@ -917,7 +939,8 @@ def parse_concurrent_log(path: pathlib.Path) -> ConcurrentSweep:
     return ConcurrentSweep(num_tools=num_tools, rows=rows, breakdown=breakdown)
 
 
-def render_concurrent_svg(data: ConcurrentSweep) -> str:
+# because: the chart layers share one coordinate system and draw in order
+def render_concurrent_svg(data: ConcurrentSweep) -> str:  # noqa: C901, PLR0912, PLR0915
     w, h = 960, 472
     color = "#58a6ff"
     rows = data.rows
@@ -948,7 +971,8 @@ def render_concurrent_svg(data: ConcurrentSweep) -> str:
             f'  <line class="{cls}" x1="{plot_l:.1f}" y1="{ty:.1f}" x2="{plot_r:.1f}" y2="{ty:.1f}"/>'
         )
         left_grid_lines.append(
-            f'  <text class="axis-txt" x="{plot_l - 8:.1f}" y="{ty + 3.5:.1f}" text-anchor="end">{fmt_tick(tick)}</text>'
+            f'  <text class="axis-txt" x="{plot_l - 8:.1f}" y="{ty + 3.5:.1f}" '
+            f'text-anchor="end">{fmt_tick(tick)}</text>'
         )
 
     bar_elems: list[str] = []
@@ -963,7 +987,8 @@ def render_concurrent_svg(data: ConcurrentSweep) -> str:
         bx = cx - bar_w / 2.0
         opacity = "0.95" if (i == n - 1 or i == peak_idx) else "0.52"
         bar_elems.append(
-            f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" fill="{color}" fill-opacity="{opacity}"/>'
+            f'  <rect x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="3" '
+            f'fill="{color}" fill-opacity="{opacity}"/>'
         )
         poly_pts.append(f"{cx:.1f},{by:.1f}")
         x_labels.append(
@@ -988,7 +1013,8 @@ def render_concurrent_svg(data: ConcurrentSweep) -> str:
     peak_lbl_y = max(plot_t - 4.0, peak_y - 10.0)
     if peak_idx == n - 1:
         annot_elems.append(
-            f'  <text class="val-accent" x="{plot_r:.1f}" y="{peak_lbl_y:.1f}" text-anchor="end">Peak &amp; {end_row.agg_label}: {fmt_gbps(end_row.agg_gbps)}</text>'
+            f'  <text class="val-accent" x="{plot_r:.1f}" y="{peak_lbl_y:.1f}" text-anchor="end">Peak '
+            f"&amp; {end_row.agg_label}: {fmt_gbps(end_row.agg_gbps)}</text>"
         )
     else:
         anchor = "middle"
@@ -999,7 +1025,8 @@ def render_concurrent_svg(data: ConcurrentSweep) -> str:
             anchor = "start"
             peak_lbl_x = max(plot_l, peak_cx - 12.0)
         annot_elems.append(
-            f'  <text class="val-accent" x="{peak_lbl_x:.1f}" y="{peak_lbl_y:.1f}" text-anchor="{anchor}">Peak {fmt_gbps(peak_row.agg_gbps)} ({peak_row.scale})</text>'
+            f'  <text class="val-accent" x="{peak_lbl_x:.1f}" y="{peak_lbl_y:.1f}" '
+            f'text-anchor="{anchor}">Peak {fmt_gbps(peak_row.agg_gbps)} ({peak_row.scale})</text>'
         )
         end_lbl_y = end_y - 10.0
         if abs(end_cx - peak_lbl_x) < 120 and abs(end_lbl_y - peak_lbl_y) < 18:
@@ -1007,7 +1034,8 @@ def render_concurrent_svg(data: ConcurrentSweep) -> str:
         else:
             end_lbl_y = max(plot_t + 12.0, end_lbl_y)
         annot_elems.append(
-            f'  <text class="val" x="{plot_r:.1f}" y="{end_lbl_y:.1f}" text-anchor="end">{end_row.agg_label}: {fmt_gbps(end_row.agg_gbps)}</text>'
+            f'  <text class="val" x="{plot_r:.1f}" y="{end_lbl_y:.1f}" '
+            f'text-anchor="end">{end_row.agg_label}: {fmt_gbps(end_row.agg_gbps)}</text>'
         )
 
     # Right panel: Combined Peak RSS (VmHWM) + Summary Card
@@ -1021,21 +1049,16 @@ def render_concurrent_svg(data: ConcurrentSweep) -> str:
 
     max_mb = max_kb / 1000.0
     mem_y_max = int(math.ceil((max_mb + 1.5) / 2.0) * 2)
-    if mem_y_max < 10:
-        mem_y_max = 10
+    mem_y_max = max(mem_y_max, 10)
     mem_ticks = [0, mem_y_max / 2.0, float(mem_y_max)]
 
     mem_grid: list[str] = []
     for mt in mem_ticks:
         ty = m_b - (mt / mem_y_max) * m_h
         cls = "axis" if mt == 0 else "grid"
-        mem_grid.append(
-            f'  <line class="{cls}" x1="{m_l:.1f}" y1="{ty:.1f}" x2="{m_r:.1f}" y2="{ty:.1f}"/>'
-        )
+        mem_grid.append(f'  <line class="{cls}" x1="{m_l:.1f}" y1="{ty:.1f}" x2="{m_r:.1f}" y2="{ty:.1f}"/>')
         lbl = "0" if mt == 0 else f"{mt:g} MB"
-        mem_grid.append(
-            f'  <text class="axis-txt" x="{m_l - 8:.1f}" y="{ty + 3.5:.1f}" text-anchor="end">{lbl}</text>'
-        )
+        mem_grid.append(f'  <text class="axis-txt" x="{m_l - 8:.1f}" y="{ty + 3.5:.1f}" text-anchor="end">{lbl}</text>')
 
     m_slot = m_w / (n - 1)
     mem_pts: list[str] = []
@@ -1064,20 +1087,29 @@ def render_concurrent_svg(data: ConcurrentSweep) -> str:
         f"combined {n_tools}-thread peak RSS {fmt_mb(max_kb)}"
     )
 
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" aria-label="{aria}">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img"
+    aria-label="{aria}">
 
   <style>
     .bg {{ fill: #0d1117; stroke: #30363d; stroke-width: 1; }}
     .card {{ fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }}
     .inset {{ fill: #0d1117; stroke: #238636; stroke-width: 1; rx: 8; }}
-    .title {{ fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .subtitle {{ fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .panel-title {{ fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .val {{ fill: #e6edf3; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
-    .val-accent {{ fill: {color}; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
-    .val-green {{ fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
-    .inset-title {{ fill: #3fb950; font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
-    .inset-lbl {{ fill: #8b949e; font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }}
+    .title {{ fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica,
+      Arial, sans-serif; }}
+    .subtitle {{ fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica,
+      Arial, sans-serif; }}
+    .panel-title {{ fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Helvetica, Arial, sans-serif; }}
+    .val {{ fill: #e6edf3; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .val-accent {{ fill: {color}; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas,
+      monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .val-green {{ fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas,
+      monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }}
+    .inset-title {{ fill: #3fb950; font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Helvetica, Arial, sans-serif; }}
+    .inset-lbl {{ fill: #8b949e; font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI",
+      Helvetica, Arial, sans-serif; }}
     .inset-val {{ fill: #f0f6fc; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
     .inset-green {{ fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
     .inset-accent {{ fill: {color}; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
@@ -1086,38 +1118,47 @@ def render_concurrent_svg(data: ConcurrentSweep) -> str:
     .axis-txt-sm {{ fill: #8b949e; font: 500 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }}
     .grid {{ stroke: #21262d; stroke-width: 1; }}
     .axis {{ stroke: #30363d; stroke-width: 1; }}
-    .trend {{ fill: none; stroke: {color}; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; opacity: 0.9; }}
+    .trend {{ fill: none; stroke: {color}; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap:
+      round; opacity: 0.9; }}
     .mem-line {{ fill: none; stroke: #3fb950; stroke-width: 2; stroke-linejoin: round; }}
   </style>
 
   <rect class="bg" x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/>
-  <text class="title" x="24" y="34">All {n_tools} Built-In Tools Concurrent — 1 → {end_row.scale} / Tool ({end_row.agg_label} Aggregate)</text>
-  <text class="subtitle" x="24" y="54">{n_tools} OS threads synchronized at futex start barrier (all {n_tools} built-in tools) · Zig 0.17.1, ReleaseFast</text>
+  <text class="title" x="24" y="34">All {n_tools} Built-In Tools Concurrent — 1 → {end_row.scale} / Tool
+    ({end_row.agg_label} Aggregate)</text>
+  <text class="subtitle" x="24" y="54">{n_tools} OS threads synchronized at futex start barrier (all {n_tools}
+    built-in tools) · Zig 0.17.1, ReleaseFast</text>
 
   <!-- Left panel: Aggregate Throughput (GB/s) -->
   <rect class="card" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>
-  <text class="panel-title" x="{lx + 16}" y="{ly + 26}">Aggregate Throughput: {rows[0].agg_label} → {end_row.agg_label} Bytes (GB/s)</text>
-  <text class="subtitle" x="{lx + 16}" y="{ly + 44}">0 → {fmt_tick(y_max)} GB/s linear Y-axis · {n_tools} × scale / wall-clock time</text>
+  <text class="panel-title" x="{lx + 16}" y="{ly + 26}">Aggregate Throughput: {rows[0].agg_label} →
+    {end_row.agg_label} Bytes (GB/s)</text>
+  <text class="subtitle" x="{lx + 16}" y="{ly + 44}">0 → {fmt_tick(y_max)} GB/s linear Y-axis · {n_tools} \u00d7
+    scale / wall-clock time</text>
 
   <line class="axis" x1="{plot_l:.1f}" y1="{plot_t:.1f}" x2="{plot_l:.1f}" y2="{plot_b:.1f}"/>
 {chr(10).join(left_grid_lines)}
 {chr(10).join(bar_elems)}
-  <polyline class="trend" points="{' '.join(poly_pts)}"/>
+  <polyline class="trend" points="{" ".join(poly_pts)}"/>
 {chr(10).join(annot_elems)}
 {chr(10).join(x_labels)}
-  <text class="axis-txt" x="{lx + 16}" y="434">Per-tool scale (bytes, 10x steps; {n_tools}× aggregate) · Y-axis: GB/s</text>
+  <text class="axis-txt" x="{lx + 16}" y="434">Per-tool scale (bytes, 10x steps; {n_tools}\u00d7 aggregate) · Y-axis:
+    GB/s</text>
 
   <!-- Right panel: Combined Peak Resident Memory (VmHWM) + Summary Card -->
   <rect class="card" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>
-  <text class="panel-title" x="{rx + 16}" y="{ry + 26}">Combined {n_tools}-Thread Peak RSS (VmHWM): 1 → {end_row.scale}</text>
-  <text class="subtitle" x="{rx + 16}" y="{ry + 44}">Bounded O(1) VmHWM: {fmt_mb(min_kb)} → {fmt_mb(max_kb)} across {n_tools} concurrent threads</text>
+  <text class="panel-title" x="{rx + 16}" y="{ry + 26}">Combined {n_tools}-Thread Peak RSS (VmHWM): 1 →
+    {end_row.scale}</text>
+  <text class="subtitle" x="{rx + 16}" y="{ry + 44}">Bounded O(1) VmHWM: {fmt_mb(min_kb)} → {fmt_mb(max_kb)} across
+    {n_tools} concurrent threads</text>
 
   <line class="axis" x1="{m_l:.1f}" y1="{m_t:.1f}" x2="{m_l:.1f}" y2="{m_b:.1f}"/>
 {chr(10).join(mem_grid)}
   <polygon points="{area_pts}" fill="#3fb950" fill-opacity="0.14"/>
-  <polyline class="mem-line" points="{' '.join(mem_pts)}"/>
+  <polyline class="mem-line" points="{" ".join(mem_pts)}"/>
 {chr(10).join(mem_dots)}
-  <text class="val-green" x="{m_r:.1f}" y="{max(m_t + 12.0, mem_end_y - 10.0):.1f}" text-anchor="end">{fmt_mb(min_kb)} → {fmt_mb(max_kb)} ({n_tools} threads, O(1) cap)</text>
+  <text class="val-green" x="{m_r:.1f}" y="{max(m_t + 12.0, mem_end_y - 10.0):.1f}"
+    text-anchor="end">{fmt_mb(min_kb)} → {fmt_mb(max_kb)} ({n_tools} threads, O(1) cap)</text>
 {chr(10).join(mem_x_labels)}
 
   <!-- Summary stats card -->
@@ -1126,19 +1167,23 @@ def render_concurrent_svg(data: ConcurrentSweep) -> str:
   <line class="axis" x1="540" y1="311" x2="910" y2="311"/>
 
   <text class="inset-lbl" x="540" y="331">{end_row.agg_label} Wall-Clock Time</text>
-  <text class="inset-val" x="910" y="331" text-anchor="end">{fmt_elapsed(end_row.wall_ms)} ({end_row.wall_ms:.1f} ms)</text>
+  <text class="inset-val" x="910" y="331" text-anchor="end">{fmt_elapsed(end_row.wall_ms)} ({end_row.wall_ms:.1f}
+    ms)</text>
 
   <text class="inset-lbl" x="540" y="352">{end_row.agg_label} Aggregate Throughput</text>
-  <text class="inset-accent" x="910" y="352" text-anchor="end">{fmt_gbps(end_row.agg_gbps)} (peak {fmt_gbps(peak_row.agg_gbps)})</text>
+  <text class="inset-accent" x="910" y="352" text-anchor="end">{fmt_gbps(end_row.agg_gbps)} (peak
+    {fmt_gbps(peak_row.agg_gbps)})</text>
 
   <text class="inset-lbl" x="540" y="373">Fastest / Slowest ({end_row.scale})</text>
-  <text class="inset-val" x="910" y="373" text-anchor="end">{end_row.fastest_tool} {fmt_elapsed(end_row.fastest_ms)} / {end_row.slowest_tool} {fmt_elapsed(end_row.slowest_ms)}</text>
+  <text class="inset-val" x="910" y="373" text-anchor="end">{end_row.fastest_tool} {fmt_elapsed(end_row.fastest_ms)}
+    / {end_row.slowest_tool} {fmt_elapsed(end_row.slowest_ms)}</text>
 
   <text class="inset-lbl" x="540" y="394">Combined Peak RSS ({n_tools} threads)</text>
   <text class="inset-green" x="910" y="394" text-anchor="end">{fmt_mb(max_kb)} ({max_kb:,} kB)</text>
 
   <line class="axis" x1="540" y1="406" x2="910" y2="406"/>
-  <text class="inset-cmd" x="540" y="424">$ bench/concurrent_all.zig ({n_tools} threads × 1 → {end_row.scale})</text>
+  <text class="inset-cmd" x="540" y="424">$ bench/concurrent_all.zig ({n_tools} threads \u00d7 1 →
+    {end_row.scale})</text>
 </svg>
 """
 
@@ -1152,31 +1197,63 @@ def render_concurrent_md(data: ConcurrentSweep) -> str:
     n_tools = data.num_tools
     tool_list = ", ".join(f"`{b.tool}`" for b in data.breakdown)
     repro_cmd = (
-        f"/tmp/bench-concurrent-all --max {end_row.bytes_per_tool}"
+        # because: this is a reproduction command printed in Markdown
+        f"/tmp/bench-concurrent-all --max {end_row.bytes_per_tool}"  # noqa: S108
         if end_row.bytes_per_tool < 100_000_000_000
-        else "/tmp/bench-concurrent-all"
+        # because: this is a reproduction command printed in Markdown
+        else "/tmp/bench-concurrent-all"  # noqa: S108
     )
 
     lines = [
-        f"# All {n_tools} Built-In Tools Concurrent — 1 → {end_row.scale} Scaling Benchmark ({end_row.agg_label} Aggregate)",
+        (
+            f"# All {n_tools} Built-In Tools Concurrent — 1 → {end_row.scale} Scaling Benchmark "
+            f"({end_row.agg_label} Aggregate)"
+        ),
         "",
-        f"![All {n_tools} built-in tools concurrent 1 to {end_row.scale} benchmark](../charts/tools/concurrent-all.svg)",
+        (
+            f"![All {n_tools} built-in tools concurrent 1 to {end_row.scale} "
+            "benchmark](../charts/tools/concurrent-all.svg)"
+        ),
         "",
-        f"- **Workload:** All {n_tools} built-in tools ({tool_list}) running simultaneously on {n_tools} OS threads, synchronized at a futex start barrier per scale step (`Zig 0.17.1`, `ReleaseFast`, `x86_64` Linux, 2 vCPU).",
-        f"- **{end_row.agg_label} wall-clock time (`{end_row.scale}` per tool × {n_tools}):** `{fmt_elapsed(end_row.wall_ms)}` (`{end_row.wall_ms:.3f} ms`)",
-        f"- **{end_row.agg_label} aggregate throughput:** `{fmt_gbps(end_row.agg_gbps)}` (peak `{fmt_gbps(peak_row.agg_gbps)}` at `{peak_row.scale}` / `{peak_row.agg_label}` aggregate)",
-        f"- **Fastest / slowest tool at `{end_row.scale}`:** `{end_row.fastest_tool}` (`{fmt_elapsed(end_row.fastest_ms)}`) / `{end_row.slowest_tool}` (`{fmt_elapsed(end_row.slowest_ms)}`)",
-        f"- **Combined {n_tools}-thread Peak RSS (`VmHWM`):** `{fmt_mb(min_kb)}` → `{fmt_mb(max_kb)}` (`{max_kb:,} kB`, bounded `O(1)` across {len(rows)} orders of magnitude)",
+        (
+            f"- **Workload:** All {n_tools} built-in tools ({tool_list}) running simultaneously on "
+            f"{n_tools} OS threads, synchronized at a futex start barrier per scale step (`Zig "
+            "0.17.1`, `ReleaseFast`, `x86_64` Linux, 2 vCPU)."
+        ),
+        (
+            f"- **{end_row.agg_label} wall-clock time (`{end_row.scale}` per tool \u00d7 {n_tools}):** "
+            f"`{fmt_elapsed(end_row.wall_ms)}` (`{end_row.wall_ms:.3f} ms`)"
+        ),
+        (
+            f"- **{end_row.agg_label} aggregate throughput:** `{fmt_gbps(end_row.agg_gbps)}` (peak "
+            f"`{fmt_gbps(peak_row.agg_gbps)}` at `{peak_row.scale}` / `{peak_row.agg_label}` aggregate)"
+        ),
+        (
+            f"- **Fastest / slowest tool at `{end_row.scale}`:** `{end_row.fastest_tool}` "
+            f"(`{fmt_elapsed(end_row.fastest_ms)}`) / `{end_row.slowest_tool}` "
+            f"(`{fmt_elapsed(end_row.slowest_ms)}`)"
+        ),
+        (
+            f"- **Combined {n_tools}-thread Peak RSS (`VmHWM`):** `{fmt_mb(min_kb)}` → "
+            f"`{fmt_mb(max_kb)}` (`{max_kb:,} kB`, bounded `O(1)` across {len(rows)} orders of magnitude)"
+        ),
         "",
         f"## Full 1 → {end_row.scale} Sweep Table ({rows[0].agg_label} → {end_row.agg_label} Aggregate)",
         "",
-        "| Scale / Tool | Aggregate Bytes | Wall-Clock (ms) | Aggregate (GB/s) | Fastest Tool (ms) | Slowest Tool (ms) | Combined Peak RSS (`VmHWM`) |",
+        (
+            "| Scale / Tool | Aggregate Bytes | Wall-Clock (ms) | Aggregate (GB/s) | Fastest Tool "
+            "(ms) | Slowest Tool (ms) | Combined Peak RSS (`VmHWM`) |"
+        ),
         "| --- | ---: | ---: | ---: | --- | --- | ---: |",
     ]
-    for r in rows:
-        lines.append(
-            f"| `{r.scale}` | {r.agg_bytes:,} (`{r.agg_label}`) | {r.wall_ms:.3f} | {r.agg_gbps:.2f} | `{r.fastest_tool}` ({r.fastest_ms:.3f}) | `{r.slowest_tool}` ({r.slowest_ms:.3f}) | {r.vmhwm_kb:,} kB ({fmt_mb(r.vmhwm_kb)}) |"
+    lines.extend(
+        (
+            f"| `{r.scale}` | {r.agg_bytes:,} (`{r.agg_label}`) | {r.wall_ms:.3f} | {r.agg_gbps:.2f} | "
+            f"`{r.fastest_tool}` ({r.fastest_ms:.3f}) | `{r.slowest_tool}` ({r.slowest_ms:.3f}) | "
+            f"{r.vmhwm_kb:,} kB ({fmt_mb(r.vmhwm_kb)}) |"
         )
+        for r in rows
+    )
 
     lines.extend(
         [
@@ -1187,10 +1264,7 @@ def render_concurrent_md(data: ConcurrentSweep) -> str:
             "| --- | ---: | ---: | ---: |",
         ]
     )
-    for b in data.breakdown:
-        lines.append(
-            f"| `{b.tool}` | {b.elapsed_ms:.3f} | {b.gbps:.2f} | {b.pct_wall} |"
-        )
+    lines.extend(f"| `{b.tool}` | {b.elapsed_ms:.3f} | {b.gbps:.2f} | {b.pct_wall} |" for b in data.breakdown)
 
     lines.extend(
         [
@@ -1218,7 +1292,10 @@ def render_core_md(core_data: dict[str, list[SweepRow]]) -> str:
         "",
         "![Core engine 1 to 100B benchmarks](../charts/tools/core-100b.svg)",
         "",
-        "All 6 core engine hotpaths swept across 12 orders of magnitude (`1` → `100B` bytes, 10x steps) on `x86_64` Linux (`ReleaseFast`) via [`bench/scale.zig`](../../bench/scale.zig).",
+        (
+            "All 6 core engine hotpaths swept across 12 orders of magnitude (`1` → `100B` bytes, 10x "
+            "steps) on `x86_64` Linux (`ReleaseFast`) via [`bench/scale.zig`](../../bench/scale.zig)."
+        ),
         "",
         "## 100B Summary",
         "",
@@ -1231,7 +1308,8 @@ def render_core_md(core_data: dict[str, list[SweepRow]]) -> str:
         peak_row = max(rows, key=lambda r: r.gbps)
         max_kb = max(r.vmhwm_kb for r in rows)
         lines.append(
-            f"| `{kname}` | `{sym}` | {fmt_elapsed(end_row.elapsed_ms)} | {fmt_gbps(end_row.gbps)} | {fmt_gbps(peak_row.gbps)} ({peak_row.scale}) | {max_kb:,} kB ({fmt_mb(max_kb)}) |"
+            f"| `{kname}` | `{sym}` | {fmt_elapsed(end_row.elapsed_ms)} | {fmt_gbps(end_row.gbps)} | "
+            f"{fmt_gbps(peak_row.gbps)} ({peak_row.scale}) | {max_kb:,} kB ({fmt_mb(max_kb)}) |"
         )
 
     for kname, _, sym, desc in CORE_META:
@@ -1249,17 +1327,23 @@ def render_core_md(core_data: dict[str, list[SweepRow]]) -> str:
         if has_frames:
             lines.append("| Scale | Bytes | Elapsed (ms) | Throughput (GB/s) | Frames/s | Peak RSS (`VmHWM`) |")
             lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
-            for r in rows:
-                lines.append(
-                    f"| `{r.scale}` | {r.bytes_count:,} | {r.elapsed_ms:.4f} | {r.gbps:.2f} | {r.frames_per_sec} | {r.vmhwm_kb:,} kB ({fmt_mb(r.vmhwm_kb)}) |"
+            lines.extend(
+                (
+                    f"| `{r.scale}` | {r.bytes_count:,} | {r.elapsed_ms:.4f} | {r.gbps:.2f} | "
+                    f"{r.frames_per_sec} | {r.vmhwm_kb:,} kB ({fmt_mb(r.vmhwm_kb)}) |"
                 )
+                for r in rows
+            )
         else:
             lines.append("| Scale | Bytes | Elapsed (ms) | Throughput (GB/s) | Peak RSS (`VmHWM`) |")
             lines.append("| --- | ---: | ---: | ---: | ---: |")
-            for r in rows:
-                lines.append(
-                    f"| `{r.scale}` | {r.bytes_count:,} | {r.elapsed_ms:.4f} | {r.gbps:.2f} | {r.vmhwm_kb:,} kB ({fmt_mb(r.vmhwm_kb)}) |"
+            lines.extend(
+                (
+                    f"| `{r.scale}` | {r.bytes_count:,} | {r.elapsed_ms:.4f} | {r.gbps:.2f} | {r.vmhwm_kb:,} "
+                    f"kB ({fmt_mb(r.vmhwm_kb)}) |"
                 )
+                for r in rows
+            )
 
     lines.extend(
         [
@@ -1276,7 +1360,8 @@ def render_core_md(core_data: dict[str, list[SweepRow]]) -> str:
             "  --dep chat.zig=chat -Mstream=src/stream.zig \\",
             "  --dep chat.zig=chat --dep net.zig=net --dep skill.zig=skill -Mconversation=src/conversation.zig \\",
             "  -femit-bin=/tmp/bench-core-100b",
-            "/tmp/bench-core-100b",
+            # because: this is a reproduction command printed in Markdown
+            "/tmp/bench-core-100b",  # noqa: S108
             "```",
             "",
             "[All tool benchmarks](README.md)",
@@ -1295,7 +1380,11 @@ def render_index_md(
     lines = [
         "# Per-Tool & Core Engine 1 → 100B Benchmarks",
         "",
-        "Complete 12-order-of-magnitude (`1` → `100B` bytes, 10x steps) sweep results and charts for every built-in tool and core engine hotpath (`Zig 0.17.1`, `ReleaseFast`, `x86_64` Linux).",
+        (
+            "Complete 12-order-of-magnitude (`1` → `100B` bytes, 10x steps) sweep results and charts "
+            "for every built-in tool and core engine hotpath (`Zig 0.17.1`, `ReleaseFast`, `x86_64` "
+            "Linux)."
+        ),
         "",
         f"## Built-In Tools ({n_tools} Tools)",
         "",
@@ -1308,18 +1397,16 @@ def render_index_md(
         peak_row = max(rows, key=lambda r: r.gbps)
         min_kb = min(r.vmhwm_kb for r in rows)
         max_kb = max(r.vmhwm_kb for r in rows)
-        mem_s = (
-            f"{fmt_mb(max_kb)} ({max_kb:,} kB)"
-            if min_kb == max_kb
-            else f"{fmt_mb(min_kb)} → {fmt_mb(max_kb)}"
-        )
+        mem_s = f"{fmt_mb(max_kb)} ({max_kb:,} kB)" if min_kb == max_kb else f"{fmt_mb(min_kb)} → {fmt_mb(max_kb)}"
         elapsed_s = (
             fmt_elapsed(end_row.elapsed_ms)
             if end_row.scale == "100B"
             else f"{fmt_elapsed(end_row.elapsed_ms)} ({end_row.scale})"
         )
         lines.append(
-            f"| [`{tname}`]({tname}.md) | {elapsed_s} | {fmt_gbps(end_row.gbps)} | {fmt_gbps(peak_row.gbps)} ({peak_row.scale}) | {mem_s} | [`{tname}.svg`](../charts/tools/{tname}.svg) |"
+            f"| [`{tname}`]({tname}.md) | {elapsed_s} | {fmt_gbps(end_row.gbps)} | "
+            f"{fmt_gbps(peak_row.gbps)} ({peak_row.scale}) | {mem_s} | "
+            f"[`{tname}.svg`](../charts/tools/{tname}.svg) |"
         )
 
     if concurrent_data is not None:
@@ -1329,7 +1416,11 @@ def render_index_md(
         c_max_kb = max(r.vmhwm_kb for r in concurrent_data.rows)
         c_n = concurrent_data.num_tools
         lines.append(
-            f"| [**All {c_n} concurrent** ({c_end.agg_label} agg)](concurrent-all.md) | {fmt_elapsed(c_end.wall_ms)} | {fmt_gbps(c_end.agg_gbps)} (agg) | {fmt_gbps(c_peak.agg_gbps)} ({c_peak.scale} / {c_peak.agg_label} agg) | {fmt_mb(c_min_kb)} → {fmt_mb(c_max_kb)} ({c_n}t) | [`concurrent-all.svg`](../charts/tools/concurrent-all.svg) |"
+            f"| [**All {c_n} concurrent** ({c_end.agg_label} agg)](concurrent-all.md) | "
+            f"{fmt_elapsed(c_end.wall_ms)} | {fmt_gbps(c_end.agg_gbps)} (agg) | "
+            f"{fmt_gbps(c_peak.agg_gbps)} ({c_peak.scale} / {c_peak.agg_label} agg) | "
+            f"{fmt_mb(c_min_kb)} → {fmt_mb(c_max_kb)} ({c_n}t) | "
+            "[`concurrent-all.svg`](../charts/tools/concurrent-all.svg) |"
         )
 
     lines.extend(
@@ -1349,7 +1440,8 @@ def render_index_md(
         peak_row = max(rows, key=lambda r: r.gbps)
         max_kb = max(r.vmhwm_kb for r in rows)
         lines.append(
-            f"| [`{kname}`](core.md) | {fmt_elapsed(end_row.elapsed_ms)} | {fmt_gbps(end_row.gbps)} | {fmt_gbps(peak_row.gbps)} ({peak_row.scale}) | {fmt_mb(max_kb)} ({max_kb:,} kB) |"
+            f"| [`{kname}`](core.md) | {fmt_elapsed(end_row.elapsed_ms)} | {fmt_gbps(end_row.gbps)} | "
+            f"{fmt_gbps(peak_row.gbps)} ({peak_row.scale}) | {fmt_mb(max_kb)} ({max_kb:,} kB) |"
         )
 
     lines.extend(
@@ -1357,7 +1449,10 @@ def render_index_md(
             "",
             "## Peak Resident Memory (`ReleaseSmall`, v0.62.0)",
             "",
-            "Measured via `make memory` and `bench/memory_all_features.py` (`x86_64` Linux, `Zig 0.17.1`, `ReleaseSmall`):",
+            (
+                "Measured via `make memory` and `bench/memory_all_features.py` (`x86_64` Linux, `Zig "
+                "0.17.1`, `ReleaseSmall`):"
+            ),
             "",
             "| Workload | v0.61.0 Peak RSS | v0.62.0 Peak RSS | Delta |",
             "| --- | ---: | ---: | ---: |",
@@ -1387,12 +1482,12 @@ def render_index_md(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate per-tool benchmark SVGs and Markdown docs.")
-    parser.add_argument("--tool-dir", type=pathlib.Path, default=pathlib.Path("/tmp"))
-    parser.add_argument("--core-dir", type=pathlib.Path, default=pathlib.Path("/tmp"))
+    parser.add_argument("--tool-dir", type=pathlib.Path, default=pathlib.Path(tempfile.gettempdir()))
+    parser.add_argument("--core-dir", type=pathlib.Path, default=pathlib.Path(tempfile.gettempdir()))
     parser.add_argument(
         "--concurrent-log",
         type=pathlib.Path,
-        default=pathlib.Path("/tmp/sweep-concurrent-10b.txt"),
+        default=pathlib.Path(tempfile.gettempdir()) / "sweep-concurrent-10b.txt",
     )
     args = parser.parse_args()
 
@@ -1407,8 +1502,9 @@ def main() -> None:
 
         svg_path = CHARTS_DIR / f"{tname}.svg"
         svg_text = render_tool_svg(tname, color, kernel_name, rows)
+        # because: validate only the SVG generated in memory by this renderer
+        ET.fromstring(svg_text)  # noqa: S314
         svg_path.write_text(svg_text, encoding="utf-8")
-        ET.parse(svg_path)
 
         md_path = DOCS_DIR / f"{tname}.md"
         md_path.write_text(render_tool_md(tname, kernel_name, desc, rows), encoding="utf-8")
@@ -1419,11 +1515,11 @@ def main() -> None:
     if args.concurrent_log and args.concurrent_log.exists():
         concurrent_data = parse_concurrent_log(args.concurrent_log)
         conc_svg_path = CHARTS_DIR / "concurrent-all.svg"
-        conc_svg_path.write_text(render_concurrent_svg(concurrent_data), encoding="utf-8")
-        ET.parse(conc_svg_path)
-        (DOCS_DIR / "concurrent-all.md").write_text(
-            render_concurrent_md(concurrent_data), encoding="utf-8"
-        )
+        conc_svg = render_concurrent_svg(concurrent_data)
+        # because: validate only the SVG generated in memory by this renderer
+        ET.fromstring(conc_svg)  # noqa: S314
+        conc_svg_path.write_text(conc_svg, encoding="utf-8")
+        (DOCS_DIR / "concurrent-all.md").write_text(render_concurrent_md(concurrent_data), encoding="utf-8")
         svg_count += 1
         md_count += 1
 
@@ -1433,13 +1529,13 @@ def main() -> None:
         core_data[kname] = parse_core_log(log_path)
 
     core_svg_path = CHARTS_DIR / "core-100b.svg"
-    core_svg_path.write_text(render_core_svg(core_data), encoding="utf-8")
-    ET.parse(core_svg_path)
+    core_svg = render_core_svg(core_data)
+    # because: validate only the SVG generated in memory by this renderer
+    ET.fromstring(core_svg)  # noqa: S314
+    core_svg_path.write_text(core_svg, encoding="utf-8")
 
     (DOCS_DIR / "core.md").write_text(render_core_md(core_data), encoding="utf-8")
-    (DOCS_DIR / "README.md").write_text(
-        render_index_md(tool_data, core_data, concurrent_data), encoding="utf-8"
-    )
+    (DOCS_DIR / "README.md").write_text(render_index_md(tool_data, core_data, concurrent_data), encoding="utf-8")
 
     print(f"Generated {svg_count} SVGs in {CHARTS_DIR}")
     print(f"Generated {md_count} Markdown files in {DOCS_DIR}")

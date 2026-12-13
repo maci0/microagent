@@ -121,8 +121,11 @@ cases_ran=$((cases_ran + 1))
 # 2. the repair moves it onto the definition and keeps the qualifier the prose
 #    used, so the sentence still reads as it was written
 parse_at="$(line_of '^pub fn parse' src/config.zig)"
+prompt_at="$(line_of '^noinline fn replPrompt' src/main.zig)"
+printf '%s\n' "\`replPrompt\`, \`src/main.zig:1\`" >> "$tmp/qualified.md"
 sh "$gate" -f "$tmp/qualified.md" >/dev/null
 moved="$(cat "$tmp/qualified.md")"
+grep -q "replPrompt.*src/main.zig:$prompt_at" "$tmp/qualified.md" || fail "noinline citation was not repaired"
 grep -q "\`config.parse\`, \`src/config.zig:$parse_at\`" "$tmp/qualified.md" ||
   fail "the repair did not move a qualified citation onto its definition: $moved"
 

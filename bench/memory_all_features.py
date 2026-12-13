@@ -1,5 +1,5 @@
-#!/usr/bin/env python3
-"""Measure ReleaseSmall peak RSS with ALL opt-in microagent features enabled simultaneously:
+"""Measure ReleaseSmall peak RSS with ALL opt-in microagent features enabled simultaneously.
+
 - Landlock/Seatbelt sandbox (sandbox.enabled = true)
 - Repository instructions (AGENTS.md)
 - Skills discovery & prompt injection (SKILL.md)
@@ -30,13 +30,13 @@ from stub_provider import Handler
 
 
 class McpOtelHandler(BaseHTTPRequestHandler):
-    def do_POST(self) -> None:  # noqa: N802
+    def do_POST(self) -> None:
         length = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(length) if length else b""
         if self.path.startswith("/mcp"):
             try:
                 msg = json.loads(body.decode("utf-8"))
-            except Exception:
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 msg = {}
             method = msg.get("method")
             mid = msg.get("id")
@@ -84,7 +84,8 @@ class McpOtelHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"{}")
 
-    def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+    # because: keep the base handler signature while silencing benchmark traffic
+    def log_message(self, format: str, *args: object) -> None:  # noqa: A002, ARG002
         return
 
 
@@ -130,32 +131,32 @@ def main() -> int:
             f'agents_files = ["AGENTS.md"]\n'
             f'skills = ["{work / "skills"}"]\n'
             f'deny_commands = ["sudo", "rm -rf /"]\n'
-            f'fetch = true\n'
-            f'subagent = true\n'
-            f'bg_process = true\n'
-            f'http = true\n'
-            f'ask_user = true\n'
-            f'\n'
-            f'[hooks]\n'
+            f"fetch = true\n"
+            f"subagent = true\n"
+            f"bg_process = true\n"
+            f"http = true\n"
+            f"ask_user = true\n"
+            f"\n"
+            f"[hooks]\n"
             f'pre_tool = ":"\n'
             f'post_tool = ":"\n'
             f'on_edit = ":"\n'
-            f'timeout_ms = 5000\n'
-            f'\n'
-            f'[lsp]\n'
+            f"timeout_ms = 5000\n"
+            f"\n"
+            f"[lsp]\n"
             f'command = "zls"\n'
-            f'timeout_ms = 5000\n'
-            f'\n'
-            f'[sandbox]\n'
-            f'enabled = true\n'
+            f"timeout_ms = 5000\n"
+            f"\n"
+            f"[sandbox]\n"
+            f"enabled = true\n"
             f'writable = ["{work}"]\n'
-            f'\n'
-            f'[[mcp]]\n'
+            f"\n"
+            f"[[mcp]]\n"
             f'name = "stub"\n'
             f'url = "http://127.0.0.1:{sidecar.server_port}/mcp"\n',
             encoding="utf-8",
         )
-        os.chmod(cfg_file, 0o600)
+        cfg_file.chmod(0o600)
 
         env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -174,7 +175,8 @@ def main() -> int:
             for _ in range(10):
                 if out_file.exists():
                     out_file.unlink()
-                res = subprocess.run(
+                # because: run the local probe with the binary as a separate argument
+                res = subprocess.run(  # noqa: S603
                     [
                         sys.executable,
                         str(probe),

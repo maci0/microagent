@@ -728,11 +728,12 @@ pub const Telemetry = struct {
         try w.writeAll("]}]}]}");
     }
 
-    /// Exports every `interval_ms`. Wakes immediately when `finish` sets
-    /// `stop_event` instead of polling at 10 Hz.
+    /// The signal handler only sets an atomic flag, so bound each wait between exports.
     fn tick(t: *Telemetry) Io.Cancelable!void {
+        var remaining = t.cfg.interval_ms;
         while (true) {
-            t.stop_event.waitTimeout(t.io, net.durationMs(t.cfg.interval_ms)) catch |err| switch (err) {
+            const slice = @min(remaining, interrupt_poll_ms);
+            t.stop_event.waitTimeout(t.io, net.durationMs(slice)) catch |err| switch (err) {
                 error.Timeout => {},
                 error.Canceled => return error.Canceled,
             };
@@ -743,6 +744,9 @@ pub const Telemetry = struct {
                 std.process.exit(130);
             }
             if (t.stop_event.isSet()) return;
+            remaining -= slice;
+            if (remaining != 0) continue;
+            remaining = t.cfg.interval_ms;
             try t.flush();
         }
     }

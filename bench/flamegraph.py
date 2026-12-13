@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Convert a Valgrind Callgrind output file into an interactive SVG flamegraph
 and print the top self and inclusive instruction hotspots.
 
@@ -13,9 +12,13 @@ import collections
 import html
 import re
 import xml.etree.ElementTree as ET
+from pathlib import Path
+
+Fn = int | str
 
 
-def parse_callgrind(path: str):
+# because: keep the Callgrind record cases in one pass
+def parse_callgrind(path: str) -> tuple[dict[Fn, str], dict[Fn, int], dict[Fn, dict[Fn, int]], int]:  # noqa: C901, PLR0912
     fn_names: dict[int | str, str] = {}
     self_cost: dict[int | str, int] = collections.defaultdict(int)
     edges: dict[int | str, dict[int | str, int]] = collections.defaultdict(lambda: collections.defaultdict(int))
@@ -23,7 +26,7 @@ def parse_callgrind(path: str):
     cur_fn: int | str | None = None
     pending_cfn: int | str | None = None
 
-    with open(path, encoding="utf-8", errors="replace") as f:
+    with Path(path).open(encoding="utf-8", errors="replace") as f:
         for raw in f:
             line = raw.strip()
             if not line or line.startswith("#"):
@@ -72,11 +75,11 @@ def short_name(fn_names: dict, fid: int | str) -> str:
     n = re.sub(r"DebugAllocator\(\.\{[^}]+\}\)", "DebugAllocator(...)", n)
     n = re.sub(r"ArrayHashMapUnmanaged\([^)]+\)", "ArrayHashMap(...)", n)
     n = re.sub(r"Custom\([^)]+\)", "Custom(...)", n)
-    n = re.sub(r"__func_\d+", "", n)
-    return n
+    return re.sub(r"__func_\d+", "", n)
 
 
-def main() -> int:
+# because: the chart layers share one coordinate system and draw in order
+def main() -> int:  # noqa: C901, PLR0912, PLR0915
     ap = argparse.ArgumentParser()
     ap.add_argument("callgrind_out")
     ap.add_argument("svg_out")
@@ -148,7 +151,7 @@ def main() -> int:
     top_margin = 76
     bottom_margin = 20
     step = row_h + row_gap
-    height = int(round(top_margin + (max_depth + 1) * step + bottom_margin))
+    height = round(top_margin + (max_depth + 1) * step + bottom_margin)
     scale = (width - 2 * pad) / max(total_ir, 1)
 
     def warm_color(name: str) -> tuple[str, str]:
@@ -173,18 +176,25 @@ def main() -> int:
     )
 
     svg = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="{html.escape(args.title)}">\n'
-        '  <style>\n'
-        '    .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }\n'
-        '    .title { fill: #f0f6fc; font: 700 15.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }\n'
-        '    .sub { fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }\n'
-        '    .frame rect { stroke: #0d1117; stroke-width: 0.9; rx: 2.5; }\n'
-        '    .frame:hover rect { stroke: #f0f6fc; stroke-width: 1.3; }\n'
-        '    .ftxt { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; pointer-events: none; }\n'
-        '  </style>\n'
-        f'  <rect class="bg" x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="12"/>\n'
-        f'  <text class="title" x="{pad}" y="32">{html.escape(args.title)}</text>\n'
-        f'  <text class="sub" x="{pad}" y="52">{html.escape(subtitle)}</text>\n'
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" '
+            f'height="{height}" role="img" aria-label="{html.escape(args.title)}">\n'
+            "  <style>\n"
+            "    .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }\n"
+            "    .title "
+            "{ fill: #f0f6fc; font: 700 15.5px -apple-system, BlinkMacSystemFont, "
+            '"Segoe UI", Helvetica, Arial, sans-serif; }\n'
+            "    .sub { fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "
+            '"Segoe UI", Helvetica, Arial, sans-serif; }\n'
+            "    .frame rect { stroke: #0d1117; stroke-width: 0.9; rx: 2.5; }\n"
+            "    .frame:hover rect { stroke: #f0f6fc; stroke-width: 1.3; }\n"
+            "    .ftxt "
+            "{ font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; pointer-events: none; }\n"
+            "  </style>\n"
+            f'  <rect class="bg" x="0.5" y="0.5" width="{width - 1}" height="{height - 1}" rx="12"/>\n'
+            f'  <text class="title" x="{pad}" y="32">{html.escape(args.title)}</text>\n'
+            f'  <text class="sub" x="{pad}" y="52">{html.escape(subtitle)}</text>\n'
+        )
     ]
     base_y = height - bottom_margin - row_h
     for depth, x0, x1, name, ir in bars:
@@ -203,13 +213,16 @@ def main() -> int:
             f'<rect x="{px:.1f}" y="{py:.1f}" width="{pw:.1f}" height="{row_h}" fill="{fill}"/>'
         )
         if label:
-            svg.append(f'<text class="ftxt" fill="{ink}" x="{px + 5:.1f}" y="{py + 14.5:.1f}">{html.escape(label)}</text>')
+            svg.append(
+                f'<text class="ftxt" fill="{ink}" x="{px + 5:.1f}" y="{py + 14.5:.1f}">{html.escape(label)}</text>'
+            )
         svg.append("</g>\n")
     svg.append("</svg>\n")
     out = "".join(svg)
-    with open(args.svg_out, "w", encoding="utf-8") as f:
+    with Path(args.svg_out).open("w", encoding="utf-8") as f:
         f.write(out)
-    ET.fromstring(out)
+    # because: validate only the SVG generated in memory by this renderer
+    ET.fromstring(out)  # noqa: S314
     print(f"Wrote {args.svg_out} ({len(bars)} frames, depth {max_depth + 1})")
     return 0
 

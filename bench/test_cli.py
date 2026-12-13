@@ -24,8 +24,11 @@ from pathlib import Path
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 from threading import RLock, Thread
 from types import ModuleType
-from typing import IO, Any, ClassVar
+from typing import IO, TYPE_CHECKING, Any, ClassVar
 from unittest.mock import patch
+
+if TYPE_CHECKING:
+    import collections.abc
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -576,6 +579,9 @@ def check_refs(root: Path) -> None:
     expect(result.returncode != 0, result.stderr)
 
 
+BUILTIN_COUNT = 21  # One setup prompt per entry in chat.tools().
+
+
 def check_setup(binary: Path, root: Path, url: str) -> None:
     home = root / "setup-home"
     path = home / ".microagent" / "config.toml"
@@ -594,16 +600,18 @@ def check_setup(binary: Path, root: Path, url: str) -> None:
         template == Path(__file__).resolve().parents[1].joinpath("config.example.toml").read_text(encoding="utf-8"),
         template,
     )
-    result = invoke(binary, root, url, ["setup"], "\n" * 20, HOME=str(home), MICROAGENT_CONFIG="\t" + str(path))
+    result = invoke(
+        binary, root, url, ["setup"], "\n" * (11 + BUILTIN_COUNT), HOME=str(home), MICROAGENT_CONFIG="\t" + str(path)
+    )
     expect(result.returncode == 0 and path.read_text(encoding="utf-8") == template, result)
     expect("Provider API base URL [" not in result.stderr, result)
     fresh = path.with_name("new.toml")
     for changed in (True, False):
-        result = invoke(binary, root, url, ["-o", "json", "setup", "--config", str(fresh)], "\n" * 20)
+        result = invoke(binary, root, url, ["-o", "json", "setup", "--config", str(fresh)], "\n" * (11 + BUILTIN_COUNT))
         expect(result.returncode == 0 and json.loads(result.stdout) == {"changed": changed, "path": str(fresh)}, result)
     # Provider escaping, toggles, invalid input retries, and a custom remote endpoint.
     answers = ["bad-url", url, 'model"with\\escapes', "secret", "n", "n", "n", "n"]
-    answers += ["maybe", "n"] + [""] * 8
+    answers += ["maybe", "n"] + [""] * (BUILTIN_COUNT - 1)
     answers += ["y", "http://example.com/mcp", url + "/mcp", "BAD NAME", "REMOTE_KEY", "", "", ""]
     result = invoke(binary, root, url, ["setup", "--config=" + str(path)], "\n".join(answers) + "\n")
     expect(result.returncode == 0 and not Provider.seen, result)
@@ -619,18 +627,20 @@ def check_setup(binary: Path, root: Path, url: str) -> None:
     path.write_text(existing, encoding="utf-8")
     result = invoke(binary, root, url, ["setup", "--config", str(path)], "https://changed.example/v1\n")
     expect(result.returncode == 1 and path.read_text(encoding="utf-8") == existing, result)
-    result = invoke(binary, root, url, ["setup", "--config", str(path)], "\n" * 22)
+    result = invoke(binary, root, url, ["setup", "--config", str(path)], "\n" * (13 + BUILTIN_COUNT))
     expect(result.returncode == 0 and path.read_text(encoding="utf-8") == existing, result)
     # An endpoint configured while a preset is off remains its default when enabled again.
     path.write_text(existing.replace("\nenabled = true\n", "\nenabled = false\n"), encoding="utf-8")
-    result = invoke(binary, root, url, ["setup", "--config", str(path)], "\n" * 16 + "y\n" + "\n" * 5)
+    result = invoke(binary, root, url, ["setup", "--config", str(path)], "\n" * (7 + BUILTIN_COUNT) + "y\n" + "\n" * 5)
     expect(result.returncode == 0 and path.read_text(encoding="utf-8") == existing, result)
     # Reject disabling the last tool and allow a corrected answer to finish setup.
-    result = invoke(binary, root, url, ["setup", "--config", str(path)], "\n" * 7 + "n\n" * 9 + "y\n" + "\n" * 6)
+    result = invoke(
+        binary, root, url, ["setup", "--config", str(path)], "\n" * 7 + "n\n" * BUILTIN_COUNT + "y\n" + "\n" * 6
+    )
     expect(result.returncode == 0 and "At least one built-in tool" in result.stderr, result)
     cfg = tomllib.loads(path.read_text(encoding="utf-8"))
     expect(not any(settings["enabled"] for name, settings in cfg["tools"].items() if name != "web_search"), cfg)
-    expect("todo" not in cfg["tools"], cfg)  # The remaining tool keeps its enabled default.
+    expect("think" not in cfg["tools"], cfg)  # The remaining tool keeps its enabled default.
     result = invoke(binary, root, url, ["setup", "--unknown"], "")
     expect(result.returncode == 2 and not Provider.seen, result)
 
@@ -692,7 +702,7 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
                         expect(termios.tcgetattr(slave)[3] & termios.ECHO, "terminal echo was not restored")
                         updated = path.read_bytes() + b"\n# edited during setup\n"
                         path.write_bytes(updated)
-                        os.write(master, b"\n" * 20)
+                        os.write(master, b"\n" * (11 + BUILTIN_COUNT))
                         process.wait(timeout=5)
                         while select.select([master], [], [], 0)[0]:
                             output += os.read(master, 4096)
@@ -2267,11 +2277,10 @@ if __name__ == "__main__":
         if _name.startswith("check") and callable(_fn) and _name != "check":
             _wired_originals[_name] = _fn
 
-            def _counting(fn: object = _fn, label: str = _name) -> object:
+            def _counting(fn: collections.abc.Callable[..., object] = _fn, label: str = _name) -> object:
                 def _wrapper(*args: object, **kwargs: object) -> object:
                     _wired_ran.append(label)
-                    # because: each wrapped check takes its own declared arguments, forwarded unchanged
-                    return fn(*args, **kwargs)  # type: ignore[operator,arg-type]
+                    return fn(*args, **kwargs)
 
                 return _wrapper
 

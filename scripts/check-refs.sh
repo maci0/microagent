@@ -128,7 +128,7 @@ defs() {
   if [ ! -f "$defs_file" ]; then
     mkdir -p "${defs_file%/*}"
     awk '
-      match($0, /^[ \t]*(pub )?(inline )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
+      match($0, /^[ \t]*(pub )?(inline |noinline )?(fn|const|var) +[A-Za-z_][A-Za-z0-9_]*/) {
         rest = substr($0, RSTART, RLENGTH)
         if (match(rest, /[A-Za-z_][A-Za-z0-9_]*[ \t]*$/)) {
           name = substr(rest, RSTART, RLENGTH)

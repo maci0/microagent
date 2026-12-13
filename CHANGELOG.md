@@ -14,6 +14,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.63.1] - 2026-12-13
+
+### Fixed
+
+- With OpenTelemetry enabled, SIGINT and SIGTERM now trigger a final export
+  and exit during stalled requests without waiting for the full export interval.
+- Updated setup tests for all 21 built-in prompts, fixed benchmark script lint
+  failures and taught the documentation checker to recognize Zig `noinline` functions.
+
 ## [0.63.0] - 2026-12-13
 
 ### Fixed
@@ -4922,7 +4931,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.63.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.63.1...HEAD
+[0.63.1]: https://github.com/maci0/microagent/compare/v0.63.0...v0.63.1
 [0.63.0]: https://github.com/maci0/microagent/compare/v0.62.0...v0.63.0
 [0.62.0]: https://github.com/maci0/microagent/compare/v0.61.0...v0.62.0
 [0.61.0]: https://github.com/maci0/microagent/compare/v0.60.0...v0.61.0
