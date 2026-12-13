@@ -39,6 +39,89 @@ pub fn sniffMime(bytes: []const u8) ?[]const u8 {
     return null;
 }
 
+const b64_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+const b64_pair_lut: [4096]u16 = blk: {
+    @setEvalBranchQuota(10000);
+    var table: [4096]u16 = undefined;
+    for (0..64) |hi| {
+        for (0..64) |lo| {
+            table[(hi << 6) | lo] = @bitCast([2]u8{ b64_alphabet[hi], b64_alphabet[lo] });
+        }
+    }
+    break :blk table;
+};
+
+/// Fast RFC 4648 standard base64 encoder using a 4096-entry 2-char LUT and
+/// 12-bytes-to-16-bytes unrolled 64-bit loads/stores.
+noinline fn encodeBase64Fast(dst: []u8, src: []const u8) void {
+    const is_little = comptime @import("builtin").cpu.arch.endian() == .little;
+    const dst_ptr = dst.ptr;
+    const src_ptr = src.ptr;
+    var i: usize = 0;
+    var out_i: usize = 0;
+
+    if (is_little) {
+        while (i + 14 <= src.len) : ({
+            i += 12;
+            out_i += 16;
+        }) {
+            const w0 = std.mem.readInt(u64, src_ptr[i..][0..8], .big);
+            const w1 = std.mem.readInt(u64, src_ptr[i + 6 ..][0..8], .big);
+
+            const o0: u64 = @as(u64, b64_pair_lut[w0 >> 52]) |
+                (@as(u64, b64_pair_lut[(w0 >> 40) & 0xfff]) << 16) |
+                (@as(u64, b64_pair_lut[(w0 >> 28) & 0xfff]) << 32) |
+                (@as(u64, b64_pair_lut[(w0 >> 16) & 0xfff]) << 48);
+
+            const o1: u64 = @as(u64, b64_pair_lut[w1 >> 52]) |
+                (@as(u64, b64_pair_lut[(w1 >> 40) & 0xfff]) << 16) |
+                (@as(u64, b64_pair_lut[(w1 >> 28) & 0xfff]) << 32) |
+                (@as(u64, b64_pair_lut[(w1 >> 16) & 0xfff]) << 48);
+
+            dst_ptr[out_i..][0..8].* = @bitCast(o0);
+            dst_ptr[out_i + 8 ..][0..8].* = @bitCast(o1);
+        }
+
+        while (i + 8 <= src.len) : ({
+            i += 6;
+            out_i += 8;
+        }) {
+            const w = std.mem.readInt(u64, src_ptr[i..][0..8], .big);
+            const o: u64 = @as(u64, b64_pair_lut[w >> 52]) |
+                (@as(u64, b64_pair_lut[(w >> 40) & 0xfff]) << 16) |
+                (@as(u64, b64_pair_lut[(w >> 28) & 0xfff]) << 32) |
+                (@as(u64, b64_pair_lut[(w >> 16) & 0xfff]) << 48);
+            dst_ptr[out_i..][0..8].* = @bitCast(o);
+        }
+    }
+
+    while (i + 3 <= src.len) : ({
+        i += 3;
+        out_i += 4;
+    }) {
+        const v: u32 = (@as(u32, src_ptr[i]) << 16) | (@as(u32, src_ptr[i + 1]) << 8) | src_ptr[i + 2];
+        dst_ptr[out_i..][0..2].* = @bitCast(b64_pair_lut[v >> 12]);
+        dst_ptr[out_i + 2 ..][0..2].* = @bitCast(b64_pair_lut[v & 0xfff]);
+    }
+
+    const rem = src.len - i;
+    if (rem == 1) {
+        const b0 = src_ptr[i];
+        dst_ptr[out_i] = b64_alphabet[b0 >> 2];
+        dst_ptr[out_i + 1] = b64_alphabet[(b0 & 0x03) << 4];
+        dst_ptr[out_i + 2] = '=';
+        dst_ptr[out_i + 3] = '=';
+    } else if (rem == 2) {
+        const b0 = src_ptr[i];
+        const b1 = src_ptr[i + 1];
+        dst_ptr[out_i] = b64_alphabet[b0 >> 2];
+        dst_ptr[out_i + 1] = b64_alphabet[((b0 & 0x03) << 4) | (b1 >> 4)];
+        dst_ptr[out_i + 2] = b64_alphabet[(b1 & 0x0f) << 2];
+        dst_ptr[out_i + 3] = '=';
+    }
+}
+
 /// Encodes `bytes` as a `data:<mime>;base64,<base64>` URI in a single
 /// allocation.
 pub noinline fn encodeDataUri(allocator: std.mem.Allocator, mime: []const u8, bytes: []const u8) ![]u8 {
@@ -54,7 +137,7 @@ pub noinline fn encodeDataUri(allocator: std.mem.Allocator, mime: []const u8, by
     const mid_start = prefix.len + mime.len;
     @memcpy(buf[mid_start .. mid_start + mid.len], mid);
     const b64_start = mid_start + mid.len;
-    _ = std.base64.standard.Encoder.encode(buf[b64_start..], bytes);
+    encodeBase64Fast(buf[b64_start..], bytes);
     return buf;
 }
 

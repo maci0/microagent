@@ -351,15 +351,25 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
     const Vec = @Vector(16, u8);
     const v_sp: Vec = @splat(' ');
     const v_lt: Vec = @splat('<');
+    const v_gt: Vec = @splat('>');
     const v_amp: Vec = @splat('&');
+    const v_sl: Vec = @splat('/');
+    const v_dq: Vec = @splat('"');
+    const v_sq: Vec = @splat('\'');
+    const v_tab: Vec = @splat('\t');
+    const v_nl: Vec = @splat('\n');
+    const v_cr: Vec = @splat('\r');
 
     var i: usize = 0;
     while (i < html.len) {
         const c = html[i];
         if (c == '<') {
+            var pos = i + 1;
+            if (pos >= html.len) break;
+
             // HTML comment: `<!-- ... -->`
-            if (i + 4 <= html.len and html[i + 1] == '!' and html[i + 2] == '-' and html[i + 3] == '-') {
-                if (std.mem.indexOfPos(u8, html, i + 4, "-->")) |end_idx| {
+            if (html[pos] == '!' and pos + 3 <= html.len and html[pos + 1] == '-' and html[pos + 2] == '-') {
+                if (std.mem.indexOfPos(u8, html, pos + 3, "-->")) |end_idx| {
                     i = end_idx + 3;
                 } else {
                     break;
@@ -368,30 +378,63 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
             }
 
             // Single-pass tag name scan & classification (skip tags + block tags).
-            var pos = i + 1;
-            const is_closing = pos < html.len and html[pos] == '/';
+            const is_closing = html[pos] == '/';
             if (is_closing) pos += 1;
             const name_start = pos;
-            var has_quote = false;
-            while (pos < html.len) : (pos += 1) {
-                const cls = tag_char_class[html[pos]];
-                if (cls != 0) {
-                    if (cls == 1) break;
-                    has_quote = true;
+
+            var name_end: usize = undefined;
+            var tag_end: usize = undefined;
+
+            // Fast 16-byte SIMD tag scan: handles tags whose closing `>` falls
+            // within 16 bytes of `name_start` without quotes in O(1).
+            if (pos + 16 <= html.len) {
+                const tchunk: Vec = html[pos..][0..16].*;
+                const gt_mask: u16 = @bitCast(tchunk == v_gt);
+                const q_mask: u16 = @bitCast((tchunk == v_dq) | (tchunk == v_sq));
+                if (gt_mask != 0 and (q_mask == 0 or @ctz(q_mask) > @ctz(gt_mask))) {
+                    const gt_off: usize = @ctz(gt_mask);
+                    const stop_mask: u16 = gt_mask | @as(u16, @bitCast(
+                        (tchunk == v_sl) | (tchunk == v_sp) | (tchunk == v_tab) | (tchunk == v_nl) | (tchunk == v_cr),
+                    ));
+                    name_end = name_start + @ctz(stop_mask);
+                    tag_end = name_start + gt_off;
+                } else {
+                    var has_quote = false;
+                    while (pos < html.len) : (pos += 1) {
+                        const cls = tag_char_class[html[pos]];
+                        if (cls != 0) {
+                            if (cls == 1) break;
+                            has_quote = true;
+                        }
+                    }
+                    name_end = pos;
+                    tag_end = if (!has_quote and pos < html.len and html[pos] == '>')
+                        pos
+                    else
+                        findTagEnd(html, if (has_quote) i + 1 else pos) orelse break;
                 }
+            } else {
+                var has_quote = false;
+                while (pos < html.len) : (pos += 1) {
+                    const cls = tag_char_class[html[pos]];
+                    if (cls != 0) {
+                        if (cls == 1) break;
+                        has_quote = true;
+                    }
+                }
+                name_end = pos;
+                tag_end = if (!has_quote and pos < html.len and html[pos] == '>')
+                    pos
+                else
+                    findTagEnd(html, if (has_quote) i + 1 else pos) orelse break;
             }
-            const name = html[name_start..pos];
 
+            const name = html[name_start..name_end];
             const tag_kind = classifyTag(name, is_closing);
-
-            const tag_end: usize = if (!has_quote and pos < html.len and html[pos] == '>')
-                pos
-            else
-                findTagEnd(html, if (has_quote) i + 1 else pos) orelse break;
 
             switch (tag_kind) {
                 .skip_script, .skip_style, .skip_noscript, .skip_svg => {
-                    const self_closing = tag_end > pos and html[tag_end - 1] == '/';
+                    const self_closing = tag_end > name_end and html[tag_end - 1] == '/';
                     i = tag_end + 1;
                     if (!self_closing) {
                         i = findClosingTag(html, i, tag_kind) orelse html.len;
@@ -423,69 +466,162 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
         }
 
         if (c > ' ' and c != '&') {
-            // Plain-text run: flush pending whitespace once, then stream 16 bytes
-            // at a time directly into `out_ptr`. Single spaces followed by plain
-            // bytes are bridged directly inside the vector mask.
+            // Plain-text run: flush pending whitespace once, then stream 32 bytes
+            // (2x16-byte SIMD) directly into `out_ptr`. Single spaces followed by
+            // plain bytes are bridged directly inside the vector mask.
             flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
             has_content = true;
 
-            while (i + 16 <= html.len) {
-                const chunk: Vec = html[i..][0..16].*;
-                out_ptr[out_len..][0..16].* = chunk;
-                const special: u16 = @bitCast((chunk < v_sp) | (chunk == v_lt) | (chunk == v_amp));
-                const spaces: u16 = @bitCast(chunk == v_sp);
-                const bad_space: u16 = spaces & ((spaces >> 1) | (special >> 1) | 0x8000);
-                const mask: u16 = special | bad_space;
-                if (mask == 0) {
-                    i += 16;
-                    out_len += 16;
-                    continue;
+            while (i + 32 <= html.len) {
+                const c0: Vec = html[i..][0..16].*;
+                out_ptr[out_len..][0..16].* = c0;
+                const sp0: u16 = @bitCast((c0 < v_sp) | (c0 == v_lt) | (c0 == v_amp));
+                const ws0: u16 = @bitCast(c0 == v_sp);
+                const m0: u16 = sp0 | (ws0 & ((ws0 >> 1) | (sp0 >> 1) | 0x8000));
+                if (m0 != 0) {
+                    const step: usize = @ctz(m0);
+                    i += step;
+                    out_len += step;
+                    break;
                 }
-                const step: usize = @ctz(mask);
-                i += step;
-                out_len += step;
-                break;
+
+                const c1: Vec = html[i + 16 ..][0..16].*;
+                out_ptr[out_len + 16 ..][0..16].* = c1;
+                const sp1: u16 = @bitCast((c1 < v_sp) | (c1 == v_lt) | (c1 == v_amp));
+                const ws1: u16 = @bitCast(c1 == v_sp);
+                const m1: u16 = sp1 | (ws1 & ((ws1 >> 1) | (sp1 >> 1) | 0x8000));
+                if (m1 != 0) {
+                    const step: usize = 16 + @ctz(m1);
+                    i += step;
+                    out_len += step;
+                    break;
+                }
+
+                i += 32;
+                out_len += 32;
             } else {
-                while (i < html.len) {
-                    const ch = html[i];
-                    if (ch <= ' ' or ch == '<' or ch == '&') break;
-                    out_ptr[out_len] = ch;
-                    out_len += 1;
-                    i += 1;
+                while (i + 16 <= html.len) {
+                    const chunk: Vec = html[i..][0..16].*;
+                    out_ptr[out_len..][0..16].* = chunk;
+                    const special: u16 = @bitCast((chunk < v_sp) | (chunk == v_lt) | (chunk == v_amp));
+                    const spaces: u16 = @bitCast(chunk == v_sp);
+                    const bad_space: u16 = spaces & ((spaces >> 1) | (special >> 1) | 0x8000);
+                    const mask: u16 = special | bad_space;
+                    if (mask == 0) {
+                        i += 16;
+                        out_len += 16;
+                        continue;
+                    }
+                    const step: usize = @ctz(mask);
+                    i += step;
+                    out_len += step;
+                    break;
+                } else {
+                    while (i < html.len) {
+                        const ch = html[i];
+                        if (ch <= ' ' or ch == '<' or ch == '&') break;
+                        out_ptr[out_len] = ch;
+                        out_len += 1;
+                        i += 1;
+                    }
                 }
             }
             continue;
         }
 
         if (c == '&') {
-            if (decodeEntity(html, i)) |decoded| {
-                i = decoded.next;
-                for (decoded.bytes[0..decoded.len]) |b| {
-                    switch (b) {
-                        '\n', '\r' => {
-                            if (has_content) {
-                                if (from_block) {
-                                    from_block = false;
-                                } else if (pending_newlines < 2) {
-                                    pending_newlines += 1;
-                                }
-                                pending_space = false;
-                            }
-                        },
-                        ' ', '\t' => {
+            if (i + 3 < html.len) {
+                switch (html[i + 1]) {
+                    'a' => {
+                        if (i + 4 < html.len and @as(u32, @bitCast(html[i + 1 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "amp;".*)))) {
+                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
+                            out_ptr[out_len] = '&';
+                            out_len += 1;
+                            has_content = true;
+                            i += 5;
+                            continue;
+                        }
+                        if (i + 5 < html.len and @as(u32, @bitCast(html[i + 2 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "pos;".*)))) {
+                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
+                            out_ptr[out_len] = '\'';
+                            out_len += 1;
+                            has_content = true;
+                            i += 6;
+                            continue;
+                        }
+                    },
+                    'l' => {
+                        if (html[i + 2] == 't' and html[i + 3] == ';') {
+                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
+                            out_ptr[out_len] = '<';
+                            out_len += 1;
+                            has_content = true;
+                            i += 4;
+                            continue;
+                        }
+                    },
+                    'g' => {
+                        if (html[i + 2] == 't' and html[i + 3] == ';') {
+                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
+                            out_ptr[out_len] = '>';
+                            out_len += 1;
+                            has_content = true;
+                            i += 4;
+                            continue;
+                        }
+                    },
+                    'q' => {
+                        if (i + 5 < html.len and @as(u32, @bitCast(html[i + 2 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "uot;".*)))) {
+                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
+                            out_ptr[out_len] = '"';
+                            out_len += 1;
+                            has_content = true;
+                            i += 6;
+                            continue;
+                        }
+                    },
+                    'n' => {
+                        if (i + 5 < html.len and @as(u32, @bitCast(html[i + 2 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "bsp;".*)))) {
                             if (has_content and pending_newlines == 0) {
                                 pending_space = true;
                             }
-                        },
-                        else => {
-                            flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
-                            out_ptr[out_len] = b;
-                            out_len += 1;
-                            has_content = true;
-                        },
-                    }
+                            i += 6;
+                            continue;
+                        }
+                    },
+                    '#' => {
+                        if (decodeNumericEntity(html, i)) |decoded| {
+                            i = decoded.next;
+                            for (decoded.bytes[0..decoded.len]) |b| {
+                                switch (b) {
+                                    '\n', '\r' => {
+                                        if (has_content) {
+                                            if (from_block) {
+                                                from_block = false;
+                                            } else if (pending_newlines < 2) {
+                                                pending_newlines += 1;
+                                            }
+                                            pending_space = false;
+                                        }
+                                    },
+                                    ' ', '\t' => {
+                                        if (has_content and pending_newlines == 0) {
+                                            pending_space = true;
+                                        }
+                                    },
+                                    else => {
+                                        flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
+                                        out_ptr[out_len] = b;
+                                        out_len += 1;
+                                        has_content = true;
+                                    },
+                                }
+                            }
+                            continue;
+                        }
+                    },
+                    else => {},
                 }
-                continue;
             }
             // Literal '&' (unrecognized entity).
             flushPending(out_ptr, &out_len, has_content, &pending_newlines, &pending_space, &from_block);
@@ -502,7 +638,20 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
                 pending_space = true;
             }
             i += 1;
-            while (i < html.len and (html[i] == ' ' or html[i] == '\t')) : (i += 1) {}
+            if (i < html.len and (html[i] == ' ' or html[i] == '\t')) {
+                i += 1;
+                while (i + 16 <= html.len) {
+                    const wchunk: Vec = html[i..][0..16].*;
+                    const non_ws: u16 = @bitCast((wchunk != v_sp) & (wchunk != v_tab));
+                    if (non_ws != 0) {
+                        i += @ctz(non_ws);
+                        break;
+                    }
+                    i += 16;
+                } else {
+                    while (i < html.len and (html[i] == ' ' or html[i] == '\t')) : (i += 1) {}
+                }
+            }
             continue;
         }
         if (c == '\n') {
@@ -629,7 +778,31 @@ inline fn classifyTag(name: []const u8, is_closing: bool) TagKind {
     };
 }
 
-fn findClosingTag(html: []const u8, from: usize, kind: TagKind) ?usize {
+inline fn findByteSimd(haystack: []const u8, from: usize, needle: u8) ?usize {
+    const Vec = @Vector(16, u8);
+    const v_n: Vec = @splat(needle);
+    var pos = from;
+    while (pos + 32 <= haystack.len) {
+        const c0: Vec = haystack[pos..][0..16].*;
+        const m0: u16 = @bitCast(c0 == v_n);
+        if (m0 != 0) return pos + @ctz(m0);
+        const c1: Vec = haystack[pos + 16 ..][0..16].*;
+        const m1: u16 = @bitCast(c1 == v_n);
+        if (m1 != 0) return pos + 16 + @ctz(m1);
+        pos += 32;
+    }
+    while (pos + 16 <= haystack.len) : (pos += 16) {
+        const c: Vec = haystack[pos..][0..16].*;
+        const m: u16 = @bitCast(c == v_n);
+        if (m != 0) return pos + @ctz(m);
+    }
+    while (pos < haystack.len) : (pos += 1) {
+        if (haystack[pos] == needle) return pos;
+    }
+    return null;
+}
+
+inline fn findClosingTag(html: []const u8, from: usize, kind: TagKind) ?usize {
     const name_len: usize = switch (kind) {
         .skip_svg => 3,
         .skip_style => 5,
@@ -639,7 +812,7 @@ fn findClosingTag(html: []const u8, from: usize, kind: TagKind) ?usize {
     };
     var pos = from;
     while (pos + 2 + name_len <= html.len) {
-        const rel = std.mem.indexOfScalarPos(u8, html, pos, '<') orelse return null;
+        const rel = findByteSimd(html, pos, '<') orelse return null;
         const name_start = rel + 2;
         const name_end = name_start + name_len;
         if (name_end <= html.len and html[rel + 1] == '/') {
@@ -653,7 +826,7 @@ fn findClosingTag(html: []const u8, from: usize, kind: TagKind) ?usize {
             if (matched and name_end < html.len) {
                 if (html[name_end] == '>') return name_end + 1;
                 if (isTagNameEnd(html[name_end])) {
-                    const gt = std.mem.indexOfScalarPos(u8, html, name_end, '>') orelse return null;
+                    const gt = findByteSimd(html, name_end, '>') orelse return null;
                     return gt + 1;
                 }
             }
@@ -671,25 +844,41 @@ fn findTagEnd(html: []const u8, start: usize) ?usize {
     const v_sq: Vec = @splat('\'');
 
     while (i < html.len) {
-        while (i + 16 <= html.len) {
-            const chunk: Vec = html[i..][0..16].*;
-            const mask: u16 = @bitCast((chunk == v_gt) | (chunk == v_dq) | (chunk == v_sq));
-            if (mask != 0) {
-                i += @ctz(mask);
+        while (i + 32 <= html.len) {
+            const c0: Vec = html[i..][0..16].*;
+            const m0: u16 = @bitCast((c0 == v_gt) | (c0 == v_dq) | (c0 == v_sq));
+            if (m0 != 0) {
+                i += @ctz(m0);
                 break;
             }
-            i += 16;
-        } else {
-            while (i < html.len) : (i += 1) {
-                const c = html[i];
-                if (c == '>') return i;
-                if (c == '"' or c == '\'') break;
+            const c1: Vec = html[i + 16 ..][0..16].*;
+            const m1: u16 = @bitCast((c1 == v_gt) | (c1 == v_dq) | (c1 == v_sq));
+            if (m1 != 0) {
+                i += 16 + @ctz(m1);
+                break;
             }
-            if (i >= html.len) return null;
+            i += 32;
+        } else {
+            while (i + 16 <= html.len) {
+                const chunk: Vec = html[i..][0..16].*;
+                const mask: u16 = @bitCast((chunk == v_gt) | (chunk == v_dq) | (chunk == v_sq));
+                if (mask != 0) {
+                    i += @ctz(mask);
+                    break;
+                }
+                i += 16;
+            } else {
+                while (i < html.len) : (i += 1) {
+                    const c = html[i];
+                    if (c == '>') return i;
+                    if (c == '"' or c == '\'') break;
+                }
+                if (i >= html.len) return null;
+            }
         }
         const c = html[i];
         if (c == '>') return i;
-        const close = std.mem.indexOfScalarPos(u8, html, i + 1, c) orelse return null;
+        const close = findByteSimd(html, i + 1, c) orelse return null;
         i = close + 1;
     }
     return null;
@@ -701,54 +890,46 @@ const DecodedEntity = struct {
     next: usize,
 };
 
-fn decodeEntity(html: []const u8, amp_pos: usize) ?DecodedEntity {
-    const start = amp_pos + 1;
-    const max_end = @min(html.len, start + 12);
-    var semi = start;
-    while (semi < max_end) : (semi += 1) {
-        const ch = html[semi];
-        if (ch == ';') break;
-        if (ch <= ' ' or ch == '<' or ch == '&') return null;
-    } else return null;
-    const body = html[start..semi];
-    if (body.len == 0) return null;
+fn decodeNumericEntity(html: []const u8, amp_pos: usize) ?DecodedEntity {
+    const start = amp_pos + 2; // after "&#"
+    const max_end = @min(html.len, amp_pos + 13);
+    if (start >= max_end) return null;
 
-    if (body[0] == '#') {
-        if (body.len < 2) return null;
-        const cp: u21 = if (body[1] == 'x' or body[1] == 'X') blk: {
-            if (body.len < 3) return null;
-            break :blk std.fmt.parseInt(u21, body[2..], 16) catch return null;
-        } else blk: {
-            break :blk std.fmt.parseInt(u21, body[1..], 10) catch return null;
-        };
-        if (cp == 0 or !std.unicode.utf8ValidCodepoint(cp)) return null;
-        var buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &buf) catch return null;
-        return .{ .bytes = buf, .len = n, .next = semi + 1 };
+    var pos = start;
+    var cp_u32: u32 = 0;
+    if (html[pos] == 'x' or html[pos] == 'X') {
+        pos += 1;
+        const digit_start = pos;
+        while (pos < max_end) : (pos += 1) {
+            const ch = html[pos];
+            if (ch == ';') break;
+            const digit: u32 = switch (ch) {
+                '0'...'9' => ch - '0',
+                'a'...'f' => ch - 'a' + 10,
+                'A'...'F' => ch - 'A' + 10,
+                else => return null,
+            };
+            cp_u32 = (cp_u32 << 4) | digit;
+            if (cp_u32 > 0x10ffff) return null;
+        } else return null;
+        if (pos == digit_start) return null;
+    } else {
+        const digit_start = pos;
+        while (pos < max_end) : (pos += 1) {
+            const ch = html[pos];
+            if (ch == ';') break;
+            if (ch < '0' or ch > '9') return null;
+            cp_u32 = cp_u32 * 10 + (ch - '0');
+            if (cp_u32 > 0x10ffff) return null;
+        } else return null;
+        if (pos == digit_start) return null;
     }
 
-    const single: ?u8 = switch (body.len) {
-        2 => if (body[0] == 'l' and body[1] == 't')
-            '<'
-        else if (body[0] == 'g' and body[1] == 't')
-            '>'
-        else
-            null,
-        3 => if (body[0] == 'a' and body[1] == 'm' and body[2] == 'p') '&' else null,
-        4 => blk: {
-            const v: u32 = @bitCast(body[0..4].*);
-            if (v == comptime @as(u32, @bitCast(@as([4]u8, "quot".*)))) break :blk '"';
-            if (v == comptime @as(u32, @bitCast(@as([4]u8, "apos".*)))) break :blk '\'';
-            if (v == comptime @as(u32, @bitCast(@as([4]u8, "nbsp".*)))) break :blk ' ';
-            break :blk null;
-        },
-        else => null,
-    };
-
-    if (single) |b| {
-        return .{ .bytes = .{ b, 0, 0, 0 }, .len = 1, .next = semi + 1 };
-    }
-    return null;
+    const cp: u21 = @intCast(cp_u32);
+    if (cp == 0 or !std.unicode.utf8ValidCodepoint(cp)) return null;
+    var buf: [4]u8 = undefined;
+    const n = std.unicode.utf8Encode(cp, &buf) catch return null;
+    return .{ .bytes = buf, .len = n, .next = pos + 1 };
 }
 
 fn durationMs(ms: u64) Io.Timeout {

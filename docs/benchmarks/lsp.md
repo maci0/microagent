@@ -3,27 +3,27 @@
 ![lsp 1 to 100B benchmark](../charts/tools/lsp.svg)
 
 - **Benchmarked kernel:** `lsp.parseFrameHeader + lsp.formatPublishDiagnostics` — LSP Content-Length framing parser paired with SIMD publishDiagnostics JSON formatting across ~4 KiB frames.
-- **100B elapsed time:** `123.23 s` (`123225.790 ms`)
-- **100B steady-state throughput:** `0.81 GB/s`
-- **Peak throughput:** `0.85 GB/s` at `100K` bytes
-- **Peak resident memory (`VmHWM`):** `3.31 MB` → `3.38 MB` (`3308` → `3376 kB`, O(1) bounded)
+- **100B elapsed time:** `39.52 s` (`39517.132 ms`)
+- **100B steady-state throughput:** `2.53 GB/s`
+- **Peak throughput:** `2.62 GB/s` at `100K` bytes
+- **Peak resident memory (`VmHWM`):** `3.67 MB` → `3.68 MB` (`3672` → `3680 kB`, O(1) bounded)
 
 ## Full 1 → 100B Sweep Table
 
 | Scale | Bytes | Elapsed (ms) | Throughput (GB/s) | Peak RSS (`VmHWM`) |
 | --- | ---: | ---: | ---: | ---: |
-| `1` | 1 | 0.009 | 0.00 | 3,308 kB (3.31 MB) |
-| `10` | 10 | 0.001 | 0.01 | 3,372 kB (3.37 MB) |
-| `100` | 100 | 0.001 | 0.17 | 3,372 kB (3.37 MB) |
-| `1K` | 1,000 | 0.002 | 0.62 | 3,372 kB (3.37 MB) |
-| `10K` | 10,000 | 0.016 | 0.63 | 3,376 kB (3.38 MB) |
-| `100K` | 100,000 | 0.118 | 0.85 | 3,376 kB (3.38 MB) |
-| `1M` | 1,000,000 | 1.466 | 0.68 | 3,376 kB (3.38 MB) |
-| `10M` | 10,000,000 | 13.319 | 0.75 | 3,376 kB (3.38 MB) |
-| `100M` | 100,000,000 | 126.523 | 0.79 | 3,376 kB (3.38 MB) |
-| `1B` | 1,000,000,000 | 1247.806 | 0.80 | 3,376 kB (3.38 MB) |
-| `10B` | 10,000,000,000 | 12399.902 | 0.81 | 3,376 kB (3.38 MB) |
-| `100B` | 100,000,000,000 | 123225.790 | 0.81 | 3,376 kB (3.38 MB) |
+| `1` | 1 | 0.017 | 0.00 | 3,672 kB (3.67 MB) |
+| `10` | 10 | 0.001 | 0.01 | 3,676 kB (3.68 MB) |
+| `100` | 100 | 0.000 | 0.35 | 3,676 kB (3.68 MB) |
+| `1K` | 1,000 | 0.001 | 1.40 | 3,676 kB (3.68 MB) |
+| `10K` | 10,000 | 0.015 | 0.66 | 3,680 kB (3.68 MB) |
+| `100K` | 100,000 | 0.038 | 2.62 | 3,680 kB (3.68 MB) |
+| `1M` | 1,000,000 | 0.410 | 2.44 | 3,680 kB (3.68 MB) |
+| `10M` | 10,000,000 | 4.000 | 2.50 | 3,680 kB (3.68 MB) |
+| `100M` | 100,000,000 | 39.240 | 2.55 | 3,680 kB (3.68 MB) |
+| `1B` | 1,000,000,000 | 393.762 | 2.54 | 3,680 kB (3.68 MB) |
+| `10B` | 10,000,000,000 | 3949.832 | 2.53 | 3,680 kB (3.68 MB) |
+| `100B` | 100,000,000,000 | 39517.132 | 2.53 | 3,680 kB (3.68 MB) |
 
 ## Reproduce
 

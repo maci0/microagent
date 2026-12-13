@@ -14,6 +14,33 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.60.0] - 2026-12-12
+
+### Changed
+
+- **Peak RSS cut by 37.8% at 50,000 frames (under 1 MB!)** (`src/session.zig`, `src/main.zig`,
+  `src/linux-x86_64.ld`):
+  - Added zero-allocation streaming `session.saveConversationWithTail` (4 KiB stack writer) so
+    terminal one-shot answers stream `<id>.msgs.json` directly to disk without allocating a
+    duplicate heap copy of the response in `msgs`.
+  - Reordered `.rodata.str1.1` to the tail of `.rodata.hot` in `src/linux-x86_64.ld` so hot
+    rodata tables stay inside the first 64 kB kernel readahead window.
+  - Default `ReleaseSmall` peak RSS dropped to **`528 kB`** (1 frame, down to `496 kB`),
+    **`576 kB`** (5,000 frames, `-72 kB`), **`960 kB`** (50,000 frames, **`-584 kB` / `-37.8%`**),
+    and **`1,712 kB` (1.67 MB)** with every opt-in feature enabled (`-72 kB`).
+- **SIMD & fast-path CPU speedups across 6 more tools** (`src/tool.zig`, `src/outline.zig`,
+  `src/lsp.zig`, `src/image.zig`, `src/fetch.zig`):
+  - **`todo` (`16.2x`)**: `0.24 -> 3.88 GB/s` (100B in `25.75 s` vs `416.99 s`; `1.23 us`, `261.6K ops/s`).
+  - **`bash` (`6.1x`)**: `0.18 -> 1.10 GB/s` (`9.09 s` @ 10B, peak `1.15 GB/s`).
+  - **`lsp` (`3.12x`)**: `0.81 -> 2.53 GB/s` (100B in `39.52 s`; `1.33 us`, `715.0K ops/s`).
+  - **`outline` (`2.64x`)**: `1.30 -> 3.43 GB/s` (100B in `29.12 s`; `4.62 us`, `205.5K ops/s`).
+  - **`image` (`1.85x`)**: `1.03 -> 1.91 GB/s` (100B in `52.43 s`; `8.27 us`, `112.6K ops/s`).
+  - **`fetch` (`1.11x`)**: `0.71 -> 0.79 GB/s` (`12.61 s` @ 10B).
+- **28-tool concurrent sweep reaches `280B` aggregate at `7.20 GB/s`** (`docs/benchmarks/`,
+  `docs/charts/tools/`):
+  - `28B` aggregate (`1B` x 28t): `6.30 s` (`4.44 GB/s`) -> **`3.90 s` (`7.17 GB/s`, `1.61x` faster)**.
+  - `280B` aggregate (`10B` x 28t): **`38.88 s`** at **`7.20 GB/s` aggregate**, flat **`14.44 MB`** VmHWM.
+
 ## [0.59.0] - 2026-12-12
 
 ### Changed
@@ -4778,7 +4805,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.59.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.60.0...HEAD
+[0.60.0]: https://github.com/maci0/microagent/compare/v0.59.0...v0.60.0
 [0.59.0]: https://github.com/maci0/microagent/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/maci0/microagent/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/maci0/microagent/compare/v0.56.0...v0.57.0

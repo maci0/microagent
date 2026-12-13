@@ -1699,9 +1699,9 @@ fn componentIsCredential(name: []const u8) bool {
 /// both tokenization and the joined-quote pass.
 fn commandCredentialFlags(command: []const u8) struct { has_path: bool, has_quote_or_brace: bool } {
     var i: usize = 0;
-    var path_acc: u32 = 0;
-    var qb_acc: u32 = 0;
-    const Vec = @Vector(32, u8);
+    var path_acc: u16 = 0;
+    var qb_acc: u16 = 0;
+    const Vec = @Vector(16, u8);
     const sep_v: Vec = @splat(std.fs.path.sep);
     const dot_v: Vec = @splat('.');
     const sq_v: Vec = @splat('\'');
@@ -1709,12 +1709,20 @@ fn commandCredentialFlags(command: []const u8) struct { has_path: bool, has_quot
     const bs_v: Vec = @splat('\\');
     const lb_v: Vec = @splat('{');
     while (i + 32 <= command.len) : (i += 32) {
-        const v: Vec = command[i..][0..32].*;
-        const p_mask: u32 = @bitCast((v == sep_v) | (v == dot_v));
-        const q_mask: u32 = @bitCast(((v == sq_v) | (v == dq_v)) | ((v == bs_v) | (v == lb_v)));
-        path_acc |= p_mask;
-        qb_acc |= q_mask;
+        const v0: Vec = command[i..][0..16].*;
+        const v1: Vec = command[i + 16 ..][0..16].*;
+        const p_vec = ((v0 == sep_v) | (v0 == dot_v)) | ((v1 == sep_v) | (v1 == dot_v));
+        const q_vec = (((v0 == sq_v) | (v0 == dq_v)) | ((v0 == bs_v) | (v0 == lb_v))) |
+            (((v1 == sq_v) | (v1 == dq_v)) | ((v1 == bs_v) | (v1 == lb_v)));
+        path_acc |= @as(u16, @bitCast(p_vec));
+        qb_acc |= @as(u16, @bitCast(q_vec));
         if (path_acc != 0 and qb_acc != 0) return .{ .has_path = true, .has_quote_or_brace = true };
+    }
+    if (i + 16 <= command.len) {
+        const v: Vec = command[i..][0..16].*;
+        path_acc |= @as(u16, @bitCast((v == sep_v) | (v == dot_v)));
+        qb_acc |= @as(u16, @bitCast(((v == sq_v) | (v == dq_v)) | ((v == bs_v) | (v == lb_v))));
+        i += 16;
     }
     var has_path = path_acc != 0;
     var has_qb = qb_acc != 0;
@@ -1733,12 +1741,16 @@ fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u
         if (credentialWordIn(command)) |word| return word;
     }
     if (!flags.has_quote_or_brace) return null;
-    // An allocation that fails here does not read as a clean command: the
-    // joined pass is the only one that sees a quoted spelling, so returning
-    // null would let `cat .e''nv` through on exactly the runs memory is
-    // shortest. The joined slice is refused as a credential word itself, so
-    // the caller refuses the command and names the joined text.
-    const joined = arena.alloc(u8, command.len) catch return command;
+    // Use a stack buffer for typical commands (<= 512 bytes) to avoid heap
+    // allocation on the clean path; dupe onto `arena` only if a credential
+    // word is actually found. An allocation that fails for oversized commands
+    // does not read as clean: returning `command` refuses it.
+    var joined_stack: [512]u8 = undefined;
+    const on_stack = command.len <= joined_stack.len;
+    const joined: []u8 = if (on_stack)
+        joined_stack[0..command.len]
+    else
+        arena.alloc(u8, command.len) catch return command;
     var kept: usize = 0;
     var i: usize = 0;
     while (i < command.len) {
@@ -1770,7 +1782,9 @@ fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u
         kept += 1;
     }
     const spelled = joined[0..kept];
-    if (credentialWordIn(spelled)) |word| return word;
+    if (credentialWordIn(spelled)) |word| {
+        return if (on_stack) (arena.dupe(u8, word) catch command) else word;
+    }
     // Brace expansion is the other joining the shell does before a word is a
     // filename: `{.,}env` and `.{env,txt}` are `.env` to bash (and to bash as
     // `/bin/sh`), and the walk above reads each fragment alone, because `{`
@@ -1795,13 +1809,21 @@ fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u
         if (close < spelled.len and std.mem.indexOfScalar(u8, spelled[open..close], ',') != null) {
             var alt_start = open + 1;
             var at = open + 1;
+            var exp_stack: [512]u8 = undefined;
             while (at <= close) : (at += 1) {
                 if (at == close or spelled[at] == ',') {
-                    const expanded = arena.alloc(u8, spelled.len - (close - open + 1) + (at - alt_start)) catch return spelled;
+                    const exp_len = spelled.len - (close - open + 1) + (at - alt_start);
+                    const exp_on_stack = exp_len <= exp_stack.len;
+                    const expanded: []u8 = if (exp_on_stack)
+                        exp_stack[0..exp_len]
+                    else
+                        arena.alloc(u8, exp_len) catch return if (on_stack) (arena.dupe(u8, spelled) catch command) else spelled;
                     @memcpy(expanded[0..open], spelled[0..open]);
                     @memcpy(expanded[open..][0 .. at - alt_start], spelled[alt_start..at]);
                     @memcpy(expanded[open + (at - alt_start) ..], spelled[close + 1 ..]);
-                    if (credentialWordIn(expanded)) |word| return word;
+                    if (credentialWordIn(expanded)) |word| {
+                        return if (exp_on_stack) (arena.dupe(u8, word) catch command) else word;
+                    }
                     alt_start = at + 1;
                 }
             }
@@ -1939,21 +1961,41 @@ const credential_sep_lut: [256]bool = blk: {
 /// The first word of `command` naming a credentials file, or null. The word
 /// is a slice of `command`.
 fn credentialWordIn(command: []const u8) ?[]const u8 {
+    const Vec = @Vector(32, u8);
+    const sep_v: Vec = @splat(std.fs.path.sep);
+    const dot_v: Vec = @splat('.');
     var i: usize = 0;
     while (i < command.len) {
-        while (i < command.len and credential_sep_lut[command[i]]) : (i += 1) {}
-        if (i >= command.len) break;
-        const start = i;
-        var has_path_or_dot = false;
-        while (i < command.len and !credential_sep_lut[command[i]]) : (i += 1) {
-            const c = command[i];
-            if (c == std.fs.path.sep or c == '.') has_path_or_dot = true;
+        // Jump directly to the next '/' or '.' via 32-byte SIMD: words with
+        // neither cannot name a credential path or procfs leaf.
+        var hit: usize = command.len;
+        while (i + 32 <= command.len) : (i += 32) {
+            const v: Vec = command[i..][0..32].*;
+            const mask: u32 = @bitCast((v == sep_v) | (v == dot_v));
+            if (mask != 0) {
+                hit = i + @ctz(mask);
+                break;
+            }
         }
-        if (!has_path_or_dot) continue;
-        const word = command[start..i];
+        if (hit == command.len) {
+            while (i < command.len) : (i += 1) {
+                const c = command[i];
+                if (c == std.fs.path.sep or c == '.') {
+                    hit = i;
+                    break;
+                }
+            }
+        }
+        if (hit >= command.len) break;
+        var start = hit;
+        while (start > 0 and !credential_sep_lut[command[start - 1]]) : (start -= 1) {}
+        var end = hit + 1;
+        while (end < command.len and !credential_sep_lut[command[end]]) : (end += 1) {}
+        const word = command[start..end];
         if (componentNamesCredential(word)) return word;
         if (std.mem.indexOfAny(u8, word, "*?[") != null and wordGlobsCredential(word)) return word;
         if (isProcfsCredential(word)) return word;
+        i = end;
     }
     return null;
 }
@@ -2222,6 +2264,98 @@ inline fn wordMatchesAsciiFast(word: []const u8, leaf: []const u8, entry: []cons
     return false;
 }
 
+const FastDenyEntry = struct {
+    orig_idx: usize,
+    entry: []const u8,
+    tokens: [16][]const u8,
+    has_slash: [16]bool,
+    count: u8,
+    first_ch: u8,
+    truncated: bool,
+    match_idx: u8,
+};
+
+fn verifyDenyCandidateAt(
+    command: []const u8,
+    pos: usize,
+    entries: []const FastDenyEntry,
+    best_deny_idx: *usize,
+    saw_special: *bool,
+) void {
+    // 1. Multi-word substring match at `pos` (can start anywhere, not just word boundary).
+    for (entries) |fe| {
+        if (fe.orig_idx >= best_deny_idx.*) break;
+        if (fe.count > 1 and pos + fe.entry.len <= command.len and
+            std.ascii.eqlIgnoreCase(command[pos..][0..fe.entry.len], fe.entry))
+        {
+            best_deny_idx.* = fe.orig_idx;
+            if (best_deny_idx.* == 0) return;
+            break;
+        }
+    }
+
+    // 2. Word or basename match at `pos`.
+    if (pos > 0 and !deny_sep_lut[command[pos - 1]] and command[pos - 1] != std.fs.path.sep) return;
+
+    var wstart = pos;
+    var has_slash = false;
+    if (pos > 0 and command[pos - 1] == std.fs.path.sep) {
+        has_slash = true;
+        while (wstart > 0 and !deny_sep_lut[command[wstart - 1]]) : (wstart -= 1) {}
+    }
+    var wend = pos;
+    while (wend < command.len and !deny_sep_lut[command[wend]]) : (wend += 1) {
+        const ch = command[wend];
+        if (ch == '\'' or ch == '"' or ch == '\\' or ch >= 0x80) {
+            saw_special.* = true;
+            return;
+        }
+        if (ch == std.fs.path.sep) has_slash = true;
+    }
+    const word = command[wstart..wend];
+    const leaf = if (has_slash) std.fs.path.basename(word) else word;
+
+    for (entries) |fe| {
+        if (fe.orig_idx >= best_deny_idx.*) break;
+        if (fe.truncated) continue;
+        if (!wordMatchesAsciiFast(word, leaf, fe.tokens[0], fe.has_slash[0])) continue;
+        if (fe.count == 1) {
+            best_deny_idx.* = fe.orig_idx;
+            return;
+        }
+        var ci = wend;
+        var k: usize = 1;
+        var matched_all = true;
+        while (k < fe.count) : (k += 1) {
+            while (ci < command.len and deny_sep_lut[command[ci]]) : (ci += 1) {}
+            if (ci >= command.len) {
+                matched_all = false;
+                break;
+            }
+            const ns = ci;
+            var n_slash = false;
+            while (ci < command.len and !deny_sep_lut[command[ci]]) : (ci += 1) {
+                const ch = command[ci];
+                if (ch == '\'' or ch == '"' or ch == '\\' or ch >= 0x80) {
+                    saw_special.* = true;
+                    return;
+                }
+                if (ch == std.fs.path.sep) n_slash = true;
+            }
+            const nw = command[ns..ci];
+            const nleaf = if (n_slash) std.fs.path.basename(nw) else nw;
+            if (!wordMatchesAsciiFast(nw, nleaf, fe.tokens[k], fe.has_slash[k])) {
+                matched_all = false;
+                break;
+            }
+        }
+        if (matched_all) {
+            best_deny_idx.* = fe.orig_idx;
+            return;
+        }
+    }
+}
+
 /// Checks whether a command contains or executes a command in `deny_list`. An
 /// entry of one word is matched against each word of the command, and one of
 /// several against the command as a substring or as a run of its words.
@@ -2234,26 +2368,20 @@ fn deniedInCommand(arena: std.mem.Allocator, command: []const u8, deny_list: []c
     const trimmed_cmd = std.mem.trim(u8, command, " \t\r\n");
     if (trimmed_cmd.len == 0) return null;
 
-    const cmd_flags = commandDenyFlags(command);
     const max_fast_entries = 64;
-    if (!cmd_flags.has_quote_or_non_ascii and deny_list.len <= max_fast_entries) {
-        const FastEntry = struct {
-            orig_idx: usize,
-            tokens: [16][]const u8,
-            has_slash: [16]bool,
-            count: u8,
-            first_ch: u8,
-            truncated: bool,
-            match_idx: u8,
-        };
-        var entries: [max_fast_entries]FastEntry = undefined;
+    if (deny_list.len <= max_fast_entries) {
+        const SimdPat = struct { c0: u8, c1: u8, len2: bool };
+        const max_simd_pats = 8;
+
+        var entries: [max_fast_entries]FastDenyEntry = undefined;
         var entry_len: usize = 0;
-        var first_char_mask: u128 = 0;
+        var pats: [max_simd_pats]SimdPat = undefined;
+        var pat_count: usize = 0;
         var all_simple = true;
-        var best_deny_idx: usize = deny_list.len;
+        var simd_ok = true;
+        var all_len2 = true;
 
         for (deny_list, 0..) |raw_entry, orig_idx| {
-            if (orig_idx >= best_deny_idx) break;
             const entry = std.mem.trim(u8, raw_entry, " \t\r\n");
             if (entry.len == 0) continue;
 
@@ -2265,8 +2393,9 @@ fn deniedInCommand(arena: std.mem.Allocator, command: []const u8, deny_list: []c
             }
             if (!all_simple) break;
 
-            var fe: FastEntry = .{
+            var fe: FastDenyEntry = .{
                 .orig_idx = orig_idx,
+                .entry = entry,
                 .tokens = undefined,
                 .has_slash = undefined,
                 .count = 0,
@@ -2292,80 +2421,232 @@ fn deniedInCommand(arena: std.mem.Allocator, command: []const u8, deny_list: []c
                 }
             }
             if (fe.count == 0) continue;
-
-            if (fe.count > 1) {
-                if (findIgnoreCaseSimd(command, entry) != null) {
-                    best_deny_idx = orig_idx;
-                    break;
-                }
-                if (fe.truncated) continue;
-            }
-            const fc = std.ascii.toLower(fe.tokens[0][0]);
-            fe.first_ch = fc;
-            first_char_mask |= (@as(u128, 1) << @intCast(fc));
+            fe.first_ch = std.ascii.toLower(fe.tokens[0][0]);
             entries[entry_len] = fe;
             entry_len += 1;
-        }
 
-        if (all_simple) {
-            if (entry_len == 0) {
-                return if (best_deny_idx < deny_list.len) deny_list[best_deny_idx] else null;
-            }
-            var active_multi: usize = 0;
-            var ci: usize = 0;
-            while (ci < command.len) {
-                while (ci < command.len and deny_sep_lut[command[ci]]) : (ci += 1) {}
-                if (ci >= command.len) break;
-                const wstart = ci;
-                while (ci < command.len and !deny_sep_lut[command[ci]]) : (ci += 1) {}
-                const word = command[wstart..ci];
-                const leaf = if (cmd_flags.has_slash and std.mem.indexOfScalar(u8, word, std.fs.path.sep) != null)
-                    std.fs.path.basename(word)
-                else
-                    word;
-
-                const c0_word = std.ascii.toLower(word[0]);
-                const c0_leaf = if (leaf.len > 0) std.ascii.toLower(leaf[0]) else c0_word;
-                const bit_hit = (first_char_mask & ((@as(u128, 1) << @intCast(c0_leaf)) | (@as(u128, 1) << @intCast(c0_word)))) != 0;
-                if (active_multi == 0 and !bit_hit) continue;
-
-                for (entries[0..entry_len]) |*fe| {
-                    if (fe.orig_idx >= best_deny_idx) break;
-                    if (fe.count == 1) {
-                        if (fe.first_ch != c0_leaf and fe.first_ch != c0_word) continue;
-                        if (wordMatchesAsciiFast(word, leaf, fe.tokens[0], fe.has_slash[0])) {
-                            best_deny_idx = fe.orig_idx;
+            if (simd_ok) {
+                if (fe.count > 1 and deny_sep_lut[entry[0]]) {
+                    simd_ok = false;
+                } else {
+                    const t0 = fe.tokens[0];
+                    const p_c0: u8 = t0[0] | 0x20;
+                    const p_len2 = t0.len >= 2;
+                    const p_c1: u8 = if (p_len2) (t0[1] | 0x20) else 0;
+                    if (!p_len2) all_len2 = false;
+                    var dup = false;
+                    for (pats[0..pat_count]) |*ep| {
+                        if (ep.c0 == p_c0 and (!ep.len2 or (p_len2 and ep.c1 == p_c1))) {
+                            dup = true;
                             break;
                         }
-                    } else {
-                        if (fe.match_idx == 0) {
-                            if (fe.first_ch == c0_leaf or fe.first_ch == c0_word) {
-                                if (wordMatchesAsciiFast(word, leaf, fe.tokens[0], fe.has_slash[0])) {
-                                    fe.match_idx = 1;
-                                    active_multi += 1;
-                                }
-                            }
+                        if (ep.c0 == p_c0 and !p_len2) {
+                            ep.len2 = false;
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        if (pat_count < max_simd_pats) {
+                            pats[pat_count] = .{ .c0 = p_c0, .c1 = p_c1, .len2 = p_len2 };
+                            pat_count += 1;
                         } else {
-                            if (wordMatchesAsciiFast(word, leaf, fe.tokens[fe.match_idx], fe.has_slash[fe.match_idx])) {
-                                fe.match_idx += 1;
-                                if (fe.match_idx == fe.count) {
-                                    best_deny_idx = fe.orig_idx;
-                                    fe.match_idx = 0;
-                                    active_multi -= 1;
-                                    break;
-                                }
-                            } else if (wordMatchesAsciiFast(word, leaf, fe.tokens[0], fe.has_slash[0])) {
-                                fe.match_idx = 1;
-                            } else {
-                                fe.match_idx = 0;
-                                active_multi -= 1;
-                            }
+                            simd_ok = false;
                         }
                     }
                 }
-                if (best_deny_idx == 0) break;
             }
-            return if (best_deny_idx < deny_list.len) deny_list[best_deny_idx] else null;
+        }
+
+        if (all_simple) {
+            if (entry_len == 0) return null;
+
+            // Ultra-fast single-pass 16-byte SIMD scan combining quote/non-ASCII
+            // detection with 2-byte prefix filtering for <= 8 unique patterns.
+            if (simd_ok and pat_count > 0) {
+                const Vec = @Vector(16, u8);
+                const sq_v: Vec = @splat('\'');
+                const dq_v: Vec = @splat('"');
+                const bs_v: Vec = @splat('\\');
+                const hi_v: Vec = @splat(0x80);
+                const case_bit: Vec = @splat(0x20);
+
+                var best_deny_idx: usize = deny_list.len;
+                var saw_special = false;
+                var i: usize = 0;
+
+                if (all_len2) {
+                    switch (pat_count) {
+                        inline 1...max_simd_pats => |N| {
+                            var pv0: [N]Vec = undefined;
+                            var pv1: [N]Vec = undefined;
+                            inline for (0..N) |p| {
+                                pv0[p] = @splat(pats[p].c0);
+                                pv1[p] = @splat(pats[p].c1);
+                            }
+                            while (i + 17 <= command.len) : (i += 16) {
+                                const v0: Vec = command[i..][0..16].*;
+                                const qn: u16 = @bitCast(((v0 == sq_v) | (v0 == dq_v)) | ((v0 == bs_v) | (v0 >= hi_v)));
+                                if (qn != 0) {
+                                    saw_special = true;
+                                    break;
+                                }
+                                const v0_low = v0 | case_bit;
+                                const v1_low = @as(Vec, command[i + 1 ..][0..16].*) | case_bit;
+                                var hit_vec = (v0_low == pv0[0]) & (v1_low == pv1[0]);
+                                inline for (1..N) |p| {
+                                    hit_vec = hit_vec | ((v0_low == pv0[p]) & (v1_low == pv1[p]));
+                                }
+                                var mask: u16 = @bitCast(hit_vec);
+                                while (mask != 0) {
+                                    const bit = @ctz(mask);
+                                    verifyDenyCandidateAt(command, i + bit, entries[0..entry_len], &best_deny_idx, &saw_special);
+                                    if (saw_special or best_deny_idx == 0) break;
+                                    mask &= mask - 1;
+                                }
+                                if (saw_special or best_deny_idx == 0) break;
+                            }
+                        },
+                        else => unreachable,
+                    }
+                } else {
+                    var pv0: [max_simd_pats]Vec = undefined;
+                    var pv1: [max_simd_pats]Vec = undefined;
+                    for (0..pat_count) |p| {
+                        pv0[p] = @splat(pats[p].c0);
+                        pv1[p] = @splat(pats[p].c1);
+                    }
+                    while (i + 17 <= command.len) : (i += 16) {
+                        const v0: Vec = command[i..][0..16].*;
+                        const qn: u16 = @bitCast(((v0 == sq_v) | (v0 == dq_v)) | ((v0 == bs_v) | (v0 >= hi_v)));
+                        if (qn != 0) {
+                            saw_special = true;
+                            break;
+                        }
+                        const v0_low = v0 | case_bit;
+                        const v1_low = @as(Vec, command[i + 1 ..][0..16].*) | case_bit;
+                        var mask: u16 = 0;
+                        for (0..pat_count) |p| {
+                            const m0 = (v0_low == pv0[p]);
+                            const m: u16 = @bitCast(if (pats[p].len2) (m0 & (v1_low == pv1[p])) else m0);
+                            mask |= m;
+                        }
+                        while (mask != 0) {
+                            const bit = @ctz(mask);
+                            verifyDenyCandidateAt(command, i + bit, entries[0..entry_len], &best_deny_idx, &saw_special);
+                            if (saw_special or best_deny_idx == 0) break;
+                            mask &= mask - 1;
+                        }
+                        if (saw_special or best_deny_idx == 0) break;
+                    }
+                }
+
+                if (!saw_special and best_deny_idx > 0) {
+                    while (i < command.len) : (i += 1) {
+                        const c = command[i];
+                        if (c == '\'' or c == '"' or c == '\\' or c >= 0x80) {
+                            saw_special = true;
+                            break;
+                        }
+                        const c0_low = c | 0x20;
+                        const has_next = i + 1 < command.len;
+                        const c1_low: u8 = if (has_next) (command[i + 1] | 0x20) else 0;
+                        var hit = false;
+                        for (pats[0..pat_count]) |pat| {
+                            if (c0_low == pat.c0 and (!pat.len2 or (has_next and c1_low == pat.c1))) {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        if (hit) {
+                            verifyDenyCandidateAt(command, i, entries[0..entry_len], &best_deny_idx, &saw_special);
+                            if (saw_special or best_deny_idx == 0) break;
+                        }
+                    }
+                }
+
+                if (!saw_special) {
+                    return if (best_deny_idx < deny_list.len) deny_list[best_deny_idx] else null;
+                }
+            } else {
+                const cmd_flags = commandDenyFlags(command);
+                if (!cmd_flags.has_quote_or_non_ascii) {
+                    var best_deny_idx: usize = deny_list.len;
+                    var first_char_mask: u128 = 0;
+                    var active_entries: usize = 0;
+                    for (entries[0..entry_len]) |fe| {
+                        if (fe.orig_idx >= best_deny_idx) break;
+                        if (fe.count > 1) {
+                            if (findIgnoreCaseSimd(command, fe.entry) != null) {
+                                best_deny_idx = fe.orig_idx;
+                                break;
+                            }
+                            if (fe.truncated) continue;
+                        }
+                        first_char_mask |= (@as(u128, 1) << @intCast(fe.first_ch));
+                        entries[active_entries] = fe;
+                        active_entries += 1;
+                    }
+                    if (active_entries == 0) {
+                        return if (best_deny_idx < deny_list.len) deny_list[best_deny_idx] else null;
+                    }
+                    var active_multi: usize = 0;
+                    var ci: usize = 0;
+                    while (ci < command.len) {
+                        while (ci < command.len and deny_sep_lut[command[ci]]) : (ci += 1) {}
+                        if (ci >= command.len) break;
+                        const wstart = ci;
+                        while (ci < command.len and !deny_sep_lut[command[ci]]) : (ci += 1) {}
+                        const word = command[wstart..ci];
+                        const leaf = if (cmd_flags.has_slash and std.mem.indexOfScalar(u8, word, std.fs.path.sep) != null)
+                            std.fs.path.basename(word)
+                        else
+                            word;
+
+                        const c0_word = std.ascii.toLower(word[0]);
+                        const c0_leaf = if (leaf.len > 0) std.ascii.toLower(leaf[0]) else c0_word;
+                        const bit_hit = (first_char_mask & ((@as(u128, 1) << @intCast(c0_leaf)) | (@as(u128, 1) << @intCast(c0_word)))) != 0;
+                        if (active_multi == 0 and !bit_hit) continue;
+
+                        for (entries[0..active_entries]) |*fe| {
+                            if (fe.orig_idx >= best_deny_idx) break;
+                            if (fe.count == 1) {
+                                if (fe.first_ch != c0_leaf and fe.first_ch != c0_word) continue;
+                                if (wordMatchesAsciiFast(word, leaf, fe.tokens[0], fe.has_slash[0])) {
+                                    best_deny_idx = fe.orig_idx;
+                                    break;
+                                }
+                            } else {
+                                if (fe.match_idx == 0) {
+                                    if (fe.first_ch == c0_leaf or fe.first_ch == c0_word) {
+                                        if (wordMatchesAsciiFast(word, leaf, fe.tokens[0], fe.has_slash[0])) {
+                                            fe.match_idx = 1;
+                                            active_multi += 1;
+                                        }
+                                    }
+                                } else {
+                                    if (wordMatchesAsciiFast(word, leaf, fe.tokens[fe.match_idx], fe.has_slash[fe.match_idx])) {
+                                        fe.match_idx += 1;
+                                        if (fe.match_idx == fe.count) {
+                                            best_deny_idx = fe.orig_idx;
+                                            fe.match_idx = 0;
+                                            active_multi -= 1;
+                                            break;
+                                        }
+                                    } else if (wordMatchesAsciiFast(word, leaf, fe.tokens[0], fe.has_slash[0])) {
+                                        fe.match_idx = 1;
+                                    } else {
+                                        fe.match_idx = 0;
+                                        active_multi -= 1;
+                                    }
+                                }
+                            }
+                        }
+                        if (best_deny_idx == 0) break;
+                    }
+                    return if (best_deny_idx < deny_list.len) deny_list[best_deny_idx] else null;
+                }
+            }
         }
     }
 
@@ -4815,6 +5096,7 @@ pub noinline fn runAskUserTool(
 
 inline fn skipJsonWs(s: []const u8, pos: *usize) void {
     var i = pos.*;
+    if (i < s.len and s[i] > ' ') return;
     while (i < s.len) : (i += 1) {
         switch (s[i]) {
             ' ', '\t', '\r', '\n' => {},
@@ -4824,23 +5106,56 @@ inline fn skipJsonWs(s: []const u8, pos: *usize) void {
     pos.* = i;
 }
 
+/// Scans the body of a plain printable-ASCII JSON string starting just after
+/// the opening `"` at `start`. Returns the index of the closing `"` or null on
+/// any escape, control byte, DEL, non-ASCII byte, or unterminated string.
+inline fn scanPlainAsciiJsonStringBody(s: []const u8, start: usize) ?usize {
+    var i = start;
+    const Vec32 = @Vector(32, u8);
+    const q32: Vec32 = @splat('"');
+    const bs32: Vec32 = @splat('\\');
+    const lo32: Vec32 = @splat(0x20);
+    const hi32: Vec32 = @splat(0x7f);
+    while (i + 32 <= s.len) : (i += 32) {
+        const v: Vec32 = s[i..][0..32].*;
+        const mask: u32 = @bitCast(((v == q32) | (v == bs32)) | ((v < lo32) | (v >= hi32)));
+        if (mask != 0) {
+            const idx = i + @ctz(mask);
+            return if (s[idx] == '"') idx else null;
+        }
+    }
+    const Vec16 = @Vector(16, u8);
+    const q16: Vec16 = @splat('"');
+    const bs16: Vec16 = @splat('\\');
+    const lo16: Vec16 = @splat(0x20);
+    const hi16: Vec16 = @splat(0x7f);
+    if (i + 16 <= s.len) {
+        const v: Vec16 = s[i..][0..16].*;
+        const mask: u16 = @bitCast(((v == q16) | (v == bs16)) | ((v < lo16) | (v >= hi16)));
+        if (mask != 0) {
+            const idx = i + @ctz(mask);
+            return if (s[idx] == '"') idx else null;
+        }
+        i += 16;
+    }
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        if (c == '"') return i;
+        if (c == '\\' or c < 0x20 or c >= 0x7f) return null;
+    }
+    return null;
+}
+
 /// Reads a plain printable-ASCII JSON string (`0x20..0x7e`, no `\` escapes).
 /// Returns null on any escape, control byte, DEL, non-ASCII byte, or syntax error,
 /// signalling the caller to fall back to `std.json.parseFromSlice`.
 inline fn readPlainAsciiJsonString(s: []const u8, pos: *usize) ?[]const u8 {
-    var i = pos.*;
-    if (i >= s.len or s[i] != '"') return null;
-    i += 1;
-    const start = i;
-    while (i < s.len) : (i += 1) {
-        const c = s[i];
-        if (c == '"') {
-            pos.* = i + 1;
-            return s[start..i];
-        }
-        if (c == '\\' or c < 0x20 or c >= 0x7f) return null;
-    }
-    return null;
+    const p = pos.*;
+    if (p >= s.len or s[p] != '"') return null;
+    const start = p + 1;
+    const end = scanPlainAsciiJsonStringBody(s, start) orelse return null;
+    pos.* = end + 1;
+    return s[start..end];
 }
 
 inline fn parseTodoStatusFast(s: []const u8) ?TodoStatus {
@@ -4852,11 +5167,35 @@ inline fn parseTodoStatusFast(s: []const u8) ?TodoStatus {
     };
 }
 
-inline fn appendSmallUint(out: *std.ArrayList(u8), v: usize) void {
+inline fn writeSmallUint(buf: []u8, w: *usize, v: usize) void {
     if (v >= 10) {
-        out.appendAssumeCapacity(@intCast('0' + (v / 10)));
+        buf[w.*] = @intCast('0' + (v / 10));
+        w.* += 1;
     }
-    out.appendAssumeCapacity(@intCast('0' + (v % 10)));
+    buf[w.*] = @intCast('0' + (v % 10));
+    w.* += 1;
+}
+
+fn formatTodoTooMany(arena: std.mem.Allocator, count: usize) error{OutOfMemory}![]const u8 {
+    // "error: " (7) + digits (<= 20) + " items; the most is 32" (22)
+    var num_buf: [20]u8 = undefined;
+    var n_len: usize = 0;
+    var v = count;
+    while (true) {
+        num_buf[n_len] = @intCast('0' + (v % 10));
+        n_len += 1;
+        v /= 10;
+        if (v == 0) break;
+    }
+    const prefix = "error: ";
+    const suffix = " items; the most is 32";
+    const out = try arena.alloc(u8, prefix.len + n_len + suffix.len);
+    @memcpy(out[0..prefix.len], prefix);
+    for (0..n_len) |i| {
+        out[prefix.len + i] = num_buf[n_len - 1 - i];
+    }
+    @memcpy(out[prefix.len + n_len ..], suffix);
+    return out;
 }
 
 /// Zero-DOM streaming parser and formatter for the common ASCII `todo` JSON
@@ -4866,20 +5205,24 @@ inline fn appendSmallUint(out: *std.ArrayList(u8), v: usize) void {
 /// + `toolTodo` with 100% identical semantics.
 fn tryFastToolTodo(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}!?[]const u8 {
     var pos: usize = 0;
-    skipJsonWs(raw, &pos);
-    if (pos >= raw.len or raw[pos] != '{') return null;
-    pos += 1;
-    skipJsonWs(raw, &pos);
+    if (raw.len >= 10 and std.mem.eql(u8, raw[0..10], "{\"items\":[")) {
+        pos = 10;
+    } else {
+        skipJsonWs(raw, &pos);
+        if (pos >= raw.len or raw[pos] != '{') return null;
+        pos += 1;
+        skipJsonWs(raw, &pos);
 
-    const root_key = readPlainAsciiJsonString(raw, &pos) orelse return null;
-    if (!std.mem.eql(u8, root_key, "items")) return null;
-    skipJsonWs(raw, &pos);
-    if (pos >= raw.len or raw[pos] != ':') return null;
-    pos += 1;
-    skipJsonWs(raw, &pos);
-    if (pos >= raw.len or raw[pos] != '[') return null;
-    pos += 1;
-    skipJsonWs(raw, &pos);
+        const root_key = readPlainAsciiJsonString(raw, &pos) orelse return null;
+        if (!std.mem.eql(u8, root_key, "items")) return null;
+        skipJsonWs(raw, &pos);
+        if (pos >= raw.len or raw[pos] != ':') return null;
+        pos += 1;
+        skipJsonWs(raw, &pos);
+        if (pos >= raw.len or raw[pos] != '[') return null;
+        pos += 1;
+        skipJsonWs(raw, &pos);
+    }
 
     const FastItem = struct { text: []const u8, status: TodoStatus };
     var items: [max_todo_items]FastItem = undefined;
@@ -4891,6 +5234,61 @@ fn tryFastToolTodo(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}
         pos += 1;
     } else {
         while (true) {
+            // Fast path for minified `{"text":"...","status":"pending|doing|done"}`
+            if (pos + 9 <= raw.len and std.mem.eql(u8, raw[pos..][0..9], "{\"text\":\"")) {
+                const text_start = pos + 9;
+                const text_end = scanPlainAsciiJsonStringBody(raw, text_start) orelse return null;
+                const after_text = text_end + 1;
+                if (after_text + 11 <= raw.len and std.mem.eql(u8, raw[after_text..][0..11], ",\"status\":\"")) {
+                    const st_start = after_text + 11;
+                    var parsed_status: ?TodoStatus = null;
+                    var next_pos: usize = st_start;
+                    if (st_start + 9 <= raw.len and std.mem.eql(u8, raw[st_start..][0..9], "pending\"}")) {
+                        parsed_status = .pending;
+                        next_pos = st_start + 9;
+                    } else if (st_start + 6 <= raw.len and std.mem.eql(u8, raw[st_start..][0..6], "done\"}")) {
+                        parsed_status = .done;
+                        next_pos = st_start + 6;
+                    } else if (st_start + 7 <= raw.len and std.mem.eql(u8, raw[st_start..][0..7], "doing\"}")) {
+                        parsed_status = .doing;
+                        next_pos = st_start + 7;
+                    }
+                    if (parsed_status) |status| {
+                        pos = next_pos;
+                        if (count < max_todo_items) {
+                            const text = raw[text_start..text_end];
+                            if (status == .done) done += 1;
+                            const clipped = text[0..@min(text.len, max_todo_text_bytes)];
+                            items[count] = .{ .text = clipped, .status = status };
+                            total_text_bytes += clipped.len;
+                        }
+                        count += 1;
+                        if (pos < raw.len) {
+                            const sep = raw[pos];
+                            if (sep == ',') {
+                                pos += 1;
+                                continue;
+                            }
+                            if (sep == ']') {
+                                pos += 1;
+                                break;
+                            }
+                        }
+                        skipJsonWs(raw, &pos);
+                        if (pos < raw.len and raw[pos] == ',') {
+                            pos += 1;
+                            skipJsonWs(raw, &pos);
+                            continue;
+                        }
+                        if (pos >= raw.len or raw[pos] != ']') return null;
+                        pos += 1;
+                        break;
+                    }
+                }
+            }
+
+            // General ASCII item path (arbitrary whitespace or key order)
+            skipJsonWs(raw, &pos);
             if (pos >= raw.len or raw[pos] != '{') return null;
             pos += 1;
             skipJsonWs(raw, &pos);
@@ -4948,33 +5346,45 @@ fn tryFastToolTodo(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}
         }
     }
 
-    skipJsonWs(raw, &pos);
-    if (pos >= raw.len or raw[pos] != '}') return null;
-    pos += 1;
-    skipJsonWs(raw, &pos);
-    if (pos != raw.len) return null;
+    if (pos + 1 == raw.len and raw[pos] == '}') {
+        pos += 1;
+    } else {
+        skipJsonWs(raw, &pos);
+        if (pos >= raw.len or raw[pos] != '}') return null;
+        pos += 1;
+        skipJsonWs(raw, &pos);
+        if (pos != raw.len) return null;
+    }
 
     if (count > max_todo_items) {
-        return try arena.print("error: {d} items; the most is {d}", .{ count, max_todo_items });
+        return try formatTodoTooMany(arena, count);
     }
     if (count == 0) return "todo list cleared";
 
-    var out: std.ArrayList(u8) = .empty;
     // Max per line: "32. [pending] " (14) + text.len + "\n" (1) = 15 + text.len; footer <= 16.
-    try out.ensureTotalCapacity(arena, total_text_bytes + count * 15 + 16);
+    const buf = try arena.alloc(u8, total_text_bytes + count * 15 + 16);
+    var w: usize = 0;
     for (items[0..count], 1..) |it, n| {
-        appendSmallUint(&out, n);
-        out.appendSliceAssumeCapacity(". [");
-        out.appendSliceAssumeCapacity(@tagName(it.status));
-        out.appendSliceAssumeCapacity("] ");
-        out.appendSliceAssumeCapacity(it.text);
-        out.appendAssumeCapacity('\n');
+        writeSmallUint(buf, &w, n);
+        const tag = switch (it.status) {
+            .pending => ". [pending] ",
+            .doing => ". [doing] ",
+            .done => ". [done] ",
+        };
+        @memcpy(buf[w..][0..tag.len], tag);
+        w += tag.len;
+        @memcpy(buf[w..][0..it.text.len], it.text);
+        w += it.text.len;
+        buf[w] = '\n';
+        w += 1;
     }
-    appendSmallUint(&out, done);
-    out.appendSliceAssumeCapacity(" of ");
-    appendSmallUint(&out, count);
-    out.appendSliceAssumeCapacity(" done");
-    return out.items;
+    writeSmallUint(buf, &w, done);
+    @memcpy(buf[w..][0..4], " of ");
+    w += 4;
+    writeSmallUint(buf, &w, count);
+    @memcpy(buf[w..][0..5], " done");
+    w += 5;
+    return buf[0..w];
 }
 
 /// Text search through ripgrep. `--max-count` bounds the matches per file, and

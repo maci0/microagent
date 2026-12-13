@@ -66,63 +66,122 @@ pub fn extractOutline(
     content: []const u8,
     max_symbols: usize,
 ) ![]u8 {
+    if (content.len == 0) return &.{};
+    return switch (lang) {
+        inline else => |comptime_lang| extractOutlineLang(comptime_lang, allocator, content, max_symbols),
+    };
+}
+
+fn extractOutlineLang(
+    comptime lang: Lang,
+    allocator: std.mem.Allocator,
+    content: []const u8,
+    max_symbols: usize,
+) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+
+    const init_cap: usize = if (max_symbols != 0)
+        @min(max_symbols * 64, @max(content.len, 160))
+    else
+        @min(content.len / 4 + 256, 8192);
+    try out.ensureTotalCapacity(allocator, init_cap);
+
+    const Vec = @Vector(32, u8);
+    const nl_vec: Vec = @splat('\n');
+    var chunk_pos: usize = 0;
+    var nl_mask: u32 = 0;
 
     var pos: usize = 0;
     var line_no: usize = 0;
     var symbols: usize = 0;
-    var prefix_buf: [32]u8 = undefined;
 
     while (pos < content.len) {
         line_no += 1;
-        const nl = std.mem.indexOfScalarPos(u8, content, pos, '\n');
-        const line_end = nl orelse content.len;
+
+        const line_end: usize = blk: {
+            if (nl_mask != 0) {
+                const bit: usize = @ctz(nl_mask);
+                nl_mask &= nl_mask - 1;
+                break :blk (chunk_pos - 32) + bit;
+            }
+            while (chunk_pos + 32 <= content.len) {
+                const chunk: Vec = content[chunk_pos..][0..32].*;
+                const mask: u32 = @bitCast(chunk == nl_vec);
+                chunk_pos += 32;
+                if (mask != 0) {
+                    const bit: usize = @ctz(mask);
+                    nl_mask = mask & (mask - 1);
+                    break :blk (chunk_pos - 32) + bit;
+                }
+            }
+            if (std.mem.indexOfScalarPos(u8, content, @max(pos, chunk_pos), '\n')) |idx| {
+                break :blk idx;
+            }
+            break :blk content.len;
+        };
+
         const raw_line = content[pos..line_end];
-        pos = if (nl) |idx| idx + 1 else content.len;
+        pos = if (line_end < content.len) line_end + 1 else content.len;
 
-        const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
-            raw_line[0 .. raw_line.len - 1]
-        else
-            raw_line;
+        if (raw_line.len == 0) continue;
 
-        if (line.len == 0) continue;
+        var indent_end: usize = 0;
+        const b0 = raw_line[0];
+        if (b0 == ' ' or b0 == '\t') {
+            indent_end = skipIndent(raw_line);
+            if (indent_end == raw_line.len) continue;
+        }
 
-        const indent_end = skipIndent(line);
-        const trimmed_left = line[indent_end..];
-        if (trimmed_left.len == 0) continue;
+        const first = raw_line[indent_end];
+        if (!canStartSymbol(lang, first, indent_end)) continue;
 
-        const trimmed = trimRightSpaces(trimmed_left);
-        if (trimmed.len == 0) continue;
+        var end = raw_line.len;
+        if (raw_line[end - 1] <= ' ') {
+            while (end > indent_end and (raw_line[end - 1] == ' ' or raw_line[end - 1] == '\t' or raw_line[end - 1] == '\r')) : (end -= 1) {}
+            if (end == indent_end) continue;
+        }
+        const trimmed = raw_line[indent_end..end];
 
-        if (!matchesSymbol(lang, line, indent_end, trimmed)) continue;
+        if (!matchesSymbolComptime(lang, raw_line, indent_end, trimmed)) continue;
 
         const cleaned = trimTrailingSyntax(trimmed);
         if (cleaned.len == 0) continue;
 
-        const prefix = formatLinePrefix(&prefix_buf, line_no);
+        // Worst-case emitted line: "L" + 20 digits + ": " + 4 indent + 120 sig + "\n" = 148 bytes.
+        if (out.capacity - out.items.len < 152) {
+            try out.ensureUnusedCapacity(allocator, 152);
+        }
+        const base = out.items.ptr;
+        var out_pos = out.items.len;
+        out_pos += writeLinePrefix(base + out_pos, line_no);
 
         if (lang == .python) {
-            const indent_spaces = @min(visualIndent(line[0..indent_end]), 4);
+            const indent_spaces = @min(visualIndent(raw_line[0..indent_end]), 4);
             const sig_cap = max_signature_bytes - indent_spaces;
             const sig = clampUtf8(cleaned, sig_cap);
-            try out.ensureUnusedCapacity(allocator, prefix.len + indent_spaces + sig.len + 1);
-            out.appendSliceAssumeCapacity(prefix);
-            for (0..indent_spaces) |_| out.appendAssumeCapacity(' ');
-            out.appendSliceAssumeCapacity(sig);
-            out.appendAssumeCapacity('\n');
+            for (0..indent_spaces) |_| {
+                base[out_pos] = ' ';
+                out_pos += 1;
+            }
+            @memcpy(base[out_pos .. out_pos + sig.len], sig);
+            out_pos += sig.len;
         } else {
             const sig = clampUtf8(cleaned, max_signature_bytes);
-            try out.ensureUnusedCapacity(allocator, prefix.len + sig.len + 1);
-            out.appendSliceAssumeCapacity(prefix);
-            out.appendSliceAssumeCapacity(sig);
-            out.appendAssumeCapacity('\n');
+            @memcpy(base[out_pos .. out_pos + sig.len], sig);
+            out_pos += sig.len;
         }
+        base[out_pos] = '\n';
+        out.items.len = out_pos + 1;
 
         symbols += 1;
         if (max_symbols != 0 and symbols >= max_symbols) break;
     }
 
+    if (out.items.len == 0) {
+        out.deinit(allocator);
+        return &.{};
+    }
     return out.toOwnedSlice(allocator);
 }
 
@@ -382,8 +441,12 @@ fn isBinary(content: []const u8) bool {
     return std.mem.indexOfScalar(u8, window, 0) != null;
 }
 
-fn skipIndent(line: []const u8) usize {
+inline fn skipIndent(line: []const u8) usize {
     var i: usize = 0;
+    const four_spaces: u32 = @bitCast([4]u8{ ' ', ' ', ' ', ' ' });
+    while (i + 4 <= line.len and @as(u32, @bitCast(line[i..][0..4].*)) == four_spaces) {
+        i += 4;
+    }
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
     return i;
 }
@@ -394,12 +457,6 @@ fn visualIndent(indent: []const u8) usize {
         spaces += if (c == '\t') 4 else 1;
     }
     return spaces;
-}
-
-fn trimRightSpaces(s: []const u8) []const u8 {
-    var end = s.len;
-    while (end > 0 and (s[end - 1] == ' ' or s[end - 1] == '\t' or s[end - 1] == '\r')) : (end -= 1) {}
-    return s[0..end];
 }
 
 fn trimTrailingSyntax(s: []const u8) []const u8 {
@@ -422,29 +479,105 @@ fn clampUtf8(s: []const u8, limit: usize) []const u8 {
     return s[0..end];
 }
 
-fn formatLinePrefix(buf: *[32]u8, line_no: usize) []const u8 {
-    var digits: [24]u8 = undefined;
+const digit_pairs: [200]u8 = ("00010203040506070809" ++
+    "10111213141516171819" ++
+    "20212223242526272829" ++
+    "30313233343536373839" ++
+    "40414243444546474849" ++
+    "50515253545556575859" ++
+    "60616263646566676869" ++
+    "70717273747576777879" ++
+    "80818283848586878889" ++
+    "90919293949596979899").*;
+
+inline fn writeLinePrefix(dst: [*]u8, line_no: usize) usize {
+    dst[0] = 'L';
     var n = line_no;
-    var dlen: usize = 0;
-    if (n == 0) {
-        digits[0] = '0';
-        dlen = 1;
+    var len: usize = 1;
+    if (n < 10) {
+        dst[1] = @intCast('0' + n);
+        len = 2;
+    } else if (n < 100) {
+        const idx = n * 2;
+        dst[1] = digit_pairs[idx];
+        dst[2] = digit_pairs[idx + 1];
+        len = 3;
+    } else if (n < 1000) {
+        const q = n / 100;
+        const r = (n % 100) * 2;
+        dst[1] = @intCast('0' + q);
+        dst[2] = digit_pairs[r];
+        dst[3] = digit_pairs[r + 1];
+        len = 4;
+    } else if (n < 10000) {
+        const q = (n / 100) * 2;
+        const r = (n % 100) * 2;
+        dst[1] = digit_pairs[q];
+        dst[2] = digit_pairs[q + 1];
+        dst[3] = digit_pairs[r];
+        dst[4] = digit_pairs[r + 1];
+        len = 5;
     } else {
-        while (n > 0) : (n /= 10) {
-            digits[dlen] = @intCast('0' + (n % 10));
-            dlen += 1;
+        var tmp: [24]u8 = undefined;
+        var t: usize = tmp.len;
+        while (n >= 100) {
+            const r = (n % 100) * 2;
+            n /= 100;
+            t -= 2;
+            tmp[t] = digit_pairs[r];
+            tmp[t + 1] = digit_pairs[r + 1];
         }
+        if (n >= 10) {
+            const r = n * 2;
+            t -= 2;
+            tmp[t] = digit_pairs[r];
+            tmp[t + 1] = digit_pairs[r + 1];
+        } else {
+            t -= 1;
+            tmp[t] = @intCast('0' + n);
+        }
+        const dlen = tmp.len - t;
+        @memcpy(dst[1 .. 1 + dlen], tmp[t..]);
+        len = 1 + dlen;
     }
-    buf[0] = 'L';
-    for (0..dlen) |i| {
-        buf[1 + i] = digits[dlen - 1 - i];
-    }
-    buf[1 + dlen] = ':';
-    buf[2 + dlen] = ' ';
-    return buf[0 .. 3 + dlen];
+    dst[len] = ':';
+    dst[len + 1] = ' ';
+    return len + 2;
 }
 
-fn matchesSymbol(lang: Lang, raw_line: []const u8, indent_end: usize, trimmed: []const u8) bool {
+inline fn canStartSymbol(comptime lang: Lang, first: u8, indent_end: usize) bool {
+    return switch (lang) {
+        .zig => switch (first) {
+            'p', 'f', 'c', 'e', 'i', 'n', 't' => true,
+            else => false,
+        },
+        .rust => switch (first) {
+            'p', 'f', 'a', 's', 'e', 't', 'i' => true,
+            else => false,
+        },
+        .go => first == 'f' or first == 't',
+        .python => first == 'd' or first == 'a' or first == 'c',
+        .js_ts => switch (first) {
+            'e', 'f', 'a', 'c', 'i', 't' => true,
+            else => false,
+        },
+        .c_cpp => if (indent_end != 0) switch (first) {
+            's', 'e', 'c', 't', '#' => true,
+            else => false,
+        } else switch (first) {
+            '\r', '/', '*', '{', '}' => false,
+            else => true,
+        },
+        .shell => isShellIdentStart(first),
+        .markdown => first == '#',
+        .unknown => switch (first) {
+            'f', 'd', 'c', 's', 'i' => true,
+            else => false,
+        },
+    };
+}
+
+inline fn matchesSymbolComptime(comptime lang: Lang, raw_line: []const u8, indent_end: usize, trimmed: []const u8) bool {
     return switch (lang) {
         .zig => matchZig(trimmed),
         .rust => matchRust(trimmed),
@@ -458,77 +591,94 @@ fn matchesSymbol(lang: Lang, raw_line: []const u8, indent_end: usize, trimmed: [
     };
 }
 
-fn matchZig(t: []const u8) bool {
-    if (std.mem.startsWith(u8, t, "pub fn ") or
-        std.mem.startsWith(u8, t, "fn ") or
-        std.mem.startsWith(u8, t, "export fn ") or
-        std.mem.startsWith(u8, t, "pub export fn ") or
-        std.mem.startsWith(u8, t, "pub inline fn ") or
-        std.mem.startsWith(u8, t, "inline fn ") or
-        std.mem.startsWith(u8, t, "pub noinline fn ") or
-        std.mem.startsWith(u8, t, "noinline fn ") or
-        std.mem.startsWith(u8, t, "extern fn ") or
-        std.mem.startsWith(u8, t, "pub extern fn ") or
-        std.mem.startsWith(u8, t, "test \""))
-    {
-        return true;
-    }
-
-    const after_const = if (std.mem.startsWith(u8, t, "pub const "))
-        t["pub const ".len..]
-    else if (std.mem.startsWith(u8, t, "const "))
-        t["const ".len..]
-    else
-        return false;
-
+inline fn matchZigConstRhs(after_const: []const u8) bool {
     const eq_idx = std.mem.indexOf(u8, after_const, " = ") orelse return false;
     if (eq_idx == 0) return false;
     // Ensure the name before ` = ` is a single identifier (no spaces).
     if (std.mem.indexOfScalar(u8, after_const[0..eq_idx], ' ') != null) return false;
 
     const rhs = after_const[eq_idx + 3 ..];
-    return startsWithKeyword(rhs, "struct") or
-        startsWithKeyword(rhs, "enum") or
-        startsWithKeyword(rhs, "union") or
-        std.mem.startsWith(u8, rhs, "packed struct") or
-        std.mem.startsWith(u8, rhs, "extern struct") or
-        std.mem.startsWith(u8, rhs, "packed union") or
-        std.mem.startsWith(u8, rhs, "extern union");
+    if (rhs.len < 4) return false;
+    return switch (rhs[0]) {
+        's' => startsWithKeyword(rhs, "struct"),
+        'e' => startsWithKeyword(rhs, "enum") or
+            std.mem.startsWith(u8, rhs, "extern struct") or
+            std.mem.startsWith(u8, rhs, "extern union"),
+        'u' => startsWithKeyword(rhs, "union"),
+        'p' => std.mem.startsWith(u8, rhs, "packed struct") or
+            std.mem.startsWith(u8, rhs, "packed union"),
+        else => false,
+    };
 }
 
-fn matchRust(t: []const u8) bool {
-    if (std.mem.startsWith(u8, t, "pub fn ") or
-        std.mem.startsWith(u8, t, "fn ") or
-        std.mem.startsWith(u8, t, "pub async fn ") or
-        std.mem.startsWith(u8, t, "async fn ") or
-        std.mem.startsWith(u8, t, "pub struct ") or
-        std.mem.startsWith(u8, t, "struct ") or
-        std.mem.startsWith(u8, t, "pub enum ") or
-        std.mem.startsWith(u8, t, "enum ") or
-        std.mem.startsWith(u8, t, "pub trait ") or
-        std.mem.startsWith(u8, t, "trait ") or
-        std.mem.startsWith(u8, t, "impl ") or
-        std.mem.startsWith(u8, t, "impl<"))
-    {
-        return true;
-    }
-    if (std.mem.startsWith(u8, t, "pub(")) {
-        if (std.mem.indexOfScalar(u8, t, ')')) |close_idx| {
-            if (close_idx + 2 < t.len and t[close_idx + 1] == ' ') {
-                const rest = t[close_idx + 2 ..];
-                return std.mem.startsWith(u8, rest, "fn ") or
-                    std.mem.startsWith(u8, rest, "async fn ") or
-                    std.mem.startsWith(u8, rest, "struct ") or
-                    std.mem.startsWith(u8, rest, "enum ") or
-                    std.mem.startsWith(u8, rest, "trait ");
+inline fn matchZig(t: []const u8) bool {
+    return switch (t[0]) {
+        'p' => blk: {
+            if (t.len < 7 or !std.mem.eql(u8, t[0..4], "pub ")) break :blk false;
+            const rest = t[4..];
+            break :blk switch (rest[0]) {
+                'f' => rest.len >= 3 and rest[1] == 'n' and rest[2] == ' ',
+                'c' => rest.len >= 6 and std.mem.eql(u8, rest[0..6], "const ") and matchZigConstRhs(rest[6..]),
+                'e' => std.mem.startsWith(u8, rest, "export fn ") or std.mem.startsWith(u8, rest, "extern fn "),
+                'i' => std.mem.startsWith(u8, rest, "inline fn "),
+                'n' => std.mem.startsWith(u8, rest, "noinline fn "),
+                else => false,
+            };
+        },
+        'f' => t.len >= 3 and t[1] == 'n' and t[2] == ' ',
+        'c' => t.len >= 6 and std.mem.eql(u8, t[0..6], "const ") and matchZigConstRhs(t[6..]),
+        'e' => std.mem.startsWith(u8, t, "export fn ") or std.mem.startsWith(u8, t, "extern fn "),
+        'i' => std.mem.startsWith(u8, t, "inline fn "),
+        'n' => std.mem.startsWith(u8, t, "noinline fn "),
+        't' => t.len >= 6 and std.mem.eql(u8, t[0..6], "test \""),
+        else => false,
+    };
+}
+
+inline fn matchRust(t: []const u8) bool {
+    return switch (t[0]) {
+        'p' => blk: {
+            if (t.len < 6 or t[1] != 'u' or t[2] != 'b') break :blk false;
+            if (t[3] == ' ') {
+                const rest = t[4..];
+                break :blk switch (rest[0]) {
+                    'f' => rest.len >= 3 and rest[1] == 'n' and rest[2] == ' ',
+                    'a' => std.mem.startsWith(u8, rest, "async fn "),
+                    's' => std.mem.startsWith(u8, rest, "struct "),
+                    'e' => std.mem.startsWith(u8, rest, "enum "),
+                    't' => std.mem.startsWith(u8, rest, "trait "),
+                    else => false,
+                };
             }
-        }
-    }
-    return false;
+            if (t[3] == '(') {
+                if (std.mem.indexOfScalar(u8, t, ')')) |close_idx| {
+                    if (close_idx + 2 < t.len and t[close_idx + 1] == ' ') {
+                        const rest = t[close_idx + 2 ..];
+                        break :blk switch (rest[0]) {
+                            'f' => rest.len >= 3 and rest[1] == 'n' and rest[2] == ' ',
+                            'a' => std.mem.startsWith(u8, rest, "async fn "),
+                            's' => std.mem.startsWith(u8, rest, "struct "),
+                            'e' => std.mem.startsWith(u8, rest, "enum "),
+                            't' => std.mem.startsWith(u8, rest, "trait "),
+                            else => false,
+                        };
+                    }
+                }
+            }
+            break :blk false;
+        },
+        'f' => t.len >= 3 and t[1] == 'n' and t[2] == ' ',
+        'a' => std.mem.startsWith(u8, t, "async fn "),
+        's' => std.mem.startsWith(u8, t, "struct "),
+        'e' => std.mem.startsWith(u8, t, "enum "),
+        't' => std.mem.startsWith(u8, t, "trait "),
+        'i' => std.mem.startsWith(u8, t, "impl ") or std.mem.startsWith(u8, t, "impl<"),
+        else => false,
+    };
 }
 
-fn matchGo(t: []const u8) bool {
-    if (std.mem.startsWith(u8, t, "func ")) return true;
+inline fn matchGo(t: []const u8) bool {
+    if (t[0] == 'f') return std.mem.startsWith(u8, t, "func ");
     if (!std.mem.startsWith(u8, t, "type ")) return false;
 
     const rest = t["type ".len..];
@@ -539,50 +689,50 @@ fn matchGo(t: []const u8) bool {
     return startsWithKeyword(rhs, "struct") or startsWithKeyword(rhs, "interface");
 }
 
-fn matchPython(t: []const u8) bool {
-    return std.mem.startsWith(u8, t, "def ") or
-        std.mem.startsWith(u8, t, "async def ") or
-        std.mem.startsWith(u8, t, "class ");
+inline fn matchPython(t: []const u8) bool {
+    return switch (t[0]) {
+        'd' => t.len >= 4 and std.mem.eql(u8, t[0..4], "def "),
+        'a' => std.mem.startsWith(u8, t, "async def "),
+        'c' => std.mem.startsWith(u8, t, "class "),
+        else => false,
+    };
 }
 
-fn matchJsTs(t: []const u8) bool {
-    if (std.mem.startsWith(u8, t, "export ") or
-        std.mem.startsWith(u8, t, "function ") or
-        std.mem.startsWith(u8, t, "async function ") or
-        std.mem.startsWith(u8, t, "class ") or
-        std.mem.startsWith(u8, t, "interface ") or
-        std.mem.startsWith(u8, t, "type "))
-    {
-        return true;
-    }
-    if (std.mem.startsWith(u8, t, "const ")) {
-        const rest = t["const ".len..];
-        const eq = std.mem.indexOf(u8, rest, " = ") orelse return false;
-        if (eq == 0) return false;
-        const rhs = rest[eq + 3 ..];
-        if (std.mem.startsWith(u8, rhs, "(") or
-            std.mem.startsWith(u8, rhs, "async (") or
-            std.mem.indexOf(u8, rhs, "=>") != null)
-        {
-            return true;
-        }
-    }
-    return false;
+inline fn matchJsTs(t: []const u8) bool {
+    return switch (t[0]) {
+        'e' => std.mem.startsWith(u8, t, "export "),
+        'f' => std.mem.startsWith(u8, t, "function "),
+        'a' => std.mem.startsWith(u8, t, "async function "),
+        'i' => std.mem.startsWith(u8, t, "interface "),
+        't' => std.mem.startsWith(u8, t, "type "),
+        'c' => blk: {
+            if (std.mem.startsWith(u8, t, "class ")) break :blk true;
+            if (!std.mem.startsWith(u8, t, "const ")) break :blk false;
+            const rest = t["const ".len..];
+            const eq = std.mem.indexOf(u8, rest, " = ") orelse break :blk false;
+            if (eq == 0) break :blk false;
+            const rhs = rest[eq + 3 ..];
+            break :blk std.mem.startsWith(u8, rhs, "(") or
+                std.mem.startsWith(u8, rhs, "async (") or
+                std.mem.indexOf(u8, rhs, "=>") != null;
+        },
+        else => false,
+    };
 }
 
-fn matchCCpp(raw_line: []const u8, indent_end: usize, t: []const u8) bool {
-    if (std.mem.startsWith(u8, t, "struct ") or
-        std.mem.startsWith(u8, t, "enum ") or
-        std.mem.startsWith(u8, t, "class ") or
-        std.mem.startsWith(u8, t, "typedef ") or
-        std.mem.startsWith(u8, t, "#define "))
-    {
-        return true;
+inline fn matchCCpp(raw_line: []const u8, indent_end: usize, t: []const u8) bool {
+    switch (t[0]) {
+        's' => if (std.mem.startsWith(u8, t, "struct ")) return true,
+        'e' => if (std.mem.startsWith(u8, t, "enum ")) return true,
+        'c' => if (std.mem.startsWith(u8, t, "class ")) return true,
+        't' => if (std.mem.startsWith(u8, t, "typedef ")) return true,
+        '#' => return std.mem.startsWith(u8, t, "#define "),
+        else => {},
     }
 
     // Non-indented function definition containing '(' and ending with '{' or ')'.
     if (indent_end != 0 or raw_line.len == 0) return false;
-    if (t[0] == '/' or t[0] == '*' or t[0] == '#' or t[0] == '{' or t[0] == '}') return false;
+    if (t[0] == '/' or t[0] == '*' or t[0] == '{' or t[0] == '}') return false;
     const last = t[t.len - 1];
     if (last != '{' and last != ')') return false;
     if (std.mem.indexOfScalar(u8, t, '(') == null) return false;
@@ -600,8 +750,8 @@ fn matchCCpp(raw_line: []const u8, indent_end: usize, t: []const u8) bool {
     return true;
 }
 
-fn matchShell(t: []const u8) bool {
-    if (std.mem.startsWith(u8, t, "function ")) return true;
+inline fn matchShell(t: []const u8) bool {
+    if (t[0] == 'f' and std.mem.startsWith(u8, t, "function ")) return true;
     if (t.len < 3 or !isShellIdentStart(t[0])) return false;
 
     var i: usize = 1;
@@ -612,19 +762,21 @@ fn matchShell(t: []const u8) bool {
     return after.len == 0 or after[0] == ' ' or after[0] == '\t' or after[0] == '{';
 }
 
-fn matchMarkdown(t: []const u8) bool {
+inline fn matchMarkdown(t: []const u8) bool {
     return std.mem.startsWith(u8, t, "# ") or
         std.mem.startsWith(u8, t, "## ") or
         std.mem.startsWith(u8, t, "### ");
 }
 
-fn matchUnknown(t: []const u8) bool {
-    return std.mem.startsWith(u8, t, "fn ") or
-        std.mem.startsWith(u8, t, "func ") or
-        std.mem.startsWith(u8, t, "def ") or
-        std.mem.startsWith(u8, t, "class ") or
-        std.mem.startsWith(u8, t, "struct ") or
-        std.mem.startsWith(u8, t, "interface ");
+inline fn matchUnknown(t: []const u8) bool {
+    return switch (t[0]) {
+        'f' => std.mem.startsWith(u8, t, "fn ") or std.mem.startsWith(u8, t, "func "),
+        'd' => std.mem.startsWith(u8, t, "def "),
+        'c' => std.mem.startsWith(u8, t, "class "),
+        's' => std.mem.startsWith(u8, t, "struct "),
+        'i' => std.mem.startsWith(u8, t, "interface "),
+        else => false,
+    };
 }
 
 fn startsWithKeyword(s: []const u8, kw: []const u8) bool {

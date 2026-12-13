@@ -1,34 +1,33 @@
-# `fetch` Tool — 1 → 100B Scaling Benchmark
+# `fetch` Tool — 1 → 10B Scaling Benchmark
 
-![fetch 1 to 100B benchmark](../charts/tools/fetch.svg)
+![fetch 1 to 10B benchmark](../charts/tools/fetch.svg)
 
 - **Benchmarked kernel:** `fetch.isBlockedHost + fetch.stripHtmlToText` — SSRF host guard paired with SIMD single-pass HTML-to-text tag/script/entity stripping across 64 KiB HTML chunks.
-- **100B elapsed time:** `141.67 s` (`141668.157 ms`)
-- **100B steady-state throughput:** `0.71 GB/s`
-- **Peak throughput:** `0.74 GB/s` at `10M` bytes
-- **Peak resident memory (`VmHWM`):** `3.31 MB` → `3.41 MB` (`3312` → `3412 kB`, O(1) bounded)
+- **10B elapsed time:** `12.61 s` (`12612.946 ms`)
+- **10B steady-state throughput:** `0.79 GB/s`
+- **Peak throughput:** `0.81 GB/s` at `100M` bytes
+- **Peak resident memory (`VmHWM`):** `3.74 MB` → `3.77 MB` (`3740` → `3772 kB`, O(1) bounded)
 
-## Full 1 → 100B Sweep Table
+## Full 1 → 10B Sweep Table
 
 | Scale | Bytes | Elapsed (ms) | Throughput (GB/s) | Peak RSS (`VmHWM`) |
 | --- | ---: | ---: | ---: | ---: |
-| `1` | 1 | 0.005 | 0.00 | 3,312 kB (3.31 MB) |
-| `10` | 10 | 0.001 | 0.02 | 3,376 kB (3.38 MB) |
-| `100` | 100 | 0.002 | 0.05 | 3,376 kB (3.38 MB) |
-| `1K` | 1,000 | 0.006 | 0.17 | 3,380 kB (3.38 MB) |
-| `10K` | 10,000 | 0.027 | 0.38 | 3,384 kB (3.38 MB) |
-| `100K` | 100,000 | 0.217 | 0.46 | 3,400 kB (3.40 MB) |
-| `1M` | 1,000,000 | 1.393 | 0.72 | 3,412 kB (3.41 MB) |
-| `10M` | 10,000,000 | 13.470 | 0.74 | 3,412 kB (3.41 MB) |
-| `100M` | 100,000,000 | 141.412 | 0.71 | 3,412 kB (3.41 MB) |
-| `1B` | 1,000,000,000 | 1364.318 | 0.73 | 3,412 kB (3.41 MB) |
-| `10B` | 10,000,000,000 | 13488.189 | 0.74 | 3,412 kB (3.41 MB) |
-| `100B` | 100,000,000,000 | 141668.157 | 0.71 | 3,412 kB (3.41 MB) |
+| `1` | 1 | 0.015 | 0.00 | 3,740 kB (3.74 MB) |
+| `10` | 10 | 0.001 | 0.01 | 3,740 kB (3.74 MB) |
+| `100` | 100 | 0.002 | 0.05 | 3,740 kB (3.74 MB) |
+| `1K` | 1,000 | 0.006 | 0.16 | 3,744 kB (3.74 MB) |
+| `10K` | 10,000 | 0.013 | 0.78 | 3,744 kB (3.74 MB) |
+| `100K` | 100,000 | 0.185 | 0.54 | 3,760 kB (3.76 MB) |
+| `1M` | 1,000,000 | 1.312 | 0.76 | 3,772 kB (3.77 MB) |
+| `10M` | 10,000,000 | 12.509 | 0.80 | 3,772 kB (3.77 MB) |
+| `100M` | 100,000,000 | 123.924 | 0.81 | 3,772 kB (3.77 MB) |
+| `1B` | 1,000,000,000 | 1245.266 | 0.80 | 3,772 kB (3.77 MB) |
+| `10B` | 10,000,000,000 | 12612.946 | 0.79 | 3,772 kB (3.77 MB) |
 
 ## Reproduce
 
 ```sh
-zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool fetch
+zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool fetch --max 10000000000
 # Or sweep all 28 built-in tools:
 zig build bench-tools-sweep -Doptimize=ReleaseFast
 ```

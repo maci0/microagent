@@ -26,6 +26,28 @@ pub const FrameHeader = struct {
 /// against `max_frame_bytes`. Returns `null` if the header block is incomplete
 /// or malformed.
 pub fn parseFrameHeader(buf: []const u8) ?FrameHeader {
+    // Fast path for standard "Content-Length: <N>\r\n\r\n" header.
+    if (buf.len >= 21 and std.mem.eql(u8, buf[0..16], "Content-Length: ")) {
+        var i: usize = 16;
+        var n: usize = 0;
+        const start = i;
+        while (i < buf.len) : (i += 1) {
+            const c = buf[i];
+            if (c < '0' or c > '9') break;
+            n = n * 10 + (c - '0');
+            if (n > max_frame_bytes) return null;
+        }
+        if (i > start and i + 4 <= buf.len and
+            buf[i] == '\r' and buf[i + 1] == '\n' and
+            buf[i + 2] == '\r' and buf[i + 3] == '\n')
+        {
+            return .{
+                .body_start = i + 4,
+                .content_length = n,
+            };
+        }
+    }
+
     const target = "content-length";
     var pos: usize = 0;
     var content_length: ?usize = null;
@@ -75,32 +97,85 @@ pub fn parseFrameHeader(buf: []const u8) ?FrameHeader {
     return null;
 }
 
-/// Formats `val` as base-10 ASCII digits into the tail of `buf` and returns
-/// the formatted slice.
-inline fn formatUintDec(buf: *[24]u8, val: u64) []const u8 {
-    var n = val;
-    var i: usize = buf.len;
-    while (true) {
-        i -= 1;
-        buf[i] = @intCast('0' + (n % 10));
-        n /= 10;
-        if (n == 0) break;
+const digit_pairs: [200]u8 = ("00010203040506070809" ++
+    "10111213141516171819" ++
+    "20212223242526272829" ++
+    "30313233343536373839" ++
+    "40414243444546474849" ++
+    "50515253545556575859" ++
+    "60616263646566676869" ++
+    "70717273747576777879" ++
+    "80818283848586878889" ++
+    "90919293949596979899").*;
+
+/// Writes `val` as base-10 ASCII digits directly to `dst` and returns bytes written.
+inline fn writeUintDec(dst: [*]u8, val: u64) usize {
+    if (val < 10) {
+        dst[0] = @intCast('0' + val);
+        return 1;
     }
-    return buf[i..];
+    if (val < 100) {
+        const idx: usize = @intCast(val * 2);
+        dst[0] = digit_pairs[idx];
+        dst[1] = digit_pairs[idx + 1];
+        return 2;
+    }
+    if (val < 1000) {
+        const q = val / 100;
+        const r: usize = @intCast((val % 100) * 2);
+        dst[0] = @intCast('0' + q);
+        dst[1] = digit_pairs[r];
+        dst[2] = digit_pairs[r + 1];
+        return 3;
+    }
+    if (val < 10000) {
+        const q: usize = @intCast((val / 100) * 2);
+        const r: usize = @intCast((val % 100) * 2);
+        dst[0] = digit_pairs[q];
+        dst[1] = digit_pairs[q + 1];
+        dst[2] = digit_pairs[r];
+        dst[3] = digit_pairs[r + 1];
+        return 4;
+    }
+    var n = val;
+    var tmp: [24]u8 = undefined;
+    var t: usize = tmp.len;
+    while (n >= 100) {
+        const r: usize = @intCast((n % 100) * 2);
+        n /= 100;
+        t -= 2;
+        tmp[t] = digit_pairs[r];
+        tmp[t + 1] = digit_pairs[r + 1];
+    }
+    if (n >= 10) {
+        const r: usize = @intCast(n * 2);
+        t -= 2;
+        tmp[t] = digit_pairs[r];
+        tmp[t + 1] = digit_pairs[r + 1];
+    } else {
+        t -= 1;
+        tmp[t] = @intCast('0' + n);
+    }
+    const len = tmp.len - t;
+    @memcpy(dst[0..len], tmp[t..]);
+    return len;
 }
 
 /// Appends an LSP-framed message (`Content-Length: <body.len>\r\n\r\n<body>`)
 /// to `out`.
 pub fn writeFrame(allocator: std.mem.Allocator, out: *std.ArrayList(u8), body: []const u8) !void {
-    var len_buf: [24]u8 = undefined;
-    const len_str = formatUintDec(&len_buf, body.len);
     const prefix = "Content-Length: ";
     const sep = "\r\n\r\n";
-    try out.ensureUnusedCapacity(allocator, prefix.len + len_str.len + sep.len + body.len);
-    out.appendSliceAssumeCapacity(prefix);
-    out.appendSliceAssumeCapacity(len_str);
-    out.appendSliceAssumeCapacity(sep);
-    out.appendSliceAssumeCapacity(body);
+    try out.ensureUnusedCapacity(allocator, prefix.len + 24 + sep.len + body.len);
+    const base = out.items.ptr;
+    var pos = out.items.len;
+    @memcpy(base[pos .. pos + prefix.len], prefix);
+    pos += prefix.len;
+    pos += writeUintDec(base + pos, body.len);
+    @memcpy(base[pos .. pos + sep.len], sep);
+    pos += sep.len;
+    @memcpy(base[pos .. pos + body.len], body);
+    out.items.len = pos + body.len;
 }
 
 /// Fast, zero-DOM parser and formatter for LSP `textDocument/publishDiagnostics`
@@ -327,13 +402,47 @@ fn parseAndFormatPublishDiagnostics(
     max_items: usize,
 ) !PublishResult {
     var cursor = JsonCursor{ .src = json_payload };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    // Fast path for standard compact LSP publishDiagnostics envelope.
+    const std_prefix = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"";
+    if (std.mem.startsWith(u8, json_payload, std_prefix)) {
+        cursor.pos = std_prefix.len - 1;
+        if (cursor.readRawStringInfo()) |uri_info| {
+            const diag_key = ",\"diagnostics\":[";
+            if (!uri_info.has_escape and std.mem.startsWith(u8, json_payload[cursor.pos..], diag_key)) {
+                if (!uriMatchesExpected(uri_info.slice, expected_uri)) {
+                    return .{ .matched = false, .formatted = &.{} };
+                }
+                if (max_items == 0) {
+                    return .{ .matched = true, .formatted = &.{} };
+                }
+                cursor.pos += diag_key.len - 1; // point at '['
+                const ok = try streamDiagnosticsArray(
+                    allocator,
+                    &cursor,
+                    stripFileScheme(uri_info.slice),
+                    max_items,
+                    json_payload.len,
+                    false,
+                    &out,
+                );
+                if (ok) return finishFormattedOut(allocator, &out);
+                out.clearRetainingCapacity();
+            }
+        }
+        cursor.pos = 0;
+    }
+
     cursor.skipWs();
-    if (!cursor.consume('{')) return .{ .matched = false, .formatted = &.{} };
+    if (!cursor.consume('{')) {
+        out.deinit(allocator);
+        return .{ .matched = false, .formatted = &.{} };
+    }
 
     var saw_method = false;
     var saw_params = false;
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
 
     cursor.skipWs();
     if (!cursor.consume('}')) {
@@ -521,6 +630,108 @@ fn parseParamsSinglePass(
     return .ok;
 }
 
+inline fn readFastUint(src: []const u8, pos: *usize) ?u64 {
+    var i = pos.*;
+    if (i >= src.len) return null;
+    const c0 = src[i];
+    if (c0 < '0' or c0 > '9') return null;
+    var val: u64 = c0 - '0';
+    i += 1;
+    while (i < src.len) : (i += 1) {
+        const c = src[i];
+        if (c < '0' or c > '9') break;
+        val = val *| 10 +| (c - '0');
+    }
+    if (i < src.len and (src[i] == '.' or src[i] == 'e' or src[i] == 'E')) return null;
+    pos.* = i;
+    return val;
+}
+
+inline fn skipFastUint(src: []const u8, pos: *usize) bool {
+    var i = pos.*;
+    if (i >= src.len or src[i] < '0' or src[i] > '9') return false;
+    i += 1;
+    while (i < src.len and src[i] >= '0' and src[i] <= '9') : (i += 1) {}
+    if (i < src.len and (src[i] == '.' or src[i] == 'e' or src[i] == 'E')) return false;
+    pos.* = i;
+    return true;
+}
+
+inline fn parseCompactDiagnostic(
+    cursor: *JsonCursor,
+    line: *u64,
+    character: *u64,
+    severity: *u8,
+    message_raw: *[]const u8,
+    message_escaped: *bool,
+) bool {
+    const src = cursor.src;
+    const saved_pos = cursor.pos;
+    var p = saved_pos;
+
+    const pfx_range = "{\"range\":{\"start\":{\"line\":";
+    if (p + pfx_range.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_range.len], pfx_range)) {
+        return false;
+    }
+    p += pfx_range.len;
+
+    const l = readFastUint(src, &p) orelse return false;
+
+    const pfx_char = ",\"character\":";
+    if (p + pfx_char.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_char.len], pfx_char)) {
+        return false;
+    }
+    p += pfx_char.len;
+
+    const ch = readFastUint(src, &p) orelse return false;
+
+    const pfx_end = "},\"end\":{\"line\":";
+    if (p + pfx_end.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_end.len], pfx_end)) {
+        return false;
+    }
+    p += pfx_end.len;
+
+    if (!skipFastUint(src, &p)) return false;
+
+    if (p + pfx_char.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_char.len], pfx_char)) {
+        return false;
+    }
+    p += pfx_char.len;
+
+    if (!skipFastUint(src, &p)) return false;
+
+    const pfx_sev = "}},\"severity\":";
+    if (p + pfx_sev.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_sev.len], pfx_sev)) {
+        return false;
+    }
+    p += pfx_sev.len;
+
+    const sev = readFastUint(src, &p) orelse return false;
+
+    const pfx_msg = ",\"message\":";
+    if (p + pfx_msg.len >= src.len or !std.mem.eql(u8, src[p..][0..pfx_msg.len], pfx_msg)) {
+        return false;
+    }
+    p += pfx_msg.len;
+
+    cursor.pos = p;
+    const msg_info = cursor.readRawStringInfo() orelse {
+        cursor.pos = saved_pos;
+        return false;
+    };
+    if (cursor.pos < src.len and src[cursor.pos] == '}') {
+        cursor.pos += 1;
+        line.* = l;
+        character.* = ch;
+        severity.* = if (sev <= 255) @intCast(sev) else 0;
+        message_raw.* = msg_info.slice;
+        message_escaped.* = msg_info.has_escape;
+        return true;
+    }
+    cursor.pos = saved_pos;
+    return false;
+}
+
 fn streamDiagnosticsArray(
     allocator: std.mem.Allocator,
     cursor: *JsonCursor,
@@ -534,12 +745,11 @@ fn streamDiagnosticsArray(
     cursor.skipWs();
     if (cursor.consume(']')) return true;
 
-    try out.ensureTotalCapacity(allocator, @min(payload_len, 4096));
+    try out.ensureTotalCapacity(allocator, @max(@min(payload_len, 8192), 256));
 
     var count: usize = 0;
     while (count < max_items) {
         cursor.skipWs();
-        if (!cursor.consume('{')) break;
 
         var line: u64 = 0;
         var character: u64 = 0;
@@ -547,42 +757,46 @@ fn streamDiagnosticsArray(
         var message_raw: []const u8 = "";
         var message_escaped = false;
 
-        cursor.skipWs();
-        if (!cursor.consume('}')) {
-            while (true) {
-                cursor.skipWs();
-                const key = cursor.readRawString() orelse break;
-                cursor.skipWs();
-                if (!cursor.consume(':')) break;
-                cursor.skipWs();
+        if (!parseCompactDiagnostic(cursor, &line, &character, &severity, &message_raw, &message_escaped)) {
+            if (!cursor.consume('{')) break;
 
-                switch (key.len) {
-                    5 => if (std.mem.eql(u8, key, "range")) {
-                        parseRangeStart(cursor, &line, &character);
-                    } else if (!cursor.skipValue(0)) break,
-                    7 => if (std.mem.eql(u8, key, "message")) {
-                        if (cursor.readRawStringInfo()) |info| {
-                            message_raw = info.slice;
-                            message_escaped = info.has_escape;
-                        } else {
-                            message_raw = "";
-                            message_escaped = false;
-                        }
-                    } else if (!cursor.skipValue(0)) break,
-                    8 => if (std.mem.eql(u8, key, "severity")) {
-                        if (cursor.readUint()) |sev| {
-                            severity = if (sev <= 255) @intCast(sev) else 0;
-                        } else {
-                            _ = cursor.skipValue(0);
-                        }
-                    } else if (!cursor.skipValue(0)) break,
-                    else => if (!cursor.skipValue(0)) break,
+            cursor.skipWs();
+            if (!cursor.consume('}')) {
+                while (true) {
+                    cursor.skipWs();
+                    const key = cursor.readRawString() orelse break;
+                    cursor.skipWs();
+                    if (!cursor.consume(':')) break;
+                    cursor.skipWs();
+
+                    switch (key.len) {
+                        5 => if (std.mem.eql(u8, key, "range")) {
+                            parseRangeStart(cursor, &line, &character);
+                        } else if (!cursor.skipValue(0)) break,
+                        7 => if (std.mem.eql(u8, key, "message")) {
+                            if (cursor.readRawStringInfo()) |info| {
+                                message_raw = info.slice;
+                                message_escaped = info.has_escape;
+                            } else {
+                                message_raw = "";
+                                message_escaped = false;
+                            }
+                        } else if (!cursor.skipValue(0)) break,
+                        8 => if (std.mem.eql(u8, key, "severity")) {
+                            if (cursor.readUint()) |sev| {
+                                severity = if (sev <= 255) @intCast(sev) else 0;
+                            } else {
+                                _ = cursor.skipValue(0);
+                            }
+                        } else if (!cursor.skipValue(0)) break,
+                        else => if (!cursor.skipValue(0)) break,
+                    }
+
+                    cursor.skipWs();
+                    if (cursor.consume(',')) continue;
+                    if (cursor.consume('}')) break;
+                    break;
                 }
-
-                cursor.skipWs();
-                if (cursor.consume(',')) continue;
-                if (cursor.consume('}')) break;
-                break;
             }
         }
 
@@ -594,35 +808,27 @@ fn streamDiagnosticsArray(
             else => ": [info] ",
         };
 
-        var line_buf: [24]u8 = undefined;
-        const line_str = formatUintDec(&line_buf, line +| 1);
-        var col_buf: [24]u8 = undefined;
-        const col_str = formatUintDec(&col_buf, character +| 1);
-
-        try out.ensureUnusedCapacity(
-            allocator,
-            display_path.len + 1 + line_str.len + 1 + col_str.len + sev_suffix.len + message_raw.len + 1,
-        );
+        const needed = display_path.len + 1 + 20 + 1 + 20 + sev_suffix.len + message_raw.len + 1;
+        if (out.capacity - out.items.len < needed) {
+            try out.ensureUnusedCapacity(allocator, needed);
+        }
         const base = out.items.ptr;
         var pos = out.items.len;
         @memcpy(base[pos .. pos + display_path.len], display_path);
         pos += display_path.len;
         base[pos] = ':';
         pos += 1;
-        @memcpy(base[pos .. pos + line_str.len], line_str);
-        pos += line_str.len;
+        pos += writeUintDec(base + pos, line +| 1);
         base[pos] = ':';
         pos += 1;
-        @memcpy(base[pos .. pos + col_str.len], col_str);
-        pos += col_str.len;
+        pos += writeUintDec(base + pos, character +| 1);
         @memcpy(base[pos .. pos + sev_suffix.len], sev_suffix);
         pos += sev_suffix.len;
         if (!message_escaped) {
             @memcpy(base[pos .. pos + message_raw.len], message_raw);
             pos += message_raw.len;
             base[pos] = '\n';
-            pos += 1;
-            out.items.len = pos;
+            out.items.len = pos + 1;
         } else {
             out.items.len = pos;
             try appendUnescapedJsonString(allocator, out, message_raw);

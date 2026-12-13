@@ -214,6 +214,10 @@ pub const Session = struct {
     /// A store a test builds by hand carries no sync yet, so its first
     /// record syncs like a created log's does.
     dir_synced: bool = false,
+    /// Set when `saveConversationWithTail` already wrote `<id>.msgs.json` with
+    /// the final assistant turn streamed directly to disk without copying it
+    /// into `msgs`.
+    snapshot_saved: bool = false,
     /// Session identifier (the filename stem without `.jsonl`), used to locate
     /// the sibling `<id>.msgs.json` conversation snapshot.
     id: []const u8 = "",
@@ -514,7 +518,28 @@ fn isNewerSnapshotId(candidate: []const u8, current: []const u8) bool {
 /// `<session_dir>/<id>.msgs.json` with `0o600` permissions. Best-effort: never
 /// fails the run and avoids heap allocation on the common path.
 pub fn saveConversation(io: Io, arena: std.mem.Allocator, session: *const ?Session, msgs: []const u8) void {
-    if (msgs.len == 0) return;
+    const already_saved = blk: {
+        slotLock();
+        defer slotUnlock();
+        const s = session.* orelse return;
+        break :blk s.snapshot_saved;
+    };
+    if (already_saved) return;
+    saveConversationImpl(io, arena, session, msgs, null);
+}
+
+/// Streams `msgs` plus a final assistant text turn directly to `<id>.msgs.json`
+/// through a 4 KiB stack buffer, avoiding allocating a second copy of a large
+/// final response inside `msgs` right before process exit.
+pub fn saveConversationWithTail(io: Io, arena: std.mem.Allocator, session: *?Session, msgs: []const u8, assistant_content: []const u8) void {
+    saveConversationImpl(io, arena, session, msgs, assistant_content);
+    slotLock();
+    defer slotUnlock();
+    if (session.*) |*s| s.snapshot_saved = true;
+}
+
+fn saveConversationImpl(io: Io, arena: std.mem.Allocator, session: *const ?Session, msgs: []const u8, assistant_content: ?[]const u8) void {
+    if (msgs.len == 0 and assistant_content == null) return;
     const target = blk: {
         slotLock();
         defer slotUnlock();
@@ -542,21 +567,31 @@ pub fn saveConversation(io: Io, arena: std.mem.Allocator, session: *const ?Sessi
     }) catch return;
     var closed = false;
     errdefer if (!closed) file.close(io);
-    file.writeStreamingAll(io, "[") catch {
+    const write_ok = blk: {
+        if (assistant_content) |content| {
+            var write_buf: [4096]u8 = undefined;
+            var fw = file.writerStreaming(io, &write_buf);
+            const w = &fw.interface;
+            w.writeAll("[") catch break :blk false;
+            w.writeAll(msgs) catch break :blk false;
+            if (msgs.len > 0) w.writeAll(",") catch break :blk false;
+            w.writeAll("{\"role\":\"assistant\",\"content\":") catch break :blk false;
+            chat.writeJsonString(w, content) catch break :blk false;
+            w.writeAll("}]") catch break :blk false;
+            w.flush() catch break :blk false;
+            break :blk true;
+        } else {
+            file.writeStreamingAll(io, "[") catch break :blk false;
+            file.writeStreamingAll(io, msgs) catch break :blk false;
+            file.writeStreamingAll(io, "]") catch break :blk false;
+            break :blk true;
+        }
+    };
+    if (!write_ok) {
         file.close(io);
         dir.deleteFile(io, tmp_name) catch {};
         return;
-    };
-    file.writeStreamingAll(io, msgs) catch {
-        file.close(io);
-        dir.deleteFile(io, tmp_name) catch {};
-        return;
-    };
-    file.writeStreamingAll(io, "]") catch {
-        file.close(io);
-        dir.deleteFile(io, tmp_name) catch {};
-        return;
-    };
+    }
     net.flushFile(io, file) catch {
         file.close(io);
         dir.deleteFile(io, tmp_name) catch {};

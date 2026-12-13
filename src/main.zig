@@ -5309,12 +5309,18 @@ fn runTurn(
     spent.* +|= chat_mod.Usage.billedTokens(&result, msgs.items.len);
     var known_edit_buf: [stream_mod.max_tool_calls]bool = undefined;
     var known_edit_count: usize = 0;
-    // Only a terminal one-shot answer with no session log or output file is
-    // never read back. A verification prompt after an untested edit still needs
-    // the preceding answer, as do saved session snapshots and --output-file.
-    if (opts.repl or opts.acp_sink != null or opts.output_file != null or session.* != null or (progress.edited and !progress.tested) or
-        result.calls.items.len != 0 or result.unusable_calls != 0 or result.over_cap_fragments != 0)
+    // Only a terminal one-shot answer with no REPL/ACP/output-file/untested-edit
+    // needs no in-memory copy of the final assistant text in `msgs`. When a
+    // session log is active, stream `msgs` + the final assistant JSON directly
+    // to `<id>.msgs.json` through a 4 KiB stack buffer so 50k-frame answers
+    // never allocate a second copy on the heap.
+    const needs_in_memory = opts.repl or opts.acp_sink != null or opts.output_file != null or (progress.edited and !progress.tested) or
+        result.calls.items.len != 0 or result.unusable_calls != 0 or result.over_cap_fragments != 0;
+    if (needs_in_memory) {
         try appendAssistantMessage(gpa, msgs, &result);
+    } else if (session.* != null) {
+        session_mod.saveConversationWithTail(io, arena, session, msgs.items, result.content.items);
+    }
     try finishTurn(io, arena, gpa, msgs, &context.tools, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.hooks, opts.acp_sink, opts.session_pinned_ns != null, opts.otel, &known_edit_buf, &known_edit_count);
     for (result.tool_records.items) |rec| if (rec.outcome == .failed) {
         failed_tools.* +|= 1;
