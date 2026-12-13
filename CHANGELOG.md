@@ -14,6 +14,32 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.63.0] - 2026-12-13
+
+### Fixed
+
+- **MISRA-Zig Tier 1 safety hardening (0 remaining Tier 1 production findings under
+  `misra_lint`)** (`src/net.zig`, `src/bg_process.zig`, `src/hooks.zig`, `src/lsp.zig`,
+  `src/mcp.zig`, `src/subagent.zig`, `src/ask_user.zig`, `src/chat.zig`, `src/diff.zig`,
+  `src/fetch.zig`, `src/http_tool.zig`, `src/json_edit.zig`, `src/otel.zig`,
+  `src/outline.zig`, `src/sandbox.zig`, `src/skill.zig`, `src/stat.zig`, `src/update.zig`,
+  `src/linux-x86_64.ld`):
+  - Eliminated all 5 `posix_assumes_errno` (`Dir 4.1`) calls by replacing `std.posix.kill`
+    with `std.posix.system.kill` + explicit `std.posix.errno` handling (`net.killProcessGroup`
+    and standalone module helpers), preventing `unreachable` UB on unexpected errnos such as
+    `EPERM` in containers.
+  - Eliminated all 10 production `catch_unreachable` (`Dir 4.1`) sites, all 3
+    `unchecked_intcast` (`Rule 10.3`) sites (via `std.math.cast`), all 4 `anyerror_return`
+    sites (switched to inferred `!T`), all 4+ `empty_else_prong` (`Rule 16.4`) sites, and
+    the comptime `memcpy_alias` (`Rule 19.1`) finding in `chat.repeat` (`@memmove`).
+  - Converted `json_edit.skipJsonValue` from recursive to an iterative fixed-stack loop
+    (`[max_json_depth + 1]`), preventing stack overflow on deeply nested adversarial JSON
+    and eliminating `recursion` (`Rule 17.2`) in `src/json_edit.zig`.
+  - Documented the two intentional deferred SIGINT `std.process.exit(130)` calls after OTLP
+    flush in `src/otel.zig` with explicit `misra-lint: allow` rationale.
+  - Refreshed `src/linux-x86_64.ld` with zero RSS regression (`ReleaseSmall` peak RSS:
+    **`392 kB`** 1 frame, **`392 kB`** 5,000 frames, **`904 kB`** 50,000 frames).
+
 ## [0.62.0] - 2026-12-13
 
 ### Changed
@@ -4896,7 +4922,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.62.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.63.0...HEAD
+[0.63.0]: https://github.com/maci0/microagent/compare/v0.62.0...v0.63.0
 [0.62.0]: https://github.com/maci0/microagent/compare/v0.61.0...v0.62.0
 [0.61.0]: https://github.com/maci0/microagent/compare/v0.60.0...v0.61.0
 [0.60.0]: https://github.com/maci0/microagent/compare/v0.59.0...v0.60.0
