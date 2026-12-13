@@ -326,7 +326,11 @@ fn clearSlot(slot: *Slot) void {
 fn signalGroup(pgid: std.posix.pid_t, sig: std.posix.SIG) void {
     if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
     if (pgid <= 0) return;
-    std.posix.kill(-pgid, sig) catch {};
+    const rc = std.posix.system.kill(-pgid, sig);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS, .SRCH, .PERM, .INVAL => return,
+        else => return,
+    }
 }
 
 fn drainSlot(io: std.Io, slot: *Slot) void {

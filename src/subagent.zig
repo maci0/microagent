@@ -175,7 +175,7 @@ pub noinline fn run(
 
     const clamped_turns = std.math.clamp(max_turns, 1, max_allowed_turns);
     var turns_buf: [16]u8 = undefined;
-    const turns_str = std.fmt.bufPrint(&turns_buf, "{d}", .{clamped_turns}) catch unreachable;
+    const turns_str = try std.fmt.bufPrint(&turns_buf, "{d}", .{clamped_turns});
 
     var depth_buf: [4]u8 = undefined;
     const next_depth_str = formatU8(&depth_buf, current_depth + 1);
@@ -304,7 +304,13 @@ fn formatExitHeader(buf: *[16]u8, code: u8) []const u8 {
 }
 
 fn signalGroup(pgid: std.posix.pid_t) void {
-    std.posix.kill(-pgid, .KILL) catch {};
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    if (pgid <= 0) return;
+    const rc = std.posix.system.kill(-pgid, .KILL);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS, .SRCH, .PERM, .INVAL => return,
+        else => return,
+    }
 }
 
 fn waitBounded(

@@ -204,7 +204,7 @@ fn sendInner(
     initial_body: ?[]const u8,
     limit: usize,
     allow_loopback: bool,
-) anyerror![]u8 {
+) ![]u8 {
     var current_uri = initial_uri;
     var current_method = initial_method;
     var current_body = initial_body;
@@ -413,7 +413,7 @@ test "send: local loopback HTTP server GET, POST, HEAD, 404, and truncation" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    const listen_addr = Io.net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    const listen_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var server = try listen_addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const port = server.socket.address.getPort();

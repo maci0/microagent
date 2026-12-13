@@ -3650,3 +3650,16 @@ test "a raced operation hands back its payload and its error, not a timeout" {
     try std.testing.expectEqual(@as(u8, 9), err_buf[0]);
     try std.testing.expectEqualSlices(u8, &.{ 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA }, err_buf[1..]);
 }
+
+/// Best-effort signal delivery to a POSIX process group (`-pgid`).
+/// Calls `std.posix.system.kill` directly and switches on `std.posix.errno`
+/// without `unreachable`, ignoring teardown races (`SRCH`, `PERM`, etc.).
+pub fn killProcessGroup(pgid: std.posix.pid_t, sig: std.posix.SIG) void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    if (pgid <= 0) return;
+    const rc = std.posix.system.kill(-pgid, sig);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS, .SRCH, .PERM, .INVAL => return,
+        else => return,
+    }
+}

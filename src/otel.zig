@@ -406,6 +406,7 @@ pub const Telemetry = struct {
         }
         t.points.deinit(t.gpa);
         net.interrupt_exit_deferred.store(false, .seq_cst);
+        // misra-lint: allow terminate_outside_main deferred SIGINT exit 130 after OTLP flush
         if (net.interrupt_signal.load(.seq_cst) != 0) std.process.exit(130);
     }
 
@@ -479,7 +480,7 @@ pub const Telemetry = struct {
             if (r.reasoning_tokens != 0) attrs.appendAssumeCapacity(.{ .key = "gen_ai.usage.reasoning.output_tokens", .value = .{ .int = r.reasoning_tokens } });
         }
         var name_buf: [max_attr_bytes + "chat ".len]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "chat {s}", .{model[0..@min(model.len, max_attr_bytes)]}) catch unreachable;
+        const name = std.fmt.bufPrint(&name_buf, "chat {s}", .{model[0..@min(model.len, max_attr_bytes)]}) catch "chat";
         var id: [8]u8 = undefined;
         t.io.random(&id);
         t.record(id, t.root_id, name, .client, started, attrs.items, failure);
@@ -536,7 +537,7 @@ pub const Telemetry = struct {
     /// One tool call's `execute_tool` span.
     pub fn toolCall(t: *Telemetry, started: i96, tool: []const u8, failure: ?[]const u8) void {
         var name_buf: [max_attr_bytes + "execute_tool ".len]u8 = undefined;
-        const name = std.fmt.bufPrint(&name_buf, "execute_tool {s}", .{tool[0..@min(tool.len, max_attr_bytes)]}) catch unreachable;
+        const name = std.fmt.bufPrint(&name_buf, "execute_tool {s}", .{tool[0..@min(tool.len, max_attr_bytes)]}) catch "execute_tool";
         var id: [8]u8 = undefined;
         t.io.random(&id);
         t.record(id, t.root_id, name, .internal, started, &.{
@@ -738,6 +739,7 @@ pub const Telemetry = struct {
             if (net.interrupt_signal.load(.seq_cst) != 0) {
                 t.endRoot();
                 try t.flush();
+                // misra-lint: allow terminate_outside_main deferred SIGINT exit 130 after OTLP flush
                 std.process.exit(130);
             }
             if (t.stop_event.isSet()) return;

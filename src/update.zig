@@ -161,7 +161,7 @@ fn trustedGithubUrl(url: []const u8) bool {
             ':' => {
                 if (colon_at == null and i < slash) colon_at = i;
             },
-            else => {},
+            else => continue,
         }
     }
     var host = rest[0..slash];
@@ -442,7 +442,7 @@ fn fetchTimeoutMs(limit: usize) u64 {
     // larger than `max_asset_bytes`, so this is a promise rather than a
     // behavior, and the promise is what keeps it one when the next caller
     // passes a size it read off the wire.
-    const limit64: u64 = @intCast(limit);
+    const limit64: u64 = std.math.cast(u64, limit) orelse std.math.maxInt(u64);
     const whole_s = limit64 / fetch_timeout_bytes_per_s;
     const rest_bytes = limit64 % fetch_timeout_bytes_per_s;
     const for_the_body = whole_s *| std.time.ms_per_s +| (rest_bytes * std.time.ms_per_s) / fetch_timeout_bytes_per_s;
@@ -601,7 +601,7 @@ fn exchange(
     url: []const u8,
     bearer: ?[]const u8,
     trusted_hosts_only: bool,
-) anyerror!std.http.Client.FetchResult {
+) !std.http.Client.FetchResult {
     var auth: [1]std.http.Header = undefined;
     const auth_headers: []const std.http.Header = if (bearerFor(url, bearer)) |b| blk: {
         auth[0] = .{ .name = "Authorization", .value = b };

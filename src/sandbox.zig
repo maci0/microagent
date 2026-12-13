@@ -284,15 +284,14 @@ fn resolvedPrefix(io: Io, arena: std.mem.Allocator, path: []const u8, known_exis
         // for another reason still falls through to it and takes its error.
         if (probe_known) {
             probe_known = false;
-        } else _ = std.Io.Dir.cwd().statFile(io, probe, .{}) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => {
+        } else if (std.Io.Dir.cwd().statFile(io, probe, .{})) |_| {} else |err| {
+            if (err == error.FileNotFound or err == error.NotDir) {
                 const parent = std.fs.path.dirname(probe) orelse return null;
                 if (parent.len == 0 or std.mem.eql(u8, parent, probe)) return null;
                 probe = parent;
                 continue;
-            },
-            else => {},
-        };
+            }
+        }
         if (std.Io.Dir.cwd().realPathFileAlloc(io, probe, arena)) |real| return real else |err| switch (err) {
             error.FileNotFound, error.NotDir => {},
             else => return null,
@@ -345,7 +344,8 @@ fn allowBeneath(ruleset_fd: i32, path: [*:0]const u8, access: u64) ?std.posix.E 
     const dir_fd: i32 = @intCast(opened);
     defer _ = linux.close(dir_fd);
     const rule: LandlockPathBeneathAttr = .{ .allowed_access = access, .parent_fd = dir_fd };
-    const added = linux.syscall4(.landlock_add_rule, @intCast(ruleset_fd), rule_path_beneath, @intFromPtr(&rule), 0);
+    const ruleset_arg = std.math.cast(usize, ruleset_fd) orelse return .BADF;
+    const added = linux.syscall4(.landlock_add_rule, ruleset_arg, rule_path_beneath, @intFromPtr(&rule), 0);
     return if (linux.errno(added) == .SUCCESS) null else linux.errno(added);
 }
 

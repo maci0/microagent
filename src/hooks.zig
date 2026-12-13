@@ -183,7 +183,13 @@ fn stripNul(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error!
 }
 
 fn signalGroup(pgid: std.posix.pid_t) void {
-    std.posix.kill(-pgid, .KILL) catch {};
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    if (pgid <= 0) return;
+    const rc = std.posix.system.kill(-pgid, .KILL);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS, .SRCH, .PERM, .INVAL => return,
+        else => return,
+    }
 }
 
 fn waitBounded(

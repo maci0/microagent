@@ -34,7 +34,7 @@ pub fn formatPrompt(
 
     var num_buf: [24]u8 = undefined;
     for (capped_choices, 0..) |choice, idx| {
-        const prefix = std.fmt.bufPrint(&num_buf, "  {d}) ", .{idx + 1}) catch unreachable;
+        const prefix = try std.fmt.bufPrint(&num_buf, "  {d}) ", .{idx + 1});
         try out.appendSlice(allocator, prefix);
         try out.appendSlice(allocator, choice);
         try out.append(allocator, '\n');

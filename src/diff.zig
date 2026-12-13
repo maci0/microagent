@@ -225,12 +225,12 @@ pub fn unifiedDiff(
         const new_start_1 = if (new_count == 0) line_offset + hunk_b_start else line_offset + hunk_b_start + 1;
 
         var hdr_buf: [96]u8 = undefined;
-        const hdr = std.fmt.bufPrint(&hdr_buf, "@@ -{d},{d} +{d},{d} @@\n", .{
+        const hdr = try std.fmt.bufPrint(&hdr_buf, "@@ -{d},{d} +{d},{d} @@\n", .{
             old_start_1,
             old_count,
             new_start_1,
             new_count,
-        }) catch unreachable;
+        });
         try out.appendSlice(allocator, hdr);
 
         // Leading context.
@@ -721,7 +721,7 @@ fn computeMyersChanges(
 }
 
 inline fn traceLookup(trace: []const i32, base: usize, d: usize, k: isize) i32 {
-    const d_i: isize = @intCast(d);
+    const d_i: isize = std.math.cast(isize, d) orelse return 0;
     const slot: usize = @intCast(@divExact(k + d_i, 2));
     return trace[base + slot];
 }

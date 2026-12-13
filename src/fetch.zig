@@ -814,7 +814,7 @@ noinline fn skipSpacesSimd(html: []const u8, start: usize) usize {
 noinline fn decodeEntitySlow(html: []const u8, i: usize, out_ptr: [*]u8, out_len_in: usize, ws_in: WsState) LoopState {
     var out_len = out_len_in;
     var ws = ws_in;
-    if (i + 3 < html.len) {
+    if (i + 3 < html.len) entity: {
         switch (html[i + 1]) {
             'a' => {
                 if (i + 4 < html.len and @as(u32, @bitCast(html[i + 1 ..][0..4].*)) == comptime @as(u32, @bitCast(@as([4]u8, "amp;".*)))) {
@@ -885,7 +885,7 @@ noinline fn decodeEntitySlow(html: []const u8, i: usize, out_ptr: [*]u8, out_len
                     return .{ .i = decoded.next, .out_len = out_len, .ws = ws };
                 }
             },
-            else => {},
+            else => break :entity,
         }
     }
     flushWs(out_ptr, &out_len, &ws);
@@ -1349,7 +1349,7 @@ fn fetchUrlInner(
     initial_uri: std.Uri,
     limit: usize,
     allow_private: bool,
-) anyerror![]u8 {
+) ![]u8 {
     var current_uri = initial_uri;
     var redirect_storage: [16 * 1024]u8 = undefined;
     var aux_buf: []u8 = &redirect_storage;
@@ -1650,7 +1650,7 @@ test "fetchUrl: local HTTP server HTML extraction, truncation, and redirects" {
     const io = std.testing.io;
     const alloc = std.testing.allocator;
 
-    const listen_addr = Io.net.IpAddress.parseIp4("127.0.0.1", 0) catch unreachable;
+    const listen_addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
     var server = try listen_addr.listen(io, .{ .reuse_address = true });
     defer server.deinit(io);
     const port = server.socket.address.getPort();

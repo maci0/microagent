@@ -224,7 +224,7 @@ fn noteLen(count: usize) usize {
 /// copy it replaced was retained for the run's life on every call.
 fn appendNote(buf: *std.ArrayList(u8), arena: std.mem.Allocator, count: usize) !void {
     var numbuf: [20]u8 = undefined;
-    const digits = std.fmt.bufPrint(&numbuf, "{d}", .{count}) catch unreachable;
+    const digits = try std.fmt.bufPrint(&numbuf, "{d}", .{count});
     try buf.appendSlice(arena, "- and ");
     try buf.appendSlice(arena, digits);
     try buf.appendSlice(arena, " more not listed\n");

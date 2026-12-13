@@ -304,54 +304,99 @@ fn skipJsonNumber(input: []const u8, start: usize) error{InvalidJson}!usize {
 
 /// Validates and skips a complete RFC 8259 JSON value starting at `start` (non-whitespace).
 fn skipJsonValue(input: []const u8, start: usize, depth: usize) error{InvalidJson}!usize {
-    if (start >= input.len or depth > max_json_depth) return error.InvalidJson;
-    switch (input[start]) {
-        '"' => return (try scanJsonString(input, start)).end,
-        '{' => {
-            var i = skipWs(input, start + 1);
-            if (i >= input.len) return error.InvalidJson;
-            if (input[i] == '}') return i + 1;
-            while (true) {
-                if (i >= input.len or input[i] != '"') return error.InvalidJson;
-                i = (try scanJsonString(input, i)).end;
-                i = skipWs(input, i);
-                if (i >= input.len or input[i] != ':') return error.InvalidJson;
+    const Frame = enum { object_after_value, array_after_value };
+    var stack: [max_json_depth + 1]Frame = undefined;
+    var sp: usize = 0;
+    var i = start;
+
+    value_loop: while (true) {
+        if (i >= input.len or depth + sp > max_json_depth) return error.InvalidJson;
+        switch (input[i]) {
+            '"' => i = (try scanJsonString(input, i)).end,
+            '{' => {
                 i = skipWs(input, i + 1);
-                i = try skipJsonValue(input, i, depth + 1);
-                i = skipWs(input, i);
                 if (i >= input.len) return error.InvalidJson;
-                if (input[i] == '}') return i + 1;
-                if (input[i] != ',') return error.InvalidJson;
+                if (input[i] == '}') {
+                    i += 1;
+                } else {
+                    if (input[i] != '"') return error.InvalidJson;
+                    i = (try scanJsonString(input, i)).end;
+                    i = skipWs(input, i);
+                    if (i >= input.len or input[i] != ':') return error.InvalidJson;
+                    i = skipWs(input, i + 1);
+                    stack[sp] = .object_after_value;
+                    sp += 1;
+                    continue :value_loop;
+                }
+            },
+            '[' => {
                 i = skipWs(input, i + 1);
-            }
-        },
-        '[' => {
-            var i = skipWs(input, start + 1);
-            if (i >= input.len) return error.InvalidJson;
-            if (input[i] == ']') return i + 1;
-            while (true) {
-                i = try skipJsonValue(input, i, depth + 1);
-                i = skipWs(input, i);
                 if (i >= input.len) return error.InvalidJson;
-                if (input[i] == ']') return i + 1;
-                if (input[i] != ',') return error.InvalidJson;
-                i = skipWs(input, i + 1);
+                if (input[i] == ']') {
+                    i += 1;
+                } else {
+                    stack[sp] = .array_after_value;
+                    sp += 1;
+                    continue :value_loop;
+                }
+            },
+            't' => {
+                if (i + 4 <= input.len and std.mem.eql(u8, input[i..][0..4], "true")) {
+                    i += 4;
+                } else {
+                    return error.InvalidJson;
+                }
+            },
+            'f' => {
+                if (i + 5 <= input.len and std.mem.eql(u8, input[i..][0..5], "false")) {
+                    i += 5;
+                } else {
+                    return error.InvalidJson;
+                }
+            },
+            'n' => {
+                if (i + 4 <= input.len and std.mem.eql(u8, input[i..][0..4], "null")) {
+                    i += 4;
+                } else {
+                    return error.InvalidJson;
+                }
+            },
+            '-', '0'...'9' => i = try skipJsonNumber(input, i),
+            else => return error.InvalidJson,
+        }
+
+        while (sp > 0) {
+            i = skipWs(input, i);
+            if (i >= input.len) return error.InvalidJson;
+            switch (stack[sp - 1]) {
+                .object_after_value => {
+                    if (input[i] == '}') {
+                        i += 1;
+                        sp -= 1;
+                        continue;
+                    }
+                    if (input[i] != ',') return error.InvalidJson;
+                    i = skipWs(input, i + 1);
+                    if (i >= input.len or input[i] != '"') return error.InvalidJson;
+                    i = (try scanJsonString(input, i)).end;
+                    i = skipWs(input, i);
+                    if (i >= input.len or input[i] != ':') return error.InvalidJson;
+                    i = skipWs(input, i + 1);
+                    continue :value_loop;
+                },
+                .array_after_value => {
+                    if (input[i] == ']') {
+                        i += 1;
+                        sp -= 1;
+                        continue;
+                    }
+                    if (input[i] != ',') return error.InvalidJson;
+                    i = skipWs(input, i + 1);
+                    continue :value_loop;
+                },
             }
-        },
-        't' => {
-            if (start + 4 <= input.len and std.mem.eql(u8, input[start..][0..4], "true")) return start + 4;
-            return error.InvalidJson;
-        },
-        'f' => {
-            if (start + 5 <= input.len and std.mem.eql(u8, input[start..][0..5], "false")) return start + 5;
-            return error.InvalidJson;
-        },
-        'n' => {
-            if (start + 4 <= input.len and std.mem.eql(u8, input[start..][0..4], "null")) return start + 4;
-            return error.InvalidJson;
-        },
-        '-', '0'...'9' => return skipJsonNumber(input, start),
-        else => return error.InvalidJson,
+        }
+        return i;
     }
 }
 

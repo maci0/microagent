@@ -74,18 +74,18 @@ pub fn formatStat(
     try out.appendSlice(allocator, "\nkind: ");
     try out.appendSlice(allocator, kind);
 
-    const size_line = std.fmt.bufPrint(&buf, "\nsize: {d}", .{size}) catch unreachable;
+    const size_line = try std.fmt.bufPrint(&buf, "\nsize: {d}", .{size});
     try out.appendSlice(allocator, size_line);
 
     if (lines) |n| {
-        const lines_line = std.fmt.bufPrint(&buf, "\nlines: {d}", .{n}) catch unreachable;
+        const lines_line = try std.fmt.bufPrint(&buf, "\nlines: {d}", .{n});
         try out.appendSlice(allocator, lines_line);
     }
 
-    const mode_line = std.fmt.bufPrint(&buf, "\nmode: {o:0>4}", .{mode & 0o7777}) catch unreachable;
+    const mode_line = try std.fmt.bufPrint(&buf, "\nmode: {o:0>4}", .{mode & 0o7777});
     try out.appendSlice(allocator, mode_line);
 
-    const mtime_line = std.fmt.bufPrint(&buf, "\nmtime: {d}\n", .{mtime_sec}) catch unreachable;
+    const mtime_line = try std.fmt.bufPrint(&buf, "\nmtime: {d}\n", .{mtime_sec});
     try out.appendSlice(allocator, mtime_line);
 
     if (symlink_target) |target| {

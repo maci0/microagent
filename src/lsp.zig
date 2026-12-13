@@ -241,6 +241,16 @@ pub fn formatPublishDiagnostics(
     return res.formatted;
 }
 
+fn killProcessGroup(pgid: std.posix.pid_t, sig: std.posix.SIG) void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    if (pgid <= 0) return;
+    const rc = std.posix.system.kill(-pgid, sig);
+    switch (std.posix.errno(rc)) {
+        .SUCCESS, .SRCH, .PERM, .INVAL => return,
+        else => return,
+    }
+}
+
 /// Spawns `server_argv` with piped stdin/stdout (stderr ignored), performs a
 /// minimal LSP handshake (`initialize` -> `initialized` -> `textDocument/didOpen`),
 /// reads framed responses up to `timeout_ms` until a matching
@@ -273,7 +283,7 @@ pub noinline fn queryDiagnostics(
         null;
 
     defer {
-        if (pgid) |p| std.posix.kill(-p, .KILL) catch {};
+        if (pgid) |p| killProcessGroup(p, .KILL);
         child.kill(io);
     }
 

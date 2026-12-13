@@ -295,7 +295,7 @@ pub const Server = struct {
         // drain's end of stream. The drain owns and closes the handle itself
         // on every exit path, so nothing here closes it.
         stdio.child.stderr = null;
-        std.posix.kill(-stdio.pgid, .KILL) catch {};
+        net.killProcessGroup(stdio.pgid, .KILL);
         stdio.child.kill(io);
         if (stdio.stderr_thread) |thread| {
             thread.join();
@@ -867,7 +867,7 @@ pub const Server = struct {
         id: ?u64,
         method: []const u8,
         params_json: []const u8,
-    ) anyerror!?std.json.Value {
+    ) !?std.json.Value {
         var jb = chat.JsonBuf.init(scratch);
         try writeFrame(jb.writer(), id, method, params_json);
         const body = jb.items();
@@ -1746,7 +1746,7 @@ fn describeError(arena: std.mem.Allocator, value: std.json.Value) ![]const u8 {
         .number_string => |digits| {
             if (digits.len <= 20) return arena.print("{s} (code {s})", .{ chat.safeText(arena, message, max_mcp_description_bytes), digits });
         },
-        else => {},
+        else => return chat.safeText(arena, message, max_mcp_description_bytes),
     };
     return chat.safeText(arena, message, max_mcp_description_bytes);
 }

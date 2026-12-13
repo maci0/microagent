@@ -51,8 +51,8 @@ pub fn repeat(comptime count: usize, comptime value: []const u8) *const [count *
                 // the comptime backwards-branch limit a one-step loop does not.
                 @memcpy(buf[0..value.len], value);
                 var filled: usize = value.len;
-                while (filled * 2 <= buf.len) : (filled *= 2) @memcpy(buf[filled..][0..filled], buf[0..filled]);
-                if (filled < buf.len) @memcpy(buf[filled..], buf[0 .. buf.len - filled]);
+                while (filled * 2 <= buf.len) : (filled *= 2) @memmove(buf[filled..][0..filled], buf[0..filled]);
+                if (filled < buf.len) @memmove(buf[filled..], buf[0 .. buf.len - filled]);
             }
             break :blk buf;
         };

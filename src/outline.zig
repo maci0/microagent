@@ -721,14 +721,15 @@ inline fn matchJsTs(t: []const u8) bool {
 }
 
 inline fn matchCCpp(raw_line: []const u8, indent_end: usize, t: []const u8) bool {
-    switch (t[0]) {
-        's' => if (std.mem.startsWith(u8, t, "struct ")) return true,
-        'e' => if (std.mem.startsWith(u8, t, "enum ")) return true,
-        'c' => if (std.mem.startsWith(u8, t, "class ")) return true,
-        't' => if (std.mem.startsWith(u8, t, "typedef ")) return true,
-        '#' => return std.mem.startsWith(u8, t, "#define "),
-        else => {},
-    }
+    const matched_decl: ?bool = switch (t[0]) {
+        's' => if (std.mem.startsWith(u8, t, "struct ")) true else null,
+        'e' => if (std.mem.startsWith(u8, t, "enum ")) true else null,
+        'c' => if (std.mem.startsWith(u8, t, "class ")) true else null,
+        't' => if (std.mem.startsWith(u8, t, "typedef ")) true else null,
+        '#' => std.mem.startsWith(u8, t, "#define "),
+        else => null,
+    };
+    if (matched_decl) |m| return m;
 
     // Non-indented function definition containing '(' and ending with '{' or ')'.
     if (indent_end != 0 or raw_line.len == 0) return false;
