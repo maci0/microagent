@@ -1,7 +1,7 @@
 .\" Man page for microagent. `make check-man` checks that every flag
 .\" `microagent --help` and `microagent update --help` list appears here, and
 .\" the unit suite checks that every environment variable the binary reads does.
-.TH MICROAGENT 1 "2026-12-12" "microagent 0.53.0" "User Commands"
+.TH MICROAGENT 1 "2026-12-12" "microagent 0.54.0" "User Commands"
 .SH NAME
 microagent \- tiny OpenAI-compatible coding agent
 .SH SYNOPSIS
@@ -219,6 +219,21 @@ The sampling the provider draws from, 0 to 2. Left out, the field is absent
 and the provider samples at its own default, so two runs of one conversation
 are two answers; 0 is the one setting under which they are alike. Environment
 .BR MICROAGENT_TEMPERATURE .
+.TP
+.BI \-\-output\-schema " file"
+JSON Schema file (up to 256 KiB, root JSON object) sent to the provider as
+.B response_format
+with
+.B type: \(dqjson_schema\(dq
+and
+.B strict: true
+for structured output.
+.TP
+.BI \-\-output\-file " path"
+Write the final assistant answer atomically to
+.I path
+when the run finishes with an answer. Honours sandbox writable roots when
+sandboxing is enabled.
 .TP
 .BR \-o ", " \-\-output " format"
 .BR auto ,

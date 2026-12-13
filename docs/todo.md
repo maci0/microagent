@@ -24,6 +24,10 @@ record rejected proposals and their reasons under
   writer, an SSE parser for Claude's events, a send-time conversion from the stored
   OpenAI-format history, and a config key choosing the API. Vertex AI also needs a
   GCP OAuth token microagent cannot mint.
+- **Rename to `attogent` (CLI binary: `atto`).** Candidate rebrand for the project and
+  CLI (`attogent` / `atto`) to reflect the sub-megabyte (~0.5 MB RSS) footprint and avoid
+  collision with other "microagent" projects; evaluate alongside config/env/install-path
+  migration and backward-compatible aliases.
 
 ## Zero-footprint roadmap candidates
 
@@ -31,9 +35,6 @@ Because `.rodata.hot` (< 64 kB), `.rodata.cold`, `.hot`, and zero-work startup g
 untriggered code and strings off resident pages, each opt-in feature below adds 0 kB to
 default-run peak RSS when unconfigured (using `chat.coldBytes` and cold/early guards):
 
-- **Parallel read-only tool calls.** Run independent read-only calls (`read`, `search`,
-  `ast`, read-only `git`) concurrently in one turn over the existing `Io.Threaded` pool
-  and `LockedArena` inside `runTurnTools`, cutting multi-file exploration latency 3-5x.
 - **Session resume and fork (`--resume <id|last>`, `--fork <id>`).** Replay prior messages
   from the existing session log store into `msgs` when requested, without changing default
   one-shot startup.
@@ -47,9 +48,6 @@ default-run peak RSS when unconfigured (using `chat.coldBytes` and cold/early gu
   JSON-RPC framing from `src/mcp.zig` behind an opt-in `[lsp]` config to query
   `zls`, `pyright`, `rust-analyzer`, or `tsserver` for compiler/type errors right after
   edits, at 0 kB RSS when unconfigured.
-- **Structured output (`--output-schema <file>`) and `--output-file <path>`.** Pass
-  `response_format` JSON Schema and write the final answer cleanly to a file for CI and
-  benchmark pipelines.
 - **Multimodal image attachments (`--image <path>`).** Base64-encode local PNG, JPEG, or
   WebP files into OpenAI `image_url` content parts for UI and visual debugging, guarded
   on `images.len != 0` so text-only runs pay 0 kB.
@@ -58,3 +56,8 @@ default-run peak RSS when unconfigured (using `chat.coldBytes` and cold/early gu
   so runs can read web documentation without an external MCP server.
 - **Symbol outline and repo-map mode.** Extract compact file and symbol signatures via
   existing `ast-grep` / `rg` for lower exploration input-token spend.
+- **All-features-on benchmark, scale sweep (10 to 10B), and hotpath fixing.** Benchmark
+  with every opt-in feature enabled simultaneously (sandbox, skills, MCP, OTEL, hooks,
+  LSP, `--output-schema`, `--output-file`, parallel read-only tools, session log,
+  compaction) across 10x scale sweeps and optimize any hotpaths exposed with Callgrind
+  flamegraphs.

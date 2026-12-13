@@ -119,6 +119,12 @@ usage: microagent [options] "<prompt>"
                          two runs of one conversation are two answers;
                          0 is the one setting that repeats
                          (env MICROAGENT_TEMPERATURE)
+      --output-schema <file>
+                         JSON Schema file sent as response_format
+                         (json_schema, strict) for structured output
+      --output-file <path>
+                         write the final assistant answer atomically to
+                         this file (honours sandbox writable roots)
   -o, --output <format> auto, text, or json (default auto). Before the
                          subcommand. auto is text, because the pipe
                          contract is the model's text. json asks --version,
@@ -503,7 +509,7 @@ first run and every run after it send the same system prompt. A path named by `-
 `MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr: at the default path the run continues on the
 defaults, but a path named by flag or environment stops the run before the first request rather than
-silently falling back (`namedConfigError`, `src/main.zig:3673`). A
+silently falling back (`namedConfigError`, `src/main.zig:3754`). A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted

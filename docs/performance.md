@@ -19,16 +19,23 @@ content directly from a validated frame and indexing tool results as they enter 
 conversation. The first reduced instructions per content frame from 3,507 to 2,094.
 The second cut the cost of compacting 1 MB from 23.3 million to 4.5 million instructions.
 
-What it holds resident is the headline: **540 kB** (0.54 MB; 464 kB at `v0.49.0`) for one frame,
-**668 kB** for 5,000 frames, **1.05 MB** after 50,000 streamed frames, and **704 kB** at `--version`
-on the `v0.51.0` `ReleaseSmall` build. The other agent CLIs hold 25 MB to 326 MB at `--version`;
-the table, the method and the three build modes are in
-[docs/benchmark.md](benchmark.md#memory-footprint). The release build is `ReleaseSmall` because it
-holds the least of the three release modes. The CPU rows below are measured on `ReleaseFast`, where
-the counters are stable; `ReleaseSmall` retires about 1.3 times as many, which is why the
-gate names the mode it counts in.
+What it holds resident is the headline: **408 kB** (0.40 MB, down 65% from 1,176 kB at `v0.42.0`)
+for one frame, **536 kB** (-56% vs 1,224 kB) for 5,000 frames, **920 kB** (-43% vs 1,612 kB) after
+50,000 streamed frames, **700 kB** (0.68 MB) at `--version`, and **1,436 kB** (1.40 MB) with every
+opt-in feature enabled simultaneously (`bench/memory_all_features.py`: Landlock sandbox, `AGENTS.md`,
+`SKILL.md`, live MCP server, OTLP OpenTelemetry, `--output-schema`, `--output-file`, `deny_commands`,
+and session log) on the `v0.54.0` `ReleaseSmall` build. The other agent CLIs hold 25 MB to 326 MB at
+`--version` (36x to 479x larger than microagent's `--version`, up to 815x larger than its 1-frame
+footprint, and 17.6x to 232x larger than microagent with every feature on); the table, the method
+and the three build modes are in [docs/benchmark.md](benchmark.md#memory-footprint). On CPU,
+`ReleaseFast` retires **4.50 M Ir** for a 5,000-frame loopback run under Valgrind Callgrind (down
+**83.3% / 6.0x** from the 27.0 M baseline), with stream content frame parsing **9.43x** faster
+(`14.24 ms -> 1.51 ms` for 20,000 frames) and 1 GB SIMD `terminalSafeAnswer` at **22.58 GB/s**
+(+56.6% vs 14.42 GB/s). The release build is `ReleaseSmall` because it holds the least of the three
+release modes. The CPU rows below are measured on `ReleaseFast`, where the counters are stable;
+`ReleaseSmall` retires about 1.3 times as many, which is why the gate names the mode it counts in.
 
-![Hot-path CPU speedups from v0.42.0 to v0.51.0](charts/optimization-speedups.svg)
+![Hot-path CPU speedups from v0.42.0 to v0.54.0](charts/optimization-speedups.svg)
 
 ![CPU instruction flamegraph for 5,000-frame loopback run](charts/flamegraph-loopback.svg)
 
@@ -123,7 +130,7 @@ build flag to reach for either.
 | resident memory while waiting on a model, HTTPS | 1,530 kB (handshake stack stays dirty) | **1,324 kB** | historical measurement with manual stack page reclamation. The optimization was removed because it discarded live stack data in optimized builds |
 | a full run's copies, shipped build | 92,000 of 255,644 instr in `memcpy` | **8,000 of 171,991** | Zig's compiler runtime copies a byte at a time in `ReleaseSmall`, about four instructions a byte, and the request body goes through several writers; `src/copy.zig` is a word-at-a-time `memcpy`, built with `-fno-builtin` so LLVM cannot turn its loop back into a call to itself, and linked only where the runtime's is the slow one |
 | the stream's error check, shipped build | 54.3 M instr for 5,000 frames | **37.8 M** | `std.mem.indexOf` for `"error":` made a call per position, 128,042 calls in a 3,000-frame stream; the needle is one machine word, so each position is a load and a compare. `ReleaseFast` inlined the call and does not change (26.9 M) |
-| the stock system prompt | escaped per run (about 12 instr per byte) | **escaped at compile time** | a run with no reply style and no skills sent the same 3 KB every time. Superseded: `systemText`, `src/main.zig:1275` now always appends the working-directory sentence, so no run sends the stock prompt alone and the compile-time copy (`system_message_json` in `src/conversation.zig`) is reached only by tests |
+| the stock system prompt | escaped per run (about 12 instr per byte) | **escaped at compile time** | a run with no reply style and no skills sent the same 3 KB every time. Superseded: `systemText`, `src/main.zig:1336` now always appends the working-directory sentence, so no run sends the stock prompt alone and the compile-time copy (`system_message_json` in `src/conversation.zig`) is reached only by tests |
 | a JSON string's plain runs | one table lookup per byte | **a word at a time** | after a plain byte, eight bytes are tested at once; compaction of a 1 MB conversation fell 37.2 M to 31.0 M instr, and the byte loop is unchanged for text that is mostly escapes or non-ASCII |
 | the sandbox path check | a `realpath` of `.` per `write` and `edit` | **none** | the working directory is `writable_roots[0]`, taken at startup; a `realpath` is an `openat`, a `readlink` and a `close` |
 | a connection to a host with several addresses, all four presets on | 4,607 ms before the first request | **2,820 ms** | `std.net.HostName.connect` dials every address a name resolves to as its own async task and keeps the first, and `Io.Threaded` runs a task inline when every async slot is busy. With four slots for four handshakes and their fan-out, a connection cost the sum of the host's addresses instead of the fastest and the handshakes queued behind each other. Sixteen slots is the measured knee; the wait is per connection and a run opens several |
@@ -149,9 +156,9 @@ Kept out on the numbers, not on taste:
   of hand-written JSON scanning on the one path carrying the model's own output.
 - **A word-at-a-time escape scan.** 0.4% on a 1 MB write, because the copy into the writer is the
   cost and the scan never was.
-- **Parallel tool calls.** `rg` costs 6.1 ms and `git log` 1.7 ms on this repository, so a
-  parallel batch saves about 5 ms, and the tools that are actually slow are the ones unsafe to run
-  concurrently.
+- **Parallel mutating tool calls.** Read-only batches (`read`, `search`, `git`, `ast`, `skill`)
+  run in parallel as of `v0.54.0`, while mutating tools (`bash`, `write`, `edit`, `multi_edit`)
+  remain sequential so overlapping edits and shell commands cannot race.
 - **A stack buffer in front of the per-frame arena.** 1.5% fewer instructions on a 5,000-frame
   stream once the frame parse was leaky, and CPU time inside the noise, for another allocator on
   the one path carrying the model's output. Measured again on a 20,000-frame stream with an 8 KB

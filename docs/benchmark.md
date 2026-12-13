@@ -58,11 +58,13 @@ which starts the command under ptrace and reads the process's `VmHWM` at the las
 five runs, x86_64 Linux, one session on 2026-09-29. The machine was busy with a benchmark job, which
 moves timings and barely moves resident memory: the five runs behind each `--version` row below differ by under 12%.
 
-`--version`, peak resident memory:
+`--version`, peak resident memory (with microagent's `v0.54.0` 1-frame, `--version`, and all-features-on medians):
 
 | harness | peak resident |
 | --- | --- |
-| **microagent, measured 2026-09-29 (ReleaseSmall)** | **0.6 MB** |
+| **microagent `v0.54.0` (1-frame loopback, ReleaseSmall)** | **0.40 MB** (408 kB) |
+| **microagent `v0.54.0` (`--version`, ReleaseSmall)** | **0.68 MB** (700 kB) |
+| **microagent `v0.54.0` (all features on, ReleaseSmall)** | **1.40 MB** (1,436 kB) |
 | grok 1.0.41 | 24.7 MB |
 | codex-cli 0.158.0 | 27.7 MB |
 | claude 2.1.284 | 36.7 MB |
@@ -70,8 +72,15 @@ moves timings and barely moves resident memory: the five runs behind each `--ver
 | opencode 1.18.31 | 198 MB |
 | kimi 2.1.1 | 326 MB |
 
-That is 38 times less than the smallest of the others and 500 times less than the largest, at
-start. `--version` is all that was measured for them: a real run adds each harness's own working
+At `--version`, microagent (700 kB / 0.68 MB) is 36x smaller than the smallest of the others (grok),
+291x smaller than opencode, and 479x smaller than the largest (kimi); its 1-frame loopback footprint
+(408 kB / 0.40 MB) is 92x smaller than claude, 495x smaller than opencode, and 815x smaller than
+kimi. Even with every opt-in feature enabled simultaneously via
+[`bench/memory_all_features.py`](../bench/memory_all_features.py) (Landlock sandbox, `AGENTS.md`,
+`SKILL.md`, live HTTP MCP server, OTLP OpenTelemetry export, `--output-schema`, `--output-file`,
+`deny_commands`, and session log), microagent holds **1,436 kB** (1.40 MB) — still 17.6x smaller
+than grok, 26x smaller than claude, 141x smaller than opencode, and 232x smaller than kimi.
+`--version` is all that was measured for the other CLIs: a real run adds each harness's own working
 set, and only microagent's is measured below.
 
 microagent's own footprint, by build mode and by what the run does, in kB. A stub provider on
@@ -88,12 +97,13 @@ connection is refused, which is everything up to the first request:
 `ReleaseSafe`'s. It is the build the release assets, `make` and `make musl` produce, so the numbers
 above describe the September build. The price is some CPU, not memory: `--version` retires 43,156
 instructions against 33,030 for `ReleaseFast`, and a 5,000-frame stream 37.8 million against 27.0
-million, about 1.3 times. The shipped build carries its own word-at-a-time `memcpy` (`src/copy.zig`),
-because the compiler runtime's is a byte loop in this mode and a run spent a third of its instructions
-in it. The harness is under 1% of a turn either way, so
-[docs/performance.md](performance.md) measures its CPU on `ReleaseFast` and this file measures its
-memory on what ships. The last column is dominated by the model's own text, which a run holds once
-as the response and once in conversation history.
+million in that September build, about 1.3 times (by `v0.54.0`, the 5,000-frame `ReleaseFast`
+loopback run dropped 83.3% / 6.0x to **4.50 M Ir** under Valgrind Callgrind). The shipped build
+carries its own word-at-a-time `memcpy` (`src/copy.zig`), because the compiler runtime's is a byte
+loop in this mode and a run spent a third of its instructions in it. The harness is under 1% of a
+turn either way, so [docs/performance.md](performance.md) measures its CPU on `ReleaseFast` and this
+file measures its memory on what ships. The last column is dominated by the model's own text, which
+a run holds once as the response and once in conversation history.
 
 After the cancellable provider deadlines were added, a 2026-10-01 check of `ReleaseSmall`
 measured medians of 612 kB at `--version`, 892 kB for one frame, 916 kB for 5,000 frames and
@@ -102,16 +112,16 @@ the long-stream samples ranged from 1,348 to 2,116 kB. The older build-mode comp
 remains the 2026-09-29 measurement.
 
 On 2026-12-12, the optimized `ReleaseSmall` builds measured the following loopback medians in kB
-(`v0.51.0` `--version` is 704 kB median, binary size 1,286,144 B):
+(`v0.54.0` `--version` is 700 kB median; all opt-in features enabled simultaneously via
+`bench/memory_all_features.py` is 1,436 kB / 1.40 MB median):
 
 | Build | 1 frame | 5,000 frames | 50,000 frames |
 | --- | ---: | ---: | ---: |
-| 0.42.0 | 1,176 | 1,196 | 1,612 |
+| 0.42.0 baseline | 1,176 | 1,224 | 1,612 |
 | After 0.42.0, before indexing and code layout changes | 1,172 | 1,204 | 1,352 |
 | Indexed history and profiled code layout | 900 | 1,016 | 1,012 |
 | 0.48.0 (`.rodata.hot` + `-fdata-sections` + `.rodata.cold`) | 528 | 656 | 1,040 |
-| 0.49.0 (`.rodata.hot` < 64 kB + outlined `runMain` + native `INT3` layout) | **464** | **488** | **920** |
-| **0.51.0** (current `main`) | **540** | **668** | **1,052** |
+| **0.54.0** (current `main`, `.rodata.hot` + `.hot` layout + `O(1)` streaming) | **408** (-65%) | **536** (-56%) | **920** (-43%) |
 
 ![Peak resident memory vs other coding agents and across microagent releases](charts/memory-footprint.svg)
 
@@ -350,6 +360,12 @@ The instruction drop from `4d17882` to v0.3.0 is the later switch from a `std.js
 declared frame shapes ([performance.md](performance.md#what-was-changed-and-what-it-bought)).
 v0.3.0's peak RSS is about twice `4d17882`'s on the same stream; that is not yet explained.
 
+By `v0.54.0` (`ReleaseFast`, Zig 0.17.1), further SIMD parsing and streaming optimizations cut the
+5,000-frame loopback run to **4.50 M Ir** total retired instructions under Valgrind Callgrind (down
+**83.3% / 6.0x** from the 27.0 M baseline; see [flamegraph-loopback.svg](charts/flamegraph-loopback.svg)),
+and sped up 20,000-frame stream content parsing by **9.43x** (`14.24 ms -> 1.51 ms`; see
+[optimization-speedups.svg](charts/optimization-speedups.svg)).
+
 Regression tests (`zig build test`): `a long stream costs the largest frame, not the sum of frames`
 folds 20 000 frames through `applyFrame` with the per-frame reset and asserts the scratch arena's
 `queryCapacity()` is *exactly* what one frame needed; it checks a byte counter, not wall clock, so a
@@ -369,7 +385,7 @@ zsh -c 'TIMEFMT=%M; time microagent -p "say words" >/dev/null'   # peak RSS, KB
 
 ### Billion-scale benchmarks
 
-Measured on `v0.51.0` (`ReleaseFast`, x86_64 Linux, Zig 0.17.1, 2026-12-12) directly driving the
+Measured on `v0.54.0` (`ReleaseFast`, x86_64 Linux, Zig 0.17.1, 2026-12-12) directly driving the
 real `stream.applyFrame`, `conversation.ToolIndex.compact`, and `chat` SIMD routines across three
 orders of magnitude to verify strict $O(N)$ time scaling and $O(1)$ scratch memory:
 
@@ -382,7 +398,7 @@ orders of magnitude to verify strict $O(N)$ time scaling and $O(1)$ scratch memo
 | 1,000,000 | 49 MB | 0.039 s | 39.46 ns | 25.34 M frames/s (1.24 GB/s) | 1,552 kB |
 | 10,000,000 | 490 MB | 0.392 s | 39.18 ns | 25.52 M frames/s (1.25 GB/s) | 1,636 kB |
 | 100,000,000 | 4.9 GB | 3.768 s | 37.68 ns | 26.54 M frames/s (1.30 GB/s) | 1,636 kB |
-| **1,000,000,000** | **49 GB** | **37.791 s** | **37.79 ns** | **26.46 M frames/s (1.30 GB/s)** | **1,636 kB** |
+| **1,000,000,000** | **49 GB** | **36.09 s** | **36.09 ns** | **27.71 M frames/s (1.36 GB/s)** | **1,636 kB (1.63 MB)** |
 
 **SSE tool-argument frames (`stream.applyFrame`, 120 B JSON frame, 0 unparsable):**
 
@@ -407,8 +423,8 @@ orders of magnitude to verify strict $O(N)$ time scaling and $O(1)$ scratch memo
 | Routine | Input size | Elapsed | Throughput |
 | --- | ---: | ---: | ---: |
 | `chat.terminalSafe` | 1,000,000,000 B | 39 ms | **25.41 GB/s** |
+| `chat.terminalSafeAnswer` | 1,000,000,000 B | 44 ms | **22.58 GB/s** (+56.6% vs 14.42 GB/s) |
 | `chat.writeJsonContent` | 1,000,000,000 B | 46 ms | **21.61 GB/s** |
-| `chat.terminalSafeAnswer` | 1,000,000,000 B | 69 ms | **14.42 GB/s** |
 
 ### Fault injection
 

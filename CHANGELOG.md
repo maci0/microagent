@@ -14,6 +14,49 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.54.0] - 2026-12-12
+
+### Added
+
+- **Parallel read-only tool calls** (`src/main.zig`): contiguous batches of 2–16 read-only
+  calls (`read`, `search`, `git`, `skill`, and non-rewrite `ast`) execute concurrently
+  over `std.Io.Group` + `chat.LockedArena` inside `runTurnTools`, while recording tool
+  outputs, usage, telemetry, and ACP events in deterministic original call order.
+- **Structured output and atomic answer capture** (`src/main.zig`, `docs/microagent.1`,
+  `docs/usage.md`):
+  - `--output-schema <file>` validates a JSON Schema object (up to 256 KiB) and emits
+    `response_format` (`json_schema`, `strict: true`) in the request prefix.
+  - `--output-file <path>` extracts the final assistant answer and writes it atomically
+    via `net.writeFileAtomic`, honouring sandbox `writable_roots` when enabled.
+- **Per-tool microbenchmark & 10 → 10B scale sweep suite** (`bench/tools.zig`,
+  `bench/flamegraph.py`, `build.zig`): `zig build bench-tools -Doptimize=ReleaseFast`
+  benchmarks all 9 built-in tools, `zig build bench-tools-sweep -Doptimize=ReleaseFast`
+  sweeps all 9 tools from 10 to 10,000,000,000 bytes in 10x steps, and
+  `bench/flamegraph.py` converts Valgrind Callgrind traces into SVG flamegraphs.
+
+### Changed
+
+- **Flamegraph-driven tool hotpath optimizations** (`src/tool.zig`, `bench/tools.zig`):
+  - `bash` command-safety scanners (`credentialInCommand`, `credentialWordIn`,
+    `deniedInCommand`): 32-byte SIMD pre-scans, 256-byte separator LUTs, 128-bit ASCII
+    first-char mask, and single-pass tokenization cut 10B sweep time **14.0x–17.0x**
+    (`49.7 s @ 1B → 3.55 s @ 1B` / `29.18 s @ 10B`, `0.02 → 0.34 GB/s`).
+  - `edit` & `multi_edit` (`applyEditImpl`): 32-byte SIMD first+last-byte substring
+    search (`indexOfPosSimd`) speeds up `edit` **7.25x** (`10.43 s → 1.44 s` at 10B,
+    `6.95 GB/s`) and `multi_edit` **8.94x** (`40.18 s → 4.50 s` at 10B, `2.22 GB/s`).
+  - `todo` (`tryFastToolTodo`): zero-DOM streaming JSON parser/formatter speeds up
+    10B sweep **5.97x** (`129.7 s → 21.72 s`, `1.38 us` median for 2 items).
+  - `git` & `search`: single-pass `countNewlinesSimd` cut and pre-sized blame redaction.
+- **README charts & documentation sync** (`docs/charts/*.svg`, `README.md`,
+  `docs/performance.md`, `docs/benchmark.md`, `bench/memory_all_features.py`): switched
+  `memory-footprint.svg` to a true linear scale with sub-MB and all-features-on (`1,436 kB`
+  / `1.40 MB`) bars and callouts, updated `v0.54.0` `ReleaseSmall` peak RSS to **408 kB**
+  (`0.40 MB`, `-65%` vs `v0.42.0`) for 1 frame, **700 kB** (`0.68 MB`) for `--version`, and
+  **1,436 kB** (`1.40 MB`) with every opt-in feature enabled simultaneously, fixed unlabeled
+  log bars in `billion-scale.svg`, recovered the 38.05% HTTP reader thread in
+  `flamegraph-loopback.svg` for 100% Ir coverage, and synced all README/doc claims to
+  `v0.54.0`.
+
 ## [0.53.0] - 2026-12-12
 
 ### Changed
@@ -4556,7 +4599,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.53.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.54.0...HEAD
+[0.54.0]: https://github.com/maci0/microagent/compare/v0.53.0...v0.54.0
 [0.53.0]: https://github.com/maci0/microagent/compare/v0.52.0...v0.53.0
 [0.52.0]: https://github.com/maci0/microagent/compare/v0.51.0...v0.52.0
 [0.51.0]: https://github.com/maci0/microagent/compare/v0.50.0...v0.51.0

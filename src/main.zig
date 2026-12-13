@@ -279,6 +279,9 @@ const Jitter = struct {
 const Options = struct {
     prompt: []const u8 = "",
     prompt_file: ?[]const u8 = null,
+    output_schema: ?[]const u8 = null,
+    output_schema_json: ?[]const u8 = null,
+    output_file: ?[]const u8 = null,
     repl: bool = false,
     model: []const u8 = default_model,
     /// Every model an ACP session may switch to, `model` among them; empty
@@ -682,6 +685,14 @@ fn runMain(init: std.process.Init) !u8 {
         if (!std.unicode.utf8ValidateSlice(opts.prompt)) return usageError(io, "prompt file must contain UTF-8 text", .{});
         if (net.trimEnvValue(opts.prompt).len == 0) return usageError(io, "{s}", .{empty_prompt_message});
     }
+    if (opts.output_schema) |path| {
+        opts.output_schema_json = loadOutputSchema(io, arena, path) catch |err| switch (err) {
+            error.StreamTooLong => return usageError(io, "output schema file exceeds {d} bytes", .{max_output_schema_bytes}),
+            error.InvalidJson => return usageError(io, "output schema file '{s}' must contain a valid JSON object", .{clip(path)}),
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return usageError(io, "could not read output schema file '{s}' ({s})", .{ clip(path), @errorName(err) }),
+        };
+    }
     const loaded = loadConfig(io, init, arena, opts.config);
     const key = try applyLoadedConfig(io, init, arena, &opts, loaded, env_model != null, env_base_url, &err_buf, true);
 
@@ -817,6 +828,13 @@ fn runMain(init: std.process.Init) !u8 {
             if (clispec.jsonMode()) clispec.writeError(io, "incomplete", "the run stopped without an answer; stdout is a prefix", "");
             return exit_incomplete;
         }
+        if (opts.output_file) |path| {
+            writeOutputFile(io, arena, path, msgs.items, opts.sandbox.enabled, opts.writable_roots) catch |err| {
+                net.note(io, arena, "microagent: could not write output file '{s}': {s}\n", .{ clip(path), @errorName(err) });
+                if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not write output file", "");
+                return 1;
+            };
+        }
         if (!opts.repl) return 0;
         opts.prompt = "";
     }
@@ -929,6 +947,49 @@ fn readPromptFile(io: Io, arena: std.mem.Allocator, path: []const u8) ![]const u
     var buffer: [64 * 1024]u8 = undefined;
     var input = Io.File.stdin().readerStreaming(io, &buffer);
     return chat_mod.stripBom(try input.interface.allocRemaining(arena, .limited(max_prompt_bytes + 1)));
+}
+
+const max_output_schema_bytes: usize = 256 * 1024;
+
+noinline fn loadOutputSchema(io: Io, arena: std.mem.Allocator, path: []const u8) ![]const u8 {
+    @branchHint(.cold);
+    const raw = chat_mod.stripBom(try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_output_schema_bytes + 1)));
+    if (raw.len > max_output_schema_bytes) return error.StreamTooLong;
+    if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidJson;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, trimmed, .{}) catch return error.InvalidJson;
+    if (parsed.value != .object) return error.InvalidJson;
+    return trimmed;
+}
+
+fn extractFinalAnswer(arena: std.mem.Allocator, msgs: []const u8) ![]const u8 {
+    const marker = ",{\"role\":\"assistant\",\"content\":";
+    const idx = std.mem.lastIndexOf(u8, msgs, marker) orelse return "";
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, msgs[idx + 1 ..], .{});
+    const obj = switch (parsed.value) {
+        .object => |o| o,
+        else => return "",
+    };
+    const content = obj.get("content") orelse return "";
+    return switch (content) {
+        .string => |s| s,
+        else => "",
+    };
+}
+
+noinline fn writeOutputFile(
+    io: Io,
+    arena: std.mem.Allocator,
+    path: []const u8,
+    msgs: []const u8,
+    sandbox_enabled: bool,
+    writable_roots: []const []const u8,
+) !void {
+    @branchHint(.cold);
+    if (sandbox_enabled and !sandbox_mod.isPathWritable(io, arena, path, writable_roots))
+        return error.AccessDenied;
+    const answer = try extractFinalAnswer(arena, msgs);
+    try net.writeFileAtomic(io, std.Io.Dir.cwd(), path, answer);
 }
 
 /// The one screen of REPL controls a user is given before the first prompt, and
@@ -1448,6 +1509,12 @@ const help_text = coldBytes(
     \\                         two runs of one conversation are two answers;
     \\                         0 is the one setting that repeats
     \\                         (env MICROAGENT_TEMPERATURE)
+    \\      --output-schema <file>
+    \\                         JSON Schema file sent as response_format
+    \\                         (json_schema, strict) for structured output
+    \\      --output-file <path>
+    \\                         write the final assistant answer atomically to
+    \\                         this file (honours sandbox writable roots)
     \\  -o, --output <format> auto, text, or json (default auto). Before the
     \\                         subcommand. auto is text, because the pipe
     \\                         contract is the model's text. json asks --version,
@@ -2207,7 +2274,7 @@ fn envProblemMessage(buf: []u8, problem: EnvProblem) []const u8 {
         // values the provider refuses, and the base url is checked where the
         // run uses it rather than where it is read. The name is the one line
         // that is true of any of them.
-        .prompt, .prompt_file, .model, .base_url, .api_key, .ca_bundle, .config => {},
+        .prompt, .prompt_file, .output_schema, .output_file, .model, .base_url, .api_key, .ca_bundle, .config => {},
     }
     return problem.name;
 }
@@ -2305,6 +2372,8 @@ fn clip(s: []const u8) []const u8 {
 const ValuedOption = enum {
     prompt,
     prompt_file,
+    output_schema,
+    output_file,
     model,
     base_url,
     api_key,
@@ -2337,6 +2406,8 @@ const ValuedFlag = struct {
 const valued_flags = [_]ValuedFlag{
     .{ .short = "-p", .long = "--print", .noun = "a prompt", .option = .prompt },
     .{ .short = null, .long = "--prompt-file", .noun = "a path or - for stdin", .option = .prompt_file },
+    .{ .short = null, .long = "--output-schema", .noun = "a file", .option = .output_schema },
+    .{ .short = null, .long = "--output-file", .noun = "a path", .option = .output_file },
     .{ .short = "-m", .long = "--model", .noun = "a model id", .option = .model },
     .{ .short = "-b", .long = "--base-url", .noun = "a url", .option = .base_url },
     .{ .short = "-k", .long = "--api-key", .noun = "a key", .option = .api_key },
@@ -2384,6 +2455,14 @@ fn setValued(
         .prompt_file => {
             if (opts.prompt.len != 0 or opts.prompt_file != null) return duplicate_prompt_file;
             opts.prompt_file = value;
+        },
+        .output_schema => {
+            if (trimmed.len == 0) return "--output-schema needs a file";
+            opts.output_schema = trimmed;
+        },
+        .output_file => {
+            if (trimmed.len == 0) return "--output-file needs a path";
+            opts.output_file = trimmed;
         },
         .model => opts.model = trimmed,
         .base_url => opts.base_url = trimmed,
@@ -2556,6 +2635,8 @@ const known_words = [_][]const u8{
     "--repl",
     "--print",
     "--prompt-file",
+    "--output-schema",
+    "--output-file",
     "--model",
     "--base-url",
     "--api-key",
@@ -5264,6 +5345,11 @@ fn writeBodyPrefixWithTtl(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Opt
             try w.writeAll(positional);
         }
     }
+    if (opts.output_schema_json) |schema_json| {
+        try w.writeAll(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"response\",\"strict\":true,\"schema\":");
+        try w.writeAll(schema_json);
+        try w.writeAll("}}");
+    }
     // OpenAI prompt cache routing key and 24h retention for models that honor them.
     // `sendsOpenAiCache`/`sendsOpenAiRetention` both walk `opts.model` by
     // segment; the outer test already establishes the cache half, so the
@@ -6847,7 +6933,52 @@ noinline fn runTurnTools(
     // clean run on paper. Named once per turn, like the capped-result note
     // below, rather than once per call in a turn a memory failure emptied.
     var record_dropped_said = false;
-    for (result.calls.items) |call| {
+    const calls = result.calls.items;
+    var i: usize = 0;
+    while (i < calls.len) {
+        // Count a contiguous run of read-only calls (up to 16 per batch) that
+        // can safely execute concurrently over the Io.Threaded worker pool.
+        const cancelled_now = if (acp_sink) |sink| sink.isCancelled() else false;
+        if (!budget.expired(io) and !cancelled_now and i + 1 < calls.len) {
+            var batch: usize = 0;
+            while (i + batch < calls.len and batch < 16) : (batch += 1) {
+                const c = calls[i + batch];
+                const c_edit = isEdit(c.name, c.args.items);
+                if (!isParallelReadOnly(c.name, c_edit)) break;
+            }
+            if (batch >= 2) {
+                try runParallelReadOnlyBatch(
+                    io,
+                    arena,
+                    gpa,
+                    msgs,
+                    tools,
+                    result,
+                    calls[i .. i + batch],
+                    budget,
+                    tool_env,
+                    skills,
+                    mcp,
+                    disabled,
+                    deny_commands,
+                    writable_roots,
+                    acp_sink,
+                    pinned,
+                    telemetry,
+                    known_edits,
+                    known_edit_count,
+                    &carried,
+                    &capped,
+                    &capped_said,
+                    &record_dropped_said,
+                );
+                i += batch;
+                continue;
+            }
+        }
+
+        const call = calls[i];
+        i += 1;
         // The loop detector reads this slice by call index for its `ast`
         // branch only, and `Progress.edited` below reads it only until the
         // latch sets. Judge where either reader needs it: an `ast` call
@@ -6934,6 +7065,134 @@ noinline fn runTurnTools(
         if (capped and !capped_said) {
             capped_said = true;
             net.note(io, arena, "microagent: this turn's tool results reached the {d} byte ceiling ({d} carried so far); results that do not fit the remaining room are markers, the calls themselves still ran, and the model is told which\n", .{ max_turn_tool_output, carried });
+        }
+        try tools.append(gpa, msgs, call.id, if (fits) kept else turn_output_capped_marker, if (fits) suffix else "");
+    }
+}
+
+fn isParallelReadOnly(name: []const u8, edit: bool) bool {
+    if (edit) return false;
+    return std.mem.eql(u8, name, "read") or
+        std.mem.eql(u8, name, "search") or
+        std.mem.eql(u8, name, "git") or
+        std.mem.eql(u8, name, "ast") or
+        std.mem.eql(u8, name, skill_mod.tool_name);
+}
+
+const ParallelSlot = struct {
+    answer: []const u8 = "",
+    err_name: ?[]const u8 = null,
+    elapsed_ms: u64 = 0,
+    span_started: i96 = 0,
+};
+
+noinline fn runParallelReadOnlyBatch(
+    io: Io,
+    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    msgs: *std.ArrayList(u8),
+    tools: *conversation_mod.ToolIndex,
+    result: *chat_mod.ChatResult,
+    batch: []const chat_mod.ToolCall,
+    budget: Budget,
+    tool_env: *const std.process.Environ.Map,
+    skills: skill_mod.Skills,
+    mcp: *mcp_mod.Servers,
+    disabled: std.EnumSet(chat_mod.Tool),
+    deny_commands: []const []const u8,
+    writable_roots: []const []const u8,
+    acp_sink: ?*acp_mod.Sink,
+    pinned: bool,
+    telemetry: ?*otel_mod.Telemetry,
+    known_edits: []bool,
+    known_edit_count: *usize,
+    carried: *usize,
+    capped: *bool,
+    capped_said: *bool,
+    record_dropped_said: *bool,
+) !void {
+    @branchHint(.cold);
+    for (batch) |call| {
+        const call_index = known_edit_count.*;
+        if (call_index < known_edits.len) {
+            known_edits[call_index] = false;
+            known_edit_count.* += 1;
+        }
+        if (acp_sink) |sink| {
+            sink.emitTool(call.id, call.name, call.args.items, .pending, "");
+            sink.emitTool(call.id, call.name, call.args.items, .in_progress, "");
+        }
+    }
+
+    var locked: chat_mod.LockedArena = .{ .io = io, .inner = arena };
+    const sync_arena = locked.allocator();
+    var slots: [16]ParallelSlot = @splat(.{});
+    const ceiling_ms = budget.toolCeilingMs(io);
+
+    const Worker = struct {
+        fn runOne(
+            io_: Io,
+            arena_: std.mem.Allocator,
+            skills_: skill_mod.Skills,
+            mcp_: *mcp_mod.Servers,
+            disabled_: std.EnumSet(chat_mod.Tool),
+            call_: chat_mod.ToolCall,
+            ceiling_ms_: ?u64,
+            tool_env_: *const std.process.Environ.Map,
+            deny_commands_: []const []const u8,
+            writable_roots_: []const []const u8,
+            pinned_: bool,
+            has_telemetry_: bool,
+            slot_: *ParallelSlot,
+        ) void {
+            const started_ns = Io.Timestamp.now(io_, tool_clock).nanoseconds;
+            slot_.span_started = if (has_telemetry_) otel_mod.Telemetry.now(io_) else 0;
+            const ans = dispatchCall(io_, arena_, skills_, mcp_, disabled_, call_, ceiling_ms_, tool_env_, deny_commands_, writable_roots_) catch |err| {
+                slot_.err_name = @errorName(err);
+                slot_.answer = arena_.print("error: {s}: {s}", .{ chat_mod.safeText(arena_, call_.name, 40), @errorName(err) }) catch "error: tool failed";
+                slot_.elapsed_ms = if (pinned_) 0 else session_mod.elapsedMs(io_, tool_clock, started_ns);
+                return;
+            };
+            slot_.answer = ans;
+            slot_.elapsed_ms = if (pinned_) 0 else session_mod.elapsedMs(io_, tool_clock, started_ns);
+        }
+    };
+
+    var group: Io.Group = .init;
+    defer group.cancel(io);
+    for (batch, 0..) |call, k| {
+        try group.concurrent(io, Worker.runOne, .{
+            io,
+            sync_arena,
+            skills,
+            mcp,
+            disabled,
+            call,
+            ceiling_ms,
+            tool_env,
+            deny_commands,
+            writable_roots,
+            pinned,
+            telemetry != null,
+            &slots[k],
+        });
+    }
+    try group.await(io);
+
+    for (batch, 0..) |call, k| {
+        const slot = slots[k];
+        const outcome: ToolOutcome = if (slot.err_name != null or chat_mod.resultFailed(slot.answer)) .failed else .ok;
+        result.tool_records.append(arena, .{ .name = call.name, .outcome = outcome, .elapsed_ms = slot.elapsed_ms }) catch |err| noteRecordDropped(io, arena, err, record_dropped_said);
+        noteToolOutcome(io, arena, call.name, outcome, slot.elapsed_ms);
+        if (telemetry) |t| t.toolCall(slot.span_started, call.name, slot.err_name orelse (if (outcome == .failed) "tool_error" else null));
+        if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (outcome == .failed) .failed else .completed, slot.answer);
+
+        const kept = chat_mod.clamp(slot.answer, chat_mod.max_tool_output);
+        const suffix = if (kept.len == slot.answer.len) "" else try chat_mod.truncationNote(arena, "", chat_mod.max_tool_output, slot.answer.len);
+        const fits = carryToolResult(kept.len + suffix.len, carried, capped);
+        if (capped.* and !capped_said.*) {
+            capped_said.* = true;
+            net.note(io, arena, "microagent: this turn's tool results reached the {d} byte ceiling ({d} carried so far); results that do not fit the remaining room are markers, the calls themselves still ran, and the model is told which\n", .{ max_turn_tool_output, carried.* });
         }
         try tools.append(gpa, msgs, call.id, if (fits) kept else turn_output_capped_marker, if (fits) suffix else "");
     }
@@ -13930,6 +14189,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     var err_buf: [512]u8 = undefined;
     if (parseArgs(&err_buf, args, &opts)) |msg| return usageError(io, "{s}", .{msg});
     if (opts.prompt.len != 0 or opts.prompt_file != null or opts.repl) return usageError(io, "acp takes no prompt; it reads one from its client", .{});
+    if (opts.output_schema != null or opts.output_file != null) return usageError(io, "acp does not accept --output-schema or --output-file", .{});
     if (env_problem) |problem| reportEnvProblem(io, arena, problem, opts.from_flag, &err_buf);
     // The long-lived mode: a client that kills this process with SIGINT or
     // SIGTERM must take every tool subprocess and MCP server group with it.
@@ -15074,4 +15334,137 @@ test "mandatory reasoning keeps cache markers and temperature" {
     var high = opts;
     high.reasoning_effort = "high";
     try std.testing.expect(std.meta.eql(high, refused.apply(high)));
+}
+
+test "parallel read-only tool calls preserve deterministic order" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "alpha-line\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "b.txt", .data = "beta-line\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "c.txt", .data = "gamma-line\n" });
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(gpa);
+    var tools_idx: conversation_mod.ToolIndex = .{};
+    defer tools_idx.deinit(gpa);
+    var result: chat_mod.ChatResult = .{};
+    defer result.deinit(arena);
+
+    const names = [_][]const u8{ "a.txt", "b.txt", "c.txt" };
+    const ids = [_][]const u8{ "call_a", "call_b", "call_c" };
+    for (names, ids) |fname, cid| {
+        const full = try std.fs.path.join(arena, &.{ dir_path, fname });
+        var args: std.ArrayList(u8) = .empty;
+        try args.appendSlice(arena, "{\"path\":\"");
+        try args.appendSlice(arena, full);
+        try args.appendSlice(arena, "\"}");
+        try result.calls.append(arena, .{
+            .id = try arena.dupe(u8, cid),
+            .name = try arena.dupe(u8, "read"),
+            .args = args,
+        });
+    }
+
+    var empty_env = std.process.Environ.Map.init(arena);
+    var progress: Progress = .{};
+    var mcp: mcp_mod.Servers = .{};
+    var known_edits: [3]bool = .{ false, false, false };
+    var known_count: usize = 0;
+
+    try runTurnTools(
+        io,
+        arena,
+        gpa,
+        &msgs,
+        &tools_idx,
+        &result,
+        .{},
+        &empty_env,
+        &progress,
+        .{},
+        &mcp,
+        .empty,
+        &.{},
+        &.{},
+        null,
+        true,
+        null,
+        &known_edits,
+        &known_count,
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), known_count);
+    try std.testing.expectEqual(@as(usize, 3), result.tool_records.items.len);
+    for (result.tool_records.items) |rec| {
+        try std.testing.expectEqualStrings("read", rec.name);
+        try std.testing.expectEqual(ToolOutcome.ok, rec.outcome);
+    }
+    const pos_a = std.mem.indexOf(u8, msgs.items, "alpha-line") orelse return error.TestExpectedEqual;
+    const pos_b = std.mem.indexOf(u8, msgs.items, "beta-line") orelse return error.TestExpectedEqual;
+    const pos_c = std.mem.indexOf(u8, msgs.items, "gamma-line") orelse return error.TestExpectedEqual;
+    try std.testing.expect(pos_a < pos_b and pos_b < pos_c);
+}
+
+test "output-schema loads valid JSON object and emits response_format" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "ok.json", .data = "\xef\xbb\xbf  {\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}  \n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "arr.json", .data = "[1,2,3]" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "bad.json", .data = "{not json" });
+
+    const ok_path = try std.fs.path.join(arena, &.{ dir_path, "ok.json" });
+    const arr_path = try std.fs.path.join(arena, &.{ dir_path, "arr.json" });
+    const bad_path = try std.fs.path.join(arena, &.{ dir_path, "bad.json" });
+
+    const schema_json = try loadOutputSchema(io, arena, ok_path);
+    try std.testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}", schema_json);
+    try std.testing.expectError(error.InvalidJson, loadOutputSchema(io, arena, arr_path));
+    try std.testing.expectError(error.InvalidJson, loadOutputSchema(io, arena, bad_path));
+
+    var opts: Options = .{ .model = "m", .output_schema_json = schema_json };
+    const with_schema = try bodyPrefix(arena, opts);
+    try std.testing.expect(std.mem.indexOf(u8, with_schema, "\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":\"response\",\"strict\":true,\"schema\":{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}}}") != null);
+
+    opts.output_schema_json = null;
+    const without_schema = try bodyPrefix(arena, opts);
+    try std.testing.expect(std.mem.indexOf(u8, without_schema, "\"response_format\"") == null);
+}
+
+test "output-file extracts final assistant answer and honours sandbox" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const out_path = try std.fs.path.join(arena, &.{ dir_path, "answer.json" });
+
+    const msgs =
+        \\{"role":"system","content":"s"},{"role":"user","content":"u"},{"role":"assistant","content":"first"},{"role":"user","content":"u2"},{"role":"assistant","content":"{\"ok\":true}\n"}
+    ;
+    try writeOutputFile(io, arena, out_path, msgs, false, &.{});
+    const written = try tmp.dir.readFileAlloc(io, "answer.json", arena, .limited(4096));
+    try std.testing.expectEqualStrings("{\"ok\":true}\n", written);
+
+    // Sandbox enabled refuses writes outside writable_roots, and allows writes inside them.
+    try std.testing.expectError(error.AccessDenied, writeOutputFile(io, arena, out_path, msgs, true, &.{"/nonexistent-sandbox-root"}));
+    try writeOutputFile(io, arena, out_path, msgs, true, &.{dir_path});
 }

@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  A coding agent in one static binary — <strong>~0.5 MB peak RSS</strong>, zero libc, built for unattended review loops and billion-scale throughput.
+  A coding agent in one static binary — <strong>~0.4 MB peak RSS</strong> (<strong>1.4 MB</strong> with every feature on), zero libc, built for unattended review loops and billion-scale throughput.
 </p>
 
 ---
@@ -22,14 +22,19 @@ Agent CLIs are built for a person at a terminal: a TUI, a node or python runtime
 plugins, session state. None of that helps when a script calls the agent in a loop or drops it into
 a container that has nothing installed. microagent is the other shape:
 
-- **~0.5 MB peak memory.** On x86_64 Linux (`ReleaseSmall`), peak resident memory is **468 kB**
-  (0.47 MB) for a single streamed frame, **536 kB** for 5,000 frames, **920 kB** for 50,000
-  streamed frames, and **704 kB** for `--version` in a
-  [loopback benchmark](docs/benchmark.md#memory-footprint) — 35x to 460x smaller than other agent CLIs.
+- **~0.4 MB peak memory (1.4 MB with every feature on).** On x86_64 Linux (`ReleaseSmall`), peak
+  resident memory is **408 kB** (0.40 MB) for a single streamed frame, **536 kB** for 5,000 frames,
+  **920 kB** for 50,000 streamed frames, **700 kB** (0.68 MB) for `--version`, and **1,436 kB**
+  (1.40 MB) with every opt-in feature enabled simultaneously (Landlock sandbox, `AGENTS.md`,
+  `SKILL.md`, live MCP server, OTLP OpenTelemetry, `--output-schema`, `--output-file`,
+  `deny_commands`, and session log via `bench/memory_all_features.py`) in a
+  [loopback benchmark](docs/benchmark.md#memory-footprint) — 36x to 479x smaller at `--version`,
+  up to 815x smaller for a 1-frame run, and still 17.6x to 232x smaller with every feature on than
+  other agent CLIs at `--version`.
 - **Billion-scale linear throughput.** Parses **1,000,000,000 SSE frames** (49 GB of JSON) in
-  **36.1 s** (27.7 M frames/s, 1.36 GB/s) at a flat **1.63 MB** peak RSS, compacts a **1.06 GB**
+  **36.09 s** (27.71 M frames/s, 1.36 GB/s) at a flat **1.63 MB** peak RSS, compacts a **1.06 GB**
   (128,000-message) conversation in **16.5 ms** (64.2 GB/s), and runs SIMD JSON/terminal escaping
-  at **22.2–25.4 GB/s** ([billion-scale benchmarks](docs/benchmark.md#billion-scale-benchmarks)).
+  at **21.6–25.4 GB/s** ([billion-scale benchmarks](docs/benchmark.md#billion-scale-benchmarks)).
 - **Nothing to install.** One Zig binary of about 1.2 MB with no runtime. On Linux it links no C
   library at all, so the one static file runs in any Linux container of its architecture.
 - **Starts in microseconds.** The harness is under 1% of a turn; the model and the tools are the
@@ -49,7 +54,7 @@ a container that has nothing installed. microagent is the other shape:
 
 ![Peak resident memory vs other coding agents and across microagent releases](docs/charts/memory-footprint.svg)
 
-![Hot-path CPU speedups from v0.42.0 to v0.51.0](docs/charts/optimization-speedups.svg)
+![Hot-path CPU speedups from v0.42.0 to v0.54.0](docs/charts/optimization-speedups.svg)
 
 ![Billion-scale SSE streaming, conversation compaction, and SIMD throughput](docs/charts/billion-scale.svg)
 
@@ -62,7 +67,7 @@ a container that has nothing installed. microagent is the other shape:
 | Conversation compaction (`ToolIndex.compact`) | 1.06 GB (128,000 msgs) | 16.45 ms | 64.19 GB/s | 1.04 GB (input) |
 | SIMD terminal sanitization (`chat.terminalSafe`) | 1,000,000,000 bytes (1 GB) | 39 ms | 25.41 GB/s | O(1) |
 | SIMD answer sanitization (`chat.terminalSafeAnswer`) | 1,000,000,000 bytes (1 GB) | 44 ms | 22.58 GB/s | O(1) |
-| SIMD JSON escaping (`chat.writeJsonContent`) | 1,000,000,000 bytes (1 GB) | 45 ms | 22.23 GB/s | O(1) |
+| SIMD JSON escaping (`chat.writeJsonContent`) | 1,000,000,000 bytes (1 GB) | 46 ms | 21.61 GB/s | O(1) |
 
 ## What it looks like
 
@@ -71,11 +76,13 @@ A fresh build on this machine (x86_64 Linux, Zig 0.17.1):
 ```console
 $ zig build -Doptimize=ReleaseSmall
 $ make memory                                                 # loopback peak resident kB
-    1 frames: 468 kB median, limit 1050 kB, samples [464, 468, 464, 468, 624]
- 5000 frames: 536 kB median, limit 1200 kB, samples [488, 536, 536, 536, 752]
-50000 frames: 920 kB median, limit 1600 kB, samples [920, 920, 1136, 920, 920]
+    1 frames: 408 kB median, limit 1050 kB
+ 5000 frames: 536 kB median, limit 1200 kB
+50000 frames: 920 kB median, limit 1600 kB
 $ python3 bench/maxrss.py ./zig-out/bin/microagent --version  # peak resident kB
-704
+700
+$ python3 bench/memory_all_features.py ./zig-out/bin/microagent
+all-features (   1 frames): 1436 kB median (1.40 MB)
 ```
 
 The release assets and `make` use `ReleaseSmall`, the release mode with the smallest footprint;
@@ -105,7 +112,7 @@ in a release. Each asset also carries a SLSA provenance attestation from the
 release workflow, verifiable with `gh attestation verify`. Pick your machine's target:
 
 ```sh
-v=v0.53.0 t=x86_64-linux-musl
+v=v0.54.0 t=x86_64-linux-musl
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t.sha256
 # GNU coreutils spells it sha256sum, macOS ships shasum; both read the same
@@ -192,13 +199,15 @@ and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_
 
 ## Status
 
-Version 0.53.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
-OpenAI-compatible endpoint; an interactive session with `--repl`; repository instructions read
+Version 0.54.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
+OpenAI-compatible endpoint; parallel read-only tool calls (`read`, `search`, `git`, `ast`,
+`skill`); structured output (`--output-schema`) and atomic answer capture (`--output-file`);
+an interactive session with `--repl`; repository instructions read
 from `AGENTS.md`; skills; MCP servers over stdio and over HTTP; the Agent Client Protocol
 (`microagent acp`) for editor and harness clients; the session log; OpenTelemetry export;
 verified self-update; reproducible release builds for Linux and macOS.
 
-Deliberately absent: session restoration across process restarts, parallel tool calls, a TUI and
+Deliberately absent: session restoration across process restarts, a TUI and
 Windows builds. ACP can resume sessions retained by the current connection; gauntlet's `--retries`
 reruns a whole review. Not built yet: subagents and language-server tools;
 [docs/todo.md](docs/todo.md) says what would settle each. What the harness costs, and which

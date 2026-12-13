@@ -281,6 +281,29 @@ pub fn build(b: *std.Build) void {
 
     const safety_step = b.step("test-sanitize", "Run unit tests optimized with runtime safety checks");
     safety_step.dependOn(&run_safety.step);
+
+    const tool_bench_mod = b.createModule(.{
+        .root_source_file = b.path("src/tool.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const bench_tools_exe = b.addExecutable(.{
+        .name = "bench-tools",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("bench/tools.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "tool", .module = tool_bench_mod }},
+        }),
+    });
+    const run_bench_tools = b.addRunArtifact(bench_tools_exe);
+    const bench_tools_step = b.step("bench-tools", "Run per-tool microbenchmarks for all built-in tools");
+    bench_tools_step.dependOn(&run_bench_tools.step);
+
+    const run_bench_tools_sweep = b.addRunArtifact(bench_tools_exe);
+    run_bench_tools_sweep.addArg("--sweep");
+    const bench_tools_sweep_step = b.step("bench-tools-sweep", "Sweep all 9 built-in tools from 10 to 10B (10x steps)");
+    bench_tools_sweep_step.dependOn(&run_bench_tools_sweep.step);
 }
 
 /// Zig loses the pipes and PID when a POSIX child reports an exec error.
