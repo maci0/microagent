@@ -14,6 +14,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- The setup terminal test drains prompts while the wizard runs so a full
+  pseudo-terminal buffer cannot block the conflict check on macOS.
+
 ## [0.63.1] - 2026-12-13
 
 ### Fixed

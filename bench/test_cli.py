@@ -702,7 +702,9 @@ def check_setup_terminal(binary: Path, root: Path) -> None:
                         expect(termios.tcgetattr(slave)[3] & termios.ECHO, "terminal echo was not restored")
                         updated = path.read_bytes() + b"\n# edited during setup\n"
                         path.write_bytes(updated)
-                        os.write(master, b"\n" * (11 + BUILTIN_COUNT))
+                        # Drain prompts before waiting for exit so a full PTY cannot block setup.
+                        os.write(master, b"\n" * (4 + BUILTIN_COUNT + 4))
+                        output = read_until(master, output, b'"conflict"', "setup did not report the concurrent edit")
                         process.wait(timeout=5)
                         while select.select([master], [], [], 0)[0]:
                             output += os.read(master, 4096)
