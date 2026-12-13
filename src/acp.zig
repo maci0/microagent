@@ -772,10 +772,10 @@ fn toolKind(name: []const u8) []const u8 {
     const tool = chat.Tool.fromName(name) orelse return "other";
     return switch (tool) {
         .bash => "execute",
-        .read => "read",
-        .write, .edit, .multi_edit => "edit",
-        .search, .ast, .git, .outline => "search",
-        .todo => "other",
+        .read, .read_many, .stat => "read",
+        .write, .edit, .multi_edit, .apply_patch, .json_edit, .file_ops => "edit",
+        .search, .ast, .git, .outline, .glob, .tree, .diff, .find_symbol => "search",
+        .todo, .memory, .think => "other",
     };
 }
 

@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 472" width="960" height="472" role="img" aria-label="microagent stat tool 1 to 100B scaling benchmark: 5.87 GB/s at 100B bytes in 17.03 s, peak 5.87 GB/s, peak RSS 3.57 MB">
+
+  <style>
+    .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
+    .card { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
+    .inset { fill: #0d1117; stroke: #238636; stroke-width: 1; rx: 8; }
+    .title { fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .subtitle { fill: #8b949e; font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .panel-title { fill: #e6edf3; font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .val { fill: #e6edf3; font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }
+    .val-accent { fill: #58a6ff; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }
+    .val-green { fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 4px; stroke-linejoin: round; }
+    .inset-title { fill: #3fb950; font: 700 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .inset-lbl { fill: #8b949e; font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .inset-val { fill: #f0f6fc; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .inset-green { fill: #3fb950; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .inset-accent { fill: #58a6ff; font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .inset-cmd { fill: #8b949e; font: 500 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .axis-txt { fill: #8b949e; font: 500 10.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .axis-txt-sm { fill: #8b949e; font: 500 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .grid { stroke: #21262d; stroke-width: 1; }
+    .axis { stroke: #30363d; stroke-width: 1; }
+    .trend { fill: none; stroke: #58a6ff; stroke-width: 1.75; stroke-linejoin: round; stroke-linecap: round; opacity: 0.9; }
+    .mem-line { fill: none; stroke: #3fb950; stroke-width: 2; stroke-linejoin: round; }
+  </style>
+
+  <rect class="bg" x="0.5" y="0.5" width="959" height="471" rx="12"/>
+  <text class="title" x="24" y="34">Tool Benchmark: stat — 1 → 100B Bytes (12 Orders of Magnitude)</text>
+  <text class="subtitle" x="24" y="54">Kernel: stat.countLines (16B SIMD) + stat.formatStat · Zig 0.17.1, ReleaseFast, x86_64 Linux (10x sweep)</text>
+
+  <!-- Left panel: Throughput (GB/s) across 1 -> 100B -->
+  <rect class="card" x="20" y="70" width="475" height="382"/>
+  <text class="panel-title" x="36" y="96">Throughput: 1 → 100B Bytes (linear GB/s)</text>
+  <text class="subtitle" x="36" y="114">0 → 7.5 GB/s linear Y-axis · cache-tier ramp to steady-state</text>
+
+  <line class="axis" x1="76.0" y1="138.0" x2="76.0" y2="382.0"/>
+  <line class="axis" x1="76.0" y1="382.0" x2="478.0" y2="382.0"/>
+  <text class="axis-txt" x="68.0" y="385.5" text-anchor="end">0</text>
+  <line class="grid" x1="76.0" y1="333.2" x2="478.0" y2="333.2"/>
+  <text class="axis-txt" x="68.0" y="336.7" text-anchor="end">1.5</text>
+  <line class="grid" x1="76.0" y1="284.4" x2="478.0" y2="284.4"/>
+  <text class="axis-txt" x="68.0" y="287.9" text-anchor="end">3</text>
+  <line class="grid" x1="76.0" y1="235.6" x2="478.0" y2="235.6"/>
+  <text class="axis-txt" x="68.0" y="239.1" text-anchor="end">4.5</text>
+  <line class="grid" x1="76.0" y1="186.8" x2="478.0" y2="186.8"/>
+  <text class="axis-txt" x="68.0" y="190.3" text-anchor="end">6</text>
+  <line class="grid" x1="76.0" y1="138.0" x2="478.0" y2="138.0"/>
+  <text class="axis-txt" x="68.0" y="141.5" text-anchor="end">7.5</text>
+  <rect x="82.4" y="380.5" width="20.8" height="1.5" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="115.9" y="380.5" width="20.8" height="1.5" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="149.4" y="377.8" width="20.8" height="4.2" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="182.9" y="348.8" width="20.8" height="33.2" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="216.4" y="289.0" width="20.8" height="93.0" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="249.9" y="269.8" width="20.8" height="112.2" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="283.4" y="281.5" width="20.8" height="100.5" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="316.9" y="269.1" width="20.8" height="112.9" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="350.4" y="259.0" width="20.8" height="123.0" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="383.9" y="195.9" width="20.8" height="186.1" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="417.4" y="225.5" width="20.8" height="156.5" rx="3" fill="#58a6ff" fill-opacity="0.52"/>
+  <rect x="450.9" y="191.0" width="20.8" height="191.0" rx="3" fill="#58a6ff" fill-opacity="0.95"/>
+  <polyline class="trend" points="92.8,380.5 126.2,380.5 159.8,377.8 193.2,348.8 226.8,289.0 260.2,269.8 293.8,281.5 327.2,269.1 360.8,259.0 394.2,195.9 427.8,225.5 461.2,191.0"/>
+  <circle cx="461.2" cy="191.0" r="3.5" fill="#58a6ff" stroke="#0d1117" stroke-width="1.5"/>
+  <text class="val-accent" x="478.0" y="181.0" text-anchor="end">Peak &amp; 100B: 5.87 GB/s</text>
+  <text class="axis-txt-sm" x="92.8" y="398.0" text-anchor="middle">1</text>
+  <text class="axis-txt-sm" x="126.2" y="398.0" text-anchor="middle">10</text>
+  <text class="axis-txt-sm" x="159.8" y="398.0" text-anchor="middle">100</text>
+  <text class="axis-txt-sm" x="193.2" y="398.0" text-anchor="middle">1K</text>
+  <text class="axis-txt-sm" x="226.8" y="398.0" text-anchor="middle">10K</text>
+  <text class="axis-txt-sm" x="260.2" y="398.0" text-anchor="middle">100K</text>
+  <text class="axis-txt-sm" x="293.8" y="398.0" text-anchor="middle">1M</text>
+  <text class="axis-txt-sm" x="327.2" y="398.0" text-anchor="middle">10M</text>
+  <text class="axis-txt-sm" x="360.8" y="398.0" text-anchor="middle">100M</text>
+  <text class="axis-txt-sm" x="394.2" y="398.0" text-anchor="middle">1B</text>
+  <text class="axis-txt-sm" x="427.8" y="398.0" text-anchor="middle">10B</text>
+  <text class="axis-txt-sm" x="461.2" y="398.0" text-anchor="middle">100B</text>
+  <text class="axis-txt" x="36" y="434">Input scale (bytes, 10x steps) · Y-axis: GB/s (true linear from 0)</text>
+
+  <!-- Right panel: Peak Resident Memory (VmHWM) + Summary Card -->
+  <rect class="card" x="510" y="70" width="430" height="382"/>
+  <text class="panel-title" x="526" y="96">Peak Resident Memory (VmHWM): 1 → 100B</text>
+  <text class="subtitle" x="526" y="114">Flat O(1) VmHWM at 3.57 MB (3572 kB) across 12 orders of magnitude</text>
+
+  <line class="axis" x1="566.0" y1="138.0" x2="566.0" y2="252.0"/>
+  <line class="axis" x1="566.0" y1="252.0" x2="922.0" y2="252.0"/>
+  <text class="axis-txt" x="558.0" y="255.5" text-anchor="end">0</text>
+  <line class="grid" x1="566.0" y1="195.0" x2="922.0" y2="195.0"/>
+  <text class="axis-txt" x="558.0" y="198.5" text-anchor="end">2.5 MB</text>
+  <line class="grid" x1="566.0" y1="138.0" x2="922.0" y2="138.0"/>
+  <text class="axis-txt" x="558.0" y="141.5" text-anchor="end">5 MB</text>
+  <polygon points="566.0,252.0 566.0,170.6 598.4,170.6 630.7,170.6 663.1,170.6 695.5,170.6 727.8,170.6 760.2,170.6 792.5,170.6 824.9,170.6 857.3,170.6 889.6,170.6 922.0,170.6 922.0,252.0" fill="#3fb950" fill-opacity="0.14"/>
+  <polyline class="mem-line" points="566.0,170.6 598.4,170.6 630.7,170.6 663.1,170.6 695.5,170.6 727.8,170.6 760.2,170.6 792.5,170.6 824.9,170.6 857.3,170.6 889.6,170.6 922.0,170.6"/>
+  <circle cx="566.0" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="598.4" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="630.7" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="663.1" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="695.5" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="727.8" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="760.2" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="792.5" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="824.9" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="857.3" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="889.6" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <circle cx="922.0" cy="170.6" r="2.8" fill="#3fb950" stroke="#161b22" stroke-width="1"/>
+  <text class="val-green" x="922.0" y="160.6" text-anchor="end">Flat 3.57 MB (3572 kB)</text>
+  <text class="axis-txt-sm" x="566.0" y="267.0" text-anchor="middle">1</text>
+  <text class="axis-txt-sm" x="663.1" y="267.0" text-anchor="middle">1K</text>
+  <text class="axis-txt-sm" x="760.2" y="267.0" text-anchor="middle">1M</text>
+  <text class="axis-txt-sm" x="857.3" y="267.0" text-anchor="middle">1B</text>
+  <text class="axis-txt-sm" x="922.0" y="267.0" text-anchor="middle">100B</text>
+
+  <!-- Summary stats card -->
+  <rect class="inset" x="526" y="282" width="398" height="154"/>
+  <text class="inset-title" x="540" y="302">100B Sweep Summary (stat)</text>
+  <line class="axis" x1="540" y1="311" x2="910" y2="311"/>
+
+  <text class="inset-lbl" x="540" y="331">100B Elapsed Time</text>
+  <text class="inset-val" x="910" y="331" text-anchor="end">17.03 s (17027.216 ms)</text>
+
+  <text class="inset-lbl" x="540" y="352">100B Steady-State</text>
+  <text class="inset-accent" x="910" y="352" text-anchor="end">5.87 GB/s</text>
+
+  <text class="inset-lbl" x="540" y="373">Peak Throughput</text>
+  <text class="inset-val" x="910" y="373" text-anchor="end">5.87 GB/s @ 100B</text>
+
+  <text class="inset-lbl" x="540" y="394">Peak RSS (VmHWM)</text>
+  <text class="inset-green" x="910" y="394" text-anchor="end">3.57 MB (3572 kB)</text>
+
+  <line class="axis" x1="540" y1="406" x2="910" y2="406"/>
+  <text class="inset-cmd" x="540" y="424">$ zig build bench-tools-sweep -Doptimize=ReleaseFast</text>
+</svg>

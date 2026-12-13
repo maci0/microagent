@@ -348,6 +348,12 @@ pub const Config = struct {
     fetch: bool = false,
     /// Opt-in scoped `subagent` tool via self-exec (depth-capped, isolated context).
     subagent: bool = false,
+    /// Opt-in background process manager (`bg_process` tool: start/logs/list/stop).
+    bg_process: bool = false,
+    /// Opt-in minimal HTTP client (`http` tool: GET/POST/PUT/DELETE/PATCH/HEAD).
+    http: bool = false,
+    /// Opt-in interactive clarification (`ask_user` tool; requires TTY / --repl).
+    ask_user: bool = false,
     base_url: []const u8 = "",
     api_key: []const u8 = "",
     /// Optional reasoning level, overridden by the environment and CLI.
@@ -1102,6 +1108,21 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
     }
     if (std.mem.eql(u8, key, "subagent")) {
         config.subagent = parseBool(value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
+    if (std.mem.eql(u8, key, "bg_process")) {
+        config.bg_process = parseBool(value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
+    if (std.mem.eql(u8, key, "http")) {
+        config.http = parseBool(value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
+    if (std.mem.eql(u8, key, "ask_user")) {
+        config.ask_user = parseBool(value_text) orelse
             return config.note(.{ .key = key, .kind = .bad_value });
         return;
     }

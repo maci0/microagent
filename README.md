@@ -12,8 +12,11 @@
 ---
 
 microagent takes a task, talks to any OpenAI-compatible model, and edits the tree in front of it
-with nine tools: `bash`, `read`, `write`, `edit`, `multi_edit`, `search`, `ast`, `git`, `todo`. It was written to be the
-agent a [gauntlet](https://github.com/maci0/gauntlet) review loop or a
+with twenty-one built-in tools (`bash`, `read`, `write`, `edit`, `multi_edit`, `search`, `ast`,
+`git`, `todo`, `outline`, `glob`, `tree`, `read_many`, `diff`, `apply_patch`, `json_edit`,
+`memory`, `file_ops`, `stat`, `find_symbol`, `think`) plus six opt-in tools (`fetch`, `subagent`,
+`lsp`, `bg_process`, `http`, `ask_user`) — all with ultra-terse schemas to minimize prompt tokens.
+It was written to be the agent a [gauntlet](https://github.com/maci0/gauntlet) review loop or a
 [Harbor](https://github.com/laude-institute/harbor) benchmark container calls hundreds of times.
 
 ## Why
@@ -22,15 +25,15 @@ Agent CLIs are built for a person at a terminal: a TUI, a node or python runtime
 plugins, session state. None of that helps when a script calls the agent in a loop or drops it into
 a container that has nothing installed. microagent is the other shape:
 
-- **~0.4–0.5 MB peak memory (1.62 MB with every feature on).** On x86_64 Linux (`ReleaseSmall`),
-  peak resident memory is **408–528 kB** (0.40–0.52 MB) for a single streamed frame, **536–656 kB**
-  for 5,000 frames, **700 kB** (0.68 MB) for `--version`, and **1,660 kB** (1.62 MB) with every
+- **~0.4–0.5 MB peak memory (1.68 MB with every feature on).** On x86_64 Linux (`ReleaseSmall`),
+  peak resident memory is **408–528 kB** (0.40–0.52 MB) for a single streamed frame, **536–652 kB**
+  for 5,000 frames, **700 kB** (0.68 MB) for `--version`, and **1,724 kB** (1.68 MB) with every
   opt-in feature enabled simultaneously (Landlock sandbox, `AGENTS.md`, `SKILL.md`, live MCP server,
-  OTLP OpenTelemetry, `[hooks]`, `fetch`, `subagent`, `[lsp]`, `--image`, `--output-schema`,
-  `--output-file`, `deny_commands`, and session log via `bench/memory_all_features.py`) in a
-  [loopback benchmark](docs/benchmark.md#memory-footprint) — 36x to 479x smaller at `--version`,
-  up to 815x smaller for a 1-frame run, and still 15.2x to 201x smaller with every feature on than
-  other agent CLIs at `--version`.
+  OTLP OpenTelemetry, `[hooks]`, `fetch`, `subagent`, `bg_process`, `http`, `ask_user`, `[lsp]`,
+  `--image`, `--output-schema`, `--output-file`, `deny_commands`, and session log via
+  `bench/memory_all_features.py`) in a [loopback benchmark](docs/benchmark.md#memory-footprint) —
+  36x to 479x smaller at `--version`, up to 815x smaller for a 1-frame run, and still 14.6x to 194x
+  smaller with every feature on than other agent CLIs at `--version`.
 - **Billion-scale linear throughput.** Parses **1,000,000,000 SSE frames** (49 GB of JSON) in
   **36.09 s** (27.71 M frames/s, 1.36 GB/s) at a flat **1.63 MB** peak RSS, compacts a **1.06 GB**
   (128,000-message) conversation in **16.5 ms** (64.2 GB/s), and runs SIMD JSON/terminal escaping
@@ -44,7 +47,8 @@ a container that has nothing installed. microagent is the other shape:
   ceiling".
 - **Bounded runs.** Default turn and response-token ceilings, optional spend and wall-clock
   limits, and no retry after the provider produces content. A stable prompt prefix supports caching.
-- **Small on purpose.** No subagents, no plugins, no TUI. Skills and MCP servers are yours to add.
+- **Small on purpose.** No plugins, no TUI. Skills, MCP servers, and opt-in tools (`fetch`,
+  `subagent`, `lsp`, `bg_process`, `http`, `ask_user`) are off by default with 0 kB RSS overhead.
   Four public remote tools (web search, library docs, GitHub code search, repository wikis) are off
   until a `[tools.<name>]` table enables one. Enabled without a key, a preset connects on first use,
   from schemas shipped in the binary ([tool set](docs/usage.md#tool-set) has the exact rule). A
@@ -76,18 +80,18 @@ A fresh build on this machine (x86_64 Linux, Zig 0.17.1):
 ```console
 $ zig build -Doptimize=ReleaseSmall
 $ make memory                                                 # loopback peak resident kB
-    1 frames: 408 kB median, limit 1050 kB
- 5000 frames: 536 kB median, limit 1200 kB
-50000 frames: 920 kB median, limit 1600 kB
+    1 frames: 528 kB median, limit 1050 kB
+ 5000 frames: 652 kB median, limit 1200 kB
+50000 frames: 1548 kB median, limit 1600 kB
 $ python3 bench/maxrss.py ./zig-out/bin/microagent --version  # peak resident kB
 700
 $ python3 bench/memory_all_features.py ./zig-out/bin/microagent
-all-features (   1 frames): 1660 kB median (1.62 MB)
+all-features (   1 frames): 1724 kB median (1.68 MB)
 ```
 
 The release assets and `make` use `ReleaseSmall`, the release mode with the smallest footprint;
 all three modes are compared in [docs/benchmark.md](docs/benchmark.md#memory-footprint), and
-per-tool **1 → 100B** scale sweeps and individual SVG charts live in
+per-tool **1 → 100B** scale sweeps and individual SVG charts for all 28 tools live in
 [docs/benchmarks/README.md](docs/benchmarks/README.md).
 
 A run prints the model's answer to stdout and a usage line after each response; tool calls show on
@@ -114,7 +118,7 @@ in a release. Each asset also carries a SLSA provenance attestation from the
 release workflow, verifiable with `gh attestation verify`. Pick your machine's target:
 
 ```sh
-v=v0.57.0 t=x86_64-linux-musl
+v=v0.58.0 t=x86_64-linux-musl
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t.sha256
 # GNU coreutils spells it sha256sum, macOS ships shasum; both read the same
@@ -201,7 +205,7 @@ and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_
 
 ## Status
 
-Version 0.57.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
+Version 0.58.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; parallel read-only tool calls (`read`, `search`, `git`, `ast`,
 `outline`, `fetch`, `lsp`, `skill`); symbol outline and repo-map (`outline`); opt-in SSRF-guarded
 web fetch (`fetch = true`); multimodal image attachments (`--image <path>`); structured output

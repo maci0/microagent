@@ -318,7 +318,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     const run_bench_concurrent = b.addRunArtifact(bench_concurrent_exe);
-    const bench_concurrent_step = b.step("bench-concurrent-all", "Run all 14 tools concurrently across 1->100B scale");
+    const bench_concurrent_step = b.step("bench-concurrent-all", "Run all 28 tools concurrently across 1->100B scale");
     bench_concurrent_step.dependOn(&run_bench_concurrent.step);
 }
 

@@ -2,16 +2,16 @@
 """Generate per-tool, concurrent-all, and core-engine SVG charts and Markdown docs.
 
 Reads the 12-scale (1 -> 100B, 10x steps) sweep logs:
-  - /tmp/sweep-tool-<tool>.txt  for all 14 built-in tools
+  - /tmp/sweep-tool-<tool>.txt  for all 28 built-in tools
   - /tmp/res_<kernel>.txt       for the 6 core engine kernels
-  - /tmp/sweep-concurrent-*.txt for the all-14-tools concurrent sweep (optional)
+  - /tmp/sweep-concurrent-*.txt for the all-28-tools concurrent sweep (optional)
 
 Outputs:
-  - docs/charts/tools/<tool>.svg      (14 per-tool two-panel charts)
-  - docs/charts/tools/concurrent-all.svg (all-14-tools concurrent chart)
+  - docs/charts/tools/<tool>.svg      (28 per-tool two-panel charts)
+  - docs/charts/tools/concurrent-all.svg (all-28-tools concurrent chart)
   - docs/charts/tools/core-100b.svg   (6-kernel core engine summary chart)
-  - docs/benchmarks/<tool>.md         (14 per-tool markdown subfiles)
-  - docs/benchmarks/concurrent-all.md (all-14-tools concurrent markdown subfile)
+  - docs/benchmarks/<tool>.md         (28 per-tool markdown subfiles)
+  - docs/benchmarks/concurrent-all.md (all-28-tools concurrent markdown subfile)
   - docs/benchmarks/core.md           (6 core engine kernels markdown subfile)
   - docs/benchmarks/README.md         (index table linking all subfiles & charts)
 """
@@ -130,6 +130,90 @@ TOOL_META: list[tuple[str, str, str, str]] = [
         "lsp.parseFrameHeader + lsp.formatPublishDiagnostics",
         "LSP Content-Length framing parser paired with SIMD publishDiagnostics JSON formatting across ~4 KiB frames.",
     ),
+    (
+        "glob",
+        "#7ee787",
+        "glob.matchGlob",
+        "Optimized fast-path recursive ** glob pattern matching across 64 KiB workspace path lists.",
+    ),
+    (
+        "tree",
+        "#79c0ff",
+        "tree.formatTreeEntry",
+        "Zero-intermediate-allocation ASCII directory tree entry formatting across 64 KiB output chunks.",
+    ),
+    (
+        "read_many",
+        "#58a6ff",
+        "read_many.sliceLines",
+        "SIMD-accelerated single-pass 1-based line-range slicing across 1 MiB source buffers.",
+    ),
+    (
+        "diff",
+        "#d2a8ff",
+        "diff.unifiedDiff",
+        "Byte-level prefix/suffix trimming paired with Myers shortest-edit-script unified diff across ~14 KiB files.",
+    ),
+    (
+        "apply_patch",
+        "#a371f7",
+        "patch.parseUnifiedDiff + patch.applyFilePatch",
+        "Unified diff hunk parser paired with in-memory file patch application across ~14 KiB files.",
+    ),
+    (
+        "json_edit",
+        "#ffa657",
+        "json_edit.editJson",
+        "RFC 6901 JSON Pointer parse, mutation, and serialization across ~2.5 KiB notebook payloads.",
+    ),
+    (
+        "memory",
+        "#3fb950",
+        "memory.isValidKey + memory.looksLikeSecret",
+        "Memory key validation paired with SIMD secret-pattern scanning across 16 KiB note buffers.",
+    ),
+    (
+        "bg_process",
+        "#39c5cf",
+        "bg_process.RingBuf (append + readTail)",
+        "Bounded 32 KiB circular RingBuf append with wraparound paired with 4 KiB tail reads.",
+    ),
+    (
+        "file_ops",
+        "#7ee787",
+        "file_ops.validatePath",
+        "Zero-allocation path safety validation (rejecting root, NUL, and traversal) across 64 KiB workspace path lists.",
+    ),
+    (
+        "stat",
+        "#58a6ff",
+        "stat.countLines (16B SIMD) + stat.formatStat",
+        "16-byte SIMD newline counting paired with compact metadata formatting across 1 MiB source buffers.",
+    ),
+    (
+        "find_symbol",
+        "#56d364",
+        "find_symbol.findInContent",
+        "Single-pass symbol outline extraction and query matching across 16 KiB Zig source buffers.",
+    ),
+    (
+        "think",
+        "#d2a8ff",
+        "think.validateThought",
+        "Zero-allocation UTF-8 and bounded-length thought validation across 16 KiB reasoning buffers.",
+    ),
+    (
+        "http",
+        "#ffa657",
+        "http_tool.isAllowedUrl + validateHeader + formatResponse",
+        "SSRF URL guard, header validation, and HTTP response formatting across 32 KiB payloads.",
+    ),
+    (
+        "ask_user",
+        "#f778ba",
+        "ask_user.formatPrompt + ask_user.resolveAnswer",
+        "Interactive choice-list prompt rendering paired with 1-based answer resolution across 4 KiB prompts.",
+    ),
 ]
 
 CORE_META: list[tuple[str, str, str, str]] = [
@@ -203,8 +287,8 @@ def parse_tool_log(path: pathlib.Path) -> list[SweepRow]:
                 vmhwm_kb=int(kb_s),
             )
         )
-    if len(rows) != 12:
-        raise ValueError(f"{path}: expected 12 rows, got {len(rows)}")
+    if len(rows) < 10:
+        raise ValueError(f"{path}: expected at least 10 rows, got {len(rows)}")
     return rows
 
 
@@ -385,7 +469,7 @@ def render_tool_svg(
     peak_lbl_y = max(plot_t - 4.0, peak_y - 10.0)
     if peak_idx == n - 1:
         annot_elems.append(
-            f'  <text class="val-accent" x="{plot_r:.1f}" y="{peak_lbl_y:.1f}" text-anchor="end">Peak &amp; 100B: {fmt_gbps(end_row.gbps)}</text>'
+            f'  <text class="val-accent" x="{plot_r:.1f}" y="{peak_lbl_y:.1f}" text-anchor="end">Peak &amp; {end_row.scale}: {fmt_gbps(end_row.gbps)}</text>'
         )
     else:
         anchor = "middle"
@@ -398,14 +482,14 @@ def render_tool_svg(
         annot_elems.append(
             f'  <text class="val-accent" x="{peak_lbl_x:.1f}" y="{peak_lbl_y:.1f}" text-anchor="{anchor}">Peak {fmt_gbps(peak_row.gbps)} ({peak_row.scale})</text>'
         )
-        # Place 100B label safely away from peak label
+        # Place end-scale label safely away from peak label
         end_lbl_y = end_y - 10.0
         if abs(end_cx - peak_lbl_x) < 110 and abs(end_lbl_y - peak_lbl_y) < 16:
             end_lbl_y = min(plot_b - 10.0, end_y + 18.0)
         else:
             end_lbl_y = max(plot_t + 12.0, end_lbl_y)
         annot_elems.append(
-            f'  <text class="val" x="{plot_r:.1f}" y="{end_lbl_y:.1f}" text-anchor="end">100B: {fmt_gbps(end_row.gbps)}</text>'
+            f'  <text class="val" x="{plot_r:.1f}" y="{end_lbl_y:.1f}" text-anchor="end">{end_row.scale}: {fmt_gbps(end_row.gbps)}</text>'
         )
 
     # Right panel: Peak Resident Memory (VmHWM) + summary stats card
@@ -439,7 +523,7 @@ def render_tool_svg(
     mem_pts: list[str] = []
     mem_dots: list[str] = []
     mem_x_labels: list[str] = []
-    show_x_idx = {0, 3, 6, 9, 11}
+    show_x_idx = {0, 3, 6, 9, 11} if n == 12 else {0, 3, 6, 8, n - 1}
     for i, r in enumerate(rows):
         mx = m_l + m_slot * i
         my = m_b - ((r.vmhwm_kb / 1000.0) / mem_y_max) * m_h
@@ -461,15 +545,15 @@ def render_tool_svg(
     )
 
     mem_sub = (
-        f"Flat O(1) VmHWM at {fmt_mb(max_kb)} ({max_kb} kB) across 12 orders of magnitude"
+        f"Flat O(1) VmHWM at {fmt_mb(max_kb)} ({max_kb} kB) across {n} orders of magnitude"
         if flat_mem
-        else f"Bounded O(1) VmHWM: {fmt_mb(min_kb)} → {fmt_mb(max_kb)} up to 100B bytes"
+        else f"Bounded O(1) VmHWM: {fmt_mb(min_kb)} → {fmt_mb(max_kb)} up to {end_row.scale} bytes"
     )
 
     escaped_kernel = html.escape(kernel_name)
     aria = html.escape(
-        f"microagent {tool} tool 1 to 100B scaling benchmark: "
-        f"{fmt_gbps(end_row.gbps)} at 100B bytes in {fmt_elapsed(end_row.elapsed_ms)}, "
+        f"microagent {tool} tool 1 to {end_row.scale} scaling benchmark: "
+        f"{fmt_gbps(end_row.gbps)} at {end_row.scale} bytes in {fmt_elapsed(end_row.elapsed_ms)}, "
         f"peak {fmt_gbps(peak_row.gbps)}, peak RSS {fmt_mb(max_kb)}"
     )
 
@@ -500,12 +584,12 @@ def render_tool_svg(
   </style>
 
   <rect class="bg" x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/>
-  <text class="title" x="24" y="34">Tool Benchmark: {tool} — 1 → 100B Bytes (12 Orders of Magnitude)</text>
+  <text class="title" x="24" y="34">Tool Benchmark: {tool} — 1 → {end_row.scale} Bytes ({n} Orders of Magnitude)</text>
   <text class="subtitle" x="24" y="54">Kernel: {escaped_kernel} · Zig 0.17.1, ReleaseFast, x86_64 Linux (10x sweep)</text>
 
-  <!-- Left panel: Throughput (GB/s) across 1 -> 100B -->
+  <!-- Left panel: Throughput (GB/s) across 1 -> {end_row.scale} -->
   <rect class="card" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>
-  <text class="panel-title" x="{lx + 16}" y="{ly + 26}">Throughput: 1 → 100B Bytes (linear GB/s)</text>
+  <text class="panel-title" x="{lx + 16}" y="{ly + 26}">Throughput: 1 → {end_row.scale} Bytes (linear GB/s)</text>
   <text class="subtitle" x="{lx + 16}" y="{ly + 44}">0 → {fmt_tick(y_max)} GB/s linear Y-axis · cache-tier ramp to steady-state</text>
 
   <line class="axis" x1="{plot_l:.1f}" y1="{plot_t:.1f}" x2="{plot_l:.1f}" y2="{plot_b:.1f}"/>
@@ -518,7 +602,7 @@ def render_tool_svg(
 
   <!-- Right panel: Peak Resident Memory (VmHWM) + Summary Card -->
   <rect class="card" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>
-  <text class="panel-title" x="{rx + 16}" y="{ry + 26}">Peak Resident Memory (VmHWM): 1 → 100B</text>
+  <text class="panel-title" x="{rx + 16}" y="{ry + 26}">Peak Resident Memory (VmHWM): 1 → {end_row.scale}</text>
   <text class="subtitle" x="{rx + 16}" y="{ry + 44}">{html.escape(mem_sub)}</text>
 
   <line class="axis" x1="{m_l:.1f}" y1="{m_t:.1f}" x2="{m_l:.1f}" y2="{m_b:.1f}"/>
@@ -531,13 +615,13 @@ def render_tool_svg(
 
   <!-- Summary stats card -->
   <rect class="inset" x="526" y="282" width="398" height="154"/>
-  <text class="inset-title" x="540" y="302">100B Sweep Summary ({tool})</text>
+  <text class="inset-title" x="540" y="302">{end_row.scale} Sweep Summary ({tool})</text>
   <line class="axis" x1="540" y1="311" x2="910" y2="311"/>
 
-  <text class="inset-lbl" x="540" y="331">100B Elapsed Time</text>
+  <text class="inset-lbl" x="540" y="331">{end_row.scale} Elapsed Time</text>
   <text class="inset-val" x="910" y="331" text-anchor="end">{fmt_elapsed(end_row.elapsed_ms)} ({end_row.elapsed_ms:.3f} ms)</text>
 
-  <text class="inset-lbl" x="540" y="352">100B Steady-State</text>
+  <text class="inset-lbl" x="540" y="352">{end_row.scale} Steady-State</text>
   <text class="inset-accent" x="910" y="352" text-anchor="end">{fmt_gbps(end_row.gbps)}</text>
 
   <text class="inset-lbl" x="540" y="373">Peak Throughput</text>
@@ -702,17 +786,17 @@ def render_tool_md(
     )
 
     lines = [
-        f"# `{tool}` Tool — 1 → 100B Scaling Benchmark",
+        f"# `{tool}` Tool — 1 → {end_row.scale} Scaling Benchmark",
         "",
-        f"![{tool} 1 to 100B benchmark](../charts/tools/{tool}.svg)",
+        f"![{tool} 1 to {end_row.scale} benchmark](../charts/tools/{tool}.svg)",
         "",
         f"- **Benchmarked kernel:** `{kernel_name}` — {description}",
-        f"- **100B elapsed time:** `{fmt_elapsed(end_row.elapsed_ms)}` (`{end_row.elapsed_ms:.3f} ms`)",
-        f"- **100B steady-state throughput:** `{fmt_gbps(end_row.gbps)}`",
+        f"- **{end_row.scale} elapsed time:** `{fmt_elapsed(end_row.elapsed_ms)}` (`{end_row.elapsed_ms:.3f} ms`)",
+        f"- **{end_row.scale} steady-state throughput:** `{fmt_gbps(end_row.gbps)}`",
         f"- **Peak throughput:** `{fmt_gbps(peak_row.gbps)}` at `{peak_row.scale}` bytes",
         f"- **Peak resident memory (`VmHWM`):** {mem_desc}",
         "",
-        "## Full 1 → 100B Sweep Table",
+        f"## Full 1 → {end_row.scale} Sweep Table",
         "",
         "| Scale | Bytes | Elapsed (ms) | Throughput (GB/s) | Peak RSS (`VmHWM`) |",
         "| --- | ---: | ---: | ---: | ---: |",
@@ -721,14 +805,19 @@ def render_tool_md(
         lines.append(
             f"| `{r.scale}` | {r.bytes_count:,} | {r.elapsed_ms:.3f} | {r.gbps:.2f} | {r.vmhwm_kb:,} kB ({fmt_mb(r.vmhwm_kb)}) |"
         )
+    repro_tool_cmd = (
+        f"zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool {tool} --max {end_row.bytes_count}"
+        if end_row.bytes_count < 100_000_000_000
+        else f"zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool {tool}"
+    )
     lines.extend(
         [
             "",
             "## Reproduce",
             "",
             "```sh",
-            f"zig build bench-tools -Doptimize=ReleaseFast -- --sweep --tool {tool}",
-            "# Or sweep all 14 built-in tools:",
+            repro_tool_cmd,
+            f"# Or sweep all {len(TOOL_META)} built-in tools:",
             "zig build bench-tools-sweep -Doptimize=ReleaseFast",
             "```",
             "",
@@ -1221,8 +1310,13 @@ def render_index_md(
             if min_kb == max_kb
             else f"{fmt_mb(min_kb)} → {fmt_mb(max_kb)}"
         )
+        elapsed_s = (
+            fmt_elapsed(end_row.elapsed_ms)
+            if end_row.scale == "100B"
+            else f"{fmt_elapsed(end_row.elapsed_ms)} ({end_row.scale})"
+        )
         lines.append(
-            f"| [`{tname}`]({tname}.md) | {fmt_elapsed(end_row.elapsed_ms)} | {fmt_gbps(end_row.gbps)} | {fmt_gbps(peak_row.gbps)} ({peak_row.scale}) | {mem_s} | [`{tname}.svg`](../charts/tools/{tname}.svg) |"
+            f"| [`{tname}`]({tname}.md) | {elapsed_s} | {fmt_gbps(end_row.gbps)} | {fmt_gbps(peak_row.gbps)} ({peak_row.scale}) | {mem_s} | [`{tname}.svg`](../charts/tools/{tname}.svg) |"
         )
 
     if concurrent_data is not None:

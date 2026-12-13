@@ -77,17 +77,31 @@ const Io = std.Io;
 
 const build_options = @import("build_options");
 const acp_mod = @import("acp.zig");
+const ask_user_mod = @import("ask_user.zig");
+const bg_process_mod = @import("bg_process.zig");
 const chat_mod = @import("chat.zig");
 const clispec = @import("clispec.zig");
 const config_mod = @import("config.zig");
 const conversation_mod = @import("conversation.zig");
+const diff_mod = @import("diff.zig");
 const fetch_mod = @import("fetch.zig");
+const file_ops_mod = @import("file_ops.zig");
+const find_symbol_mod = @import("find_symbol.zig");
+const glob_mod = @import("glob.zig");
 const hooks_mod = @import("hooks.zig");
+const http_tool_mod = @import("http_tool.zig");
 const image_mod = @import("image.zig");
+const json_edit_mod = @import("json_edit.zig");
 const lsp_mod = @import("lsp.zig");
 const mcp_mod = @import("mcp.zig");
+const memory_mod = @import("memory.zig");
 const outline_mod = @import("outline.zig");
+const patch_mod = @import("patch.zig");
+const read_many_mod = @import("read_many.zig");
+const stat_mod = @import("stat.zig");
 const subagent_mod = @import("subagent.zig");
+const think_mod = @import("think.zig");
+const tree_mod = @import("tree.zig");
 const net = @import("net.zig");
 const otel_mod = @import("otel.zig");
 const session_mod = @import("session.zig");
@@ -228,31 +242,54 @@ const max_error_body_bytes: usize = 16 * 1024;
 
 const tools_json =
     \\[
-    \\{"type":"function","function":{"name":"bash","description":"Run a POSIX sh (`/bin/sh -c`) command in the current directory, which is where every call starts: no shell and no `cd` carries over, so do not prefix one. The name is `bash` and the shell is not: `/bin/sh` is bash on macOS, which takes `[[ ]]`, arrays, `local` and `$'...'`, and dash or busybox ash on Linux, which does not, so bash-only syntax passes on one host this runs on and fails on the next; write POSIX sh.","parameters":{"type":"object","properties":{"command":{"type":"string","description":"Shell command"},"timeout_ms":{"type":"integer","description":"Timeout in milliseconds, default 120000, at most 600000"}},"required":["command"]}}},
-    \\{"type":"function","function":{"name":"read","description":"Read a file as text. Refuses credentials files (.env, private keys, keystores, anything under .secrets or .ssh).","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File to read"},"offset":{"type":"integer","description":"1-based first line"},"limit":{"type":"integer","description":"Max lines"}},"required":["path"]}}},
-    \\{"type":"function","function":{"name":"write","description":"Create or overwrite a file, creating parent directories. Refuses credentials files, as `read` does.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File to create or overwrite"},"content":{"type":"string","description":"The whole text the file is left holding, up to 64 MB"}},"required":["path","content"]}}},
-    \\{"type":"function","function":{"name":"edit","description":"Replace an exact string in a file. old_string must occur once unless replace_all is set; new_string must not contain old_string. Refuses credentials files.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"old_string":{"type":"string","description":"Text to find, matched exactly and not as a pattern"},"new_string":{"type":"string","description":"Text that replaces it"},"replace_all":{"type":"boolean","description":"Replace every occurrence rather than refusing an ambiguous match"}},"required":["path","old_string","new_string"]}}},
-    \\{"type":"function","function":{"name":"multi_edit","description":"Several `edit`s, in one file or across files, applied in order on the text the earlier ones left; nothing is written unless all are accepted. Re-issuing the same batch is safe: an edit already on disk is skipped and the rest are applied, so a call that failed part way through can simply be sent again. Prefer it to repeated `edit` calls.","parameters":{"type":"object","properties":{"edits":{"type":"array","description":"The edits to apply, up to 64","items":{"type":"object","properties":{"path":{"type":"string","description":"File to edit"},"old_string":{"type":"string","description":"Text to find, matched exactly"},"new_string":{"type":"string","description":"Text that replaces it"},"replace_all":{"type":"boolean","description":"Replace every occurrence rather than refusing an ambiguous match"}},"required":["path","old_string","new_string"]}}},"required":["edits"]}}},
-    \\{"type":"function","function":{"name":"search","description":"Search file contents with ripgrep; returns file:line:text matches. Skips credentials files.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"Regular expression"},"path":{"type":"string","description":"Directory or file, default ."},"glob":{"type":"string","description":"Glob filter, e.g. *.zig"}},"required":["pattern"]}}},
-    \\{"type":"function","function":{"name":"ast","description":"Structural search or rewrite with ast-grep, matching syntax, not text. `lang` is one ast-grep supports, and Zig is not among them, so use `search` on a Zig tree. Skips credentials files. Set rewrite to apply it to every match; a rewrite whose result the pattern still matches is refused.","parameters":{"type":"object","properties":{"pattern":{"type":"string","description":"ast-grep pattern with metavariables, e.g. $A == $A"},"lang":{"type":"string","description":"Language, e.g. python, javascript, go, rust"},"path":{"type":"string","description":"Directory or file, default ."},"rewrite":{"type":"string","description":"Replacement pattern; when set the matches are rewritten in place"}},"required":["pattern","lang"]}}},
-    \\{"type":"function","function":{"name":"git","description":"Read repository state: status, diff, log, show, blame. Refuses a credentials file as path or rev. Use it instead of git through bash.","parameters":{"type":"object","properties":{"cmd":{"type":"string","enum":["status","diff","log","show","blame"],"description":"What to read"},"path":{"type":"string","description":"File or directory to scope to"},"rev":{"type":"string","description":"Revision for diff/log/show/blame, e.g. HEAD~3"},"limit":{"type":"integer","description":"Max output lines, default 400; every cmd including blame is cut at it"}},"required":["cmd"]}}},
-    \\{"type":"function","function":{"name":"todo","description":"Keep the steps of a long task. Send the whole list each time: it replaces the last one and is returned.","parameters":{"type":"object","properties":{"items":{"type":"array","description":"The whole list, not a delta","items":{"type":"object","properties":{"text":{"type":"string","description":"What the step is to do"},"status":{"type":"string","enum":["pending","doing","done"],"description":"Where the step stands"}},"required":["text","status"]}}},"required":["items"]}}},
-    \\{"type":"function","function":{"name":"outline","description":"Extract compact symbol signatures for a file or directory repo-map (Zig, Rust, Go, C/C++, Python, JS/TS, Shell, Markdown). Skips credentials files.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"File or directory, e.g. . or src/main.zig"},"max_files":{"type":"integer","description":"Max files to scan in directory mode, default 40"},"max_symbols":{"type":"integer","description":"Max symbols per file, default 60"}},"required":["path"]}}}
+    \\{"type":"function","function":{"name":"bash","description":"POSIX sh -c in cwd","parameters":{"type":"object","properties":{"command":{"type":"string"},"timeout_ms":{"type":"integer","description":"ms, default 120000, at most 600000"}},"required":["command"]}}},
+    \\{"type":"function","function":{"name":"read","description":"Read file","parameters":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","description":"1-based line"},"limit":{"type":"integer"}},"required":["path"]}}},
+    \\{"type":"function","function":{"name":"write","description":"Write file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
+    \\{"type":"function","function":{"name":"edit","description":"Exact replace","parameters":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},
+    \\{"type":"function","function":{"name":"multi_edit","description":"Atomic batch edits","parameters":{"type":"object","properties":{"edits":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"old_string":{"type":"string"},"new_string":{"type":"string"},"replace_all":{"type":"boolean"}},"required":["path","old_string","new_string"]}}},"required":["edits"]}}},
+    \\{"type":"function","function":{"name":"search","description":"ripgrep search","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"glob":{"type":"string"}},"required":["pattern"]}}},
+    \\{"type":"function","function":{"name":"ast","description":"ast-grep search/rewrite","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"lang":{"type":"string"},"path":{"type":"string"},"rewrite":{"type":"string"}},"required":["pattern","lang"]}}},
+    \\{"type":"function","function":{"name":"git","description":"Read-only git","parameters":{"type":"object","properties":{"cmd":{"type":"string","enum":["status","diff","log","show","blame"]},"path":{"type":"string"},"rev":{"type":"string"},"limit":{"type":"integer","description":"default 400"}},"required":["cmd"]}}},
+    \\{"type":"function","function":{"name":"todo","description":"Replace task list","parameters":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"text":{"type":"string"},"status":{"type":"string","enum":["pending","doing","done"]}},"required":["text","status"]}}},"required":["items"]}}},
+    \\{"type":"function","function":{"name":"outline","description":"Symbol outline","parameters":{"type":"object","properties":{"path":{"type":"string"},"max_files":{"type":"integer"},"max_symbols":{"type":"integer"}},"required":["path"]}}},
+    \\{"type":"function","function":{"name":"glob","description":"Find files by glob","parameters":{"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"},"limit":{"type":"integer"}},"required":["pattern"]}}},
+    \\{"type":"function","function":{"name":"tree","description":"Dir tree","parameters":{"type":"object","properties":{"path":{"type":"string"},"depth":{"type":"integer"},"limit":{"type":"integer"},"sizes":{"type":"boolean"}},"required":["path"]}}},
+    \\{"type":"function","function":{"name":"read_many","description":"Batch read files","parameters":{"type":"object","properties":{"files":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"]}},"max_bytes":{"type":"integer"}},"required":["files"]}}},
+    \\{"type":"function","function":{"name":"diff","description":"Unified diff","parameters":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"},"context":{"type":"integer"}},"required":["a","b"]}}},
+    \\{"type":"function","function":{"name":"apply_patch","description":"Apply unified diff","parameters":{"type":"object","properties":{"patch":{"type":"string"}},"required":["patch"]}}},
+    \\{"type":"function","function":{"name":"json_edit","description":"JSON Pointer edit","parameters":{"type":"object","properties":{"path":{"type":"string"},"op":{"type":"string","enum":["get","set","delete","append"]},"pointer":{"type":"string"},"value":{"type":"string"}},"required":["path","op","pointer"]}}},
+    \\{"type":"function","function":{"name":"memory","description":"Persistent notes","parameters":{"type":"object","properties":{"op":{"type":"string","enum":["get","set","delete","list"]},"key":{"type":"string"},"value":{"type":"string"}},"required":["op"]}}},
+    \\{"type":"function","function":{"name":"file_ops","description":"mv/cp/rm/mkdir","parameters":{"type":"object","properties":{"op":{"type":"string","enum":["mv","cp","rm","mkdir"]},"path":{"type":"string"},"dest":{"type":"string"},"recursive":{"type":"boolean"}},"required":["op","path"]}}},
+    \\{"type":"function","function":{"name":"stat","description":"File metadata","parameters":{"type":"object","properties":{"path":{"type":"string"},"lines":{"type":"boolean"}},"required":["path"]}}},
+    \\{"type":"function","function":{"name":"find_symbol","description":"Find symbol defs","parameters":{"type":"object","properties":{"query":{"type":"string"},"path":{"type":"string"},"exact":{"type":"boolean"},"limit":{"type":"integer"}},"required":["query"]}}},
+    \\{"type":"function","function":{"name":"think","description":"Scratchpad","parameters":{"type":"object","properties":{"thought":{"type":"string"}},"required":["thought"]}}}
     \\]
 ;
 
 const fetch_tool_json_raw =
-    \\{"type":"function","function":{"name":"fetch","description":"Fetch a public HTTP/HTTPS URL and return plain text (HTML stripped, private/loopback hosts blocked).","parameters":{"type":"object","properties":{"url":{"type":"string","description":"HTTP or HTTPS URL"},"max_bytes":{"type":"integer","description":"Max response bytes, default 32768"}},"required":["url"]}}}
+    \\{"type":"function","function":{"name":"fetch","description":"HTTP GET text","parameters":{"type":"object","properties":{"url":{"type":"string"},"max_bytes":{"type":"integer"}},"required":["url"]}}}
 ;
 const subagent_tool_json_raw =
-    \\{"type":"function","function":{"name":"subagent","description":"Run a scoped child microagent with isolated context and capped turn budget for exploration or subtasks.","parameters":{"type":"object","properties":{"prompt":{"type":"string","description":"Task prompt for the child agent"},"max_turns":{"type":"integer","description":"Max turns for child agent (1-32, default 8)"},"timeout_ms":{"type":"integer","description":"Timeout in ms (default 60000)"}},"required":["prompt"]}}}
+    \\{"type":"function","function":{"name":"subagent","description":"Child agent","parameters":{"type":"object","properties":{"prompt":{"type":"string"},"max_turns":{"type":"integer"},"timeout_ms":{"type":"integer"}},"required":["prompt"]}}}
 ;
 const lsp_tool_json_raw =
-    \\{"type":"function","function":{"name":"lsp","description":"Query the configured [lsp] language server for compiler/type diagnostics on a file.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"Source file path to check"}},"required":["path"]}}}
+    \\{"type":"function","function":{"name":"lsp","description":"LSP diagnostics","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}
+;
+const bg_process_tool_json_raw =
+    \\{"type":"function","function":{"name":"bg_process","description":"Bg sh start/logs/list/stop","parameters":{"type":"object","properties":{"op":{"type":"string","enum":["start","logs","list","stop"]},"command":{"type":"string"},"id":{"type":"integer"},"tail_bytes":{"type":"integer"}},"required":["op"]}}}
+;
+const http_tool_json_raw =
+    \\{"type":"function","function":{"name":"http","description":"HTTP request","parameters":{"type":"object","properties":{"url":{"type":"string"},"method":{"type":"string","enum":["GET","POST","PUT","DELETE","PATCH","HEAD"]},"headers":{"type":"object"},"body":{"type":"string"},"allow_loopback":{"type":"boolean"},"max_bytes":{"type":"integer"}},"required":["url"]}}}
+;
+const ask_user_tool_json_raw =
+    \\{"type":"function","function":{"name":"ask_user","description":"Ask user","parameters":{"type":"object","properties":{"question":{"type":"string"},"choices":{"type":"array","items":{"type":"string"}}},"required":["question"]}}}
 ;
 var runtime_fetch_enabled: bool = false;
 var runtime_subagent_enabled: bool = false;
 var runtime_lsp: config_mod.Lsp = .{};
+var runtime_bg_process_enabled: bool = false;
+var runtime_http_enabled: bool = false;
+var runtime_ask_user_enabled: bool = false;
 
 fn fetchToolJson() []const u8 {
     return chat_mod.coldBytes(fetch_tool_json_raw);
@@ -262,6 +299,15 @@ fn subagentToolJson() []const u8 {
 }
 fn lspToolJson() []const u8 {
     return chat_mod.coldBytes(lsp_tool_json_raw);
+}
+fn bgProcessToolJson() []const u8 {
+    return chat_mod.coldBytes(bg_process_tool_json_raw);
+}
+fn httpToolJson() []const u8 {
+    return chat_mod.coldBytes(http_tool_json_raw);
+}
+fn askUserToolJson() []const u8 {
+    return chat_mod.coldBytes(ask_user_tool_json_raw);
 }
 
 /// What the command line asked the binary to do before it does any work.
@@ -324,6 +370,9 @@ const Options = struct {
     image_count: usize = 0,
     fetch_enabled: bool = false,
     subagent_enabled: bool = false,
+    bg_process_enabled: bool = false,
+    http_enabled: bool = false,
+    ask_user_enabled: bool = false,
     lsp: config_mod.Lsp = .{},
     repl: bool = false,
     model: []const u8 = default_model,
@@ -771,10 +820,17 @@ fn runMain(init: std.process.Init) !u8 {
     opts.hooks = loaded.hooks;
     opts.fetch_enabled = loaded.fetch;
     opts.subagent_enabled = loaded.subagent;
+    opts.bg_process_enabled = loaded.bg_process;
+    opts.http_enabled = loaded.http;
+    opts.ask_user_enabled = loaded.ask_user;
     opts.lsp = loaded.lsp;
     runtime_fetch_enabled = loaded.fetch;
     runtime_subagent_enabled = loaded.subagent;
+    runtime_bg_process_enabled = loaded.bg_process;
+    runtime_http_enabled = loaded.http;
+    runtime_ask_user_enabled = loaded.ask_user;
     runtime_lsp = loaded.lsp;
+    defer if (runtime_bg_process_enabled) bg_process_mod.stopAll(io);
     net.setSyncWrites(loaded.fsync);
     if (opts.sandbox.enabled) {
         try ensureSessionDir(io, arena, init.environ_map, opts.session_dir);
@@ -3153,6 +3209,9 @@ const LoadedConfig = struct {
     fsync: bool = false,
     fetch: bool = false,
     subagent: bool = false,
+    bg_process: bool = false,
+    http: bool = false,
+    ask_user: bool = false,
     lsp: config_mod.Lsp = .{},
     base_url: []const u8,
     api_key: []const u8,
@@ -3206,6 +3265,9 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .fsync = parsed.fsync,
         .fetch = parsed.fetch,
         .subagent = parsed.subagent,
+        .bg_process = parsed.bg_process,
+        .http = parsed.http,
+        .ask_user = parsed.ask_user,
         .lsp = parsed.lsp,
         .base_url = parsed.base_url,
         .api_key = parsed.api_key,
@@ -5398,13 +5460,16 @@ fn builtinToolsJson(arena: std.mem.Allocator, disabled: std.EnumSet(chat_mod.Too
 /// `skill` tool, or one a connected MCP server lists. A run that offers none
 /// sends no `tools` member and no coding-agent prompt (`systemText`).
 fn offersTools(opts: Options) bool {
-    return opts.disabled_tools.count() != chat_mod.tools().len or opts.skills.items.len != 0 or opts.mcp.toolCount() != 0 or opts.fetch_enabled or opts.subagent_enabled or opts.lsp.isEnabled();
+    return opts.disabled_tools.count() != chat_mod.tools().len or opts.skills.items.len != 0 or opts.mcp.toolCount() != 0 or opts.fetch_enabled or opts.subagent_enabled or opts.bg_process_enabled or opts.http_enabled or opts.ask_user_enabled or opts.lsp.isEnabled();
 }
 
 fn extraToolsJson(arena: std.mem.Allocator, opts: Options) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     if (opts.fetch_enabled) try parts.append(arena, fetchToolJson());
     if (opts.subagent_enabled) try parts.append(arena, subagentToolJson());
+    if (opts.bg_process_enabled) try parts.append(arena, bgProcessToolJson());
+    if (opts.http_enabled) try parts.append(arena, httpToolJson());
+    if (opts.ask_user_enabled) try parts.append(arena, askUserToolJson());
     if (opts.lsp.isEnabled()) try parts.append(arena, lspToolJson());
     if (opts.skills.items.len != 0) try parts.append(arena, skill_mod.tool_json);
     const remote = try opts.mcp.toolsJson(arena);
@@ -5452,8 +5517,8 @@ fn writeBodyPrefix(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options) !
 fn writeBodyPrefixWithTtl(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Options, ttl: ?config_mod.CacheTtl) !void {
     try w.writeAll("{\"model\":");
     try chat_mod.writeJsonString(w, opts.model);
-    // Common fast path: default built-in tools, no MCP/skills/fetch/subagent/lsp, no cache breakpoint on tools.
-    if (opts.disabled_tools.count() == 0 and opts.mcp.items.len == 0 and opts.skills.items.len == 0 and !opts.fetch_enabled and !opts.subagent_enabled and !opts.lsp.isEnabled() and ttl == null) {
+    // Common fast path: default built-in tools, no MCP/skills/fetch/subagent/bg_process/http/ask_user/lsp, no cache breakpoint on tools.
+    if (opts.disabled_tools.count() == 0 and opts.mcp.items.len == 0 and opts.skills.items.len == 0 and !opts.fetch_enabled and !opts.subagent_enabled and !opts.bg_process_enabled and !opts.http_enabled and !opts.ask_user_enabled and !opts.lsp.isEnabled() and ttl == null) {
         try w.writeAll(",\"tools\":");
         try w.writeAll(tools_json);
         try w.writeAll(if (opts.impersonate == .opencode)
@@ -7056,6 +7121,18 @@ fn dispatchCall(
         if (!runtime_subagent_enabled) return "error: subagent is disabled; set subagent = true in config.toml";
         return tool_mod.runSubagentTool(io, arena, call.args.items, tool_env);
     }
+    if (std.mem.eql(u8, call.name, "bg_process")) {
+        if (!runtime_bg_process_enabled) return "error: bg_process is disabled; set bg_process = true in config.toml";
+        return tool_mod.runBgProcessTool(io, arena, call.args.items, tool_env);
+    }
+    if (std.mem.eql(u8, call.name, "http")) {
+        if (!runtime_http_enabled) return "error: http is disabled; set http = true in config.toml";
+        return tool_mod.runHttpTool(io, arena, call.args.items, tool_env);
+    }
+    if (std.mem.eql(u8, call.name, "ask_user")) {
+        if (!runtime_ask_user_enabled) return "error: ask_user is disabled; set ask_user = true in config.toml";
+        return tool_mod.runAskUserTool(io, arena, call.args.items, tool_env);
+    }
     if (std.mem.eql(u8, call.name, "lsp")) {
         const cmd = runtime_lsp.command orelse return "error: lsp is not configured; set [lsp] command in config.toml";
         return tool_mod.runLspTool(io, arena, call.args.items, cmd, runtime_lsp.timeout_ms, tool_env);
@@ -7292,6 +7369,13 @@ fn isParallelReadOnly(name: []const u8, edit: bool) bool {
         std.mem.eql(u8, name, "git") or
         std.mem.eql(u8, name, "ast") or
         std.mem.eql(u8, name, "outline") or
+        std.mem.eql(u8, name, "glob") or
+        std.mem.eql(u8, name, "tree") or
+        std.mem.eql(u8, name, "read_many") or
+        std.mem.eql(u8, name, "diff") or
+        std.mem.eql(u8, name, "stat") or
+        std.mem.eql(u8, name, "find_symbol") or
+        std.mem.eql(u8, name, "think") or
         std.mem.eql(u8, name, "fetch") or
         std.mem.eql(u8, name, "lsp") or
         std.mem.eql(u8, name, skill_mod.tool_name);
@@ -7605,15 +7689,29 @@ test {
     // The instruction benchmark counts this single unfiltered reference block.
     _ = @import("copy");
     _ = acp_mod;
+    _ = ask_user_mod;
     _ = chat_mod;
     _ = clispec;
     _ = config_mod;
+    _ = bg_process_mod;
+    _ = diff_mod;
     _ = fetch_mod;
+    _ = file_ops_mod;
+    _ = find_symbol_mod;
+    _ = glob_mod;
     _ = hooks_mod;
+    _ = http_tool_mod;
     _ = image_mod;
+    _ = json_edit_mod;
     _ = lsp_mod;
+    _ = memory_mod;
     _ = outline_mod;
+    _ = patch_mod;
+    _ = stat_mod;
+    _ = think_mod;
+    _ = read_many_mod;
     _ = subagent_mod;
+    _ = tree_mod;
     _ = mcp_mod;
     _ = net;
     _ = otel_mod;
@@ -8885,6 +8983,17 @@ test "conversation and tool schema serialize as one valid request body" {
         .{ "git", "error: missing cmd" },
         .{ "bash", "error: missing command" },
         .{ "outline", "error: missing path" },
+        .{ "glob", "error: missing pattern" },
+        .{ "tree", "error: missing path" },
+        .{ "read_many", "error: missing files" },
+        .{ "diff", "error: missing a" },
+        .{ "apply_patch", "error: missing patch" },
+        .{ "json_edit", "error: missing path" },
+        .{ "memory", "error: missing op" },
+        .{ "file_ops", "error: missing op" },
+        .{ "stat", "error: missing path" },
+        .{ "find_symbol", "error: missing query" },
+        .{ "think", "error: missing thought" },
     });
 
     const tools = root.get("tools").?.array;
@@ -9231,41 +9340,36 @@ test "the tool schema sits inside the cacheable prefix, not behind the conversat
     try std.testing.expectEqualStrings(tools_json, body[tools_at + 8 ..][0..tools_json.len]);
 }
 
-// Every parameter the schema names says what it is for. A tool's `description`
-// explains the tool, and a bare `"path"` or `"content"` under it leaves the
-// model guessing what the argument holds: `content` is the whole file or a
-// fragment, `edits` is the whole list or a delta, and nothing on the wire says
-// which. Those are the only words the model reads about an argument, so a
-// parameter that declares none is a contract this side left out.
-test "every parameter the tool schema names is described" {
-    // The schema is a list of functions, so a walk of it is a walk of every
-    // `properties` object it holds, at any depth: an item object inside an
-    // array declares arguments too, and the ones `multi_edit` and `todo` take
-    // live there rather than beside it.
+// Tool schemas sent to the model are intentionally ultra-terse to minimize
+// prompt tokens: every tool has a concise non-empty `description`, every
+// parameter declares a `type`, and any parameter `description` present (only
+// where the name alone is insufficient, such as numeric defaults) is non-empty.
+test "every tool in the schema has a terse description and typed parameters" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const parsed = try std.json.parseFromSlice(std.json.Value, arena_state.allocator(), tools_json, .{});
 
+    try std.testing.expect(parsed.value == .array);
+    for (parsed.value.array.items) |item| {
+        const fn_obj = item.object.get("function").?.object;
+        const desc = fn_obj.get("description").?.string;
+        try std.testing.expect(desc.len > 0 and desc.len <= 80);
+    }
+
     var found: usize = 0;
-    var described: usize = 0;
-    var undeclared: std.ArrayList([]const u8) = .empty;
-    try checkParameters(arena_state.allocator(), parsed.value, &found, &described, &undeclared);
-    // The walk has to have reached something, or a schema written in a shape
-    // this walk cannot see would pass by finding nothing.
+    var untyped: std.ArrayList([]const u8) = .empty;
+    try checkParameters(arena_state.allocator(), parsed.value, &found, &untyped);
     try std.testing.expect(found > 0);
-    try std.testing.expectEqualSlices([]const u8, &.{}, undeclared.items);
-    try std.testing.expectEqual(found, described);
+    try std.testing.expectEqualSlices([]const u8, &.{}, untyped.items);
 }
 
-/// Every `properties` object the value holds, and the ones whose members all
-/// carry a `description`. `undeclared` collects the arguments left bare, so a
-/// failure names the argument rather than only a count.
+/// Every `properties` object the value holds must declare a `type` on each
+/// member, and any optional `description` must be non-empty.
 fn checkParameters(
     arena: std.mem.Allocator,
     value: std.json.Value,
     found: *usize,
-    described: *usize,
-    undeclared: *std.ArrayList([]const u8),
+    untyped: *std.ArrayList([]const u8),
 ) !void {
     switch (value) {
         .object => |obj| {
@@ -9276,26 +9380,28 @@ fn checkParameters(
                     if (entry.value_ptr.* == .object) properties = entry.value_ptr.*.object;
                     continue;
                 }
-                // Anything else can hold a nested schema, so the walk is not
-                // only over the object that names `properties`.
-                try checkParameters(arena, entry.value_ptr.*, found, described, undeclared);
+                try checkParameters(arena, entry.value_ptr.*, found, untyped);
             }
             if (properties) |props| {
                 found.* += 1;
-                var complete = true;
                 var names = props.iterator();
                 while (names.next()) |arg| {
                     if (arg.value_ptr.* != .object) continue;
-                    if (arg.value_ptr.*.object.get("description") == null) {
-                        complete = false;
-                        try undeclared.append(arena, arg.key_ptr.*);
+                    const prop_obj = arg.value_ptr.*.object;
+                    if (prop_obj.get("type") == null) {
+                        try untyped.append(arena, arg.key_ptr.*);
                     }
+                    if (prop_obj.get("description")) |d| {
+                        if (d != .string or d.string.len == 0) {
+                            try untyped.append(arena, arg.key_ptr.*);
+                        }
+                    }
+                    try checkParameters(arena, arg.value_ptr.*, found, untyped);
                 }
-                if (complete) described.* += 1;
             }
         },
         .array => |items| for (items.items) |item| {
-            try checkParameters(arena, item, found, described, undeclared);
+            try checkParameters(arena, item, found, untyped);
         },
         else => {},
     }
@@ -12283,7 +12389,14 @@ test "the usage reference names every tool a [tools.<name>] table takes, and cou
         }
     }
 
-    const count_words = [_][]const u8{ "", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen" };
+    const count_words = [_][]const u8{
+        "",            "one",        "two",        "three",        "four",
+        "five",        "six",        "seven",      "eight",        "nine",
+        "ten",         "eleven",     "twelve",     "thirteen",     "fourteen",
+        "fifteen",     "sixteen",    "seventeen",  "eighteen",     "nineteen",
+        "twenty",      "twenty-one", "twenty-two", "twenty-three", "twenty-four",
+        "twenty-five",
+    };
     if (count >= count_words.len) return error.TestUnexpectedResult;
     const anchor = "A table name that is not one of the ";
     const at = std.mem.indexOf(u8, doc, anchor) orelse {
@@ -12338,7 +12451,7 @@ test "the import graph is a DAG with no edge from a module to one above it" {
         .{ .name = "net", .imports = &.{"chat"} },
         .{ .name = "sandbox", .imports = &.{ "net", "chat" } },
         .{ .name = "session", .imports = &.{ "net", "chat" } },
-        .{ .name = "tool", .imports = &.{ "fetch", "image", "lsp", "outline", "subagent", "net", "chat", "sandbox" } },
+        .{ .name = "tool", .imports = &.{ "ask_user", "bg_process", "diff", "fetch", "file_ops", "find_symbol", "glob", "http_tool", "image", "json_edit", "lsp", "memory", "outline", "patch", "read_many", "stat", "subagent", "think", "tree", "net", "chat", "sandbox" } },
         .{ .name = "skill", .imports = &.{ "net", "chat" } },
         .{ .name = "mcp", .imports = &.{ "tool", "net", "chat" } },
         .{ .name = "config", .imports = &.{ "mcp", "chat" } },
@@ -12350,12 +12463,26 @@ test "the import graph is a DAG with no edge from a module to one above it" {
         .{ .name = "update", .imports = &.{ "clispec", "net", "chat" } },
         .{ .name = "setup", .imports = &.{ "config", "mcp", "net", "chat" } },
         .{ .name = "hooks", .imports = &.{"chat"} },
+        .{ .name = "ask_user", .imports = &.{} },
+        .{ .name = "bg_process", .imports = &.{} },
+        .{ .name = "diff", .imports = &.{} },
         .{ .name = "fetch", .imports = &.{} },
+        .{ .name = "file_ops", .imports = &.{} },
+        .{ .name = "find_symbol", .imports = &.{"outline"} },
+        .{ .name = "glob", .imports = &.{} },
+        .{ .name = "http_tool", .imports = &.{"fetch"} },
+        .{ .name = "json_edit", .imports = &.{} },
+        .{ .name = "memory", .imports = &.{} },
         .{ .name = "outline", .imports = &.{} },
+        .{ .name = "patch", .imports = &.{} },
+        .{ .name = "read_many", .imports = &.{} },
+        .{ .name = "stat", .imports = &.{} },
+        .{ .name = "think", .imports = &.{} },
+        .{ .name = "tree", .imports = &.{} },
         .{ .name = "image", .imports = &.{"chat"} },
         .{ .name = "subagent", .imports = &.{} },
         .{ .name = "lsp", .imports = &.{} },
-        .{ .name = "main", .imports = &.{ "acp", "chat", "clispec", "config", "conversation", "fetch", "hooks", "image", "lsp", "mcp", "net", "otel", "outline", "session", "setup", "sandbox", "skill", "stream", "subagent", "tool", "update" } },
+        .{ .name = "main", .imports = &.{ "acp", "ask_user", "bg_process", "chat", "clispec", "config", "conversation", "diff", "fetch", "file_ops", "find_symbol", "glob", "hooks", "http_tool", "image", "json_edit", "lsp", "mcp", "memory", "net", "otel", "outline", "patch", "read_many", "session", "setup", "sandbox", "skill", "stat", "stream", "subagent", "think", "tool", "tree", "update" } },
     };
     var src_dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
     defer src_dir.close(io);
@@ -12408,18 +12535,31 @@ test "the import graph is a DAG with no edge from a module to one above it" {
                 // The const name each stem is imported as in src/main.zig.
                 const table = [_]struct { stem: []const u8, ref: []const u8 }{
                     .{ .stem = "acp", .ref = "acp_mod" },
+                    .{ .stem = "ask_user", .ref = "ask_user_mod" },
+                    .{ .stem = "bg_process", .ref = "bg_process_mod" },
                     .{ .stem = "chat", .ref = "chat_mod" },
                     .{ .stem = "clispec", .ref = "clispec" },
                     .{ .stem = "config", .ref = "config_mod" },
                     .{ .stem = "conversation", .ref = "conversation_mod" },
+                    .{ .stem = "diff", .ref = "diff_mod" },
                     .{ .stem = "fetch", .ref = "fetch_mod" },
+                    .{ .stem = "file_ops", .ref = "file_ops_mod" },
+                    .{ .stem = "find_symbol", .ref = "find_symbol_mod" },
+                    .{ .stem = "glob", .ref = "glob_mod" },
                     .{ .stem = "hooks", .ref = "hooks_mod" },
+                    .{ .stem = "http_tool", .ref = "http_tool_mod" },
                     .{ .stem = "image", .ref = "image_mod" },
+                    .{ .stem = "json_edit", .ref = "json_edit_mod" },
                     .{ .stem = "lsp", .ref = "lsp_mod" },
                     .{ .stem = "mcp", .ref = "mcp_mod" },
+                    .{ .stem = "memory", .ref = "memory_mod" },
                     .{ .stem = "net", .ref = "net" },
                     .{ .stem = "otel", .ref = "otel_mod" },
                     .{ .stem = "outline", .ref = "outline_mod" },
+                    .{ .stem = "patch", .ref = "patch_mod" },
+                    .{ .stem = "read_many", .ref = "read_many_mod" },
+                    .{ .stem = "stat", .ref = "stat_mod" },
+                    .{ .stem = "think", .ref = "think_mod" },
                     .{ .stem = "sandbox", .ref = "sandbox_mod" },
                     .{ .stem = "session", .ref = "session_mod" },
                     .{ .stem = "setup", .ref = "setup_mod" },
@@ -12427,6 +12567,7 @@ test "the import graph is a DAG with no edge from a module to one above it" {
                     .{ .stem = "stream", .ref = "stream_mod" },
                     .{ .stem = "subagent", .ref = "subagent_mod" },
                     .{ .stem = "tool", .ref = "tool_mod" },
+                    .{ .stem = "tree", .ref = "tree_mod" },
                     .{ .stem = "update", .ref = "update_mod" },
                 };
                 const ref_name: []const u8 = for (table) |row2| {
@@ -12717,13 +12858,13 @@ test "the built-in schema is the constant unless the config turned a tool off" {
     const body = try std.mem.concat(arena, u8, &.{ prefix, "[]}" });
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
     const tools = parsed.object.get("tools").?.array;
-    const expected = [_][]const u8{ "read", "write", "edit", "multi_edit", "search", "git", "outline" };
+    const expected = [_][]const u8{ "read", "write", "edit", "multi_edit", "search", "git", "outline", "glob", "tree", "read_many", "diff", "apply_patch", "json_edit", "memory", "file_ops", "stat", "find_symbol", "think" };
     try std.testing.expectEqual(expected.len, tools.items.len);
     for (expected, tools.items) |name, entry| {
         try std.testing.expectEqualStrings(name, entry.object.get("function").?.object.get("name").?.string);
     }
     // What an entry says is untouched: the filter drops entries, it does not rewrite them.
-    try std.testing.expect(std.mem.indexOf(u8, prefix, "\"name\":\"git\",\"description\":\"Read repository state") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prefix, "\"name\":\"git\",\"description\":\"Read-only git") != null);
     try std.testing.expect(std.mem.indexOf(u8, prefix, "\"name\":\"ast\"") == null);
 
     // A skill and a server's tools still follow the built-ins, and the array
@@ -12743,7 +12884,7 @@ test "the built-in schema is the constant unless the config turned a tool off" {
     };
     const extras_body = try buildBody(arena, with_extras, "[");
     const extras = (try std.json.parseFromSliceLeaky(std.json.Value, arena, extras_body, .{})).object.get("tools").?.array;
-    const extra_names = [_][]const u8{ "read", "write", "edit", "multi_edit", "search", "git", "outline", "skill", "mcp__srv__echo" };
+    const extra_names = [_][]const u8{ "read", "write", "edit", "multi_edit", "search", "git", "outline", "glob", "tree", "read_many", "diff", "apply_patch", "json_edit", "memory", "file_ops", "stat", "find_symbol", "think", "skill", "mcp__srv__echo" };
     try std.testing.expectEqual(extra_names.len, extras.items.len);
     for (extra_names, extras.items) |name, entry| {
         try std.testing.expectEqualStrings(name, entry.object.get("function").?.object.get("name").?.string);
@@ -12810,7 +12951,7 @@ test "a config the tool tables make unusable stops the run with the fix named" {
     const typo = toolConfigError(arena, load(arena, "[tools.serach]\nenabled = false\n")).?;
     try std.testing.expect(std.mem.indexOf(u8, typo, "/home/u/.microagent/config.toml") != null);
     try std.testing.expect(std.mem.indexOf(u8, typo, "[tools.serach] is not a tool") != null);
-    try std.testing.expect(std.mem.indexOf(u8, typo, "bash, read, write, edit, multi_edit, search, ast, git, todo, outline, web_search, context7, grep_app") != null);
+    try std.testing.expect(std.mem.indexOf(u8, typo, "bash, read, write, edit, multi_edit, search, ast, git, todo, outline, glob, tree, read_many, diff, apply_patch, json_edit, memory, file_ops, stat, find_symbol, think, web_search, context7, grep_app") != null);
 
     const bad = toolConfigError(arena, load(arena, "[tools.grep_app]\nenabled = true\ntimeout = 0\n")).?;
     try std.testing.expect(std.mem.indexOf(u8, bad, "timeout in [tools.grep_app]") != null);

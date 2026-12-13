@@ -284,6 +284,16 @@ runnable check behind for non-trivial logic.
 # Default false (0 kB RSS overhead when off).
 # subagent = false
 
+# Opt-in background process manager (`bg_process`: start/logs/list/stop).
+# Default false (0 kB RSS overhead when off).
+# bg_process = false
+
+# Opt-in minimal HTTP client (`http`: GET/POST/PUT/DELETE/PATCH/HEAD).
+# http = false
+
+# Opt-in interactive clarification tool (`ask_user`; requires TTY / --repl).
+# ask_user = false
+
 # Opt-in lightweight LSP diagnostics server (stdio JSON-RPC).
 # Default unconfigured (0 kB RSS overhead when off).
 # [lsp]

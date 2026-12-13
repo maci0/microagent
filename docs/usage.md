@@ -516,7 +516,7 @@ first run and every run after it send the same system prompt. A path named by `-
 `MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr: at the default path the run continues on the
 defaults, but a path named by flag or environment stops the run before the first request rather than
-silently falling back (`namedConfigError`, `src/main.zig:3931`). A
+silently falling back (`namedConfigError`, `src/main.zig:3993`). A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
@@ -856,7 +856,7 @@ limit the file asked for. What a remote server returns is untrusted text like an
 ### Tool set
 
 `[tools.<name>]` switches a tool on or off and sets what a remote tool takes. The names are the
-built-ins (`bash`, `read`, `write`, `edit`, `multi_edit`, `search`, `ast`, `git`, `todo`, `outline`) and the
+built-ins (`bash`, `read`, `write`, `edit`, `multi_edit`, `search`, `ast`, `git`, `todo`, `outline`, `glob`, `tree`, `read_many`, `diff`, `apply_patch`, `json_edit`, `memory`, `file_ops`, `stat`, `find_symbol`, `think`) and the
 four presets (`web_search`, `context7`, `grep_app`, `deepwiki`).
 
 ```toml
@@ -933,7 +933,7 @@ nothing belonging to the repository under review goes in one. A public repositor
 different thing from the tree under review and is what the DeepWiki tools are for: a repository name
 is how that wiki is addressed.
 
-**Mistakes.** A table name that is not one of the fourteen above, a value a key cannot take, and a
+**Mistakes.** A table name that is not one of the twenty-five above, a value a key cannot take, and a
 config that disables every built-in stop the run before any request, with exit status 2 and a message
 naming the config path and the bad name or key; the message for a bad name lists the valid ones. A
 misspelled name never leaves a tool in a state the file did not ask for. A key the table does not
@@ -1022,6 +1022,17 @@ them off ([tool set](#tool-set)).
 | `git` | read-only `status`, `diff`, `log`, `show`, `blame`, capped at 400 lines; a credentials path is refused, `show` is asked for the hash, date and subject rather than the author and committer header lines, and the name on a `blame` line is cut out of it. |
 | `todo` | keeps the steps of a long task: the whole list, each `pending`, `doing` or `done`, replaces the last one and is returned. |
 | `outline` | extracts compact symbol signatures (`L<line>: <sig>`) for a file or directory repo-map (Zig, Rust, Go, C/C++, Python, JS/TS, Shell, Markdown). Refuses credentials files. |
+| `glob` | finds files matching a glob pattern (`*`, `?`, `**`), skipping VCS/build/hidden directories and credentials files. |
+| `tree` | renders a bounded ASCII directory tree (configurable depth and entry cap), skipping VCS/build/hidden directories and credentials files. |
+| `read_many` | reads multiple files (with optional line ranges) in one call under a shared byte budget; refuses credentials files. |
+| `diff` | computes a unified diff between two files or strings. Refuses credentials files. |
+| `apply_patch` | applies a unified diff patch (`---`/`+++`/`@@`) with ±2-line fuzz atomically across one or more files; honors credentials and sandbox roots. |
+| `json_edit` | reads or edits JSON files (`.json`, `.ipynb`, `package.json`, etc.) via RFC 6901 JSON Pointer (`get`, `set`, `delete`, `append`); honors credentials and sandbox roots. |
+| `memory` | persistent per-project key-value notes in `.microagent/memory/<key>.md` (`list`, `get`, `set`, `delete`) with secret-detection guard. |
+| `file_ops` | native filesystem operations (`mv`, `cp`, `rm`, `mkdir`) without spawning `/bin/sh`; honors credentials and sandbox roots. |
+| `stat` | file and directory metadata (`kind`, `size`, `lines`, `mode`, `mtime`, `symlink_target`); refuses credentials files. |
+| `find_symbol` | repo-wide symbol definition search reusing the `outline` parser across supported languages; skips VCS/build/hidden dirs and credentials files. |
+| `think` | zero-side-effect structured scratchpad (`{thought}`) returning `"ok"`. |
 
 A config can add two more kinds: the `skill` tool when a skills root held something, and one
 `mcp__<server>__<tool>` per tool an MCP server reported, local, `url` or preset.
@@ -1460,7 +1471,7 @@ pass `--config` explicitly to set up a file in that case.
 A missing file is created from the embedded `config.example.toml` template
 with mode 600. Questions cover the provider API base URL, model, optional API
 key, system prompt addendum, repository instructions, skills, workspace
-sandbox, the ten built-in tools and the four remote tool presets. Enabling a
+sandbox, the twenty-one built-in tools and the four remote tool presets. Enabling a
 remote preset also asks for its endpoint and optional API key environment
 variable. URLs must use HTTPS or HTTP on loopback, without embedded credentials.
 

@@ -14,6 +14,65 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.58.0] - 2026-12-12
+
+### Added
+
+- **11 new zero-RSS-overhead built-in tools** (`src/glob.zig`, `src/tree.zig`,
+  `src/read_many.zig`, `src/diff.zig`, `src/patch.zig`, `src/json_edit.zig`,
+  `src/memory.zig`, `src/file_ops.zig`, `src/stat.zig`, `src/find_symbol.zig`,
+  `src/think.zig`):
+  - `glob`: iterative non-backtracking glob matcher (`*`, `?`, `**`) with fast-path
+    prefix/suffix matching (`1.43 GB/s` @ 100B), skipping VCS/build/hidden/credential paths.
+  - `tree`: bounded ASCII directory tree renderer with configurable depth/entry cap and
+    optional file sizes (`1.29 GB/s` @ 100B).
+  - `read_many`: single-pass batched multi-file reader with per-file line ranges, shared
+    byte budget, and per-file credential refusal (`3.57 GB/s` @ 100B).
+  - `diff`: SIMD byte-windowed + Wyhash-accelerated Myers unified diff generator
+    (`1.93 GB/s` @ 100B, bounded fallback above 8,192 changed lines).
+  - `apply_patch`: zero-copy unified diff parser and atomic multi-file applier with
+    `+/-2`-line fuzz and `\ No newline at end of file` support (`1.03 GB/s` @ 100B).
+  - `json_edit`: generic RFC 6901 JSON Pointer reader/editor (`get`, `set`, `delete`,
+    `append`, `~0`/`~1`, `/-`) working on `.json`, `.ipynb`, `package.json`, and configs.
+  - `memory`: persistent per-project notes in `.microagent/memory/<key>.md` (`list`,
+    `get`, `set`, `delete`, mode `0600`) with SIMD secret-detection guard (`4.78 GB/s` @ 100B).
+  - `file_ops`: native `mv`, `cp`, `rm`, and `mkdir` without spawning `/bin/sh`, honoring
+    credentials and sandbox writable roots (`2.59 GB/s` @ 100B).
+  - `stat`: file/directory metadata (`kind`, `size`, `mode`, `mtime`, `symlink_target`,
+    and 16-byte SIMD line counter at `5.87 GB/s` @ 100B).
+  - `find_symbol`: repo-wide symbol definition search reusing `src/outline.zig` across
+    all supported languages (`0.84 GB/s` @ 10B, no LSP required).
+  - `think`: zero-alloc structured reasoning scratchpad (`19.15 GB/s` @ 100B).
+- **3 new opt-in zero-cost tools** (`src/bg_process.zig`, `src/http_tool.zig`,
+  `src/ask_user.zig`, `src/config.zig`):
+  - `bg_process = true`: O(1) 8-slot background process manager (`start`/`logs`/`list`/`stop`)
+    with 32 KiB ring buffers and isolated process-group cleanup (`12.73 GB/s` @ 100B).
+  - `http = true`: minimal `GET`/`POST`/`PUT`/`DELETE`/`PATCH`/`HEAD` HTTP client reusing
+    SSRF protection (`fetch.isBlockedHost`) with optional `allow_loopback` (`16.35 GB/s` @ 100B).
+  - `ask_user = true`: interactive clarification prompt with numbered choices on TTY / `--repl`
+    and automatic refusal in headless runs (`11.35 GB/s` @ 100B).
+- **28-tool `1 -> 100B` benchmark suite and Callgrind profiles** (`bench/tools.zig`,
+  `bench/concurrent_all.zig`, `bench/gen_tool_docs.py`, `docs/benchmarks/`,
+  `docs/charts/tools/`):
+  - All 28 tools benchmarked across `1 -> 100B` (30 SVGs, 31 Markdown docs) plus a
+    28-thread concurrent sweep (`28B` aggregate in `24.25 s`, `1.15 GB/s`, flat `14.49 MB` RSS).
+
+### Changed
+
+- **Ultra-terse tool schemas** (`src/main.zig`): compressed all 21 built-in and 6 opt-in
+  tool definitions to the fewest words and letters possible (~65% fewer schema bytes per
+  tool) while preserving required defaults (`bash.timeout_ms`, `git.limit`).
+- **Callgrind-guided optimizations & linker layout** (`src/glob.zig`, `src/diff.zig`,
+  `src/linux-x86_64.ld`):
+  - `glob.matchGlob`: `6.3x` faster (`62.49 us -> 9.97 us`, `0.25 -> 1.43 GB/s`) via O(1)
+    prefix/suffix fast paths for `**/*.ext`, `dir/**`, and `dir/**/*.ext`.
+  - `diff.unifiedDiff`: `3.5x` faster (`24.83 us -> 7.04 us`, `0.55 -> 1.93 GB/s`) via SIMD
+    byte-level prefix/suffix windowing before line splitting.
+  - Refreshed `src/linux-x86_64.ld` via LLD `--Map`, Lackey, and native `INT3` probing:
+    default peak RSS stays flat at **`528 kB`** (1 frame), **`652 kB`** (5,000 frames), and
+    **`1,548 kB`** (50,000 frames) — **0 kB regression** across 14 new tools — with
+    all-features-on RSS at **`1,724 kB` (1.68 MB)**.
+
 ## [0.57.0] - 2026-12-12
 
 ### Added
@@ -4683,7 +4742,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.57.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.58.0...HEAD
+[0.58.0]: https://github.com/maci0/microagent/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/maci0/microagent/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/maci0/microagent/compare/v0.55.0...v0.56.0
 [0.55.0]: https://github.com/maci0/microagent/compare/v0.54.0...v0.55.0

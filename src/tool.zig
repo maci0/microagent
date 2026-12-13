@@ -10,15 +10,29 @@ const builtin = @import("builtin");
 const Io = std.Io;
 
 const chat = @import("chat.zig");
+pub const ask_user = @import("ask_user.zig");
+pub const bg_process = @import("bg_process.zig");
+pub const diff_mod = @import("diff.zig");
 pub const fetch = @import("fetch.zig");
 const fetch_mod = fetch;
+pub const file_ops = @import("file_ops.zig");
+pub const find_symbol = @import("find_symbol.zig");
+pub const glob_mod = @import("glob.zig");
+pub const http_tool = @import("http_tool.zig");
 pub const image = @import("image.zig");
+pub const json_edit = @import("json_edit.zig");
 pub const lsp = @import("lsp.zig");
+pub const memory_mod = @import("memory.zig");
 const net = @import("net.zig");
 pub const outline = @import("outline.zig");
 const outline_mod = outline;
+pub const patch_mod = @import("patch.zig");
+pub const read_many = @import("read_many.zig");
 const sandbox = @import("sandbox.zig");
+pub const stat_mod = @import("stat.zig");
 pub const subagent = @import("subagent.zig");
+pub const think_mod = @import("think.zig");
+pub const tree_mod = @import("tree.zig");
 
 /// The multiple of `max_tool_output` each of a child's two streams is captured
 /// at, so a cut falls on the combined result rather than on one stream of it.
@@ -1448,6 +1462,17 @@ pub fn runTool(
         .git => toolGit(io, arena, args, ceiling_ms, environ_map),
         .todo => toolTodo(arena, args),
         .outline => toolOutline(io, arena, args, environ_map),
+        .glob => toolGlob(io, arena, args),
+        .tree => toolTree(io, arena, args),
+        .read_many => toolReadMany(io, arena, args),
+        .diff => toolDiff(io, arena, args),
+        .apply_patch => toolApplyPatch(io, arena, args, writable_roots),
+        .json_edit => toolJsonEdit(io, arena, args, writable_roots),
+        .memory => toolMemory(io, arena, args, writable_roots),
+        .file_ops => toolFileOps(io, arena, args, writable_roots),
+        .stat => toolStat(io, arena, args),
+        .find_symbol => toolFindSymbol(io, arena, args),
+        .think => toolThink(args),
     };
 }
 
@@ -4421,6 +4446,371 @@ pub noinline fn runLspTool(
         return arena.print("error: lsp failed ({s})", .{@errorName(err)});
     if (diags.len == 0) return "(no diagnostics)";
     return diags;
+}
+
+noinline fn toolGlob(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    @branchHint(.cold);
+    const pattern = chat.str(args.get("pattern")) orelse return "error: missing pattern";
+    if (pattern.len == 0) return "error: missing pattern";
+    const root = chat.str(args.get("path")) orelse ".";
+    const max_results: usize = blk: {
+        const v = countArg(args.get("limit")) orelse glob_mod.default_max_results;
+        break :blk @intCast(@max(1, @min(v, glob_mod.max_allowed_results)));
+    };
+    const out = glob_mod.findFiles(io, arena, if (root.len == 0) "." else root, pattern, max_results) catch |err|
+        return arena.print("error: glob failed ({s})", .{@errorName(err)});
+    if (out.len == 0) return "(no matches)";
+    return out;
+}
+
+noinline fn toolTree(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    @branchHint(.cold);
+    const path = chat.str(args.get("path")) orelse return "error: missing path";
+    if (path.len == 0) return "error: missing path";
+    if (isCredentialPath(path)) return "error: refusing to read credentials file";
+    const depth: usize = blk: {
+        const v = countArg(args.get("depth")) orelse tree_mod.default_max_depth;
+        break :blk @intCast(@max(1, @min(v, 10)));
+    };
+    const max_entries: usize = blk: {
+        const v = countArg(args.get("limit")) orelse tree_mod.default_max_entries;
+        break :blk @intCast(@max(1, @min(v, 1000)));
+    };
+    const sizes = if (args.get("sizes")) |v| (v == .bool and v.bool) else false;
+    const out = tree_mod.renderTree(io, arena, ".", path, depth, max_entries, sizes) catch |err|
+        return arena.print("error: tree failed ({s})", .{@errorName(err)});
+    if (out.len == 0) return "(empty)";
+    return out;
+}
+
+noinline fn toolReadMany(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    @branchHint(.cold);
+    const list = switch (args.get("files") orelse return "error: missing files") {
+        .array => |a| a.items,
+        else => return "error: files must be an array",
+    };
+    if (list.len == 0) return "error: missing files";
+    var specs: std.ArrayList(read_many.FileSpec) = .empty;
+    for (list) |item| {
+        switch (item) {
+            .string => |s| try specs.append(arena, .{ .path = s }),
+            .object => |o| {
+                const p = chat.str(o.get("path")) orelse return "error: file entry missing path";
+                const off: ?usize = if (countArg(o.get("offset"))) |v| @intCast(v) else null;
+                const lim: ?usize = if (countArg(o.get("limit"))) |v| @intCast(v) else null;
+                try specs.append(arena, .{ .path = p, .offset = off, .limit = lim });
+            },
+            else => return "error: file entry must be a string or object",
+        }
+    }
+    const max_bytes: usize = blk: {
+        const v = countArg(args.get("max_bytes")) orelse read_many.default_max_total_bytes;
+        break :blk @intCast(@max(256, @min(v, chat.max_tool_output)));
+    };
+    return read_many.readMany(io, arena, specs.items, max_bytes, isCredentialPath) catch |err|
+        arena.print("error: read_many failed ({s})", .{@errorName(err)});
+}
+
+noinline fn toolDiff(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    @branchHint(.cold);
+    const a_path = chat.str(args.get("a")) orelse return "error: missing a";
+    const b_path = chat.str(args.get("b")) orelse return "error: missing b";
+    if (a_path.len == 0) return "error: missing a";
+    if (b_path.len == 0) return "error: missing b";
+    if (isCredentialPath(a_path) or isCredentialPath(b_path)) return "error: refusing to read credentials file";
+    const ctx: usize = blk: {
+        const v = countArg(args.get("context")) orelse 3;
+        break :blk @intCast(@min(v, 20));
+    };
+    const a_text = std.Io.Dir.cwd().readFileAlloc(io, a_path, arena, .limited(max_read_bytes)) catch |err|
+        return arena.print("error: could not read {s} ({s})", .{ a_path, @errorName(err) });
+    const b_text = std.Io.Dir.cwd().readFileAlloc(io, b_path, arena, .limited(max_read_bytes)) catch |err|
+        return arena.print("error: could not read {s} ({s})", .{ b_path, @errorName(err) });
+    const out = diff_mod.unifiedDiff(arena, a_path, b_path, a_text, b_text, ctx) catch |err|
+        return arena.print("error: diff failed ({s})", .{@errorName(err)});
+    if (out.len == 0) return "(no differences)";
+    return out;
+}
+
+noinline fn toolApplyPatch(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
+    @branchHint(.cold);
+    const diff_text = chat.str(args.get("patch")) orelse return "error: missing patch";
+    if (diff_text.len == 0) return "error: missing patch";
+    const patches = patch_mod.parseUnifiedDiff(arena, diff_text) catch |err|
+        return arena.print("error: invalid patch ({s})", .{@errorName(err)});
+    if (patches.len == 0) return "error: empty patch";
+    const Staged = struct { path: []const u8, is_delete: bool, content: []const u8 };
+    var staged: std.ArrayList(Staged) = .empty;
+    for (patches) |fp| {
+        const target = if (fp.is_delete) fp.old_path else fp.new_path;
+        if (target.len == 0) return "error: patch missing file path";
+        if (isCredentialPath(target)) return "error: refusing to edit credentials file";
+        if (!sandbox.isPathWritable(io, arena, target, writable_roots))
+            return "error: path is outside sandbox writable roots";
+        const orig: []const u8 = if (fp.is_new) "" else std.Io.Dir.cwd().readFileAlloc(io, target, arena, .limited(max_edit_bytes)) catch |err|
+            return arena.print("error: could not read {s} ({s})", .{ target, @errorName(err) });
+        const next = patch_mod.applyFilePatch(arena, orig, fp) catch |err|
+            return arena.print("error: patch failed for {s} ({s})", .{ target, @errorName(err) });
+        try staged.append(arena, .{ .path = target, .is_delete = fp.is_delete, .content = next });
+    }
+    for (staged.items) |item| {
+        if (item.is_delete) {
+            std.Io.Dir.cwd().deleteFile(io, item.path) catch |err|
+                return arena.print("error: delete failed for {s} ({s})", .{ item.path, @errorName(err) });
+        } else {
+            net.writeFileAtomic(io, std.Io.Dir.cwd(), item.path, item.content) catch |err|
+                return arena.print("error: write failed for {s} ({s})", .{ item.path, @errorName(err) });
+        }
+    }
+    return arena.print("patched {d} file(s)", .{staged.items.len});
+}
+
+noinline fn toolJsonEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
+    @branchHint(.cold);
+    const path = chat.str(args.get("path")) orelse return "error: missing path";
+    if (path.len == 0) return "error: missing path";
+    const op_str = chat.str(args.get("op")) orelse return "error: missing op";
+    const op = std.meta.stringToEnum(json_edit.Op, op_str) orelse
+        return "error: op must be get, set, delete, or append";
+    const pointer = chat.str(args.get("pointer")) orelse return "error: missing pointer";
+    if (isCredentialPath(path)) return "error: refusing to access credentials file";
+    if (op != .get and !sandbox.isPathWritable(io, arena, path, writable_roots))
+        return "error: path is outside sandbox writable roots";
+    const val_json: ?[]const u8 = if (args.get("value")) |v| blk: {
+        if (v == .string) break :blk v.string;
+        break :blk std.json.Stringify.valueAlloc(arena, v, .{}) catch return "error: invalid value";
+    } else null;
+    const content = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_edit_bytes)) catch |err|
+        return arena.print("error: could not read {s} ({s})", .{ path, @errorName(err) });
+    const result = json_edit.editJson(arena, content, op, pointer, val_json) catch |err|
+        return arena.print("error: json_edit failed ({s})", .{@errorName(err)});
+    if (op == .get) return result;
+    net.writeFileAtomic(io, std.Io.Dir.cwd(), path, result) catch |err|
+        return arena.print("error: write failed ({s})", .{@errorName(err)});
+    return arena.print("updated {s} ({s} {s})", .{ path, op_str, pointer });
+}
+
+noinline fn toolMemory(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
+    @branchHint(.cold);
+    const op_str = chat.str(args.get("op")) orelse return "error: missing op";
+    const op = std.meta.stringToEnum(memory_mod.Op, op_str) orelse
+        return "error: op must be get, set, delete, or list";
+    const store_dir = ".microagent/memory";
+    if ((op == .set or op == .delete) and !sandbox.isPathWritable(io, arena, store_dir, writable_roots))
+        return "error: memory directory is outside sandbox writable roots";
+    return memory_mod.runMemoryOp(io, arena, store_dir, op, chat.str(args.get("key")), chat.str(args.get("value"))) catch |err| switch (err) {
+        error.SecretDetected => "error: refusing to store secret-like content in memory",
+        error.InvalidKey => "error: invalid memory key (use [a-zA-Z0-9._-], max 64 chars)",
+        error.NotFound => "error: memory key not found",
+        error.ValueTooLarge => "error: memory value exceeds 16 KiB limit",
+        else => arena.print("error: memory failed ({s})", .{@errorName(err)}),
+    };
+}
+
+/// Dispatches the opt-in `bg_process` tool (`start`, `logs`, `list`, `stop`).
+pub noinline fn runBgProcessTool(
+    io: Io,
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) ![]const u8 {
+    @branchHint(.cold);
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch
+        return "error: tool arguments are not valid JSON";
+    const args = switch (parsed.value) {
+        .object => |o| o,
+        else => return "error: tool arguments must be an object",
+    };
+    const op = chat.str(args.get("op")) orelse return "error: missing op";
+    const bold = (if (environ_map) |e| net.colorEnabled(e) else true) and (Io.File.stderr().isTty(io) catch false);
+    const shown = chat.safeText(arena, op, max_detail_bytes);
+    const gutter = if (bold)
+        try arena.print("\u{23fa} \u{1b}[1mbg_process\u{1b}[0m: {s}\n", .{shown})
+    else
+        try arena.print("\u{23fa} bg_process: {s}\n", .{shown});
+    net.writeErr(io, gutter);
+    if (std.mem.eql(u8, op, "list")) {
+        return bg_process.list(arena) catch |err| arena.print("error: bg_process list failed ({s})", .{@errorName(err)});
+    }
+    if (std.mem.eql(u8, op, "start")) {
+        const cmd = chat.str(args.get("command")) orelse return "error: missing command";
+        if (cmd.len == 0) return "error: missing command";
+        const env_map = environ_map orelse return "error: bg_process requires process environment";
+        const id = bg_process.start(io, arena, cmd, env_map) catch |err|
+            return arena.print("error: bg_process start failed ({s})", .{@errorName(err)});
+        return arena.print("started bg_process id={d}", .{id});
+    }
+    if (std.mem.eql(u8, op, "logs")) {
+        const id_u64 = countArg(args.get("id")) orelse return "error: missing id";
+        const tail: usize = blk: {
+            const v = countArg(args.get("tail_bytes")) orelse 8192;
+            break :blk @intCast(@max(256, @min(v, bg_process.log_cap_bytes)));
+        };
+        return bg_process.logs(arena, @intCast(@min(id_u64, 255)), tail) catch |err|
+            arena.print("error: bg_process logs failed ({s})", .{@errorName(err)});
+    }
+    if (std.mem.eql(u8, op, "stop")) {
+        const id_u64 = countArg(args.get("id")) orelse return "error: missing id";
+        bg_process.stop(io, @intCast(@min(id_u64, 255))) catch |err|
+            return arena.print("error: bg_process stop failed ({s})", .{@errorName(err)});
+        return arena.print("stopped bg_process id={d}", .{id_u64});
+    }
+    return "error: op must be start, logs, list, or stop";
+}
+
+noinline fn toolFileOps(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
+    @branchHint(.cold);
+    const op_str = chat.str(args.get("op")) orelse return "error: missing op";
+    const op = std.meta.stringToEnum(file_ops.Op, op_str) orelse
+        return "error: op must be mv, cp, rm, or mkdir";
+    const path = chat.str(args.get("path")) orelse return "error: missing path";
+    if (path.len == 0) return "error: missing path";
+    if (isCredentialPath(path)) return "error: refusing to access credentials file";
+    if (!sandbox.isPathWritable(io, arena, path, writable_roots))
+        return "error: path is outside sandbox writable roots";
+    const dest = chat.str(args.get("dest"));
+    if (dest) |d| {
+        if (d.len > 0) {
+            if (isCredentialPath(d)) return "error: refusing to access credentials file";
+            if (!sandbox.isPathWritable(io, arena, d, writable_roots))
+                return "error: dest is outside sandbox writable roots";
+        }
+    }
+    const recursive = if (args.get("recursive")) |v| (v == .bool and v.bool) else false;
+    return file_ops.run(io, arena, .{
+        .op = op,
+        .path = path,
+        .dest = dest,
+        .recursive = recursive,
+    }) catch |err| arena.print("error: file_ops failed ({s})", .{@errorName(err)});
+}
+
+noinline fn toolStat(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    @branchHint(.cold);
+    const path = chat.str(args.get("path")) orelse return "error: missing path";
+    if (path.len == 0) return "error: missing path";
+    if (isCredentialPath(path)) return "error: refusing to access credentials file";
+    const count_lines = if (args.get("lines")) |v| (v == .bool and v.bool) else true;
+    return stat_mod.statPath(io, arena, path, count_lines) catch |err|
+        arena.print("error: stat failed ({s})", .{@errorName(err)});
+}
+
+noinline fn toolFindSymbol(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap) ![]const u8 {
+    @branchHint(.cold);
+    const query = chat.str(args.get("query")) orelse return "error: missing query";
+    if (query.len == 0) return "error: missing query";
+    const root = chat.str(args.get("path")) orelse ".";
+    if (root.len > 0 and isCredentialPath(root)) return "error: refusing to access credentials file";
+    const exact = if (args.get("exact")) |v| (v == .bool and v.bool) else false;
+    const max_res: usize = blk: {
+        const v = countArg(args.get("limit")) orelse 50;
+        break :blk @intCast(@max(1, @min(v, 500)));
+    };
+    return find_symbol.findInDir(io, arena, if (root.len == 0) "." else root, query, exact, max_res, isCredentialPath) catch |err|
+        arena.print("error: find_symbol failed ({s})", .{@errorName(err)});
+}
+
+noinline fn toolThink(args: std.json.ObjectMap) []const u8 {
+    @branchHint(.cold);
+    const thought = chat.str(args.get("thought")) orelse return "error: missing thought";
+    return think_mod.validateThought(thought) catch |err| switch (err) {
+        error.EmptyThought => "error: missing thought",
+        error.ThoughtTooLong => "error: thought exceeds 32 KiB limit",
+        error.InvalidUtf8 => "error: thought is not valid UTF-8",
+    };
+}
+
+/// Dispatches the opt-in `http` tool (`GET`/`POST`/`PUT`/`DELETE`/`PATCH`/`HEAD`).
+pub noinline fn runHttpTool(
+    io: Io,
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) ![]const u8 {
+    @branchHint(.cold);
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch
+        return "error: tool arguments are not valid JSON";
+    const args = switch (parsed.value) {
+        .object => |o| o,
+        else => return "error: tool arguments must be an object",
+    };
+    const url = chat.str(args.get("url")) orelse return "error: missing url";
+    if (url.len == 0) return "error: missing url";
+    const method_str = chat.str(args.get("method")) orelse "GET";
+    const method = http_tool.parseMethod(method_str) orelse
+        return "error: method must be GET, POST, PUT, DELETE, PATCH, or HEAD";
+    const body = chat.str(args.get("body"));
+    const allow_loopback = if (args.get("allow_loopback")) |v| (v == .bool and v.bool) else false;
+    const max_bytes: usize = blk: {
+        const v = countArg(args.get("max_bytes")) orelse fetch_mod.default_max_bytes;
+        break :blk @intCast(@max(256, @min(v, fetch_mod.max_allowed_bytes)));
+    };
+    var hdrs: std.ArrayList(http_tool.Header) = .empty;
+    if (args.get("headers")) |hv| {
+        if (hv == .object) {
+            var it = hv.object.iterator();
+            while (it.next()) |entry| {
+                if (entry.value_ptr.* == .string) {
+                    try hdrs.append(arena, .{ .name = entry.key_ptr.*, .value = entry.value_ptr.*.string });
+                }
+            }
+        }
+    }
+    const bold = (if (environ_map) |e| net.colorEnabled(e) else true) and (Io.File.stderr().isTty(io) catch false);
+    const shown = chat.safeText(arena, url, max_detail_bytes);
+    const gutter = if (bold)
+        try arena.print("\u{23fa} \u{1b}[1mhttp\u{1b}[0m: {s} {s}\n", .{ method_str, shown })
+    else
+        try arena.print("\u{23fa} http: {s} {s}\n", .{ method_str, shown });
+    net.writeErr(io, gutter);
+    return http_tool.send(io, arena, .{
+        .method = method,
+        .url = url,
+        .headers = hdrs.items,
+        .body = body,
+        .max_bytes = max_bytes,
+        .allow_loopback = allow_loopback,
+    }) catch |err| arena.print("error: http failed ({s})", .{@errorName(err)});
+}
+
+/// Dispatches the opt-in `ask_user` interactive clarification tool.
+pub noinline fn runAskUserTool(
+    io: Io,
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+) ![]const u8 {
+    @branchHint(.cold);
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, args_json, .{}) catch
+        return "error: tool arguments are not valid JSON";
+    const args = switch (parsed.value) {
+        .object => |o| o,
+        else => return "error: tool arguments must be an object",
+    };
+    const question = chat.str(args.get("question")) orelse return "error: missing question";
+    if (question.len == 0) return "error: missing question";
+    var choices: std.ArrayList([]const u8) = .empty;
+    if (args.get("choices")) |cv| {
+        if (cv == .array) {
+            for (cv.array.items) |item| {
+                if (item == .string and choices.items.len < ask_user.max_choices) {
+                    try choices.append(arena, item.string);
+                }
+            }
+        }
+    }
+    const bold = (if (environ_map) |e| net.colorEnabled(e) else true) and (Io.File.stderr().isTty(io) catch false);
+    const shown = chat.safeText(arena, question, max_detail_bytes);
+    const gutter = if (bold)
+        try arena.print("\u{23fa} \u{1b}[1mask_user\u{1b}[0m: {s}\n", .{shown})
+    else
+        try arena.print("\u{23fa} ask_user: {s}\n", .{shown});
+    net.writeErr(io, gutter);
+    const interactive = (Io.File.stdin().isTty(io) catch false) or (Io.File.stderr().isTty(io) catch false);
+    return ask_user.askInteractive(io, arena, question, choices.items, interactive) catch |err| switch (err) {
+        error.NonInteractive => "error: ask_user requires an interactive session (TTY / --repl)",
+        else => arena.print("error: ask_user failed ({s})", .{@errorName(err)}),
+    };
 }
 
 inline fn skipJsonWs(s: []const u8, pos: *usize) void {

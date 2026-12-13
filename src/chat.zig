@@ -167,6 +167,17 @@ pub const Tool = enum {
     git,
     todo,
     outline,
+    glob,
+    tree,
+    read_many,
+    diff,
+    apply_patch,
+    json_edit,
+    memory,
+    file_ops,
+    stat,
+    find_symbol,
+    think,
 
     /// The name as the wire spells it, which is the one the schema advertises
     /// and the one the provider's stream carries.
@@ -187,14 +198,14 @@ pub const Tool = enum {
     /// not; a caller that knows a rewrite happened says so itself, the way
     /// `credentialRefusal` does with its `writes` parameter.
     pub fn writes(tool: Tool) bool {
-        return tool == .write or tool == .edit or tool == .multi_edit;
+        return tool == .write or tool == .edit or tool == .multi_edit or tool == .apply_patch or tool == .json_edit or tool == .file_ops;
     }
 };
 
 /// Every tool, in the order the schema advertises them. One list, so the tools
 /// a run offers and the ones a caller iterates cannot be two lists.
 pub inline fn tools() []const Tool {
-    return &.{ .bash, .read, .write, .edit, .multi_edit, .search, .ast, .git, .todo, .outline };
+    return &.{ .bash, .read, .write, .edit, .multi_edit, .search, .ast, .git, .todo, .outline, .glob, .tree, .read_many, .diff, .apply_patch, .json_edit, .memory, .file_ops, .stat, .find_symbol, .think };
 }
 
 /// Token counters as gauntlet wants to read them: cumulative for the run, so
@@ -292,7 +303,7 @@ test "only the tools that change a file say they write" {
     // expected answers are spelled out in the order `tools()` advertises them
     // rather than recomputed from the rule under test, so a variant added to
     // the enum and to the schema but left out of `writes` fails here.
-    const by_schema_order = [_]bool{ false, false, true, true, true, false, false, false, false, false };
+    const by_schema_order = [_]bool{ false, false, true, true, true, false, false, false, false, false, false, false, false, false, true, true, false, true, false, false, false };
     try std.testing.expectEqual(by_schema_order.len, tools().len);
     for (tools(), by_schema_order) |tool, writes| {
         try std.testing.expectEqual(writes, tool.writes());

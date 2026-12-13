@@ -1,6 +1,8 @@
-//! Per-tool microbenchmark suite covering all 14 built-in tools:
+//! Per-tool microbenchmark suite covering all 28 built-in tools:
 //! `todo`, `read`, `write`, `edit`, `multi_edit`, `search`, `ast`, `git`, `bash`,
-//! `outline`, `fetch`, `image`, `subagent`, `lsp`.
+//! `outline`, `fetch`, `image`, `subagent`, `lsp`, `glob`, `tree`, `read_many`,
+//! `diff`, `apply_patch`, `json_edit`, `memory`, `bg_process`, `file_ops`, `stat`,
+//! `find_symbol`, `think`, `http`, `ask_user`.
 //!
 //! Usage:
 //!   zig build bench-tools -Doptimize=ReleaseFast              # per-tool latency table
@@ -14,6 +16,20 @@ const fetch = tool.fetch;
 const image = tool.image;
 const subagent = tool.subagent;
 const lsp = tool.lsp;
+const glob_mod = tool.glob_mod;
+const tree_mod = tool.tree_mod;
+const read_many = tool.read_many;
+const diff_mod = tool.diff_mod;
+const patch_mod = tool.patch_mod;
+const json_edit = tool.json_edit;
+const memory_mod = tool.memory_mod;
+const bg_process = tool.bg_process;
+const file_ops = tool.file_ops;
+const stat_mod = tool.stat_mod;
+const find_symbol = tool.find_symbol;
+const think_mod = tool.think_mod;
+const http_tool = tool.http_tool;
+const ask_user = tool.ask_user;
 
 fn nowNs() i128 {
     var ts: std.os.linux.timespec = undefined;
@@ -103,7 +119,27 @@ fn runBench(
     };
 }
 
-const KernelKind = enum { outline, fetch, image, subagent, lsp };
+const KernelKind = enum {
+    outline,
+    fetch,
+    image,
+    subagent,
+    lsp,
+    glob,
+    tree,
+    read_many,
+    diff,
+    apply_patch,
+    json_edit,
+    memory,
+    bg_process,
+    file_ops,
+    stat,
+    find_symbol,
+    think,
+    http,
+    ask_user,
+};
 
 const KernelInputs = struct {
     outline_sample: []const u8,
@@ -111,6 +147,14 @@ const KernelInputs = struct {
     png_sample: []const u8,
     subagent_sample: []const u8,
     lsp_frame: []const u8,
+    glob_sample: []const u8,
+    read_many_sample: []const u8,
+    diff_a: []const u8,
+    diff_b: []const u8,
+    patch_diff: []const u8,
+    json_sample: []const u8,
+    memory_sample: []const u8,
+    bg_sample: []const u8,
 };
 
 fn execKernel(kind: KernelKind, arena: std.mem.Allocator, in: KernelInputs) !usize {
@@ -136,6 +180,98 @@ fn execKernel(kind: KernelKind, arena: std.mem.Allocator, in: KernelInputs) !usi
             const body = in.lsp_frame[hdr.body_start..@min(in.lsp_frame.len, hdr.body_start + hdr.content_length)];
             const diag = try lsp.formatPublishDiagnostics(arena, body, 64);
             break :blk diag.len;
+        },
+        .glob => blk: {
+            var matched: usize = 0;
+            var it = std.mem.splitScalar(u8, in.glob_sample, '\n');
+            while (it.next()) |path| {
+                if (path.len == 0) continue;
+                if (glob_mod.matchGlob("src/**/*.zig", path)) matched += 1;
+            }
+            break :blk matched;
+        },
+        .tree => blk: {
+            var out: std.ArrayList(u8) = .empty;
+            try out.ensureTotalCapacity(arena, 8192);
+            for (0..200) |k| {
+                const is_dir = (k & 7) == 0;
+                try tree_mod.formatTreeEntry(
+                    arena,
+                    &out,
+                    "|   |-- ",
+                    (k & 3) == 3,
+                    "line_buffer.zig",
+                    is_dir,
+                    if (is_dir) null else 4096,
+                );
+            }
+            break :blk out.items.len;
+        },
+        .read_many => read_many.sliceLines(in.read_many_sample, 500, 200).len,
+        .diff => (try diff_mod.unifiedDiff(arena, "a/sample.zig", "b/sample.zig", in.diff_a, in.diff_b, 3)).len,
+        .apply_patch => blk: {
+            const fps = try patch_mod.parseUnifiedDiff(arena, in.patch_diff);
+            if (fps.len == 0) break :blk 0;
+            const patched = try patch_mod.applyFilePatch(arena, in.diff_a, fps[0]);
+            break :blk patched.len;
+        },
+        .json_edit => (try json_edit.editJson(arena, in.json_sample, .set, "/cells/0/source/0", "\"updated\"")).len,
+        .memory => blk: {
+            const ok: usize = @intFromBool(memory_mod.isValidKey("project_build_flags"));
+            const sec: usize = @intFromBool(memory_mod.looksLikeSecret(in.memory_sample));
+            break :blk ok +% sec;
+        },
+        .bg_process => blk: {
+            var rb = bg_process.RingBuf.init();
+            var pos: usize = 0;
+            while (pos < in.bg_sample.len) : (pos += 4096) {
+                const end = @min(pos + 4096, in.bg_sample.len);
+                rb.append(in.bg_sample[pos..end]);
+            }
+            const tail = try rb.readTail(arena, 4096);
+            break :blk tail.len;
+        },
+        .file_ops => blk: {
+            var valid: usize = 0;
+            var it = std.mem.splitScalar(u8, in.glob_sample, '\n');
+            while (it.next()) |path| {
+                if (path.len == 0) continue;
+                if (file_ops.validatePath(path)) valid += 1;
+            }
+            break :blk valid;
+        },
+        .stat => blk: {
+            const lines = stat_mod.countLines(in.read_many_sample);
+            const formatted = try stat_mod.formatStat(
+                arena,
+                "src/components/editor/viewport/rendering/line_buffer.zig",
+                "file",
+                in.read_many_sample.len,
+                1700000000,
+                0o644,
+                lines,
+                null,
+            );
+            break :blk formatted.len +% lines;
+        },
+        .find_symbol => blk: {
+            var out: std.ArrayList(u8) = .empty;
+            const hits = try find_symbol.findInContent(arena, .zig, "src/compute.zig", in.outline_sample, "computeBlock", false, 60, &out);
+            break :blk out.items.len +% hits;
+        },
+        .think => (try think_mod.validateThought(in.memory_sample)).len,
+        .http => blk: {
+            const allowed: usize = @intFromBool(http_tool.isAllowedUrl("https://api.example.com/v1/items", false));
+            const hdr_ok: usize = @intFromBool(http_tool.validateHeader("Authorization", "Bearer tok_12345"));
+            const resp = try http_tool.formatResponse(arena, 200, "application/json", in.subagent_sample, false);
+            break :blk resp.len +% allowed +% hdr_ok;
+        },
+        .ask_user => blk: {
+            const choices = [_][]const u8{ "ReleaseFast", "ReleaseSmall", "ReleaseSafe", "Debug" };
+            const q = in.memory_sample[0..@min(in.memory_sample.len, ask_user.max_question_bytes)];
+            const prompt = try ask_user.formatPrompt(arena, q, &choices);
+            const ans = ask_user.resolveAnswer("  2\r\n", &choices);
+            break :blk prompt.len +% ans.len;
         },
     };
 }
@@ -224,6 +360,74 @@ fn fillPngBuf(buf: []u8) void {
     } else {
         @memset(buf, 0x89);
     }
+}
+
+fn fillGlobBuf(buf: []u8) void {
+    const line = "src/components/editor/viewport/rendering/line_buffer.zig\n";
+    var pos: usize = 0;
+    while (pos + line.len <= buf.len) : (pos += line.len) {
+        @memcpy(buf[pos .. pos + line.len], line);
+    }
+    @memset(buf[pos..], ' ');
+}
+
+fn fillMemoryBuf(buf: []u8) void {
+    const line = "Architecture note: microagent uses zero-libc Zig 0.17.1 with bounded arenas and SIMD hotpaths.\n";
+    var pos: usize = 0;
+    while (pos + line.len <= buf.len) : (pos += line.len) {
+        @memcpy(buf[pos .. pos + line.len], line);
+    }
+    @memset(buf[pos..], ' ');
+}
+
+const DiffPair = struct {
+    a: []u8,
+    b: []u8,
+    diff: []u8,
+};
+
+fn buildDiffPair(gpa: std.mem.Allocator, num_lines: usize) !DiffPair {
+    var a_list: std.ArrayList(u8) = .empty;
+    errdefer a_list.deinit(gpa);
+    var b_list: std.ArrayList(u8) = .empty;
+    errdefer b_list.deinit(gpa);
+
+    const mid = num_lines / 2;
+    for (0..num_lines) |k| {
+        var line_buf: [96]u8 = undefined;
+        const line_a = try std.fmt.bufPrint(&line_buf, "pub fn benchFunc_{d:0>4}(x: u64) u64 {{ return x +% {d:0>4}; }}\n", .{ k, k });
+        try a_list.appendSlice(gpa, line_a);
+        if (k == mid or k == mid + 1) {
+            const line_b = try std.fmt.bufPrint(&line_buf, "pub fn benchFunc_{d:0>4}(y: u64) u64 {{ return y +% {d:0>4}; }}\n", .{ k, k + 1 });
+            try b_list.appendSlice(gpa, line_b);
+        } else {
+            try b_list.appendSlice(gpa, line_a);
+        }
+    }
+    const a_slice = try a_list.toOwnedSlice(gpa);
+    errdefer gpa.free(a_slice);
+    const b_slice = try b_list.toOwnedSlice(gpa);
+    errdefer gpa.free(b_slice);
+    const diff_slice = try diff_mod.unifiedDiff(gpa, "a/sample.zig", "b/sample.zig", a_slice, b_slice, 3);
+    return .{ .a = a_slice, .b = b_slice, .diff = diff_slice };
+}
+
+fn buildNotebookJson(gpa: std.mem.Allocator, num_cells: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "{\"nbformat\":4,\"nbformat_minor\":5,\"metadata\":{\"kernelspec\":{\"name\":\"python3\"}},\"cells\":[");
+    for (0..num_cells) |k| {
+        if (k != 0) try out.append(gpa, ',');
+        var item_buf: [256]u8 = undefined;
+        const item = try std.fmt.bufPrint(
+            &item_buf,
+            "{{\"cell_type\":\"code\",\"execution_count\":{d},\"metadata\":{{}},\"outputs\":[],\"source\":[\"x_{d} = {d} * 2\\n\",\"print(x_{d})\\n\"]}}",
+            .{ k + 1, k, k, k },
+        );
+        try out.appendSlice(gpa, item);
+    }
+    try out.appendSlice(gpa, "]}");
+    return out.toOwnedSlice(gpa);
 }
 
 fn buildLspFrame(gpa: std.mem.Allocator, num_diags: usize) ![]u8 {
@@ -362,13 +566,100 @@ fn runSweep(io: std.Io, gpa: std.mem.Allocator, env: *const std.process.Environ.
     const lsp_small = try buildLspFrame(gpa, 1);
     defer gpa.free(lsp_small);
 
+    const glob_chunk_cap: usize = 64 * 1024;
+    const glob_buf = try gpa.alloc(u8, glob_chunk_cap);
+    defer gpa.free(glob_buf);
+    fillGlobBuf(glob_buf);
+
+    const tree_chunk_cap: usize = 64 * 1024;
+
+    const diff_big = try buildDiffPair(gpa, 256);
+    defer gpa.free(diff_big.a);
+    defer gpa.free(diff_big.b);
+    defer gpa.free(diff_big.diff);
+    const diff_small = try buildDiffPair(gpa, 4);
+    defer gpa.free(diff_small.a);
+    defer gpa.free(diff_small.b);
+    defer gpa.free(diff_small.diff);
+
+    const json_big = try buildNotebookJson(gpa, 16);
+    defer gpa.free(json_big);
+    const json_small = try buildNotebookJson(gpa, 1);
+    defer gpa.free(json_small);
+
+    const mem_chunk_cap: usize = 16 * 1024;
+    const mem_buf = try gpa.alloc(u8, mem_chunk_cap);
+    defer gpa.free(mem_buf);
+    fillMemoryBuf(mem_buf);
+
+    const bg_chunk_cap: usize = 4096;
+    var bg_ring = bg_process.RingBuf.init();
+
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
 
-    const ToolKind = enum { read, edit, multi_edit, write, todo, search, ast, git, bash, outline, fetch, image, subagent, lsp };
-    const all_tools = [_]ToolKind{ .read, .edit, .multi_edit, .write, .todo, .search, .ast, .git, .bash, .outline, .fetch, .image, .subagent, .lsp };
+    const ToolKind = enum {
+        read,
+        edit,
+        multi_edit,
+        write,
+        todo,
+        search,
+        ast,
+        git,
+        bash,
+        outline,
+        fetch,
+        image,
+        subagent,
+        lsp,
+        glob,
+        tree,
+        read_many,
+        diff,
+        apply_patch,
+        json_edit,
+        memory,
+        bg_process,
+        file_ops,
+        stat,
+        find_symbol,
+        think,
+        http,
+        ask_user,
+    };
+    const all_tools = [_]ToolKind{
+        .read,
+        .edit,
+        .multi_edit,
+        .write,
+        .todo,
+        .search,
+        .ast,
+        .git,
+        .bash,
+        .outline,
+        .fetch,
+        .image,
+        .subagent,
+        .lsp,
+        .glob,
+        .tree,
+        .read_many,
+        .diff,
+        .apply_patch,
+        .json_edit,
+        .memory,
+        .bg_process,
+        .file_ops,
+        .stat,
+        .find_symbol,
+        .think,
+        .http,
+        .ask_user,
+    };
 
-    try w.print("\n1 -> 100B (10x sweep) across all 14 tools (Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
+    try w.print("\n1 -> 100B (10x sweep) across all 28 tools (Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
     try w.print("{s:<12} | {s:>6} | {s:>12} | {s:>11} | {s:>9}\n", .{ "tool", "scale", "elapsed ms", "GB/s", "VmHWM kB" });
     try w.print("{s:-<12}-+-{s:-<6}-+-{s:-<12}-+-{s:-<11}-+-{s:-<9}\n", .{ "", "", "", "", "" });
     try w.flush();
@@ -569,6 +860,203 @@ fn runSweep(io: std.Io, gpa: std.mem.Allocator, env: *const std.process.Environ.
                         rem -|= frame.len;
                     }
                 },
+                .glob => {
+                    // Recursive ** glob pattern matching across 1 -> 100B bytes of workspace paths
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, glob_chunk_cap));
+                        var it = std.mem.splitScalar(u8, glob_buf[0..n], '\n');
+                        while (it.next()) |path| {
+                            if (path.len == 0) continue;
+                            if (glob_mod.matchGlob("src/**/*.zig", path)) sink +%= 1;
+                        }
+                        rem -= n;
+                    }
+                },
+                .tree => {
+                    // Bounded ASCII tree entry formatting across 1 -> 100B output bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const target: usize = @intCast(@min(rem, tree_chunk_cap));
+                        var out: std.ArrayList(u8) = .empty;
+                        try out.ensureTotalCapacity(arena_state.allocator(), target + 64);
+                        var k: usize = 0;
+                        while (out.items.len < target) : (k += 1) {
+                            const is_dir = (k & 7) == 0;
+                            try tree_mod.formatTreeEntry(
+                                arena_state.allocator(),
+                                &out,
+                                "|   |-- ",
+                                (k & 3) == 3,
+                                "line_buffer.zig",
+                                is_dir,
+                                if (is_dir) null else 4096,
+                            );
+                        }
+                        sink +%= out.items.len;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -|= out.items.len;
+                    }
+                },
+                .read_many => {
+                    // Single-pass 1-based line-range slicing across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, chunk_cap));
+                        sink +%= read_many.sliceLines(line_buf[0..n], 1, 20_000).len;
+                        rem -= n;
+                    }
+                },
+                .diff => {
+                    // O(N) prefix/suffix trimming + Myers unified diff across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const pair = if (rem < diff_big.a.len) diff_small else diff_big;
+                        const d = try diff_mod.unifiedDiff(arena_state.allocator(), "a/sample.zig", "b/sample.zig", pair.a, pair.b, 3);
+                        sink +%= d.len;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -|= pair.a.len;
+                    }
+                },
+                .apply_patch => {
+                    // Unified diff parser + hunk patch application across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const pair = if (rem < diff_big.a.len) diff_small else diff_big;
+                        const fps = try patch_mod.parseUnifiedDiff(arena_state.allocator(), pair.diff);
+                        if (fps.len > 0) {
+                            const patched = try patch_mod.applyFilePatch(arena_state.allocator(), pair.a, fps[0]);
+                            sink +%= patched.len;
+                        }
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -|= pair.a.len;
+                    }
+                },
+                .json_edit => {
+                    // RFC 6901 JSON Pointer parse + mutate + serialize across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const payload = if (rem < json_big.len) json_small else json_big;
+                        const edited = try json_edit.editJson(arena_state.allocator(), payload, .set, "/cells/0/source/0", "\"updated\"");
+                        sink +%= edited.len;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -|= payload.len;
+                    }
+                },
+                .memory => {
+                    // Key validator + SIMD secret-pattern scanner across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, mem_chunk_cap));
+                        if (memory_mod.isValidKey("project_build_flags")) sink +%= 1;
+                        if (memory_mod.looksLikeSecret(mem_buf[0..n])) sink +%= 1;
+                        rem -= n;
+                    }
+                },
+                .bg_process => {
+                    // Bounded 32 KiB circular RingBuf append + tail read across 1 -> 100B bytes
+                    bg_ring.reset();
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, bg_chunk_cap));
+                        bg_ring.append(line_buf[0..n]);
+                        const tail = try bg_ring.readTail(arena_state.allocator(), 4096);
+                        sink +%= tail.len;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -= n;
+                    }
+                },
+                .file_ops => {
+                    // Path safety validator across 1 -> 100B bytes of workspace paths
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, glob_chunk_cap));
+                        var it = std.mem.splitScalar(u8, glob_buf[0..n], '\n');
+                        while (it.next()) |path| {
+                            if (path.len == 0) continue;
+                            if (file_ops.validatePath(path)) sink +%= 1;
+                        }
+                        rem -= n;
+                    }
+                },
+                .stat => {
+                    // 16-byte SIMD line counter + stat formatter across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, chunk_cap));
+                        const lines = stat_mod.countLines(line_buf[0..n]);
+                        const formatted = try stat_mod.formatStat(
+                            arena_state.allocator(),
+                            path_sample,
+                            "file",
+                            n,
+                            1700000000,
+                            0o644,
+                            lines,
+                            null,
+                        );
+                        sink +%= formatted.len +% lines;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -= n;
+                    }
+                },
+                .find_symbol => {
+                    // Single-pass outline + symbol query matcher across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, outline_chunk_cap));
+                        var out: std.ArrayList(u8) = .empty;
+                        const hits = try find_symbol.findInContent(
+                            arena_state.allocator(),
+                            .zig,
+                            "src/compute.zig",
+                            outline_buf[0..n],
+                            "computeBlock",
+                            false,
+                            60,
+                            &out,
+                        );
+                        sink +%= out.items.len +% hits;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -= n;
+                    }
+                },
+                .think => {
+                    // Zero-alloc UTF-8 + length thought validator across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, mem_chunk_cap));
+                        const ok = try think_mod.validateThought(mem_buf[0..n]);
+                        sink +%= ok.len;
+                        rem -= n;
+                    }
+                },
+                .http => {
+                    // URL SSRF check + header validator + HTTP response formatter across 1 -> 100B bytes
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, subagent_chunk_cap));
+                        if (http_tool.isAllowedUrl("https://api.example.com/v1/items", false)) sink +%= 1;
+                        if (http_tool.validateHeader("Authorization", "Bearer tok_12345")) sink +%= 1;
+                        const resp = try http_tool.formatResponse(arena_state.allocator(), 200, "application/json", line_buf[0..n], false);
+                        sink +%= resp.len;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -= n;
+                    }
+                },
+                .ask_user => {
+                    // Interactive prompt formatter + choice resolver across 1 -> 100B bytes
+                    const choices = [_][]const u8{ "ReleaseFast", "ReleaseSmall", "ReleaseSafe", "Debug" };
+                    var rem: u64 = scale;
+                    while (rem > 0) {
+                        const n: usize = @intCast(@min(rem, ask_user.max_question_bytes));
+                        const prompt = try ask_user.formatPrompt(arena_state.allocator(), mem_buf[0..n], &choices);
+                        const ans = ask_user.resolveAnswer("  2\r\n", &choices);
+                        sink +%= prompt.len +% ans.len;
+                        _ = arena_state.reset(.retain_capacity);
+                        rem -= n;
+                    }
+                },
             }
 
             std.mem.doNotOptimizeAway(sink);
@@ -630,18 +1118,18 @@ pub fn main(init: std.process.Init) !void {
     const sample_path = try std.fmt.allocPrint(arena, "{s}/sample.zig", .{tmp_dir});
     const py_path = try std.fmt.allocPrint(arena, "{s}/sample.py", .{tmp_dir});
     const write_path = try std.fmt.allocPrint(arena, "{s}/written.txt", .{tmp_dir});
+    var sample_content_list: std.ArrayList(u8) = .empty;
+    defer sample_content_list.deinit(gpa);
     {
-        var content: std.ArrayList(u8) = .empty;
-        defer content.deinit(gpa);
-        try content.ensureTotalCapacity(gpa, 140 * 1024);
+        try sample_content_list.ensureTotalCapacity(gpa, 140 * 1024);
         for (0..2048) |line_no| {
             var line_buf: [96]u8 = undefined;
             const line = try std.fmt.bufPrint(&line_buf, "pub fn benchFunc_{d:0>4}(x: u64) u64 {{ return x +% {d:0>4}; }}\n", .{ line_no, line_no });
-            try content.appendSlice(gpa, line);
+            try sample_content_list.appendSlice(gpa, line);
         }
         var f = try std.Io.Dir.cwd().createFile(io, sample_path, .{ .truncate = true });
         defer f.close(io);
-        try f.writeStreamingAll(io, content.items);
+        try f.writeStreamingAll(io, sample_content_list.items);
     }
     {
         var f = try std.Io.Dir.cwd().createFile(io, py_path, .{ .truncate = true });
@@ -675,15 +1163,35 @@ pub fn main(init: std.process.Init) !void {
     fillOutlineBuf(subagent_sample);
     const lsp_sample = try buildLspFrame(gpa, 25);
     defer gpa.free(lsp_sample);
+    const glob_sample = try arena.alloc(u8, 16 * 1024);
+    fillGlobBuf(glob_sample);
+    const diff_pair = try buildDiffPair(gpa, 256);
+    defer gpa.free(diff_pair.a);
+    defer gpa.free(diff_pair.b);
+    defer gpa.free(diff_pair.diff);
+    const json_sample = try buildNotebookJson(gpa, 16);
+    defer gpa.free(json_sample);
+    const memory_sample = try arena.alloc(u8, 16 * 1024);
+    fillMemoryBuf(memory_sample);
+    const bg_sample = try arena.alloc(u8, 16 * 1024);
+    fillOutlineBuf(bg_sample);
     const kernel_inputs = KernelInputs{
         .outline_sample = outline_sample,
         .html_sample = html_sample,
         .png_sample = png_sample,
         .subagent_sample = subagent_sample,
         .lsp_frame = lsp_sample,
+        .glob_sample = glob_sample,
+        .read_many_sample = sample_content_list.items,
+        .diff_a = diff_pair.a,
+        .diff_b = diff_pair.b,
+        .patch_diff = diff_pair.diff,
+        .json_sample = json_sample,
+        .memory_sample = memory_sample,
+        .bg_sample = bg_sample,
     };
 
-    try w.print("\nPer-tool microbenchmarks (14 tools, Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
+    try w.print("\nPer-tool microbenchmarks (28 tools, Zig 0.17.1, ReleaseFast, x86_64 Linux)\n", .{});
     try w.print("{s:<26} | {s:>6} | {s:>10} | {s:>10} | {s:>11} | {s}\n", .{ "tool", "iters", "median us", "mean us", "ops/s", "note" });
     try w.print("{s:-<26}-+-{s:-<6}-+-{s:-<10}-+-{s:-<10}-+-{s:-<11}-+-{s:-<24}\n", .{ "", "", "", "", "", "" });
 
@@ -702,6 +1210,20 @@ pub fn main(init: std.process.Init) !void {
         try runKernelBench(gpa, "image (16 KiB PNG b64)", .image, kernel_inputs, 20, 1000),
         try runKernelBench(gpa, "subagent (16 KiB fmt)", .subagent, kernel_inputs, 20, 2000),
         try runKernelBench(gpa, "lsp (4 KiB diag frame)", .lsp, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "glob (16 KiB path list)", .glob, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "tree (200 entries fmt)", .tree, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "read_many (128K, 200 ln)", .read_many, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "diff (16 KiB, 2-ln edit)", .diff, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "apply_patch (16 KiB)", .apply_patch, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "json_edit (2.5 KiB ipynb)", .json_edit, kernel_inputs, 20, 1000),
+        try runKernelBench(gpa, "memory (16 KiB secret)", .memory, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "bg_process (16K ring+tl)", .bg_process, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "file_ops (16K path chk)", .file_ops, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "stat (128K SIMD lines)", .stat, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "find_symbol (16K .zig)", .find_symbol, kernel_inputs, 20, 1000),
+        try runKernelBench(gpa, "think (16K UTF-8 check)", .think, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "http (16K SSRF+hdr+fmt)", .http, kernel_inputs, 20, 2000),
+        try runKernelBench(gpa, "ask_user (4K prompt+ans)", .ask_user, kernel_inputs, 20, 2000),
     };
 
     for (rows) |r| {
