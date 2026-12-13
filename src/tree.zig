@@ -26,22 +26,63 @@ pub fn formatTreeEntry(
     size: ?u64,
 ) !void {
     // Upper bound: prefix + 4 (connector) + name + 1 ('/') + 30 (" (<u64>.9 GB)") + 1 ('\n').
-    try out.ensureUnusedCapacity(allocator, prefix.len + name.len + 36);
-
-    out.appendSliceAssumeCapacity(prefix);
-    out.appendSliceAssumeCapacity(if (is_last) "`-- " else "|-- ");
-    out.appendSliceAssumeCapacity(name);
-    if (is_dir) out.appendAssumeCapacity('/');
-
-    if (size) |sz| {
-        var size_buf: [32]u8 = undefined;
-        const formatted = formatHumanSize(&size_buf, sz);
-        out.appendSliceAssumeCapacity(" (");
-        out.appendSliceAssumeCapacity(formatted);
-        out.appendAssumeCapacity(')');
+    const max_len = prefix.len + name.len + 36;
+    if (out.capacity - out.items.len < max_len) {
+        @branchHint(.cold);
+        try out.ensureUnusedCapacity(allocator, max_len);
     }
 
-    out.appendAssumeCapacity('\n');
+    const base: [*]u8 = out.items.ptr + out.items.len;
+    copySmall(base, prefix);
+    var pos: usize = prefix.len;
+
+    const conn: *const [4]u8 = if (is_last) "`-- " else "|-- ";
+    base[pos..][0..4].* = conn.*;
+    pos += 4;
+
+    copySmall(base + pos, name);
+    pos += name.len;
+
+    if (is_dir) {
+        base[pos] = '/';
+        pos += 1;
+    }
+
+    if (size) |sz| {
+        base[pos..][0..2].* = " (".*;
+        pos += 2;
+        pos += writeHumanSizeSuffix(base + pos, sz);
+    } else {
+        base[pos] = '\n';
+        pos += 1;
+    }
+
+    out.items.len += pos;
+}
+
+inline fn copySmall(dst: [*]u8, src: []const u8) void {
+    const n = src.len;
+    if (n <= 16) {
+        if (n >= 8) {
+            dst[0..8].* = src[0..8].*;
+            dst[n - 8 ..][0..8].* = src[n - 8 ..][0..8].*;
+        } else if (n >= 4) {
+            dst[0..4].* = src[0..4].*;
+            dst[n - 4 ..][0..4].* = src[n - 4 ..][0..4].*;
+        } else if (n >= 2) {
+            dst[0..2].* = src[0..2].*;
+            dst[n - 2 ..][0..2].* = src[n - 2 ..][0..2].*;
+        } else if (n == 1) {
+            dst[0] = src[0];
+        }
+        return;
+    }
+    if (n <= 32) {
+        dst[0..16].* = src[0..16].*;
+        dst[n - 16 ..][0..16].* = src[n - 16 ..][0..16].*;
+        return;
+    }
+    @memcpy(dst[0..n], src);
 }
 
 /// Renders a deterministic, bounded ASCII directory tree rooted at `rel_path`
@@ -197,44 +238,42 @@ fn walkDir(
     }
 }
 
-fn formatHumanSize(buf: *[32]u8, bytes: u64) []const u8 {
-    const kb: u64 = 1024;
-    const mb: u64 = 1024 * 1024;
-    const gb: u64 = 1024 * 1024 * 1024;
-
-    if (bytes < kb) {
-        return writeDecimalUnit(buf, bytes, null, " B");
+const digit_pairs: [200]u8 = blk: {
+    var tbl: [200]u8 = undefined;
+    for (0..100) |i| {
+        tbl[i * 2] = @intCast('0' + (i / 10));
+        tbl[i * 2 + 1] = @intCast('0' + (i % 10));
     }
+    break :blk tbl;
+};
 
-    if (bytes < mb) {
-        const tenths = (bytes * 10 + (kb / 2)) / kb;
-        if (tenths >= 10240) {
-            return writeDecimalUnit(buf, 1, 0, " MB");
-        }
-        return writeDecimalUnit(buf, tenths / 10, @intCast(tenths % 10), " KB");
+inline fn writeSmallUint(dst: [*]u8, v: u64) usize {
+    if (v < 10) {
+        dst[0] = @intCast('0' + v);
+        return 1;
     }
-
-    if (bytes < gb) {
-        const tenths = (bytes * 10 + (mb / 2)) / mb;
-        if (tenths >= 10240) {
-            return writeDecimalUnit(buf, 1, 0, " GB");
-        }
-        return writeDecimalUnit(buf, tenths / 10, @intCast(tenths % 10), " MB");
+    if (v < 100) {
+        const idx: usize = @intCast(v * 2);
+        dst[0..2].* = digit_pairs[idx..][0..2].*;
+        return 2;
     }
-
-    var whole = bytes / gb;
-    const rem = bytes % gb;
-    var frac = (rem * 10 + (gb / 2)) / gb;
-    if (frac >= 10) {
-        whole += 1;
-        frac = 0;
+    if (v < 1000) {
+        const q: usize = @intCast(v / 100);
+        const r: usize = @intCast((v % 100) * 2);
+        dst[0] = @intCast('0' + q);
+        dst[1..3].* = digit_pairs[r..][0..2].*;
+        return 3;
     }
-    return writeDecimalUnit(buf, whole, @intCast(frac), " GB");
+    // 1000..1023
+    const r: usize = @intCast((v - 1000) * 2);
+    dst[0..2].* = "10".*;
+    dst[2..4].* = digit_pairs[r..][0..2].*;
+    return 4;
 }
 
-fn writeDecimalUnit(buf: *[32]u8, whole: u64, frac: ?u8, unit: []const u8) []const u8 {
+fn writeU64(dst: [*]u8, value: u64) usize {
     var digits: [20]u8 = undefined;
-    var v = whole;
+    var v = value;
     var d_start: usize = digits.len;
     while (true) {
         d_start -= 1;
@@ -242,21 +281,60 @@ fn writeDecimalUnit(buf: *[32]u8, whole: u64, frac: ?u8, unit: []const u8) []con
         v /= 10;
         if (v == 0) break;
     }
+    const len = digits.len - d_start;
+    @memcpy(dst[0..len], digits[d_start..]);
+    return len;
+}
 
-    var pos: usize = 0;
-    const whole_slice = digits[d_start..];
-    @memcpy(buf[pos .. pos + whole_slice.len], whole_slice);
-    pos += whole_slice.len;
+inline fn writeHumanSizeSuffix(dst: [*]u8, bytes: u64) usize {
+    const kb: u64 = 1024;
+    const mb: u64 = 1024 * 1024;
+    const gb: u64 = 1024 * 1024 * 1024;
 
-    if (frac) |f| {
-        buf[pos] = '.';
-        buf[pos + 1] = '0' + f;
-        pos += 2;
+    if (bytes < kb) {
+        const p = writeSmallUint(dst, bytes);
+        dst[p..][0..4].* = " B)\n".*;
+        return p + 4;
     }
 
-    @memcpy(buf[pos .. pos + unit.len], unit);
-    pos += unit.len;
-    return buf[0..pos];
+    if (bytes < mb) {
+        const tenths = (bytes * 10 + (kb / 2)) >> 10;
+        if (tenths >= 10240) {
+            dst[0..8].* = "1.0 MB)\n".*;
+            return 8;
+        }
+        const p = writeSmallUint(dst, tenths / 10);
+        dst[p] = '.';
+        dst[p + 1] = @intCast('0' + (tenths % 10));
+        dst[p + 2 ..][0..5].* = " KB)\n".*;
+        return p + 7;
+    }
+
+    if (bytes < gb) {
+        const tenths = (bytes * 10 + (mb / 2)) >> 20;
+        if (tenths >= 10240) {
+            dst[0..8].* = "1.0 GB)\n".*;
+            return 8;
+        }
+        const p = writeSmallUint(dst, tenths / 10);
+        dst[p] = '.';
+        dst[p + 1] = @intCast('0' + (tenths % 10));
+        dst[p + 2 ..][0..5].* = " MB)\n".*;
+        return p + 7;
+    }
+
+    var whole = bytes >> 30;
+    const rem = bytes & (gb - 1);
+    var frac = (rem * 10 + (gb / 2)) >> 30;
+    if (frac >= 10) {
+        whole += 1;
+        frac = 0;
+    }
+    const p = if (whole < 1024) writeSmallUint(dst, whole) else writeU64(dst, whole);
+    dst[p] = '.';
+    dst[p + 1] = @intCast('0' + frac);
+    dst[p + 2 ..][0..5].* = " GB)\n".*;
+    return p + 7;
 }
 
 fn shouldSkipDir(name: []const u8) bool {
@@ -305,6 +383,30 @@ test "formatTreeEntry formats dirs, files, and human sizes" {
         \\
     ;
     try std.testing.expectEqualStrings(expected, out.items);
+
+    // Edge cases: B/KB/MB/GB boundaries, rounding rollovers, large GB, and >32-byte names/prefixes.
+    out.clearRetainingCapacity();
+    const long_prefix = "|   |   |   |   |   |   |   |   |   "; // 36 bytes
+    const long_name = "very_long_component_filename_exceeding_32_bytes.zig";
+    try formatTreeEntry(std.testing.allocator, &out, "", false, "a", false, 0);
+    try formatTreeEntry(std.testing.allocator, &out, "x", false, "ab", false, 99);
+    try formatTreeEntry(std.testing.allocator, &out, "xy", false, "abc", false, 1023);
+    try formatTreeEntry(std.testing.allocator, &out, "xyz", false, "abcd", false, 1024);
+    try formatTreeEntry(std.testing.allocator, &out, "", false, "roll_mb", false, 1024 * 1024 - 1);
+    try formatTreeEntry(std.testing.allocator, &out, "", false, "roll_gb", false, 1024 * 1024 * 1024 - 1);
+    try formatTreeEntry(std.testing.allocator, &out, long_prefix, true, long_name, false, 1500 * 1024 * 1024 * 1024);
+
+    const expected_edges =
+        \\|-- a (0 B)
+        \\x|-- ab (99 B)
+        \\xy|-- abc (1023 B)
+        \\xyz|-- abcd (1.0 KB)
+        \\|-- roll_mb (1.0 MB)
+        \\|-- roll_gb (1.0 GB)
+        \\|   |   |   |   |   |   |   |   |   `-- very_long_component_filename_exceeding_32_bytes.zig (1500.0 GB)
+        \\
+    ;
+    try std.testing.expectEqualStrings(expected_edges, out.items);
 }
 
 test "renderTree handles nested dirs, skips, depth limit, entry cap, and sizes" {

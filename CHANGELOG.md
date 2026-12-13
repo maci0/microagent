@@ -14,6 +14,42 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.59.0] - 2026-12-12
+
+### Changed
+
+- **Major Callgrind-guided SIMD and zero-DOM speedups across 5 tools** (`src/json_edit.zig`,
+  `src/patch.zig`, `src/find_symbol.zig`, `src/tree.zig`, `src/file_ops.zig`):
+  - **`json_edit` (`62x` throughput / `56x` median latency)**: replaced full `std.json.Value`
+    DOM parse + `std.json.Stringify` re-serialization with a zero-DOM 16-byte SIMD byte-range
+    JSON scanner (`skipWs`, `scanJsonString`, `skipJsonValue`, `findPointerStart`) and
+    single-allocation splice emitter (`28.11 us -> 0.50 us`, `1,990,097 ops/s`; `0.06 GB/s`
+    at 1B -> **`3.74 GB/s`** across full `1 -> 100B` in `26.74 s`).
+  - **`apply_patch` (`10.9x` throughput / `6.9x` median latency)**: replaced full-file
+    `splitLines` + per-line output copy with direct `(cur_line, cur_byte)` cursor tracking,
+    32-byte SIMD newline-skipping, direct byte-slice hunk verification (preserving `+/-2`-line
+    fuzz and `\ No newline at end of file`), and bulk `memcpy` of unchanged byte spans
+    (`13.25 us -> 2.01 us`, `466,805 ops/s`; `1.03 -> 11.24 GB/s`, 100B in `8.89 s`).
+  - **`find_symbol` (`5.2x` throughput / `4.1x` median latency)**: replaced full-file
+    `outline.extractOutline` extraction with a single-pass, zero-temporary-allocation
+    2x-unrolled 16-byte SIMD query-first scanner (`indexOfPosCountLines`) and inline
+    per-line signature classification (`18.65 us -> 4.60 us`, `204,979 ops/s`; `0.84 -> 4.40 GB/s`,
+    100B in `22.73 s`).
+  - **`tree` (`1.77x` throughput / `1.94x` median latency)**: single-capacity-check direct
+    pointer writes, inline small-string copy (`<=32 B`), and 200-byte `digit_pairs` size
+    formatter (`5.14 us -> 2.65 us`, `358,307 ops/s`; `1.29 -> 2.29 GB/s`, 100B in `43.75 s`).
+  - **`file_ops` (`1.53x` throughput / `1.84x` median latency)**: O(1) first-byte guard plus
+    branchless 16-byte SIMD `@min` (`pminub`) NUL scan in `validatePath` (`6.57 us -> 3.58 us`,
+    `242,551 ops/s`; `2.59 -> 3.95 GB/s`, 100B in `25.29 s`).
+- **28-tool concurrent sweep `3.85x` faster & 28/28 tools reach `100B`**
+  (`docs/benchmarks/`, `docs/charts/tools/`):
+  - All 28 tools now complete full `1 -> 100B` sweeps at O(1) flat memory (~3.6 MB).
+  - 28-thread concurrent `28B` aggregate sweep dropped from `24.25 s` (`1.15 GB/s`) to
+    **`6.30 s` (`4.44 GB/s` aggregate, peak `4.50 GB/s`, flat `14.50 MB` VmHWM)**.
+- **Refreshed `src/linux-x86_64.ld`**: default peak RSS at **`532 kB`** (1 frame),
+  **`648 kB`** (5,000 frames), **`1,544 kB`** (50,000 frames), and **`1,784 kB` (1.74 MB)**
+  with every opt-in feature enabled.
+
 ## [0.58.0] - 2026-12-12
 
 ### Added
@@ -4742,7 +4778,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.58.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.59.0...HEAD
+[0.59.0]: https://github.com/maci0/microagent/compare/v0.58.0...v0.59.0
 [0.58.0]: https://github.com/maci0/microagent/compare/v0.57.0...v0.58.0
 [0.57.0]: https://github.com/maci0/microagent/compare/v0.56.0...v0.57.0
 [0.56.0]: https://github.com/maci0/microagent/compare/v0.55.0...v0.56.0

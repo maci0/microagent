@@ -201,76 +201,108 @@ pub fn applyFilePatch(allocator: std.mem.Allocator, original: []const u8, patch:
         return error.HunkMismatch;
     }
 
-    const split = try splitLines(allocator, original);
-    defer allocator.free(split.lines);
-    const orig_lines = split.lines;
-    const orig_has_nl = split.has_trailing_nl;
+    // Upper bound on output size: all bytes of `original` plus all bytes of
+    // every hunk plus at most one separator/trailing newline per hunk.
+    var est_cap: usize = original.len + patch.hunks.len + 1;
+    for (patch.hunks) |h| {
+        est_cap += h.lines.len;
+    }
 
-    var out_lines: std.ArrayList([]const u8) = .empty;
-    defer out_lines.deinit(allocator);
-    try out_lines.ensureTotalCapacity(allocator, orig_lines.len);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, est_cap);
 
-    var orig_cursor: usize = 0;
+    var cur_line: usize = 0;
+    var cur_byte: usize = 0;
     var last_hunk_no_nl = false;
 
-    const fuzz_offsets = [_]isize{ 0, -1, 1, -2, 2 };
+    const fallback_offsets = [_]isize{ -1, 1, -2, 2 };
 
     for (patch.hunks) |hunk| {
-        const expected: usize = if (hunk.old_count == 0)
-            hunk.old_start
-        else blk: {
-            if (hunk.old_start == 0) return error.HunkMismatch;
-            break :blk hunk.old_start - 1;
-        };
+        var match_line: usize = undefined;
+        var match_byte: usize = undefined;
+        var hunk_end_byte: usize = undefined;
 
-        var match_idx: ?usize = null;
         if (hunk.old_count == 0) {
-            if (expected >= orig_cursor and expected <= orig_lines.len) {
-                match_idx = expected;
-            }
+            const expected = hunk.old_start;
+            if (expected < cur_line) return error.HunkMismatch;
+            match_byte = advanceLines(original, cur_byte, expected - cur_line) orelse return error.HunkMismatch;
+            match_line = expected;
+            hunk_end_byte = match_byte;
         } else {
-            for (fuzz_offsets) |delta| {
-                const cand_i = @as(isize, @intCast(expected)) + delta;
-                if (cand_i < @as(isize, @intCast(orig_cursor))) continue;
-                const cand: usize = @intCast(cand_i);
-                if (cand + hunk.old_count > orig_lines.len) continue;
-                if (hunkMatchesAt(orig_lines, cand, hunk)) {
-                    match_idx = cand;
-                    break;
+            if (hunk.old_start == 0) return error.HunkMismatch;
+            const expected = hunk.old_start - 1;
+            var found = false;
+
+            // Fast path: exact line match (delta == 0).
+            if (expected >= cur_line) {
+                if (advanceLines(original, cur_byte, expected - cur_line)) |exp_byte| {
+                    if (hunkMatchesAtBytes(original, exp_byte, hunk)) |end_byte| {
+                        match_line = expected;
+                        match_byte = exp_byte;
+                        hunk_end_byte = end_byte;
+                        found = true;
+                    }
                 }
             }
+
+            // Fallback: +/- 2-line fuzzy offset search.
+            if (!found) {
+                for (fallback_offsets) |delta| {
+                    const cand_i = @as(isize, @intCast(expected)) + delta;
+                    if (cand_i < @as(isize, @intCast(cur_line))) continue;
+                    const cand: usize = @intCast(cand_i);
+                    const cand_byte = advanceLines(original, cur_byte, cand - cur_line) orelse continue;
+                    if (hunkMatchesAtBytes(original, cand_byte, hunk)) |end_byte| {
+                        match_line = cand;
+                        match_byte = cand_byte;
+                        hunk_end_byte = end_byte;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!found) return error.HunkMismatch;
         }
 
-        const start_idx = match_idx orelse return error.HunkMismatch;
+        // Bulk-copy the entire untouched byte span before this hunk.
+        if (match_byte > cur_byte) {
+            out.appendSliceAssumeCapacity(original[cur_byte..match_byte]);
+        }
 
-        // Copy untouched original lines before this hunk.
-        try out_lines.appendSlice(allocator, orig_lines[orig_cursor..start_idx]);
-
-        // Emit context and added lines from this hunk.
+        // Emit context and added lines from this hunk directly into `out`.
         var pos: usize = 0;
         const hlen = hunk.lines.len;
         var last_tag: u8 = 0;
         last_hunk_no_nl = false;
 
         while (pos < hlen) {
+            const line_start = pos;
             const le = std.mem.indexOfScalarPos(u8, hunk.lines, pos, '\n') orelse hlen;
             const next = if (le < hlen) le + 1 else hlen;
-            const raw = hunk.lines[pos..le];
+            const raw = hunk.lines[line_start..le];
             pos = next;
 
             if (raw.len == 0) {
-                try out_lines.append(allocator, "");
+                if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') {
+                    out.appendAssumeCapacity('\n');
+                }
+                out.appendAssumeCapacity('\n');
                 last_tag = ' ';
                 last_hunk_no_nl = false;
             } else switch (raw[0]) {
-                ' ' => {
-                    try out_lines.append(allocator, raw[1..]);
-                    last_tag = ' ';
-                    last_hunk_no_nl = false;
-                },
-                '+' => {
-                    try out_lines.append(allocator, raw[1..]);
-                    last_tag = '+';
+                ' ', '+' => |tag| {
+                    if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') {
+                        out.appendAssumeCapacity('\n');
+                    }
+                    if (le < hlen) {
+                        out.appendSliceAssumeCapacity(hunk.lines[line_start + 1 .. le + 1]);
+                    } else {
+                        out.appendSliceAssumeCapacity(raw[1..]);
+                        out.appendAssumeCapacity('\n');
+                    }
+                    last_tag = tag;
                     last_hunk_no_nl = false;
                 },
                 '-' => {
@@ -285,39 +317,27 @@ pub fn applyFilePatch(allocator: std.mem.Allocator, original: []const u8, patch:
             }
         }
 
-        orig_cursor = start_idx + hunk.old_count;
+        cur_line = match_line + hunk.old_count;
+        cur_byte = hunk_end_byte;
     }
 
-    // Copy remaining untouched original lines after the last hunk.
-    const copied_tail = orig_cursor < orig_lines.len;
+    // Bulk-copy remaining untouched tail after the last hunk.
+    const copied_tail = cur_byte < original.len;
     if (copied_tail) {
-        try out_lines.appendSlice(allocator, orig_lines[orig_cursor..]);
-    }
-
-    if (out_lines.items.len == 0) {
-        return allocator.alloc(u8, 0);
-    }
-
-    const out_has_nl = if (copied_tail) orig_has_nl else !last_hunk_no_nl;
-
-    var total_bytes: usize = 0;
-    for (out_lines.items) |l| {
-        total_bytes += l.len;
-    }
-    total_bytes += out_lines.items.len - 1;
-    if (out_has_nl) total_bytes += 1;
-
-    const out = try allocator.alloc(u8, total_bytes);
-    var write_pos: usize = 0;
-    for (out_lines.items, 0..) |l, i| {
-        @memcpy(out[write_pos .. write_pos + l.len], l);
-        write_pos += l.len;
-        if (i + 1 < out_lines.items.len or out_has_nl) {
-            out[write_pos] = '\n';
-            write_pos += 1;
+        out.appendSliceAssumeCapacity(original[cur_byte..]);
+    } else if (out.items.len > 0) {
+        if (last_hunk_no_nl) {
+            if (out.items[out.items.len - 1] == '\n') {
+                out.items.len -= 1;
+            }
+        } else {
+            if (out.items[out.items.len - 1] != '\n') {
+                out.appendAssumeCapacity('\n');
+            }
         }
     }
-    return out;
+
+    return out.toOwnedSlice(allocator);
 }
 
 const HunkHeader = struct {
@@ -369,10 +389,62 @@ fn parseRange(spec: []const u8) ParseError!LineRange {
     return .{ .start = start, .count = 1 };
 }
 
-fn hunkMatchesAt(orig_lines: []const []const u8, start_idx: usize, hunk: Hunk) bool {
+/// Advances `count` lines forward from `start_byte` in `text`, returning the
+/// byte offset of the destination line (or `text.len` for past-the-end), or
+/// `null` if fewer than `count` lines remain.
+fn advanceLines(text: []const u8, start_byte: usize, count: usize) ?usize {
+    if (count == 0) return start_byte;
+    if (start_byte >= text.len) return null;
+
+    var pos = start_byte;
+    var rem = count;
+    const len = text.len;
+
+    const Vec = @Vector(32, u8);
+    const nl_vec: Vec = @splat('\n');
+
+    while (pos + 32 <= len) {
+        const chunk: Vec = text[pos..][0..32].*;
+        const mask: u32 = @bitCast(chunk == nl_vec);
+        const cnt: usize = @popCount(mask);
+        if (cnt < rem) {
+            rem -= cnt;
+            pos += 32;
+        } else {
+            var m = mask;
+            var k = rem - 1;
+            while (k > 0) : (k -= 1) {
+                m &= m - 1;
+            }
+            return pos + @ctz(m) + 1;
+        }
+    }
+
+    while (pos < len) {
+        if (std.mem.indexOfScalarPos(u8, text, pos, '\n')) |nl| {
+            pos = nl + 1;
+            rem -= 1;
+            if (rem == 0) return pos;
+        } else {
+            return if (rem == 1) len else null;
+        }
+    }
+
+    // Reached `len` via SIMD chunks: if the file does not end with '\n', the
+    // trailing bytes after the last '\n' form one final unterminated line.
+    if (rem == 1 and text[len - 1] != '\n') return len;
+    return null;
+}
+
+/// Verifies that `hunk`'s context and deletion lines match `original` starting
+/// at byte offset `start_byte`. Returns the byte offset immediately following
+/// the matched lines on success, or `null` on mismatch.
+fn hunkMatchesAtBytes(original: []const u8, start_byte: usize, hunk: Hunk) ?usize {
     var pos: usize = 0;
     const hlen = hunk.lines.len;
     var old_i: usize = 0;
+    var orig_pos: usize = start_byte;
+    const olen = original.len;
 
     while (pos < hlen) {
         const le = std.mem.indexOfScalarPos(u8, hunk.lines, pos, '\n') orelse hlen;
@@ -381,59 +453,34 @@ fn hunkMatchesAt(orig_lines: []const []const u8, start_idx: usize, hunk: Hunk) b
         pos = next;
 
         if (raw.len == 0) {
-            if (old_i >= hunk.old_count) return false;
-            if (orig_lines[start_idx + old_i].len != 0) return false;
+            if (old_i >= hunk.old_count) return null;
+            if (orig_pos >= olen or original[orig_pos] != '\n') return null;
+            orig_pos += 1;
             old_i += 1;
         } else switch (raw[0]) {
             ' ', '-' => {
-                if (old_i >= hunk.old_count) return false;
-                if (!std.mem.eql(u8, orig_lines[start_idx + old_i], raw[1..])) return false;
+                if (old_i >= hunk.old_count) return null;
+                if (orig_pos >= olen) return null;
+                const expected_line = raw[1..];
+                if (orig_pos + expected_line.len > olen) return null;
+                if (!std.mem.eql(u8, original[orig_pos .. orig_pos + expected_line.len], expected_line)) return null;
+                const after = orig_pos + expected_line.len;
+                if (after == olen) {
+                    orig_pos = olen;
+                } else if (original[after] == '\n') {
+                    orig_pos = after + 1;
+                } else {
+                    return null;
+                }
                 old_i += 1;
             },
             '+', '\\' => {},
-            else => return false,
+            else => return null,
         }
     }
 
-    return old_i == hunk.old_count;
-}
-
-const SplitResult = struct {
-    lines: [][]const u8,
-    has_trailing_nl: bool,
-};
-
-fn splitLines(allocator: std.mem.Allocator, text: []const u8) !SplitResult {
-    if (text.len == 0) {
-        return .{
-            .lines = try allocator.alloc([]const u8, 0),
-            .has_trailing_nl = false,
-        };
-    }
-
-    const has_trailing_nl = text[text.len - 1] == '\n';
-    const content = if (has_trailing_nl) text[0 .. text.len - 1] else text;
-
-    var count: usize = 1;
-    for (content) |b| {
-        if (b == '\n') count += 1;
-    }
-
-    const lines = try allocator.alloc([]const u8, count);
-    var idx: usize = 0;
-    var pos: usize = 0;
-    while (pos <= content.len) {
-        const nl = std.mem.indexOfScalarPos(u8, content, pos, '\n') orelse content.len;
-        lines[idx] = content[pos..nl];
-        idx += 1;
-        if (nl == content.len) break;
-        pos = nl + 1;
-    }
-
-    return .{
-        .lines = lines,
-        .has_trailing_nl = has_trailing_nl,
-    };
+    if (old_i != hunk.old_count) return null;
+    return orig_pos;
 }
 
 fn trimCr(line: []const u8) []const u8 {
@@ -726,4 +773,46 @@ test "no newline at end of file marker" {
     const out2 = try applyFilePatch(gpa, "first\nSECOND", p2[0]);
     defer gpa.free(out2);
     try std.testing.expectEqualStrings("first\nsecond\n", out2);
+}
+
+test "SIMD advanceLines boundaries and EOF insertion without trailing newline" {
+    const gpa = std.testing.allocator;
+    // Exactly 64 bytes with no trailing newline (hits SIMD loop end exactly at len).
+    const orig64 = "0123456789abcde\n0123456789abcde\n0123456789abcde\n0123456789abcdef";
+    try std.testing.expectEqual(@as(usize, 64), orig64.len);
+
+    // Pure insertion at EOF (line 4, 0-based) on a file with no trailing newline.
+    const diff_eof_ins =
+        \\--- a/eof.txt
+        \\+++ b/eof.txt
+        \\@@ -4,0 +5,1 @@
+        \\+appended
+        \\
+    ;
+    const p1 = try parseUnifiedDiff(gpa, diff_eof_ins);
+    defer freeFilePatches(gpa, p1);
+    const out1 = try applyFilePatch(gpa, orig64, p1[0]);
+    defer gpa.free(out1);
+    try std.testing.expectEqualStrings(orig64 ++ "\nappended\n", out1);
+
+    // Patch the final unterminated line across >32-byte SIMD chunks.
+    const diff_last =
+        \\--- a/eof.txt
+        \\+++ b/eof.txt
+        \\@@ -3,2 +3,2 @@
+        \\ 0123456789abcde
+        \\-0123456789abcdef
+        \\\ No newline at end of file
+        \\+REPLACED_END
+        \\\ No newline at end of file
+        \\
+    ;
+    const p2 = try parseUnifiedDiff(gpa, diff_last);
+    defer freeFilePatches(gpa, p2);
+    const out2 = try applyFilePatch(gpa, orig64, p2[0]);
+    defer gpa.free(out2);
+    try std.testing.expectEqualStrings(
+        "0123456789abcde\n0123456789abcde\n0123456789abcde\nREPLACED_END",
+        out2,
+    );
 }

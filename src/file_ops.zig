@@ -25,13 +25,50 @@ pub const Options = struct {
 /// and dot/parent directory shorthands (`.` and `..`, including with trailing slashes).
 pub fn validatePath(path: []const u8) bool {
     if (path.len == 0) return false;
-    if (std.mem.indexOfScalar(u8, path, 0) != null) return false;
 
-    const trimmed = std.mem.trimEnd(u8, path, "/");
-    // All-slash paths like "/" or "///" trim to empty.
-    if (trimmed.len == 0) return false;
-    if (std.mem.eql(u8, trimmed, ".") or std.mem.eql(u8, trimmed, "..")) return false;
+    const first = path[0];
+    if (first == '/' or first == '.') {
+        var end = path.len;
+        while (end > 0 and path[end - 1] == '/') : (end -= 1) {}
+        // All-slash paths like "/" or "///" trim to empty.
+        if (end == 0) return false;
+        if (end == 1 and first == '.') return false;
+        if (end == 2 and first == '.' and path[1] == '.') return false;
+    }
 
+    if (path.len >= 16) {
+        const Vec = @Vector(16, u8);
+        const zero: Vec = @splat(0);
+        var acc: Vec = path[0..16].*;
+        var i: usize = 16;
+        while (i + 32 <= path.len) : (i += 32) {
+            const c0: Vec = path[i..][0..16].*;
+            const c1: Vec = path[i + 16 ..][0..16].*;
+            acc = @min(acc, @min(c0, c1));
+        }
+        if (i + 16 <= path.len) {
+            const c: Vec = path[i..][0..16].*;
+            acc = @min(acc, c);
+            i += 16;
+        }
+        if (i < path.len) {
+            const tail: Vec = path[path.len - 16 ..][0..16].*;
+            acc = @min(acc, tail);
+        }
+        return !@reduce(.Or, acc == zero);
+    }
+
+    if (path.len >= 8) {
+        const Vec8 = @Vector(8, u8);
+        const zero8: Vec8 = @splat(0);
+        const a: Vec8 = path[0..8].*;
+        const b: Vec8 = path[path.len - 8 ..][0..8].*;
+        return !@reduce(.Or, @min(a, b) == zero8);
+    }
+
+    for (path) |b| {
+        if (b == 0) return false;
+    }
     return true;
 }
 
@@ -129,6 +166,18 @@ test "validatePath rejects unsafe and malformed paths and accepts valid paths" {
     try std.testing.expect(validatePath("dir/sub/"));
     try std.testing.expect(validatePath(".hidden"));
     try std.testing.expect(validatePath("..hidden"));
+
+    // SIMD boundary coverage: valid paths and single NUL at every position across lengths 1..70.
+    var buf: [70]u8 = undefined;
+    @memset(&buf, 'a');
+    for (1..buf.len + 1) |len| {
+        try std.testing.expect(validatePath(buf[0..len]));
+        for (0..len) |nul_pos| {
+            buf[nul_pos] = 0;
+            try std.testing.expect(!validatePath(buf[0..len]));
+            buf[nul_pos] = 'a';
+        }
+    }
 }
 
 test "run mkdir, cp, mv, and rm end-to-end in tmpDir" {

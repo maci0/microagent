@@ -15,6 +15,18 @@ pub const Error = error{
     MissingValue,
 } || std.mem.Allocator.Error;
 
+const max_json_depth: usize = 512;
+
+const Span = struct {
+    start: usize,
+    end: usize,
+};
+
+const StringScan = struct {
+    end: usize,
+    has_escape: bool,
+};
+
 /// Decodes a single RFC 6901 JSON Pointer reference token (`~1` -> `/`, `~0` -> `~`).
 /// Uses a fast copy path when no `~` escape sequence is present.
 pub fn decodePointerToken(allocator: std.mem.Allocator, raw: []const u8) (error{InvalidPointer} || std.mem.Allocator.Error)![]u8 {
@@ -22,9 +34,15 @@ pub fn decodePointerToken(allocator: std.mem.Allocator, raw: []const u8) (error{
         return allocator.dupe(u8, raw);
     }
 
-    var out = try allocator.alloc(u8, raw.len);
+    const out = try allocator.alloc(u8, raw.len);
     errdefer allocator.free(out);
 
+    const write_idx = try decodePointerTokenInto(raw, out);
+    if (write_idx == out.len) return out;
+    return allocator.realloc(out, write_idx);
+}
+
+fn decodePointerTokenInto(raw: []const u8, out: []u8) error{InvalidPointer}!usize {
     var write_idx: usize = 0;
     var i: usize = 0;
     while (i < raw.len) {
@@ -43,90 +61,564 @@ pub fn decodePointerToken(allocator: std.mem.Allocator, raw: []const u8) (error{
             i += 1;
         }
     }
-
-    if (write_idx == out.len) return out;
-    return allocator.realloc(out, write_idx);
+    return write_idx;
 }
 
-/// Fast internal decoder that returns `raw` directly without allocating when no `~` is present.
-fn decodePointerTokenBorrowed(allocator: std.mem.Allocator, raw: []const u8) (error{InvalidPointer} || std.mem.Allocator.Error)![]const u8 {
-    if (std.mem.indexOfScalar(u8, raw, '~') == null) return raw;
-    return decodePointerToken(allocator, raw);
+const DecodedToken = struct {
+    slice: []const u8,
+    allocated: ?[]u8 = null,
+
+    fn deinit(self: DecodedToken, allocator: std.mem.Allocator) void {
+        if (self.allocated) |buf| allocator.free(buf);
+    }
+};
+
+/// Fast internal decoder: zero-alloc when no `~` is present or when `raw` fits in `stack_buf`.
+fn decodePointerTokenFast(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    stack_buf: []u8,
+) (error{InvalidPointer} || std.mem.Allocator.Error)!DecodedToken {
+    if (std.mem.indexOfScalar(u8, raw, '~') == null) {
+        return .{ .slice = raw };
+    }
+    if (raw.len <= stack_buf.len) {
+        const len = try decodePointerTokenInto(raw, stack_buf);
+        return .{ .slice = stack_buf[0..len] };
+    }
+    const owned = try decodePointerToken(allocator, raw);
+    return .{ .slice = owned, .allocated = owned };
 }
 
 /// Parses an RFC 6901 array index (`"0"` or `[1-9][0-9]*`).
 fn parseArrayIndex(token: []const u8) error{InvalidPointer}!usize {
     if (token.len == 0) return error.InvalidPointer;
     if (token.len > 1 and token[0] == '0') return error.InvalidPointer;
+    var val: usize = 0;
     for (token) |c| {
         if (c < '0' or c > '9') return error.InvalidPointer;
+        val = std.math.mul(usize, val, 10) catch return error.InvalidPointer;
+        val = std.math.add(usize, val, c - '0') catch return error.InvalidPointer;
     }
-    return std.fmt.parseInt(usize, token, 10) catch return error.InvalidPointer;
+    return val;
 }
 
-fn parseJsonValue(allocator: std.mem.Allocator, text: []const u8) Error!std.json.Value {
-    return std.json.parseFromSliceLeaky(std.json.Value, allocator, text, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
+inline fn isWs(c: u8) bool {
+    return c == ' ' or c == '\t' or c == '\n' or c == '\r';
+}
+
+inline fn isHex(c: u8) bool {
+    return (c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F');
+}
+
+inline fn hexVal(c: u8) u16 {
+    if (c >= '0' and c <= '9') return c - '0';
+    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
+    return c - 'A' + 10;
+}
+
+inline fn parseHex4(s: *const [4]u8) u16 {
+    return (hexVal(s[0]) << 12) | (hexVal(s[1]) << 8) | (hexVal(s[2]) << 4) | hexVal(s[3]);
+}
+
+/// Skips RFC 8259 JSON whitespace using 16-byte SIMD vectors.
+inline fn skipWs(input: []const u8, pos: usize) usize {
+    var i = pos;
+    if (i < input.len and !isWs(input[i])) return i;
+    const Vec = @Vector(16, u8);
+    const sp: Vec = @splat(' ');
+    const tb: Vec = @splat('\t');
+    const nl: Vec = @splat('\n');
+    const cr: Vec = @splat('\r');
+    while (i + 16 <= input.len) {
+        const chunk: Vec = input[i..][0..16].*;
+        const ws_mask = (chunk == sp) | (chunk == tb) | (chunk == nl) | (chunk == cr);
+        const non_ws: u16 = ~@as(u16, @bitCast(ws_mask));
+        if (non_ws != 0) {
+            return i + @ctz(non_ws);
+        }
+        i += 16;
+    }
+    while (i < input.len and isWs(input[i])) : (i += 1) {}
+    return i;
+}
+
+/// Scans a JSON string starting at `input[start] == '"'`, using 16-byte SIMD to skip
+/// unescaped string interiors. Returns the byte index right after the closing `"` and
+/// whether any backslash escape was seen.
+fn scanJsonString(input: []const u8, start: usize) error{InvalidJson}!StringScan {
+    std.debug.assert(start < input.len and input[start] == '"');
+    var i = start + 1;
+    var has_escape = false;
+    const Vec = @Vector(16, u8);
+    const quote_v: Vec = @splat('"');
+    const slash_v: Vec = @splat('\\');
+    const ctrl_v: Vec = @splat(0x20);
+
+    while (true) {
+        while (i + 16 <= input.len) {
+            const chunk: Vec = input[i..][0..16].*;
+            const special = (chunk == quote_v) | (chunk == slash_v) | (chunk < ctrl_v);
+            const bits: u16 = @bitCast(special);
+            if (bits != 0) {
+                i += @ctz(bits);
+                break;
+            }
+            i += 16;
+        }
+        while (i < input.len) {
+            const c = input[i];
+            if (c == '"') return .{ .end = i + 1, .has_escape = has_escape };
+            if (c == '\\') {
+                has_escape = true;
+                i += 1;
+                if (i >= input.len) return error.InvalidJson;
+                switch (input[i]) {
+                    '"', '\\', '/', 'b', 'f', 'n', 'r', 't' => i += 1,
+                    'u' => {
+                        if (i + 5 > input.len) return error.InvalidJson;
+                        inline for (1..5) |k| {
+                            if (!isHex(input[i + k])) return error.InvalidJson;
+                        }
+                        i += 5;
+                    },
+                    else => return error.InvalidJson,
+                }
+                break;
+            }
+            if (c < 0x20) return error.InvalidJson;
+            i += 1;
+        } else {
+            return error.InvalidJson;
+        }
+    }
+}
+
+/// Compares the raw interior of a validated JSON string key against an unescaped pointer token
+/// without allocating.
+fn jsonKeyEquals(raw_key: []const u8, has_escape: bool, token: []const u8) bool {
+    if (!has_escape) return std.mem.eql(u8, raw_key, token);
+
+    var ri: usize = 0;
+    var ti: usize = 0;
+    while (ri < raw_key.len) {
+        if (raw_key[ri] != '\\') {
+            if (ti >= token.len or token[ti] != raw_key[ri]) return false;
+            ri += 1;
+            ti += 1;
+            continue;
+        }
+        ri += 1;
+        switch (raw_key[ri]) {
+            '"', '\\', '/' => |ch| {
+                if (ti >= token.len or token[ti] != ch) return false;
+                ri += 1;
+                ti += 1;
+            },
+            'b' => {
+                if (ti >= token.len or token[ti] != 0x08) return false;
+                ri += 1;
+                ti += 1;
+            },
+            'f' => {
+                if (ti >= token.len or token[ti] != 0x0C) return false;
+                ri += 1;
+                ti += 1;
+            },
+            'n' => {
+                if (ti >= token.len or token[ti] != '\n') return false;
+                ri += 1;
+                ti += 1;
+            },
+            'r' => {
+                if (ti >= token.len or token[ti] != '\r') return false;
+                ri += 1;
+                ti += 1;
+            },
+            't' => {
+                if (ti >= token.len or token[ti] != '\t') return false;
+                ri += 1;
+                ti += 1;
+            },
+            'u' => {
+                const unit1 = parseHex4(raw_key[ri + 1 ..][0..4]);
+                ri += 5;
+                var cp: u21 = undefined;
+                if (unit1 >= 0xD800 and unit1 <= 0xDBFF) {
+                    if (ri + 6 <= raw_key.len and raw_key[ri] == '\\' and raw_key[ri + 1] == 'u') {
+                        const unit2 = parseHex4(raw_key[ri + 2 ..][0..4]);
+                        if (unit2 >= 0xDC00 and unit2 <= 0xDFFF) {
+                            ri += 6;
+                            cp = 0x10000 + ((@as(u21, unit1 - 0xD800) << 10) | @as(u21, unit2 - 0xDC00));
+                        } else {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                } else if (unit1 >= 0xDC00 and unit1 <= 0xDFFF) {
+                    return false;
+                } else {
+                    cp = @intCast(unit1);
+                }
+                var utf8_buf: [4]u8 = undefined;
+                const utf8_len = std.unicode.utf8Encode(cp, &utf8_buf) catch return false;
+                if (ti + utf8_len > token.len) return false;
+                if (!std.mem.eql(u8, token[ti..][0..utf8_len], utf8_buf[0..utf8_len])) return false;
+                ti += utf8_len;
+            },
+            else => unreachable,
+        }
+    }
+    return ti == token.len;
+}
+
+/// Validates and skips an RFC 8259 JSON number starting at `start`.
+fn skipJsonNumber(input: []const u8, start: usize) error{InvalidJson}!usize {
+    var i = start;
+    if (i < input.len and input[i] == '-') i += 1;
+    if (i >= input.len) return error.InvalidJson;
+    if (input[i] == '0') {
+        i += 1;
+    } else if (input[i] >= '1' and input[i] <= '9') {
+        i += 1;
+        while (i < input.len and input[i] >= '0' and input[i] <= '9') : (i += 1) {}
+    } else {
+        return error.InvalidJson;
+    }
+    if (i < input.len and input[i] == '.') {
+        i += 1;
+        if (i >= input.len or input[i] < '0' or input[i] > '9') return error.InvalidJson;
+        i += 1;
+        while (i < input.len and input[i] >= '0' and input[i] <= '9') : (i += 1) {}
+    }
+    if (i < input.len and (input[i] == 'e' or input[i] == 'E')) {
+        i += 1;
+        if (i < input.len and (input[i] == '+' or input[i] == '-')) i += 1;
+        if (i >= input.len or input[i] < '0' or input[i] > '9') return error.InvalidJson;
+        i += 1;
+        while (i < input.len and input[i] >= '0' and input[i] <= '9') : (i += 1) {}
+    }
+    return i;
+}
+
+/// Validates and skips a complete RFC 8259 JSON value starting at `start` (non-whitespace).
+fn skipJsonValue(input: []const u8, start: usize, depth: usize) error{InvalidJson}!usize {
+    if (start >= input.len or depth > max_json_depth) return error.InvalidJson;
+    switch (input[start]) {
+        '"' => return (try scanJsonString(input, start)).end,
+        '{' => {
+            var i = skipWs(input, start + 1);
+            if (i >= input.len) return error.InvalidJson;
+            if (input[i] == '}') return i + 1;
+            while (true) {
+                if (i >= input.len or input[i] != '"') return error.InvalidJson;
+                i = (try scanJsonString(input, i)).end;
+                i = skipWs(input, i);
+                if (i >= input.len or input[i] != ':') return error.InvalidJson;
+                i = skipWs(input, i + 1);
+                i = try skipJsonValue(input, i, depth + 1);
+                i = skipWs(input, i);
+                if (i >= input.len) return error.InvalidJson;
+                if (input[i] == '}') return i + 1;
+                if (input[i] != ',') return error.InvalidJson;
+                i = skipWs(input, i + 1);
+            }
+        },
+        '[' => {
+            var i = skipWs(input, start + 1);
+            if (i >= input.len) return error.InvalidJson;
+            if (input[i] == ']') return i + 1;
+            while (true) {
+                i = try skipJsonValue(input, i, depth + 1);
+                i = skipWs(input, i);
+                if (i >= input.len) return error.InvalidJson;
+                if (input[i] == ']') return i + 1;
+                if (input[i] != ',') return error.InvalidJson;
+                i = skipWs(input, i + 1);
+            }
+        },
+        't' => {
+            if (start + 4 <= input.len and std.mem.eql(u8, input[start..][0..4], "true")) return start + 4;
+            return error.InvalidJson;
+        },
+        'f' => {
+            if (start + 5 <= input.len and std.mem.eql(u8, input[start..][0..5], "false")) return start + 5;
+            return error.InvalidJson;
+        },
+        'n' => {
+            if (start + 4 <= input.len and std.mem.eql(u8, input[start..][0..4], "null")) return start + 4;
+            return error.InvalidJson;
+        },
+        '-', '0'...'9' => return skipJsonNumber(input, start),
         else => return error.InvalidJson,
-    };
-}
-
-fn serializeJson(allocator: std.mem.Allocator, value: std.json.Value, trailing_newline: bool) std.mem.Allocator.Error![]u8 {
-    var aw: std.Io.Writer.Allocating = .init(allocator);
-    errdefer aw.deinit();
-
-    std.json.Stringify.value(value, .{ .whitespace = .indent_2 }, &aw.writer) catch return error.OutOfMemory;
-    if (trailing_newline) {
-        aw.writer.writeByte('\n') catch return error.OutOfMemory;
     }
-    return aw.toOwnedSlice();
 }
 
-/// Resolves a non-empty RFC 6901 pointer (or empty string for root) to a mutable pointer within `root`.
-fn resolveValuePtr(allocator: std.mem.Allocator, root: *std.json.Value, pointer: []const u8) Error!*std.json.Value {
-    if (pointer.len == 0) return root;
+/// Validates that `text` contains a single valid JSON value (with optional surrounding whitespace)
+/// and returns the trimmed `[start, end)` byte span.
+fn validateJsonValue(text: []const u8) error{InvalidJson}!Span {
+    const start = skipWs(text, 0);
+    if (start >= text.len) return error.InvalidJson;
+    const end = try skipJsonValue(text, start, 0);
+    if (skipWs(text, end) != text.len) return error.InvalidJson;
+    return .{ .start = start, .end = end };
+}
+
+/// Finds the start byte offset of the value for `token` in the JSON object starting at `obj_start`.
+fn findObjectKeyValueStart(input: []const u8, obj_start: usize, token: []const u8) error{InvalidJson}!?usize {
+    var i = skipWs(input, obj_start + 1);
+    if (i >= input.len) return error.InvalidJson;
+    if (input[i] == '}') return null;
+    while (true) {
+        if (i >= input.len or input[i] != '"') return error.InvalidJson;
+        const key_scan = try scanJsonString(input, i);
+        const key_raw = input[i + 1 .. key_scan.end - 1];
+        i = skipWs(input, key_scan.end);
+        if (i >= input.len or input[i] != ':') return error.InvalidJson;
+        const val_start = skipWs(input, i + 1);
+        if (val_start >= input.len) return error.InvalidJson;
+        if (jsonKeyEquals(key_raw, key_scan.has_escape, token)) {
+            return val_start;
+        }
+        i = try skipJsonValue(input, val_start, 0);
+        i = skipWs(input, i);
+        if (i >= input.len) return error.InvalidJson;
+        if (input[i] == '}') return null;
+        if (input[i] != ',') return error.InvalidJson;
+        i = skipWs(input, i + 1);
+    }
+}
+
+/// Walks only the RFC 6901 pointer tokens from `root_start` and returns the byte offset
+/// of the target value's first byte.
+fn findPointerStart(
+    allocator: std.mem.Allocator,
+    input: []const u8,
+    root_start: usize,
+    pointer: []const u8,
+) Error!usize {
+    if (pointer.len == 0) return root_start;
     if (pointer[0] != '/') return error.InvalidPointer;
 
-    var cur = root;
+    var cur = root_start;
+    var tok_buf: [256]u8 = undefined;
     var it = std.mem.splitScalar(u8, pointer[1..], '/');
     while (it.next()) |raw_token| {
-        const token = try decodePointerTokenBorrowed(allocator, raw_token);
-        switch (cur.*) {
-            .object => |*obj| {
-                cur = obj.getPtr(token) orelse return error.PathNotFound;
+        const decoded = try decodePointerTokenFast(allocator, raw_token, &tok_buf);
+        defer decoded.deinit(allocator);
+        const token = decoded.slice;
+
+        if (cur >= input.len) return error.InvalidJson;
+        switch (input[cur]) {
+            '{' => {
+                cur = (try findObjectKeyValueStart(input, cur, token)) orelse return error.PathNotFound;
             },
-            .array => |*arr| {
+            '[' => {
                 if (std.mem.eql(u8, token, "-")) return error.PathNotFound;
-                const idx = try parseArrayIndex(token);
-                if (idx >= arr.items.len) return error.PathNotFound;
-                cur = &arr.items[idx];
+                const target_idx = try parseArrayIndex(token);
+                var i = skipWs(input, cur + 1);
+                if (i >= input.len) return error.InvalidJson;
+                if (input[i] == ']') return error.PathNotFound;
+                var idx: usize = 0;
+                while (true) {
+                    if (idx == target_idx) {
+                        cur = i;
+                        break;
+                    }
+                    i = try skipJsonValue(input, i, 0);
+                    i = skipWs(input, i);
+                    if (i >= input.len) return error.InvalidJson;
+                    if (input[i] == ']') return error.PathNotFound;
+                    if (input[i] != ',') return error.InvalidJson;
+                    i = skipWs(input, i + 1);
+                    idx += 1;
+                }
             },
-            else => return error.TypeMismatch,
+            else => {
+                _ = try skipJsonValue(input, cur, 0);
+                return error.TypeMismatch;
+            },
         }
     }
     return cur;
 }
 
-const ParentAndToken = struct {
-    parent: *std.json.Value,
-    raw_token: []const u8,
-};
+/// Single-allocation splice: `prefix ++ middle ++ suffix` with trailing `\n` ensured.
+fn spliceOutput(
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    middle: []const u8,
+    suffix: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    const last_byte: ?u8 = if (suffix.len > 0)
+        suffix[suffix.len - 1]
+    else if (middle.len > 0)
+        middle[middle.len - 1]
+    else if (prefix.len > 0)
+        prefix[prefix.len - 1]
+    else
+        null;
+    const needs_nl = last_byte == null or last_byte.? != '\n';
+    const total = prefix.len + middle.len + suffix.len + @intFromBool(needs_nl);
+    const out = try allocator.alloc(u8, total);
+    @memcpy(out[0..prefix.len], prefix);
+    @memcpy(out[prefix.len..][0..middle.len], middle);
+    @memcpy(out[prefix.len + middle.len ..][0..suffix.len], suffix);
+    if (needs_nl) out[total - 1] = '\n';
+    return out;
+}
 
-fn resolveParent(allocator: std.mem.Allocator, root: *std.json.Value, pointer: []const u8) Error!ParentAndToken {
-    if (pointer.len == 0 or pointer[0] != '/') return error.InvalidPointer;
-    const last_slash = std.mem.lastIndexOfScalar(u8, pointer, '/').?;
-    const parent_pointer = pointer[0..last_slash];
-    const raw_token = pointer[last_slash + 1 ..];
-    const parent = try resolveValuePtr(allocator, root, parent_pointer);
-    return .{
-        .parent = parent,
-        .raw_token = raw_token,
-    };
+fn jsonEscapedLen(s: []const u8) usize {
+    var len: usize = 0;
+    for (s) |c| {
+        len += switch (c) {
+            '"', '\\', '\n', '\r', '\t', 0x08, 0x0C => 2,
+            0x00...0x07, 0x0B, 0x0E...0x1F => 6,
+            else => 1,
+        };
+    }
+    return len;
+}
+
+fn writeJsonEscaped(dst: []u8, s: []const u8) usize {
+    const hex = "0123456789abcdef";
+    var w: usize = 0;
+    for (s) |c| {
+        switch (c) {
+            '"' => {
+                dst[w] = '\\';
+                dst[w + 1] = '"';
+                w += 2;
+            },
+            '\\' => {
+                dst[w] = '\\';
+                dst[w + 1] = '\\';
+                w += 2;
+            },
+            '\n' => {
+                dst[w] = '\\';
+                dst[w + 1] = 'n';
+                w += 2;
+            },
+            '\r' => {
+                dst[w] = '\\';
+                dst[w + 1] = 'r';
+                w += 2;
+            },
+            '\t' => {
+                dst[w] = '\\';
+                dst[w + 1] = 't';
+                w += 2;
+            },
+            0x08 => {
+                dst[w] = '\\';
+                dst[w + 1] = 'b';
+                w += 2;
+            },
+            0x0C => {
+                dst[w] = '\\';
+                dst[w + 1] = 'f';
+                w += 2;
+            },
+            0x00...0x07, 0x0B, 0x0E...0x1F => {
+                dst[w] = '\\';
+                dst[w + 1] = 'u';
+                dst[w + 2] = '0';
+                dst[w + 3] = '0';
+                dst[w + 4] = hex[c >> 4];
+                dst[w + 5] = hex[c & 0x0F];
+                w += 6;
+            },
+            else => {
+                dst[w] = c;
+                w += 1;
+            },
+        }
+    }
+    return w;
+}
+
+/// Single-allocation splice inserting a new object key-value pair.
+fn spliceInsertObjectKey(
+    allocator: std.mem.Allocator,
+    prefix: []const u8,
+    has_entries: bool,
+    key: []const u8,
+    clean_val: []const u8,
+    suffix: []const u8,
+) std.mem.Allocator.Error![]u8 {
+    const open_key: []const u8 = if (has_entries) ", \"" else "\"";
+    const mid_sep: []const u8 = "\": ";
+    const esc_len = jsonEscapedLen(key);
+    const needs_nl = suffix.len == 0 or suffix[suffix.len - 1] != '\n';
+    const total = prefix.len + open_key.len + esc_len + mid_sep.len + clean_val.len + suffix.len + @intFromBool(needs_nl);
+    const out = try allocator.alloc(u8, total);
+    var w: usize = 0;
+    @memcpy(out[w..][0..prefix.len], prefix);
+    w += prefix.len;
+    @memcpy(out[w..][0..open_key.len], open_key);
+    w += open_key.len;
+    if (esc_len == key.len) {
+        @memcpy(out[w..][0..key.len], key);
+        w += key.len;
+    } else {
+        w += writeJsonEscaped(out[w..], key);
+    }
+    @memcpy(out[w..][0..mid_sep.len], mid_sep);
+    w += mid_sep.len;
+    @memcpy(out[w..][0..clean_val.len], clean_val);
+    w += clean_val.len;
+    @memcpy(out[w..][0..suffix.len], suffix);
+    w += suffix.len;
+    if (needs_nl) out[w] = '\n';
+    return out;
+}
+
+/// Appends `clean_val` to the JSON array starting at `arr_start` in a single allocation.
+fn appendToArray(
+    allocator: std.mem.Allocator,
+    json_text: []const u8,
+    arr_start: usize,
+    clean_val: []const u8,
+) Error![]u8 {
+    var i = skipWs(json_text, arr_start + 1);
+    if (i >= json_text.len) return error.InvalidJson;
+    if (json_text[i] == ']') {
+        return spliceOutput(allocator, json_text[0..i], clean_val, json_text[i..]);
+    }
+    var last_end: usize = undefined;
+    while (true) {
+        last_end = try skipJsonValue(json_text, i, 0);
+        i = skipWs(json_text, last_end);
+        if (i >= json_text.len) return error.InvalidJson;
+        if (json_text[i] == ']') {
+            const prefix = json_text[0..last_end];
+            const suffix = json_text[last_end..];
+            const needs_nl = suffix.len == 0 or suffix[suffix.len - 1] != '\n';
+            const total = prefix.len + 2 + clean_val.len + suffix.len + @intFromBool(needs_nl);
+            const out = try allocator.alloc(u8, total);
+            var w: usize = 0;
+            @memcpy(out[w..][0..prefix.len], prefix);
+            w += prefix.len;
+            out[w] = ',';
+            out[w + 1] = ' ';
+            w += 2;
+            @memcpy(out[w..][0..clean_val.len], clean_val);
+            w += clean_val.len;
+            @memcpy(out[w..][0..suffix.len], suffix);
+            w += suffix.len;
+            if (needs_nl) out[w] = '\n';
+            return out;
+        }
+        if (json_text[i] != ',') return error.InvalidJson;
+        i = skipWs(json_text, i + 1);
+    }
 }
 
 /// Reads or edits JSON documents using RFC 6901 JSON Pointer syntax.
 ///
-/// Uses `std.json.parseFromSliceLeaky`; callers should pass an arena allocator.
+/// Uses a zero-DOM SIMD byte-range scanner and single-splice output emitter.
 pub fn editJson(
     allocator: std.mem.Allocator,
     json_text: []const u8,
@@ -136,85 +628,229 @@ pub fn editJson(
 ) Error![]u8 {
     if (pointer.len > 0 and pointer[0] != '/') return error.InvalidPointer;
 
-    var root = try parseJsonValue(allocator, json_text);
+    const root_start = skipWs(json_text, 0);
+    if (root_start >= json_text.len) return error.InvalidJson;
 
     switch (op) {
         .get => {
-            const target = try resolveValuePtr(allocator, &root, pointer);
-            return serializeJson(allocator, target.*, false);
+            if (pointer.len == 0) {
+                const span = try validateJsonValue(json_text);
+                return allocator.dupe(u8, json_text[span.start..span.end]);
+            }
+            const val_start = try findPointerStart(allocator, json_text, root_start, pointer);
+            const val_end = try skipJsonValue(json_text, val_start, 0);
+            const after = skipWs(json_text, val_end);
+            if (after >= json_text.len or (json_text[after] != ',' and json_text[after] != '}' and json_text[after] != ']')) {
+                return error.InvalidJson;
+            }
+            return allocator.dupe(u8, json_text[val_start..val_end]);
         },
         .set => {
             const val_text = value_json orelse return error.MissingValue;
-            const new_val = try parseJsonValue(allocator, val_text);
+            const val_span = try validateJsonValue(val_text);
+            const clean_val = val_text[val_span.start..val_span.end];
 
             if (pointer.len == 0) {
-                root = new_val;
-                return serializeJson(allocator, root, true);
+                _ = try validateJsonValue(json_text);
+                return spliceOutput(allocator, clean_val, "", "");
             }
 
-            const resolved = try resolveParent(allocator, &root, pointer);
-            switch (resolved.parent.*) {
-                .object => |*obj| {
-                    const key = try decodePointerToken(allocator, resolved.raw_token);
-                    try obj.put(allocator, key, new_val);
-                },
-                .array => |*arr| {
-                    const token = try decodePointerTokenBorrowed(allocator, resolved.raw_token);
-                    if (std.mem.eql(u8, token, "-")) {
-                        try arr.append(new_val);
-                    } else {
-                        const idx = try parseArrayIndex(token);
-                        if (idx >= arr.items.len) return error.PathNotFound;
-                        arr.items[idx] = new_val;
+            const last_slash = std.mem.lastIndexOfScalar(u8, pointer, '/').?;
+            const parent_pointer = pointer[0..last_slash];
+            const raw_token = pointer[last_slash + 1 ..];
+
+            const parent_start = try findPointerStart(allocator, json_text, root_start, parent_pointer);
+            var tok_buf: [256]u8 = undefined;
+            const decoded = try decodePointerTokenFast(allocator, raw_token, &tok_buf);
+            defer decoded.deinit(allocator);
+            const token = decoded.slice;
+
+            switch (json_text[parent_start]) {
+                '{' => {
+                    var i = skipWs(json_text, parent_start + 1);
+                    if (i >= json_text.len) return error.InvalidJson;
+                    if (json_text[i] == '}') {
+                        return spliceInsertObjectKey(allocator, json_text[0..i], false, token, clean_val, json_text[i..]);
+                    }
+                    var last_val_end: usize = undefined;
+                    while (true) {
+                        if (i >= json_text.len or json_text[i] != '"') return error.InvalidJson;
+                        const key_scan = try scanJsonString(json_text, i);
+                        const key_raw = json_text[i + 1 .. key_scan.end - 1];
+                        i = skipWs(json_text, key_scan.end);
+                        if (i >= json_text.len or json_text[i] != ':') return error.InvalidJson;
+                        const val_start = skipWs(json_text, i + 1);
+                        if (val_start >= json_text.len) return error.InvalidJson;
+                        if (jsonKeyEquals(key_raw, key_scan.has_escape, token)) {
+                            const val_end = try skipJsonValue(json_text, val_start, 0);
+                            const after = skipWs(json_text, val_end);
+                            if (after >= json_text.len or (json_text[after] != ',' and json_text[after] != '}')) {
+                                return error.InvalidJson;
+                            }
+                            return spliceOutput(allocator, json_text[0..val_start], clean_val, json_text[val_end..]);
+                        }
+                        last_val_end = try skipJsonValue(json_text, val_start, 0);
+                        i = skipWs(json_text, last_val_end);
+                        if (i >= json_text.len) return error.InvalidJson;
+                        if (json_text[i] == '}') {
+                            return spliceInsertObjectKey(allocator, json_text[0..last_val_end], true, token, clean_val, json_text[last_val_end..]);
+                        }
+                        if (json_text[i] != ',') return error.InvalidJson;
+                        i = skipWs(json_text, i + 1);
                     }
                 },
-                else => return error.TypeMismatch,
+                '[' => {
+                    if (std.mem.eql(u8, token, "-")) {
+                        return appendToArray(allocator, json_text, parent_start, clean_val);
+                    }
+                    const target_idx = try parseArrayIndex(token);
+                    var i = skipWs(json_text, parent_start + 1);
+                    if (i >= json_text.len) return error.InvalidJson;
+                    if (json_text[i] == ']') return error.PathNotFound;
+                    var idx: usize = 0;
+                    while (true) {
+                        if (idx == target_idx) {
+                            const val_end = try skipJsonValue(json_text, i, 0);
+                            const after = skipWs(json_text, val_end);
+                            if (after >= json_text.len or (json_text[after] != ',' and json_text[after] != ']')) {
+                                return error.InvalidJson;
+                            }
+                            return spliceOutput(allocator, json_text[0..i], clean_val, json_text[val_end..]);
+                        }
+                        i = try skipJsonValue(json_text, i, 0);
+                        i = skipWs(json_text, i);
+                        if (i >= json_text.len) return error.InvalidJson;
+                        if (json_text[i] == ']') return error.PathNotFound;
+                        if (json_text[i] != ',') return error.InvalidJson;
+                        i = skipWs(json_text, i + 1);
+                        idx += 1;
+                    }
+                },
+                else => {
+                    _ = try skipJsonValue(json_text, parent_start, 0);
+                    return error.TypeMismatch;
+                },
             }
-            return serializeJson(allocator, root, true);
         },
         .delete => {
             if (pointer.len == 0) return error.InvalidPointer;
 
-            const resolved = try resolveParent(allocator, &root, pointer);
-            const token = try decodePointerTokenBorrowed(allocator, resolved.raw_token);
-            switch (resolved.parent.*) {
-                .object => |*obj| {
-                    if (!obj.orderedRemove(token)) return error.PathNotFound;
+            const last_slash = std.mem.lastIndexOfScalar(u8, pointer, '/').?;
+            const parent_pointer = pointer[0..last_slash];
+            const raw_token = pointer[last_slash + 1 ..];
+
+            const parent_start = try findPointerStart(allocator, json_text, root_start, parent_pointer);
+            var tok_buf: [256]u8 = undefined;
+            const decoded = try decodePointerTokenFast(allocator, raw_token, &tok_buf);
+            defer decoded.deinit(allocator);
+            const token = decoded.slice;
+
+            switch (json_text[parent_start]) {
+                '{' => {
+                    var i = skipWs(json_text, parent_start + 1);
+                    if (i >= json_text.len) return error.InvalidJson;
+                    if (json_text[i] == '}') return error.PathNotFound;
+                    var prev_val_end: ?usize = null;
+                    while (true) {
+                        if (i >= json_text.len or json_text[i] != '"') return error.InvalidJson;
+                        const entry_start = i;
+                        const key_scan = try scanJsonString(json_text, i);
+                        const key_raw = json_text[i + 1 .. key_scan.end - 1];
+                        i = skipWs(json_text, key_scan.end);
+                        if (i >= json_text.len or json_text[i] != ':') return error.InvalidJson;
+                        const val_start = skipWs(json_text, i + 1);
+                        if (val_start >= json_text.len) return error.InvalidJson;
+                        const val_end = try skipJsonValue(json_text, val_start, 0);
+                        const after = skipWs(json_text, val_end);
+                        if (after >= json_text.len) return error.InvalidJson;
+
+                        if (jsonKeyEquals(key_raw, key_scan.has_escape, token)) {
+                            if (json_text[after] == ',') {
+                                const next_start = skipWs(json_text, after + 1);
+                                if (next_start >= json_text.len or json_text[next_start] != '"') return error.InvalidJson;
+                                return spliceOutput(allocator, json_text[0..entry_start], "", json_text[next_start..]);
+                            }
+                            if (json_text[after] == '}') {
+                                const cut_start = prev_val_end orelse entry_start;
+                                return spliceOutput(allocator, json_text[0..cut_start], "", json_text[val_end..]);
+                            }
+                            return error.InvalidJson;
+                        }
+
+                        prev_val_end = val_end;
+                        if (json_text[after] == '}') return error.PathNotFound;
+                        if (json_text[after] != ',') return error.InvalidJson;
+                        i = skipWs(json_text, after + 1);
+                    }
                 },
-                .array => |*arr| {
+                '[' => {
                     if (std.mem.eql(u8, token, "-")) return error.PathNotFound;
-                    const idx = try parseArrayIndex(token);
-                    if (idx >= arr.items.len) return error.PathNotFound;
-                    _ = arr.orderedRemove(idx);
+                    const target_idx = try parseArrayIndex(token);
+                    var i = skipWs(json_text, parent_start + 1);
+                    if (i >= json_text.len) return error.InvalidJson;
+                    if (json_text[i] == ']') return error.PathNotFound;
+                    var prev_elem_end: ?usize = null;
+                    var idx: usize = 0;
+                    while (true) {
+                        const elem_start = i;
+                        const elem_end = try skipJsonValue(json_text, elem_start, 0);
+                        const after = skipWs(json_text, elem_end);
+                        if (after >= json_text.len) return error.InvalidJson;
+
+                        if (idx == target_idx) {
+                            if (json_text[after] == ',') {
+                                const next_start = skipWs(json_text, after + 1);
+                                if (next_start >= json_text.len or json_text[next_start] == ']') return error.InvalidJson;
+                                return spliceOutput(allocator, json_text[0..elem_start], "", json_text[next_start..]);
+                            }
+                            if (json_text[after] == ']') {
+                                const cut_start = prev_elem_end orelse elem_start;
+                                return spliceOutput(allocator, json_text[0..cut_start], "", json_text[elem_end..]);
+                            }
+                            return error.InvalidJson;
+                        }
+
+                        prev_elem_end = elem_end;
+                        if (json_text[after] == ']') return error.PathNotFound;
+                        if (json_text[after] != ',') return error.InvalidJson;
+                        i = skipWs(json_text, after + 1);
+                        idx += 1;
+                    }
                 },
-                else => return error.TypeMismatch,
+                else => {
+                    _ = try skipJsonValue(json_text, parent_start, 0);
+                    return error.TypeMismatch;
+                },
             }
-            return serializeJson(allocator, root, true);
         },
         .append => {
             const val_text = value_json orelse return error.MissingValue;
-            const new_val = try parseJsonValue(allocator, val_text);
+            const val_span = try validateJsonValue(val_text);
+            const clean_val = val_text[val_span.start..val_span.end];
 
-            const target: *std.json.Value = blk: {
+            const target_start: usize = blk: {
                 if (std.mem.endsWith(u8, pointer, "/-")) {
                     const parent_ptr = pointer[0 .. pointer.len - 2];
-                    const parent = try resolveValuePtr(allocator, &root, parent_ptr);
-                    switch (parent.*) {
-                        .array => break :blk parent,
-                        .object => |*obj| {
-                            break :blk obj.getPtr("-") orelse return error.PathNotFound;
+                    const parent_start = try findPointerStart(allocator, json_text, root_start, parent_ptr);
+                    switch (json_text[parent_start]) {
+                        '[' => break :blk parent_start,
+                        '{' => {
+                            break :blk (try findObjectKeyValueStart(json_text, parent_start, "-")) orelse return error.PathNotFound;
                         },
-                        else => return error.TypeMismatch,
+                        else => {
+                            _ = try skipJsonValue(json_text, parent_start, 0);
+                            return error.TypeMismatch;
+                        },
                     }
                 }
-                break :blk try resolveValuePtr(allocator, &root, pointer);
+                break :blk try findPointerStart(allocator, json_text, root_start, pointer);
             };
 
-            switch (target.*) {
-                .array => |*arr| try arr.append(new_val),
-                else => return error.TypeMismatch,
+            if (json_text[target_start] != '[') {
+                _ = try skipJsonValue(json_text, target_start, 0);
+                return error.TypeMismatch;
             }
-            return serializeJson(allocator, root, true);
+            return appendToArray(allocator, json_text, target_start, clean_val);
         },
     }
 }
@@ -381,4 +1017,64 @@ test "editJson error cases" {
     try std.testing.expectError(error.InvalidJson, editJson(arena, doc, .set, "/a", "{bad"));
     try std.testing.expectError(error.MissingValue, editJson(arena, doc, .set, "/a", null));
     try std.testing.expectError(error.MissingValue, editJson(arena, doc, .append, "/arr", null));
+}
+
+test "editJson edge cases: empty containers, escaped JSON keys, trailing whitespace, malformed JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Empty object insert + get + delete back to empty
+    const empty_obj = "  {  }  \n";
+    const obj1 = try editJson(arena, empty_obj, .set, "/k\"1\\x", "\"hello\"");
+    try std.testing.expectEqualStrings("\"hello\"", try editJson(arena, obj1, .get, "/k\"1\\x", null));
+    const obj2 = try editJson(arena, obj1, .set, "/second", "123.45e-2");
+    try std.testing.expectEqualStrings("123.45e-2", try editJson(arena, obj2, .get, "/second", null));
+    // Delete last key, then only remaining key
+    const obj3 = try editJson(arena, obj2, .delete, "/second", null);
+    try std.testing.expectError(error.PathNotFound, editJson(arena, obj3, .get, "/second", null));
+    try std.testing.expectEqualStrings("\"hello\"", try editJson(arena, obj3, .get, "/k\"1\\x", null));
+    const obj4 = try editJson(arena, obj3, .delete, "/k\"1\\x", null);
+    try std.testing.expectError(error.PathNotFound, editJson(arena, obj4, .get, "/k\"1\\x", null));
+
+    // Empty array append + set + delete first/last/only
+    const empty_arr = "  [  ]  ";
+    const arr1 = try editJson(arena, empty_arr, .append, "", "1");
+    try std.testing.expectEqualStrings("1", try editJson(arena, arr1, .get, "/0", null));
+    const arr2 = try editJson(arena, arr1, .append, "/-", "2");
+    try std.testing.expectEqualStrings("2", try editJson(arena, arr2, .get, "/1", null));
+    const arr3 = try editJson(arena, arr2, .delete, "/1", null);
+    try std.testing.expectError(error.PathNotFound, editJson(arena, arr3, .get, "/1", null));
+    const arr4 = try editJson(arena, arr3, .delete, "/0", null);
+    try std.testing.expectError(error.PathNotFound, editJson(arena, arr4, .get, "/0", null));
+
+    // JSON-escaped keys (\uXXXX, \/, \n) and long SIMD-skipped strings
+    const esc_doc =
+        \\{
+        \\  "long_prefix_0123456789abcdef0123456789abcdef": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"escaped\"",
+        \\  "a\/b": 7,
+        \\  "\u006b\u0065\u0079": [true, false, null],
+        \\  "-": [100]
+        \\}
+    ;
+    try std.testing.expectEqualStrings("7", try editJson(arena, esc_doc, .get, "/a~1b", null));
+    try std.testing.expectEqualStrings("false", try editJson(arena, esc_doc, .get, "/key/1", null));
+    // Append to object key "-" via "/-"
+    const dash_app = try editJson(arena, esc_doc, .append, "/-", "200");
+    try std.testing.expectEqualStrings("200", try editJson(arena, dash_app, .get, "/-/1", null));
+
+    // Replace root
+    const replaced_root = try editJson(arena, "{\"a\":1}", .set, "", "  [1, 2, 3]  ");
+    try std.testing.expectEqualStrings("[1, 2, 3]\n", replaced_root);
+
+    // Malformed JSON edge cases
+    try std.testing.expectError(error.InvalidJson, editJson(arena, "", .get, "", null));
+    try std.testing.expectError(error.InvalidJson, editJson(arena, "   ", .get, "", null));
+    try std.testing.expectError(error.InvalidJson, editJson(arena, "{\"a\": 1} extra", .get, "", null));
+    try std.testing.expectError(error.InvalidJson, editJson(arena, "{\"a\": \"unterminated}", .get, "/a", null));
+    try std.testing.expectError(error.InvalidJson, editJson(arena, "{\"a\": \"bad\nescape\"}", .get, "/a", null));
+    try std.testing.expectError(error.InvalidJson, editJson(arena, "{\"a\": 01}", .get, "/a", null));
+    try std.testing.expectError(error.InvalidJson, editJson(arena, "{\"a\": 1}", .set, "/a", "1 2"));
+    try std.testing.expectError(error.InvalidJson, editJson(arena, "{\"a\": 1}", .set, "/a", "\"\\u123G\""));
+    try std.testing.expectError(error.InvalidJson, editJson(arena, "{\"a\": 1,}", .delete, "/a", null));
 }
