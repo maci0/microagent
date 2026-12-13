@@ -701,23 +701,14 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
         linked = false;
     };
     if (linked) {
-        // A hard link publishes a name, not bytes: the inode it names is the
-        // running binary's own, whose bytes are durable because that binary
-        // runs, but the link's directory entry is this call's to make durable,
-        // and the `syncDir` after the copy path below is shared with it.
-        net.syncDir(dir, prev) catch |err| {
-            say(io, "microagent update: the previous binary beside {s} was linked but its directory could not be flushed ({s}); a power loss may lose the way back", .{ target, @errorName(err) });
-        };
+        if (net.syncWritesEnabled()) {
+            net.syncDir(dir, prev) catch |err| {
+                say(io, "microagent update: the previous binary beside {s} was linked but its directory could not be flushed ({s}); a power loss may lose the way back", .{ target, @errorName(err) });
+            };
+        }
         return;
     }
     {
-        // Streamed through a fixed buffer rather than read whole: the file
-        // is up to max_asset_bytes, and holding it all to write it back out
-        // is a second full copy of the binary in memory for a fallback the
-        // hard link above already avoids on filesystems that allow it. Positional
-        // reads at explicit offsets keep the count honest: a short read is
-        // bytes copied so far, and one past the cap refuses the copy exactly
-        // where readFileAlloc refused the read.
         var src = dir.openFile(io, target, .{}) catch |err| {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;
@@ -733,9 +724,6 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
         stream_prev: while (true) {
             const want = @min(chunk.len, max_asset_bytes -| copied);
             if (want == 0) {
-                // At the cap the next read is the probe: EOF there is a file
-                // of exactly the cap, which the old readFileAlloc accepted,
-                // and one byte is StreamTooLong.
                 const probe = src.readPositionalAll(io, chunk[0..1], copied) catch |err| {
                     say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
                     return;
@@ -756,7 +744,7 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
             copied += n;
             if (n < want) break :stream_prev;
         }
-        af.file.sync(io) catch |err| {
+        net.flushFile(io, af.file) catch |err| {
             say(io, "microagent update: the previous binary could not be kept beside {s} ({s}); no rollback copy", .{ target, @errorName(err) });
             return;
         };
@@ -765,9 +753,11 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
             return;
         };
     }
-    net.syncDir(dir, prev) catch |err| {
-        say(io, "microagent update: the previous binary beside {s} was kept but its directory could not be flushed ({s}); a power loss may lose the way back", .{ target, @errorName(err) });
-    };
+    if (net.syncWritesEnabled()) {
+        net.syncDir(dir, prev) catch |err| {
+            say(io, "microagent update: the previous binary beside {s} was kept but its directory could not be flushed ({s}); a power loss may lose the way back", .{ target, @errorName(err) });
+        };
+    }
 }
 
 /// Replaces the file at `exe` with `bytes`, mode 0755, through an atomic
@@ -779,11 +769,6 @@ fn keepPreviousBinary(io: std.Io, dir: std.Io.Dir, target: []const u8) void {
 fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var dir = try std.Io.Dir.cwd().openDir(io, std.fs.path.dirname(exe) orelse ".", .{});
     defer dir.close(io);
-    // The lock is taken on the executable's own name, before the symlink is
-    // resolved, so the resolve below runs under it: named by the resolved
-    // target, a link swapped while an installer waited would leave it
-    // holding the old target's lock and installing over a file the
-    // executable no longer names, its `.prev` beside the wrong binary.
     var lock_buf: [std.fs.max_path_bytes]u8 = undefined;
     const lock_path = try std.mem.print(&lock_buf, "{s}{s}", .{ std.fs.path.basename(exe), install_lock_suffix });
     var install_lock = try dir.createFile(io, lock_path, .{ .read = true, .truncate = false, .lock = .exclusive });
@@ -793,16 +778,6 @@ fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var cur_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     var next_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
     const target = try net.resolveSymlinkTarget(io, dir, std.fs.path.basename(exe), &link_buf, &cur_buf, &next_buf);
-    // The resolve above settles where the bytes land, and everything between
-    // it and the rename -- keeping the previous binary, writing and flushing
-    // the download -- is time for a writer that never takes the install lock
-    // (an editor, a package manager repointing the link) to swap the symlink
-    // or replace the target file. Landing then puts the verified bytes on a
-    // file the executable no longer names, with `.prev` beside the wrong
-    // binary. The stat taken here is what the re-validation before the rename
-    // compares against; like `net.writeFileAtomic`, it fails closed rather
-    // than publish over a destination that changed under the write, which at
-    // worst costs a retry of the whole update.
     const before_stat = dir.statFile(io, target, .{}) catch |err| switch (err) {
         error.FileNotFound => null,
         else => |e| return e,
@@ -813,21 +788,7 @@ fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
     var af = try dir.createFileAtomic(io, target, .{ .replace = true, .make_path = true, .permissions = exec_mode });
     defer af.deinit(io);
     try af.file.writeStreamingAll(io, bytes);
-    // The run reported this install as done once `replace` returns, and the
-    // only copy of the new binary is the file the rename moved. A machine that
-    // loses power between the rename and the disk taking the bytes comes back
-    // with the name in place and nothing behind it, which is a working
-    // invocation that fails to exec: the one repair an operator least expects
-    // to need after a successful update. The flush costs one disk round trip
-    // once per update.
-    try af.file.sync(io);
-    // Re-validate the destination immediately before the rename, the same
-    // narrowed window `net.writeFileAtomic` closes: the resolve and stat
-    // above ran before the write and sync, so a symlink swapped or a target
-    // replaced in between would otherwise redirect these bytes to a file
-    // this install never named. The rename itself is still the atomic
-    // publish; this check narrows the window to the rename without closing
-    // it against a writer that never takes any lock.
+    try net.flushFile(io, af.file);
     {
         var link2_buf: [std.fs.max_path_bytes]u8 = undefined;
         var cur2_buf: [2 * std.fs.max_path_bytes]u8 = undefined;
@@ -845,13 +806,9 @@ fn replaceBinary(io: std.Io, exe: []const u8, bytes: []const u8) !void {
         } else if (now_stat != null) return error.PathAlreadyExists;
     }
     try af.replace(io);
-    // The rename published the name, and that name lives in the directory that
-    // holds the binary rather than in the file the flush above covered. A
-    // power loss in that gap loses the directory entry while the old inode is
-    // already replaced, so the invocation comes back missing entirely. The
-    // bytes are durable before the rename, so this is the last step the
-    // install can fail at.
-    try net.syncDir(dir, target);
+    if (net.syncWritesEnabled()) {
+        try net.syncDir(dir, target);
+    }
 }
 
 /// The one gate between a download and the running binary: `exe` is replaced only when `sidecar`

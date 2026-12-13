@@ -31,6 +31,7 @@
 //! clispec   <- net, chat    the CLI Spec document, -o, and the JSON error envelope
 //! update    <- clispec, net, chat    verified self-update
 //! setup     <- config, mcp, net, chat   interactive configuration; it writes through `net`
+//! hooks     <- chat         lifecycle hooks configured under [hooks] in config.toml
 //! main      <- all of the above
 //! ```
 //!
@@ -75,6 +76,7 @@ const chat_mod = @import("chat.zig");
 const clispec = @import("clispec.zig");
 const config_mod = @import("config.zig");
 const conversation_mod = @import("conversation.zig");
+const hooks_mod = @import("hooks.zig");
 const mcp_mod = @import("mcp.zig");
 const net = @import("net.zig");
 const otel_mod = @import("otel.zig");
@@ -282,6 +284,8 @@ const Options = struct {
     output_schema: ?[]const u8 = null,
     output_schema_json: ?[]const u8 = null,
     output_file: ?[]const u8 = null,
+    resume_session: ?[]const u8 = null,
+    fork_session: ?[]const u8 = null,
     repl: bool = false,
     model: []const u8 = default_model,
     /// Every model an ACP session may switch to, `model` among them; empty
@@ -377,6 +381,8 @@ const Options = struct {
     disabled_tools: std.EnumSet(chat_mod.Tool) = .empty,
     /// Sandbox settings to confine filesystem writes.
     sandbox: config_mod.Sandbox = .{},
+    /// Lifecycle hooks configured under `[hooks]` in `config.toml`.
+    hooks: config_mod.Hooks = .{},
     /// Absolute directory roots where writes are allowed when sandboxed.
     writable_roots: []const []const u8 = &.{},
     /// When a run is answering an Agent Client Protocol prompt, every piece
@@ -723,6 +729,8 @@ fn runMain(init: std.process.Init) !u8 {
     if (loaded.discover_models) try discoverModels(io, &client, arena, &opts);
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
+    opts.hooks = loaded.hooks;
+    net.setSyncWrites(loaded.fsync);
     if (opts.sandbox.enabled) {
         try ensureSessionDir(io, arena, init.environ_map, opts.session_dir);
         opts.writable_roots = try sandbox_mod.resolveWritableRoots(io, arena, init.environ_map, opts.sandbox.writable, opts.session_dir);
@@ -778,6 +786,10 @@ fn runMain(init: std.process.Init) !u8 {
     var context: ContextEstimate = .{};
     defer context.tools.deinit(gpa);
 
+    if (opts.resume_session != null or opts.fork_session != null) {
+        if (try restoreSession(io, gpa, arena, init.environ_map, &opts, &msgs, &session)) |code| return code;
+    }
+
     while (true) {
         if (opts.prompt.len == 0) {
             if (input_reader == null) {
@@ -797,7 +809,7 @@ fn runMain(init: std.process.Init) !u8 {
         }
         if (msgs.items.len == 0) {
             try conversation_mod.openConversation(gpa, &msgs, system_text, opts.prompt);
-            session = sessionFromOpts(io, arena, init.environ_map, &opts);
+            if (session == null) session = sessionFromOpts(io, arena, init.environ_map, &opts);
         } else {
             try conversation_mod.appendMessage(gpa, &msgs, "user", opts.prompt);
         }
@@ -820,6 +832,7 @@ fn runMain(init: std.process.Init) !u8 {
             if (clispec.jsonMode()) clispec.writeError(io, "failure", "the run failed", "");
             return 1;
         };
+        if (session != null) session_mod.saveConversation(io, arena, &session, msgs.items);
         // A run that stopped at a ceiling still has the model's words on stdout,
         // and they are a prefix of the work rather than an answer to it. Reporting
         // 0 would tell a script reading them that the task finished, which is the
@@ -827,6 +840,13 @@ fn runMain(init: std.process.Init) !u8 {
         if (ended != .answered) {
             if (clispec.jsonMode()) clispec.writeError(io, "incomplete", "the run stopped without an answer; stdout is a prefix", "");
             return exit_incomplete;
+        }
+        if (opts.hooks.on_stop) |cmd| {
+            const res = hooks_mod.run(io, prompt_state.allocator(), cmd, .on_stop, "", "", "answered", tool_env, opts.hooks.timeout_ms);
+            if (!res.allowed) {
+                const detail = std.mem.trim(u8, res.output, " \t\r\n");
+                net.note(io, prompt_state.allocator(), "microagent: on_stop hook failed: {s}\n", .{chat_mod.safeText(prompt_state.allocator(), detail, 200)});
+            }
         }
         if (opts.output_file) |path| {
             writeOutputFile(io, arena, path, msgs.items, opts.sandbox.enabled, opts.writable_roots) catch |err| {
@@ -838,6 +858,45 @@ fn runMain(init: std.process.Init) !u8 {
         if (!opts.repl) return 0;
         opts.prompt = "";
     }
+}
+
+noinline fn restoreSession(
+    io: Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    opts: *const Options,
+    msgs: *std.ArrayList(u8),
+    session: *?session_mod.Session,
+) !?u8 {
+    @branchHint(.cold);
+    const is_resume = opts.resume_session != null;
+    const selector = opts.resume_session orelse opts.fork_session.?;
+    const restored = session_mod.loadConversation(io, arena, opts.session_dir, selector) catch |err| switch (err) {
+        error.InvalidSessionId => return usageError(io, "invalid session id '{s}'", .{clip(selector)}),
+        error.SessionNotFound => {
+            net.note(io, arena, "microagent: session '{s}' was not found under {s}\n", .{ clip(selector), chat_mod.safeTextAll(arena, opts.session_dir) });
+            if (clispec.jsonMode()) clispec.writeError(io, "failure", "session not found", "");
+            return 1;
+        },
+        error.InvalidSessionData => {
+            net.note(io, arena, "microagent: session '{s}' contains invalid conversation data\n", .{clip(selector)});
+            if (clispec.jsonMode()) clispec.writeError(io, "failure", "invalid session data", "");
+            return 1;
+        },
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            net.note(io, arena, "microagent: could not load session '{s}' ({s})\n", .{ clip(selector), @errorName(err) });
+            if (clispec.jsonMode()) clispec.writeError(io, "failure", "could not load session", "");
+            return 1;
+        },
+    };
+    try msgs.appendSlice(gpa, restored.msgs);
+    session.* = if (is_resume)
+        session_mod.reopen(io, arena, env, opts.session_dir, restored.id, opts.model)
+    else
+        sessionFromOpts(io, arena, env, opts);
+    return null;
 }
 
 noinline fn runSubcommand(init: std.process.Init, argv: []const []const u8) !u8 {
@@ -1515,6 +1574,11 @@ const help_text = coldBytes(
     \\      --output-file <path>
     \\                         write the final assistant answer atomically to
     \\                         this file (honours sandbox writable roots)
+    \\      --resume <id|last> resume a saved session from MICROAGENT_SESSION_DIR
+    \\                         ("last" picks the most recent snapshot) and keep
+    \\                         appending to the same session log
+    \\      --fork <id>        load a saved session's conversation history into
+    \\                         a new session log (cannot be combined with --resume)
     \\  -o, --output <format> auto, text, or json (default auto). Before the
     \\                         subcommand. auto is text, because the pipe
     \\                         contract is the model's text. json asks --version,
@@ -2274,7 +2338,7 @@ fn envProblemMessage(buf: []u8, problem: EnvProblem) []const u8 {
         // values the provider refuses, and the base url is checked where the
         // run uses it rather than where it is read. The name is the one line
         // that is true of any of them.
-        .prompt, .prompt_file, .output_schema, .output_file, .model, .base_url, .api_key, .ca_bundle, .config => {},
+        .prompt, .prompt_file, .output_schema, .output_file, .resume_session, .fork_session, .model, .base_url, .api_key, .ca_bundle, .config => {},
     }
     return problem.name;
 }
@@ -2374,6 +2438,8 @@ const ValuedOption = enum {
     prompt_file,
     output_schema,
     output_file,
+    resume_session,
+    fork_session,
     model,
     base_url,
     api_key,
@@ -2408,6 +2474,8 @@ const valued_flags = [_]ValuedFlag{
     .{ .short = null, .long = "--prompt-file", .noun = "a path or - for stdin", .option = .prompt_file },
     .{ .short = null, .long = "--output-schema", .noun = "a file", .option = .output_schema },
     .{ .short = null, .long = "--output-file", .noun = "a path", .option = .output_file },
+    .{ .short = null, .long = "--resume", .noun = "a session id or last", .option = .resume_session },
+    .{ .short = null, .long = "--fork", .noun = "a session id", .option = .fork_session },
     .{ .short = "-m", .long = "--model", .noun = "a model id", .option = .model },
     .{ .short = "-b", .long = "--base-url", .noun = "a url", .option = .base_url },
     .{ .short = "-k", .long = "--api-key", .noun = "a key", .option = .api_key },
@@ -2463,6 +2531,16 @@ fn setValued(
         .output_file => {
             if (trimmed.len == 0) return "--output-file needs a path";
             opts.output_file = trimmed;
+        },
+        .resume_session => {
+            if (trimmed.len == 0) return "--resume needs a session id or last";
+            if (opts.fork_session != null) return "--resume and --fork cannot be used together";
+            opts.resume_session = trimmed;
+        },
+        .fork_session => {
+            if (trimmed.len == 0) return "--fork needs a session id";
+            if (opts.resume_session != null) return "--resume and --fork cannot be used together";
+            opts.fork_session = trimmed;
         },
         .model => opts.model = trimmed,
         .base_url => opts.base_url = trimmed,
@@ -2637,6 +2715,8 @@ const known_words = [_][]const u8{
     "--prompt-file",
     "--output-schema",
     "--output-file",
+    "--resume",
+    "--fork",
     "--model",
     "--base-url",
     "--api-key",
@@ -2984,6 +3064,7 @@ const LoadedConfig = struct {
     model_limits: []const config_mod.ModelLimits,
     model_limits_problem: ?[]const u8,
     discover_models: bool,
+    fsync: bool = false,
     base_url: []const u8,
     api_key: []const u8,
     reasoning_effort: []const u8,
@@ -3012,6 +3093,8 @@ const LoadedConfig = struct {
     sandbox_problem: ?config_mod.Problem,
     /// Sandbox settings to confine filesystem writes.
     sandbox: config_mod.Sandbox,
+    /// Lifecycle shell hooks (`[hooks]`).
+    hooks: config_mod.Hooks = .{},
     source: ?[]const u8,
     /// The message saying why the config file could not be read, set only
     /// for a path somebody named. A run that named its file stops on this
@@ -3031,6 +3114,7 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .model_limits = parsed.model_limits,
         .model_limits_problem = parsed.model_limits_problem,
         .discover_models = parsed.discover_models,
+        .fsync = parsed.fsync,
         .base_url = parsed.base_url,
         .api_key = parsed.api_key,
         .reasoning_effort = parsed.reasoning_effort,
@@ -3048,6 +3132,7 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .tool_problem = parsed.tool_problem,
         .sandbox_problem = parsed.sandbox_problem,
         .sandbox = parsed.sandbox,
+        .hooks = parsed.hooks,
         .source = source,
         .read_error = null,
     };
@@ -4076,7 +4161,7 @@ fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, env: *const std.process.
     // written is one that survives the machine stopping right here. The
     // temporary is not at `path`, so a failed flush leaves nothing behind
     // for a later run to mistake for a config.
-    if (af.file.sync(io)) |_| {} else |err| {
+    if (net.flushFile(io, af.file)) |_| {} else |err| {
         net.note(io, arena, "microagent: config {s}: the template could not be flushed to disk ({s}); the built-in defaults are in force and no file was left\n", .{ shown, @errorName(err) });
         return false;
     }
@@ -4089,16 +4174,12 @@ fn writeDefaultConfig(io: Io, arena: std.mem.Allocator, env: *const std.process.
             return false;
         },
     };
-    // The link published the name, and that name lives in the directory rather
-    // than in the file the flush above covered. A power loss before the
-    // directory reaches disk loses the template the run just told the operator
-    // was written, and the next run writes it again only if it notices the
-    // name is gone. The bytes are already durable, so a directory that cannot
-    // be synced is named and the file is left where the link put it.
-    net.syncDir(std.Io.Dir.cwd(), path) catch |err| {
-        net.note(io, arena, "microagent: config {s}: the template was written but its directory could not be flushed ({s}); it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
-        return true;
-    };
+    if (net.syncWritesEnabled()) {
+        net.syncDir(std.Io.Dir.cwd(), path) catch |err| {
+            net.note(io, arena, "microagent: config {s}: the template was written but its directory could not be flushed ({s}); it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
+            return true;
+        };
+    }
     net.note(io, arena, "microagent: config {s}: no file there, so the template was written and this run is using it; edit it to configure the run\n", .{shown});
     return true;
 }
@@ -5074,12 +5155,13 @@ fn runTurn(
     spent.* +|= chat_mod.Usage.billedTokens(&result, msgs.items.len);
     var known_edit_buf: [stream_mod.max_tool_calls]bool = undefined;
     var known_edit_count: usize = 0;
-    // Only a terminal one-shot answer is never read back. A verification
-    // prompt after an untested edit still needs the preceding answer.
-    if (opts.repl or opts.acp_sink != null or (progress.edited and !progress.tested) or
+    // Only a terminal one-shot answer with no session log or output file is
+    // never read back. A verification prompt after an untested edit still needs
+    // the preceding answer, as do saved session snapshots and --output-file.
+    if (opts.repl or opts.acp_sink != null or opts.output_file != null or session.* != null or (progress.edited and !progress.tested) or
         result.calls.items.len != 0 or result.unusable_calls != 0 or result.over_cap_fragments != 0)
         try appendAssistantMessage(gpa, msgs, &result);
-    try finishTurn(io, arena, gpa, msgs, &context.tools, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.acp_sink, opts.session_pinned_ns != null, opts.otel, &known_edit_buf, &known_edit_count);
+    try finishTurn(io, arena, gpa, msgs, &context.tools, &result, usage, budget, tool_env, progress, opts.skills, mcp, opts.disabled_tools, opts.deny_commands, opts.writable_roots, opts.hooks, opts.acp_sink, opts.session_pinned_ns != null, opts.otel, &known_edit_buf, &known_edit_count);
     for (result.tool_records.items) |rec| if (rec.outcome == .failed) {
         failed_tools.* +|= 1;
     };
@@ -6892,6 +6974,7 @@ fn finishTurn(
     disabled: std.EnumSet(chat_mod.Tool),
     deny_commands: []const []const u8,
     writable_roots: []const []const u8,
+    hooks: config_mod.Hooks,
     acp_sink: ?*acp_mod.Sink,
     pinned: bool,
     telemetry: ?*otel_mod.Telemetry,
@@ -6899,7 +6982,7 @@ fn finishTurn(
     known_edit_count: *usize,
 ) !void {
     if (result.calls.items.len != 0) {
-        try runTurnTools(io, arena, gpa, msgs, tools, result, budget, tool_env, progress, skills, mcp, disabled, deny_commands, writable_roots, acp_sink, pinned, telemetry, known_edits, known_edit_count);
+        try runTurnTools(io, arena, gpa, msgs, tools, result, budget, tool_env, progress, skills, mcp, disabled, deny_commands, writable_roots, hooks, acp_sink, pinned, telemetry, known_edits, known_edit_count);
     }
     try logUsage(io, arena, usage, result, acp_sink);
 }
@@ -6919,6 +7002,7 @@ noinline fn runTurnTools(
     disabled: std.EnumSet(chat_mod.Tool),
     deny_commands: []const []const u8,
     writable_roots: []const []const u8,
+    hooks: config_mod.Hooks,
     acp_sink: ?*acp_mod.Sink,
     pinned: bool,
     telemetry: ?*otel_mod.Telemetry,
@@ -6938,8 +7022,10 @@ noinline fn runTurnTools(
     while (i < calls.len) {
         // Count a contiguous run of read-only calls (up to 16 per batch) that
         // can safely execute concurrently over the Io.Threaded worker pool.
+        // Disable parallel batching when pre_tool or post_tool hooks are active
+        // so hooks run in deterministic call order.
         const cancelled_now = if (acp_sink) |sink| sink.isCancelled() else false;
-        if (!budget.expired(io) and !cancelled_now and i + 1 < calls.len) {
+        if (hooks.pre_tool == null and hooks.post_tool == null and !budget.expired(io) and !cancelled_now and i + 1 < calls.len) {
             var batch: usize = 0;
             while (i + batch < calls.len and batch < 16) : (batch += 1) {
                 const c = calls[i + batch];
@@ -6983,17 +7069,17 @@ noinline fn runTurnTools(
         // branch only, and `Progress.edited` below reads it only until the
         // latch sets. Judge where either reader needs it: an `ast` call
         // always (its parse is the cost being shared), any other call only
-        // until `edited` latches, so calls after the latch and after the
-        // turn's `ast` calls pay no judgement at all. A slot nobody judged
-        // holds false, which the detector reads only on the `ast` branch
-        // where a judgement was made. Past the caller's buffer the call is
-        // judged for the latch and left unrecorded; the detector re-judges
-        // it there, as it did before this slice existed. `isEdit` is pure
-        // over the call's name and arguments, which do not change under
-        // dispatch, so sharing it changes no output.
+        // until `edited` latches (or when `on_edit` hook is configured), so
+        // calls after the latch and after the turn's `ast` calls pay no
+        // judgement at all. A slot nobody judged holds false, which the
+        // detector reads only on the `ast` branch where a judgement was made.
+        // Past the caller's buffer the call is judged for the latch and left
+        // unrecorded; the detector re-judges it there, as it did before this
+        // slice existed. `isEdit` is pure over the call's name and arguments,
+        // which do not change under dispatch, so sharing it changes no output.
         const call_index = known_edit_count.*;
         const is_ast = std.mem.eql(u8, call.name, "ast");
-        const edit = if (is_ast or !progress.edited) isEdit(call.name, call.args.items) else false;
+        const edit = if (is_ast or !progress.edited or hooks.on_edit != null) isEdit(call.name, call.args.items) else false;
         if (call_index < known_edits.len) {
             known_edits[call_index] = edit;
             known_edit_count.* += 1;
@@ -7014,6 +7100,20 @@ noinline fn runTurnTools(
             if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, .failed, "error: not run, the run's time budget is exhausted");
             break :blk "error: not run, the run's time budget is exhausted";
         } else blk: {
+            if (hooks.pre_tool) |cmd| {
+                const pre = hooks_mod.run(io, arena, cmd, .pre_tool, call.name, call.args.items, "", tool_env, hooks.timeout_ms);
+                if (!pre.allowed) {
+                    const detail = std.mem.trim(u8, pre.output, " \t\r\n");
+                    const refused = if (detail.len > 0)
+                        try arena.print("error: blocked by pre_tool hook: {s}", .{detail})
+                    else
+                        "error: blocked by pre_tool hook";
+                    result.tool_records.append(arena, .{ .name = call.name, .outcome = .failed, .elapsed_ms = 0 }) catch |err| noteRecordDropped(io, arena, err, &record_dropped_said);
+                    noteToolOutcome(io, arena, call.name, .failed, 0);
+                    if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, .failed, refused);
+                    break :blk refused;
+                }
+            }
             // Both flags are read from what the run actually did, so they are
             // set here rather than from the model's request: a call the budget
             // refused to pay for never ran, and an edit that never ran is
@@ -7057,6 +7157,14 @@ noinline fn runTurnTools(
             noteToolOutcome(io, arena, call.name, outcome, outcome_ms);
             if (telemetry) |t| t.toolCall(span_started, call.name, if (outcome == .failed) "tool_error" else null);
             if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (outcome == .failed) .failed else .completed, answer);
+            if (hooks.post_tool) |cmd| {
+                _ = hooks_mod.run(io, arena, cmd, .post_tool, call.name, call.args.items, @tagName(outcome), tool_env, hooks.timeout_ms);
+            }
+            if (edit and outcome == .ok) {
+                if (hooks.on_edit) |cmd| {
+                    _ = hooks_mod.run(io, arena, cmd, .on_edit, call.name, call.args.items, "ok", tool_env, hooks.timeout_ms);
+                }
+            }
             break :blk answer;
         };
         const kept = chat_mod.clamp(output, chat_mod.max_tool_output);
@@ -7390,6 +7498,7 @@ test {
     _ = chat_mod;
     _ = clispec;
     _ = config_mod;
+    _ = hooks_mod;
     _ = mcp_mod;
     _ = net;
     _ = otel_mod;
@@ -12124,7 +12233,8 @@ test "the import graph is a DAG with no edge from a module to one above it" {
         .{ .name = "clispec", .imports = &.{ "net", "chat" } },
         .{ .name = "update", .imports = &.{ "clispec", "net", "chat" } },
         .{ .name = "setup", .imports = &.{ "config", "mcp", "net", "chat" } },
-        .{ .name = "main", .imports = &.{ "acp", "chat", "clispec", "config", "conversation", "mcp", "net", "otel", "session", "setup", "sandbox", "skill", "stream", "tool", "update" } },
+        .{ .name = "hooks", .imports = &.{"chat"} },
+        .{ .name = "main", .imports = &.{ "acp", "chat", "clispec", "config", "conversation", "hooks", "mcp", "net", "otel", "session", "setup", "sandbox", "skill", "stream", "tool", "update" } },
     };
     var src_dir = try std.Io.Dir.cwd().openDir(io, "src", .{ .iterate = true });
     defer src_dir.close(io);
@@ -12181,6 +12291,7 @@ test "the import graph is a DAG with no edge from a module to one above it" {
                     .{ .stem = "clispec", .ref = "clispec" },
                     .{ .stem = "config", .ref = "config_mod" },
                     .{ .stem = "conversation", .ref = "conversation_mod" },
+                    .{ .stem = "hooks", .ref = "hooks_mod" },
                     .{ .stem = "mcp", .ref = "mcp_mod" },
                     .{ .stem = "net", .ref = "net" },
                     .{ .stem = "otel", .ref = "otel_mod" },
@@ -14190,6 +14301,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     if (parseArgs(&err_buf, args, &opts)) |msg| return usageError(io, "{s}", .{msg});
     if (opts.prompt.len != 0 or opts.prompt_file != null or opts.repl) return usageError(io, "acp takes no prompt; it reads one from its client", .{});
     if (opts.output_schema != null or opts.output_file != null) return usageError(io, "acp does not accept --output-schema or --output-file", .{});
+    if (opts.resume_session != null or opts.fork_session != null) return usageError(io, "acp does not accept --resume or --fork", .{});
     if (env_problem) |problem| reportEnvProblem(io, arena, problem, opts.from_flag, &err_buf);
     // The long-lived mode: a client that kills this process with SIGINT or
     // SIGTERM must take every tool subprocess and MCP server group with it.
@@ -14226,6 +14338,8 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     var discover_pending = loaded.discover_models;
     opts.disabled_tools = loaded.disabled_tools;
     opts.sandbox = loaded.sandbox;
+    opts.hooks = loaded.hooks;
+    net.setSyncWrites(loaded.fsync);
     if (opts.sandbox.enabled) {
         try ensureSessionDir(io, arena, init.environ_map, opts.session_dir);
         opts.writable_roots = try sandbox_mod.resolveWritableRoots(io, arena, init.environ_map, opts.sandbox.writable, opts.session_dir);
@@ -15393,6 +15507,7 @@ test "parallel read-only tool calls preserve deterministic order" {
         .empty,
         &.{},
         &.{},
+        .{},
         null,
         true,
         null,
@@ -15467,4 +15582,83 @@ test "output-file extracts final assistant answer and honours sandbox" {
     // Sandbox enabled refuses writes outside writable_roots, and allows writes inside them.
     try std.testing.expectError(error.AccessDenied, writeOutputFile(io, arena, out_path, msgs, true, &.{"/nonexistent-sandbox-root"}));
     try writeOutputFile(io, arena, out_path, msgs, true, &.{dir_path});
+}
+
+test "parseArgs parses --resume and --fork and rejects using both together" {
+    var buf: [256]u8 = undefined;
+
+    var opts_resume: Options = .{};
+    try std.testing.expectEqual(@as(?[]const u8, null), parseArgs(&buf, &.{ "--resume", "last", "continue" }, &opts_resume));
+    try std.testing.expectEqualStrings("last", opts_resume.resume_session.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), opts_resume.fork_session);
+
+    var opts_fork: Options = .{};
+    try std.testing.expectEqual(@as(?[]const u8, null), parseArgs(&buf, &.{ "--fork=abc", "branch" }, &opts_fork));
+    try std.testing.expectEqualStrings("abc", opts_fork.fork_session.?);
+    try std.testing.expectEqual(@as(?[]const u8, null), opts_fork.resume_session);
+
+    var opts_both: Options = .{};
+    const err1 = parseArgs(&buf, &.{ "--resume", "last", "--fork", "abc", "hi" }, &opts_both) orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, err1, "cannot be used together") != null);
+
+    var opts_both_rev: Options = .{};
+    const err2 = parseArgs(&buf, &.{ "--fork", "abc", "--resume", "last", "hi" }, &opts_both_rev) orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, err2, "cannot be used together") != null);
+}
+
+test "runTurnTools pre_tool hook blocks tool execution and records failure" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(gpa);
+    var tools_idx: conversation_mod.ToolIndex = .{};
+    defer tools_idx.deinit(gpa);
+    var result: chat_mod.ChatResult = .{};
+    defer result.deinit(arena);
+
+    var args: std.ArrayList(u8) = .empty;
+    try args.appendSlice(arena, "{\"path\":\"/nonexistent-should-not-run\"}");
+    try result.calls.append(arena, .{
+        .id = try arena.dupe(u8, "call_blocked"),
+        .name = try arena.dupe(u8, "read"),
+        .args = args,
+    });
+
+    var empty_env = std.process.Environ.Map.init(arena);
+    var progress: Progress = .{};
+    var mcp: mcp_mod.Servers = .{};
+    var known_edits: [1]bool = .{false};
+    var known_count: usize = 0;
+
+    try runTurnTools(
+        io,
+        arena,
+        gpa,
+        &msgs,
+        &tools_idx,
+        &result,
+        .{},
+        &empty_env,
+        &progress,
+        .{},
+        &mcp,
+        .empty,
+        &.{},
+        &.{},
+        .{ .pre_tool = "echo denied && exit 1" },
+        null,
+        true,
+        null,
+        &known_edits,
+        &known_count,
+    );
+
+    try std.testing.expectEqual(@as(usize, 1), result.tool_records.items.len);
+    try std.testing.expectEqualStrings("read", result.tool_records.items[0].name);
+    try std.testing.expectEqual(ToolOutcome.failed, result.tool_records.items[0].outcome);
+    try std.testing.expect(std.mem.indexOf(u8, msgs.items, "error: blocked by pre_tool hook: denied") != null);
 }

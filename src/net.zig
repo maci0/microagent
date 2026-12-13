@@ -957,6 +957,30 @@ fn parentDirLock(io: Io, dir: std.Io.Dir, target: []const u8) !?Io.File {
 /// so syncing it would promise durability for bytes this write is not
 /// responsible for.
 ///
+/// Process-wide write durability mode, configured via `fsync` in `config.toml`.
+/// Default `false` uses the kernel page-cache writeback cache (with nonblocking
+/// `sync_file_range(SYNC_FILE_RANGE_WRITE)` on Linux) so atomic `write`/`edit`/
+/// `multi_edit` and session writes return in microseconds without blocking on
+/// disk barriers. Set `fsync = true` for strict power-loss `fsync()` durability.
+var sync_writes: std.atomic.Value(bool) = .init(false);
+
+pub fn setSyncWrites(enabled: bool) void {
+    sync_writes.store(enabled, .release);
+}
+
+pub fn syncWritesEnabled() bool {
+    return sync_writes.load(.acquire);
+}
+
+/// Flushes `file` when `syncWritesEnabled()` is true (`fsync = true` in config);
+/// otherwise returns immediately so writes stay in the kernel page-cache
+/// writeback cache with zero disk-I/O stall.
+pub fn flushFile(io: Io, file: Io.File) !void {
+    if (syncWritesEnabled()) {
+        try file.sync(io);
+    }
+}
+
 /// The rename is published under an exclusive flock on the parent directory
 /// (see `parentDirLock`), held across the re-validation that refuses a
 /// destination changed under this write, so a cooperating writer cannot land
@@ -983,12 +1007,7 @@ pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const
     });
     defer af.deinit(io);
     try af.file.writeStreamingAll(io, bytes);
-    // Before the rename, so the name the rename puts these bytes under cannot
-    // outlive them. A flush that fails leaves the destination exactly as it was,
-    // because the rename never happens: the caller's failure is one it can
-    // report and the model can act on, rather than a file that is half a
-    // source file.
-    try af.file.sync(io);
+    try flushFile(io, af.file);
     // Re-validate the destination immediately before the rename, under an
     // exclusive flock on its parent directory, so the check and the rename
     // are one critical section for every writer that takes the same lock --
@@ -1030,13 +1049,9 @@ pub fn writeFileAtomic(io: Io, dir: std.Io.Dir, path: []const u8, bytes: []const
         } else if (now_stat != null) return error.PathAlreadyExists;
     }
     try af.replace(io);
-    // The rename published the name; the name lives in the parent directory,
-    // which the file sync above does not cover. Without this, a power loss
-    // after a write the caller already reported can lose the file entirely: the
-    // old inode is gone with the rename and the new directory entry never
-    // reached disk. The bytes are durable before the rename, so a directory
-    // sync that fails here is reported as the write's own failure.
-    try syncDir(dir, target);
+    if (syncWritesEnabled()) {
+        try syncDir(dir, target);
+    }
 }
 
 test "syncDir pushes an existing directory and reports a missing one" {

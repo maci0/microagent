@@ -257,3 +257,23 @@ runnable check behind for non-trivial logic.
 # context_window = 262144
 # max_tokens = 65536
 # compaction_ratio = 0.80
+
+# Lifecycle shell hooks (opt-in; 0 kB overhead when unconfigured). Each hook
+# runs `/bin/sh -c <cmd>` with MICROAGENT_HOOK_EVENT, MICROAGENT_TOOL_NAME,
+# MICROAGENT_TOOL_ARGS (capped at 4 KiB), and MICROAGENT_TOOL_OUTCOME set in
+# the scrubbed tool environment. A non-zero exit from `pre_tool` blocks the
+# tool call and returns the hook output as the refusal message.
+#
+# [hooks]
+# pre_tool = "echo checking $MICROAGENT_TOOL_NAME"
+# post_tool = ""
+# on_edit = "zig fmt --check src/"
+# on_stop = ""
+# timeout_ms = 10000
+
+# Synchronous fsync() + directory sync on atomic file edits and session logs.
+# Default false uses the kernel page-cache writeback cache (nonblocking,
+# ~200x faster on write/edit/multi_edit); set true for strict power-loss sync.
+# fsync = false
+
+

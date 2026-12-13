@@ -8,7 +8,7 @@ Everything a run reads and everything it writes. The [README](../README.md) is t
 - [Providers and keys](#providers-and-keys): [OpenCode Zen and Go](#opencode-zen-and-go)
 - [What leaves the machine](#what-leaves-the-machine)
 - [Prompt cache](#prompt-cache)
-- [Config file](#config-file): [provider settings](#provider-settings), [repository instructions](#repository-instructions), [system prompt addendum](#system-prompt-addendum), [skills](#skills), [MCP servers](#mcp-servers), [tool set](#tool-set), [command filter](#command-filter), [sandbox](#sandbox)
+- [Config file](#config-file): [provider settings](#provider-settings), [repository instructions](#repository-instructions), [system prompt addendum](#system-prompt-addendum), [skills](#skills), [MCP servers](#mcp-servers), [tool set](#tool-set), [command filter](#command-filter), [sandbox](#sandbox), [hooks](#hooks)
 - [Tools](#tools): [tool environment](#tool-environment)
 - [Output](#output): [stdout](#stdout), [exit status](#exit-status), [session log](#session-log), [what survives](#what-survives-and-how-to-get-it-back)
 - [OpenTelemetry](#opentelemetry)
@@ -125,6 +125,11 @@ usage: microagent [options] "<prompt>"
       --output-file <path>
                          write the final assistant answer atomically to
                          this file (honours sandbox writable roots)
+      --resume <id|last> resume a saved session from MICROAGENT_SESSION_DIR
+                         ("last" picks the most recent snapshot) and keep
+                         appending to the same session log
+      --fork <id>        load a saved session's conversation history into
+                         a new session log (cannot be combined with --resume)
   -o, --output <format> auto, text, or json (default auto). Before the
                          subcommand. auto is text, because the pipe
                          contract is the model's text. json asks --version,
@@ -509,7 +514,7 @@ first run and every run after it send the same system prompt. A path named by `-
 `MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr: at the default path the run continues on the
 defaults, but a path named by flag or environment stops the run before the first request rather than
-silently falling back (`namedConfigError`, `src/main.zig:3754`). A
+silently falling back (`namedConfigError`, `src/main.zig:3839`). A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
@@ -975,6 +980,28 @@ When enabled, writes outside those roots are blocked:
 - **Under `microagent acp`:** the roots, and the kernel grant, are fixed once for the directory the process was launched in, before any session. A session whose `cwd` is outside them is named on stderr when it opens, and writes there are refused.
 - **When one root is refused:** a root the kernel will not open or will not grant prints `microagent: sandbox: <root> was not made writable (<errno>); writes under it are refused`, and the rest of the roots are applied as usual. A root the kernel refuses the read-only rule for `/` is not one of these: nothing is enforced at all and the run prints the "could not be applied" line above.
 - **In-process path checking:** The `write`, `edit` and `multi_edit` tools, and `ast` when it carries a `rewrite`, canonicalize their path and verify it resolves strictly within allowed roots before writing, returning `refused: path '...' is outside the sandbox writable roots`.
+
+### Hooks
+
+Opt-in shell commands run at tool and turn lifecycle points, configured under `[hooks]`:
+
+```toml
+[hooks]
+pre_tool   = "my-policy-check"
+post_tool  = "my-audit-log"
+on_edit    = "zig fmt ."
+on_stop    = "notify-done"
+timeout_ms = 10000
+```
+
+Every key is optional; when no hook command is configured, the hooks subsystem does no work. Each configured command runs via `/bin/sh -c` in its own process group, inheriting the scrubbed tool environment plus four metadata variables:
+
+- `MICROAGENT_HOOK_EVENT` — `pre_tool`, `post_tool`, `on_edit`, or `on_stop`
+- `MICROAGENT_TOOL_NAME` — tool name (empty for `on_stop`)
+- `MICROAGENT_TOOL_ARGS` — raw JSON tool arguments, clamped to 4 KiB (empty for `on_stop`)
+- `MICROAGENT_TOOL_OUTCOME` — `ok`, `failed`, or `answered` (empty for `pre_tool`)
+
+A non-zero exit from `pre_tool` blocks the tool call from running and returns `error: blocked by pre_tool hook: <output>` to the model as the tool result. When `pre_tool` or `post_tool` is configured, parallel read-only tool batching is disabled so hooks execute in deterministic call order. `on_edit` runs after any successful mutating tool call (`write`, `edit`, `multi_edit`, or `ast` with `rewrite`). `on_stop` runs once a prompt finishes with an answer; a non-zero exit is noted on stderr. `timeout_ms` defaults to `10000` (10 seconds; valid range `1..=600000`) and kills the hook's process group on expiry.
 
 ## Tools
 

@@ -214,6 +214,12 @@ pub const Session = struct {
     /// A store a test builds by hand carries no sync yet, so its first
     /// record syncs like a created log's does.
     dir_synced: bool = false,
+    /// Session identifier (the filename stem without `.jsonl`), used to locate
+    /// the sibling `<id>.msgs.json` conversation snapshot.
+    id: []const u8 = "",
+    /// Byte offset for positional appends when a session log was reopened
+    /// (`reopen`). Null for freshly created logs, which stream sequentially.
+    write_offset: ?u64 = null,
 };
 
 /// How many names `createSessionLog` tries before it gives the run no log. The
@@ -291,11 +297,17 @@ pub fn ensureDir(io: Io, arena: std.mem.Allocator, session_dir: []const u8, comp
 /// `session_name_attempts` times, which the operator can do something about and
 /// a silent log cannot show, so it is named here like any other failure to open
 /// a log.
+const CreatedLog = struct {
+    file: Io.File,
+    id: []const u8,
+};
+
 fn createSessionLog(io: Io, arena: std.mem.Allocator, session_dir: []const u8, stamp: u128) ?Io.File {
-    return createSessionLogShown(io, arena, session_dir, null, stamp);
+    const created = createSessionLogShown(io, arena, session_dir, null, stamp) orelse return null;
+    return created.file;
 }
 
-fn createSessionLogShown(io: Io, arena: std.mem.Allocator, session_dir: []const u8, pre_shown: ?[]const u8, stamp: u128) ?Io.File {
+fn createSessionLogShown(io: Io, arena: std.mem.Allocator, session_dir: []const u8, pre_shown: ?[]const u8, stamp: u128) ?CreatedLog {
     // The directory the notes below name is `MICROAGENT_SESSION_DIR` or a
     // path under `$HOME`: whatever the shell, a wrapper script or a container
     // image put there. It is escaped lazily only when a note is actually
@@ -362,7 +374,7 @@ fn createSessionLogShown(io: Io, arena: std.mem.Allocator, session_dir: []const 
             file.close(io);
             continue;
         }
-        return file;
+        return .{ .file = file, .id = name[0 .. name.len - ".jsonl".len] };
     }
     const shown = pre_shown orelse chat.safeTextAll(arena, session_dir);
     net.note(io, arena, "microagent: {d} session log names under {s} were already taken; this run records no usage\n", .{ session_name_attempts, shown });
@@ -449,13 +461,262 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
     // clock set before 1970 reads zero, so every later run collides on the same
     // names. The prune below runs on that path too, so the retention window is
     // applied whether or not a log was opened.
-    const file = createSessionLogShown(io, arena, session_dir, shown, stamp);
+    const created = createSessionLogShown(io, arena, session_dir, shown, stamp);
     _ = pruneSessionsToShown(io, arena, session_dir, shown, max_session_logs, now_ns);
-    const opened = file orelse {
+    const opened = created orelse {
         net.note(io, arena, "microagent: no session log could be opened under {s}; the rest of this run is not recorded\n", .{shown});
         return null;
     };
-    return .{ .file = opened, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .cwd_spelled_from = cwd, .model_spelled_from = model, .pinned_ns = now_ns, .pinned = .init(true), .scratch_arena = arena };
+    return .{ .file = opened.file, .id = opened.id, .cwd = cwd, .model = model, .dir = session_dir, .shown_dir = shown, .cwd_json = spellJsonString(arena, cwd), .model_json = spellJsonString(arena, model), .cwd_spelled_from = cwd, .model_spelled_from = model, .pinned_ns = now_ns, .pinned = .init(true), .scratch_arena = arena };
+}
+
+const msgs_file_suffix = ".msgs.json";
+const max_conversation_bytes: usize = 16 * 1024 * 1024;
+
+/// A restored conversation snapshot loaded by `loadConversation`.
+/// `id` is the resolved session identifier (useful when `selector` was `"last"`),
+/// and `msgs` is the inner JSON elements slice without the outer `[` `]`.
+pub const LoadedSession = struct {
+    id: []const u8,
+    msgs: []const u8,
+};
+
+fn isValidSessionId(id: []const u8) bool {
+    if (id.len == 0) return false;
+    if (std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
+    if (std.mem.indexOf(u8, id, "..") != null) return false;
+    for (id) |c| {
+        if (c == '/' or c == '\\' or c == 0 or c < 0x20 or c == 0x7f) return false;
+    }
+    return true;
+}
+
+fn stripSessionSuffix(selector: []const u8) []const u8 {
+    if (std.mem.endsWith(u8, selector, msgs_file_suffix)) {
+        return selector[0 .. selector.len - msgs_file_suffix.len];
+    }
+    if (std.mem.endsWith(u8, selector, ".jsonl")) {
+        return selector[0 .. selector.len - ".jsonl".len];
+    }
+    return selector;
+}
+
+fn isNewerSnapshotId(candidate: []const u8, current: []const u8) bool {
+    const cand_log = parseLogStem(candidate);
+    const curr_log = parseLogStem(current);
+    if (cand_log != null and curr_log != null) {
+        return curr_log.?.olderThan(cand_log.?);
+    }
+    return std.mem.order(u8, current, candidate) == .lt;
+}
+
+/// Persists the raw `msgs` JSON elements (stored without outer `[` `]`) into
+/// `<session_dir>/<id>.msgs.json` with `0o600` permissions. Best-effort: never
+/// fails the run and avoids heap allocation on the common path.
+pub fn saveConversation(io: Io, arena: std.mem.Allocator, session: *const ?Session, msgs: []const u8) void {
+    if (msgs.len == 0) return;
+    const target = blk: {
+        slotLock();
+        defer slotUnlock();
+        const s = session.* orelse return;
+        break :blk .{ .dir = s.dir, .id = s.id };
+    };
+    if (target.dir.len == 0 or target.id.len == 0) return;
+    var dir = std.Io.Dir.cwd().openDir(io, target.dir, .{}) catch return;
+    defer dir.close(io);
+    var name_buf: [260]u8 = undefined;
+    var tmp_buf: [264]u8 = undefined;
+    const filename = if (target.id.len + msgs_file_suffix.len <= name_buf.len) blk: {
+        @memcpy(name_buf[0..target.id.len], target.id);
+        @memcpy(name_buf[target.id.len..][0..msgs_file_suffix.len], msgs_file_suffix);
+        break :blk name_buf[0 .. target.id.len + msgs_file_suffix.len];
+    } else arena.print("{s}{s}", .{ target.id, msgs_file_suffix }) catch return;
+    const tmp_name = if (filename.len + 4 <= tmp_buf.len) blk: {
+        @memcpy(tmp_buf[0..filename.len], filename);
+        @memcpy(tmp_buf[filename.len..][0..4], ".tmp");
+        break :blk tmp_buf[0 .. filename.len + 4];
+    } else arena.print("{s}.tmp", .{filename}) catch return;
+    var file = dir.createFile(io, tmp_name, .{
+        .truncate = true,
+        .permissions = log_file_mode,
+    }) catch return;
+    var closed = false;
+    errdefer if (!closed) file.close(io);
+    file.writeStreamingAll(io, "[") catch {
+        file.close(io);
+        dir.deleteFile(io, tmp_name) catch {};
+        return;
+    };
+    file.writeStreamingAll(io, msgs) catch {
+        file.close(io);
+        dir.deleteFile(io, tmp_name) catch {};
+        return;
+    };
+    file.writeStreamingAll(io, "]") catch {
+        file.close(io);
+        dir.deleteFile(io, tmp_name) catch {};
+        return;
+    };
+    net.flushFile(io, file) catch {
+        file.close(io);
+        dir.deleteFile(io, tmp_name) catch {};
+        return;
+    };
+    file.close(io);
+    closed = true;
+    dir.rename(tmp_name, dir, filename, io) catch {
+        dir.deleteFile(io, tmp_name) catch {};
+        return;
+    };
+}
+
+/// Loads a saved conversation snapshot from `session_dir` by session ID or `"last"`.
+/// Validates the selector, UTF-8 encoding, and JSON array structure, returning
+/// the resolved session ID and the inner JSON elements slice without `[` `]`.
+pub noinline fn loadConversation(
+    io: Io,
+    arena: std.mem.Allocator,
+    session_dir: []const u8,
+    selector: []const u8,
+) !LoadedSession {
+    @branchHint(.cold);
+    if (!isValidSessionId(selector)) return error.InvalidSessionId;
+    if (session_dir.len == 0) return error.SessionNotFound;
+
+    const is_last = std.mem.eql(u8, selector, "last");
+    var dir = std.Io.Dir.cwd().openDir(io, session_dir, .{ .iterate = is_last }) catch |err| switch (err) {
+        error.FileNotFound => return error.SessionNotFound,
+        else => return err,
+    };
+    defer dir.close(io);
+
+    const resolved_id: []const u8 = if (is_last) blk: {
+        var best_buf: [256]u8 = undefined;
+        var best_len: usize = 0;
+        var best_heap: ?[]const u8 = null;
+        var it = dir.iterate();
+        while (try it.next(io)) |entry| {
+            if (entry.kind != .file) continue;
+            if (!std.mem.endsWith(u8, entry.name, msgs_file_suffix)) continue;
+            const stem = entry.name[0 .. entry.name.len - msgs_file_suffix.len];
+            if (!isValidSessionId(stem)) continue;
+            const current: ?[]const u8 = if (best_heap) |h| h else if (best_len > 0) best_buf[0..best_len] else null;
+            if (current == null or isNewerSnapshotId(stem, current.?)) {
+                if (stem.len <= best_buf.len) {
+                    @memcpy(best_buf[0..stem.len], stem);
+                    best_len = stem.len;
+                    best_heap = null;
+                } else {
+                    best_heap = try arena.dupe(u8, stem);
+                    best_len = 0;
+                }
+            }
+        }
+        if (best_heap) |h| break :blk h;
+        if (best_len == 0) return error.SessionNotFound;
+        break :blk try arena.dupe(u8, best_buf[0..best_len]);
+    } else blk: {
+        const clean = stripSessionSuffix(selector);
+        if (!isValidSessionId(clean)) return error.InvalidSessionId;
+        break :blk try arena.dupe(u8, clean);
+    };
+
+    var name_buf: [256]u8 = undefined;
+    const filename = if (resolved_id.len + msgs_file_suffix.len <= name_buf.len) blk: {
+        @memcpy(name_buf[0..resolved_id.len], resolved_id);
+        @memcpy(name_buf[resolved_id.len..][0..msgs_file_suffix.len], msgs_file_suffix);
+        break :blk name_buf[0 .. resolved_id.len + msgs_file_suffix.len];
+    } else try arena.print("{s}{s}", .{ resolved_id, msgs_file_suffix });
+
+    const raw = dir.readFileAlloc(io, filename, arena, .limited(max_conversation_bytes)) catch |err| switch (err) {
+        error.FileNotFound => return error.SessionNotFound,
+        else => return err,
+    };
+    if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidSessionData;
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '[' or trimmed[trimmed.len - 1] != ']') return error.InvalidSessionData;
+    if (!(try std.json.Scanner.validate(arena, trimmed))) return error.InvalidSessionData;
+    const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+    return .{ .id = resolved_id, .msgs = inner };
+}
+
+fn countExistingTurns(io: Io, file: Io.File, file_len: u64) u64 {
+    if (file_len == 0) return 0;
+    var turns: u64 = 0;
+    var off: u64 = 0;
+    var buf: [4096]u8 = undefined;
+    while (off < file_len) {
+        const want: usize = @intCast(@min(@as(u64, buf.len), file_len - off));
+        const n = file.readPositionalAll(io, buf[0..want], off) catch break;
+        if (n == 0) break;
+        turns +|= @intCast(std.mem.count(u8, buf[0..n], "\n"));
+        off += n;
+    }
+    return turns;
+}
+
+/// Reopens `<session_dir>/<id>.jsonl` for appending (creating it with `0o600`
+/// if missing) so `--resume <id|last>` continues logging to the same session
+/// file and updating the same `<id>.msgs.json` snapshot.
+pub noinline fn reopen(
+    io: Io,
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    session_dir: []const u8,
+    id: []const u8,
+    model: []const u8,
+) ?Session {
+    @branchHint(.cold);
+    if (session_dir.len == 0) return null;
+    const clean_id = stripSessionSuffix(id);
+    if (!isValidSessionId(clean_id)) return null;
+
+    const shown = chat.safeTextAll(arena, session_dir);
+    const resolved = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch |err| {
+        net.note(io, arena, "microagent: the working directory could not be read ({s}), so no session log is kept under {s}\n", .{ @errorName(err), shown });
+        return null;
+    };
+    const cwd = recordCwd(io, arena, env, resolved);
+    ensureDir(io, arena, session_dir, "microagent: the session directory {s} could not be created ({s}); the rest of this run is not recorded\n") catch {
+        return null;
+    };
+    const id_copy = arena.dupe(u8, clean_id) catch return null;
+    const name = arena.print("{s}.jsonl", .{id_copy}) catch |err| {
+        net.note(io, arena, "microagent: a session log name under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
+        return null;
+    };
+    const path = std.fs.path.join(arena, &.{ session_dir, name }) catch |err| {
+        net.note(io, arena, "microagent: a session log path under {s} could not be built ({s}); this run records no usage\n", .{ shown, @errorName(err) });
+        return null;
+    };
+    const file = std.Io.Dir.createFileAbsolute(io, path, .{
+        .read = true,
+        .truncate = false,
+        .permissions = log_file_mode,
+        .lock = .exclusive,
+    }) catch |err| {
+        net.note(io, arena, "microagent: the session log under {s} could not be reopened ({s}); this run records no usage\n", .{ shown, @errorName(err) });
+        return null;
+    };
+    const end_pos = file.length(io) catch 0;
+    const existing_turns = countExistingTurns(io, file, end_pos);
+    return .{
+        .file = file,
+        .id = id_copy,
+        .cwd = cwd,
+        .model = model,
+        .dir = session_dir,
+        .shown_dir = shown,
+        .cwd_json = spellJsonString(arena, cwd),
+        .model_json = spellJsonString(arena, model),
+        .cwd_spelled_from = cwd,
+        .model_spelled_from = model,
+        .pinned_ns = null,
+        .pinned = .init(false),
+        .turn = existing_turns,
+        .write_offset = end_pos,
+        .scratch_arena = arena,
+    };
 }
 
 /// The `cwd` a record carries, which is the resolved working directory with
@@ -783,7 +1044,10 @@ const LogName = struct {
 /// left alone rather than deleted as though it were ours.
 fn logName(name: []const u8) ?LogName {
     if (!std.mem.endsWith(u8, name, ".jsonl")) return null;
-    const stem = name[0 .. name.len - ".jsonl".len];
+    return parseLogStem(name[0 .. name.len - ".jsonl".len]);
+}
+
+fn parseLogStem(stem: []const u8) ?LogName {
     if (stem.len == 0) return null;
     // Fast u64 accumulation for the first 19 digits (10^19 - 1 < maxInt(u64),
     // covering every real nanosecond timestamp through year 2262) avoids a
@@ -1196,6 +1460,11 @@ fn pruneSessionsToShown(io: Io, arena: std.mem.Allocator, session_dir: []const u
             if (first_err == null) first_err = err;
             continue;
         };
+        const stem_len = name.len - ".jsonl".len;
+        var msgs_buf: [96]u8 = undefined;
+        @memcpy(msgs_buf[0..stem_len], name[0..stem_len]);
+        @memcpy(msgs_buf[stem_len..][0..msgs_file_suffix.len], msgs_file_suffix);
+        dir.deleteFile(io, msgs_buf[0 .. stem_len + msgs_file_suffix.len]) catch {};
         removed += 1;
     }
     if (failed != 0) {
@@ -1479,7 +1748,12 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
         s.file.close(io);
         return;
     };
-    s.file.writeStreamingAll(io, line) catch |err| {
+    const write_res = if (session.*.?.write_offset) |off| blk: {
+        const res = s.file.writePositionalAll(io, line, off);
+        if (res) |_| session.*.?.write_offset = off + line.len else |_| {}
+        break :blk res;
+    } else s.file.writeStreamingAll(io, line);
+    write_res catch |err| {
         net.note(io, arena, "microagent: the session log under {s} could not be written ({s}); the rest of this run is not recorded\n", .{ shown, @errorName(err) });
         nullSlot(session);
         s.file.close(io);
@@ -1498,30 +1772,11 @@ fn write(io: Io, arena: std.mem.Allocator, session: *?Session, record: Record) v
     // already seconds of provider time, so the flush is a rounding error against
     // the cost of losing the tail of every run on a busy machine, and the record
     // is a handful of hundred bytes.
-    s.file.sync(io) catch |err| {
-        // The bytes themselves reached the file: the write above returned, and
-        // a monitor reading through the same page cache sees this record. Only
-        // the durability guarantee failed, so this is named and the run goes on
-        // appending rather than dropping a log whose contents are already on
-        // disk. It is the one failure here that does not close the store: what
-        // would be lost is the guarantee, not the data, and dropping the file
-        // would turn "this record may not survive a power cut" into "this record
-        // and every record after it are gone". The directory is not synced
-        // below, because the bytes it would publish are not durable either.
+    net.flushFile(io, s.file) catch |err| {
         net.note(io, arena, "microagent: the session log under {s} could not be flushed to disk ({s}); records in it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
         return;
     };
-    // The file sync above covers the bytes, not the directory entry that names them.
-    // A log created this run is a new name, and a name lives in the directory:
-    // a power loss after the file sync and before the directory reaches disk
-    // loses the whole log, the record the monitor already counted included.
-    // Once that entry is durable later records only extend the file, so the
-    // directory is synced on the first record alone; re-syncing it per record
-    // is an open plus fsync per turn for no durability. A failed sync leaves
-    // the flag clear, so the next record retries it like the file sync's
-    // failure retries on the next append. A directory that cannot be synced
-    // at all is not an error.
-    if (!session.*.?.dir_synced) {
+    if (net.syncWritesEnabled() and !session.*.?.dir_synced) {
         net.syncDir(std.Io.Dir.cwd(), s.dir) catch |err| {
             net.note(io, arena, "microagent: the session log under {s} could not be recorded in its directory ({s}); records in it may be lost if this machine stops uncleanly\n", .{ shown, @errorName(err) });
             return;
@@ -3606,4 +3861,190 @@ test "formatLogName and logName round-trip across u64 and u128 boundaries" {
         const parsed = logName(name) orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(c, parsed);
     }
+}
+
+test "saveConversation and loadConversation round-trip by explicit ID and suffix" {
+    var f = try StoreFixture.init(std.testing.allocator);
+    defer f.deinit();
+    const io = f.io();
+    const arena = f.arena();
+    const store = try f.path();
+
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+
+    // Null session and empty msgs are silent no-ops.
+    var none: ?Session = null;
+    saveConversation(io, arena, &none, "{\"role\":\"user\",\"content\":\"ignored\"}");
+
+    const stamp: i128 = 1_750_000_000_000_000_000;
+    var session = openAt(io, arena, &env, store, "test-model", stamp);
+    defer close(io, &session);
+    try std.testing.expect(session != null);
+    try std.testing.expectEqualStrings("1750000000000000000", session.?.id);
+
+    saveConversation(io, arena, &session, "");
+    try std.testing.expectError(error.SessionNotFound, loadConversation(io, arena, store, session.?.id));
+
+    const msgs = "{\"role\":\"system\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"hello\"}";
+    saveConversation(io, arena, &session, msgs);
+
+    // Explicit ID, .msgs.json suffix, and .jsonl suffix all resolve to the same snapshot.
+    const loaded = try loadConversation(io, arena, store, "1750000000000000000");
+    try std.testing.expectEqualStrings("1750000000000000000", loaded.id);
+    try std.testing.expectEqualStrings(msgs, loaded.msgs);
+
+    const by_msgs = try loadConversation(io, arena, store, "1750000000000000000.msgs.json");
+    try std.testing.expectEqualStrings("1750000000000000000", by_msgs.id);
+    try std.testing.expectEqualStrings(msgs, by_msgs.msgs);
+
+    const by_jsonl = try loadConversation(io, arena, store, "1750000000000000000.jsonl");
+    try std.testing.expectEqualStrings("1750000000000000000", by_jsonl.id);
+    try std.testing.expectEqualStrings(msgs, by_jsonl.msgs);
+
+    // Permissions on POSIX must be 0o600.
+    if (@import("builtin").os.tag != .windows) {
+        const st = try f.tmp.dir.statFile(io, "1750000000000000000.msgs.json", .{});
+        try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), st.permissions.toMode() & 0o777);
+    }
+}
+
+test "loadConversation with last picks the newest session snapshot" {
+    var f = try StoreFixture.init(std.testing.allocator);
+    defer f.deinit();
+    const io = f.io();
+    const arena = f.arena();
+    const store = try f.path();
+
+    // Empty store returns SessionNotFound.
+    try std.testing.expectError(error.SessionNotFound, loadConversation(io, arena, store, "last"));
+
+    // Write snapshots with numeric stamps (including multi-digit and -attempt suffix)
+    // plus an unrelated .jsonl file with a higher stamp that has no snapshot.
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "900.msgs.json", .data = "[{\"role\":\"user\",\"content\":\"old\"}]" });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "1000.msgs.json", .data = "[{\"role\":\"user\",\"content\":\"mid\"}]" });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "1000-1.msgs.json", .data = "[{\"role\":\"user\",\"content\":\"newest\"}]" });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "9999.jsonl", .data = "{}\n" });
+
+    const loaded = try loadConversation(io, arena, store, "last");
+    try std.testing.expectEqualStrings("1000-1", loaded.id);
+    try std.testing.expectEqualStrings("{\"role\":\"user\",\"content\":\"newest\"}", loaded.msgs);
+}
+
+test "loadConversation rejects path traversal, invalid selectors, missing and malformed snapshots" {
+    var f = try StoreFixture.init(std.testing.allocator);
+    defer f.deinit();
+    const io = f.io();
+    const arena = f.arena();
+    const store = try f.path();
+
+    const bad_selectors = [_][]const u8{
+        "",
+        ".",
+        "..",
+        "../evil",
+        "a/b",
+        "a\\b",
+        "foo..bar",
+        "foo\x00bar",
+        "foo\nbar",
+        "foo\x7fbar",
+        ".msgs.json",
+        ".jsonl",
+    };
+    for (bad_selectors) |sel| {
+        try std.testing.expectError(error.InvalidSessionId, loadConversation(io, arena, store, sel));
+    }
+
+    // Missing session and missing directory return SessionNotFound.
+    try std.testing.expectError(error.SessionNotFound, loadConversation(io, arena, store, "does-not-exist"));
+    const missing_dir = try std.fs.path.join(arena, &.{ store, "no-such-dir" });
+    try std.testing.expectError(error.SessionNotFound, loadConversation(io, arena, missing_dir, "last"));
+    try std.testing.expectError(error.SessionNotFound, loadConversation(io, arena, "", "last"));
+
+    // Invalid JSON, non-array JSON, and invalid UTF-8 return InvalidSessionData.
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "not-array.msgs.json", .data = "{\"role\":\"user\"}" });
+    try std.testing.expectError(error.InvalidSessionData, loadConversation(io, arena, store, "not-array"));
+
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "broken-json.msgs.json", .data = "[{\"role\":]" });
+    try std.testing.expectError(error.InvalidSessionData, loadConversation(io, arena, store, "broken-json"));
+
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "bad-utf8.msgs.json", .data = "[\xff]" });
+    try std.testing.expectError(error.InvalidSessionData, loadConversation(io, arena, store, "bad-utf8"));
+}
+
+test "reopen appends to existing session jsonl and updates msgs snapshot" {
+    var f = try StoreFixture.init(std.testing.allocator);
+    defer f.deinit();
+    const io = f.io();
+    const arena = f.arena();
+    const store = try f.path();
+
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+
+    const stamp: i128 = 1_750_000_000_000_000_001;
+    var first = openAt(io, arena, &env, store, "model-a", stamp);
+    try std.testing.expect(first != null);
+    const id = first.?.id;
+
+    var r1: chat.ChatResult = .{ .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15, .http_status = 200, .attempts = 1 };
+    writeRecord(io, arena, &first, 42, &r1);
+    saveConversation(io, arena, &first, "{\"role\":\"user\",\"content\":\"turn1\"}");
+    close(io, &first);
+
+    // Reopen the same session ID and append a second record + updated conversation.
+    var resumed = reopen(io, arena, &env, store, id, "model-a");
+    try std.testing.expect(resumed != null);
+    try std.testing.expectEqualStrings(id, resumed.?.id);
+    try std.testing.expectEqual(@as(u64, 1), resumed.?.turn);
+
+    var r2: chat.ChatResult = .{ .prompt_tokens = 20, .completion_tokens = 8, .total_tokens = 28, .http_status = 200, .attempts = 1 };
+    writeRecord(io, arena, &resumed, 55, &r2);
+    const updated_msgs = "{\"role\":\"user\",\"content\":\"turn1\"},{\"role\":\"assistant\",\"content\":\"ok\"},{\"role\":\"user\",\"content\":\"turn2\"}";
+    saveConversation(io, arena, &resumed, updated_msgs);
+    close(io, &resumed);
+
+    // Verify both JSONL lines are present in order with turns 1 and 2.
+    const log_name = try arena.print("{s}.jsonl", .{id});
+    const bytes = try f.tmp.dir.readFileAlloc(io, log_name, arena, .limited(64 * 1024));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, bytes, "\n"));
+    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const line1 = lines.next().?;
+    const line2 = lines.next().?;
+    const p1 = try std.json.parseFromSlice(std.json.Value, arena, line1, .{});
+    const p2 = try std.json.parseFromSlice(std.json.Value, arena, line2, .{});
+    try std.testing.expectEqual(@as(i64, 1), p1.value.object.get("turn").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), p2.value.object.get("turn").?.integer);
+
+    // Verify the snapshot was updated.
+    const loaded = try loadConversation(io, arena, store, id);
+    try std.testing.expectEqualStrings(id, loaded.id);
+    try std.testing.expectEqualStrings(updated_msgs, loaded.msgs);
+
+    // Invalid IDs return null from reopen.
+    try std.testing.expect(reopen(io, arena, &env, store, "../escape", "model-a") == null);
+    try std.testing.expect(reopen(io, arena, &env, "", id, "model-a") == null);
+}
+
+test "prune removes sibling msgs.json when deleting old session logs" {
+    var f = try StoreFixture.init(std.testing.allocator);
+    defer f.deinit();
+    const io = f.io();
+    const arena = f.arena();
+    const store = try f.path();
+
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "100.jsonl", .data = "{}\n" });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "100.msgs.json", .data = "[{\"role\":\"user\",\"content\":\"old\"}]" });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "200.jsonl", .data = "{}\n" });
+    try f.tmp.dir.writeFile(io, .{ .sub_path = "200.msgs.json", .data = "[{\"role\":\"user\",\"content\":\"keep\"}]" });
+
+    const removed = pruneSessionsTo(io, arena, store, 1, 300);
+    try std.testing.expectEqual(@as(usize, 1), removed);
+
+    // 100.jsonl and its sibling 100.msgs.json are gone; 200.* remain.
+    try std.testing.expectError(error.FileNotFound, f.tmp.dir.statFile(io, "100.jsonl", .{}));
+    try std.testing.expectError(error.FileNotFound, f.tmp.dir.statFile(io, "100.msgs.json", .{}));
+    _ = try f.tmp.dir.statFile(io, "200.jsonl", .{});
+    _ = try f.tmp.dir.statFile(io, "200.msgs.json", .{});
 }

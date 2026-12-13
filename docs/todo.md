@@ -35,12 +35,6 @@ Because `.rodata.hot` (< 64 kB), `.rodata.cold`, `.hot`, and zero-work startup g
 untriggered code and strings off resident pages, each opt-in feature below adds 0 kB to
 default-run peak RSS when unconfigured (using `chat.coldBytes` and cold/early guards):
 
-- **Session resume and fork (`--resume <id|last>`, `--fork <id>`).** Replay prior messages
-  from the existing session log store into `msgs` when requested, without changing default
-  one-shot startup.
-- **Lifecycle hooks (`pre_tool`, `post_tool`, `on_edit`, `on_stop`).** Run user-configured
-  shell commands (formatters, linters, or policy gates) from `config.toml` around tool
-  calls or edits, guarded on `hooks.len != 0`.
 - **Scoped subagents via self-exec.** Spawn a sandboxed child `microagent` (~0.5 MB RSS,
   ~130 us startup) with a capped turn/token budget and isolated context that returns to
   0 kB on exit.

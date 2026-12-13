@@ -86,7 +86,9 @@ all-features (   1 frames): 1436 kB median (1.40 MB)
 ```
 
 The release assets and `make` use `ReleaseSmall`, the release mode with the smallest footprint;
-all three modes are compared in [docs/benchmark.md](docs/benchmark.md#memory-footprint).
+all three modes are compared in [docs/benchmark.md](docs/benchmark.md#memory-footprint), and
+per-tool **1 → 100B** scale sweeps and individual SVG charts live in
+[docs/benchmarks/README.md](docs/benchmarks/README.md).
 
 A run prints the model's answer to stdout and a usage line after each response; tool calls show on
 stderr as a one-line gutter such as `⏺ read: src/main.zig`, with the tool name in bold when
@@ -112,7 +114,7 @@ in a release. Each asset also carries a SLSA provenance attestation from the
 release workflow, verifiable with `gh attestation verify`. Pick your machine's target:
 
 ```sh
-v=v0.54.0 t=x86_64-linux-musl
+v=v0.55.0 t=x86_64-linux-musl
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t.sha256
 # GNU coreutils spells it sha256sum, macOS ships shasum; both read the same
@@ -199,19 +201,19 @@ and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_
 
 ## Status
 
-Version 0.54.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
+Version 0.55.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; parallel read-only tool calls (`read`, `search`, `git`, `ast`,
 `skill`); structured output (`--output-schema`) and atomic answer capture (`--output-file`);
+session resume and fork (`--resume <id|last>`, `--fork <id>`); lifecycle hooks (`[hooks]`);
 an interactive session with `--repl`; repository instructions read
 from `AGENTS.md`; skills; MCP servers over stdio and over HTTP; the Agent Client Protocol
 (`microagent acp`) for editor and harness clients; the session log; OpenTelemetry export;
 verified self-update; reproducible release builds for Linux and macOS.
 
-Deliberately absent: session restoration across process restarts, a TUI and
-Windows builds. ACP can resume sessions retained by the current connection; gauntlet's `--retries`
-reruns a whole review. Not built yet: subagents and language-server tools;
-[docs/todo.md](docs/todo.md) says what would settle each. What the harness costs, and which
-optimizations were measured and rejected, is in [docs/performance.md](docs/performance.md).
+Deliberately absent: a TUI and Windows builds. Not built yet: subagents and
+language-server tools; [docs/todo.md](docs/todo.md) says what would settle each.
+What the harness costs, and which optimizations were measured and rejected, is in
+[docs/performance.md](docs/performance.md).
 
 Known limits: credential protection is a filename rule, so a key file with an unrecognized name, or
 a path a command builds at run time, is still readable. [docs/threat-model.md](docs/threat-model.md)

@@ -14,6 +14,37 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.55.0] - 2026-12-12
+
+### Added
+
+- **Session resume and fork** (`src/session.zig`, `src/main.zig`, `docs/microagent.1`,
+  `docs/usage.md`):
+  - Completed runs persist their conversation snapshot beside the JSONL log as
+    `<id>.msgs.json` (`0600`, atomic replace via `session.saveConversation`), pruned
+    alongside its sibling `.jsonl` log.
+  - `--resume <id|last>` restores a saved conversation (`last` selects the most recent
+    snapshot) and reopens `<id>.jsonl` for appending.
+  - `--fork <id>` restores a saved conversation into a fresh session log. Using both
+    `--resume` and `--fork` together, or passing either to `microagent acp`, is rejected.
+- **Lifecycle hooks** (`src/hooks.zig`, `src/config.zig`, `src/main.zig`, `docs/usage.md`):
+  - Opt-in `[hooks]` table in `config.toml` supporting `pre_tool`, `post_tool`, `on_edit`,
+    `on_stop`, and `timeout_ms` (default `10000`, range `1..=600000`).
+  - Hooks execute via `/bin/sh -c` in an isolated process group with `MICROAGENT_HOOK_EVENT`,
+    `MICROAGENT_TOOL_NAME`, `MICROAGENT_TOOL_ARGS` (clamped to 4 KiB), and
+    `MICROAGENT_TOOL_OUTCOME` exported on the scrubbed tool environment.
+  - A non-zero `pre_tool` exit blocks tool dispatch and returns the hook output as a tool
+    error (`error: blocked by pre_tool hook: ...`). Parallel read-only batching is disabled
+    when `pre_tool` or `post_tool` is configured so hooks run in deterministic order.
+  - All new code is cold-guarded (`noinline` + `@branchHint(.cold)`) for zero default-run
+    RSS regression when unconfigured.
+- **Nonblocking kernel writeback with `fsync` config toggle** (`src/net.zig`,
+  `src/session.zig`, `src/config.zig`, `src/main.zig`, `config.example.toml`):
+  - Default `fsync = false` uses the Linux kernel page-cache writeback cache (atomic
+    temp-file write + `rename()` without blocking on disk barriers), eliminating
+    synchronous `fsync()` stalls on `write`, `edit`, `multi_edit`, and session logs; set
+    `fsync = true` in `config.toml` for strict power-loss durability.
+
 ## [0.54.0] - 2026-12-12
 
 ### Added
@@ -4599,7 +4630,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.54.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.55.0...HEAD
+[0.55.0]: https://github.com/maci0/microagent/compare/v0.54.0...v0.55.0
 [0.54.0]: https://github.com/maci0/microagent/compare/v0.53.0...v0.54.0
 [0.53.0]: https://github.com/maci0/microagent/compare/v0.52.0...v0.53.0
 [0.52.0]: https://github.com/maci0/microagent/compare/v0.51.0...v0.52.0

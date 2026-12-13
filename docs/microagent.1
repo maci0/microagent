@@ -1,7 +1,7 @@
 .\" Man page for microagent. `make check-man` checks that every flag
 .\" `microagent --help` and `microagent update --help` list appears here, and
 .\" the unit suite checks that every environment variable the binary reads does.
-.TH MICROAGENT 1 "2026-12-12" "microagent 0.54.0" "User Commands"
+.TH MICROAGENT 1 "2026-12-12" "microagent 0.55.0" "User Commands"
 .SH NAME
 microagent \- tiny OpenAI-compatible coding agent
 .SH SYNOPSIS
@@ -234,6 +234,19 @@ Write the final assistant answer atomically to
 .I path
 when the run finishes with an answer. Honours sandbox writable roots when
 sandboxing is enabled.
+.TP
+.BI \-\-resume " id|last"
+Resume a saved session from
+.B MICROAGENT_SESSION_DIR
+.RB ( last
+selects the most recent conversation snapshot) and continue appending to the
+same session log. Cannot be combined with
+.BR \-\-fork .
+.TP
+.BI \-\-fork " id"
+Load a saved session's conversation history into a new session log. Cannot be
+combined with
+.BR \-\-resume .
 .TP
 .BR \-o ", " \-\-output " format"
 .BR auto ,

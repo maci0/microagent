@@ -341,6 +341,9 @@ pub const Config = struct {
     /// Ask the provider for model limits and ACP selector entries through
     /// `GET <base_url>/models`.
     discover_models: bool = false,
+    /// Synchronous `fsync()` + directory sync on file edits and session logs.
+    /// Default `false` uses the kernel writeback cache (nonblocking).
+    fsync: bool = false,
     base_url: []const u8 = "",
     api_key: []const u8 = "",
     /// Optional reasoning level, overridden by the environment and CLI.
@@ -380,6 +383,8 @@ pub const Config = struct {
     deny_commands: []const []const u8 = &.{},
     /// Sandbox configuration restricting writes outside the workspace.
     sandbox: Sandbox = .{},
+    /// Lifecycle hook commands run around tool calls and session stop.
+    hooks: Hooks = .{},
     /// The first `[sandbox]` line the reader could not use, which the run stops
     /// on and which is not also `problem`: that one is reported as a default
     /// kept, and a run that does not start has kept nothing.
@@ -417,6 +422,19 @@ pub const Config = struct {
 pub const Sandbox = struct {
     enabled: bool = false,
     writable: []const []const u8 = &.{},
+};
+
+/// Lifecycle hook commands configured under `[hooks]`.
+pub const Hooks = struct {
+    pre_tool: ?[]const u8 = null,
+    post_tool: ?[]const u8 = null,
+    on_edit: ?[]const u8 = null,
+    on_stop: ?[]const u8 = null,
+    timeout_ms: u64 = 10_000,
+
+    pub fn anyEnabled(self: Hooks) bool {
+        return self.pre_tool != null or self.post_tool != null or self.on_edit != null or self.on_stop != null;
+    }
 };
 
 /// A `[tools.*]` line that stops the run. `name` is the section as written,
@@ -542,7 +560,7 @@ pub const Problem = struct {
 };
 
 /// The section the lines after a header belong to.
-const Section = enum { top, sandbox, mcp, tool, model_limits, other };
+const Section = enum { top, sandbox, hooks, mcp, tool, model_limits, other };
 
 /// Whether `name` was already declared as a table in this file, recording it
 /// when it was not. `[[mcp]]` is an array of tables and is not asked about
@@ -614,6 +632,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             // so the booleans are byte-for-byte the same answers.
             const is_model_limits = std.mem.startsWith(u8, header.name, "model_limits.") or std.mem.eql(u8, header.name, "model_limits");
             const is_sandbox = std.mem.eql(u8, header.name, "sandbox");
+            const is_hooks = std.mem.eql(u8, header.name, "hooks");
             const is_tools = std.mem.eql(u8, header.name, "tools") or std.mem.startsWith(u8, header.name, "tools.");
             // A table declared twice says two things about one setting, and only
             // the last of them is in force. `[[mcp]]` is an array of tables, so
@@ -633,6 +652,14 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
             }
             if (is_sandbox) {
                 section = .sandbox;
+            } else if (is_hooks) {
+                open = null;
+                if (header.array) {
+                    config.note(.{ .key = line, .kind = .unknown_key });
+                    section = .other;
+                } else {
+                    section = .hooks;
+                }
             } else if (is_model_limits) {
                 open = null;
                 section = .other;
@@ -742,6 +769,7 @@ pub fn parse(arena: std.mem.Allocator, text: []const u8) Config {
         switch (section) {
             .top => topKey(&config, arena, &lines, key, value),
             .sandbox => sandboxOnly(&config, arena, key, value),
+            .hooks => hooksKey(&config, arena, key, value),
             .mcp => if (open) |server| serverKey(&config, arena, server, key, value),
             .tool => if (open_tool) |target| toolKey(arena, &config, target, &presets, key, value),
             // The `.other` lines are already past the guard above, so there is
@@ -1036,6 +1064,11 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
             return config.note(.{ .key = key, .kind = .bad_value });
         return;
     }
+    if (std.mem.eql(u8, key, "fsync")) {
+        config.fsync = parseBool(value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        return;
+    }
     if (std.mem.eql(u8, key, "base_url")) return topString(arena, config, key, value_text, &config.base_url);
     if (std.mem.eql(u8, key, "api_key")) return topString(arena, config, key, value_text, &config.api_key);
     if (std.mem.eql(u8, key, "reasoning_effort")) return topString(arena, config, key, value_text, &config.reasoning_effort);
@@ -1151,6 +1184,41 @@ fn sandboxOnly(config: *Config, arena: std.mem.Allocator, key: []const u8, value
         return;
     }
     config.sandboxRefusal(.{ .key = key, .kind = .unknown_key });
+}
+
+/// A key under `[hooks]`. Cold and out-of-line so default configs without
+/// `[hooks]` do not pull its parsing logic into the hot text pages.
+noinline fn hooksKey(config: *Config, arena: std.mem.Allocator, key: []const u8, value_text: []const u8) void {
+    @branchHint(.cold);
+    const target: ?*?[]const u8 = if (std.mem.eql(u8, key, "pre_tool"))
+        &config.hooks.pre_tool
+    else if (std.mem.eql(u8, key, "post_tool"))
+        &config.hooks.post_tool
+    else if (std.mem.eql(u8, key, "on_edit"))
+        &config.hooks.on_edit
+    else if (std.mem.eql(u8, key, "on_stop"))
+        &config.hooks.on_stop
+    else
+        null;
+    if (target) |slot| {
+        const value = stringValue(arena, value_text) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        if (std.mem.indexOfScalar(u8, value, 0) != null)
+            return config.note(.{ .key = key, .kind = .bad_value });
+        const trimmed = std.mem.trim(u8, value, " \t\r\n");
+        slot.* = if (trimmed.len == 0) null else trimmed;
+        return;
+    }
+    if (std.mem.eql(u8, key, "timeout_ms")) {
+        const raw = std.mem.trim(u8, stripComment(value_text), " \t");
+        const number = parseDecimalU32(raw) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        if (number < 100 or number > 60_000)
+            return config.note(.{ .key = key, .kind = .bad_value });
+        config.hooks.timeout_ms = number;
+        return;
+    }
+    config.note(.{ .key = key, .kind = .unknown_key });
 }
 
 fn addSandboxWritable(config: *Config, arena: std.mem.Allocator, list: []const []const u8) void {
@@ -2842,6 +2910,95 @@ test "the sandbox is the [sandbox] table with enabled and writable, and only tru
     try std.testing.expect(commented.problem == null);
     try std.testing.expect(commented.sandbox_problem == null);
     try std.testing.expect(commented.sandbox.enabled);
+}
+
+test "hooks table parses commands and timeout_ms, and rejects invalid values and unknown keys" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    // Default config has no hooks enabled and 10_000 ms timeout.
+    const empty = parse(arena, "");
+    try std.testing.expect(empty.problem == null);
+    try std.testing.expect(!empty.hooks.anyEnabled());
+    try std.testing.expectEqual(@as(u64, 10_000), empty.hooks.timeout_ms);
+
+    // Valid [hooks] table with trimming, comments, and single/double quotes.
+    const valid = parse(arena,
+        \\[hooks]
+        \\pre_tool = "  ./check.sh  " # guard
+        \\post_tool = 'echo done'
+        \\on_edit = "gofmt -w ."
+        \\on_stop = "notify-send done"
+        \\timeout_ms = 5_000 # 5 seconds
+        \\
+    );
+    try std.testing.expect(valid.problem == null);
+    try std.testing.expect(valid.hooks.anyEnabled());
+    try std.testing.expectEqualStrings("./check.sh", valid.hooks.pre_tool.?);
+    try std.testing.expectEqualStrings("echo done", valid.hooks.post_tool.?);
+    try std.testing.expectEqualStrings("gofmt -w .", valid.hooks.on_edit.?);
+    try std.testing.expectEqualStrings("notify-send done", valid.hooks.on_stop.?);
+    try std.testing.expectEqual(@as(u64, 5_000), valid.hooks.timeout_ms);
+
+    // Empty and whitespace-only strings are treated as unset/null.
+    const blank = parse(arena,
+        \\[hooks]
+        \\pre_tool = ""
+        \\post_tool = "   \t  "
+        \\on_edit = ''
+        \\on_stop = " "
+        \\timeout_ms = 100
+        \\
+    );
+    try std.testing.expect(blank.problem == null);
+    try std.testing.expect(!blank.hooks.anyEnabled());
+    try std.testing.expect(blank.hooks.pre_tool == null);
+    try std.testing.expect(blank.hooks.post_tool == null);
+    try std.testing.expect(blank.hooks.on_edit == null);
+    try std.testing.expect(blank.hooks.on_stop == null);
+    try std.testing.expectEqual(@as(u64, 100), blank.hooks.timeout_ms);
+
+    // Upper boundary timeout_ms = 60_000 is accepted.
+    const upper = parse(arena, "[hooks]\ntimeout_ms = 60_000\n");
+    try std.testing.expect(upper.problem == null);
+    try std.testing.expectEqual(@as(u64, 60_000), upper.hooks.timeout_ms);
+
+    // Non-string values and NUL bytes are rejected as bad_value.
+    for ([_][]const u8{
+        "[hooks]\npre_tool = 123\n",
+        "[hooks]\npost_tool = true\n",
+        "[hooks]\non_edit = [\"a\"]\n",
+        "[hooks]\non_stop = bare\n",
+        "[hooks]\npre_tool = \"echo \\u0000bad\"\n",
+    }) |text| {
+        const cfg = parse(arena, text);
+        try std.testing.expect(cfg.problem != null);
+        try std.testing.expectEqual(Problem.Kind.bad_value, cfg.problem.?.kind);
+        try std.testing.expect(!cfg.hooks.anyEnabled());
+    }
+
+    // Out-of-range and non-integer timeout_ms values are rejected as bad_value.
+    for ([_][]const u8{
+        "[hooks]\ntimeout_ms = 0\n",
+        "[hooks]\ntimeout_ms = 99\n",
+        "[hooks]\ntimeout_ms = 60001\n",
+        "[hooks]\ntimeout_ms = -500\n",
+        "[hooks]\ntimeout_ms = \"5000\"\n",
+        "[hooks]\ntimeout_ms = true\n",
+    }) |text| {
+        const cfg = parse(arena, text);
+        try std.testing.expect(cfg.problem != null);
+        try std.testing.expectEqual(Problem.Kind.bad_value, cfg.problem.?.kind);
+        try std.testing.expectEqualStrings("timeout_ms", cfg.problem.?.key);
+        try std.testing.expectEqual(@as(u64, 10_000), cfg.hooks.timeout_ms);
+    }
+
+    // Unknown keys under [hooks] are recorded as unknown_key.
+    const unknown = parse(arena, "[hooks]\npre_tools = \"echo hi\"\n");
+    try std.testing.expect(unknown.problem != null);
+    try std.testing.expectEqual(Problem.Kind.unknown_key, unknown.problem.?.kind);
+    try std.testing.expectEqualStrings("pre_tools", unknown.problem.?.key);
 }
 
 const preset_count = @typeInfo(mcp_mod.Preset).@"enum".field_names.len;
