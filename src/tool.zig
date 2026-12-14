@@ -3942,7 +3942,10 @@ fn credentialRefusal(arena: std.mem.Allocator, tool: chat.Tool, path: []const u8
     // `writes` covers `ast --rewrite`, which passes the path to `--update-all`
     // whatever the globs exclude, and is a write by the only test that matters.
     const advice = if (tool == .bash)
-        "`bash` does not read it either. Ask the operator for the value you need rather than printing a key."
+        if (std.mem.indexOfAny(u8, path, "*?[") != null)
+            "`bash` does not read it either. If this was a glob or heredoc, use `write` for scripts/files or avoid wildcards that match credential names."
+        else
+            "`bash` does not read it either. Ask the operator for the value you need rather than printing a key."
     else if (writes or tool.writes())
         "No tool rewrites a credentials file. Ask the operator to make that change rather than replacing a key with a guess."
     else
@@ -9237,6 +9240,20 @@ test "git tool refuses a rev that names a file through a tree-ish" {
     try std.testing.expect(!std.mem.startsWith(u8, shown, "error:"));
     try std.testing.expect(!std.mem.startsWith(u8, shown, "fatal:"));
     try std.testing.expect(!std.mem.startsWith(u8, shown, "refused:"));
+}
+
+test "bash credential refusal gives actionable hint for glob/heredoc matches" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const exact = try credentialRefusal(arena, .bash, ".env", false, null);
+    try std.testing.expect(std.mem.startsWith(u8, exact, "refused: .env is a credentials file."));
+    try std.testing.expect(std.mem.indexOf(u8, exact, "Ask the operator") != null);
+
+    const glob = try credentialRefusal(arena, .bash, "/usr/bin/*python*", false, null);
+    try std.testing.expect(std.mem.startsWith(u8, glob, "refused: /usr/bin/*python* is a credentials file."));
+    try std.testing.expect(std.mem.indexOf(u8, glob, "use `write` for scripts/files") != null);
 }
 
 // The same hole with no colon in it. `git blame .env` and `git diff .env` take

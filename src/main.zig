@@ -6982,7 +6982,7 @@ fn streamChatOnce(
             reader.toss(take);
             break :blk take;
         } else withStallTimeout(io, opts.stall_timeout_s, Io.Reader.readSliceShort, .{ reader, dest }) catch |err| {
-            if ((err == error.ReadFailed or err == error.Timeout) and result.content.items.len == 0 and calls.items.len == 0) {
+            if (err == error.ReadFailed and result.content.items.len == 0 and calls.items.len == 0) {
                 return error.StreamRetryable;
             }
             noteStreamReadFailed(io, arena, shown_url, result.content.items.len, calls.items.len, @errorName(err));
