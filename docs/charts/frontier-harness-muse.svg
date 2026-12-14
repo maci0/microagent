@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 996" width="960" height="996" role="img" aria-label="FrontierHarness Eval v1.1.0 24-task aggregate and 10-harness head-to-head on Muse">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 996" width="960" height="996" role="img" aria-label="FrontierHarness Eval v1.1.0 24-task aggregate and 5-task 10-harness head-to-head on Muse">
 
   <style>
     .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
@@ -24,126 +24,124 @@
     .axis { stroke: #30363d; stroke-width: 1; }
   </style>
   <rect class="bg" x="0.5" y="0.5" width="959" height="995" rx="12"/>
-  <text class="title" x="24" y="32">FrontierHarness Eval v1.1.0 — 24-Task Aggregate &amp; 10-Harness Head-to-Head (Muse, Measured)</text>
+  <text class="title" x="24" y="32">FrontierHarness Eval v1.1.0 — 24-Task Aggregate &amp; 50-Trial 10-Harness Head-to-Head (Muse)</text>
   <text class="subtitle" x="24" y="50">Same model (meta/muse-ember-1.1:free), isolated Docker containers, default harness configs &amp; tools · Latest results only (M)</text>
   <rect class="kpi-hi" x="20.0" y="66" width="220" height="86"/>
   <text class="kpi-lbl" x="32.0" y="85">24-Task Aggregate Pass</text>
   <text class="kpi-num" x="32.0" y="108">19 / 20 (95.0%)</text>
   <text class="kpi-sub" x="32.0" y="126">within 10m runner cap (19/24 = 79.2% all)</text>
-  <text class="kpi-sub" x="32.0" y="140">5/5 vs claude 5/5 &amp; codex 4/5 on top-3</text>
-  <rect class="kpi" x="253.3" y="66" width="220" height="86"/>
-  <text class="kpi-lbl" x="265.3" y="85">Aggregate Cache Hit</text>
-  <text class="kpi-num" x="265.3" y="108">87.8%</text>
-  <text class="kpi-sub" x="265.3" y="126">4.05M cached / 4.61M input tokens</text>
-  <text class="kpi-sub" x="265.3" y="140">across 20 token-measured tasks</text>
-  <rect class="kpi" x="486.6" y="66" width="220" height="86"/>
-  <text class="kpi-lbl" x="498.6" y="85">Median Passing Task</text>
-  <text class="kpi-num-blue" x="498.6" y="108">137.8k in</text>
-  <text class="kpi-sub" x="498.6" y="126">108.5s median agent time (18 clean passes)</text>
-  <text class="kpi-sub" x="498.6" y="140">224.8k mean input tokens across 18 passes</text>
+  <text class="kpi-sub" x="32.0" y="140">5/5 on 10-harness head-to-head</text>
+  <rect class="kpi-hi" x="253.3" y="66" width="220" height="86"/>
+  <text class="kpi-lbl" x="265.3" y="85">10-Harness Input Tokens</text>
+  <text class="kpi-num" x="265.3" y="108">#1 (600.0k)</text>
+  <text class="kpi-sub" x="265.3" y="126">5-task aggregate (-16% vs codex 717k)</text>
+  <text class="kpi-sub" x="265.3" y="140">-27% vs claude 826k · -62% vs grok 1.59M</text>
+  <rect class="kpi-hi" x="486.6" y="66" width="220" height="86"/>
+  <text class="kpi-lbl" x="498.6" y="85">10-Harness Wall Time</text>
+  <text class="kpi-num" x="498.6" y="108">#1 (721s)</text>
+  <text class="kpi-sub" x="498.6" y="126">fastest of all 10 harnesses on 5 tasks</text>
+  <text class="kpi-sub" x="498.6" y="140">2.5x faster than claude (1,776s) &amp; codex</text>
   <rect class="kpi" x="719.9" y="66" width="220" height="86"/>
-  <text class="kpi-lbl" x="731.9" y="85">10-Harness Head-to-Head</text>
-  <text class="kpi-num" x="731.9" y="108">#1 Tokens</text>
-  <text class="kpi-sub" x="731.9" y="126">491.3k (3t) · 541.3k (4t vs codex 604k)</text>
-  <text class="kpi-sub" x="731.9" y="140">2.2x–2.3x faster wall vs claude &amp; codex</text>
+  <text class="kpi-lbl" x="731.9" y="85">24-Task Cache &amp; Median</text>
+  <text class="kpi-num-blue" x="731.9" y="108">87.8% cache</text>
+  <text class="kpi-sub" x="731.9" y="126">4.05M cached / 4.61M input (20 tasks)</text>
+  <text class="kpi-sub" x="731.9" y="140">137.8k median in · 108.5s median agent</text>
   <rect class="card" x="20" y="166" width="452" height="344"/>
-  <text class="panel-title" x="36" y="190">10-Harness Input Tokens (Common Subset)</text>
+  <text class="panel-title" x="36" y="190">10-Harness Input Tokens (5-Task Aggregate)</text>
   <text class="subtitle" x="36" y="206">microagent ranks #1 across all reporting harnesses · lower is better</text>
   <line class="axis" x1="168.0" y1="220" x2="168.0" y2="462"/>
   <text class="axis-txt" x="168.0" y="476" text-anchor="middle">0</text>
-  <line class="grid" x1="218.9" y1="220" x2="218.9" y2="462"/>
-  <text class="axis-txt" x="218.9" y="476" text-anchor="middle">300k</text>
-  <line class="grid" x1="269.8" y1="220" x2="269.8" y2="462"/>
-  <text class="axis-txt" x="269.8" y="476" text-anchor="middle">600k</text>
-  <line class="grid" x1="320.6" y1="220" x2="320.6" y2="462"/>
-  <text class="axis-txt" x="320.6" y="476" text-anchor="middle">900k</text>
-  <line class="grid" x1="371.5" y1="220" x2="371.5" y2="462"/>
-  <text class="axis-txt" x="371.5" y="476" text-anchor="middle">1200k</text>
+  <line class="grid" x1="219.4" y1="220" x2="219.4" y2="462"/>
+  <text class="axis-txt" x="219.4" y="476" text-anchor="middle">400k</text>
+  <line class="grid" x1="270.8" y1="220" x2="270.8" y2="462"/>
+  <text class="axis-txt" x="270.8" y="476" text-anchor="middle">800k</text>
+  <line class="grid" x1="322.2" y1="220" x2="322.2" y2="462"/>
+  <text class="axis-txt" x="322.2" y="476" text-anchor="middle">1.2M</text>
+  <line class="grid" x1="373.6" y1="220" x2="373.6" y2="462"/>
+  <text class="axis-txt" x="373.6" y="476" text-anchor="middle">1.6M</text>
   <line class="axis" x1="168" y1="462" x2="380.0" y2="462"/>
   <text class="label-bold" x="160" y="244" text-anchor="end">microagent (latest)</text>
-  <rect x="168" y="232" width="83.3" height="16" rx="3" fill="#3fb950"/>
-  <text class="val-green" x="257.3" y="244">491.3k</text>
-  <text class="val-muted" x="295.3" y="244">84.8% cache · #1</text>
+  <rect x="168" y="232" width="77.1" height="16" rx="3" fill="#3fb950"/>
+  <text class="val-green" x="251.1" y="244">600.0k</text>
+  <text class="val-muted" x="291.1" y="244">84.6% cache · #1</text>
   <text class="label" x="160" y="277" text-anchor="end">codex 0.164.0</text>
-  <rect x="168" y="265" width="84.2" height="16" rx="3" fill="#58a6ff"/>
-  <text class="val" x="258.2" y="277">496.3k</text>
-  <text class="val-muted" x="296.2" y="277">80.7% cache</text>
+  <rect x="168" y="265" width="92.2" height="16" rx="3" fill="#58a6ff"/>
+  <text class="val" x="266.2" y="277">717.5k</text>
+  <text class="val-muted" x="306.2" y="277">77.9% cache</text>
   <text class="label" x="160" y="310" text-anchor="end">claude-code 2.1.308</text>
-  <rect x="168" y="298" width="94.8" height="16" rx="3" fill="#58a6ff"/>
-  <text class="val" x="268.8" y="310">558.7k</text>
-  <text class="val-muted" x="306.8" y="310">83.8% cache</text>
+  <rect x="168" y="298" width="106.1" height="16" rx="3" fill="#58a6ff"/>
+  <text class="val" x="280.1" y="310">826.0k</text>
+  <text class="val-muted" x="320.1" y="310">80.9% cache</text>
   <text class="label" x="160" y="343" text-anchor="end">kimi-code 2.3.1</text>
-  <rect x="168" y="331" width="100.9" height="16" rx="3" fill="#8b949e"/>
-  <text class="val" x="274.9" y="343">594.9k</text>
-  <text class="val-muted" x="312.9" y="343">69.5% cache</text>
+  <rect x="168" y="331" width="117.7" height="16" rx="3" fill="#8b949e"/>
+  <text class="val" x="291.7" y="343">915.9k</text>
+  <text class="val-muted" x="331.7" y="343">66.4% cache</text>
   <text class="label" x="160" y="376" text-anchor="end">pi 1.4.0</text>
-  <rect x="168" y="364" width="143.0" height="16" rx="3" fill="#8b949e"/>
-  <text class="val" x="317.0" y="376">843.3k</text>
-  <text class="val-muted" x="174" y="375.5" style="fill:#0d1117;font-weight:600">89.5% cache</text>
-  <text class="label" x="160" y="409" text-anchor="end">grok-build 1.0.67</text>
-  <rect x="168" y="397" width="175.2" height="16" rx="3" fill="#8b949e"/>
-  <text class="val" x="349.2" y="409">1032.9k</text>
-  <text class="val-muted" x="174" y="408.5" style="fill:#0d1117;font-weight:600">89.6% cache</text>
-  <text class="label" x="160" y="442" text-anchor="end">mini-swe-agent 2.4.6</text>
-  <rect x="168" y="430" width="198.8" height="16" rx="3" fill="#f85149"/>
-  <text class="val" x="372.8" y="442">1172.2k</text>
-  <text class="val-muted" x="174" y="441.5" style="fill:#0d1117;font-weight:600">2/3 pass</text>
+  <rect x="168" y="364" width="173.2" height="16" rx="3" fill="#8b949e"/>
+  <text class="val" x="347.2" y="376">1.35M</text>
+  <text class="val-muted" x="174" y="375.5" style="fill:#0d1117;font-weight:600">89.6% cache</text>
+  <text class="label" x="160" y="409" text-anchor="end">mini-swe-agent 2.4.6</text>
+  <rect x="168" y="397" width="179.8" height="16" rx="3" fill="#f85149"/>
+  <text class="val" x="353.8" y="409">1.40M</text>
+  <text class="val-muted" x="174" y="408.5" style="fill:#0d1117;font-weight:600">4/5 pass</text>
+  <text class="label" x="160" y="442" text-anchor="end">grok-build 1.0.67</text>
+  <rect x="168" y="430" width="204.7" height="16" rx="3" fill="#8b949e"/>
+  <text class="val" x="378.7" y="442">1.59M</text>
+  <text class="val-muted" x="174" y="441.5" style="fill:#0d1117;font-weight:600">88.0% cache</text>
   <text class="val-muted" x="36" y="500">opencode, dsh-standard &amp; oh-my-pi run via command_agent.py (no token fields).</text>
   <rect class="card" x="488" y="166" width="452" height="344"/>
-  <text class="panel-title" x="504" y="190">10-Harness End-to-End Wall Time (Common Subset)</text>
+  <text class="panel-title" x="504" y="190">10-Harness End-to-End Wall Time (5-Task Aggregate)</text>
   <text class="subtitle" x="504" y="206">Solid = agent time · Translucent = container setup &amp; verify overhead</text>
   <line class="axis" x1="630.0" y1="220" x2="630.0" y2="464"/>
   <text class="axis-txt" x="630.0" y="478" text-anchor="middle">0s</text>
-  <line class="grid" x1="682.6" y1="220" x2="682.6" y2="464"/>
-  <text class="axis-txt" x="682.6" y="478" text-anchor="middle">250s</text>
-  <line class="grid" x1="735.2" y1="220" x2="735.2" y2="464"/>
-  <text class="axis-txt" x="735.2" y="478" text-anchor="middle">500s</text>
-  <line class="grid" x1="787.8" y1="220" x2="787.8" y2="464"/>
-  <text class="axis-txt" x="787.8" y="478" text-anchor="middle">750s</text>
-  <line class="grid" x1="840.4" y1="220" x2="840.4" y2="464"/>
-  <text class="axis-txt" x="840.4" y="478" text-anchor="middle">1000s</text>
+  <line class="grid" x1="692.1" y1="220" x2="692.1" y2="464"/>
+  <text class="axis-txt" x="692.1" y="478" text-anchor="middle">500s</text>
+  <line class="grid" x1="754.1" y1="220" x2="754.1" y2="464"/>
+  <text class="axis-txt" x="754.1" y="478" text-anchor="middle">1000s</text>
+  <line class="grid" x1="816.2" y1="220" x2="816.2" y2="464"/>
+  <text class="axis-txt" x="816.2" y="478" text-anchor="middle">1500s</text>
   <line class="axis" x1="630" y1="464" x2="872.0" y2="464"/>
-  <text class="label" x="622" y="236.5" text-anchor="end">opencode 2.2.7</text>
-  <rect x="630" y="226.0" width="76.9" height="13.5" rx="2.5" fill="#8b949e"/>
-  <rect x="706.9" y="226.0" width="37.6" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
-  <text class="val" x="750.5" y="236.5">544s</text>
-  <text class="label" x="622" y="260.0" text-anchor="end">kimi-code 2.3.1</text>
-  <rect x="630" y="249.5" width="68.6" height="13.5" rx="2.5" fill="#8b949e"/>
-  <rect x="698.6" y="249.5" width="51.6" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
-  <text class="val" x="756.2" y="260.0">571s</text>
-  <text class="label-bold" x="622" y="283.5" text-anchor="end">microagent (latest)</text>
-  <rect x="630" y="273.0" width="108.8" height="13.5" rx="2.5" fill="#3fb950"/>
-  <rect x="738.8" y="273.0" width="19.4" height="13.5" rx="2.5" fill="#3fb950" fill-opacity="0.32"/>
-  <text class="val-green" x="764.1" y="283.5">609s</text>
-  <text class="label" x="622" y="307.0" text-anchor="end">pi 1.4.0</text>
-  <rect x="630" y="296.5" width="94.6" height="13.5" rx="2.5" fill="#8b949e"/>
-  <rect x="724.6" y="296.5" width="61.4" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
-  <text class="val" x="792.0" y="307.0">742s</text>
-  <text class="label" x="622" y="330.5" text-anchor="end">grok-build 1.0.67</text>
-  <rect x="630" y="320.0" width="123.3" height="13.5" rx="2.5" fill="#8b949e"/>
-  <rect x="753.3" y="320.0" width="40.4" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
-  <text class="val" x="799.7" y="330.5">778s</text>
-  <text class="label" x="622" y="354.0" text-anchor="end">dsh-standard 0.2.1</text>
-  <rect x="630" y="343.5" width="95.1" height="13.5" rx="2.5" fill="#8b949e"/>
-  <rect x="725.1" y="343.5" width="109.0" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
-  <text class="val" x="840.1" y="354.0">970s</text>
-  <text class="label" x="622" y="377.5" text-anchor="end">oh-my-pi 18.12.6</text>
-  <rect x="630" y="367.0" width="123.7" height="13.5" rx="2.5" fill="#8b949e"/>
-  <rect x="753.7" y="367.0" width="88.1" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
-  <text class="val" x="847.8" y="377.5">1006s</text>
-  <text class="label" x="622" y="401.0" text-anchor="end">claude-code 2.1.308</text>
-  <rect x="630" y="390.5" width="61.6" height="13.5" rx="2.5" fill="#58a6ff"/>
-  <rect x="691.6" y="390.5" width="153.8" height="13.5" rx="2.5" fill="#58a6ff" fill-opacity="0.32"/>
-  <text class="val" x="851.4" y="401.0">1024s</text>
-  <text class="label" x="622" y="424.5" text-anchor="end">codex 0.164.0</text>
-  <rect x="630" y="414.0" width="79.5" height="13.5" rx="2.5" fill="#58a6ff"/>
-  <rect x="709.5" y="414.0" width="143.8" height="13.5" rx="2.5" fill="#58a6ff" fill-opacity="0.32"/>
-  <text class="val" x="859.3" y="424.5">1061s</text>
-  <text class="label" x="622" y="448.0" text-anchor="end">mini-swe-agent 2.4.6</text>
-  <rect x="630" y="437.5" width="158.7" height="13.5" rx="2.5" fill="#f85149"/>
-  <rect x="788.7" y="437.5" width="66.9" height="13.5" rx="2.5" fill="#f85149" fill-opacity="0.32"/>
-  <text class="val" x="861.6" y="448.0">1072s</text>
-  <text class="val-muted" x="504" y="500">Static 1.6 MB binary saves ~600s setup vs claude-code (731s) &amp; codex (684s).</text>
+  <text class="label-bold" x="622" y="236.5" text-anchor="end">microagent (latest)</text>
+  <rect x="630" y="226.0" width="69.3" height="13.5" rx="2.5" fill="#3fb950"/>
+  <rect x="699.3" y="226.0" width="20.1" height="13.5" rx="2.5" fill="#3fb950" fill-opacity="0.32"/>
+  <text class="val-green" x="725.5" y="236.5">721s</text>
+  <text class="label" x="622" y="260.0" text-anchor="end">opencode 2.2.7</text>
+  <rect x="630" y="249.5" width="64.9" height="13.5" rx="2.5" fill="#8b949e"/>
+  <rect x="694.9" y="249.5" width="39.3" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
+  <text class="val" x="740.2" y="260.0">840s</text>
+  <text class="label" x="622" y="283.5" text-anchor="end">kimi-code 2.3.1</text>
+  <rect x="630" y="273.0" width="46.4" height="13.5" rx="2.5" fill="#8b949e"/>
+  <rect x="676.4" y="273.0" width="58.8" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
+  <text class="val" x="741.2" y="283.5">848s</text>
+  <text class="label" x="622" y="307.0" text-anchor="end">grok-build 1.0.67</text>
+  <rect x="630" y="296.5" width="89.2" height="13.5" rx="2.5" fill="#8b949e"/>
+  <rect x="719.2" y="296.5" width="40.2" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
+  <text class="val" x="765.4" y="307.0">1043s</text>
+  <text class="label" x="622" y="330.5" text-anchor="end">pi 1.4.0</text>
+  <rect x="630" y="320.0" width="72.8" height="13.5" rx="2.5" fill="#8b949e"/>
+  <rect x="702.8" y="320.0" width="68.7" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
+  <text class="val" x="777.6" y="330.5">1141s</text>
+  <text class="label" x="622" y="354.0" text-anchor="end">oh-my-pi 18.12.6</text>
+  <rect x="630" y="343.5" width="82.3" height="13.5" rx="2.5" fill="#8b949e"/>
+  <rect x="712.3" y="343.5" width="89.1" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
+  <text class="val" x="807.4" y="354.0">1381s</text>
+  <text class="label" x="622" y="377.5" text-anchor="end">mini-swe-agent 2.4.6</text>
+  <rect x="630" y="367.0" width="108.2" height="13.5" rx="2.5" fill="#f85149"/>
+  <rect x="738.2" y="367.0" width="72.0" height="13.5" rx="2.5" fill="#f85149" fill-opacity="0.32"/>
+  <text class="val" x="816.2" y="377.5">1452s</text>
+  <text class="label" x="622" y="401.0" text-anchor="end">dsh-standard 0.2.1</text>
+  <rect x="630" y="390.5" width="67.7" height="13.5" rx="2.5" fill="#8b949e"/>
+  <rect x="697.7" y="390.5" width="113.6" height="13.5" rx="2.5" fill="#8b949e" fill-opacity="0.32"/>
+  <text class="val" x="817.3" y="401.0">1461s</text>
+  <text class="label" x="622" y="424.5" text-anchor="end">claude-code 2.1.308</text>
+  <rect x="630" y="414.0" width="44.5" height="13.5" rx="2.5" fill="#58a6ff"/>
+  <rect x="674.5" y="414.0" width="175.9" height="13.5" rx="2.5" fill="#58a6ff" fill-opacity="0.32"/>
+  <text class="val" x="856.4" y="424.5">1776s</text>
+  <text class="label" x="622" y="448.0" text-anchor="end">codex 0.164.0</text>
+  <rect x="630" y="437.5" width="54.7" height="13.5" rx="2.5" fill="#58a6ff"/>
+  <rect x="684.7" y="437.5" width="172.1" height="13.5" rx="2.5" fill="#58a6ff" fill-opacity="0.32"/>
+  <text class="val" x="862.8" y="448.0">1828s</text>
+  <text class="val-muted" x="504" y="500">Static 1.6 MB binary saves &gt;1,200s setup vs claude-code &amp; codex over 5 tasks.</text>
   <rect class="card" x="20" y="524" width="920" height="454"/>
   <text class="panel-title" x="36" y="548">All 24 Evaluated FrontierHarness Tasks — microagent on Muse (4.61M in · 87.8% cache · 19/20 pass)</text>
   <text class="subtitle" x="36" y="564">Two columns (12 tasks each) · Solid = cached input tokens · Translucent = uncached input tokens · Right = tokens · agent time · status</text>

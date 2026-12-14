@@ -5,28 +5,29 @@ from pathlib import Path
 
 OUT = Path(__file__).resolve().parent.parent / "docs/charts/frontier-harness-muse.svg"
 
-# Latest 10-harness common-subset totals on meta/muse-ember-1.1:free
+# Latest 10-harness 5-task (50-trial) aggregate on meta/muse-ember-1.1:free
+# Tasks: regex-log, fix-code-vulnerability, polyglot-c-py, fix-git, log-summary-date-ranges
 TOKENS_DATA = [
-    ("microagent (latest)", 491_288, "84.8% cache · #1", "#3fb950", True),
-    ("codex 0.164.0", 496_317, "80.7% cache", "#58a6ff", False),
-    ("claude-code 2.1.308", 558_749, "83.8% cache", "#58a6ff", False),
-    ("kimi-code 2.3.1", 594_906, "69.5% cache", "#8b949e", False),
-    ("pi 1.4.0", 843_326, "89.5% cache", "#8b949e", False),
-    ("grok-build 1.0.67", 1_032_880, "89.6% cache", "#8b949e", False),
-    ("mini-swe-agent 2.4.6", 1_172_193, "2/3 pass", "#f85149", False),
+    ("microagent (latest)", 599_969, "84.6% cache · #1", "#3fb950", True),
+    ("codex 0.164.0", 717_479, "77.9% cache", "#58a6ff", False),
+    ("claude-code 2.1.308", 825_985, "80.9% cache", "#58a6ff", False),
+    ("kimi-code 2.3.1", 915_874, "66.4% cache", "#8b949e", False),
+    ("pi 1.4.0", 1_347_763, "89.6% cache", "#8b949e", False),
+    ("mini-swe-agent 2.4.6", 1_399_204, "4/5 pass", "#f85149", False),
+    ("grok-build 1.0.67", 1_592_908, "88.0% cache", "#8b949e", False),
 ]
 
 WALL_DATA = [
-    ("opencode 2.2.7", 365.4, 178.8, "#8b949e", False),
-    ("kimi-code 2.3.1", 325.9, 245.2, "#8b949e", False),
-    ("microagent (latest)", 516.8, 92.0, "#3fb950", True),
-    ("pi 1.4.0", 449.7, 291.8, "#8b949e", False),
-    ("grok-build 1.0.67", 585.8, 192.1, "#8b949e", False),
-    ("dsh-standard 0.2.1", 451.7, 518.0, "#8b949e", False),
-    ("oh-my-pi 18.12.6", 587.8, 418.5, "#8b949e", False),
-    ("claude-code 2.1.308", 292.7, 730.8, "#58a6ff", False),
-    ("codex 0.164.0", 377.6, 683.5, "#58a6ff", False),
-    ("mini-swe-agent 2.4.6", 754.1, 318.0, "#f85149", False),
+    ("microagent (latest)", 558.5, 162.3, "#3fb950", True),
+    ("opencode 2.2.7", 522.7, 316.9, "#8b949e", False),
+    ("kimi-code 2.3.1", 374.2, 473.7, "#8b949e", False),
+    ("grok-build 1.0.67", 718.9, 324.0, "#8b949e", False),
+    ("pi 1.4.0", 586.8, 553.8, "#8b949e", False),
+    ("oh-my-pi 18.12.6", 663.3, 718.0, "#8b949e", False),
+    ("mini-swe-agent 2.4.6", 871.9, 580.1, "#f85149", False),
+    ("dsh-standard 0.2.1", 545.3, 915.3, "#8b949e", False),
+    ("claude-code 2.1.308", 358.7, 1417.0, "#58a6ff", False),
+    ("codex 0.164.0", 440.9, 1386.9, "#58a6ff", False),
 ]
 
 # All 24 evaluated FrontierHarness tasks for microagent (name, status, in_tok, cached_tok, ag_s)
@@ -63,7 +64,7 @@ def build_svg() -> str:
     parts: list[str] = []
     parts.append(
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
-        'role="img" aria-label="FrontierHarness Eval v1.1.0 24-task aggregate and 10-harness head-to-head on Muse">'
+        'role="img" aria-label="FrontierHarness Eval v1.1.0 24-task aggregate and 5-task 10-harness head-to-head on Muse">'
     )
     parts.append(
         """
@@ -94,7 +95,7 @@ def build_svg() -> str:
 
     parts.append(f'  <rect class="bg" x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/>')
     parts.append(
-        '  <text class="title" x="24" y="32">FrontierHarness Eval v1.1.0 — 24-Task Aggregate &amp; 10-Harness Head-to-Head (Muse, Measured)</text>'
+        '  <text class="title" x="24" y="32">FrontierHarness Eval v1.1.0 — 24-Task Aggregate &amp; 50-Trial 10-Harness Head-to-Head (Muse)</text>'
     )
     parts.append(
         '  <text class="subtitle" x="24" y="50">Same model (meta/muse-ember-1.1:free), isolated Docker containers, default harness configs &amp; tools · Latest results only (M)</text>'
@@ -103,16 +104,16 @@ def build_svg() -> str:
     # TOP AGGREGATE KPI STRIP (4 cards)
     ky, kh = 66, 86
     cards = [
-        ("24-Task Aggregate Pass", "19 / 20 (95.0%)", "within 10m runner cap (19/24 = 79.2% all)", "5/5 vs claude 5/5 &amp; codex 4/5 on top-3", True),
-        ("Aggregate Cache Hit", "87.8%", "4.05M cached / 4.61M input tokens", "across 20 token-measured tasks", True),
-        ("Median Passing Task", "137.8k in", "108.5s median agent time (18 clean passes)", "224.8k mean input tokens across 18 passes", False),
-        ("10-Harness Head-to-Head", "#1 Tokens", "491.3k (3t) · 541.3k (4t vs codex 604k)", "2.2x–2.3x faster wall vs claude &amp; codex", True),
+        ("24-Task Aggregate Pass", "19 / 20 (95.0%)", "within 10m runner cap (19/24 = 79.2% all)", "5/5 on 10-harness head-to-head", True),
+        ("10-Harness Input Tokens", "#1 (600.0k)", "5-task aggregate (-16% vs codex 717k)", "-27% vs claude 826k · -62% vs grok 1.59M", True),
+        ("10-Harness Wall Time", "#1 (721s)", "fastest of all 10 harnesses on 5 tasks", "2.5x faster than claude (1,776s) &amp; codex", True),
+        ("24-Task Cache &amp; Median", "87.8% cache", "4.05M cached / 4.61M input (20 tasks)", "137.8k median in · 108.5s median agent", False),
     ]
     cw = 220
     gap = 13.3
     for i, (lbl, num, s1, s2, is_green) in enumerate(cards):
         cx = 20 + i * (cw + gap)
-        kcls = "kpi-hi" if i == 0 else "kpi"
+        kcls = "kpi-hi" if i < 3 else "kpi"
         ncls = "kpi-num" if is_green else "kpi-num-blue"
         parts.append(f'  <rect class="{kcls}" x="{cx:.1f}" y="{ky}" width="{cw}" height="{kh}"/>')
         parts.append(f'  <text class="kpi-lbl" x="{cx + 12:.1f}" y="{ky + 19}">{lbl}</text>')
@@ -120,22 +121,22 @@ def build_svg() -> str:
         parts.append(f'  <text class="kpi-sub" x="{cx + 12:.1f}" y="{ky + 60}">{s1}</text>')
         parts.append(f'  <text class="kpi-sub" x="{cx + 12:.1f}" y="{ky + 74}">{s2}</text>')
 
-    # MIDDLE-LEFT PANEL: 10-Harness Input Tokens (common subset)
+    # MIDDLE-LEFT PANEL: 10-Harness Input Tokens (5-task aggregate)
     lx, ly, lw, lh = 20, 166, 452, 344
     parts.append(f'  <rect class="card" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>')
-    parts.append(f'  <text class="panel-title" x="{lx + 16}" y="{ly + 24}">10-Harness Input Tokens (Common Subset)</text>')
+    parts.append(f'  <text class="panel-title" x="{lx + 16}" y="{ly + 24}">10-Harness Input Tokens (5-Task Aggregate)</text>')
     parts.append(f'  <text class="subtitle" x="{lx + 16}" y="{ly + 40}">microagent ranks #1 across all reporting harnesses · lower is better</text>')
 
     x0 = lx + 148
-    max_tok = 1_250_000
+    max_tok = 1_650_000
     bar_w = 212.0
     y_top = ly + 54
     y_bot = ly + 296
-    for tick in (0, 300_000, 600_000, 900_000, 1_200_000):
+    for tick in (0, 400_000, 800_000, 1_200_000, 1_600_000):
         tx = x0 + (tick / max_tok) * bar_w
         cls = "axis" if tick == 0 else "grid"
         parts.append(f'  <line class="{cls}" x1="{tx:.1f}" y1="{y_top}" x2="{tx:.1f}" y2="{y_bot}"/>')
-        lbl = "0" if tick == 0 else f"{tick // 1000}k"
+        lbl = "0" if tick == 0 else (f"{tick / 1_000_000:.1f}M" if tick >= 1_000_000 else f"{tick // 1000}k")
         parts.append(f'  <text class="axis-txt" x="{tx:.1f}" y="{y_bot + 14}" text-anchor="middle">{lbl}</text>')
     parts.append(f'  <line class="axis" x1="{x0}" y1="{y_bot}" x2="{x0 + bar_w:.1f}" y2="{y_bot}"/>')
 
@@ -147,9 +148,10 @@ def build_svg() -> str:
         parts.append(f'  <rect x="{x0}" y="{cy}" width="{bw:.1f}" height="16" rx="3" fill="{color}"/>')
         vcls = "val-green" if is_hi else "val"
         vx = x0 + bw + 6
-        parts.append(f'  <text class="{vcls}" x="{vx:.1f}" y="{cy + 12}">{toks / 1000:.1f}k</text>')
+        val_txt = f"{toks / 1_000_000:.2f}M" if toks >= 1_000_000 else f"{toks / 1000:.1f}k"
+        parts.append(f'  <text class="{vcls}" x="{vx:.1f}" y="{cy + 12}">{val_txt}</text>')
         if idx < 4:
-            parts.append(f'  <text class="val-muted" x="{vx + 38:.1f}" y="{cy + 12}">{note}</text>')
+            parts.append(f'  <text class="val-muted" x="{vx + 40:.1f}" y="{cy + 12}">{note}</text>')
         else:
             parts.append(f'  <text class="val-muted" x="{x0 + 6}" y="{cy + 11.5}" style="fill:#0d1117;font-weight:600">{note}</text>')
 
@@ -157,18 +159,18 @@ def build_svg() -> str:
         f'  <text class="val-muted" x="{lx + 16}" y="{ly + lh - 10}">opencode, dsh-standard &amp; oh-my-pi run via command_agent.py (no token fields).</text>'
     )
 
-    # MIDDLE-RIGHT PANEL: 10-Harness Wall Time (common subset)
+    # MIDDLE-RIGHT PANEL: 10-Harness Wall Time (5-task aggregate)
     rx, ry, rw, rh = 488, 166, 452, 344
     parts.append(f'  <rect class="card" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>')
-    parts.append(f'  <text class="panel-title" x="{rx + 16}" y="{ry + 24}">10-Harness End-to-End Wall Time (Common Subset)</text>')
+    parts.append(f'  <text class="panel-title" x="{rx + 16}" y="{ry + 24}">10-Harness End-to-End Wall Time (5-Task Aggregate)</text>')
     parts.append(f'  <text class="subtitle" x="{rx + 16}" y="{ry + 40}">Solid = agent time · Translucent = container setup &amp; verify overhead</text>')
 
     rx0 = rx + 142
-    max_s = 1150.0
+    max_s = 1950.0
     rbar_w = 242.0
     ry_top = ry + 54
     ry_bot = ry + 298
-    for tick in (0, 250, 500, 750, 1000):
+    for tick in (0, 500, 1000, 1500):
         tx = rx0 + (tick / max_s) * rbar_w
         cls = "axis" if tick == 0 else "grid"
         parts.append(f'  <line class="{cls}" x1="{tx:.1f}" y1="{ry_top}" x2="{tx:.1f}" y2="{ry_bot}"/>')
@@ -190,7 +192,7 @@ def build_svg() -> str:
         parts.append(f'  <text class="{vcls}" x="{rx0 + aw + sw + 6:.1f}" y="{cy + 10.5}">{tot_s:.0f}s</text>')
 
     parts.append(
-        f'  <text class="val-muted" x="{rx + 16}" y="{ry + rh - 10}">Static 1.6 MB binary saves ~600s setup vs claude-code (731s) &amp; codex (684s).</text>'
+        f'  <text class="val-muted" x="{rx + 16}" y="{ry + rh - 10}">Static 1.6 MB binary saves &gt;1,200s setup vs claude-code &amp; codex over 5 tasks.</text>'
     )
 
     # BOTTOM FULL-WIDTH PANEL: All 24 Evaluated FrontierHarness Tasks

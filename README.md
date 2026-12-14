@@ -65,12 +65,12 @@ On [FrontierHarness Eval v1.1.0](docs/benchmarks/frontier-harness-muse.md) (`met
 isolated Docker containers, default configs & tools), `microagent` passed **19/20 (95.0%)** across
 all 24 evaluated tasks completing within the 10-minute runner cap (**19/24 = 79.2%** overall), with
 an **87.8%** aggregate prompt-cache hit rate (**4,048,792** cached / **4,613,562** input tokens)
-and a median passing task cost of **137.8k** input tokens and **108.5 s** agent time. In the
-10-harness head-to-head common subset, `microagent` ranked **#1 in input tokens** (**491,288** vs
-`codex` **496,317** and `claude-code` **558,749**) and beat `claude-code` and `codex` by **>400 s**
-in end-to-end wall time (**608.8 s** vs **1,023.5 s** / **1,061.1 s**; **5/5** vs `claude-code`
-**5/5** and `codex` **4/5** across the 5-task top-3 comparison). Regenerable via
-`python3 bench/gen_frontier_chart.py`.
+and a median passing task cost of **137.8k** input tokens and **108.5 s** agent time. Across the
+**5-task × 10-harness (50-trial) head-to-head**, `microagent` ranked **#1 in input tokens**
+(**600.0k** vs `codex` **717.5k**, `claude-code` **826.0k**, `kimi-code` **915.9k**, `pi` **1.35M**,
+`mini-swe-agent` **1.40M**, `grok-build` **1.59M**) and **#1 in end-to-end wall time** (**720.8 s**
+vs `opencode` **839.6 s**, `kimi-code` **847.9 s**, `claude-code` **1,775.7 s**, `codex` **1,827.8 s**).
+Regenerable via `python3 bench/gen_frontier_chart.py`.
 
 ![Peak resident memory vs other coding agents and across microagent releases](docs/charts/memory-footprint.svg)
 
