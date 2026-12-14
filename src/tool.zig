@@ -3523,6 +3523,17 @@ const credential_glob_folded_table: [credential_globs_capacity][]const u8 = blk:
 
 const credential_globs_folded: []const []const u8 = credential_glob_folded_table[0..credential_globs_capacity];
 
+/// The same exclusions as the `grep` flags `search` falls back to without `rg`.
+/// grep has no case-insensitive glob flag, so these take the folded spellings,
+/// and the directory entries, last in the table, become `--exclude-dir`.
+const grep_credential_flags: [credential_globs_capacity][]const u8 = blk: {
+    var list: [credential_globs_capacity][]const u8 = undefined;
+    const first_dir = credential_globs_capacity - credential_dirs.len;
+    for (credential_glob_folded_table, 0..) |glob, i|
+        list[i] = (if (i < first_dir) "--exclude=" else "--exclude-dir=") ++ glob[1..];
+    break :blk list;
+};
+
 /// The matches `search` takes from one file, as `--max-count`. A file with more
 /// than this is cut at the count, and the cut is not marked in the result.
 const search_max_matches_per_file: usize = 200;
@@ -6078,14 +6089,14 @@ noinline fn toolSearchGrepFallback(
         "grep",                         "-rnE",
         "--binary-files=without-match", "--exclude-dir=.git",
         "--exclude-dir=node_modules",   "--exclude-dir=.zig-cache",
-        "--exclude=.env",               "--exclude=.env.*",
-        "--exclude=*.pem",              "--exclude=*.key",
-        "--exclude=id_rsa*",            "--exclude=id_ed25519*",
     });
-    if (glob) |g| {
-        const inc = try arena.print("--include={s}", .{g});
-        try argv.append(arena, inc);
-    }
+    // Before the exclusions for the reason `toolSearch` gives: GNU and BSD
+    // grep both apply the last `--include`/`--exclude` that matches a name.
+    if (glob) |g| try argv.append(arena, if (g.len > 1 and g[0] == '!')
+        try arena.print("--exclude={s}", .{g[1..]})
+    else
+        try arena.print("--include={s}", .{g}));
+    try argv.appendSlice(arena, &grep_credential_flags);
     try argv.appendSlice(arena, &.{ "--", pattern, path });
     const out = try runSearchTool(io, arena, argv.items, "grep", "", ceiling_ms, environ_map);
     if (std.mem.startsWith(u8, out, "error: grep is not on PATH")) return rg_missing_msg;

@@ -18,6 +18,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 - The lint gate runs ruff 0.17.7 and CI installs uv 0.13.15.
 
+### Security
+
+- `search` without `rg` no longer returns credential files. The `grep` fallback
+  excluded only `.env`, `.env.*`, `*.pem`, `*.key` and two key names, so
+  `app.env`, `credentials`, `.netrc`, `.secrets/`, `.ssh/` and case variants
+  such as `ID_RSA` came back, and a `glob` of `*.env` re-included them. It now
+  takes the same case-folded set `rg` does, after the model's `glob`, and reads
+  a `!`-prefixed `glob` as an exclusion as `rg` does.
+
 ## [0.66.0] - 2026-12-14
 
 ### Changed
