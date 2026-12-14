@@ -14,6 +14,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.64.1] - 2026-12-14
+
+### Fixed
+
+- Updated stale source line citations in `docs/threat-model.md` and `docs/usage.md`
+  after the `0.64.0` changes so `make check-refs` and the release lint job pass.
+
 ## [0.64.0] - 2026-12-14
 
 ### Changed
@@ -4971,7 +4978,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.64.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.64.1...HEAD
+[0.64.1]: https://github.com/maci0/microagent/compare/v0.64.0...v0.64.1
 [0.64.0]: https://github.com/maci0/microagent/compare/v0.63.1...v0.64.0
 [0.63.1]: https://github.com/maci0/microagent/compare/v0.63.0...v0.63.1
 [0.63.0]: https://github.com/maci0/microagent/compare/v0.62.0...v0.63.0
