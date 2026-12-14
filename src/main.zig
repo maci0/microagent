@@ -7032,6 +7032,7 @@ fn streamChatOnce(
     }
     try flushAnswer(result.content.items[printed..], result.content.items.len != 0, &emit);
     result.calls = calls;
+    calls = .empty;
     // Whatever the filter took out is named, one reason at a time. A turn is
     // still complete without those calls, and a run that silently ran every call
     // the response carried would be a run whose side effects a reader cannot
@@ -7042,6 +7043,12 @@ fn streamChatOnce(
     result.unusable_calls = dropped.unusable();
     if (result.unusable_calls != 0 or result.over_cap_fragments != 0 or dropped.duplicate != 0) {
         noteDroppedCallsCold(io, arena, shown_url, dropped, result.over_cap_fragments);
+    }
+    if (result.content.items.len == 0 and result.calls.items.len == 0 and
+        result.prompt_tokens == 0 and result.completion_tokens == 0 and
+        result.unusable_calls == 0 and !std.mem.eql(u8, result.finish_reason, "content_filter"))
+    {
+        return error.StreamRetryable;
     }
     return result;
 }
