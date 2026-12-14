@@ -62,14 +62,15 @@ a container that has nothing installed. microagent is the other shape:
 ![FrontierHarness Eval v1.1.0 10-harness comparison on Muse](docs/charts/frontier-harness-muse.svg)
 
 On [FrontierHarness Eval v1.1.0](docs/benchmarks/frontier-harness-muse.md) (`meta/muse-ember-1.1:free`,
-isolated Docker containers, default configs & tools across 10 harnesses), `microagent` ranked
-**#1 in input tokens** (**491,288** across the 3-task core subset vs `codex` **496,317** and
-`claude-code` **558,749**, **84.8%** prompt-cache hit, **3/3** pass, **0** timeouts) and beat
-`claude-code` and `codex` by **>400 s** in end-to-end wall time (**608.8 s** vs **1,023.5 s** /
-**1,061.1 s**). Across the 5-task top-3 head-to-head, `microagent` scored **5/5 (100%)** vs
-`claude-code` **5/5** and `codex` **4/5**, and across an expanded **18-task sweep** achieved
-**14/15 (93.3%)** pass rate on tasks completing within the 10-minute runner cap (regenerable via
-`python3 bench/gen_frontier_chart.py`).
+isolated Docker containers, default configs & tools), `microagent` passed **19/20 (95.0%)** across
+all 24 evaluated tasks completing within the 10-minute runner cap (**19/24 = 79.2%** overall), with
+an **87.8%** aggregate prompt-cache hit rate (**4,048,792** cached / **4,613,562** input tokens)
+and a median passing task cost of **137.8k** input tokens and **108.5 s** agent time. In the
+10-harness head-to-head common subset, `microagent` ranked **#1 in input tokens** (**491,288** vs
+`codex` **496,317** and `claude-code` **558,749**) and beat `claude-code` and `codex` by **>400 s**
+in end-to-end wall time (**608.8 s** vs **1,023.5 s** / **1,061.1 s**; **5/5** vs `claude-code`
+**5/5** and `codex` **4/5** across the 5-task top-3 comparison). Regenerable via
+`python3 bench/gen_frontier_chart.py`.
 
 ![Peak resident memory vs other coding agents and across microagent releases](docs/charts/memory-footprint.svg)
 

@@ -153,33 +153,40 @@ Each change was implemented with minimal LoC and evaluated directly in the same 
 - **Output / reasoning token volume on `polyglot-c-py`:** `microagent v0.66.0` emitted `38,288` output tokens (`34,175` reasoning) on `polyglot-c-py` vs `24,931` for `claude-code` and `22,693` for `codex`, which accounts for most of the remaining agent-only latency gap.
 - **Long-horizon tasks (>10 min):** Tasks with 1,200–1,800 s official timeouts (`large-scale-text-editing`, `filter-js-from-html`, `schemelike-metacircular-eval`) require full 20–30 minute runner windows beyond the 10-minute command cap used on this VM.
 
-## 7. Expanded 18-Task FrontierHarness Sweep & Targeted Fix Verification
+## 7. Expanded 24-Task FrontierHarness Sweep & Aggregate Summary
 
-Expanded isolated Docker evaluation of `microagent` on `meta/muse-ember-1.1:free` across **18 FrontierHarness Eval v1.1.0 tasks** (all **M**):
+Expanded isolated Docker evaluation of `microagent` on `meta/muse-ember-1.1:free` across **24 FrontierHarness Eval v1.1.0 tasks** (all **M**):
 
 | Task | Result | Input Tokens | Cached | Cache % | Output Tokens | Agent Time | Total Wall |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `regex-log` | **PASS (1.0)** | 129,741 | 108,480 | 83.6% | 26,475 | 180.8 s | 216.7 s |
-| `fix-code-vulnerability` | **PASS (1.0)** | 225,960 | 191,900 | 84.9% | 7,576 | 61.4 s | 84.3 s |
-| `polyglot-c-py` | **PASS (1.0)** | 135,587 | 116,392 | 85.8% | 38,288 | 274.6 s | 307.8 s |
-| `fix-git` | **PASS (1.0)** | 50,022 | 39,200 | 78.4% | 2,121 | 21.9 s | 51.0 s |
-| `cancel-async-tasks` | **PASS (1.0)**\* | — | — | — | — | 450.0 s | 491.0 s |
-| `log-summary-date-ranges` | **PASS (1.0)** | 58,659 | 51,360 | 87.6% | 2,910 | 19.8 s | 61.0 s |
-| `openssl-selfsigned-cert` | **PASS (1.0)** | 43,712 | 38,164 | 87.3% | 5,666 | 35.8 s | 74.9 s |
-| `sqlite-db-truncate` | **PASS (1.0)** | 128,479 | 100,848 | 78.5% | 15,571 | 91.9 s | 131.1 s |
 | `nginx-request-logging` | **PASS (1.0)** | 39,196 | 26,424 | 67.4% | 6,754 | 49.4 s | 82.2 s |
+| `openssl-selfsigned-cert` | **PASS (1.0)** | 43,712 | 38,164 | 87.3% | 5,666 | 35.8 s | 74.9 s |
+| `constraints-scheduling` | **PASS (1.0)** | 44,672 | 30,764 | 68.9% | 6,240 | 22.7 s | 68.5 s |
+| `fix-git` | **PASS (1.0)** | 50,022 | 39,200 | 78.4% | 2,121 | 21.9 s | 51.0 s |
+| `log-summary-date-ranges` | **PASS (1.0)** | 58,659 | 51,360 | 87.6% | 2,910 | 19.8 s | 61.0 s |
+| `prove-plus-comm` | **PASS (1.0)** | 120,190 | 108,024 | 89.9% | 5,853 | 60.0 s | 103.2 s |
+| `sqlite-db-truncate` | **PASS (1.0)** | 128,479 | 100,848 | 78.5% | 15,571 | 91.9 s | 131.1 s |
+| `regex-log` | **PASS (1.0)** | 129,741 | 108,480 | 83.6% | 26,475 | 180.8 s | 216.7 s |
+| `polyglot-c-py` | **PASS (1.0)** | 135,587 | 116,392 | 85.8% | 38,288 | 274.6 s | 307.8 s |
+| `adaptive-rejection-sampler` | **PASS (1.0)** | 139,972 | 112,496 | 80.4% | 38,912 | 239.4 s | 281.0 s |
+| `sparql-university` | **PASS (1.0)** | 145,733 | 117,476 | 80.6% | 20,046 | 181.0 s | 215.5 s |
+| `polyglot-rust-c` | **PASS (1.0)** | 165,493 | 148,984 | 90.0% | 40,272 | 256.0 s | 296.2 s |
+| `kv-store-grpc` | **PASS (1.0)** | 171,284 | 152,928 | 89.3% | 10,385 | 87.8 s | 118.9 s |
+| `merge-diff-arc-agi-task` | **PASS (1.0)** | 178,241 | 151,604 | 85.1% | 18,006 | 184.7 s | 221.4 s |
+| `fix-code-vulnerability` | **PASS (1.0)** | 225,960 | 191,900 | 84.9% | 7,576 | 61.4 s | 84.3 s |
 | `pypi-server` | **PASS (1.0)** | 334,114 | 302,720 | 90.6% | 10,316 | 125.1 s | 159.0 s |
 | `sqlite-with-gcov` | **PASS (1.0)** | 796,157 | 723,756 | 90.9% | 18,644 | 277.3 s | 321.0 s |
-| `constraints-scheduling` | **PASS (1.0)** | 44,672 | 30,764 | 68.9% | 6,240 | 22.7 s | 68.5 s |
-| `kv-store-grpc` | **PASS (1.0)** | 171,284 | 152,928 | 89.3% | 10,385 | 87.8 s | 118.9 s |
-| `polyglot-rust-c` | **PASS (1.0)** | 165,493 | 148,984 | 90.0% | 40,272 | 256.0 s | 296.2 s |
+| `chess-best-move` | **PASS (1.0)** | 1,139,114 | 1,019,796 | 89.5% | 21,299 | 219.5 s | 254.8 s |
+| `cancel-async-tasks` | **PASS (1.0)**\* | — | — | — | — | 450.0 s | 491.0 s |
 | `vulnerable-secret` | FAIL (0.0) | 5,653 | 5,480 | 96.9% | 160 | 8.1 s | 46.3 s |
 | `schemelike-metacircular-eval` | Timeout (>10 m) | 561,583 | 501,996 | 89.4% | 23,748 | 293.1 s | 337.4 s |
+| `gcode-to-text` | Timeout (`405 s` cap) | — | — | — | — | 405.0 s | 434.9 s |
 | `large-scale-text-editing` | Timeout (`420 s` cap) | — | — | — | — | 420.0 s | 459.5 s |
 | `filter-js-from-html` | Timeout (>10 m) | — | — | — | — | — | >600 s |
+| **Aggregate (24 tasks)** | **19/20 (95.0%)** | **4,613,562** | **4,048,792** | **87.8%** | **319,242** | **108.5 s med** | **19/24 (79.2%) all** |
 
-- **14 / 15 (93.3%)** pass rate across all tasks completing within the 10-minute VM runner cap (**14 / 18 = 77.8%** including long-horizon 1,200–1,800 s tasks cut off at the 10-minute runner limit).
+- **Aggregate metrics:** **19 / 20 (95.0%)** pass rate across all tasks completing within the 10-minute VM runner cap (**19 / 24 = 79.2%** overall including 4 timeouts); **87.8%** aggregate prompt-cache hit rate across 20 token-measured tasks (`4,048,792` cached / `4,613,562` input tokens); **137,780** median input tokens (`224,796` mean) and **108.5 s** median agent time across the 18 clean passes.
 - **Before vs After Fix Verification (`src/main.zig`, `src/conversation.zig`, `src/tool.zig`):**
   - **Heredoc / glob refusal hint (`90dff40`):** Re-running Wave 0 (`regex-log`, `fix-code-vulnerability`, `polyglot-c-py`) passed **3/3 (`1.000`, `0` exceptions)** and cut `FAILED bash in 0ms` heredoc/glob rejections from `2 → 1` on both `regex-log` and `polyglot-c-py`.
   - **Unbilled 0-token empty-stream retry (`a46bf33`):** Before the fix, `vulnerable-secret` aborted on Turn 1 in `1.07 s` with `0/0` tokens (`exit 3`) when OpenRouter returned an unbilled empty SSE stream. After adding `error.StreamRetryable` for unbilled 0-token empty streams (`prompt_tokens == 0 && completion_tokens == 0`, preserving the billed `exit 3` contract in `bench/test_cli.py`), re-running `vulnerable-secret` caught and retried the empty drop (`retrying in 1045ms (attempt 2/16)`), executed Turn 1 (`tree: /app`), and only stopped when Muse itself returned a billed empty refusal (`finish_reason: stop`) on Turn 2.
-  - **Empty `[DONE]`-less truncated-stream retry (`src/main.zig`):** Before the fix, `polyglot-rust-c` failed with `0.0` (`RuntimeError: StreamTruncated` at `103.0 s`) when OpenRouter closed the SSE stream without `[DONE]` after `0` content bytes, `0` tool calls, and `0` billed/reasoning tokens. Adding the symmetric retry check in `handleStreamEndCold` turned `polyglot-rust-c` into a **`1.0` clean PASS** (`165,493` in, `90.0%` cache hit, `256.0 s` agent / `296.2 s` wall, `0` exceptions).
+  - **Empty `[DONE]`-less truncated-stream retry (`fdb1052`):** Before the fix, `polyglot-rust-c` failed with `0.0` (`RuntimeError: StreamTruncated` at `103.0 s`) when OpenRouter closed the SSE stream without `[DONE]` after `0` content bytes, `0` tool calls, and `0` billed/reasoning tokens. Adding the symmetric retry check in `handleStreamEndCold` turned `polyglot-rust-c` into a **`1.0` clean PASS** (`165,493` in, `90.0%` cache hit, `256.0 s` agent / `296.2 s` wall, `0` exceptions).
