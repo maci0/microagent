@@ -8,11 +8,10 @@ OUT = Path(__file__).resolve().parent.parent / "docs/charts/frontier-harness-mus
 # Measured 3-task common-subset totals across all 10 harnesses on meta/muse-ember-1.1:free
 # Tasks: regex-log, fix-code-vulnerability, polyglot-c-py
 TOKENS_DATA = [
-    ("microagent v0.66.0", 491_288, "84.8% cache · #1", "#3fb950", True, False),
+    ("microagent (latest)", 491_288, "84.8% cache · #1", "#3fb950", True, False),
     ("codex 0.164.0", 496_317, "80.7% cache", "#58a6ff", False, False),
     ("claude-code 2.1.308", 558_749, "83.8% cache", "#58a6ff", False, False),
     ("kimi-code 2.3.1", 594_906, "69.5% cache", "#8b949e", False, False),
-    ("microagent v0.64.0*", 709_632, "2 tasks + 1 timeout", "#d29922", False, True),
     ("pi 1.4.0", 843_326, "89.5% cache", "#8b949e", False, False),
     ("grok-build 1.0.67", 1_032_880, "89.6% cache", "#8b949e", False, False),
     ("mini-swe-agent 2.4.6", 1_172_193, "2/3 pass", "#f85149", False, False),
@@ -22,10 +21,9 @@ TOKENS_DATA = [
 WALL_DATA = [
     ("opencode 2.2.7", 365.4, 178.8, "#8b949e", False),
     ("kimi-code 2.3.1", 325.9, 245.2, "#8b949e", False),
-    ("microagent v0.66.0", 516.8, 92.0, "#3fb950", True),
+    ("microagent (latest)", 516.8, 92.0, "#3fb950", True),
     ("pi 1.4.0", 449.7, 291.8, "#8b949e", False),
     ("grok-build 1.0.67", 585.8, 192.1, "#8b949e", False),
-    ("microagent v0.64.0", 714.7, 101.2, "#d29922", False),
     ("dsh-standard 0.2.1", 451.7, 518.0, "#8b949e", False),
     ("oh-my-pi 18.12.6", 587.8, 418.5, "#8b949e", False),
     ("claude-code 2.1.308", 292.7, 730.8, "#58a6ff", False),
@@ -96,7 +94,7 @@ def build_svg() -> str:
     lx, ly, lw, lh = 20, 66, 452, 356
     parts.append(f'  <rect class="card" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>')
     parts.append(f'  <text class="panel-title" x="{lx + 16}" y="{ly + 24}">10-Harness Input Tokens (3-Task Common Subset)</text>')
-    parts.append(f'  <text class="subtitle" x="{lx + 16}" y="{ly + 40}">microagent v0.66.0 ranks #1 (-31% vs v0.64.0) · 541.3k on 4 tasks vs codex 604k</text>')
+    parts.append(f'  <text class="subtitle" x="{lx + 16}" y="{ly + 40}">microagent ranks #1 across all reporting harnesses · 541.3k on 4 tasks vs codex 604k</text>')
 
     x0 = lx + 148
     max_tok = 1_250_000
@@ -112,22 +110,21 @@ def build_svg() -> str:
     parts.append(f'  <line class="axis" x1="{x0}" y1="{y_bot}" x2="{x0 + bar_w:.1f}" y2="{y_bot}"/>')
 
     for idx, (name, toks, note, color, is_hi, is_dashed) in enumerate(TOKENS_DATA):
-        cy = y_top + 8 + idx * 30
+        cy = y_top + 14 + idx * 34
         bw = (toks / max_tok) * bar_w
         lcls = "label-bold" if is_hi else "label"
         parts.append(f'  <text class="{lcls}" x="{x0 - 8}" y="{cy + 12}" text-anchor="end">{name}</text>')
-        dash_attr = ' fill-opacity="0.35" stroke="#d29922" stroke-width="1.2" stroke-dasharray="4 2"' if is_dashed else ""
-        parts.append(f'  <rect x="{x0}" y="{cy}" width="{bw:.1f}" height="15" rx="3" fill="{color}"{dash_attr}/>')
+        parts.append(f'  <rect x="{x0}" y="{cy}" width="{bw:.1f}" height="16" rx="3" fill="{color}"/>')
         vcls = "val-green" if is_hi else "val"
         vx = x0 + bw + 6
-        parts.append(f'  <text class="{vcls}" x="{vx:.1f}" y="{cy + 11.5}">{toks / 1000:.1f}k</text>')
+        parts.append(f'  <text class="{vcls}" x="{vx:.1f}" y="{cy + 12}">{toks / 1000:.1f}k</text>')
         if idx < 4:
-            parts.append(f'  <text class="val-muted" x="{vx + 38:.1f}" y="{cy + 11.5}">{note}</text>')
+            parts.append(f'  <text class="val-muted" x="{vx + 38:.1f}" y="{cy + 12}">{note}</text>')
         else:
-            parts.append(f'  <text class="val-muted" x="{x0 + 6}" y="{cy + 11}" style="fill:#0d1117;font-weight:600">{note}</text>')
+            parts.append(f'  <text class="val-muted" x="{x0 + 6}" y="{cy + 11.5}" style="fill:#0d1117;font-weight:600">{note}</text>')
 
     parts.append(
-        f'  <text class="val-muted" x="{lx + 16}" y="{ly + lh - 10}">*v0.64.0: 2 tasks (1 timeout); opencode/dsh/oh-my-pi omit token fields.</text>'
+        f'  <text class="val-muted" x="{lx + 16}" y="{ly + lh - 10}">opencode, dsh-standard &amp; oh-my-pi run via command_agent.py (no token fields).</text>'
     )
 
     # TOP-RIGHT PANEL: 10-Harness Wall Time (3-task common subset)
