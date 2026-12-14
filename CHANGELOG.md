@@ -14,6 +14,41 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.64.0] - 2026-12-14
+
+### Changed
+
+- **Token efficiency, prompt cache reuse, and LLM coding-ability upgrades (~270 prod LoC,
+  ~0 kB RSS)** (`src/chat.zig`, `src/tool.zig`, `src/conversation.zig`, `src/config.zig`,
+  `src/main.zig`, `src/linux-x86_64.ld`):
+  - **Head + tail truncation for `bash` output** (`chat.toolResultHeadTail`): keeps ~6 KiB
+    head + `\n... [N bytes omitted] ...\n` + ~18 KiB tail (UTF-8 codepoint-safe at both
+    cuts), preserving test failure summaries and stack traces at the end of long logs.
+  - **Zero-alloc ANSI & progress-bar stripping** (`stripAnsiAndProgress`): fast-paths clean
+    output with zero allocations, strips CSI escape sequences, normalizes `\r\n`, and
+    collapses `\r`-overwritten spinner/progress lines before capping `bash` output.
+  - **Tighter `system_prompt` (~860 bytes / ~220+ tokens saved per run)**: trims prose
+    repetition while preserving all security/fencing/compaction contracts and steering the
+    model to `outline`, `find_symbol`, `glob`, `tree`, `read_many`, `diff`, `apply_patch`,
+    and `json_edit`.
+  - **1-line header in compaction elision markers**: emits
+    `[earlier tool output elided: N bytes; head: ...]` (up to 60 printable single-line ASCII
+    bytes, zero re-escaping) so the model remembers what was elided without re-reading.
+  - **Configurable `conversation_soft_limit` & `limit / 2` compaction target**: adds
+    optional `conversation_soft_limit` (`32 KiB ..= 64 MiB`) to `config.toml` and doubles
+    retained context per compaction (`limit / 2` vs `limit / 4`) to reduce cache churn.
+  - **Prompt cache hardening**: guards empty content blocks in wire-only sliding
+    `cache_control` (`WireMessages`/`lastContentSpan`) and salts OpenAI `prompt_cache_key`
+    with a deterministic `(cwd, disabled_tools)` Wyhash (`cacheSalt`) so concurrent runs on
+    different repositories do not thrash each other's cache routing shard.
+  - **Actionable `edit` failure hints & post-edit context**: cold-path `notFoundEditHint`
+    reports the closest trimmed line match (`closest match at line N: ...`),
+    `ambiguousEditHint` lists up to 5 matching 1-based line numbers, and `formatEditContext`
+    returns the changed line range plus a compact 1-line-before/after snippet.
+  - **Identical-failure doom-loop nudge**: tracks an 8-byte `Wyhash` of the last failing
+    `(tool, args)` call (`Progress.last_failed_call_hash`) and appends a one-line nudge when
+    the model repeats the exact same failing call consecutively.
+
 ### Fixed
 
 - The setup terminal test drains prompts while the wizard runs so a full
@@ -4936,7 +4971,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.63.1...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.64.0...HEAD
+[0.64.0]: https://github.com/maci0/microagent/compare/v0.63.1...v0.64.0
 [0.63.1]: https://github.com/maci0/microagent/compare/v0.63.0...v0.63.1
 [0.63.0]: https://github.com/maci0/microagent/compare/v0.62.0...v0.63.0
 [0.62.0]: https://github.com/maci0/microagent/compare/v0.61.0...v0.62.0

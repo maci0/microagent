@@ -374,6 +374,9 @@ pub const Config = struct {
     /// The Fibonacci step between those attempts: the wait before attempt
     /// n + 1 is fib(n) times this (1, 1, 2, 3, 5, ... steps). At least 1.
     rate_limit_backoff_ms: u32 = 1000,
+    /// Optional byte threshold above which oldest tool results are elided.
+    /// Null uses the default soft limit. Valid range: 32 KiB ..= 64 MiB.
+    conversation_soft_limit: ?usize = null,
     /// The skill directories the file named, or null when it named none and
     /// the default root applies. An empty list is a file that turned skills
     /// off, which is not the same statement as a file that did not mention
@@ -1174,6 +1177,14 @@ fn topKey(config: *Config, arena: std.mem.Allocator, lines: *Lines, key: []const
             return config.note(.{ .key = key, .kind = .bad_value });
         if (number == 0) return config.note(.{ .key = key, .kind = .bad_value });
         target.* = number;
+        return;
+    }
+    if (std.mem.eql(u8, key, "conversation_soft_limit")) {
+        const number = parseDecimalU32(std.mem.trim(u8, stripComment(value_text), " \t")) orelse
+            return config.note(.{ .key = key, .kind = .bad_value });
+        if (number < 32 * 1024 or number > 64 * 1024 * 1024)
+            return config.note(.{ .key = key, .kind = .bad_value });
+        config.conversation_soft_limit = number;
         return;
     }
     if (std.mem.eql(u8, key, "skills")) {
@@ -2137,6 +2148,28 @@ test "rate_limit_attempts and rate_limit_backoff_ms are positive integers, 16 an
             try std.testing.expectEqual(@as(u32, 16), config.rate_limit_attempts);
             try std.testing.expectEqual(@as(u32, 1000), config.rate_limit_backoff_ms);
         }
+    }
+}
+
+test "conversation_soft_limit is an optional byte budget in 32 KiB ..= 64 MiB" {
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    try std.testing.expectEqual(@as(?usize, null), parse(arena, "").conversation_soft_limit);
+    const min_ok = parse(arena, "conversation_soft_limit = 32768 # 32 KiB\n");
+    try std.testing.expect(min_ok.problem == null);
+    try std.testing.expectEqual(@as(?usize, 32 * 1024), min_ok.conversation_soft_limit);
+    const mid_ok = parse(arena, "conversation_soft_limit = 800_000\n");
+    try std.testing.expect(mid_ok.problem == null);
+    try std.testing.expectEqual(@as(?usize, 800_000), mid_ok.conversation_soft_limit);
+    const max_ok = parse(arena, "conversation_soft_limit = 67108864\n");
+    try std.testing.expect(max_ok.problem == null);
+    try std.testing.expectEqual(@as(?usize, 64 * 1024 * 1024), max_ok.conversation_soft_limit);
+    for ([_][]const u8{ "0", "32767", "67108865", "-1", "409600.5", "\"409600\"", "", "4294967296", "032768" }) |value| {
+        const cfg = parse(arena, try std.fmt.allocPrint(arena, "conversation_soft_limit = {s}\n", .{value}));
+        try std.testing.expectEqualStrings("conversation_soft_limit", cfg.problem.?.key);
+        try std.testing.expectEqual(Problem.Kind.bad_value, cfg.problem.?.kind);
+        try std.testing.expectEqual(@as(?usize, null), cfg.conversation_soft_limit);
     }
 }
 

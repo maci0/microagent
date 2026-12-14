@@ -3134,6 +3134,38 @@ fn scanCommandSafety(arena: std.mem.Allocator, command: []const u8, deny_list: [
     return .clean;
 }
 
+/// Strips ANSI CSI escape sequences and collapses `\r` progress-bar overwrites
+/// in a single pass. Zero-alloc, zero-copy fast path when neither `\x1b` nor `\r` is present.
+fn stripAnsiAndProgress(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]const u8 {
+    if (std.mem.indexOfAny(u8, raw, "\x1b\r") == null) return raw;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(arena, raw.len);
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == 0x1b and i + 1 < raw.len and raw[i + 1] == '[') {
+            i += 2;
+            while (i < raw.len and raw[i] >= 0x20 and raw[i] <= 0x3f) i += 1;
+            if (i < raw.len and raw[i] >= 0x40 and raw[i] <= 0x7e) i += 1;
+            continue;
+        }
+        if (raw[i] == '\r') {
+            if (i + 1 < raw.len and raw[i + 1] == '\n') {
+                out.appendAssumeCapacity('\n');
+                i += 2;
+            } else {
+                if (i + 1 < raw.len) {
+                    out.items.len = if (std.mem.lastIndexOfScalar(u8, out.items, '\n')) |nl| nl + 1 else 0;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.appendAssumeCapacity(raw[i]);
+        i += 1;
+    }
+    return out.items;
+}
+
 fn toolBash(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_ms: ?u64, environ_map: ?*const std.process.Environ.Map, deny_commands: []const []const u8) ![]const u8 {
     const command = chat.str(args.get("command")) orelse return "error: missing command";
     // `bash` is the one tool with no path argument to check, and it can read
@@ -3156,22 +3188,28 @@ fn toolBash(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceiling_
     // nothing is the bare reason it always was.
     // Empty rather than undefined, for the reason `runSearchTool` gives.
     var got: Partial = .{ .stdout = &.{}, .stderr = &.{}, .dropped = .{ false, false } };
-    const res = runCapped(io, arena, &.{ "/bin/sh", "-c", command }, capture_limit, net.durationMs(timeout_ms), environ_map, &got) catch |err| switch (err) {
-        error.Timeout => return failedOutput(arena, got, try arena.print("error: command timed out after {d}ms", .{timeout_ms})),
-        else => return failedOutput(arena, got, try arena.print("error: {s}", .{@errorName(err)})),
+    const res = runCapped(io, arena, &.{ "/bin/sh", "-c", command }, capture_limit, net.durationMs(timeout_ms), environ_map, &got) catch |err| {
+        const reason = switch (err) {
+            error.Timeout => try arena.print("error: command timed out after {d}ms", .{timeout_ms}),
+            else => try arena.print("error: {s}", .{@errorName(err)}),
+        };
+        return captureResult(arena, .{
+            .stdout = try chat.toolResultHeadTail(arena, try stripAnsiAndProgress(arena, got.stdout)),
+            .stderr = try chat.toolResultHeadTail(arena, try stripAnsiAndProgress(arena, got.stderr)),
+            .at_limit = got.atCaptureLimit(),
+            .reason = reason,
+        });
     };
+    const stdout = try stripAnsiAndProgress(arena, res.stdout);
+    const stderr = try stripAnsiAndProgress(arena, res.stderr);
     // One stream, whole, and nothing to say after it: the capture is the
-    // answer, and handing it back costs no copy. `runSearchTool` and
-    // `firstLines` both do this, and a `bash` call was the one tool that paid a
-    // second copy of a cap's worth of output per call to produce bytes it
-    // already had. `res` is arena-owned and outlives the call, and the caller
-    // only reads it, so the slice is as good as a copy of it.
+    // answer, and handing it back costs no copy when under the cap.
     const clean = !res.partial().atCaptureLimit() and res.term == .exited and res.term.exited == 0;
-    if (clean and res.stderr.len == 0 and res.stdout.len > 0) return res.stdout;
-    if (clean and res.stdout.len == 0 and res.stderr.len > 0) return res.stderr;
+    if (clean and stderr.len == 0 and stdout.len > 0) return chat.toolResultHeadTail(arena, stdout);
+    if (clean and stdout.len == 0 and stderr.len > 0) return chat.toolResultHeadTail(arena, stderr);
     return captureResult(arena, .{
-        .stdout = res.stdout,
-        .stderr = res.stderr,
+        .stdout = try chat.toolResultHeadTail(arena, stdout),
+        .stderr = try chat.toolResultHeadTail(arena, stderr),
         .at_limit = res.partial().atCaptureLimit(),
         .term = res.term,
     });
@@ -4372,18 +4410,58 @@ fn toolEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable
     if (changedSinceReadDigest(io, arena, env, path, snapshot)) |refused| return refused;
     net.writeFileAtomic(io, std.Io.Dir.cwd(), path, done.bytes) catch |err|
         return writeFailed(arena, env, path, err);
-    return arena.print("replaced {d} occurrence(s) in {s}", .{ done.count, shownPath(arena, env, path) });
+    const prefix = try arena.print("replaced {d} occurrence(s) in {s}", .{ done.count, shownPath(arena, env, path) });
+    if (done.count == 1) return formatEditContext(arena, prefix, done.bytes, done.first_at, done.new_len);
+    return prefix;
+}
+
+const max_edit_context_bytes: usize = 240;
+
+/// Appends the 1-based edited line range and a compact 1-line-before/after
+/// numbered snippet (capped to ~240 bytes) after an edit success prefix.
+fn formatEditContext(arena: std.mem.Allocator, prefix: []const u8, bytes: []const u8, at: usize, len: usize) error{OutOfMemory}![]const u8 {
+    const start_line = 1 + std.mem.count(u8, bytes[0..at], "\n");
+    const end_pos = @min(bytes.len, at + len);
+    const span = bytes[at..end_pos];
+    const span_nls = std.mem.count(u8, span, "\n");
+    const end_line = start_line + (if (span.len > 0 and span[span.len - 1] == '\n') span_nls -| 1 else span_nls);
+    const cur_start = if (std.mem.lastIndexOfScalar(u8, bytes[0..at], '\n')) |nl| nl + 1 else 0;
+    const ctx_start = if (cur_start > 0) (if (std.mem.lastIndexOfScalar(u8, bytes[0 .. cur_start - 1], '\n')) |nl| nl + 1 else 0) else 0;
+    const ctx_line = if (cur_start > 0) start_line - 1 else start_line;
+    const cur_end = if (end_pos > 0 and bytes[end_pos - 1] == '\n') end_pos - 1 else (std.mem.indexOfScalarPos(u8, bytes, end_pos, '\n') orelse bytes.len);
+    const ctx_end = if (cur_end < bytes.len) (std.mem.indexOfScalarPos(u8, bytes, cur_end + 1, '\n') orelse bytes.len) else bytes.len;
+
+    var out: std.ArrayList(u8) = .empty;
+    if (start_line == end_line) {
+        try out.print(arena, "{s} (line {d})\n", .{ prefix, start_line });
+    } else {
+        try out.print(arena, "{s} (lines {d}-{d})\n", .{ prefix, start_line, end_line });
+    }
+    const snip_start = out.items.len;
+    var line_no = ctx_line;
+    var it = std.mem.splitScalar(u8, bytes[ctx_start..ctx_end], '\n');
+    while (it.next()) |line| : (line_no += 1) {
+        const clean = std.mem.trimEnd(u8, line, "\r");
+        if (out.items.len > snip_start) try out.append(arena, '\n');
+        try out.print(arena, "{d}: {s}", .{ line_no, clean });
+        if (out.items.len - snip_start >= max_edit_context_bytes) {
+            const kept = chat.clamp(out.items[snip_start..], max_edit_context_bytes);
+            out.items.len = snip_start + kept.len;
+            break;
+        }
+    }
+    return out.items;
 }
 
 /// What one replacement made of a file's text, or the refusal the model reads. `edit` and
 /// `multi_edit` both ask it, so a replacement is judged by one set of rules however it arrives.
 const Edited = union(enum) {
-    text: struct { bytes: []u8, count: usize },
+    text: struct { bytes: []u8, count: usize, first_at: usize = 0, new_len: usize = 0 },
     refused: []const u8,
 };
 
 const EditedWithResume = union(enum) {
-    text: struct { bytes: []u8, count: usize },
+    text: struct { bytes: []u8, count: usize, first_at: usize = 0, new_len: usize = 0 },
     already_applied: usize,
     refused: []const u8,
 };
@@ -4608,9 +4686,9 @@ fn applyEditImpl(
                     return .{ .already_applied = done };
                 }
             }
-            return .{ .refused = try arena.print("error: old_string not found in {s}", .{shownPath(arena, env, path)}) };
+            return .{ .refused = try notFoundEditHint(arena, env, path, raw, old) };
         }
-        if (found > 1 and !all) return .{ .refused = try arena.print("error: old_string occurs {d} times in {s}; add context or set replace_all", .{ found, shownPath(arena, env, path) }) };
+        if (found > 1 and !all) return .{ .refused = try ambiguousEditHint(arena, env, path, raw, old) };
         break :blk found;
     };
 
@@ -4644,7 +4722,7 @@ fn applyEditImpl(
         if (std.mem.indexOf(u8, out_bytes[open..close], old) != null) {
             return .{ .refused = try arena.print("error: replacing old_string with new_string would leave old_string matchable in {s}, so a second run of this edit would apply again; include more context in old_string", .{shownPath(arena, env, path)}) };
         }
-        return .{ .text = .{ .bytes = out_bytes, .count = 1 } };
+        return .{ .text = .{ .bytes = out_bytes, .count = 1, .first_at = first_at, .new_len = new.len } };
     }
 
     var buf: std.ArrayList(u8) = .empty;
@@ -4751,6 +4829,65 @@ fn applyEditImpl(
     return .{ .text = .{ .bytes = buf.items, .count = replacements } };
 }
 
+/// Cold-path hint for `old_string not found`: scans for the first line containing
+/// the first non-empty trimmed line of `old` and appends a sanitized closest-match note.
+noinline fn notFoundEditHint(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, raw: []const u8, old: []const u8) error{OutOfMemory}![]const u8 {
+    @branchHint(.cold);
+    var needle: []const u8 = "";
+    var old_lines = std.mem.splitScalar(u8, old, '\n');
+    while (old_lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len > 0) {
+            needle = trimmed;
+            break;
+        }
+    }
+    if (needle.len > 0) {
+        var line_no: usize = 1;
+        var raw_lines = std.mem.splitScalar(u8, raw, '\n');
+        while (raw_lines.next()) |line| : (line_no += 1) {
+            if (std.mem.indexOf(u8, line, needle) != null) {
+                return arena.print("error: old_string not found in {s} (closest match at line {d}: {s})", .{
+                    shownPath(arena, env, path),
+                    line_no,
+                    chat.safeText(arena, std.mem.trimEnd(u8, line, "\r"), 100),
+                });
+            }
+        }
+    }
+    return arena.print("error: old_string not found in {s}", .{shownPath(arena, env, path)});
+}
+
+/// Cold-path hint for ambiguous `old_string`: counts all matches and appends
+/// up to the first 5 1-based line numbers so the model can disambiguate immediately.
+noinline fn ambiguousEditHint(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, raw: []const u8, old: []const u8) error{OutOfMemory}![]const u8 {
+    @branchHint(.cold);
+    var lines: [5]usize = undefined;
+    var n_lines: usize = 0;
+    var count: usize = 0;
+    var scan: usize = 0;
+    var prev: usize = 0;
+    var line_no: usize = 1;
+    while (indexOfPosSimd(raw, scan, old)) |at| {
+        line_no += std.mem.count(u8, raw[prev..at], "\n");
+        prev = at;
+        if (n_lines < lines.len) {
+            lines[n_lines] = line_no;
+            n_lines += 1;
+        }
+        count += 1;
+        scan = at + old.len;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.print(arena, "error: old_string occurs {d} times in {s}; add context or set replace_all (lines ", .{ count, shownPath(arena, env, path) });
+    for (lines[0..n_lines], 0..) |ln, idx| {
+        if (idx != 0) try out.appendSlice(arena, ", ");
+        try out.print(arena, "{d}", .{ln});
+    }
+    try out.append(arena, ')');
+    return out.items;
+}
+
 /// The most replacements one `multi_edit` call carries. Every file it names is read whole before
 /// anything is written, so the bound is on the memory a call can hold as well as on the turn.
 const max_multi_edits: usize = 64;
@@ -4777,6 +4914,9 @@ const PendingFile = struct {
     /// already written, so a retry skips them rather than refusing on them.
     /// See `alreadyApplied`.
     resumed: usize = 0,
+    last_at: usize = 0,
+    last_len: usize = 0,
+    has_last_edit: bool = false,
 };
 
 /// Whether one replacement of a `multi_edit` call has already landed, which is
@@ -4948,6 +5088,13 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
             .text => |done| {
                 file.text = done.bytes;
                 file.replacements += done.count;
+                if (done.count == 1) {
+                    file.last_at = done.first_at;
+                    file.last_len = done.new_len;
+                    file.has_last_edit = true;
+                } else {
+                    file.has_last_edit = false;
+                }
             },
         }
     }
@@ -4999,6 +5146,9 @@ fn toolMultiEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, wri
         });
     }
     for (files.items) |file| try summary.print(arena, " {s} ({d})", .{ shownPath(arena, env, file.path), file.replacements + file.resumed });
+    if (files.items.len == 1 and wrote == 1 and files.items[0].has_last_edit) {
+        return formatEditContext(arena, summary.items, files.items[0].text, files.items[0].last_at, files.items[0].last_len);
+    }
     return summary.items;
 }
 
@@ -7773,11 +7923,12 @@ test "a real tool result over the cap stays a string the body can carry" {
     // plain cut here leaves half an e-acute in the string.
     try args.put(arena, "command", .{ .string = "i=0; while [ $i -lt 5000 ]; do printf '\\303\\251a\\303\\251'; i=$((i+1)); done" });
     const output = try toolBash(std.testing.io, arena, args, null, null, &.{});
-    try std.testing.expect(output.len > chat.max_tool_output);
+    try std.testing.expect(output.len <= chat.max_tool_output);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(output));
+    try std.testing.expect(std.mem.indexOf(u8, output, "bytes omitted] ...") != null);
 
     const result = try chat.toolResult(arena, output);
-    try std.testing.expect(std.unicode.utf8ValidateSlice(result));
-    try std.testing.expect(std.mem.indexOf(u8, result, "tool output truncated at") != null);
+    try std.testing.expectEqualStrings(output, result);
     // It still parses as the JSON string the body is built from.
     var jb = chat.JsonBuf.init(arena);
     try chat.writeJsonString(jb.writer(), result);
@@ -10353,7 +10504,7 @@ test "edit replaces one match, or every match when asked" {
     try args.put(arena, "new_string", .{ .string = "y" });
 
     try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "a x b" });
-    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
+    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}, null), "replaced 1 occurrence(s) in a.txt (line 1)\n"));
     try std.testing.expectEqualStrings("a y b", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 
     // An ambiguous match is refused rather than guessed at, so the file the
@@ -10390,7 +10541,7 @@ test "an edit issued twice leaves the file the first run left" {
     try args.put(arena, "old_string", .{ .string = "x" });
     try args.put(arena, "new_string", .{ .string = "y" });
     try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "a x b" });
-    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
+    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}, null), "replaced 1 occurrence(s) in a.txt (line 1)\n"));
     try std.testing.expectEqualStrings("already applied 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
     try std.testing.expectEqualStrings("a y b", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
 
@@ -10400,7 +10551,7 @@ test "an edit issued twice leaves the file the first run left" {
     try args.put(arena, "old_string", .{ .string = "one\ntwo" });
     try args.put(arena, "new_string", .{ .string = "ONE\nTWO" });
     try cwd.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "one\r\ntwo\r\nthree\r\n" });
-    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
+    try std.testing.expect(std.mem.startsWith(u8, try toolEdit(std.testing.io, arena, args, &.{}, null), "replaced 1 occurrence(s) in a.txt (lines 1-2)\n"));
     try std.testing.expectEqualStrings("already applied 1 occurrence(s) in a.txt", try toolEdit(std.testing.io, arena, args, &.{}, null));
     try std.testing.expectEqualStrings("ONE\r\nTWO\r\nthree\r\n", try cwd.tmp.dir.readFileAlloc(std.testing.io, "a.txt", arena, .limited(64)));
     // The nesting shape, refused on the first run rather than applied and
@@ -11258,15 +11409,18 @@ test "a bash result is the capture itself when nothing is said after it" {
         "one line\n",
         try dispatch(arena, "bash", "{\"command\":\"printf 'one line\\\\n'\"}"),
     );
-    // Output big enough that a copy of it is a cost worth noticing: 64 KB, well
-    // past the 24 KB a tool result is capped at, so this also walks the clamp
-    // in `toolResult` on the way out.
+    // Output under the cap is returned verbatim without any truncation note.
+    const med = try arena.print("{{\"command\":\"head -c 16384 /dev/zero | tr '\\\\0' 'x'\"}}", .{});
+    const med_out = try dispatch(arena, "bash", med);
+    try std.testing.expectEqual(@as(usize, 16384), med_out.len);
+    for (med_out) |c| try std.testing.expectEqual(@as(u8, 'x'), c);
+    try std.testing.expect(std.mem.indexOf(u8, med_out, "[output truncated") == null);
+
+    // Output past the 24 KB cap is head+tail truncated under max_tool_output.
     const big = try arena.print("{{\"command\":\"head -c 65536 /dev/zero | tr '\\\\0' 'x'\"}}", .{});
     const big_out = try dispatch(arena, "bash", big);
-    try std.testing.expectEqual(@as(usize, 65536), big_out.len);
-    for (big_out) |c| try std.testing.expectEqual(@as(u8, 'x'), c);
-    // Nothing was appended, so it is not longer than what the child wrote.
-    try std.testing.expect(std.mem.indexOf(u8, big_out, "[output truncated") == null);
+    try std.testing.expect(big_out.len <= chat.max_tool_output);
+    try std.testing.expect(std.mem.indexOf(u8, big_out, "bytes omitted] ...") != null);
 
     // The cases the elision must not reach: a non-zero exit and a stream that
     // was cut at the cap both put a note after the output, and both are
@@ -11933,9 +12087,9 @@ test "a rewriting tool refuses a target that is not a regular file" {
     try std.testing.expect(std.mem.indexOf(u8, edit_dir, "IsDir") != null);
 
     // The regular file itself is still written by all three.
-    try std.testing.expectEqualStrings("replaced 1 occurrence(s) in real.txt", try dispatch(arena, "edit",
+    try std.testing.expect(std.mem.startsWith(u8, try dispatch(arena, "edit",
         \\{"path":"real.txt","old_string":"two","new_string":"2"}
-    ));
+    ), "replaced 1 occurrence(s) in real.txt (line 1)\n"));
     try std.testing.expectEqualStrings("one 2\n", try cwd.tmp.dir.readFileAlloc(io, "real.txt", arena, .limited(64)));
 }
 
@@ -12115,8 +12269,93 @@ test "multi_edit treats two spellings of one path as one file" {
         \\ {"path":"./a.txt","old_string":"y","new_string":"2"}
         \\]}
     );
-    try std.testing.expectEqualStrings("applied 2 edit(s) to 1 file(s): a.txt (2)", result);
+    try std.testing.expect(std.mem.startsWith(u8, result, "applied 2 edit(s) to 1 file(s): a.txt (2) (line 1)\n"));
     try std.testing.expectEqualStrings("1 2", try cwd.tmp.dir.readFileAlloc(io, "a.txt", arena, .limited(64)));
+}
+
+test "stripAnsiAndProgress strips CSI escapes, collapses CR progress, and fast-paths clean text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Fast path: zero-copy when neither ESC nor CR is present.
+    const clean = "hello\nworld\n";
+    const same = try stripAnsiAndProgress(arena, clean);
+    try std.testing.expectEqual(clean.ptr, same.ptr);
+
+    // CSI color & cursor escapes stripped.
+    try std.testing.expectEqualStrings(
+        "ok: 3 passed\n",
+        try stripAnsiAndProgress(arena, "\x1b[32mok\x1b[0m: \x1b[1;34m3\x1b[0m passed\r\n"),
+    );
+
+    // Standalone CR rewinds only the current line; trailing CR preserves final progress.
+    try std.testing.expectEqualStrings(
+        "header\n100% done\nfooter",
+        try stripAnsiAndProgress(arena, "header\n10%\r50%\r100% done\nfooter\r"),
+    );
+
+    // End-to-end through bash.
+    const bash_out = try dispatch(arena, "bash", "{\"command\":\"printf '\\\\033[31merr\\\\033[0m\\\\n10%%\\\\r99%%\\\\r100%%\\\\n'\"}");
+    try std.testing.expectEqualStrings("err\n100%\n", bash_out);
+}
+
+test "edit failure hints report closest match on not-found and line numbers on ambiguous match" {
+    var cwd = try CwdFixture.init();
+    defer cwd.deinit();
+    const arena = cwd.arena();
+    const io = std.testing.io;
+
+    try cwd.tmp.dir.writeFile(io, .{
+        .sub_path = "code.zig",
+        .data = "const a = 1;\nfn compute(x: u32) u32 {\n    return x + 1;\n}\nconst b = 1;\nconst c = 1;\nconst d = 1;\nconst e = 1;\nconst f = 1;\nconst g = 1;\n",
+    });
+
+    // Not found with matching first non-empty trimmed line -> closest match hint.
+    const nf = try dispatch(arena, "edit",
+        \\{"path":"code.zig","old_string":"  fn compute(x: u32) u32 {\n    return x + 99;\n}","new_string":"fn compute(x: u32) u32 {\n    return x + 2;\n}"}
+    );
+    try std.testing.expect(std.mem.startsWith(u8, nf, "error: old_string not found in code.zig (closest match at line 2: fn compute(x: u32) u32 {)"));
+
+    // Ambiguous match (>5 occurrences) -> total count + first 5 1-based line numbers.
+    const amb = try dispatch(arena, "edit",
+        \\{"path":"code.zig","old_string":"= 1;","new_string":"= 2;"}
+    );
+    try std.testing.expectEqualStrings(
+        "error: old_string occurs 7 times in code.zig; add context or set replace_all (lines 1, 5, 6, 7, 8)",
+        amb,
+    );
+}
+
+test "edit returns compact line range and 1-line-before/after numbered context capped to 240 bytes" {
+    var cwd = try CwdFixture.init();
+    defer cwd.deinit();
+    const arena = cwd.arena();
+    const io = std.testing.io;
+
+    try cwd.tmp.dir.writeFile(io, .{
+        .sub_path = "ctx.txt",
+        .data = "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+    });
+    const res = try dispatch(arena, "edit",
+        \\{"path":"ctx.txt","old_string":"beta\ngamma","new_string":"BETA\nGAMMA"}
+    );
+    try std.testing.expectEqualStrings(
+        "replaced 1 occurrence(s) in ctx.txt (lines 2-3)\n1: alpha\n2: BETA\n3: GAMMA\n4: delta",
+        res,
+    );
+
+    // Long edited line is clamped so context snippet stays <= 240 bytes.
+    const long_new = chat.repeat(300, "z");
+    try cwd.tmp.dir.writeFile(io, .{ .sub_path = "wide.txt", .data = "top\nmid\nbot\n" });
+    var args: std.json.ObjectMap = .empty;
+    try args.put(arena, "path", .{ .string = "wide.txt" });
+    try args.put(arena, "old_string", .{ .string = "mid" });
+    try args.put(arena, "new_string", .{ .string = long_new });
+    const wide_res = try toolEdit(io, arena, args, &.{}, null);
+    const header = "replaced 1 occurrence(s) in wide.txt (line 2)\n";
+    try std.testing.expect(std.mem.startsWith(u8, wide_res, header));
+    try std.testing.expect(wide_res.len - header.len <= max_edit_context_bytes);
 }
 
 test "multi_edit refuses a credentials file and an outside path, and writes nothing" {

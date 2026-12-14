@@ -341,6 +341,23 @@ pub fn toolResult(arena: std.mem.Allocator, output: []const u8) ![]const u8 {
     return truncationNote(arena, kept, max_tool_output, output.len);
 }
 
+/// Head+tail truncation for long subprocess output: keeps ~1/4 head and ~3/4
+/// tail separated by an omission marker, UTF-8 codepoint-safe on both cuts,
+/// with total length always <= `max_tool_output`.
+pub fn toolResultHeadTail(arena: std.mem.Allocator, output: []const u8) ![]const u8 {
+    if (output.len <= max_tool_output) return output;
+    const head = clamp(output, max_tool_output / 4);
+    const max_omitted = output.len - head.len;
+    const marker_room = std.fmt.count("\n... [{d} bytes omitted] ...\n", .{max_omitted});
+    const tail_budget = max_tool_output -| head.len -| marker_room;
+    var tail_start = output.len -| tail_budget;
+    while (tail_start < output.len and (output[tail_start] & 0xc0) == 0x80) tail_start += 1;
+    const omitted = tail_start -| head.len;
+    const fmt = "{s}\n... [{d} bytes omitted] ...\n{s}";
+    const args = .{ head, omitted, output[tail_start..] };
+    return std.mem.print(try arena.alloc(u8, std.fmt.count(fmt, args)), fmt, args);
+}
+
 /// The prefix the tool module's capture gives a result that is nothing but a
 /// status, one it writes when a child captured no output of its own. The
 /// status follows in the spelling its exit-status writer gives it, which is
@@ -2047,6 +2064,37 @@ test "a cut inside a character still names the cap it was cut at" {
     // byte and the `z` behind it is dropped with the rest.
     try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
     try std.testing.expect(std.mem.indexOfScalar(u8, cut, 'z') == null);
+}
+
+test "toolResultHeadTail preserves head and tail under max_tool_output with UTF-8 safety" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Short input passes through zero-copy.
+    const short = "hello world";
+    const same = try toolResultHeadTail(arena, short);
+    try std.testing.expectEqual(short.ptr, same.ptr);
+
+    // Long ASCII input keeps head, omission marker, and tail, total <= max_tool_output.
+    const head_tag = "HEAD_START:";
+    const tail_tag = ":TAIL_END";
+    var big = try arena.alloc(u8, max_tool_output + 10_000);
+    @memset(big, 'm');
+    @memcpy(big[0..head_tag.len], head_tag);
+    @memcpy(big[big.len - tail_tag.len ..], tail_tag);
+    const ht = try toolResultHeadTail(arena, big);
+    try std.testing.expect(ht.len <= max_tool_output);
+    try std.testing.expect(std.mem.startsWith(u8, ht, head_tag));
+    try std.testing.expect(std.mem.endsWith(u8, ht, tail_tag));
+    try std.testing.expect(std.mem.indexOf(u8, ht, "bytes omitted] ...") != null);
+
+    // Multi-byte UTF-8 straddling both head and tail cuts remains valid UTF-8.
+    const utf8_big = repeat((max_tool_output / 3) + 2000, "\u{20ac}");
+    const utf8_ht = try toolResultHeadTail(arena, utf8_big);
+    try std.testing.expect(utf8_ht.len <= max_tool_output);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(utf8_ht));
+    try std.testing.expect(std.mem.indexOf(u8, utf8_ht, "bytes omitted] ...") != null);
 }
 
 test "a result that failed is named whatever shape its failure took" {

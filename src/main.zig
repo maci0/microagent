@@ -419,8 +419,14 @@ const Options = struct {
     /// Omit the `"ttl"` field from `cache_control` after a 400.
     cache_ttl_omit: bool = false,
     /// Deterministic routing key for OpenAI prompt caching, derived from
-    /// model and system prompt.
+    /// model, system prompt, cwd, and disabled tools.
     prompt_cache_key: []const u8 = "",
+    /// Deterministic Wyhash salt of `(cwd, disabled_tools)` used to isolate
+    /// OpenAI prompt cache buckets across concurrent repos and toolsets.
+    cache_salt: u64 = 0,
+    /// Soft byte ceiling on the conversation before compaction elides old tool
+    /// results. Defaults to `conversation_mod.conversation_soft_limit`.
+    conversation_soft_limit: usize = conversation_mod.conversation_soft_limit,
     openai_cache_off: bool = false,
     openai_retention_off: bool = false,
     /// OpenRouter sticky provider routing preferences, shed on 400 if rejected.
@@ -809,6 +815,7 @@ fn runMain(init: std.process.Init) !u8 {
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
     opts.prompt_cache = loaded.prompt_cache;
+    if (loaded.conversation_soft_limit) |limit| opts.conversation_soft_limit = limit;
     opts.provider_order = loaded.provider_order;
     opts.provider_fallbacks = loaded.provider_fallbacks;
     opts.rate_limit_attempts = loaded.rate_limit_attempts;
@@ -870,9 +877,10 @@ fn runMain(init: std.process.Init) !u8 {
     // that invented path is what it then reasons about and runs commands
     // against.
     const cwd = try std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena);
+    opts.cache_salt = cacheSalt(cwd, opts.disabled_tools);
     const system_text = try systemText(arena, init.environ_map, cwd, loaded.system_prompt_extra, agents_block, skill_block, opts.disabled_tools, offersTools(opts));
     if (sendsOpenAiCache(opts))
-        opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, system_text);
+        opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, try std.fmt.allocPrint(arena, "{s}\x00{x:0>16}", .{ system_text, opts.cache_salt }));
     var input_reader: ?std.Io.File.Reader = null;
     const prefix = try bodyPrefix(arena, opts);
     const ep = try endpoint(io, arena, &opts);
@@ -3221,6 +3229,7 @@ const LoadedConfig = struct {
     headers: []const [2][]const u8,
     impersonate: config_mod.Impersonate,
     prompt_cache: ?config_mod.CacheTtl,
+    conversation_soft_limit: ?usize = null,
     provider_order: []const []const u8,
     provider_fallbacks: ?bool,
     rate_limit_attempts: u32,
@@ -3277,6 +3286,7 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .headers = parsed.headers,
         .impersonate = parsed.impersonate,
         .prompt_cache = parsed.prompt_cache,
+        .conversation_soft_limit = if (@hasField(config_mod.Config, "conversation_soft_limit")) parsed.conversation_soft_limit else null,
         .provider_order = parsed.provider_order,
         .provider_fallbacks = parsed.provider_fallbacks,
         .rate_limit_attempts = parsed.rate_limit_attempts,
@@ -4763,8 +4773,8 @@ fn run(
         if (turn + 1 == opts.max_turns)
             net.note(io, arena, "microagent: last turn (--max-turns {d})\n", .{opts.max_turns});
         if (opts.context_window == null) {
-            context.tools.compact(io, msgs, turn_arena, &compaction_floor, conversation_mod.conversation_soft_limit, conversation_mod.conversation_soft_limit / 4);
-            shrinkAfterCompaction(gpa, msgs, conversation_mod.conversation_soft_limit);
+            context.tools.compact(io, msgs, turn_arena, &compaction_floor, opts.conversation_soft_limit, opts.conversation_soft_limit / 2);
+            shrinkAfterCompaction(gpa, msgs, opts.conversation_soft_limit);
         }
         // `.wants_tools` keeps the loop going, and `.cut_off` is the budget
         // ending the run mid-turn, so neither is a finished run.
@@ -4969,6 +4979,7 @@ fn isEdit(call_name: []const u8, args: []const u8) bool {
 const Progress = struct {
     edited: bool = false,
     tested: bool = false,
+    last_failed_call_hash: u64 = 0,
 };
 
 /// How many turns in a row may carry the same tool call, asked again with the
@@ -5603,7 +5614,13 @@ fn writeBodyPrefixWithTtl(arena: std.mem.Allocator, w: *std.Io.Writer, opts: Opt
     // segment; the outer test already establishes the cache half, so the
     // retention half is the raw flags plus its own walk, once.
     if (sendsOpenAiCache(opts)) {
-        const key = if (opts.prompt_cache_key.len != 0) opts.prompt_cache_key else try derivePromptCacheKey(arena, opts.model, "");
+        const key = if (opts.prompt_cache_key.len != 0)
+            opts.prompt_cache_key
+        else if (opts.cache_salt != 0) blk: {
+            var salt_buf: [16]u8 = undefined;
+            const salt = std.fmt.bufPrint(&salt_buf, "{x:0>16}", .{opts.cache_salt}) catch unreachable;
+            break :blk try derivePromptCacheKey(arena, opts.model, salt);
+        } else try derivePromptCacheKey(arena, opts.model, "");
         try w.writeAll(",\"prompt_cache_key\":");
         try chat_mod.writeJsonString(w, key);
         if (opts.prompt_cache == .@"1h" and !opts.openai_retention_off and supports24hRetention(opts.model)) {
@@ -5738,6 +5755,16 @@ fn withMaxTokens(arena: std.mem.Allocator, prefix: []const u8, have: u32, want: 
     @memcpy(out[digits_at..][0..replacement.len], replacement);
     @memcpy(out[digits_at + replacement.len ..], prefix[digits_at + spelled.len ..]);
     return out;
+}
+
+fn cacheSalt(cwd: []const u8, disabled_tools: std.EnumSet(chat_mod.Tool)) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(cwd);
+    hasher.update("\x00");
+    const mask: u64 = disabled_tools.bits.mask;
+    hasher.update(std.mem.asBytes(&mask));
+    const h = hasher.final();
+    return if (h == 0) 1 else h;
 }
 
 fn derivePromptCacheKey(arena: std.mem.Allocator, model: []const u8, system_text: []const u8) ![]const u8 {
@@ -5908,6 +5935,7 @@ fn lastContentSpan(msgs: []const u8, min_start: usize) ?MsgSpan {
         const obj_head = msgs[obj_start .. i - key_prefix.len];
         if (std.mem.indexOf(u8, obj_head, "\"role\":\"user\"") == null and
             std.mem.indexOf(u8, obj_head, "\"role\":\"tool\"") == null) return null;
+        if (i + 1 >= end) return null;
         return .{ .start = i + 1, .end = end };
     }
     return null;
@@ -7395,6 +7423,7 @@ noinline fn runTurnTools(
                     &capped,
                     &capped_said,
                     &record_dropped_said,
+                    &progress.last_failed_call_hash,
                 );
                 i += batch;
                 continue;
@@ -7506,7 +7535,9 @@ noinline fn runTurnTools(
             break :blk answer;
         };
         const kept = chat_mod.clamp(output, chat_mod.max_tool_output);
-        const suffix = if (kept.len == output.len) "" else try chat_mod.truncationNote(arena, "", chat_mod.max_tool_output, output.len);
+        const trunc = if (kept.len == output.len) "" else try chat_mod.truncationNote(arena, "", chat_mod.max_tool_output, output.len);
+        const nudge = failureNudge(&progress.last_failed_call_hash, call, output);
+        const suffix = if (nudge.len == 0) trunc else if (trunc.len == 0) nudge else try std.mem.concat(arena, u8, &.{ trunc, nudge });
         const fits = carryToolResult(kept.len + suffix.len, &carried, &capped);
         if (capped and !capped_said) {
             capped_said = true;
@@ -7514,6 +7545,28 @@ noinline fn runTurnTools(
         }
         try tools.append(gpa, msgs, call.id, if (fits) kept else turn_output_capped_marker, if (fits) suffix else "");
     }
+}
+
+const repeated_failure_nudge = "\n[note: identical call failed on the previous turn; inspect the file or try a different approach]";
+
+fn hashToolCall(name: []const u8, args: []const u8) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    hasher.update(name);
+    hasher.update("\x00");
+    hasher.update(args);
+    const h = hasher.final();
+    return if (h == 0) 1 else h;
+}
+
+fn failureNudge(last_failed_hash: *u64, call: chat_mod.ToolCall, output: []const u8) []const u8 {
+    if (chat_mod.resultFailed(output)) {
+        const h = hashToolCall(call.name, call.args.items);
+        const repeated = last_failed_hash.* != 0 and last_failed_hash.* == h;
+        last_failed_hash.* = h;
+        return if (repeated) repeated_failure_nudge else "";
+    }
+    last_failed_hash.* = 0;
+    return "";
 }
 
 fn isParallelReadOnly(name: []const u8, edit: bool) bool {
@@ -7566,6 +7619,7 @@ noinline fn runParallelReadOnlyBatch(
     capped: *bool,
     capped_said: *bool,
     record_dropped_said: *bool,
+    last_failed_call_hash: *u64,
 ) !void {
     @branchHint(.cold);
     for (batch) |call| {
@@ -7644,7 +7698,9 @@ noinline fn runParallelReadOnlyBatch(
         if (acp_sink) |sink| sink.emitTool(call.id, call.name, call.args.items, if (outcome == .failed) .failed else .completed, slot.answer);
 
         const kept = chat_mod.clamp(slot.answer, chat_mod.max_tool_output);
-        const suffix = if (kept.len == slot.answer.len) "" else try chat_mod.truncationNote(arena, "", chat_mod.max_tool_output, slot.answer.len);
+        const trunc = if (kept.len == slot.answer.len) "" else try chat_mod.truncationNote(arena, "", chat_mod.max_tool_output, slot.answer.len);
+        const nudge = failureNudge(last_failed_call_hash, call, slot.answer);
+        const suffix = if (nudge.len == 0) trunc else if (trunc.len == 0) nudge else try std.mem.concat(arena, u8, &.{ trunc, nudge });
         const fits = carryToolResult(kept.len + suffix.len, carried, capped);
         if (capped.* and !capped_said.*) {
             capped_said.* = true;
@@ -14767,6 +14823,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     opts.deny_commands = loaded.deny_commands;
     opts.impersonate = loaded.impersonate;
     opts.prompt_cache = loaded.prompt_cache;
+    if (loaded.conversation_soft_limit) |limit| opts.conversation_soft_limit = limit;
     opts.provider_order = loaded.provider_order;
     opts.provider_fallbacks = loaded.provider_fallbacks;
     opts.rate_limit_attempts = loaded.rate_limit_attempts;
@@ -15700,7 +15757,8 @@ fn acpStartSession(
     // After the servers connect: their tools decide whether the run offers any.
     const system_text = try systemText(arena, environ, cwd, system_extra, agents_block, skill_block, base_opts.disabled_tools, offersTools(opts));
 
-    opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, system_text);
+    opts.cache_salt = cacheSalt(cwd, base_opts.disabled_tools);
+    opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, try std.fmt.allocPrint(arena, "{s}\x00{x:0>16}", .{ system_text, opts.cache_salt }));
     session.id = id;
     session.cwd = cwd;
     session.roots = roots;
@@ -16098,4 +16156,65 @@ test "runTurnTools pre_tool hook blocks tool execution and records failure" {
     try std.testing.expectEqualStrings("read", result.tool_records.items[0].name);
     try std.testing.expectEqual(ToolOutcome.failed, result.tool_records.items[0].outcome);
     try std.testing.expect(std.mem.indexOf(u8, msgs.items, "error: blocked by pre_tool hook: denied") != null);
+}
+
+test "sliding WireMessages adds cache_control on trailing tool/user message without mutating msgs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const tool_msgs = "[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"result\"}";
+    const body = try buildBody(arena, .{ .model = "claude-haiku-5-5", .cache_markers = .sliding }, tool_msgs);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const messages = parsed.object.get("messages").?.array.items;
+    const part = messages[1].object.get("content").?.array.items[0].object;
+    try std.testing.expectEqualStrings("result", part.get("text").?.string);
+    try std.testing.expectEqualStrings("ephemeral", part.get("cache_control").?.object.get("type").?.string);
+
+    // Empty content is skipped so providers never receive an empty text block with cache_control.
+    const empty_msgs = "[{\"role\":\"system\",\"content\":\"sys\"},{\"role\":\"tool\",\"tool_call_id\":\"c1\",\"content\":\"\"}";
+    const empty_body = try buildBody(arena, .{ .model = "claude-haiku-5-5", .cache_markers = .sliding }, empty_msgs);
+    try std.testing.expect(std.mem.endsWith(u8, empty_body, "\"content\":\"\"}]}"));
+}
+
+test "cacheSalt isolates OpenAI prompt_cache_key across cwd and disabled_tools" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const msgs = "[{\"role\":\"user\",\"content\":\"hi\"}";
+
+    var no_bash: std.EnumSet(chat_mod.Tool) = .empty;
+    no_bash.insert(.bash);
+    const salt_a = cacheSalt("/repo/a", .empty);
+    const salt_b = cacheSalt("/repo/b", .empty);
+    const salt_a_no_bash = cacheSalt("/repo/a", no_bash);
+    try std.testing.expect(salt_a != salt_b);
+    try std.testing.expect(salt_a != salt_a_no_bash);
+    try std.testing.expectEqual(salt_a, cacheSalt("/repo/a", .empty));
+
+    const body_a = try buildBody(arena, .{ .model = "gpt-5", .cache_salt = salt_a }, msgs);
+    const body_b = try buildBody(arena, .{ .model = "gpt-5", .cache_salt = salt_b }, msgs);
+    const parsed_a = try std.json.parseFromSliceLeaky(std.json.Value, arena, body_a, .{});
+    const parsed_b = try std.json.parseFromSliceLeaky(std.json.Value, arena, body_b, .{});
+    try std.testing.expect(!std.mem.eql(u8, parsed_a.object.get("prompt_cache_key").?.string, parsed_b.object.get("prompt_cache_key").?.string));
+}
+
+test "identical consecutive tool failure appends doom-loop nudge and resets on success" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var args: std.ArrayList(u8) = .empty;
+    try args.appendSlice(arena, "{\"path\":\"/missing\"}");
+    const call: chat_mod.ToolCall = .{ .id = try arena.dupe(u8, "c1"), .name = try arena.dupe(u8, "read"), .args = args };
+
+    var last_hash: u64 = 0;
+    try std.testing.expectEqualStrings("", failureNudge(&last_hash, call, "error: file not found"));
+    try std.testing.expect(last_hash != 0);
+    try std.testing.expectEqualStrings(repeated_failure_nudge, failureNudge(&last_hash, call, "error: file not found"));
+    // A successful call resets the hash so a later failure does not immediately nudge.
+    try std.testing.expectEqualStrings("", failureNudge(&last_hash, call, "ok"));
+    try std.testing.expectEqual(@as(u64, 0), last_hash);
+    try std.testing.expectEqualStrings("", failureNudge(&last_hash, call, "error: file not found"));
 }
