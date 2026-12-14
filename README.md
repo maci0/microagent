@@ -59,6 +59,18 @@ a container that has nothing installed. microagent is the other shape:
 
 ## Benchmarks
 
+![FrontierHarness Eval v1.1.0 10-harness comparison on Muse](docs/charts/frontier-harness-muse.svg)
+
+On [FrontierHarness Eval v1.1.0](docs/benchmarks/frontier-harness-muse.md) (`meta/muse-ember-1.1:free`,
+isolated Docker containers, default configs & tools across 10 harnesses), `microagent` ranked
+**#1 in input tokens** (**491,288** across the 3-task core subset vs `codex` **496,317** and
+`claude-code` **558,749**, **84.8%** prompt-cache hit, **3/3** pass, **0** timeouts) and beat
+`claude-code` and `codex` by **>400 s** in end-to-end wall time (**608.8 s** vs **1,023.5 s** /
+**1,061.1 s**). Across the 5-task top-3 head-to-head, `microagent` scored **5/5 (100%)** vs
+`claude-code` **5/5** and `codex` **4/5**, and across an expanded **18-task sweep** achieved
+**14/15 (93.3%)** pass rate on tasks completing within the 10-minute runner cap (regenerable via
+`python3 bench/gen_frontier_chart.py`).
+
 ![Peak resident memory vs other coding agents and across microagent releases](docs/charts/memory-footprint.svg)
 
 ![Hot-path CPU speedups from v0.42.0 to v0.54.0](docs/charts/optimization-speedups.svg)
