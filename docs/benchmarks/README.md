@@ -61,6 +61,10 @@ Measured via `make memory` and `bench/memory_all_features.py` (`x86_64` Linux, `
 | All features enabled (1 frame) | 1,856 kB (1.81 MB) | **1,652 kB** (1.61 MB) | -11.0% |
 | All features enabled (5,000 frames) | 1,948 kB (1.90 MB) | **1,672 kB** (1.63 MB) | -14.2% |
 
+## End-to-End Agent Eval (FrontierHarness v1.1.0 on Muse)
+
+See [FrontierHarness Eval (v1.1.0) — 10-Harness Evaluation on Muse](frontier-harness-muse.md) for the full 10-harness isolated Docker comparison (`microagent v0.66.0` vs `codex`, `claude-code`, `kimi-code`, `pi`, `grok-build`, `opencode`, `dsh-standard`, `oh-my-pi`, and `mini-swe-agent`) on `meta/muse-ember-1.1:free`.
+
 ## Reproduce
 
 ```sh

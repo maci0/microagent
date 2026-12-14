@@ -6049,7 +6049,44 @@ fn toolSearch(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, ceilin
         argv.appendAssumeCapacity(g);
     }
     try argv.appendSlice(arena, &.{ "--", pattern, path });
-    return runSearchTool(io, arena, argv.items, "ripgrep", ripgrep_install, ceiling_ms, environ_map);
+    const rg_out = try runSearchTool(io, arena, argv.items, "ripgrep", ripgrep_install, ceiling_ms, environ_map);
+    if (std.mem.startsWith(u8, rg_out, "error: ripgrep is not on PATH")) {
+        return toolSearchGrepFallback(io, arena, pattern, path, glob, rg_out, ceiling_ms, environ_map);
+    }
+    return rg_out;
+}
+
+/// Cold fallback when `rg` is absent (common in slim Docker images): runs
+/// `grep -rnE` with binary/VCS/credential exclusions and returns the original
+/// ripgrep-missing message if `grep` is also absent.
+noinline fn toolSearchGrepFallback(
+    io: Io,
+    arena: std.mem.Allocator,
+    pattern: []const u8,
+    path: []const u8,
+    glob: ?[]const u8,
+    rg_missing_msg: []const u8,
+    ceiling_ms: ?u64,
+    environ_map: ?*const std.process.Environ.Map,
+) ![]const u8 {
+    @branchHint(.cold);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{
+        "grep",                         "-rnE",
+        "--binary-files=without-match", "--exclude-dir=.git",
+        "--exclude-dir=node_modules",   "--exclude-dir=.zig-cache",
+        "--exclude=.env",               "--exclude=.env.*",
+        "--exclude=*.pem",              "--exclude=*.key",
+        "--exclude=id_rsa*",            "--exclude=id_ed25519*",
+    });
+    if (glob) |g| {
+        const inc = try arena.print("--include={s}", .{g});
+        try argv.append(arena, inc);
+    }
+    try argv.appendSlice(arena, &.{ "--", pattern, path });
+    const out = try runSearchTool(io, arena, argv.items, "grep", "", ceiling_ms, environ_map);
+    if (std.mem.startsWith(u8, out, "error: grep is not on PATH")) return rg_missing_msg;
+    return out;
 }
 
 /// Structural search/rewrite through ast-grep. `rewrite` set means the change

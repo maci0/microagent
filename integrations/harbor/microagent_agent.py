@@ -953,6 +953,7 @@ class Microagent(BaseAgent):
             partial = getattr(error, "stdout", None) or ""
             usage = last_usage(partial)
             context.n_input_tokens = usage.get("prompt_tokens")
+            context.n_cache_tokens = usage.get("cached_tokens")
             context.n_output_tokens = usage.get("completion_tokens")
             context.metadata = {"agent": "microagent", "model": model, "return_code": "timeout"}
             await self.write_log(self.logs_dir / "microagent-timeout.txt", str(error))
@@ -964,6 +965,7 @@ class Microagent(BaseAgent):
         # loses the log, never the accounting.
         usage = last_usage(result.stdout or "")
         context.n_input_tokens = usage.get("prompt_tokens")
+        context.n_cache_tokens = usage.get("cached_tokens")
         context.n_output_tokens = usage.get("completion_tokens")
         context.metadata = {"agent": "microagent", "model": model, "return_code": result.return_code}
         # UTF-8 named rather than left to the locale: a host running under

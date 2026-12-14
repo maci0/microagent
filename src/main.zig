@@ -4936,6 +4936,26 @@ fn isTestRun(call_name: []const u8, args: []const u8) bool {
     return false;
 }
 
+/// Recognizes post-edit execution/verification commands (compilers, interpreters,
+/// or local test binaries) so tasks without a standard test runner (e.g. standalone
+/// regexes, scripts, or C/Python polyglots) do not trigger a redundant verification turn.
+fn isPostEditRun(call_name: []const u8, args: []const u8) bool {
+    if (!std.mem.eql(u8, call_name, "bash")) return false;
+    const runners = [_][]const u8{
+        "python3", "python", "perl", "node",  "ruby",
+        "gcc",     "g++",    "cc",   "clang", "rustc",
+        "javac",   "java",   "bash", "sh",
+    };
+    var words = std.mem.tokenizeAny(u8, args, tool_word_separators);
+    while (words.next()) |word| {
+        if (std.mem.startsWith(u8, word, "./")) return true;
+        for (runners) |r| {
+            if (std.mem.eql(u8, word, r)) return true;
+        }
+    }
+    return false;
+}
+
 /// Whether this call could have changed the tree, which is what the loop asks
 /// about when the model stops: an edit nobody tested is the failure mode one
 /// more turn is asked to catch, and a run that changed nothing has no edit to
@@ -6962,6 +6982,9 @@ fn streamChatOnce(
             reader.toss(take);
             break :blk take;
         } else withStallTimeout(io, opts.stall_timeout_s, Io.Reader.readSliceShort, .{ reader, dest }) catch |err| {
+            if ((err == error.ReadFailed or err == error.Timeout) and result.content.items.len == 0 and calls.items.len == 0) {
+                return error.StreamRetryable;
+            }
             noteStreamReadFailed(io, arena, shown_url, result.content.items.len, calls.items.len, @errorName(err));
             return err;
         };
@@ -7489,7 +7512,7 @@ noinline fn runTurnTools(
             // turn can change it, and the check that would record it is skipped
             // rather than repeated over the remaining calls' arguments.
             if (!progress.edited and edit) progress.edited = true;
-            if (!progress.tested and isTestRun(call.name, call.args.items)) progress.tested = true;
+            if (!progress.tested and (isTestRun(call.name, call.args.items) or (progress.edited and isPostEditRun(call.name, call.args.items)))) progress.tested = true;
             // The ceiling is read here rather than once for the turn, because a
             // turn's calls run in sequence: a reading taken before the first of
             // them is already stale by the time the second starts, and the

@@ -14,6 +14,36 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.66.0] - 2026-12-14
+
+### Changed
+
+- **FrontierHarness Eval v1.1.0 turn-efficiency, slim-container, and reliability upgrades**
+  (`src/main.zig`, `src/tool.zig`, `src/conversation.zig`, `integrations/harbor/microagent_agent.py`,
+  `docs/benchmarks/frontier-harness-muse.md`, `src/linux-x86_64.ld`):
+  - **Post-edit verification recognition** (`isPostEditRun` in `src/main.zig`): recognizes
+    post-edit `python3`/`python`/`perl`/`node`/`ruby`/`gcc`/`g++`/`cc`/`clang`/`rustc`/
+    `javac`/`java`/`bash`/`sh`/`./` runs so tasks verified without a formal test runner do
+    not trigger `verify_push` false-positive verification loops.
+  - **Cold `grep -rnE` fallback in `search`** (`toolSearchGrepFallback` in `src/tool.zig`):
+    when `rg` is absent on `PATH` (such as slim Docker images), falls back to
+    `grep -rnE --binary-files=without-match` with VCS and credential exclusions while
+    preserving the missing-ripgrep error when neither tool is available.
+  - **Turn-efficiency & parallel-batch prompt steering** (`src/conversation.zig`): removes
+    the `todo`-tracking nudge that caused standalone `todo`-only turns and instructs the
+    model to batch independent read-only calls in parallel and stop once verified.
+  - **Empty-stream `ReadFailed` and `Timeout` retry** (`src/main.zig`): returns
+    `error.StreamRetryable` when a provider closes or times out an SSE stream before emitting
+    any content or tool calls (`content == 0 && calls == 0`), avoiding fatal aborts on
+    transient provider drops.
+  - **Harbor cache-token telemetry** (`integrations/harbor/microagent_agent.py`): publishes
+    `cached_tokens` to Harbor's `context.n_cache_tokens`.
+  - **Benchmark report** (`docs/benchmarks/frontier-harness-muse.md`): documents the
+    10-harness isolated Docker evaluation on FrontierHarness Eval v1.1.0 (`meta/muse-ember-1.1:free`),
+    where `v0.66.0` passed `3/3` with `0` timeouts, `491,288` total input tokens (#1 of all
+    reporting harnesses, -49.4% on `regex-log` and -50.2% on `fix-code-vulnerability` vs
+    `v0.64.0`), `84.8%` cache hit, and `608.8 s` total wall time.
+
 ## [0.65.0] - 2026-12-14
 
 ### Changed
@@ -4984,7 +5014,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.65.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.66.0...HEAD
+[0.66.0]: https://github.com/maci0/microagent/compare/v0.65.0...v0.66.0
 [0.65.0]: https://github.com/maci0/microagent/compare/v0.64.1...v0.65.0
 [0.64.1]: https://github.com/maci0/microagent/compare/v0.64.0...v0.64.1
 [0.64.0]: https://github.com/maci0/microagent/compare/v0.63.1...v0.64.0
