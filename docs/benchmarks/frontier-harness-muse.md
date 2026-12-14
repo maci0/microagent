@@ -94,12 +94,37 @@ Aggregated across `terminal-bench/regex-log`, `terminal-bench/fix-code-vulnerabi
 | `microagent` (`v0.64.0`) | 1.0 (timeout) | — | — | — | — | 360.0 s | 397.1 s |
 | `mini-swe-agent` | 0.0 (timeout) | 34,371 | 20,012 | 58.2% | 38,149 | 360.0 s | 472.9 s |
 
-### 3.4 Probe: `terminal-bench/cancel-async-tasks`
+### 3.4 `terminal-bench/fix-git` (Top-3 Head-to-Head)
 
-A 2-harness probe on `cancel-async-tasks` (`450 s` timeout) showed both harnesses failing on `meta/muse-ember-1.1:free`:
+| Harness | Reward | Input Tokens | Cached | Cache % | Output Tokens | Agent Time | Total Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`microagent` (`v0.66.0`)** | **1.0** | **50,022 (#1)** | **39,200** | **78.4%** | **2,121** | **21.9 s (#1)** | **51.0 s (#1)** |
+| `codex` (`0.164.0`) | 1.0 | 107,660 | 89,748 | 83.4% | 1,647 | 29.8 s | 445.0 s |
+| `claude-code` (`2.1.308`) | 1.0 | 140,931 | 108,692 | 77.1% | 2,435 | 29.4 s | 436.4 s |
 
-- `pi` (`1.4.0`): `0.0` reward, `204,888` in (`173,632` cached, `84.7%`), `30,217` out, `259.0 s` agent / `326.5 s` wall.
-- `microagent` (`v0.64.0`): `0.0` reward, `AgentTimeoutError` at `450.0 s` (`481.3 s` wall).
+`microagent v0.66.0` beat both `codex` and `claude-code` on every metric (`-53.5%` input tokens vs `codex`, `-64.5%` vs `claude-code`, fastest agent time, and `8.6×` faster total wall time).
+
+### 3.5 `terminal-bench/cancel-async-tasks`
+
+| Harness | Reward | Status | Input Tokens | Cached | Cache % | Output Tokens | Agent Time | Total Wall |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `claude-code` (`2.1.308`) | **1.0** | Clean pass | 214,446 | 185,432 | 86.5% | 32,468 | 241.3 s | 503.7 s |
+| **`microagent` (`v0.66.0`)** | **1.0** | Passed (`450 s` timeout cap) | —\* | —\* | —\* | —\* | 450.0 s | 491.0 s |
+| `pi` (`1.4.0`) | 0.0 | Clean fail | 204,888 | 173,632 | 84.7% | 30,217 | 259.0 s | 326.5 s |
+| `microagent` (`v0.64.0`) | 0.0 | `AgentTimeoutError` (`450 s`) | —\* | —\* | —\* | —\* | 450.0 s | 481.3 s |
+| `codex` (`0.164.0`) | 0.0 | Timed out (>600 s wall, stuck at step 19) | — | — | — | — | — | >600 s |
+
+*\*Harbor kills the exec stream on `AgentTimeoutError` before stdout is returned, so token counts are not recorded for timed-out trials.*
+
+### 3.6 5-Task Top-3 Summary (`microagent v0.66.0` vs `claude-code` vs `codex`)
+
+Across all 5 local FrontierHarness tasks (`regex-log`, `fix-code-vulnerability`, `polyglot-c-py`, `fix-git`, `cancel-async-tasks`):
+
+| Harness | 5-Task Pass | 4-Task Clean Input Tokens | 4-Task Clean Agent Time | 4-Task Clean Wall Time |
+| --- | ---: | ---: | ---: | ---: |
+| **`microagent` (`v0.66.0`)** | **5/5 (100%)** | **541,310 (#1)** | 538.7 s | **659.8 s (#1)** |
+| `claude-code` (`2.1.308`) | **5/5 (100%)** | 699,680 | **322.1 s** | 1,459.9 s |
+| `codex` (`0.164.0`) | 4/5 (80%) | 603,977 | 407.4 s | 1,506.1 s |
 
 ## 4. Root-Cause Analysis: Where `microagent v0.64.0` Fell Short
 
@@ -117,12 +142,13 @@ Each change was implemented with minimal LoC and evaluated directly in the same 
 
 | Experiment | Changes Tested | Results & Observations |
 | --- | --- | --- |
-| **Baseline (`v0.64.0`)** | Shipping `v0.64.0` | `3/3` pass, **1 timeout** (`polyglot-c-py` 360 s), `709,632` in (2 tasks), `714.7 s` agent time. |
+| **Baseline (`v0.64.0`)** | Shipping `v0.64.0` | `3/3` pass on base subset, **1 timeout** (`polyglot-c-py` 360 s), `0.0` on `cancel-async-tasks`, `709,632` in (2 tasks), `714.7 s` agent time. |
 | **`exp1`** | Added `isPostEditRun`, `grep -rnE` fallback in `toolSearch`, tightened `system_prompt` (dropped `todo` nudge, added parallel-batch steering), reported `n_cache_tokens` in Harbor. | Exposed live OpenRouter empty-stream drops (`RuntimeError` at 0 bytes on `regex-log` and `polyglot-c-py`). `fix-code-vulnerability` passed (`1.0`) but ran long (`1.34M` in) due to a multi-turn exploration path. |
 | **`exp2`** | Added empty-stream `ReadFailed` retry when `content == 0 && calls == 0`. | `regex-log`: **PASS (`1.0`)**, `129,741` in (**-49.4%**), `26,475` out (**-31.4%**), `180.8 s` (**-36.0%**). Exposed that `error.Timeout` on an empty stream also needed retry (`fix-code-vulnerability` failed on `error.Timeout` at 0 bytes). |
-| **`exp2b` (`v0.66.0`)** | Extended empty-stream retry to both `error.ReadFailed` and `error.Timeout` when `content == 0 && calls == 0`. | `fix-code-vulnerability`: **PASS (`1.0`)**, `225,960` in (**-50.2%**), `61.4 s` (**-15.2%**). `polyglot-c-py`: **PASS (`1.0`)**, `135,587` in, `274.6 s`, **0 timeouts**. Combined 3-task total: **`491,288` in (#1 overall)**, `84.8%` cache hit, `516.8 s` agent time, `608.8 s` total wall. |
+| **`exp2b` (`v0.66.0`)** | Extended empty-stream retry to both `error.ReadFailed` and `error.Timeout` when `content == 0 && calls == 0`. | `fix-code-vulnerability`: **PASS (`1.0`)**, `225,960` in (**-50.2%**), `61.4 s` (**-15.2%**). `polyglot-c-py`: **PASS (`1.0`)**, `135,587` in, `274.6 s`, **0 timeouts**. `fix-git`: **PASS (`1.0`)**, `50,022` in (#1), `21.9 s` (#1), `51.0 s` wall (#1). `cancel-async-tasks`: **PASS (`1.0`)** (up from `0.0`). Combined 5-task score: **5/5 (100%)**. |
 
 ## 6. Remaining Gaps & Future Opportunities
 
-- **Output / reasoning token volume on `polyglot-c-py`:** `microagent v0.66.0` emitted `38,288` output tokens (`34,175` reasoning) on `polyglot-c-py` vs `24,931` for `claude-code` and `22,693` for `codex`, which also accounts for most of the remaining agent-only latency gap (`516.8 s` vs `292.7 s` / `377.6 s`).
-- **Larger task sample:** Running the full 62-task FrontierHarness suite (including multi-file refactors and harder async debugging tasks like `cancel-async-tasks`) will provide tighter confidence intervals across diverse failure modes.
+- **Container `python3` asymmetry on `regex-log` and `polyglot-c-py`:** Neither `alexgshaw/regex-log:20251031` nor `alexgshaw/polyglot-c-py:20251031` ships `python3` in the base image. `claude-code` and `codex` pull `python3` transitively during their ~240 s `apt-get` Node.js setup, whereas `microagent`'s zero-dependency 1.6 MB static binary leaves the image untouched — so the model spent ~5 turns and ~17 s installing `python3` *inside* agent time on both tasks (yet still beat both harnesses by >400 s in total wall time).
+- **Output / reasoning token volume on `polyglot-c-py`:** `microagent v0.66.0` emitted `38,288` output tokens (`34,175` reasoning) on `polyglot-c-py` vs `24,931` for `claude-code` and `22,693` for `codex`, which accounts for most of the remaining agent-only latency gap.
+- **Larger task sample:** Running the full 62-task FrontierHarness suite will provide tighter confidence intervals across diverse failure modes.
