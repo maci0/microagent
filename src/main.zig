@@ -6799,6 +6799,9 @@ noinline fn handleStreamEndCold(
     // would otherwise be appended as a complete answer: a turn that lost its
     // tail, tool calls and all, reads as one the model finished on purpose.
     if (stream_mod.truncatedNotice(arena, shown_url, done, result.content.items.len, calls_len)) |notice| {
+        if (result.streamed == 0 and calls_len == 0 and result.total_tokens == 0 and result.reasoning_tokens == 0 and unparsable == 0) {
+            return error.StreamRetryable;
+        }
         net.note(io, arena, "{s}\n", .{notice});
         return error.StreamTruncated;
     }

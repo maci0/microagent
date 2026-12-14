@@ -153,9 +153,9 @@ Each change was implemented with minimal LoC and evaluated directly in the same 
 - **Output / reasoning token volume on `polyglot-c-py`:** `microagent v0.66.0` emitted `38,288` output tokens (`34,175` reasoning) on `polyglot-c-py` vs `24,931` for `claude-code` and `22,693` for `codex`, which accounts for most of the remaining agent-only latency gap.
 - **Long-horizon tasks (>10 min):** Tasks with 1,200–1,800 s official timeouts (`large-scale-text-editing`, `filter-js-from-html`, `schemelike-metacircular-eval`) require full 20–30 minute runner windows beyond the 10-minute command cap used on this VM.
 
-## 7. Expanded 15-Task FrontierHarness Sweep & Targeted Fix Verification
+## 7. Expanded 18-Task FrontierHarness Sweep & Targeted Fix Verification
 
-Expanded isolated Docker evaluation of `microagent` on `meta/muse-ember-1.1:free` across **15 FrontierHarness Eval v1.1.0 tasks** (all **M**):
+Expanded isolated Docker evaluation of `microagent` on `meta/muse-ember-1.1:free` across **18 FrontierHarness Eval v1.1.0 tasks** (all **M**):
 
 | Task | Result | Input Tokens | Cached | Cache % | Output Tokens | Agent Time | Total Wall |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -170,12 +170,16 @@ Expanded isolated Docker evaluation of `microagent` on `meta/muse-ember-1.1:free
 | `nginx-request-logging` | **PASS (1.0)** | 39,196 | 26,424 | 67.4% | 6,754 | 49.4 s | 82.2 s |
 | `pypi-server` | **PASS (1.0)** | 334,114 | 302,720 | 90.6% | 10,316 | 125.1 s | 159.0 s |
 | `sqlite-with-gcov` | **PASS (1.0)** | 796,157 | 723,756 | 90.9% | 18,644 | 277.3 s | 321.0 s |
+| `constraints-scheduling` | **PASS (1.0)** | 44,672 | 30,764 | 68.9% | 6,240 | 22.7 s | 68.5 s |
+| `kv-store-grpc` | **PASS (1.0)** | 171,284 | 152,928 | 89.3% | 10,385 | 87.8 s | 118.9 s |
+| `polyglot-rust-c` | **PASS (1.0)** | 165,493 | 148,984 | 90.0% | 40,272 | 256.0 s | 296.2 s |
 | `vulnerable-secret` | FAIL (0.0) | 5,653 | 5,480 | 96.9% | 160 | 8.1 s | 46.3 s |
 | `schemelike-metacircular-eval` | Timeout (>10 m) | 561,583 | 501,996 | 89.4% | 23,748 | 293.1 s | 337.4 s |
 | `large-scale-text-editing` | Timeout (`420 s` cap) | — | — | — | — | 420.0 s | 459.5 s |
 | `filter-js-from-html` | Timeout (>10 m) | — | — | — | — | — | >600 s |
 
-- **11 / 12 (91.7%)** pass rate across all tasks completing within the 10-minute VM runner cap (**11 / 15 = 73.3%** including long-horizon 1,200–1,800 s tasks cut off at the 10-minute runner limit).
+- **14 / 15 (93.3%)** pass rate across all tasks completing within the 10-minute VM runner cap (**14 / 18 = 77.8%** including long-horizon 1,200–1,800 s tasks cut off at the 10-minute runner limit).
 - **Before vs After Fix Verification (`src/main.zig`, `src/conversation.zig`, `src/tool.zig`):**
   - **Heredoc / glob refusal hint (`90dff40`):** Re-running Wave 0 (`regex-log`, `fix-code-vulnerability`, `polyglot-c-py`) passed **3/3 (`1.000`, `0` exceptions)** and cut `FAILED bash in 0ms` heredoc/glob rejections from `2 → 1` on both `regex-log` and `polyglot-c-py`.
-  - **Unbilled 0-token empty-stream retry (`src/main.zig`):** Before the fix, `vulnerable-secret` aborted on Turn 1 in `1.07 s` with `0/0` tokens (`exit 3`) when OpenRouter returned an unbilled empty SSE stream. After adding `error.StreamRetryable` for unbilled 0-token empty streams (`prompt_tokens == 0 && completion_tokens == 0`, preserving the billed `exit 3` contract in `bench/test_cli.py`), re-running `vulnerable-secret` caught and retried the empty drop (`retrying in 1045ms (attempt 2/16)`), executed Turn 1 (`tree: /app`), and only stopped when Muse itself returned a billed empty refusal (`finish_reason: stop`) on Turn 2.
+  - **Unbilled 0-token empty-stream retry (`a46bf33`):** Before the fix, `vulnerable-secret` aborted on Turn 1 in `1.07 s` with `0/0` tokens (`exit 3`) when OpenRouter returned an unbilled empty SSE stream. After adding `error.StreamRetryable` for unbilled 0-token empty streams (`prompt_tokens == 0 && completion_tokens == 0`, preserving the billed `exit 3` contract in `bench/test_cli.py`), re-running `vulnerable-secret` caught and retried the empty drop (`retrying in 1045ms (attempt 2/16)`), executed Turn 1 (`tree: /app`), and only stopped when Muse itself returned a billed empty refusal (`finish_reason: stop`) on Turn 2.
+  - **Empty `[DONE]`-less truncated-stream retry (`src/main.zig`):** Before the fix, `polyglot-rust-c` failed with `0.0` (`RuntimeError: StreamTruncated` at `103.0 s`) when OpenRouter closed the SSE stream without `[DONE]` after `0` content bytes, `0` tool calls, and `0` billed/reasoning tokens. Adding the symmetric retry check in `handleStreamEndCold` turned `polyglot-rust-c` into a **`1.0` clean PASS** (`165,493` in, `90.0%` cache hit, `256.0 s` agent / `296.2 s` wall, `0` exceptions).
