@@ -14,6 +14,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.65.0] - 2026-12-14
+
+### Changed
+
+- Repository housekeeping release: no source or behavior change since `0.64.1`.
+
 ## [0.64.1] - 2026-12-14
 
 ### Fixed
@@ -4978,7 +4984,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.64.1...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.65.0...HEAD
+[0.65.0]: https://github.com/maci0/microagent/compare/v0.64.1...v0.65.0
 [0.64.1]: https://github.com/maci0/microagent/compare/v0.64.0...v0.64.1
 [0.64.0]: https://github.com/maci0/microagent/compare/v0.63.1...v0.64.0
 [0.63.1]: https://github.com/maci0/microagent/compare/v0.63.0...v0.63.1
