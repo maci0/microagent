@@ -12,7 +12,7 @@ line-length = 120
 # This is the pin ruff itself reads, so it holds for the direct invocation too.
 # `make lint-versions` checks it against the other two, so the three cannot
 # drift apart with the file the gate reads the one that moved.
-required-version = "0.16.4"
+required-version = "0.17.7"
 
 # The Python the adapter runs on, not the one ruff assumes. Left unset, ruff
 # falls back to py39 and every UP rule that only fires from 3.10 on is never

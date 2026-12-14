@@ -14,6 +14,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Changed
+
+- The lint gate runs ruff 0.17.7 and CI installs uv 0.13.15.
+
 ## [0.66.0] - 2026-12-14
 
 ### Changed

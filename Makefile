@@ -126,10 +126,10 @@ REPRO_GLOBAL ?= $(CURDIR)/.scratch/repro-global
 # reviewed decides which uv reads them. `lint-versions` checks that the action
 # still asks this file for the version, so a bump is a line here rather than a
 # release the runner picked.
-RUFF_VERSION := 0.16.4
+RUFF_VERSION := 0.17.7
 YAMLLINT_VERSION := 1.38.0
 SHELLCHECK_VERSION := 0.12.0
-UV_VERSION := 0.13.12
+UV_VERSION := 0.13.15
 
 # The default target is the build, so a bare `make` in a fresh clone is the
 # first thing in the README and it has to do what the README says.
