@@ -368,9 +368,9 @@ pub const Config = struct {
     /// upstream KV-cache routing across turns.
     provider_order: []const []const u8 = &.{},
     provider_fallbacks: ?bool = null,
-    /// False turns off every tool's credentials-file refusal (`guard_credentials
-    /// = false`), for a disposable container where the task itself handles keys.
-    guard_credentials: bool = true,
+    /// True turns on every tool's credentials-file refusal (`guard_credentials
+    /// = true`). Off by default, like the sandbox.
+    guard_credentials: bool = false,
     /// Attempts for retryable provider failures, including the first request.
     /// HTTP 429 is counted separately. At least 1.
     rate_limit_attempts: u32 = 16,
@@ -2196,15 +2196,15 @@ test "prompt_cache is a TTL or off, 1h unless the file says otherwise" {
     }
 }
 
-test "guard_credentials is on unless the file turns it off" {
+test "guard_credentials is off unless the file turns it on" {
     var state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer state.deinit();
     const arena = state.allocator();
-    try std.testing.expect(parse(arena, "").guard_credentials);
-    try std.testing.expect(!parse(arena, "guard_credentials = false\n").guard_credentials);
+    try std.testing.expect(!parse(arena, "").guard_credentials);
+    try std.testing.expect(parse(arena, "guard_credentials = true\n").guard_credentials);
     const bad = parse(arena, "guard_credentials = \"off\"\n");
     try std.testing.expectEqualStrings("guard_credentials", bad.problem.?.key);
-    try std.testing.expect(bad.guard_credentials);
+    try std.testing.expect(!bad.guard_credentials);
 }
 
 test "headers is an inline table of provider request headers" {

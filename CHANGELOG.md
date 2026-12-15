@@ -16,11 +16,9 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Added
 
-- `guard_credentials = false` in the config file turns off every tool's credentials-file
-  refusal, for disposable containers whose task creates or uses keys. Before, a task
-  asking for `/app/ssl/server.key` could not be done without working around the guard.
-  The default stays `true`. The Harbor adapter's `MICROAGENT_GUARD_CREDENTIALS=false`
-  writes it into the container's config.
+- `guard_credentials` in the config file switches every tool's credentials-file refusal,
+  and the Harbor adapter's `MICROAGENT_GUARD_CREDENTIALS` writes it into the container's
+  config.
 - `MICROAGENT_PROVIDER_ORDER` for the Harbor adapter pins OpenRouter upstream providers
   (`provider_order` with `provider_fallbacks = false` in the container's config), so a
   benchmark run reaches the same serving provider as a published comparison.
@@ -33,6 +31,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   timeout less 360 s instead of 600 s. Before, every FrontierHarness task (900 s to
   8 h) ran a 600 s budget while other harnesses got the full window.
   `MICROAGENT_AGENT_TIMEOUT_SEC` and `MICROAGENT_BUDGET_SECONDS` still override both.
+
+### Security
+
+- The credentials-file refusals (`.env`, key files, `.ssh`, `.secrets` and the rest, in
+  `read`, `write`, `edit`, `bash`, `git`, `search` and `ast` arguments) are now off by default,
+  like the sandbox. Before, they were always on. A run that can reach real keys needs
+  `guard_credentials = true`; off, a key file's contents can reach a tool result and the
+  provider. A task that creates `/app/ssl/server.key` could not be done with the guard on.
 
 ## [0.67.1] - 2026-12-15
 

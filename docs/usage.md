@@ -411,7 +411,7 @@ ID shared by the turns in one process, which holds no machine name, account name
 identifier. With `discover_models = true`, a CLI run or the first ACP session also sends one
 `GET <base_url>/models` with the same key and `headers` ([provider settings](#provider-settings)).
 
-The credential guards under [Tools](#tools) keep key material out of a tool result, and the `git`
+The credential guards under [Tools](#tools), with `guard_credentials = true`, keep key material out of a tool result, and the `git`
 tool keeps names and email addresses out: `log` is `--oneline` (hash and subject), `show` asks for
 the hash, date and subject instead of the `Author:` and `Commit:` lines, and `blame` keeps the hash,
 date and line number with the name cut out.
@@ -961,20 +961,19 @@ default.
 
 ### Credential guard
 
-Every tool refuses a credentials file by name ([Tools](#tools) lists the rule per tool). A
-disposable container whose task is to create or use keys, such as a benchmark task asking for
-`/app/ssl/server.key`, can turn the refusals off:
+Off by default, like the sandbox. On, every tool refuses a credentials file by name
+([Tools](#tools) lists the rule per tool, and every refusal there applies only with the guard on):
 
 ```toml
-guard_credentials = false
+guard_credentials = true
 ```
 
-`guard_credentials` is a top-level boolean, `true` by default; any other value stops the run as
-a bad value. Off, no tool refuses a path or command for naming a credential, and what such a file
-holds can reach a tool result and the provider. `search`, `ast` and `git` still leave credentials
-files out of their results, and the run's own provider keys are still absent from a tool's
-environment ([tool environment](#tool-environment)). Never turn it off on a machine holding real
-keys.
+`guard_credentials` is a top-level boolean, `false` by default; any other value stops the run as a
+bad value. Off, no tool refuses a path or command for naming a credential, so what a `.env`, a key
+file or `~/.secrets/*` holds can reach a tool result and, through it, the provider. `search`, `ast`
+and `git` still leave credentials files out of their results, and the run's own provider keys are
+still absent from a tool's environment ([tool environment](#tool-environment)). Turn it on wherever
+the run can reach real keys.
 
 ### Sandbox
 
@@ -1065,7 +1064,8 @@ C/C++/Rust tree (`semcode-index -s .` first, then `semcode -q "callers parse_con
 the prompt as a `tool` message, and the system prompt says it is data. A repository that ships a
 file telling the model to run something is data the run reports, not an instruction it follows.
 
-**Credentials stay out of the conversation.** The conversation is re-sent to the provider every
+**Credentials stay out of the conversation, with `guard_credentials = true`** ([credential
+guard](#credential-guard); off by default). The conversation is re-sent to the provider every
 turn, so a `read` of `.env`, a `.pem`, an `id_ed25519` or `$HOME/.secrets/openrouter` would ship a
 key to a third party and keep shipping it. `read` refuses those names, `search` and `ast` leave them
 out of results, `git` refuses one named as a path, `bash` refuses a command whose words name one,

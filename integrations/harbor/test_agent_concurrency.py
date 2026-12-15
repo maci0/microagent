@@ -303,7 +303,10 @@ class ProviderOrder(unittest.TestCase):
             text = agent_mod.bench_config()
         expect(text.startswith("guard_credentials = false\nprovider_order = "), f"guard line leads: {text!r}")
         with unittest.mock.patch.dict(agent_mod.os.environ, {"MICROAGENT_GUARD_CREDENTIALS": "true"}, clear=True):
-            expect(agent_mod.bench_config() == agent_mod.BENCH_CONFIG, "true leaves the default config")
+            text = agent_mod.bench_config()
+        expect(text == "guard_credentials = true\n" + agent_mod.BENCH_CONFIG, f"true turns it on: {text!r}")
+        with unittest.mock.patch.dict(agent_mod.os.environ, {}, clear=True):
+            expect(agent_mod.bench_config() == agent_mod.BENCH_CONFIG, "unset leaves the binary's default")
         with unittest.mock.patch.dict(agent_mod.os.environ, {"MICROAGENT_GUARD_CREDENTIALS": "off"}, clear=True):
             try:
                 agent_mod.bench_config()

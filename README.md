@@ -238,8 +238,9 @@ Deliberately absent: a TUI and Windows builds. Future candidates are tracked in
 rejected, is in [docs/performance.md](docs/performance.md), with per-tool and all-14-tools
 concurrent `1 -> 100B` sweeps in [docs/benchmarks/](docs/benchmarks/README.md).
 
-Known limits: credential protection is a filename rule, so a key file with an unrecognized name, or
-a path a command builds at run time, is still readable. [docs/threat-model.md](docs/threat-model.md)
+Known limits: credential protection is off by default (`guard_credentials = true` turns it on), and
+it is a filename rule, so a key file with an unrecognized name, or a path a command builds at run
+time, is still readable. [docs/threat-model.md](docs/threat-model.md)
 lists this and the other gaps, ranked.
 
 ## Documentation

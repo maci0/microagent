@@ -3908,8 +3908,9 @@ fn isProcfsCredential(path: []const u8) bool {
     return false;
 }
 
-/// Whether the credentials-file refusals run. Cleared only by the config's
-/// `guard_credentials = false`, once before any tool runs; atomic because tool
+/// Whether the credentials-file refusals run. Every run sets it from the
+/// config's `guard_credentials` (off by default) before any tool runs; it
+/// starts on so the unit tests exercise the refusals. Atomic because tool
 /// calls run on the `Io` thread pool.
 var credential_guard: std.atomic.Value(bool) = .init(true);
 

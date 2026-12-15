@@ -11378,7 +11378,7 @@ test "a named config that cannot be read stops the run, a read one does not" {
         .prompt_cache = null,
         .provider_order = &.{},
         .provider_fallbacks = null,
-        .guard_credentials = true,
+        .guard_credentials = false,
         .rate_limit_attempts = 0,
         .rate_limit_backoff_ms = 0,
         .skills = null,

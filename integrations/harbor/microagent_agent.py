@@ -424,16 +424,16 @@ def provider_order() -> list[str] | None:
     return names
 
 
-def guard_credentials() -> bool:
-    """`MICROAGENT_GUARD_CREDENTIALS`, `true` (the default) or `false`. `false`
-    writes `guard_credentials = false` into the container's config, turning
-    off the binary's credentials-file refusals the way the other harnesses run
-    with their permission checks bypassed. Any other value stops the run here."""
+def guard_credentials() -> bool | None:
+    """`MICROAGENT_GUARD_CREDENTIALS`, `true` or `false`, written into the
+    container's config as `guard_credentials`; None when unset, leaving the
+    binary's default (off, as other harnesses run with their permission checks
+    bypassed). Any other value stops the run here."""
     value = trimmed_env("MICROAGENT_GUARD_CREDENTIALS")
-    if not value or value == "true":
-        return True
-    if value == "false":
-        return False
+    if not value:
+        return None
+    if value in ("true", "false"):
+        return value == "true"
     raise RuntimeError(f"MICROAGENT_GUARD_CREDENTIALS must be true or false, got {value!r}")
 
 
@@ -441,7 +441,8 @@ def bench_config() -> str:
     """The config the container runs under: the remote tool presets off, and
     the credential guard and provider pin when set. Top-level keys precede
     the tables."""
-    head = "" if guard_credentials() else "guard_credentials = false\n"
+    guard = guard_credentials()
+    head = "" if guard is None else f"guard_credentials = {str(guard).lower()}\n"
     names = provider_order()
     if names is not None:
         order = ", ".join(json.dumps(name) for name in names)
