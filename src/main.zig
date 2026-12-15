@@ -1628,12 +1628,36 @@ const verify_push = coldBytes(
         "line and say what it proved.",
 );
 
-/// Injected when the wall-clock budget runs out: the model has done its
-/// reading, so it is asked for the edit rather than another investigation.
+/// Injected when the wall-clock budget runs out, or when what is left of it is
+/// shorter than the run's longest turn: the model has done its reading, so it
+/// is asked for the edit rather than another investigation.
 const final_push = coldBytes(
-    "Your budget is exhausted. Apply the single most important fix now, using what you already " ++
+    "Your time is up. Apply the single most important fix now, using what you already " ++
         "know, with one edit or one write. Do not search again. Then stop.",
 );
+
+/// The final push starts early once the time left is shorter than the longest
+/// turn so far, but never earlier than this fraction of the budget from its end:
+/// one slow turn must not end a run with most of its time unspent.
+const early_push_budget_divisor: u64 = 10;
+/// The time note is sent once this fraction of the budget is left.
+const late_note_budget_divisor: u64 = 4;
+
+/// Whether the final push should start before the budget runs out: another
+/// ordinary turn would likely be cut off in flight, and a turn cut off in flight
+/// is discarded with nothing written.
+fn pushDue(remaining_ms: ?u64, longest_turn_ms: u64, budget_s: ?u64) bool {
+    const left = remaining_ms orelse return false;
+    const total_ms = (budget_s orelse return false) *| std.time.ms_per_s;
+    return left <= @min(longest_turn_ms, total_ms / early_push_budget_divisor);
+}
+
+/// Whether the time left has fallen to the late note's share of the budget.
+fn lateNoteDue(remaining_ms: ?u64, budget_s: ?u64) bool {
+    const left = remaining_ms orelse return false;
+    const total_ms = (budget_s orelse return false) *| std.time.ms_per_s;
+    return left <= total_ms / late_note_budget_divisor;
+}
 
 const help_text = coldBytes(
     \\microagent - tiny OpenAI-compatible coding agent
@@ -4730,6 +4754,14 @@ fn run(
     var repeat_rounds: usize = 0;
     var failed_tools: u64 = 0;
     var final_end: ?TurnEnd = null;
+    var longest_turn_ms: u64 = 0;
+    var late_noted = false;
+    // A model that does not know its deadline spends it verifying and is cut off
+    // with nothing written, so a budgeted run says how long it has up front.
+    if (opts.budget_s) |b| {
+        const note = try arena.print("You have {d} minutes for this task. Write the files the task asks for early, then improve them; work not written when time runs out is lost.", .{@max(b / 60, 1)});
+        try conversation_mod.appendMessage(gpa, msgs, "user", note);
+    }
     defer if (final_end) |ended| noteRunSummary(io, arena, ended, optsElapsedMs(io, budget_clock, started, &opts), @min(turn + 1, opts.max_turns), failed_tools, usage.*, opts.acp_sink);
     while (turn < opts.max_turns) : (turn += 1) {
         _ = turn_state.reset(.{ .retain_with_limit = turn_arena_retain_bytes });
@@ -4753,12 +4785,22 @@ fn run(
                 net.writeErr(io, notice);
             }
         }
-        if (budget.expired(io)) {
+        const remaining_ms = budget.remainingMs(io);
+        if (!late_noted and !budget.expired(io) and lateNoteDue(remaining_ms, opts.budget_s)) {
+            late_noted = true;
+            const note = try arena.print("About {d} minutes remain. If the files the task asks for are not written yet, write your best version now, then keep improving it.", .{@max(remaining_ms.? / std.time.ms_per_min, 1)});
+            try conversation_mod.appendMessage(gpa, msgs, "user", note);
+        }
+        if (budget.expired(io) or pushDue(remaining_ms, longest_turn_ms, opts.budget_s)) {
             // Stop in the middle of the work, or stop after one last push
             // that is told to edit? A review that ran out of time with
             // nothing changed is worth less than one that ran out of time
             // with a small diff, and the model has already done the reading.
-            net.note(io, arena, "microagent: budget of {d}s reached after {d} turn(s); one final turn\n", .{ opts.budget_s.?, turn });
+            if (budget.expired(io)) {
+                net.note(io, arena, "microagent: budget of {d}s reached after {d} turn(s); one final turn\n", .{ opts.budget_s.?, turn });
+            } else {
+                net.note(io, arena, "microagent: {d}s of the {d}s budget left, less than the longest turn ({d}s), after {d} turn(s); one final turn\n", .{ remaining_ms.? / std.time.ms_per_s, opts.budget_s.?, longest_turn_ms / std.time.ms_per_s, turn });
+            }
             try conversation_mod.appendMessage(gpa, msgs, "user", final_push);
             // The final push is a turn like any other, so it ends the run the
             // way any other does. A model that answers it finished, and one
@@ -4782,7 +4824,10 @@ fn run(
         // `.wants_tools` keeps the loop going, and `.cut_off` is the budget
         // ending the run mid-turn, so neither is a finished run.
         var turn_failed: u64 = 0;
-        switch (try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget, tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed, context, names_cache_model, compaction_at)) {
+        const turn_started = Io.Timestamp.now(io, budget_clock).nanoseconds;
+        const turn_end = try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget, tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed, context, names_cache_model, compaction_at);
+        longest_turn_ms = @max(longest_turn_ms, std.math.cast(u64, @divTrunc(Io.Timestamp.now(io, budget_clock).nanoseconds - turn_started, std.time.ns_per_ms)) orelse 0);
+        switch (turn_end) {
             // The tool results are already appended, so the next request
             // carries them and the loop asks again. Returning here ended the
             // run on the first turn that asked for a tool, which is every turn
@@ -10542,6 +10587,26 @@ test "only weather-shaped statuses are retried, and a 409 is not one" {
     }
 }
 
+// Runs were cut off in flight with the deliverable unwritten: the final push
+// fired only after the deadline, and a turn in flight at the deadline is lost.
+test "the final push starts once the time left is shorter than the longest turn" {
+    // 900 s budget: the push may start at most 90 s early.
+    try std.testing.expect(!pushDue(200_000, 120_000, 900));
+    try std.testing.expect(pushDue(90_000, 120_000, 900));
+    try std.testing.expect(pushDue(60_000, 60_000, 900));
+    try std.testing.expect(!pushDue(61_000, 60_000, 900));
+    // No turn finished yet, or no budget: never early.
+    try std.testing.expect(!pushDue(1_000, 0, 900));
+    try std.testing.expect(!pushDue(null, 120_000, null));
+    try std.testing.expect(!pushDue(5_000, 120_000, null));
+}
+
+test "the late time note is due once a quarter of the budget is left" {
+    try std.testing.expect(!lateNoteDue(226_000, 900));
+    try std.testing.expect(lateNoteDue(225_000, 900));
+    try std.testing.expect(!lateNoteDue(1_000, null));
+    try std.testing.expect(!lateNoteDue(null, 900));
+}
 test "opening and sending retry only transient failures before the body is complete" {
     try std.testing.expect(worthAnotherAttempt(.opened, error.ConnectionRefused));
     try std.testing.expect(worthAnotherAttempt(.sending, error.ConnectionRefused));

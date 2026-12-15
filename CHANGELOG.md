@@ -25,6 +25,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   lost attempt; before, one stalled response ended runs of 15 to 30 minutes on tasks allowed
   8 hours. A lost turn whose usage was reported, or that sent an unreadable frame, still
   ends the run, so the run's token counts stay exact.
+- A budgeted run's final turn starts once the time left is shorter than the longest turn so far
+  (at most a tenth of the budget early), instead of only after the budget, when a turn in flight
+  was discarded and the task's files were often never written. The model is told its minutes at
+  the start and again at a quarter of the budget left.
+- `apply_patch` reports a patch that changes nothing as an error, and names files a patch leaves
+  unchanged, where it reported them as patched.
+- The Harbor adapter stops a run 30 s before the agent timeout and reads its output back from
+  files in the container, so a run stopped there keeps its transcript and token counts; harbor's
+  own deadline recorded neither.
 
 ## [0.68.0] - 2026-12-15
 

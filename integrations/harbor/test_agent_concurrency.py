@@ -369,7 +369,10 @@ class TrialTimeout(unittest.TestCase):
 
     def test_task_timeout_sets_budget_and_exec_timeout(self) -> None:
         seen = self.run_with("[agent]\ntimeout_sec = 3600.0\n", {"agent": {}, "timeout_multiplier": 1.0}, {})
-        expect(seen["timeout_sec"] == 3600, f"exec timeout is the task's (got {seen['timeout_sec']!r})")
+        expect(
+            seen["timeout_sec"] == 3600 - agent_mod.EXEC_EARLY_S,
+            f"exec timeout is the task's (got {seen['timeout_sec']!r})",
+        )
         expect(self.budget(seen) == str(3600 - agent_mod.TEARDOWN_ROOM_S), f"budget fills the room: {seen}")
 
     def test_short_task_keeps_all_but_a_minute(self) -> None:
@@ -380,21 +383,82 @@ class TrialTimeout(unittest.TestCase):
     def test_override_cap_and_multiplier_follow_harbor(self) -> None:
         trial = {"agent": {"override_timeout_sec": 2000, "max_timeout_sec": 1800}, "timeout_multiplier": 0.5}
         seen = self.run_with("[agent]\ntimeout_sec = 28800.0\n", trial, {})
-        expect(seen["timeout_sec"] == 900, f"min(override, max) x multiplier (got {seen['timeout_sec']!r})")
+        expect(
+            seen["timeout_sec"] == 900 - agent_mod.EXEC_EARLY_S,
+            f"min(override, max) x multiplier (got {seen['timeout_sec']!r})",
+        )
         trial = {"agent": {}, "timeout_multiplier": 4.0, "agent_timeout_multiplier": 2.0}
         seen = self.run_with("[agent]\ntimeout_sec = 900.0\n", trial, {})
-        expect(seen["timeout_sec"] == 1800, f"the agent multiplier wins (got {seen['timeout_sec']!r})")
+        expect(
+            seen["timeout_sec"] == 1800 - agent_mod.EXEC_EARLY_S,
+            f"the agent multiplier wins (got {seen['timeout_sec']!r})",
+        )
 
     def test_operator_values_win_and_missing_task_falls_back(self) -> None:
         task = "[agent]\ntimeout_sec = 3600.0\n"
         seen = self.run_with(task, {"agent": {}}, {"MICROAGENT_AGENT_TIMEOUT_SEC": "1000"})
-        expect(seen["timeout_sec"] == 1000, f"operator timeout wins (got {seen['timeout_sec']!r})")
+        expect(
+            seen["timeout_sec"] == 1000 - agent_mod.EXEC_EARLY_S, f"operator timeout wins (got {seen['timeout_sec']!r})"
+        )
         seen = self.run_with(task, {"agent": {}}, {"MICROAGENT_BUDGET_SECONDS": "600"})
         expect(self.budget(seen) == "600", f"operator budget wins under a larger room: {seen}")
         seen = self.run_with(None, {"agent": {}}, {})
         default = int(agent_mod.DEFAULT_AGENT_TIMEOUT_SEC)
-        expect(seen["timeout_sec"] == default, f"no task.toml falls back to the default (got {seen['timeout_sec']!r})")
+        expect(
+            seen["timeout_sec"] == default - agent_mod.EXEC_EARLY_S,
+            f"no task.toml falls back to the default (got {seen['timeout_sec']!r})",
+        )
         expect(self.budget(seen) == str(default - agent_mod.TEARDOWN_ROOM_S), f"budget fills the room: {seen}")
+
+
+class StoppedRun(unittest.TestCase):
+    def test_stopped_run_keeps_its_transcript_and_tokens(self) -> None:
+        # harbor's exec returns nothing from a command it times out, and a run
+        # killed by harbor's own deadline recorded neither transcript nor tokens.
+        usage_line = '{"type":"usage","usage":{"prompt_tokens":40,"cached_tokens":30,"completion_tokens":5}}\n'
+        calls: list[dict[str, object]] = []
+
+        class _Result:
+            stdout = usage_line + "partial work\n"
+            stderr = ""
+            return_code = 0
+
+        class _Context:
+            n_input_tokens: object = None
+            n_cache_tokens: object = None
+            n_output_tokens: object = None
+            metadata: object = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "environment").mkdir()
+            (root / "task.toml").write_text("[agent]\ntimeout_sec = 900.0\n")
+            (root / "config.json").write_text(agent_mod.json.dumps({"agent": {}}))
+
+            class _Env:
+                environment_dir = root / "environment"
+                trial_paths = types.SimpleNamespace(config_path=root / "config.json")
+
+                async def exec(self, **kwargs: object) -> _Result:
+                    calls.append(kwargs)
+                    if len(calls) == 1:
+                        raise RuntimeError("Command timed out after 870 seconds")
+                    return _Result()
+
+            agent = agent_mod.Microagent(logs_dir=root / "logs", model_name="m")
+            context = _Context()
+            base = {"MICROAGENT_API_KEY": "k", "MICROAGENT_BASE_URL": "https://example.invalid"}
+            with unittest.mock.patch.dict(agent_mod.os.environ, base, clear=True):
+                # because: _Env and _Context are the local stand-ins for Harbor's BaseEnvironment and AgentContext
+                asyncio.run(agent.run("instruction", _Env(), context))  # type: ignore[arg-type]
+            expect(calls[1]["command"] == f"cat {agent_mod.REMOTE_STDOUT_PATH}", calls)
+            expect(f">{agent_mod.REMOTE_STDOUT_PATH}" in str(calls[0]["command"]), calls[0])
+            expect(
+                (context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens) == (40, 30, 5), vars(context)
+            )
+            log = (root / "logs" / "microagent-stdout.txt").read_text(encoding="utf-8")
+            expect(log.endswith("partial work\n"), log)
+            expect((root / "logs" / "microagent-timeout.txt").exists(), "timeout recorded")
 
 
 if __name__ == "__main__":

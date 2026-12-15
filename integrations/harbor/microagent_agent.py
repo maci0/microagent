@@ -62,6 +62,15 @@ REMOTE_PATH = "/usr/local/bin/microagent"
 # explicitly rather than relying on the image being kind.
 REMOTE_CA_PATH = "/usr/local/bin/microagent-ca.crt"
 REMOTE_CONFIG_PATH = "/usr/local/bin/microagent-config.toml"
+# harbor's exec returns no output from a command it times out, so the run's
+# streams also go to files in the container, read back when the run is stopped.
+REMOTE_STDOUT_PATH = "/usr/local/bin/microagent-stdout.txt"
+REMOTE_STDERR_PATH = "/usr/local/bin/microagent-stderr.txt"
+# The adapter stops the run this long before the agent timeout, so harbor's own
+# deadline, which cancels the agent and records nothing, does not land first.
+EXEC_EARLY_S = 30
+# How long reading the stopped run's output back may take.
+READBACK_TIMEOUT_S = 20
 # The remote tool presets are on by default, and a benchmark run is scored on the task alone, so
 # the run gets no web search and no repository wikis.
 BENCH_CONFIG = "".join(
@@ -892,6 +901,16 @@ class Microagent(BaseAgent):
         if stall := stall_timeout():
             env["MICROAGENT_STALL_TIMEOUT"] = stall
 
+    async def read_back(self, environment: BaseEnvironment) -> str:
+        """The stdout a stopped run wrote so far, from its file in the container;
+        empty when it cannot be read in time."""
+        try:
+            result = await environment.exec(command=f"cat {REMOTE_STDOUT_PATH}", timeout_sec=READBACK_TIMEOUT_S)
+        except RuntimeError as error:
+            self.logger.warning("the stopped run's stdout could not be read back: %s", error)
+            return ""
+        return result.stdout or ""
+
     async def write_log(self, path: Path, text: str) -> None:
         """One of the run's own logs, written without letting the write end a run.
 
@@ -980,7 +999,7 @@ class Microagent(BaseAgent):
                 TEARDOWN_ROOM_S,
                 budget,
             )
-        command = " ".join(
+        binary_command = " ".join(
             shlex.quote(part)
             for part in (
                 REMOTE_PATH,
@@ -994,6 +1013,10 @@ class Microagent(BaseAgent):
                 instruction,
             )
         )
+        command = (
+            f"{binary_command} >{REMOTE_STDOUT_PATH} 2>{REMOTE_STDERR_PATH}; rc=$?; "
+            f"cat {REMOTE_STDOUT_PATH}; cat {REMOTE_STDERR_PATH} >&2; exit $rc"
+        )
         env = {
             "MICROAGENT_API_KEY": api_key(),
             "MICROAGENT_BASE_URL": base_url(),
@@ -1006,7 +1029,7 @@ class Microagent(BaseAgent):
             result = await environment.exec(
                 command=command,
                 env=env,
-                timeout_sec=agent_timeout,
+                timeout_sec=agent_timeout - EXEC_EARLY_S,
             )
         except RuntimeError as error:
             # A timeout is the caller's budget ending, not a broken agent: the
@@ -1020,21 +1043,22 @@ class Microagent(BaseAgent):
             # The timeout still spent tokens, so they are reported rather
             # than left unset: harbor records no tokens for a context that
             # never got them, and the job summary then reads a run that
-            # burned its whole budget as a free one. The exception carries
-            # the partial stdout when the environment attaches it; without
-            # one there is nothing to read, and the absent counters stand
-            # as the record that none were recovered. Published before the
-            # log write below suspends: a cancellation landing in that write
-            # (harbor ending the trial on its own deadline) must not take
-            # the counters with it, since harbor reads the context after the
-            # cancelled task unwinds.
-            partial = getattr(error, "stdout", None) or ""
+            # burned its whole budget as a free one. harbor's exec drops the
+            # output of a command it timed out, so the partial stdout is read
+            # back from its file, inside the EXEC_EARLY_S before harbor's own
+            # deadline; one that cannot be read leaves the counters absent as
+            # the record that none were recovered. Published before the log
+            # writes below suspend: a cancellation landing in them (harbor
+            # ending the trial on its own deadline) must not take the counters
+            # with it, since harbor reads the context after the task unwinds.
+            partial = await self.read_back(environment)
             usage = last_usage(partial)
             context.n_input_tokens = usage.get("prompt_tokens")
             context.n_cache_tokens = usage.get("cached_tokens")
             context.n_output_tokens = usage.get("completion_tokens")
             context.metadata = {"agent": "microagent", "model": model, "return_code": "timeout"}
             await self.write_log(self.logs_dir / "microagent-timeout.txt", str(error))
+            await self.write_log(started, partial)
             return
         # The counters are published before either log write suspends, for
         # the same reason as the timeout branch: the values come from the

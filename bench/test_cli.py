@@ -789,7 +789,9 @@ def check(binary: Path, root: Path, url: str) -> None:
         Provider.invalid_usage = invalid
         before = session_logs(root / "sessions")
         result = invoke(binary, root, url, ["billed stream failure"], "")
-        expect(result.returncode == 1 and len(Provider.seen) == 1 and "part way through" in result.stderr, result.stderr)
+        expect(
+            result.returncode == 1 and len(Provider.seen) == 1 and "part way through" in result.stderr, result.stderr
+        )
         # Usage reported before the failure was billed: the usage line and the record carry it.
         (log,) = session_logs(root / "sessions") - before
         row = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
@@ -808,8 +810,6 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
     class DropHead(Provider):
         drops = 0
         stream_failure_at = 0
-        partial_at = 0
-        partial_usage = False
 
         def do_POST(self) -> None:
             # Record first, then decide on this request's own count: the count
@@ -819,20 +819,6 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             parsed, count = self.record(self.rfile.read(int(self.headers["content-length"])))
             with Provider.lock:
                 drops, stream_failure_at = type(self).drops, type(self).stream_failure_at
-                partial_at, partial_usage = type(self).partial_at, type(self).partial_usage
-            if count == partial_at:
-                # Content, then the provider gives up part way through the turn.
-                frames = [{"choices": [{"delta": {"content": "par"}}]}]
-                if partial_usage:
-                    frames.append({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 1}})
-                frames.append({"error": {"message": "provider dropped the turn"}})
-                body = b"".join(b"data: " + json.dumps(f).encode() + b"\n\n" for f in frames)
-                self.send_response(200)
-                self.send_header("content-type", "text/event-stream")
-                self.send_header("content-length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-                return
             if count > drops and count != stream_failure_at:
                 self.respond_recorded(parsed, count)
                 return
@@ -893,25 +879,53 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             path.write_text("rate_limit_attempts = 3\nrate_limit_backoff_ms = 20\n")
             result = invoke(binary, root, url, ["share the retry cap"], "", **env)
             expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 3, result)
-
-            # A turn the provider abandons after content went out is resent:
-            # ending the run would throw away every turn before it.
+        finally:
             Provider.reset()
-            DropHead.drops, DropHead.stream_failure_at, DropHead.partial_at = 0, 0, 1
-            result = invoke(binary, root, url, ["resend a lost turn"], "", **env)
+            server.shutdown()
+            thread.join()
+
+
+def check_lost_turn_retry(binary: Path, root: Path) -> None:
+    """A turn the provider abandons after content went out is resent, since
+    ending the run would throw away every turn before it; one whose usage was
+    reported still ends the run, since a resend would drop those counts."""
+
+    class PartialStream(Provider):
+        usage = False
+
+        def do_POST(self) -> None:
+            parsed, count = self.record(self.rfile.read(int(self.headers["content-length"])))
+            if count > 1:
+                self.respond_recorded(parsed, count)
+                return
+            frames: list[dict[str, Any]] = [{"choices": [{"delta": {"content": "par"}}]}]
+            if type(self).usage:
+                frames.append({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 1}})
+            frames.append({"error": {"message": "provider dropped the turn"}})
+            body = b"".join(b"data: " + json.dumps(f).encode() + b"\n\n" for f in frames)
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    Provider.reset()
+    path = root / "lost-turn.toml"
+    path.write_text("rate_limit_attempts = 3\nrate_limit_backoff_ms = 20\n")
+    with ThreadingHTTPServer(("127.0.0.1", 0), PartialStream) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/v1"
+            result = invoke(binary, root, url, ["resend a lost turn"], "", MICROAGENT_CONFIG=str(path))
             expect(result.returncode == 0 and "answer" in result.stdout, result)
             expect("was lost (StreamError) and may have been billed, retrying" in result.stderr, result.stderr)
             expect(len(Provider.seen) == 2 and Provider.seen[0] == Provider.seen[1], Provider.seen)
-
-            # Usage reported for the lost attempt would be dropped from the
-            # run's accounting by a resend, so that turn still ends the run.
-            Provider.reset()
-            DropHead.partial_usage = True
-            result = invoke(binary, root, url, ["keep reported usage"], "", **env)
+            PartialStream.usage = True
+            result = invoke(binary, root, url, ["keep reported usage"], "", MICROAGENT_CONFIG=str(path))
             expect(result.returncode == 1 and len(Provider.seen) == 1, result)
         finally:
-            DropHead.drops = DropHead.stream_failure_at = DropHead.partial_at = 0
-            DropHead.partial_usage = False
+            PartialStream.usage = False
             Provider.reset()
             server.shutdown()
             thread.join()
@@ -1039,6 +1053,19 @@ def check_timeouts(binary: Path, root: Path, url: str) -> None:
         finally:
             server.shutdown()
             thread.join()
+
+
+def check_time_note(binary: Path, root: Path, url: str) -> None:
+    """A budgeted run tells the model its time before the first request; an
+    unbudgeted run sends the task alone."""
+    Provider.reset()
+    result = invoke(binary, root, url, ["--budget", "600", "timed task"], "")
+    expect(result.returncode == 0 and len(Provider.seen) == 1, result.stderr)
+    users = [m["content"] for m in Provider.seen[0]["messages"] if m["role"] == "user"]
+    expect(users[-1].startswith("You have 10 minutes for this task."), users)
+    result = invoke(binary, root, url, ["untimed task"], "")
+    users = [m["content"] for m in Provider.seen[0]["messages"] if m["role"] == "user"]
+    expect(result.returncode == 0 and not any("minutes for this task" in u for u in users), users)
 
 
 def check_response_cap(binary: Path, root: Path, url: str) -> None:
@@ -2350,6 +2377,7 @@ if __name__ == "__main__":
                     raise SystemExit(2)
                 check_rate_limit(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
                 check_response_head_retry(binary, Path(temp))
+                check_lost_turn_retry(binary, Path(temp))
                 check_request_write_retry(binary, Path(temp))
                 assert_checks_wired(_wired_ran)
                 print("Provider retry checks passed")
@@ -2361,8 +2389,10 @@ if __name__ == "__main__":
             check_setup_terminal(binary, Path(temp))
             check(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_response_head_retry(binary, Path(temp))
+            check_lost_turn_retry(binary, Path(temp))
             check_request_write_retry(binary, Path(temp))
             check_timeouts(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_time_note(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_response_cap(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_failed_turn_record(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_tool_outcomes(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

@@ -5473,7 +5473,7 @@ noinline fn toolApplyPatch(io: Io, arena: std.mem.Allocator, args: std.json.Obje
     const patches = patch_mod.parseUnifiedDiff(arena, diff_text) catch |err|
         return arena.print("error: invalid patch ({s})", .{@errorName(err)});
     if (patches.len == 0) return "error: empty patch";
-    const Staged = struct { path: []const u8, is_delete: bool, content: []const u8 };
+    const Staged = struct { path: []const u8, is_delete: bool, content: []const u8, unchanged: bool };
     var staged: std.ArrayList(Staged) = .empty;
     for (patches) |fp| {
         const target = if (fp.is_delete) fp.old_path else fp.new_path;
@@ -5485,9 +5485,23 @@ noinline fn toolApplyPatch(io: Io, arena: std.mem.Allocator, args: std.json.Obje
             return arena.print("error: could not read {s} ({s})", .{ target, @errorName(err) });
         const next = patch_mod.applyFilePatch(arena, orig, fp) catch |err|
             return arena.print("error: patch failed for {s} ({s})", .{ target, @errorName(err) });
-        try staged.append(arena, .{ .path = target, .is_delete = fp.is_delete, .content = next });
+        try staged.append(arena, .{ .path = target, .is_delete = fp.is_delete, .content = next, .unchanged = !fp.is_new and !fp.is_delete and std.mem.eql(u8, orig, next) });
     }
+    // A patch that applies but changes nothing reads as a fix that landed, so
+    // the files it left as they were are named rather than counted as patched.
+    var unchanged: std.ArrayList(u8) = .empty;
+    var changed: usize = 0;
     for (staged.items) |item| {
+        if (!item.unchanged) {
+            changed += 1;
+            continue;
+        }
+        if (unchanged.items.len != 0) try unchanged.appendSlice(arena, ", ");
+        try unchanged.appendSlice(arena, item.path);
+    }
+    if (changed == 0) return arena.print("error: the patch changes nothing in {s}", .{unchanged.items});
+    for (staged.items) |item| {
+        if (item.unchanged) continue;
         if (item.is_delete) {
             std.Io.Dir.cwd().deleteFile(io, item.path) catch |err|
                 return arena.print("error: delete failed for {s} ({s})", .{ item.path, @errorName(err) });
@@ -5496,7 +5510,8 @@ noinline fn toolApplyPatch(io: Io, arena: std.mem.Allocator, args: std.json.Obje
                 return arena.print("error: write failed for {s} ({s})", .{ item.path, @errorName(err) });
         }
     }
-    return arena.print("patched {d} file(s)", .{staged.items.len});
+    if (unchanged.items.len != 0) return arena.print("patched {d} file(s); unchanged by the patch: {s}", .{ changed, unchanged.items });
+    return arena.print("patched {d} file(s)", .{changed});
 }
 
 noinline fn toolJsonEdit(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, writable_roots: []const []const u8) ![]const u8 {
@@ -8752,6 +8767,31 @@ test "the writing tools refuse a credentials path through dispatch" {
     try std.testing.expectEqualStrings("x", try tmp.dir.readFileAlloc(std.testing.io, "notes.txt", arena, .limited(64)));
 }
 
+// A patch whose hunks apply but change nothing reported "patched 1 file(s)", and
+// a model read that as a fix that landed and stopped with the bug still there.
+test "apply_patch names the files a patch leaves unchanged" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "same.txt", .data = "keep\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "edit.txt", .data = "old\n" });
+    const same = try std.fs.path.join(arena, &.{ root, "same.txt" });
+    const edit = try std.fs.path.join(arena, &.{ root, "edit.txt" });
+
+    const noop = try arena.print("--- {s}\\n+++ {s}\\n@@ -1 +1 @@\\n-keep\\n+keep\\n", .{ same, same });
+    const none = try dispatch(arena, "apply_patch", try arena.print("{{\"patch\":\"{s}\"}}", .{noop}));
+    try std.testing.expectEqualStrings(try arena.print("error: the patch changes nothing in {s}", .{same}), none);
+
+    const real = try arena.print("--- {s}\\n+++ {s}\\n@@ -1 +1 @@\\n-old\\n+new\\n", .{ edit, edit });
+    const mixed = try dispatch(arena, "apply_patch", try arena.print("{{\"patch\":\"{s}{s}\"}}", .{ noop, real }));
+    try std.testing.expectEqualStrings(try arena.print("patched 1 file(s); unchanged by the patch: {s}", .{same}), mixed);
+    try std.testing.expectEqualStrings("new\n", try tmp.dir.readFileAlloc(std.testing.io, "edit.txt", arena, .limited(64)));
+    try std.testing.expectEqualStrings("keep\n", try tmp.dir.readFileAlloc(std.testing.io, "same.txt", arena, .limited(64)));
+}
 // A name the rule does not know is the way round it, and a committed symlink
 // is a name the rule never sees: the link is checked under an ordinary name and
 // the credential is the target. Every tool that opens a model-supplied path

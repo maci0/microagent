@@ -148,7 +148,11 @@ deadline for the trial, the one other harnesses run under: the agent's
 does not hand it to the agent, so the adapter reads the trial's `config.json`
 and the task's `task.toml`; when either is missing it uses 1500.
 
-The 60 s is room for the binary to exit and report its usage. The binary's
+The 60 s is room for the binary to exit and report its usage. The adapter's
+own exec timeout is the agent timeout less 30 s, ahead of harbor's deadline,
+which cancels the agent and records nothing. microagent's stdout and stderr go
+to files in the container, so a run stopped at that timeout still leaves its
+transcript and token counts. The binary's
 300 s grace on the forced final push is not reserved: a run killed at the
 timeout is still graded (harbor records `AgentTimeoutError` with a grade), and
 file writes are atomic renames, so the kill cannot leave a half-written file.

@@ -155,10 +155,11 @@ leaves unmatched sections in their usual places, and the checked-in profile need
 provider nor a local profiler at build time.
 
 To refresh after a compiler or large source change: build without the linker script, relink the
-object with LLD `-Map`, trace 1-frame and 1,200-frame loopback runs under Valgrind Lackey
-(`--trace-superblocks=yes`), map each `SB` address to its input text section in first-use order
-(short trace first, replacing `[` / `]` with `?` for LLD globbing), and re-verify `make memory` and
-the CLI test suite.
+object with LLD `-Map`, trace 1-frame, 1,200-frame and 5,000-frame loopback runs under Valgrind
+Lackey (`--trace-superblocks=yes --trace-mem=yes`), map each `SB` address to its input text
+section and each load to its `.rodata` section in first-use order (shortest trace first; generic
+section names contain spaces, so match the whole name; replace `[` / `]` with `?` for LLD
+globbing), and re-verify `make memory` and the CLI test suite.
 
 ## Are these fixes still guarded?
 

@@ -516,7 +516,7 @@ first run and every run after it send the same system prompt. A path named by `-
 `MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr: at the default path the run continues on the
 defaults, but a path named by flag or environment stops the run before the first request rather than
-silently falling back (`namedConfigError`, `src/main.zig:4008`). A
+silently falling back (`namedConfigError`, `src/main.zig:4032`). A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
@@ -1042,7 +1042,7 @@ them off ([tool set](#tool-set)).
 | `tree` | renders a bounded ASCII directory tree (configurable depth and entry cap), skipping VCS/build/hidden directories and credentials files. |
 | `read_many` | reads multiple files (with optional line ranges) in one call under a shared byte budget; refuses credentials files. |
 | `diff` | computes a unified diff between two files or strings. Refuses credentials files. |
-| `apply_patch` | applies a unified diff patch (`---`/`+++`/`@@`) with ±2-line fuzz atomically across one or more files; honors credentials and sandbox roots. |
+| `apply_patch` | applies a unified diff patch (`---`/`+++`/`@@`) with ±2-line fuzz atomically across one or more files; honors credentials and sandbox roots. A patch that changes nothing is an error, and files a patch leaves as they were are named in the result. |
 | `json_edit` | reads or edits JSON files (`.json`, `.ipynb`, `package.json`, etc.) via RFC 6901 JSON Pointer (`get`, `set`, `delete`, `append`); honors credentials and sandbox roots. |
 | `memory` | persistent per-project key-value notes in `.microagent/memory/<key>.md` (`list`, `get`, `set`, `delete`) with secret-detection guard. |
 | `file_ops` | native filesystem operations (`mv`, `cp`, `rm`, `mkdir`) without spawning `/bin/sh`; honors credentials and sandbox roots. |
@@ -1388,6 +1388,10 @@ inside the process: the [sandbox](#sandbox) confines writes only, and export gra
   clear the saved call set.
 - **`--budget`** stops starting turns after the given seconds, then takes one last turn to land an
   edit, which may run up to 5 minutes past it. A turn cut off there is discarded, not half-applied.
+  That last turn starts early once the time left is shorter than the run's longest turn so far,
+  but never more than a tenth of the budget early, so a turn is not cut off in flight with nothing
+  written. A budgeted run tells the model its minutes before the first request, and again once a
+  quarter of the budget is left.
   The deadline also cancels blocked DNS, TLS, request writes, response headers and stream reads.
   `--stall-timeout` bounds connection setup, request writes and silent response reads even with no budget.
 - **No restoration across process restarts.** ACP can resume sessions retained by the current
