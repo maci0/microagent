@@ -58,188 +58,267 @@ ALL24_DATA = [
     ("filter-js-from-html", "TIMEOUT", 0, 0, ">600s"),
 ]
 
+SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif'
+MONO = "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+STROKE_HALO = "paint-order: stroke; stroke: #161b22; stroke-width: 3px; stroke-linejoin: round;"
 
-def build_svg() -> str:
-    w, h = 960, 996
-    parts: list[str] = []
-    parts.append(
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
-        'role="img" aria-label="FrontierHarness Eval v1.1.0 24-task aggregate and 5-task 10-harness head-to-head on Muse">'
-    )
-    parts.append(
-        """
-  <style>
-    .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }
-    .card { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }
-    .kpi { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 8; }
-    .kpi-hi { fill: #0d1117; stroke: #238636; stroke-width: 1.2; rx: 8; }
-    .title { fill: #f0f6fc; font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .subtitle { fill: #8b949e; font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .panel-title { fill: #e6edf3; font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .label { fill: #c9d1d9; font: 500 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .label-bold { fill: #3fb950; font: 700 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .val { fill: #e6edf3; font: 600 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 3px; stroke-linejoin: round; }
-    .val-green { fill: #3fb950; font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; paint-order: stroke; stroke: #161b22; stroke-width: 3px; stroke-linejoin: round; }
-    .val-red { fill: #f85149; font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .val-amber { fill: #d29922; font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .val-muted { fill: #8b949e; font: 400 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .axis-txt { fill: #8b949e; font: 500 9.5px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .kpi-num { fill: #3fb950; font: 700 17px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .kpi-num-blue { fill: #58a6ff; font: 700 17px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-    .kpi-lbl { fill: #e6edf3; font: 600 10.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .kpi-sub { fill: #8b949e; font: 400 9.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
-    .grid { stroke: #21262d; stroke-width: 1; }
-    .axis { stroke: #30363d; stroke-width: 1; }
-  </style>"""
-    )
 
-    parts.append(f'  <rect class="bg" x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/>')
-    parts.append(
-        '  <text class="title" x="24" y="32">FrontierHarness Eval v1.1.0 — 24-Task Aggregate &amp; 50-Trial 10-Harness Head-to-Head (Muse)</text>'
-    )
-    parts.append(
-        '  <text class="subtitle" x="24" y="50">Same model (meta/muse-ember-1.1:free), isolated Docker containers, default harness configs &amp; tools · Latest results only (M)</text>'
-    )
-
-    # TOP AGGREGATE KPI STRIP (4 cards)
+def _build_kpi_strip() -> list[str]:
     ky, kh = 66, 86
     cards = [
-        ("24-Task Aggregate Pass", "19 / 20 (95.0%)", "within 10m runner cap (19/24 = 79.2% all)", "5/5 on 10-harness head-to-head", True),
-        ("10-Harness Input Tokens", "#1 (600.0k)", "5-task aggregate (-16% vs codex 717k)", "-27% vs claude 826k · -62% vs grok 1.59M", True),
-        ("10-Harness Wall Time", "#1 (721s)", "fastest of all 10 harnesses on 5 tasks", "2.5x faster than claude (1,776s) &amp; codex", True),
-        ("24-Task Cache &amp; Median", "87.8% cache", "4.05M cached / 4.61M input (20 tasks)", "137.8k median in · 108.5s median agent", False),
+        (
+            "24-Task Aggregate Pass",
+            "19 / 20 (95.0%)",
+            "within 10m runner cap (19/24 = 79.2% all)",
+            "5/5 on 10-harness head-to-head",
+            True,
+        ),
+        (
+            "10-Harness Input Tokens",
+            "#1 (600.0k)",
+            "5-task aggregate (-16% vs codex 717k)",
+            "-27% vs claude 826k · -62% vs grok 1.59M",
+            True,
+        ),
+        (
+            "10-Harness Wall Time",
+            "#1 (721s)",
+            "fastest of all 10 harnesses on 5 tasks",
+            "2.5x faster than claude (1,776s) &amp; codex",
+            True,
+        ),
+        (
+            "24-Task Cache &amp; Median",
+            "87.8% cache",
+            "4.05M cached / 4.61M input (20 tasks)",
+            "137.8k median in · 108.5s median agent",
+            False,
+        ),
     ]
-    cw = 220
-    gap = 13.3
+    cw, gap = 220, 13.3
+    out: list[str] = []
     for i, (lbl, num, s1, s2, is_green) in enumerate(cards):
         cx = 20 + i * (cw + gap)
         kcls = "kpi-hi" if i < 3 else "kpi"
         ncls = "kpi-num" if is_green else "kpi-num-blue"
-        parts.append(f'  <rect class="{kcls}" x="{cx:.1f}" y="{ky}" width="{cw}" height="{kh}"/>')
-        parts.append(f'  <text class="kpi-lbl" x="{cx + 12:.1f}" y="{ky + 19}">{lbl}</text>')
-        parts.append(f'  <text class="{ncls}" x="{cx + 12:.1f}" y="{ky + 42}">{num}</text>')
-        parts.append(f'  <text class="kpi-sub" x="{cx + 12:.1f}" y="{ky + 60}">{s1}</text>')
-        parts.append(f'  <text class="kpi-sub" x="{cx + 12:.1f}" y="{ky + 74}">{s2}</text>')
+        out.extend(
+            [
+                f'  <rect class="{kcls}" x="{cx:.1f}" y="{ky}" width="{cw}" height="{kh}"/>',
+                f'  <text class="kpi-lbl" x="{cx + 12:.1f}" y="{ky + 19}">{lbl}</text>',
+                f'  <text class="{ncls}" x="{cx + 12:.1f}" y="{ky + 42}">{num}</text>',
+                f'  <text class="kpi-sub" x="{cx + 12:.1f}" y="{ky + 60}">{s1}</text>',
+                f'  <text class="kpi-sub" x="{cx + 12:.1f}" y="{ky + 74}">{s2}</text>',
+            ]
+        )
+    return out
 
-    # MIDDLE-LEFT PANEL: 10-Harness Input Tokens (5-task aggregate)
+
+def _build_tokens_panel() -> list[str]:
     lx, ly, lw, lh = 20, 166, 452, 344
-    parts.append(f'  <rect class="card" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>')
-    parts.append(f'  <text class="panel-title" x="{lx + 16}" y="{ly + 24}">10-Harness Input Tokens (5-Task Aggregate)</text>')
-    parts.append(f'  <text class="subtitle" x="{lx + 16}" y="{ly + 40}">microagent ranks #1 across all reporting harnesses · lower is better</text>')
-
-    x0 = lx + 148
-    max_tok = 1_650_000
-    bar_w = 212.0
-    y_top = ly + 54
-    y_bot = ly + 296
+    x0, max_tok, bar_w = lx + 148, 1_650_000, 212.0
+    y_top, y_bot = ly + 54, ly + 296
+    out = [
+        f'  <rect class="card" x="{lx}" y="{ly}" width="{lw}" height="{lh}"/>',
+        (f'  <text class="panel-title" x="{lx + 16}" y="{ly + 24}">10-Harness Input Tokens (5-Task Aggregate)</text>'),
+        (
+            f'  <text class="subtitle" x="{lx + 16}" y="{ly + 40}">'
+            "microagent ranks #1 across all reporting harnesses · lower is better</text>"
+        ),
+    ]
     for tick in (0, 400_000, 800_000, 1_200_000, 1_600_000):
         tx = x0 + (tick / max_tok) * bar_w
         cls = "axis" if tick == 0 else "grid"
-        parts.append(f'  <line class="{cls}" x1="{tx:.1f}" y1="{y_top}" x2="{tx:.1f}" y2="{y_bot}"/>')
         lbl = "0" if tick == 0 else (f"{tick / 1_000_000:.1f}M" if tick >= 1_000_000 else f"{tick // 1000}k")
-        parts.append(f'  <text class="axis-txt" x="{tx:.1f}" y="{y_bot + 14}" text-anchor="middle">{lbl}</text>')
-    parts.append(f'  <line class="axis" x1="{x0}" y1="{y_bot}" x2="{x0 + bar_w:.1f}" y2="{y_bot}"/>')
-
+        out.extend(
+            [
+                f'  <line class="{cls}" x1="{tx:.1f}" y1="{y_top}" x2="{tx:.1f}" y2="{y_bot}"/>',
+                f'  <text class="axis-txt" x="{tx:.1f}" y="{y_bot + 14}" text-anchor="middle">{lbl}</text>',
+            ]
+        )
+    out.append(f'  <line class="axis" x1="{x0}" y1="{y_bot}" x2="{x0 + bar_w:.1f}" y2="{y_bot}"/>')
     for idx, (name, toks, note, color, is_hi) in enumerate(TOKENS_DATA):
         cy = y_top + 12 + idx * 33
         bw = (toks / max_tok) * bar_w
         lcls = "label-bold" if is_hi else "label"
-        parts.append(f'  <text class="{lcls}" x="{x0 - 8}" y="{cy + 12}" text-anchor="end">{name}</text>')
-        parts.append(f'  <rect x="{x0}" y="{cy}" width="{bw:.1f}" height="16" rx="3" fill="{color}"/>')
         vcls = "val-green" if is_hi else "val"
         vx = x0 + bw + 6
         val_txt = f"{toks / 1_000_000:.2f}M" if toks >= 1_000_000 else f"{toks / 1000:.1f}k"
-        parts.append(f'  <text class="{vcls}" x="{vx:.1f}" y="{cy + 12}">{val_txt}</text>')
+        out.extend(
+            [
+                f'  <text class="{lcls}" x="{x0 - 8}" y="{cy + 12}" text-anchor="end">{name}</text>',
+                f'  <rect x="{x0}" y="{cy}" width="{bw:.1f}" height="16" rx="3" fill="{color}"/>',
+                f'  <text class="{vcls}" x="{vx:.1f}" y="{cy + 12}">{val_txt}</text>',
+            ]
+        )
         if idx < 4:
-            parts.append(f'  <text class="val-muted" x="{vx + 40:.1f}" y="{cy + 12}">{note}</text>')
+            out.append(f'  <text class="val-muted" x="{vx + 40:.1f}" y="{cy + 12}">{note}</text>')
         else:
-            parts.append(f'  <text class="val-muted" x="{x0 + 6}" y="{cy + 11.5}" style="fill:#0d1117;font-weight:600">{note}</text>')
-
-    parts.append(
-        f'  <text class="val-muted" x="{lx + 16}" y="{ly + lh - 10}">opencode, dsh-standard &amp; oh-my-pi run via command_agent.py (no token fields).</text>'
+            out.append(
+                f'  <text class="val-muted" x="{x0 + 6}" y="{cy + 11.5}" '
+                f'style="fill:#0d1117;font-weight:600">{note}</text>'
+            )
+    out.append(
+        f'  <text class="val-muted" x="{lx + 16}" y="{ly + lh - 10}">'
+        "opencode, dsh-standard &amp; oh-my-pi run via command_agent.py (no token fields).</text>"
     )
+    return out
 
-    # MIDDLE-RIGHT PANEL: 10-Harness Wall Time (5-task aggregate)
+
+def _build_wall_panel() -> list[str]:
     rx, ry, rw, rh = 488, 166, 452, 344
-    parts.append(f'  <rect class="card" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>')
-    parts.append(f'  <text class="panel-title" x="{rx + 16}" y="{ry + 24}">10-Harness End-to-End Wall Time (5-Task Aggregate)</text>')
-    parts.append(f'  <text class="subtitle" x="{rx + 16}" y="{ry + 40}">Solid = agent time · Translucent = container setup &amp; verify overhead</text>')
-
-    rx0 = rx + 142
-    max_s = 1950.0
-    rbar_w = 242.0
-    ry_top = ry + 54
-    ry_bot = ry + 298
+    rx0, max_s, rbar_w = rx + 142, 1950.0, 242.0
+    ry_top, ry_bot = ry + 54, ry + 298
+    out = [
+        f'  <rect class="card" x="{rx}" y="{ry}" width="{rw}" height="{rh}"/>',
+        (
+            f'  <text class="panel-title" x="{rx + 16}" y="{ry + 24}">'
+            "10-Harness End-to-End Wall Time (5-Task Aggregate)</text>"
+        ),
+        (
+            f'  <text class="subtitle" x="{rx + 16}" y="{ry + 40}">'
+            "Solid = agent time · Translucent = container setup &amp; verify overhead</text>"
+        ),
+    ]
     for tick in (0, 500, 1000, 1500):
         tx = rx0 + (tick / max_s) * rbar_w
         cls = "axis" if tick == 0 else "grid"
-        parts.append(f'  <line class="{cls}" x1="{tx:.1f}" y1="{ry_top}" x2="{tx:.1f}" y2="{ry_bot}"/>')
-        parts.append(f'  <text class="axis-txt" x="{tx:.1f}" y="{ry_bot + 14}" text-anchor="middle">{tick}s</text>')
-    parts.append(f'  <line class="axis" x1="{rx0}" y1="{ry_bot}" x2="{rx0 + rbar_w:.1f}" y2="{ry_bot}"/>')
-
+        out.extend(
+            [
+                f'  <line class="{cls}" x1="{tx:.1f}" y1="{ry_top}" x2="{tx:.1f}" y2="{ry_bot}"/>',
+                f'  <text class="axis-txt" x="{tx:.1f}" y="{ry_bot + 14}" text-anchor="middle">{tick}s</text>',
+            ]
+        )
+    out.append(f'  <line class="axis" x1="{rx0}" y1="{ry_bot}" x2="{rx0 + rbar_w:.1f}" y2="{ry_bot}"/>')
     for idx, (name, ag_s, setup_s, color, is_hi) in enumerate(WALL_DATA):
         cy = ry_top + 6 + idx * 23.5
         tot_s = ag_s + setup_s
-        aw = (ag_s / max_s) * rbar_w
-        sw = (setup_s / max_s) * rbar_w
+        aw, sw = (ag_s / max_s) * rbar_w, (setup_s / max_s) * rbar_w
         lcls = "label-bold" if is_hi else "label"
-        parts.append(f'  <text class="{lcls}" x="{rx0 - 8}" y="{cy + 10.5}" text-anchor="end">{name}</text>')
-        parts.append(f'  <rect x="{rx0}" y="{cy}" width="{aw:.1f}" height="13.5" rx="2.5" fill="{color}"/>')
-        parts.append(
-            f'  <rect x="{rx0 + aw:.1f}" y="{cy}" width="{sw:.1f}" height="13.5" rx="2.5" fill="{color}" fill-opacity="0.32"/>'
-        )
         vcls = "val-green" if is_hi else "val"
-        parts.append(f'  <text class="{vcls}" x="{rx0 + aw + sw + 6:.1f}" y="{cy + 10.5}">{tot_s:.0f}s</text>')
-
-    parts.append(
-        f'  <text class="val-muted" x="{rx + 16}" y="{ry + rh - 10}">Static 1.6 MB binary saves &gt;1,200s setup vs claude-code &amp; codex over 5 tasks.</text>'
+        out.extend(
+            [
+                f'  <text class="{lcls}" x="{rx0 - 8}" y="{cy + 10.5}" text-anchor="end">{name}</text>',
+                f'  <rect x="{rx0}" y="{cy}" width="{aw:.1f}" height="13.5" rx="2.5" fill="{color}"/>',
+                (
+                    f'  <rect x="{rx0 + aw:.1f}" y="{cy}" width="{sw:.1f}" '
+                    f'height="13.5" rx="2.5" fill="{color}" fill-opacity="0.32"/>'
+                ),
+                f'  <text class="{vcls}" x="{rx0 + aw + sw + 6:.1f}" y="{cy + 10.5}">{tot_s:.0f}s</text>',
+            ]
+        )
+    out.append(
+        f'  <text class="val-muted" x="{rx + 16}" y="{ry + rh - 10}">'
+        "Static 1.6 MB binary saves &gt;1,200s setup vs claude-code &amp; codex over 5 tasks.</text>"
     )
+    return out
 
-    # BOTTOM FULL-WIDTH PANEL: All 24 Evaluated FrontierHarness Tasks
+
+def _build_all24_panel() -> list[str]:
     bx, by, bw_card, bh = 20, 524, 920, 454
-    parts.append(f'  <rect class="card" x="{bx}" y="{by}" width="{bw_card}" height="{bh}"/>')
-    parts.append(
-        f'  <text class="panel-title" x="{bx + 16}" y="{by + 24}">All 24 Evaluated FrontierHarness Tasks — microagent on Muse (4.61M in · 87.8% cache · 19/20 pass)</text>'
-    )
-    parts.append(
-        f'  <text class="subtitle" x="{bx + 16}" y="{by + 40}">Two columns (12 tasks each) · Solid = cached input tokens · Translucent = uncached input tokens · Right = tokens · agent time · status</text>'
-    )
-
-    col_w = 446
-    max_t24 = 1_180_000.0
-    tbar_w = 136.0
-    row_h = 31
-    start_y = by + 54
-
+    col_w, max_t24, tbar_w, row_h, start_y = 446, 1_180_000.0, 136.0, 31, by + 54
+    out = [
+        f'  <rect class="card" x="{bx}" y="{by}" width="{bw_card}" height="{bh}"/>',
+        (
+            f'  <text class="panel-title" x="{bx + 16}" y="{by + 24}">'
+            "All 24 Evaluated FrontierHarness Tasks — microagent on Muse "
+            "(4.61M in · 87.8% cache · 19/20 pass)</text>"
+        ),
+        (
+            f'  <text class="subtitle" x="{bx + 16}" y="{by + 40}">'
+            "Two columns (12 tasks each) · Solid = cached input tokens · "
+            "Translucent = uncached input tokens · Right = tokens · agent time · status</text>"
+        ),
+    ]
     for i, (task, status, in_tok, ca_tok, ag_s) in enumerate(ALL24_DATA):
-        col = i // 12
-        row = i % 12
-        cx = bx + 14 + col * (col_w + 8)
-        cy = start_y + row * row_h
+        cx = bx + 14 + (i // 12) * (col_w + 8)
+        cy = start_y + (i % 12) * row_h
         tx0 = cx + 168
-        parts.append(f'  <text class="label" x="{tx0 - 8}" y="{cy + 12}" text-anchor="end">{task}</text>')
-        parts.append(f'  <rect x="{tx0}" y="{cy + 2}" width="{tbar_w:.1f}" height="12" rx="2.5" fill="#21262d"/>')
+        out.extend(
+            [
+                f'  <text class="label" x="{tx0 - 8}" y="{cy + 12}" text-anchor="end">{task}</text>',
+                f'  <rect x="{tx0}" y="{cy + 2}" width="{tbar_w:.1f}" height="12" rx="2.5" fill="#21262d"/>',
+            ]
+        )
         if in_tok > 0:
             col_bar = "#3fb950" if status.startswith("PASS") else ("#f85149" if status == "FAIL" else "#d29922")
             cw_bar = (ca_tok / max_t24) * tbar_w
             uw_bar = ((in_tok - ca_tok) / max_t24) * tbar_w
-            parts.append(f'  <rect x="{tx0}" y="{cy + 2}" width="{max(cw_bar, 1.5):.1f}" height="12" rx="2.5" fill="{col_bar}"/>')
+            out.append(
+                f'  <rect x="{tx0}" y="{cy + 2}" width="{max(cw_bar, 1.5):.1f}" height="12" rx="2.5" fill="{col_bar}"/>'
+            )
             if uw_bar > 0.5:
-                parts.append(
-                    f'  <rect x="{tx0 + cw_bar:.1f}" y="{cy + 2}" width="{uw_bar:.1f}" height="12" rx="2" fill="{col_bar}" fill-opacity="0.35"/>'
+                out.append(
+                    f'  <rect x="{tx0 + cw_bar:.1f}" y="{cy + 2}" width="{uw_bar:.1f}" '
+                    f'height="12" rx="2" fill="{col_bar}" fill-opacity="0.35"/>'
                 )
             tok_lbl = f"{in_tok / 1000:.1f}k" if in_tok < 1_000_000 else f"{in_tok / 1_000_000:.2f}M"
         else:
             tok_lbl = "n/a"
-
         st_cls = "val-green" if status.startswith("PASS") else ("val-red" if status == "FAIL" else "val-amber")
-        parts.append(f'  <text class="val" x="{tx0 + tbar_w + 6:.1f}" y="{cy + 12}">{tok_lbl:>6s} · {ag_s:>6s}</text>')
-        parts.append(f'  <text class="{st_cls}" x="{tx0 + tbar_w + 96:.1f}" y="{cy + 12}">{status}</text>')
-
-    parts.append(
-        f'  <text class="val-muted" x="{bx + 16}" y="{by + bh - 10}">*PASS* (cancel-async-tasks) wrote a passing solution before the 450s cap; TIMEOUT tasks hit the 10m VM runner cap.</text>'
+        out.extend(
+            [
+                f'  <text class="val" x="{tx0 + tbar_w + 6:.1f}" y="{cy + 12}">{tok_lbl:>6s} · {ag_s:>6s}</text>',
+                f'  <text class="{st_cls}" x="{tx0 + tbar_w + 96:.1f}" y="{cy + 12}">{status}</text>',
+            ]
+        )
+    out.append(
+        f'  <text class="val-muted" x="{bx + 16}" y="{by + bh - 10}">'
+        "*PASS* (cancel-async-tasks) wrote a passing solution before the 450s cap; "
+        "TIMEOUT tasks hit the 10m VM runner cap.</text>"
     )
+    return out
 
+
+def build_svg() -> str:
+    w, h = 960, 996
+    parts: list[str] = [
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" '
+            'role="img" aria-label="FrontierHarness Eval v1.1.0 24-task aggregate '
+            'and 5-task 10-harness head-to-head on Muse">'
+        ),
+        (
+            "\n  <style>\n"
+            "    .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }\n"
+            "    .card { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 10; }\n"
+            "    .kpi { fill: #161b22; stroke: #30363d; stroke-width: 1; rx: 8; }\n"
+            "    .kpi-hi { fill: #0d1117; stroke: #238636; stroke-width: 1.2; rx: 8; }\n"
+            f"    .title {{ fill: #f0f6fc; font: 700 16px {SANS}; }}\n"
+            f"    .subtitle {{ fill: #8b949e; font: 400 11.5px {SANS}; }}\n"
+            f"    .panel-title {{ fill: #e6edf3; font: 600 13px {SANS}; }}\n"
+            f"    .label {{ fill: #c9d1d9; font: 500 10.5px {SANS}; }}\n"
+            f"    .label-bold {{ fill: #3fb950; font: 700 10.5px {SANS}; }}\n"
+            f"    .val {{ fill: #e6edf3; font: 600 10px {MONO}; {STROKE_HALO} }}\n"
+            f"    .val-green {{ fill: #3fb950; font: 700 10px {MONO}; {STROKE_HALO} }}\n"
+            f"    .val-red {{ fill: #f85149; font: 700 10px {MONO}; }}\n"
+            f"    .val-amber {{ fill: #d29922; font: 700 10px {MONO}; }}\n"
+            f"    .val-muted {{ fill: #8b949e; font: 400 9.5px {SANS}; }}\n"
+            f"    .axis-txt {{ fill: #8b949e; font: 500 9.5px {MONO}; }}\n"
+            f"    .kpi-num {{ fill: #3fb950; font: 700 17px {MONO}; }}\n"
+            f"    .kpi-num-blue {{ fill: #58a6ff; font: 700 17px {MONO}; }}\n"
+            f"    .kpi-lbl {{ fill: #e6edf3; font: 600 10.5px {SANS}; }}\n"
+            f"    .kpi-sub {{ fill: #8b949e; font: 400 9.5px {SANS}; }}\n"
+            "    .grid { stroke: #21262d; stroke-width: 1; }\n"
+            "    .axis { stroke: #30363d; stroke-width: 1; }\n"
+            "  </style>"
+        ),
+        f'  <rect class="bg" x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/>',
+        (
+            '  <text class="title" x="24" y="32">'
+            "FrontierHarness Eval v1.1.0 — 24-Task Aggregate &amp; 50-Trial 10-Harness Head-to-Head (Muse)"
+            "</text>"
+        ),
+        (
+            '  <text class="subtitle" x="24" y="50">'
+            "Same model (meta/muse-ember-1.1:free), isolated Docker containers, "
+            "default harness configs &amp; tools · Latest results only (M)"
+            "</text>"
+        ),
+    ]
+    parts.extend(_build_kpi_strip())
+    parts.extend(_build_tokens_panel())
+    parts.extend(_build_wall_panel())
+    parts.extend(_build_all24_panel())
     parts.append("</svg>\n")
     return "\n".join(parts)
 

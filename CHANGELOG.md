@@ -14,6 +14,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.67.1] - 2026-12-15
+
+### Fixed
+
+- **Python lint & format compliance in `bench/gen_frontier_chart.py`**: split `build_svg()` into
+  focused section helpers, set executable permissions, and formatted with `ruff 0.17.7` so
+  `make lint-python` and the release workflow pass cleanly while producing a byte-identical
+  `docs/charts/frontier-harness-muse.svg`.
+
 ## [0.67.0] - 2026-12-15
 
 ### Changed
@@ -5057,7 +5066,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.67.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.67.1...HEAD
+[0.67.1]: https://github.com/maci0/microagent/compare/v0.67.0...v0.67.1
 [0.67.0]: https://github.com/maci0/microagent/compare/v0.66.0...v0.67.0
 [0.66.0]: https://github.com/maci0/microagent/compare/v0.65.0...v0.66.0
 [0.65.0]: https://github.com/maci0/microagent/compare/v0.64.1...v0.65.0
