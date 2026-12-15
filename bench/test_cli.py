@@ -2327,7 +2327,8 @@ def assert_checks_wired(ran: list[str]) -> None:
     expect(set(ran) <= defined, f"checks ran but are not defined: ran={sorted(set(ran) - defined)}")
     if "--retry-check" in sys.argv[2:]:
         expect(
-            set(ran) == {"check_rate_limit", "check_response_head_retry", "check_request_write_retry"},
+            set(ran)
+            == {"check_rate_limit", "check_response_head_retry", "check_lost_turn_retry", "check_request_write_retry"},
             f"retry gate ran the wrong checks: ran={sorted(ran)}",
         )
     else:
