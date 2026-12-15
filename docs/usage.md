@@ -1360,9 +1360,13 @@ inside the process: the [sandbox](#sandbox) confines writes only, and export gra
 - **Transient failures retry.** HTTP 5xx, transient connection failures before the full
   request is sent, and an explicit provider stream error before any content or reported
   usage share one attempt counter. HTTP 429 uses a separate counter so rate limits
-  leave room to recover from other failures. A clean connection close before response
-  headers also uses the shared counter. The provider may already have processed that POST,
-  so retrying it can incur another charge.
+  leave room to recover from other failures. A turn lost after its request was sent in
+  full (a clean close, reset or stall before or during the response, or a provider error
+  part way through the stream) also uses the shared counter and is sent again. The
+  provider may already have processed that POST, so a resend can incur another charge,
+  and what reached stdout before the failure stays there. A lost turn the provider
+  already reported usage for, or sent a frame microagent could not read, is not resent,
+  since its counts could not be recorded.
 - **Retry settings apply to all of those failures.** `rate_limit_attempts` defaults to 16
   attempts including the original request. `rate_limit_backoff_ms` sets the Fibonacci step
   and defaults to 1000 ms. The delay follows 1, 1, 2, 3, 5, 8 and successive steps, capped

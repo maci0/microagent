@@ -789,7 +789,7 @@ def check(binary: Path, root: Path, url: str) -> None:
         Provider.invalid_usage = invalid
         before = session_logs(root / "sessions")
         result = invoke(binary, root, url, ["billed stream failure"], "")
-        expect(result.returncode == 1 and len(Provider.seen) == 1 and "not retried" in result.stderr, result.stderr)
+        expect(result.returncode == 1 and len(Provider.seen) == 1 and "part way through" in result.stderr, result.stderr)
         # Usage reported before the failure was billed: the usage line and the record carry it.
         (log,) = session_logs(root / "sessions") - before
         row = json.loads(log.read_text(encoding="utf-8").splitlines()[-1])
@@ -808,6 +808,8 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
     class DropHead(Provider):
         drops = 0
         stream_failure_at = 0
+        partial_at = 0
+        partial_usage = False
 
         def do_POST(self) -> None:
             # Record first, then decide on this request's own count: the count
@@ -817,6 +819,20 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             parsed, count = self.record(self.rfile.read(int(self.headers["content-length"])))
             with Provider.lock:
                 drops, stream_failure_at = type(self).drops, type(self).stream_failure_at
+                partial_at, partial_usage = type(self).partial_at, type(self).partial_usage
+            if count == partial_at:
+                # Content, then the provider gives up part way through the turn.
+                frames = [{"choices": [{"delta": {"content": "par"}}]}]
+                if partial_usage:
+                    frames.append({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 1}})
+                frames.append({"error": {"message": "provider dropped the turn"}})
+                body = b"".join(b"data: " + json.dumps(f).encode() + b"\n\n" for f in frames)
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if count > drops and count != stream_failure_at:
                 self.respond_recorded(parsed, count)
                 return
@@ -853,7 +869,7 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             # Length first: `all` over an empty `waits` is True, so a run that
             # never logged a wait would pass the range check on zero units.
             expect(len(waits) == 2 and all(1000 <= int(wait) <= 1500 for wait, _ in waits), result.stderr)
-            expect("will not be sent again" in result.stderr, result)
+            expect("may have been billed" in result.stderr, result)
 
             result = invoke(binary, root, url, ["--budget", "1", "skip unaffordable retry"], "")
             expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 1, result)
@@ -877,7 +893,25 @@ def check_response_head_retry(binary: Path, root: Path) -> None:
             path.write_text("rate_limit_attempts = 3\nrate_limit_backoff_ms = 20\n")
             result = invoke(binary, root, url, ["share the retry cap"], "", **env)
             expect(result.returncode == 1 and not result.stdout and len(Provider.seen) == 3, result)
+
+            # A turn the provider abandons after content went out is resent:
+            # ending the run would throw away every turn before it.
+            Provider.reset()
+            DropHead.drops, DropHead.stream_failure_at, DropHead.partial_at = 0, 0, 1
+            result = invoke(binary, root, url, ["resend a lost turn"], "", **env)
+            expect(result.returncode == 0 and "answer" in result.stdout, result)
+            expect("was lost (StreamError) and may have been billed, retrying" in result.stderr, result.stderr)
+            expect(len(Provider.seen) == 2 and Provider.seen[0] == Provider.seen[1], Provider.seen)
+
+            # Usage reported for the lost attempt would be dropped from the
+            # run's accounting by a resend, so that turn still ends the run.
+            Provider.reset()
+            DropHead.partial_usage = True
+            result = invoke(binary, root, url, ["keep reported usage"], "", **env)
+            expect(result.returncode == 1 and len(Provider.seen) == 1, result)
         finally:
+            DropHead.drops = DropHead.stream_failure_at = DropHead.partial_at = 0
+            DropHead.partial_usage = False
             Provider.reset()
             server.shutdown()
             thread.join()
@@ -975,14 +1009,18 @@ def check_timeouts(binary: Path, root: Path, url: str) -> None:
     Provider.hang = True
     result = invoke(binary, root, url, ["--budget", "1", "--stall-timeout", "120", "silent response"], "")
     expect(result.returncode == 3 and len(Provider.seen) == 1 and "budget" in result.stderr, result.stderr)
-    result = invoke(binary, root, url, ["--stall-timeout", "1", "silent response without budget"], "")
-    # The word is the verdict here, as it is for the silent-stream case below:
-    # rc 1 with one request sent is also what a refusal before the deadline
-    # reads, so without it this case passes a run that never timed out at all.
-    expect(result.returncode == 1 and len(Provider.seen) == 1 and "Timeout" in result.stderr, result.stderr)
+    # A stalled turn is resent once more under a two-attempt cap, then the run
+    # ends. The word is the verdict: rc 1 is also what a refusal before the
+    # deadline reads, so without it a run that never timed out would pass.
+    two = root / "stall-retry.toml"
+    two.write_text("rate_limit_attempts = 2\nrate_limit_backoff_ms = 1\n")
+    result = invoke(
+        binary, root, url, ["--stall-timeout", "1", "silent response without budget"], "", MICROAGENT_CONFIG=str(two)
+    )
+    expect(result.returncode == 1 and len(Provider.seen) == 2 and "was lost (Timeout)" in result.stderr, result.stderr)
     Provider.hang_body = True
-    result = invoke(binary, root, url, ["--stall-timeout", "1", "silent stream"], "")
-    expect(result.returncode == 1 and len(Provider.seen) == 1 and "Timeout" in result.stderr, result.stderr)
+    result = invoke(binary, root, url, ["--stall-timeout", "1", "silent stream"], "", MICROAGENT_CONFIG=str(two))
+    expect(result.returncode == 1 and len(Provider.seen) == 2 and "Timeout" in result.stderr, result.stderr)
     Provider.hang_body = False
     Provider.hang = False
     with ThreadingTCPServer(("127.0.0.1", 0), SilentTLS) as server:
@@ -1136,12 +1174,16 @@ def check_opencode(binary: Path, root: Path, url: str) -> None:
         expect(result.returncode == 0 and len(Provider.seen) == 2, result.stderr)
         expect(Provider.seen[-1]["messages"][-2]["reasoning_content"] == Provider.reasoning_content, Provider.seen)
         expect("private" not in result.stdout, result.stdout)
-    # Generated reasoning makes a failure billable even without a usage frame.
+    # Generated reasoning may be billed even without a usage frame, but no
+    # counts were reported to lose, so the turn is resent up to the cap.
     Provider.reasoning_content = "already generated"
     Provider.billed_error = True
     Provider.failure_usage = "{}"
-    result = invoke(binary, root, url, ["reasoning failure"], "")
-    expect(result.returncode == 1 and len(Provider.seen) == 1 and not result.stdout, result)
+    two = root / "reasoning-retry.toml"
+    two.write_text("rate_limit_attempts = 2\nrate_limit_backoff_ms = 1\n")
+    result = invoke(binary, root, url, ["reasoning failure"], "", MICROAGENT_CONFIG=str(two))
+    expect(result.returncode == 1 and len(Provider.seen) == 2 and not result.stdout, result)
+    expect("was lost (StreamError) and may have been billed, retrying" in result.stderr, result.stderr)
     Provider.reset()
 
 

@@ -20,6 +20,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   so a 900 s task runs an 840 s budget where it ran 540 s. The 300 s final-push grace no
   longer comes out of working time: harbor grades a run killed at its timeout, and writes
   are atomic renames.
+- A turn lost after its request was sent in full, or part way through the stream, is sent
+  again under the shared retry counter instead of ending the run. The provider may bill the
+  lost attempt; before, one stalled response ended runs of 15 to 30 minutes on tasks allowed
+  8 hours. A lost turn whose usage was reported, or that sent an unreadable frame, still
+  ends the run, so the run's token counts stay exact.
 
 ## [0.68.0] - 2026-12-15
 

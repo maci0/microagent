@@ -6390,10 +6390,16 @@ test "OpenCode endpoints get a fresh session ID for each conversation" {
 const RetryAttempts = struct {
     request: u32 = 0,
     rate_limited: u32 = 0,
+    /// Whether the last failed attempt may be sent again as a lost turn.
+    resendable: bool = true,
 };
 
 /// An explicit stream error before any output or reported billing can be
-/// retried. It shares the request's counter with connection and server errors.
+/// retried. So can a turn lost after its body was sent or part way through
+/// the stream, unless the provider already reported usage for it: the
+/// provider may bill the lost attempt, but ending the run over it throws away
+/// every turn before it. All share the request's counter with connection and
+/// server errors.
 fn streamChatRetrying(
     client: *std.http.Client,
     io: Io,
@@ -6409,11 +6415,25 @@ fn streamChatRetrying(
     var attempts: RetryAttempts = .{};
     while (true) {
         return streamChatOnce(client, io, gpa, arena, opts, ep, prefix, budget, msgs, &attempts, billed) catch |err| {
-            if (err != error.StreamRetryable) return err;
-            if (waitBeforeRetry(io, arena, ep.shown_url, attempts.request, "", budget, &opts, .empty_stream_failure)) continue;
-            return error.StreamError;
+            if (err == error.StreamRetryable) {
+                if (waitBeforeRetry(io, arena, ep.shown_url, attempts.request, "", budget, &opts, .empty_stream_failure)) continue;
+                return error.StreamError;
+            }
+            if (lostTurn(err) and attempts.resendable and
+                waitBeforeRetry(io, arena, ep.shown_url, attempts.request, "", budget, &opts, .{ .lost_turn = @errorName(err) })) continue;
+            return err;
         };
     }
+}
+
+/// A turn the provider took but never answered in full: the connection or
+/// the stream failed after the body was on the wire. Resending it may bill
+/// another completion, where giving up ends the run.
+fn lostTurn(err: anyerror) bool {
+    return net.transientTransportError(err) or switch (err) {
+        error.HttpConnectionClosing, error.ReadFailed, error.EndOfStream, error.StreamError, error.StreamTruncated => true,
+        else => false,
+    };
 }
 
 /// `streamChat` as one `chat` span: retries inside it are part of the span, and
@@ -6780,11 +6800,10 @@ noinline fn handleStreamEndCold(
     // failure and then closes the stream cleanly is the case neither of the two
     // notes names: the turn has text in it, the stream carried `[DONE]`, and
     // what is on stdout is a prefix of an answer the provider abandoned. The
-    // provider's own words are the diagnostic, and a turn that has been given
-    // up on is not one the loop asks about again: the request is not a
-    // resumption, and a second one is a second billable completion.
+    // provider's own words are the diagnostic. `streamChatRetrying` resends
+    // the turn as a lost one when no usage was reported for it.
     if (result.stream_error.len != 0) {
-        // Only an empty failure without reported usage can be retried. Usage
+        // An empty failure without reported usage is retried here. Usage
         // can report billable generation even when no visible text arrived.
         if (result.streamed == 0 and calls_len == 0 and result.total_tokens == 0 and result.reasoning_tokens == 0 and unparsable == 0) {
             net.note(io, arena, "microagent: the provider reported a failure before any content from {s}: {s}\n", .{
@@ -6792,7 +6811,7 @@ noinline fn handleStreamEndCold(
             });
             return error.StreamRetryable;
         }
-        net.note(io, arena, "microagent: the provider reported a failure part way through the completion stream from {s} after {d} byte(s) of content and {d} tool call(s): {s}; what is on stdout is a prefix of what it meant to send, and the turn is not retried\n", .{
+        net.note(io, arena, "microagent: the provider reported a failure part way through the completion stream from {s} after {d} byte(s) of content and {d} tool call(s): {s}; what is on stdout is a prefix of what it meant to send\n", .{
             shown_url, result.content.items.len, calls_len, chat_mod.terminalSafe(arena, result.stream_error),
         });
         return error.StreamError;
@@ -6847,6 +6866,7 @@ fn streamChatOnce(
     attempts: *RetryAttempts,
     billed: *chat_mod.ChatResult,
 ) !chat_mod.ChatResult {
+    attempts.resendable = true;
     const uri = ep.uri;
     const shown_url = ep.shown_url;
     const auth_headers = ep.auth;
@@ -6959,6 +6979,10 @@ fn streamChatOnce(
     var scanned: usize = 0;
     var done = false;
     var unparsable: usize = 0;
+    // A failed turn that reported usage, or sent a frame that could not be
+    // read as one, may have billed counts this run cannot record, so it is
+    // not resent.
+    errdefer attempts.resendable = unparsable == 0 and !result.usageReported();
     // Whether stdout is a terminal does not change while a turn streams, but
     // `isTty` is a syscall: asked once here rather than once per read chunk in
     // the output writer, and
@@ -7855,7 +7879,7 @@ fn worthAnotherAttempt(stage: request_stage, err: anyerror) bool {
 /// connection fault that reads as a fault nobody was billed for.
 noinline fn noteTurnSentInFull(io: Io, arena: std.mem.Allocator, url: []const u8, err: []const u8) void {
     @branchHint(.cold);
-    net.note(io, arena, "microagent: the request to {s} was sent in full and its response never arrived ({s}); it may have been billed and will not be sent again\n", .{
+    net.note(io, arena, "microagent: the request to {s} was sent in full and its response never arrived ({s}); it may have been billed\n", .{
         url, err,
     });
 }
@@ -7865,6 +7889,7 @@ const RetryCause = union(enum) {
     open_failed: []const u8,
     send_failed: []const u8,
     head_failed: []const u8,
+    lost_turn: []const u8,
     http_status: u16,
 };
 
@@ -7887,6 +7912,7 @@ noinline fn waitBeforeRetry(
         .open_failed => |err_name| arena.print("opening the request to {s} failed ({s})", .{ url, err_name }),
         .send_failed => |err_name| arena.print("sending the request body to {s} failed ({s})", .{ url, err_name }),
         .head_failed => |err_name| arena.print("waiting for response headers from {s} failed ({s})", .{ url, err_name }),
+        .lost_turn => |err_name| arena.print("the turn sent to {s} was lost ({s}) and may have been billed", .{ url, err_name }),
         .http_status => |code| arena.print("{s} answered HTTP {d}", .{ url, code }),
     }) catch return false;
     if (!budget.canAffordWait(io, backoff)) {
@@ -12313,10 +12339,9 @@ test "the harbor adapter mirrors this binary's configuration schema" {
     try expectSpelled(adapter, "trimmed_env(\"" ++ key_var ++ "\")");
     try expectNamesInOrder(adapter, "REASONING_EFFORTS = (", &reasoning_efforts);
 
-    // The scalars the adapter spells as its own constant, and the one variable
+    // The scalar the adapter spells as its own constant, and the one variable
     // it sets so the base url this binary no longer defaults is always named.
     try expectSpelled(adapter, "\"" ++ base_url_var ++ "\"");
-    try expectSpelled(adapter, std.fmt.comptimePrint("FINAL_PUSH_GRACE_S = {d}", .{final_push_grace_s}));
     try expectSpelled(adapter, std.fmt.comptimePrint("INCOMPLETE_EXIT_CODE = {d}", .{exit_incomplete}));
 
     // The turn ceiling the adapter passes is its own, and deliberately above
