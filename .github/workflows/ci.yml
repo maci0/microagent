@@ -59,8 +59,9 @@ jobs:
           - os: macos-15-intel
             release_target: x86_64-macos
     runs-on: ${{ matrix.os }}
-    # The Intel runner takes about 15 minutes with the sanitizer build.
-    timeout-minutes: 25
+    # The Intel runner took 24m40s for v0.67.1 and ran past 25 minutes for
+    # v0.68.0 with every check green, so the ceiling covers that with room.
+    timeout-minutes: 40
     steps:
       # fetch-depth 0: check-changelog-tags asks every released heading for
       # its tag, which a depth-1 checkout cannot answer. It names the skip
