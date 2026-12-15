@@ -14,6 +14,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- `MICROAGENT_PROVIDER_ORDER` for the Harbor adapter pins OpenRouter upstream providers
+  (`provider_order` with `provider_fallbacks = false` in the container's config), so a
+  benchmark run reaches the same serving provider as a published comparison.
+
 ### Changed
 
 - The Harbor adapter runs each trial under harbor's own agent timeout for the task

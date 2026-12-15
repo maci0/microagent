@@ -283,6 +283,30 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 raise AssertionError(f"version line {line!r} passed the shipped-mode guard")
 
 
+class ProviderOrder(unittest.TestCase):
+    def config_for(self, value: str | None) -> str:
+        env = {} if value is None else {"MICROAGENT_PROVIDER_ORDER": value}
+        with unittest.mock.patch.dict(agent_mod.os.environ, env, clear=True):
+            return agent_mod.bench_config()
+
+    def test_pin_is_written_ahead_of_the_tables(self) -> None:
+        text = self.config_for(" BaseTen , Fireworks ")
+        expect(
+            text.startswith('provider_order = ["BaseTen", "Fireworks"]\nprovider_fallbacks = false\n[tools.'),
+            f"pin precedes the tool tables: {text!r}",
+        )
+        expect(self.config_for(None) == agent_mod.BENCH_CONFIG, "unset leaves the config unpinned")
+
+    def test_unquotable_names_are_refused(self) -> None:
+        for bad in ('Base"Ten', "Base\\Ten", "BaseTen,,Fireworks", "Base\tTen"):
+            try:
+                self.config_for(bad)
+            except RuntimeError as exc:
+                expect("MICROAGENT_PROVIDER_ORDER" in str(exc), f"refusal names the variable for {bad!r}: {exc}")
+            else:
+                raise AssertionError(f"provider name {bad!r} was accepted")
+
+
 class TrialTimeout(unittest.TestCase):
     """The run takes harbor's deadline for the task, not a fixed default."""
 

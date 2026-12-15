@@ -406,6 +406,34 @@ def reasoning_effort() -> str | None:
     return value
 
 
+def provider_order() -> list[str] | None:
+    """OpenRouter upstream providers to pin, from a comma-separated
+    `MICROAGENT_PROVIDER_ORDER`. They go into the uploaded config as
+    `provider_order` with `provider_fallbacks = false`, so every request is
+    served by one of them rather than by whichever endpoint OpenRouter picks. A
+    name holding a quote, a backslash or a control character is refused, since
+    it is written inside a TOML string."""
+    value = trimmed_env("MICROAGENT_PROVIDER_ORDER")
+    if not value:
+        return None
+    names = [name.strip() for name in value.split(",")]
+    for name in names:
+        reject_controls("MICROAGENT_PROVIDER_ORDER", name)
+        if not name or '"' in name or "\\" in name:
+            raise RuntimeError(f"MICROAGENT_PROVIDER_ORDER has an empty or unquotable provider name: {value!r}")
+    return names
+
+
+def bench_config() -> str:
+    """The config the container runs under: the remote tool presets off, and
+    the provider pin when one is set. Top-level keys precede the tables."""
+    names = provider_order()
+    if names is None:
+        return BENCH_CONFIG
+    order = ", ".join(json.dumps(name) for name in names)
+    return f"provider_order = [{order}]\nprovider_fallbacks = false\n" + BENCH_CONFIG
+
+
 def is_loopback(host: str) -> bool:
     """Whether a host is the local machine, as the binary decides it
     (`isLoopbackHost` in src/net.zig): a name of `localhost` or under it, or an
@@ -540,6 +568,7 @@ def validate_env() -> None:
             f"than {FINAL_TURN_ROOM_S}, or the run is killed mid-turn and scored as an exception"
         )
     reasoning_effort()
+    provider_order()
     max_tokens()
     spend_ceiling()
     base_url()
@@ -744,7 +773,7 @@ class Microagent(BaseAgent):
         config = self.logs_dir / "microagent-config.toml"
         # Off the event loop: Harbor runs trials concurrently (`-n`), and a
         # synchronous fsync here would stall every other trial's task.
-        await asyncio.to_thread(write_atomic, config, BENCH_CONFIG)
+        await asyncio.to_thread(write_atomic, config, bench_config())
         await environment.upload_file(source_path=config, target_path=REMOTE_CONFIG_PATH)
         bundle = host_ca_bundle()
         self._ca_uploaded = False
