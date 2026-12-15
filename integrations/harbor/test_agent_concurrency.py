@@ -370,7 +370,12 @@ class TrialTimeout(unittest.TestCase):
     def test_task_timeout_sets_budget_and_exec_timeout(self) -> None:
         seen = self.run_with("[agent]\ntimeout_sec = 3600.0\n", {"agent": {}, "timeout_multiplier": 1.0}, {})
         expect(seen["timeout_sec"] == 3600, f"exec timeout is the task's (got {seen['timeout_sec']!r})")
-        expect(self.budget(seen) == str(3600 - agent_mod.FINAL_TURN_ROOM_S), f"budget fills the room: {seen}")
+        expect(self.budget(seen) == str(3600 - agent_mod.TEARDOWN_ROOM_S), f"budget fills the room: {seen}")
+
+    def test_short_task_keeps_all_but_a_minute(self) -> None:
+        # A 900 s task ran a 540 s budget when the final-push grace was reserved.
+        seen = self.run_with("[agent]\ntimeout_sec = 900.0\n", {"agent": {}, "timeout_multiplier": 1.0}, {})
+        expect(self.budget(seen) == "840", f"900 s task runs an 840 s budget: {seen}")
 
     def test_override_cap_and_multiplier_follow_harbor(self) -> None:
         trial = {"agent": {"override_timeout_sec": 2000, "max_timeout_sec": 1800}, "timeout_multiplier": 0.5}
@@ -389,7 +394,7 @@ class TrialTimeout(unittest.TestCase):
         seen = self.run_with(None, {"agent": {}}, {})
         default = int(agent_mod.DEFAULT_AGENT_TIMEOUT_SEC)
         expect(seen["timeout_sec"] == default, f"no task.toml falls back to the default (got {seen['timeout_sec']!r})")
-        expect(self.budget(seen) == str(default - agent_mod.FINAL_TURN_ROOM_S), f"budget fills the room: {seen}")
+        expect(self.budget(seen) == str(default - agent_mod.TEARDOWN_ROOM_S), f"budget fills the room: {seen}")
 
 
 if __name__ == "__main__":

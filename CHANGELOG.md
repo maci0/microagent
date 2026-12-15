@@ -14,6 +14,13 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Changed
+
+- The Harbor adapter leaves 60 s between the budget and the agent timeout instead of 360 s,
+  so a 900 s task runs an 840 s budget where it ran 540 s. The 300 s final-push grace no
+  longer comes out of working time: harbor grades a run killed at its timeout, and writes
+  are atomic renames.
+
 ## [0.68.0] - 2026-12-15
 
 ### Added

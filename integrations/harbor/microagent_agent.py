@@ -87,13 +87,13 @@ DEFAULT_MAX_TURNS = "1200"
 # trial names one, and the ceiling the budget is derived from. Spelled once for
 # the same reason as the turn ceiling.
 DEFAULT_AGENT_TIMEOUT_SEC = "1500"
-# The grace the binary allows its forced final push to run past the budget
-# (`final_push_grace_s` in src/main.zig). A run that reaches its budget can
-# spend this much longer, so a room smaller than it leaves the caller's timeout
-# landing in the middle of the last turn, which is the fault the room exists to
-# prevent. ROOM_S is that grace plus a minute for the container teardown.
-FINAL_PUSH_GRACE_S = 300
-FINAL_TURN_ROOM_S = FINAL_PUSH_GRACE_S + 60
+# The time the budget leaves before the caller's timeout, for the binary to
+# exit and report its usage. The binary's 300 s final-push grace
+# (`final_push_grace_s` in src/main.zig) is not reserved: a run killed at the
+# timeout is still graded (harbor's AgentTimeoutError has should_grade) and
+# file writes are atomic renames, so reserving it only cut every trial's
+# working time, a 900 s task to 540 s, while other harnesses run to the timeout.
+TEARDOWN_ROOM_S = 60
 # The status microagent exits with when a run stopped at a ceiling rather than
 # finishing: a budget, a turn limit, or an empty provider response. The work it
 # did is still on disk, so the verifier scores it rather than reading an
@@ -504,7 +504,7 @@ def base_url() -> str:
 
 def working_budget(agent_timeout: int) -> int:
     """The agent's working time for a given hard timeout: the operator's budget
-    if one is set and fits, else the timeout less the room the last turn needs.
+    if one is set and fits, else the timeout less the teardown room.
 
     One derivation, read by `validate_env` and by `run`, so the budget a run is
     checked for is the one it is given; the room itself is spelled once above.
@@ -515,7 +515,7 @@ def working_budget(agent_timeout: int) -> int:
     by `validate_env` rather than answered with a budget of zero, so the two
     cannot disagree about which timeouts are workable.
     """
-    room = max(1, agent_timeout - FINAL_TURN_ROOM_S)
+    room = max(1, agent_timeout - TEARDOWN_ROOM_S)
     asked = asked_budget()
     return room if asked is None else min(asked, room)
 
@@ -577,11 +577,11 @@ def validate_env() -> None:
     # exception rather than scored on the tree it left. Refused here, where the
     # reason is printed at the command line rather than from a job log nobody is
     # watching.
-    if agent_timeout <= FINAL_TURN_ROOM_S:
+    if agent_timeout <= TEARDOWN_ROOM_S:
         raise RuntimeError(
             f"MICROAGENT_AGENT_TIMEOUT_SEC={agent_timeout} leaves no working time inside it: the "
-            f"last turn needs {FINAL_TURN_ROOM_S}s after the budget, so the timeout must be more "
-            f"than {FINAL_TURN_ROOM_S}, or the run is killed mid-turn and scored as an exception"
+            f"binary needs {TEARDOWN_ROOM_S}s after the budget to exit, so the timeout must be more "
+            f"than {TEARDOWN_ROOM_S}"
         )
     reasoning_effort()
     provider_order()
@@ -942,11 +942,11 @@ class Microagent(BaseAgent):
         # checked here rather than handed over as strings the container refuses
         # after an upload and a container start. The budget is the agent's
         # working time, so it is as large as the caller's timeout allows, less
-        # room for the last turn to land: a budget equal to the timeout is a run
+        # room for the binary to exit: a budget equal to the timeout is a run
         # killed mid-turn, and one far below it is working time thrown away.
         # `working_budget` is the derivation `validate_env` checked, so the
         # budget refused at the command line is the one this run is given.
-        # Refused here too, not clamped: a timeout at or under the last-turn
+        # Refused here too, not clamped: a timeout at or under the teardown
         # room leaves no working time to clamp to, and `max(1, ...)` would
         # hand the binary a one-second budget inside a run nobody chose
         # rather than naming the timeout that cannot hold one.
@@ -959,10 +959,10 @@ class Microagent(BaseAgent):
         else:
             agent_timeout = trial_timeout
             self.logger.info("agent timeout %ss from the trial's task timeout", agent_timeout)
-        if agent_timeout <= FINAL_TURN_ROOM_S:
+        if agent_timeout <= TEARDOWN_ROOM_S:
             raise RuntimeError(
                 f"MICROAGENT_AGENT_TIMEOUT_SEC={agent_timeout} leaves no working time after the "
-                f"{FINAL_TURN_ROOM_S}s last-turn room: raise the timeout above {FINAL_TURN_ROOM_S}s"
+                f"{TEARDOWN_ROOM_S}s teardown room: raise the timeout above {TEARDOWN_ROOM_S}s"
             )
         working = working_budget(agent_timeout)
         asked_for = asked_budget()
@@ -974,10 +974,10 @@ class Microagent(BaseAgent):
         if asked_for is not None and working < asked_for:
             self.logger.warning(
                 "MICROAGENT_BUDGET_SECONDS=%d exceeds the working time the %ds agent timeout "
-                "leaves after the %ds last-turn room: running with %ss",
+                "leaves after the %ds teardown room: running with %ss",
                 asked_for,
                 agent_timeout,
-                FINAL_TURN_ROOM_S,
+                TEARDOWN_ROOM_S,
                 budget,
             )
         command = " ".join(

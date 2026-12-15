@@ -71,9 +71,8 @@ defaults below when those variables are unset:
 | `deepswe` | 5000 s | 4600 s | none |
 | `swebench` | 2900 s | 2700 s | none |
 
-The adapter caps each requested budget at the in-container cap minus 360 s.
-At these defaults, the effective TB2 budget is 520 s and SWE-bench is 2540 s;
-the other requested budgets fit without reduction.
+The adapter caps each requested budget at the in-container cap minus 60 s;
+every requested budget above fits without reduction.
 
 A kimi arm exists and needs `PROVIDER=deepseek` or `PROVIDER=nvidia`.
 
@@ -100,7 +99,7 @@ command that regenerates the lock is in the comment at the top of
 | `MICROAGENT_API_KEY` | provider key, passed to the container process only. It is required, and a host without it is told so before the container starts |
 | `MICROAGENT_BASE_URL` | OpenAI-compatible endpoint (default OpenRouter); https, or http on loopback, because the key goes to it in the clear, and a url the binary refuses stops the run here |
 | `MICROAGENT_CONFIG` | set by the adapter, not read from the host: the container gets a config that turns the four remote tool presets off, disabling those remote tools; other network access depends on the task environment |
-| `MICROAGENT_BUDGET_SECONDS` | elapsed-time budget inside the container, read from the monotonic clock (default: the agent timeout less 360 s), capped at that same value |
+| `MICROAGENT_BUDGET_SECONDS` | elapsed-time budget inside the container, read from the monotonic clock (default: the agent timeout less 60 s), capped at that same value |
 | `MICROAGENT_MAX_TURNS` | `--max-turns` passed to the binary (default 1200; the binary's own default is 1000) |
 | `MICROAGENT_REASONING_EFFORT` | `minimal`, `low`, `medium`, `high`, `xhigh` or `none`; reasoning models otherwise spend the whole budget thinking. A level the binary does not have stops the run here |
 | `MICROAGENT_MAX_TOKENS` | generation ceiling passed to the binary (its own default when unset); a low account balance is answered with `402 ... you can only afford N`, and asking for less is the only lever |
@@ -137,7 +136,7 @@ adapter passes the host value as `--max-turns`; it does not export
 ### The budget cap
 
 The budget is the agent's working time, so the adapter takes the smaller of
-`MICROAGENT_BUDGET_SECONDS` and the agent timeout less 360 s, floored at one
+`MICROAGENT_BUDGET_SECONDS` and the agent timeout less 60 s, floored at one
 second; with no `MICROAGENT_BUDGET_SECONDS` it takes the latter. A run whose
 budget was cut says so on the job log with both numbers, because a score is
 read from that log.
@@ -149,16 +148,17 @@ deadline for the trial, the one other harnesses run under: the agent's
 does not hand it to the agent, so the adapter reads the trial's `config.json`
 and the task's `task.toml`; when either is missing it uses 1500.
 
-The 360 s is the binary's own 300 s grace on the forced final push plus a
-minute for teardown. A run that reaches its budget keeps going for that grace,
-so less room puts the caller's timeout in the middle of the last turn. A
-task timeout of 900 s runs a 540 s budget, one of 3600 s runs 3240 s, and
-`MICROAGENT_BUDGET_SECONDS=1200` under a 1500 s timeout is capped to 1140.
+The 60 s is room for the binary to exit and report its usage. The binary's
+300 s grace on the forced final push is not reserved: a run killed at the
+timeout is still graded (harbor records `AgentTimeoutError` with a grade), and
+file writes are atomic renames, so the kill cannot leave a half-written file.
+A task timeout of 900 s runs an 840 s budget, one of 3600 s runs 3540 s, and
+`MICROAGENT_BUDGET_SECONDS=1500` under a 1500 s timeout is capped to 1440.
 
 The floor is one second, not a minute, because a floor larger than the timeout
 allows hands a 60 s budget to a 30 s timeout: the container is killed 30 s in
 and the run is recorded as an exception rather than scored on the tree it left.
-A timeout that leaves no room after the grace is refused before the container
+A timeout that leaves no room after those 60 s is refused before the container
 starts, rather than answered with a budget the caller's timeout expires inside.
 
 A run that still reaches the caller's timeout is scored on the tree it left
