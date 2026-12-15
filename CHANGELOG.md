@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.68.0] - 2026-12-15
+
 ### Added
 
 - `guard_credentials` in the config file switches every tool's credentials-file refusal,
@@ -5092,7 +5094,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.67.1...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.68.0...HEAD
+[0.68.0]: https://github.com/maci0/microagent/compare/v0.67.1...v0.68.0
 [0.67.1]: https://github.com/maci0/microagent/compare/v0.67.0...v0.67.1
 [0.67.0]: https://github.com/maci0/microagent/compare/v0.66.0...v0.67.0
 [0.66.0]: https://github.com/maci0/microagent/compare/v0.65.0...v0.66.0
