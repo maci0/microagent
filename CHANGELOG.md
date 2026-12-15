@@ -14,6 +14,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Changed
+
+- The Harbor adapter runs each trial under harbor's own agent timeout for the task
+  (`task.toml` `[agent] timeout_sec`, with the trial's override, cap and multiplier)
+  instead of a fixed 1500 s, and an unset `MICROAGENT_BUDGET_SECONDS` now means that
+  timeout less 360 s instead of 600 s. Before, every FrontierHarness task (900 s to
+  8 h) ran a 600 s budget while other harnesses got the full window.
+  `MICROAGENT_AGENT_TIMEOUT_SEC` and `MICROAGENT_BUDGET_SECONDS` still override both.
+
 ## [0.67.1] - 2026-12-15
 
 ### Fixed

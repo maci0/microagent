@@ -283,5 +283,72 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 raise AssertionError(f"version line {line!r} passed the shipped-mode guard")
 
 
+class TrialTimeout(unittest.TestCase):
+    """The run takes harbor's deadline for the task, not a fixed default."""
+
+    def run_with(self, task_toml: str | None, trial: dict[str, object], env: dict[str, str]) -> dict[str, object]:
+        class _Result:
+            stdout = ""
+            stderr = ""
+            return_code = 0
+
+        class _Context:
+            n_input_tokens: object = None
+            n_cache_tokens: object = None
+            n_output_tokens: object = None
+            metadata: object = None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "environment").mkdir()
+            if task_toml is not None:
+                (root / "task.toml").write_text(task_toml)
+            (root / "config.json").write_text(agent_mod.json.dumps(trial))
+            seen: dict[str, object] = {}
+
+            class _Env:
+                environment_dir = root / "environment"
+                trial_paths = types.SimpleNamespace(config_path=root / "config.json")
+
+                async def exec(self, **kwargs: object) -> _Result:
+                    seen.update(kwargs)
+                    return _Result()
+
+            agent = agent_mod.Microagent(logs_dir=root, model_name="m")
+            base = {"MICROAGENT_API_KEY": "k", "MICROAGENT_BASE_URL": "https://example.invalid"}
+            with unittest.mock.patch.dict(agent_mod.os.environ, {**base, **env}, clear=True):
+                # because: _Env and _Context are the local stand-ins for Harbor's BaseEnvironment and AgentContext
+                asyncio.run(agent.run("instruction", _Env(), _Context()))  # type: ignore[arg-type]
+            return seen
+
+    def budget(self, seen: dict[str, object]) -> str:
+        words = str(seen["command"]).split()
+        return words[words.index("--budget") + 1]
+
+    def test_task_timeout_sets_budget_and_exec_timeout(self) -> None:
+        seen = self.run_with("[agent]\ntimeout_sec = 3600.0\n", {"agent": {}, "timeout_multiplier": 1.0}, {})
+        expect(seen["timeout_sec"] == 3600, f"exec timeout is the task's (got {seen['timeout_sec']!r})")
+        expect(self.budget(seen) == str(3600 - agent_mod.FINAL_TURN_ROOM_S), f"budget fills the room: {seen}")
+
+    def test_override_cap_and_multiplier_follow_harbor(self) -> None:
+        trial = {"agent": {"override_timeout_sec": 2000, "max_timeout_sec": 1800}, "timeout_multiplier": 0.5}
+        seen = self.run_with("[agent]\ntimeout_sec = 28800.0\n", trial, {})
+        expect(seen["timeout_sec"] == 900, f"min(override, max) x multiplier (got {seen['timeout_sec']!r})")
+        trial = {"agent": {}, "timeout_multiplier": 4.0, "agent_timeout_multiplier": 2.0}
+        seen = self.run_with("[agent]\ntimeout_sec = 900.0\n", trial, {})
+        expect(seen["timeout_sec"] == 1800, f"the agent multiplier wins (got {seen['timeout_sec']!r})")
+
+    def test_operator_values_win_and_missing_task_falls_back(self) -> None:
+        task = "[agent]\ntimeout_sec = 3600.0\n"
+        seen = self.run_with(task, {"agent": {}}, {"MICROAGENT_AGENT_TIMEOUT_SEC": "1000"})
+        expect(seen["timeout_sec"] == 1000, f"operator timeout wins (got {seen['timeout_sec']!r})")
+        seen = self.run_with(task, {"agent": {}}, {"MICROAGENT_BUDGET_SECONDS": "600"})
+        expect(self.budget(seen) == "600", f"operator budget wins under a larger room: {seen}")
+        seen = self.run_with(None, {"agent": {}}, {})
+        default = int(agent_mod.DEFAULT_AGENT_TIMEOUT_SEC)
+        expect(seen["timeout_sec"] == default, f"no task.toml falls back to the default (got {seen['timeout_sec']!r})")
+        expect(self.budget(seen) == str(default - agent_mod.FINAL_TURN_ROOM_S), f"budget fills the room: {seen}")
+
+
 if __name__ == "__main__":
     unittest.main()

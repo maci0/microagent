@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -32,6 +33,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import tomllib
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -81,11 +83,9 @@ DEFAULT_BASE_URL = "https://openrouter.ai/api/v1"
 # guards that). Spelled once: setup checks it and run passes it, so a default one
 # of the two missed is a run checked for one ceiling and given another.
 DEFAULT_MAX_TURNS = "1200"
-# Keep the agent's own budget under harbor's per-task agent timeout, so
-# microagent stops deliberately instead of being killed mid-turn.
-DEFAULT_BUDGET_SECONDS = "600"
-# The hard cap on the in-container process, and the ceiling the budget is
-# derived from. Spelled once for the same reason as the turn ceiling.
+# The hard cap on the in-container process when neither the operator nor the
+# trial names one, and the ceiling the budget is derived from. Spelled once for
+# the same reason as the turn ceiling.
 DEFAULT_AGENT_TIMEOUT_SEC = "1500"
 # The grace the binary allows its forced final push to run past the budget
 # (`final_push_grace_s` in src/main.zig). A run that reaches its budget can
@@ -460,7 +460,7 @@ def base_url() -> str:
 
 def working_budget(agent_timeout: int) -> int:
     """The agent's working time for a given hard timeout: the operator's budget
-    if it fits, else the timeout less the room the last turn needs.
+    if one is set and fits, else the timeout less the room the last turn needs.
 
     One derivation, read by `validate_env` and by `run`, so the budget a run is
     checked for is the one it is given; the room itself is spelled once above.
@@ -471,16 +471,40 @@ def working_budget(agent_timeout: int) -> int:
     by `validate_env` rather than answered with a budget of zero, so the two
     cannot disagree about which timeouts are workable.
     """
-    room = agent_timeout - FINAL_TURN_ROOM_S
-    return min(asked_budget(), max(1, room))
+    room = max(1, agent_timeout - FINAL_TURN_ROOM_S)
+    asked = asked_budget()
+    return room if asked is None else min(asked, room)
 
 
-def asked_budget() -> int:
-    """The budget the operator asked for, read once wherever the run compares
-    it against the room the timeout leaves: `working_budget` and the warning
-    that names a cut budget each read it for themselves before, so one run
-    parsed (and strip-checked) the same variable twice."""
-    return int_env("MICROAGENT_BUDGET_SECONDS", DEFAULT_BUDGET_SECONDS)
+def asked_budget() -> int | None:
+    """The budget the operator asked for, or None when none is set and the run
+    gets all the working time its timeout leaves."""
+    value = optional_ceiling("MICROAGENT_BUDGET_SECONDS")
+    return None if value is None else int(value)
+
+
+def harbor_agent_timeout(environment: BaseEnvironment) -> int | None:
+    """Harbor's own deadline for this trial's agent phase, derived the way
+    harbor 0.28's `Trial._compute_agent_timeout_sec` does: the agent's
+    `override_timeout_sec`, else the task's `[agent] timeout_sec`, capped at
+    `max_timeout_sec`, times the agent multiplier, else the job's. Harbor hands
+    the agent neither number, so they are read from the trial's `config.json`
+    and the `task.toml` beside the environment directory. None when either file
+    or the task's timeout is missing."""
+    try:
+        trial = json.loads(Path(environment.trial_paths.config_path).read_text(encoding="utf-8"))
+        with (Path(environment.environment_dir).parent / "task.toml").open("rb") as f:
+            task = tomllib.load(f)
+    except (AttributeError, OSError, ValueError):
+        return None
+    agent = trial.get("agent") or {}
+    base = agent.get("override_timeout_sec") or (task.get("agent") or {}).get("timeout_sec")
+    if not base:
+        return None
+    multiplier = trial.get("agent_timeout_multiplier")
+    if multiplier is None:
+        multiplier = trial.get("timeout_multiplier", 1.0)
+    return int(min(base, agent.get("max_timeout_sec") or math.inf) * multiplier)
 
 
 def validate_env() -> None:
@@ -502,7 +526,7 @@ def validate_env() -> None:
     """
     api_key()
     int_env("MICROAGENT_MAX_TURNS", DEFAULT_MAX_TURNS)
-    int_env("MICROAGENT_BUDGET_SECONDS", DEFAULT_BUDGET_SECONDS)
+    asked_budget()
     agent_timeout = int_env("MICROAGENT_AGENT_TIMEOUT_SEC", DEFAULT_AGENT_TIMEOUT_SEC)
     # A timeout that does not exceed the room has no working time to give: the
     # run would start, be killed inside its first turn, and be recorded as an
@@ -880,7 +904,15 @@ class Microagent(BaseAgent):
         # room leaves no working time to clamp to, and `max(1, ...)` would
         # hand the binary a one-second budget inside a run nobody chose
         # rather than naming the timeout that cannot hold one.
-        agent_timeout = int_env("MICROAGENT_AGENT_TIMEOUT_SEC", DEFAULT_AGENT_TIMEOUT_SEC)
+        # Without an operator timeout the run takes harbor's own deadline for
+        # the task, the one every other harness runs under: a fixed default
+        # cut 15 minute to 8 hour tasks to a 600 s budget.
+        trial_timeout = None if trimmed_env("MICROAGENT_AGENT_TIMEOUT_SEC") else harbor_agent_timeout(environment)
+        if trial_timeout is None:
+            agent_timeout = int_env("MICROAGENT_AGENT_TIMEOUT_SEC", DEFAULT_AGENT_TIMEOUT_SEC)
+        else:
+            agent_timeout = trial_timeout
+            self.logger.info("agent timeout %ss from the trial's task timeout", agent_timeout)
         if agent_timeout <= FINAL_TURN_ROOM_S:
             raise RuntimeError(
                 f"MICROAGENT_AGENT_TIMEOUT_SEC={agent_timeout} leaves no working time after the "
@@ -893,7 +925,7 @@ class Microagent(BaseAgent):
         # the job log and a budget the operator set and did not get is a run
         # scored under working time nobody chose. Named here, once, with both
         # numbers, so the log says which knob was cut and to what.
-        if working < asked_for:
+        if asked_for is not None and working < asked_for:
             self.logger.warning(
                 "MICROAGENT_BUDGET_SECONDS=%d exceeds the working time the %ds agent timeout "
                 "leaves after the %ds last-turn room: running with %ss",

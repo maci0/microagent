@@ -100,14 +100,14 @@ command that regenerates the lock is in the comment at the top of
 | `MICROAGENT_API_KEY` | provider key, passed to the container process only. It is required, and a host without it is told so before the container starts |
 | `MICROAGENT_BASE_URL` | OpenAI-compatible endpoint (default OpenRouter); https, or http on loopback, because the key goes to it in the clear, and a url the binary refuses stops the run here |
 | `MICROAGENT_CONFIG` | set by the adapter, not read from the host: the container gets a config that turns the four remote tool presets off, disabling those remote tools; other network access depends on the task environment |
-| `MICROAGENT_BUDGET_SECONDS` | elapsed-time budget inside the container, read from the monotonic clock (default 600), capped at `MICROAGENT_AGENT_TIMEOUT_SEC` less 360 s |
+| `MICROAGENT_BUDGET_SECONDS` | elapsed-time budget inside the container, read from the monotonic clock (default: the agent timeout less 360 s), capped at that same value |
 | `MICROAGENT_MAX_TURNS` | `--max-turns` passed to the binary (default 1200; the binary's own default is 1000) |
 | `MICROAGENT_REASONING_EFFORT` | `minimal`, `low`, `medium`, `high`, `xhigh` or `none`; reasoning models otherwise spend the whole budget thinking. A level the binary does not have stops the run here |
 | `MICROAGENT_MAX_TOKENS` | generation ceiling passed to the binary (its own default when unset); a low account balance is answered with `402 ... you can only afford N`, and asking for less is the only lever |
 | `MICROAGENT_MAX_SPEND_TOKENS` | billed-token ceiling passed to the binary (no ceiling when unset), which warns on stderr once 80% of it is spent. Applies independently to each trial; it does not impose an aggregate sweep budget |
 | `MICROAGENT_STALL_TIMEOUT` | seconds the response socket may stay silent before the read fails, 1 to 600, passed to the binary (its own 120 s default when unset). Raise it for a provider slow to a first token on a large prompt: NVIDIA NIM took over two minutes on one, and the run died of the default rather than of its own answer |
 | `MICROAGENT_CA_BUNDLE` | PEM file to upload as the container's trust store, else `SSL_CERT_FILE`, else the host's system store |
-| `MICROAGENT_AGENT_TIMEOUT_SEC` | hard cap on the in-container process (default 1500), and the ceiling the budget is derived from |
+| `MICROAGENT_AGENT_TIMEOUT_SEC` | hard cap on the in-container process, and the ceiling the budget is derived from (default: harbor's agent timeout for the trial, else 1500) |
 | `MICROAGENT_BINARY` | path to the static binary, if not next to this file; build it `ReleaseSmall` (`make musl` does), because a scored run in another mode reads as the shipped mode's score |
 | `MICROAGENT_VERSION` | version string reported to harbor, if not the binary's own |
 
@@ -135,16 +135,23 @@ adapter passes the host value as `--max-turns`; it does not export
 ### The budget cap
 
 The budget is the agent's working time, so the adapter takes the smaller of
-`MICROAGENT_BUDGET_SECONDS` and `MICROAGENT_AGENT_TIMEOUT_SEC` less 360 s,
-floored at one second. A run whose budget was cut says so on the job log with
-both numbers, because a score is read from that log.
+`MICROAGENT_BUDGET_SECONDS` and the agent timeout less 360 s, floored at one
+second; with no `MICROAGENT_BUDGET_SECONDS` it takes the latter. A run whose
+budget was cut says so on the job log with both numbers, because a score is
+read from that log.
+
+With no `MICROAGENT_AGENT_TIMEOUT_SEC`, the agent timeout is harbor's own
+deadline for the trial, the one other harnesses run under: the agent's
+`override_timeout_sec`, else the task's `[agent] timeout_sec`, capped at
+`max_timeout_sec`, times the agent timeout multiplier, else the job's. Harbor
+does not hand it to the agent, so the adapter reads the trial's `config.json`
+and the task's `task.toml`; when either is missing it uses 1500.
 
 The 360 s is the binary's own 300 s grace on the forced final push plus a
 minute for teardown. A run that reaches its budget keeps going for that grace,
-so less room puts the caller's timeout in the middle of the last turn. At the
-defaults the budget stays 600 against the 1500 s timeout, since 600 is the
-smaller. A task timeout of 900 s runs a 540 s budget, and
-`MICROAGENT_BUDGET_SECONDS=1200` under the default timeout is capped to 1140.
+so less room puts the caller's timeout in the middle of the last turn. A
+task timeout of 900 s runs a 540 s budget, one of 3600 s runs 3240 s, and
+`MICROAGENT_BUDGET_SECONDS=1200` under a 1500 s timeout is capped to 1140.
 
 The floor is one second, not a minute, because a floor larger than the timeout
 allows hands a 60 s budget to a 30 s timeout: the container is killed 30 s in
