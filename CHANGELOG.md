@@ -14,9 +14,39 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.67.0] - 2026-12-15
+
 ### Changed
 
+- **Stream-drop resilience, prompt steering, and FrontierHarness Eval v1.1.0 benchmarks**
+  (`src/main.zig`, `src/conversation.zig`, `src/tool.zig`, `README.md`,
+  `bench/gen_frontier_chart.py`, `docs/charts/frontier-harness-muse.svg`,
+  `docs/benchmarks/frontier-harness-muse.md`, `src/linux-x86_64.ld`):
+  - **Unbilled 0-token empty-stream retry** (`streamChatOnce` in `src/main.zig`): retries
+    (`error.StreamRetryable`) when a provider completes with zero content, zero tool calls,
+    zero billed prompt/completion tokens, and `finish_reason != "content_filter"`, while
+    preserving the billed empty-response `exit 3` contract.
+  - **Empty `[DONE]`-less truncated-stream retry** (`handleStreamEndCold` in `src/main.zig`):
+    retries when a stream ends without `[DONE]` before any content, tool calls, or
+    billed/reasoning tokens arrive (symmetric with `stream_error`), turning
+    `polyglot-rust-c` from `StreamTruncated` into a clean pass.
+  - **Prompt & glob-refusal guidance** (`src/conversation.zig`, `src/tool.zig`): steers the
+    model to prefer `write`/`edit` over `bash` heredocs, pass `timeout_ms` on hang-prone
+    commands, and keep reasoning/answers concise; adds an actionable `write`/wildcard hint on
+    `bash` credential-glob refusals without weakening enforcement.
+  - **FrontierHarness Eval v1.1.0 visual & reproduction guide** (`README.md`,
+    `docs/charts/frontier-harness-muse.svg`, `bench/gen_frontier_chart.py`,
+    `docs/benchmarks/frontier-harness-muse.md`): embeds the 24-task aggregate (`19/20 = 95.0%`
+    pass within 10-min cap, `87.8%` cache hit) and 5-task × 10-harness (`50`-trial) chart
+    (`#1` input tokens at `600.0k` and `#1` end-to-end wall time at `720.8 s`), plus a full
+    faster-VM reproduction guide for running all 62 tasks.
 - The lint gate runs ruff 0.17.7 and CI installs uv 0.13.15.
+
+### Fixed
+
+- Restored `--stall-timeout` single-attempt behavior in `streamChatOnce` (`src/main.zig`) by
+  retrying only empty-stream `error.ReadFailed` (not `error.Timeout`), fixing `check_timeouts`
+  in `bench/test_cli.py`.
 
 ### Security
 
@@ -5027,7 +5057,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.66.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.67.0...HEAD
+[0.67.0]: https://github.com/maci0/microagent/compare/v0.66.0...v0.67.0
 [0.66.0]: https://github.com/maci0/microagent/compare/v0.65.0...v0.66.0
 [0.65.0]: https://github.com/maci0/microagent/compare/v0.64.1...v0.65.0
 [0.64.1]: https://github.com/maci0/microagent/compare/v0.64.0...v0.64.1

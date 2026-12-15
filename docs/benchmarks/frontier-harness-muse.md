@@ -190,3 +190,205 @@ Expanded isolated Docker evaluation of `microagent` on `meta/muse-ember-1.1:free
   - **Heredoc / glob refusal hint (`90dff40`):** Re-running Wave 0 (`regex-log`, `fix-code-vulnerability`, `polyglot-c-py`) passed **3/3 (`1.000`, `0` exceptions)** and cut `FAILED bash in 0ms` heredoc/glob rejections from `2 → 1` on both `regex-log` and `polyglot-c-py`.
   - **Unbilled 0-token empty-stream retry (`a46bf33`):** Before the fix, `vulnerable-secret` aborted on Turn 1 in `1.07 s` with `0/0` tokens (`exit 3`) when OpenRouter returned an unbilled empty SSE stream. After adding `error.StreamRetryable` for unbilled 0-token empty streams (`prompt_tokens == 0 && completion_tokens == 0`, preserving the billed `exit 3` contract in `bench/test_cli.py`), re-running `vulnerable-secret` caught and retried the empty drop (`retrying in 1045ms (attempt 2/16)`), executed Turn 1 (`tree: /app`), and only stopped when Muse itself returned a billed empty refusal (`finish_reason: stop`) on Turn 2.
   - **Empty `[DONE]`-less truncated-stream retry (`fdb1052`):** Before the fix, `polyglot-rust-c` failed with `0.0` (`RuntimeError: StreamTruncated` at `103.0 s`) when OpenRouter closed the SSE stream without `[DONE]` after `0` content bytes, `0` tool calls, and `0` billed/reasoning tokens. Adding the symmetric retry check in `handleStreamEndCold` turned `polyglot-rust-c` into a **`1.0` clean PASS** (`165,493` in, `90.0%` cache hit, `256.0 s` agent / `296.2 s` wall, `0` exceptions).
+
+## 8. 5-Task × 10-Harness (50-Trial) Head-to-Head Aggregate
+
+Aggregated across all 10 harnesses on the 5 tasks run by every harness (`regex-log`, `fix-code-vulnerability`, `polyglot-c-py`, `fix-git`, `log-summary-date-ranges`; all **M**):
+
+| Harness | Pass | Input Tokens | Cache Hit | Agent Time | Setup + Verify | Total Wall |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`microagent` (latest)** | **5/5** | **599,969 (#1)** | **84.6%** | 558.5 s | **162.3 s (#1)** | **720.8 s (#1)** |
+| `codex` (`0.164.0`) | 5/5 | 717,479 | 77.9% | 440.9 s | 1,386.9 s | 1,827.8 s |
+| `claude-code` (`2.1.308`) | 5/5 | 825,985 | 80.9% | 358.7 s | 1,417.0 s | 1,775.7 s |
+| `kimi-code` (`2.3.1`) | 5/5 | 915,874 | 66.4% | 374.2 s | 473.7 s | 847.9 s |
+| `pi` (`1.4.0`) | 5/5 | 1,347,763 | 89.6% | 586.8 s | 553.8 s | 1,140.6 s |
+| `mini-swe-agent` (`2.4.6`) | 4/5 | 1,399,204 | 85.3% | 871.9 s | 580.1 s | 1,452.0 s |
+| `grok-build` (`1.0.67`) | 5/5 | 1,592,908 | 88.0% | 718.9 s | 324.0 s | 1,042.9 s |
+| `opencode` (`2.2.7`) | 5/5 | —\* | —\* | 522.7 s | 316.9 s | 839.6 s |
+| `oh-my-pi` (`18.12.6`) | 5/5 | —\* | —\* | 663.3 s | 718.0 s | 1,381.3 s |
+| `dsh-standard` (`0.2.1-rc.3`) | 4/5 | —\* | —\* | 545.3 s | 915.3 s | 1,460.6 s |
+
+*\*`opencode`, `oh-my-pi`, and `dsh-standard` run via Harbor's `command_agent.py`, which does not populate Harbor token fields.*
+
+## 9. Reproducing & Running the Full 62-Task Suite on a Faster VM
+
+### Recommended VM Sizing
+
+- **CPU / RAM:** `16–32 vCPU`, `32–64 GB RAM` (supports `-n 8..16` concurrent containers without CPU starvation).
+- **Disk:** `150+ GB SSD` (all 62 task Docker images + build layers; prune between waves with `docker image prune -f` if smaller).
+- **OS & Prerequisites:** Ubuntu 24.04 x86_64, Docker Engine (user in `docker` group), `git`, Python 3.12+, `uv`, and Zig `0.17.1`.
+- **Docker Hub rate limits:** Authenticate with `docker login` (or pre-pull standard library base images via `mirror.gcr.io/library/<image>` and `docker tag` them locally).
+
+### Step 1 — Build the Static `microagent` Binary
+
+```sh
+git clone https://github.com/maci0/microagent.git
+cd microagent
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl
+cp zig-out/bin/microagent /tmp/microagent-x86_64-linux-musl
+chmod +x /tmp/microagent-x86_64-linux-musl
+```
+
+### Step 2 — Install Harbor & FrontierHarness Eval v1.1.0
+
+```sh
+uv tool install harbor
+export PATH="$HOME/.local/bin:$PATH"
+
+mkdir -p ~/fh-bench && cd ~/fh-bench
+git clone --depth 1 --branch v1.1.0 https://github.com/frontier-harness-eval/eval.git fh-eval
+mkdir -p fh-tasks && cd fh-tasks
+harbor datasets download frontier-harness-eval/frontier-harness-eval
+```
+
+Verify that 62 `task.toml` files downloaded:
+
+```sh
+find ~/fh-bench/fh-tasks -name task.toml | wc -l   # 62
+```
+
+### Step 3 — Start the Host-Side LiteLLM Translation Proxy (For Competing Harnesses)
+
+Competing harnesses speak three different wire APIs (OpenAI Chat Completions, Anthropic Messages, OpenAI Responses). A host-side LiteLLM proxy routes all three to the exact same OpenRouter model and keeps your API key off competitor containers:
+
+```sh
+uv venv ~/fh-bench/proxy-venv
+uv pip install --python ~/fh-bench/proxy-venv/bin/python 'litellm[proxy]'
+
+cat > ~/fh-bench/proxy_config.yaml <<'YAML'
+model_list:
+  - model_name: "*"
+    litellm_params:
+      model: "openai/meta/muse-ember-1.1:free"
+      api_base: "https://openrouter.ai/api/v1"
+      api_key: "os.environ/OPENROUTER_API_KEY"
+      use_chat_completions_api: true
+litellm_settings:
+  drop_params: true
+general_settings:
+  dangerously_permit_weak_or_unset_master_key: true
+YAML
+
+export OPENROUTER_API_KEY="$(tr -d ' \r\n' < ~/openrouter.txt)"
+~/fh-bench/proxy-venv/bin/litellm \
+  --config ~/fh-bench/proxy_config.yaml \
+  --host 0.0.0.0 --port 4011 > ~/fh-bench/proxy.log 2>&1 &
+```
+
+Verify the Docker bridge gateway (usually `172.17.0.1`) can reach port `4011`:
+
+```sh
+curl -fsS http://172.17.0.1:4011/health/liveliness
+```
+
+*(Note: if your VM is behind a corporate/sandbox TLS-intercepting proxy, inject the host CA bundle into task Docker images before running Harbor, and pass `SSL_CERT_FILE=/etc/ssl/certs/host-ca.crt` so `curl`/`uv` inside verifiers trust the proxy.)*
+
+### Step 4 — Run `microagent` Across All 62 Tasks
+
+`microagent` enforces HTTPS for non-loopback endpoints, so it connects directly to OpenRouter (`https://openrouter.ai/api/v1`) using the same model and key:
+
+```sh
+export MICROAGENT_API_KEY="$(tr -d ' \r\n' < ~/openrouter.txt)"
+export MICROAGENT_BASE_URL="https://openrouter.ai/api/v1"
+export MICROAGENT_BINARY="/tmp/microagent-x86_64-linux-musl"
+export MICROAGENT_VERSION="0.67.0"
+export MICROAGENT_STALL_TIMEOUT="240"
+export PYTHONPATH="$PWD/integrations/harbor"
+
+harbor run \
+  -d "frontier-harness-eval/frontier-harness-eval" \
+  -a "microagent_agent:Microagent" \
+  -m "meta/muse-ember-1.1:free" \
+  -n 8 \
+  --timeout-multiplier 1.0 \
+  --jobs-dir ~/fh-bench/jobs \
+  --job-name "microagent-all62"
+```
+
+### Step 5 — Run All 10 Harnesses Head-to-Head Across All 62 Tasks
+
+Generate a Harbor job config from `fh-eval/suites/baseten-eval.json` pointing all 9 competing harnesses at `http://172.17.0.1:4011` (and `microagent` directly at `https://openrouter.ai/api/v1`), then run with `PYTHONPATH` including both `fh-eval` (for `adapters.command_agent`) and `integrations/harbor`:
+
+```sh
+python3 - <<'PY'
+import json, os, re
+from pathlib import Path
+
+SUITE = Path.home() / "fh-bench/fh-eval/suites/baseten-eval.json"
+PROXY_HOST = "http://172.17.0.1:4011"
+MODEL_ID = "meta/muse-ember-1.1:free"
+ALIAS = "muse-ember-1.1"
+
+def expand(v, snips):
+    if isinstance(v, dict): return {k: expand(val, snips) for k, val in v.items()}
+    if isinstance(v, list):
+        out = []
+        for item in v:
+            if isinstance(item, str) and re.fullmatch(r"@[\w-]+", item):
+                out.extend(expand(snips[item[1:]], snips))
+            else:
+                out.append(expand(item, snips))
+        return out
+    return v
+
+def rewrite(obj, stub):
+    if isinstance(obj, dict): return {k: rewrite(v, stub) for k, v in obj.items()}
+    if isinstance(obj, list): return [rewrite(v, stub) for v in obj]
+    if isinstance(obj, str):
+        return obj.replace("http://127.0.0.1:4011", PROXY_HOST).replace("${PROVIDER_STUB_KEY}", stub)
+    return obj
+
+suite = json.loads(SUITE.read_text().replace("{model_id}", MODEL_ID).replace("{alias}", ALIAS))
+defaults, snippets = suite["agent_defaults"], suite["snippets"]
+wanted_b = {"pi", "codex", "claude-code", "grok-build", "kimi-code", "mini-swe-agent"}
+wanted_c = {"oh-my-pi", "dsh-standard", "opencode"}
+
+agents = [{
+    "import_path": "microagent_agent:Microagent",
+    "model_name": MODEL_ID,
+}]
+seen_c = set()
+for a in suite["agents"]:
+    name = a.get("name")
+    h = (a.get("kwargs") or {}).get("harness", "")
+    tag = name if name in wanted_b else (h if a.get("import_path") and h in wanted_c and h not in seen_c else None)
+    if not tag:
+        continue
+    if tag in wanted_c:
+        seen_c.add(tag)
+    m = {**defaults, **a}
+    for k in ("env", "kwargs"):
+        m[k] = {**defaults.get(k, {}), **a.get(k, {})}
+    m["kwargs"] = expand(m["kwargs"], snippets)
+    agents.append(rewrite(m, f"stub-{tag}"))
+
+cfg = {
+    "job_name": "muse-10h-all62",
+    "jobs_dir": str(Path.home() / "fh-bench/jobs"),
+    "n_attempts": 1,
+    "timeout_multiplier": 1.0,
+    "orchestrator": {"type": "local", "n_concurrent_trials": 8},
+    "environment": {"type": "docker", "delete": True},
+    "agents": agents,
+    "datasets": [{"name": "frontier-harness-eval/frontier-harness-eval"}],
+}
+Path.home().joinpath("fh-bench/muse-10h-all62.json").write_text(json.dumps(cfg, indent=2))
+print(f"Wrote job config with {len(agents)} harnesses")
+PY
+
+export PYTHONPATH="$HOME/fh-bench/fh-eval:$PWD/integrations/harbor"
+harbor run -c ~/fh-bench/muse-10h-all62.json
+```
+
+### Step 6 — Summarize Results & Regenerate the README Chart
+
+```sh
+python3 integrations/harbor/summarize.py ~/fh-bench/jobs/muse-10h-all62
+python3 bench/gen_frontier_chart.py
+```
+
+### Operational Tips for Full 62-Task Runs
+
+- **Concurrency vs provider rate limits:** On OpenRouter `:free`, keep `-n 4..6` to avoid HTTP `429 ApiRateLimitError`; on a paid or dedicated endpoint, `-n 12..16` saturates a 16–32 vCPU VM cleanly.
+- **Full timeouts:** Always use `--timeout-multiplier 1.0` on a dedicated VM so long-horizon tasks (`filter-js-from-html`, `large-scale-text-editing`, `schemelike-metacircular-eval`, `caffe-cifar-10`, `fix-ocaml-gc`) get their full 1,200–3,600 s windows.
+- **Resuming / retrying rate-limited trials:** Harbor saves per-trial `result.json` incrementally under `--jobs-dir/<job_name>/<task>__<id>/`, so you can inspect results live with `harbor view ~/fh-bench/jobs` and re-run only failed/429 tasks with `-t <task_name>`.
