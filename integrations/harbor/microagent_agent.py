@@ -424,14 +424,29 @@ def provider_order() -> list[str] | None:
     return names
 
 
+def guard_credentials() -> bool:
+    """`MICROAGENT_GUARD_CREDENTIALS`, `true` (the default) or `false`. `false`
+    writes `guard_credentials = false` into the container's config, turning
+    off the binary's credentials-file refusals the way the other harnesses run
+    with their permission checks bypassed. Any other value stops the run here."""
+    value = trimmed_env("MICROAGENT_GUARD_CREDENTIALS")
+    if not value or value == "true":
+        return True
+    if value == "false":
+        return False
+    raise RuntimeError(f"MICROAGENT_GUARD_CREDENTIALS must be true or false, got {value!r}")
+
+
 def bench_config() -> str:
     """The config the container runs under: the remote tool presets off, and
-    the provider pin when one is set. Top-level keys precede the tables."""
+    the credential guard and provider pin when set. Top-level keys precede
+    the tables."""
+    head = "" if guard_credentials() else "guard_credentials = false\n"
     names = provider_order()
-    if names is None:
-        return BENCH_CONFIG
-    order = ", ".join(json.dumps(name) for name in names)
-    return f"provider_order = [{order}]\nprovider_fallbacks = false\n" + BENCH_CONFIG
+    if names is not None:
+        order = ", ".join(json.dumps(name) for name in names)
+        head += f"provider_order = [{order}]\nprovider_fallbacks = false\n"
+    return head + BENCH_CONFIG
 
 
 def is_loopback(host: str) -> bool:
@@ -569,6 +584,7 @@ def validate_env() -> None:
         )
     reasoning_effort()
     provider_order()
+    guard_credentials()
     max_tokens()
     spend_ceiling()
     base_url()

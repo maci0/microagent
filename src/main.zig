@@ -818,6 +818,7 @@ fn runMain(init: std.process.Init) !u8 {
     if (loaded.conversation_soft_limit) |limit| opts.conversation_soft_limit = limit;
     opts.provider_order = loaded.provider_order;
     opts.provider_fallbacks = loaded.provider_fallbacks;
+    tool_mod.setCredentialGuard(loaded.guard_credentials);
     opts.rate_limit_attempts = loaded.rate_limit_attempts;
     opts.rate_limit_backoff_ms = loaded.rate_limit_backoff_ms;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);
@@ -3232,6 +3233,7 @@ const LoadedConfig = struct {
     conversation_soft_limit: ?usize = null,
     provider_order: []const []const u8,
     provider_fallbacks: ?bool,
+    guard_credentials: bool,
     rate_limit_attempts: u32,
     rate_limit_backoff_ms: u32,
     /// The skill directories the config file named, or null when it named
@@ -3289,6 +3291,7 @@ fn fromConfig(parsed: config_mod.Config, source: ?[]const u8) LoadedConfig {
         .conversation_soft_limit = if (@hasField(config_mod.Config, "conversation_soft_limit")) parsed.conversation_soft_limit else null,
         .provider_order = parsed.provider_order,
         .provider_fallbacks = parsed.provider_fallbacks,
+        .guard_credentials = parsed.guard_credentials,
         .rate_limit_attempts = parsed.rate_limit_attempts,
         .rate_limit_backoff_ms = parsed.rate_limit_backoff_ms,
         .skills = parsed.skills,
@@ -11375,6 +11378,7 @@ test "a named config that cannot be read stops the run, a read one does not" {
         .prompt_cache = null,
         .provider_order = &.{},
         .provider_fallbacks = null,
+        .guard_credentials = true,
         .rate_limit_attempts = 0,
         .rate_limit_backoff_ms = 0,
         .skills = null,
@@ -14859,6 +14863,7 @@ fn runAcp(init: std.process.Init, args: []const []const u8) !u8 {
     if (loaded.conversation_soft_limit) |limit| opts.conversation_soft_limit = limit;
     opts.provider_order = loaded.provider_order;
     opts.provider_fallbacks = loaded.provider_fallbacks;
+    tool_mod.setCredentialGuard(loaded.guard_credentials);
     opts.rate_limit_attempts = loaded.rate_limit_attempts;
     opts.rate_limit_backoff_ms = loaded.rate_limit_backoff_ms;
     opts.headers = try loaded.impersonate.headers(arena, loaded.headers);

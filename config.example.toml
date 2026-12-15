@@ -79,6 +79,10 @@
 # provider_order = ["Anthropic", "OpenAI"]
 # provider_fallbacks = true
 
+# Credentials-file refusals in every tool (default true). false only in a
+# disposable container whose task handles keys; see docs/usage.md.
+# guard_credentials = false
+
 # HTTP 429 retries. Attempts include the first request (default 16, at least
 # 1). The wait before each retry is a Fibonacci number of steps (1, 1, 2, 3, 5,
 # ...) of rate_limit_backoff_ms (default 1000), capped at 60 s, plus up to half

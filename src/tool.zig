@@ -1735,6 +1735,7 @@ fn commandCredentialFlags(command: []const u8) struct { has_path: bool, has_quot
 }
 
 fn credentialInCommand(arena: std.mem.Allocator, command: []const u8) ?[]const u8 {
+    if (!credential_guard.load(.acquire)) return null;
     const flags = commandCredentialFlags(command);
     if (!flags.has_path and !flags.has_quote_or_brace) return null;
     if (flags.has_path) {
@@ -3798,6 +3799,7 @@ const path_sep = [_]u8{std.fs.path.sep};
 /// model-supplied text and never touches the filesystem before this runs, so
 /// the answer is a decision about the name, not about what opened.
 fn isCredentialPath(path: []const u8) bool {
+    if (!credential_guard.load(.acquire)) return false;
     // Every component, not just the leaf: `~/.secrets/openrouter` is named by a
     // directory the path only passes through, and `deploy/.env/prod` by a
     // directory the same exclusion set already hides from `search` and `git`.
@@ -3906,7 +3908,17 @@ fn isProcfsCredential(path: []const u8) bool {
     return false;
 }
 
+/// Whether the credentials-file refusals run. Cleared only by the config's
+/// `guard_credentials = false`, once before any tool runs; atomic because tool
+/// calls run on the `Io` thread pool.
+var credential_guard: std.atomic.Value(bool) = .init(true);
+
+pub fn setCredentialGuard(on: bool) void {
+    credential_guard.store(on, .release);
+}
+
 fn credentialPath(io: Io, arena: std.mem.Allocator, path: []const u8) ?[]const u8 {
+    if (!credential_guard.load(.acquire)) return null;
     if (isProcfsCredential(path)) return path;
     if (isCredentialPath(path)) return path;
     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -12697,4 +12709,29 @@ test "credential checks follow chains within the kernel symlink limit" {
     // link the model spelled: `!= null` would pass if the walk named an
     // intermediate link that is not itself a credential.
     try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, ".env" }), credentialPath(io, arena, path).?);
+}
+
+test "guard_credentials off lets read, write and bash reach a key file, and on refuses again" {
+    const io = std.testing.io;
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const key = try std.fs.path.join(arena, &.{ root, "server.key" });
+    const write_args = try arena.print("{{\"path\":\"{s}\",\"content\":\"KEYDATA\\n\"}}", .{key});
+    const read_args = try arena.print("{{\"path\":\"{s}\"}}", .{key});
+    const bash_args = try arena.print("{{\"command\":\"cat {s}\"}}", .{key});
+
+    setCredentialGuard(false);
+    defer setCredentialGuard(true);
+    try std.testing.expect(!std.mem.startsWith(u8, try dispatchWith(arena, "write", write_args, &.{}, &.{}), "refused:"));
+    try std.testing.expect(std.mem.indexOf(u8, try dispatchWith(arena, "read", read_args, &.{}, &.{}), "KEYDATA") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try dispatchWith(arena, "bash", bash_args, &.{}, &.{}), "KEYDATA") != null);
+
+    setCredentialGuard(true);
+    for ([_][]const u8{ "write", "read", "bash" }, [_][]const u8{ write_args, read_args, bash_args }) |name, args| {
+        try std.testing.expect(std.mem.startsWith(u8, try dispatchWith(arena, name, args, &.{}, &.{}), "refused:"));
+    }
 }

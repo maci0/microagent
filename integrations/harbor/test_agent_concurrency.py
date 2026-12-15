@@ -297,6 +297,21 @@ class ProviderOrder(unittest.TestCase):
         )
         expect(self.config_for(None) == agent_mod.BENCH_CONFIG, "unset leaves the config unpinned")
 
+    def test_guard_off_is_written_and_bad_values_refused(self) -> None:
+        env = {"MICROAGENT_GUARD_CREDENTIALS": "false", "MICROAGENT_PROVIDER_ORDER": "BaseTen"}
+        with unittest.mock.patch.dict(agent_mod.os.environ, env, clear=True):
+            text = agent_mod.bench_config()
+        expect(text.startswith("guard_credentials = false\nprovider_order = "), f"guard line leads: {text!r}")
+        with unittest.mock.patch.dict(agent_mod.os.environ, {"MICROAGENT_GUARD_CREDENTIALS": "true"}, clear=True):
+            expect(agent_mod.bench_config() == agent_mod.BENCH_CONFIG, "true leaves the default config")
+        with unittest.mock.patch.dict(agent_mod.os.environ, {"MICROAGENT_GUARD_CREDENTIALS": "off"}, clear=True):
+            try:
+                agent_mod.bench_config()
+            except RuntimeError as exc:
+                expect("MICROAGENT_GUARD_CREDENTIALS" in str(exc), f"refusal names the variable: {exc}")
+            else:
+                raise AssertionError("MICROAGENT_GUARD_CREDENTIALS=off was accepted")
+
     def test_unquotable_names_are_refused(self) -> None:
         for bad in ('Base"Ten', "Base\\Ten", "BaseTen,,Fireworks", "Base\tTen"):
             try:

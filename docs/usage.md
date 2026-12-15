@@ -516,7 +516,7 @@ first run and every run after it send the same system prompt. A path named by `-
 `MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr: at the default path the run continues on the
 defaults, but a path named by flag or environment stops the run before the first request rather than
-silently falling back (`namedConfigError`, `src/main.zig:4005`). A
+silently falling back (`namedConfigError`, `src/main.zig:4008`). A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
@@ -958,6 +958,23 @@ model running a denied command by naming it, not a sandbox. A command that reach
 without spelling its name (a copy of it renamed on `PATH`, or `sudo` assembled in a variable) is not
 caught. `[sandbox] enabled = true` is what confines `bash` to writable roots, and it is off by
 default.
+
+### Credential guard
+
+Every tool refuses a credentials file by name ([Tools](#tools) lists the rule per tool). A
+disposable container whose task is to create or use keys, such as a benchmark task asking for
+`/app/ssl/server.key`, can turn the refusals off:
+
+```toml
+guard_credentials = false
+```
+
+`guard_credentials` is a top-level boolean, `true` by default; any other value stops the run as
+a bad value. Off, no tool refuses a path or command for naming a credential, and what such a file
+holds can reach a tool result and the provider. `search`, `ast` and `git` still leave credentials
+files out of their results, and the run's own provider keys are still absent from a tool's
+environment ([tool environment](#tool-environment)). Never turn it off on a machine holding real
+keys.
 
 ### Sandbox
 

@@ -16,6 +16,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ### Added
 
+- `guard_credentials = false` in the config file turns off every tool's credentials-file
+  refusal, for disposable containers whose task creates or uses keys. Before, a task
+  asking for `/app/ssl/server.key` could not be done without working around the guard.
+  The default stays `true`. The Harbor adapter's `MICROAGENT_GUARD_CREDENTIALS=false`
+  writes it into the container's config.
 - `MICROAGENT_PROVIDER_ORDER` for the Harbor adapter pins OpenRouter upstream providers
   (`provider_order` with `provider_fallbacks = false` in the container's config), so a
   benchmark run reaches the same serving provider as a published comparison.
