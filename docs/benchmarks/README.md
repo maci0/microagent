@@ -63,6 +63,8 @@ Measured via `make memory` and `bench/memory_all_features.py` (`x86_64` Linux, `
 
 ## End-to-End Agent Eval (FrontierHarness v1.1.0 on Muse)
 
+See [FrontierHarness Eval v1.1.0: full suite on DeepSeek-V4.1-Flash-1017](frontier-harness-deepseek.md) for the 248-trial run against the 22 leaderboard harnesses for that model.
+
 See [FrontierHarness Eval (v1.1.0) — 10-Harness Evaluation on Muse](frontier-harness-muse.md) for the full 10-harness isolated Docker comparison (`microagent v0.66.0` vs `codex`, `claude-code`, `kimi-code`, `pi`, `grok-build`, `opencode`, `dsh-standard`, `oh-my-pi`, and `mini-swe-agent`) on `meta/muse-ember-1.1:free`.
 
 ## Reproduce

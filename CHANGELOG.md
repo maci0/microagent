@@ -14,6 +14,12 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- FrontierHarness full-suite result on DeepSeek-V4.1-Flash-1017 (152/248, 61.3%, 18th of 23)
+  in `docs/benchmarks/frontier-harness-deepseek.md`, with its chart
+  `docs/charts/frontier-harness-deepseek.svg` from `bench/gen_frontier_chart.py`.
+
 ### Changed
 
 - The Harbor adapter leaves 60 s between the budget and the agent timeout instead of 360 s,

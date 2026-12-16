@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Generate docs/charts/frontier-harness-muse.svg from measured FrontierHarness Eval v1.1.0 results."""
+"""Generate docs/charts/frontier-harness-muse.svg and frontier-harness-deepseek.svg from measured
+FrontierHarness Eval v1.1.0 results."""
 
 from pathlib import Path
 
 OUT = Path(__file__).resolve().parent.parent / "docs/charts/frontier-harness-muse.svg"
+DEEPSEEK_OUT = OUT.with_name("frontier-harness-deepseek.svg")
 
 # Latest 10-harness 5-task (50-trial) aggregate on meta/muse-ember-1.1:free
 # Tasks: regex-log, fix-code-vulnerability, polyglot-c-py, fix-git, log-summary-date-ranges
@@ -56,6 +58,35 @@ ALL24_DATA = [
     ("gcode-to-text", "TIMEOUT", 0, 0, "405.0s"),
     ("large-scale-text-editing", "TIMEOUT", 0, 0, "420.0s"),
     ("filter-js-from-html", "TIMEOUT", 0, 0, ">600s"),
+]
+
+# Full suite (62 tasks x 4 attempts) on deepseek-v4.1-flash-1017, docs/benchmarks/frontier-harness-deepseek.md.
+# (harness, passes, scored, $/pass, agent min/pass, input k/trial, output k/trial, cache hit %)
+# Leaderboard rows from the FrontierHarness live data; microagent is the "fair" set described there.
+DEEPSEEK_ROWS = [
+    ("Codex CLI", 172, 248, 0.229, 44.1, 4911, 65.0, 96.8),
+    ("ZCode", 171, 248, 0.214, 48.8, 4498, 66.7, 97.3),
+    ("Claude Code", 171, 248, 0.271, 59.3, 3919, 92.7, 95.8),
+    ("Grok Build", 169, 248, 0.261, 58.8, 3990, 85.4, 95.9),
+    ("OpenCode 2.2.7", 168, 248, 0.249, 40.1, 4035, 72.2, 95.4),
+    ("mini-SWE-agent", 166, 248, 0.204, 44.7, 4513, 59.5, 97.4),
+    ("KimiCode", 166, 248, 0.252, 52.0, 4573, 76.5, 96.7),
+    ("Cline CLI", 165, 248, 0.702, 72.9, 6474, 134.8, 86.3),
+    ("DeepSeek Harness: Minimal", 161, 248, 0.239, 57.8, 4954, 71.1, 97.6),
+    ("DeepSeek Harness: Creator", 161, 248, 0.251, 66.2, 5266, 74.6, 97.6),
+    ("DeepSeek Harness: Code", 160, 248, 0.233, 56.4, 3940, 74.3, 97.1),
+    ("Hermes Agent", 160, 248, 0.277, 55.0, 4429, 98.3, 97.7),
+    ("DeepSeek Harness: Standard", 159, 248, 0.250, 59.1, 5405, 72.7, 97.8),
+    ("Pi", 158, 248, 0.198, 55.2, 3640, 57.2, 97.0),
+    ("OpenCode 1.19.4", 157, 248, 0.166, 55.5, 3027, 46.5, 96.8),
+    ("Oh My Pi", 156, 248, 0.201, 56.0, 3421, 55.7, 96.5),
+    ("Alma", 156, 248, 0.236, 59.9, 4229, 65.6, 96.8),
+    ("microagent", 152, 248, 0.485, 36.3, 5445, 190.9, 98.1),
+    ("Maka", 150, 248, 0.193, 49.4, 2587, 56.6, 95.9),
+    ("MiniMax Code", 149, 248, 0.242, 56.6, 3590, 69.4, 96.5),
+    ("Antigravity CLI", 146, 248, 0.271, 62.4, 5941, 66.3, 97.8),
+    ("GitHub Copilot CLI", 146, 248, 0.446, 64.8, 2613, 149.3, 91.5),
+    ("Exo", 135, 248, 0.331, 76.6, 4606, 66.8, 95.0),
 ]
 
 SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif'
@@ -323,6 +354,81 @@ def build_svg() -> str:
     return "\n".join(parts)
 
 
+def build_deepseek_svg() -> str:
+    """One row per harness, three bar columns: pass rate, cost per pass, agent time per pass."""
+    w, row_h, top = 960, 22, 112
+    h = top + row_h * len(DEEPSEEK_ROWS) + 46
+    label_w, col_w, gap = 196, 228, 22
+    cols = [
+        ("Pass rate (248 trials)", lambda r: r[1] / r[2] * 100, 100.0, lambda v: f"{v:.1f}%", lambda v: f"{v:.0f}%"),
+        ("Cost per pass (list price)", lambda r: r[3], 0.8, lambda v: f"${v:.3f}", lambda v: f"${v:.1f}"),
+        ("Agent time per pass (min)", lambda r: r[4], 80.0, lambda v: f"{v:.1f} min", lambda v: f"{v:.0f}"),
+    ]
+    out = [
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" width="{w}" height="{h}" role="img" '
+            'aria-label="FrontierHarness Eval v1.1.0 full suite on DeepSeek-V4.1-Flash-1017: pass rate, cost per pass '
+            'and agent time per pass for 23 harnesses">'
+        ),
+        (
+            "\n  <style>\n"
+            "    .bg { fill: #0d1117; stroke: #30363d; stroke-width: 1; }\n"
+            f"    .title {{ fill: #f0f6fc; font: 700 16px {SANS}; }}\n"
+            f"    .subtitle {{ fill: #8b949e; font: 400 11.5px {SANS}; }}\n"
+            f"    .panel-title {{ fill: #e6edf3; font: 600 12px {SANS}; }}\n"
+            f"    .label {{ fill: #c9d1d9; font: 500 10.5px {SANS}; }}\n"
+            f"    .label-bold {{ fill: #3fb950; font: 700 10.5px {SANS}; }}\n"
+            f"    .val {{ fill: #c9d1d9; font: 500 9.5px {MONO}; }}\n"
+            f"    .val-green {{ fill: #3fb950; font: 700 9.5px {MONO}; }}\n"
+            f"    .note {{ fill: #8b949e; font: 400 10px {SANS}; }}\n"
+            "    .grid { stroke: #21262d; stroke-width: 1; }\n"
+            "  </style>"
+        ),
+        f'  <rect class="bg" x="0.5" y="0.5" width="{w - 1}" height="{h - 1}" rx="12"/>',
+        (
+            '  <text class="title" x="24" y="32">'
+            "FrontierHarness Eval v1.1.0, full suite: 23 harnesses on DeepSeek-V4.1-Flash-1017</text>"
+        ),
+        (
+            '  <text class="subtitle" x="24" y="50">62 tasks x 4 attempts per harness, same model (BaseTen), '
+            "list price $0.30 in / $0.007 cached / $1.20 out per M tokens. Sorted by pass rate.</text>"
+        ),
+    ]
+    plot_bottom = top + row_h * len(DEEPSEEK_ROWS)
+    for c, (title, _, vmax, _, tick) in enumerate(cols):
+        x0 = label_w + c * (col_w + gap)
+        out.append(f'  <text class="panel-title" x="{x0}" y="{top - 30}">{title}</text>')
+        for k in range(5):
+            gx = x0 + (col_w - 64) * k / 4
+            out.append(f'  <line class="grid" x1="{gx:.1f}" y1="{top - 18}" x2="{gx:.1f}" y2="{plot_bottom}"/>')
+            out.append(
+                f'  <text class="note" x="{gx:.1f}" y="{top - 8}" text-anchor="middle">{tick(vmax * k / 4)}</text>'
+            )
+    for i, r in enumerate(DEEPSEEK_ROWS):
+        y = top + i * row_h
+        ours = r[0] == "microagent"
+        lcls, vcls, fill = ("label-bold", "val-green", "#3fb950") if ours else ("label", "val", "#484f58")
+        out.append(f'  <text class="{lcls}" x="{label_w - 12}" y="{y + 14}" text-anchor="end">{i + 1}. {r[0]}</text>')
+        for c, (_, value, vmax, fmt, _) in enumerate(cols):
+            x0 = label_w + c * (col_w + gap)
+            v = value(r)
+            bw = max(2.0, (col_w - 64) * min(v, vmax) / vmax)
+            out.append(
+                f'  <rect x="{x0}" y="{y + 5}" width="{bw:.1f}" height="12" rx="3" fill="{fill}">'
+                f"<title>{r[0]}: {fmt(v)}</title></rect>"
+            )
+            out.append(f'  <text class="{vcls}" x="{x0 + bw + 5:.1f}" y="{y + 14}">{fmt(v)}</text>')
+    out.append(
+        f'  <text class="note" x="24" y="{h - 18}">microagent: each trial on its own VM; '
+        "26 trials lost to provider errors or exhausted credits were rerun. "
+        "Leaderboard runs used effort max, microagent xhigh.</text>"
+    )
+    out.append("</svg>\n")
+    return "\n".join(out)
+
+
 if __name__ == "__main__":
     OUT.write_text(build_svg(), encoding="utf-8")
     print(f"Wrote {OUT} ({OUT.stat().st_size} bytes)")
+    DEEPSEEK_OUT.write_text(build_deepseek_svg(), encoding="utf-8")
+    print(f"Wrote {DEEPSEEK_OUT} ({DEEPSEEK_OUT.stat().st_size} bytes)")
