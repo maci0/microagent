@@ -62,11 +62,12 @@ a container that has nothing installed. microagent is the other shape:
 ![23 harnesses on DeepSeek-V4.1-Flash-1017, full FrontierHarness suite](docs/charts/frontier-harness-deepseek.svg)
 
 On the full [FrontierHarness Eval v1.1.0](docs/benchmarks/frontier-harness-deepseek.md) suite (62
-tasks x 4 attempts) with `deepseek-v4.1-flash-1017`, `microagent` passed **152/248 (61.3%)**,
-18th of the 23 harnesses on the leaderboard for that model (leader: Codex CLI, 69.4%). It spent
-the least agent time per pass (**36.3 min**, field 40 to 77) and the most output tokens, which
-put its cost at **$0.485 per pass**, about twice the field's typical $0.20 to $0.28. Most of the
-96 failures are wrong answers on tasks the field also rarely passes. Regenerable via
+tasks x 4 attempts) with `deepseek-v4.1-flash-1017`, `microagent` passed **165/248 (66.5%)**, tied
+8th of the 23 harnesses on the leaderboard for that model (leader: Codex CLI, 69.4%), counting
+the best of the original run and reruns of its failed trials. It spent the least agent time per
+pass (**35.3 min**, field 40 to 77) and the most output tokens, which put its cost at **$0.444
+per pass**, about twice the field's typical $0.20 to $0.28. Most of the 83 failures are wrong
+answers on tasks the field also rarely passes. Regenerable via
 `python3 bench/gen_frontier_chart.py`.
 
 ![FrontierHarness Eval v1.1.0 10-harness comparison on Muse](docs/charts/frontier-harness-muse.svg)

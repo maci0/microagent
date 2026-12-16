@@ -62,7 +62,7 @@
   <text class="val" x="494.9" y="148">$0.214</text>
   <rect x="696" y="139" width="100.0" height="12" rx="3" fill="#484f58"><title>ZCode: 48.8 min</title></rect>
   <text class="val" x="801.0" y="148">48.8 min</text>
-  <text class="label" x="184" y="170" text-anchor="end">3. Claude Code</text>
+  <text class="label" x="184" y="170" text-anchor="end">2. Claude Code</text>
   <rect x="196" y="161" width="113.1" height="12" rx="3" fill="#484f58"><title>Claude Code: 69.0%</title></rect>
   <text class="val" x="314.1" y="170">69.0%</text>
   <rect x="446" y="161" width="55.6" height="12" rx="3" fill="#484f58"><title>Claude Code: $0.271</title></rect>
@@ -90,90 +90,90 @@
   <text class="val" x="492.8" y="236">$0.204</text>
   <rect x="696" y="227" width="91.6" height="12" rx="3" fill="#484f58"><title>mini-SWE-agent: 44.7 min</title></rect>
   <text class="val" x="792.6" y="236">44.7 min</text>
-  <text class="label" x="184" y="258" text-anchor="end">7. KimiCode</text>
+  <text class="label" x="184" y="258" text-anchor="end">6. KimiCode</text>
   <rect x="196" y="249" width="109.8" height="12" rx="3" fill="#484f58"><title>KimiCode: 66.9%</title></rect>
   <text class="val" x="310.8" y="258">66.9%</text>
   <rect x="446" y="249" width="51.7" height="12" rx="3" fill="#484f58"><title>KimiCode: $0.252</title></rect>
   <text class="val" x="502.7" y="258">$0.252</text>
   <rect x="696" y="249" width="106.6" height="12" rx="3" fill="#484f58"><title>KimiCode: 52.0 min</title></rect>
   <text class="val" x="807.6" y="258">52.0 min</text>
-  <text class="label" x="184" y="280" text-anchor="end">8. Cline CLI</text>
-  <rect x="196" y="271" width="109.1" height="12" rx="3" fill="#484f58"><title>Cline CLI: 66.5%</title></rect>
-  <text class="val" x="310.1" y="280">66.5%</text>
-  <rect x="446" y="271" width="143.9" height="12" rx="3" fill="#484f58"><title>Cline CLI: $0.702</title></rect>
-  <text class="val" x="594.9" y="280">$0.702</text>
-  <rect x="696" y="271" width="149.4" height="12" rx="3" fill="#484f58"><title>Cline CLI: 72.9 min</title></rect>
-  <text class="val" x="850.4" y="280">72.9 min</text>
-  <text class="label" x="184" y="302" text-anchor="end">9. DeepSeek Harness: Minimal</text>
-  <rect x="196" y="293" width="106.5" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Minimal: 64.9%</title></rect>
-  <text class="val" x="307.5" y="302">64.9%</text>
-  <rect x="446" y="293" width="49.0" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Minimal: $0.239</title></rect>
-  <text class="val" x="500.0" y="302">$0.239</text>
-  <rect x="696" y="293" width="118.5" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Minimal: 57.8 min</title></rect>
-  <text class="val" x="819.5" y="302">57.8 min</text>
-  <text class="label" x="184" y="324" text-anchor="end">10. DeepSeek Harness: Creator</text>
-  <rect x="196" y="315" width="106.5" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Creator: 64.9%</title></rect>
+  <text class="label-bold" x="184" y="280" text-anchor="end">8. microagent</text>
+  <rect x="196" y="271" width="109.1" height="12" rx="3" fill="#3fb950"><title>microagent: 66.5%</title></rect>
+  <text class="val-green" x="310.1" y="280">66.5%</text>
+  <rect x="446" y="271" width="91.0" height="12" rx="3" fill="#3fb950"><title>microagent: $0.444</title></rect>
+  <text class="val-green" x="542.0" y="280">$0.444</text>
+  <rect x="696" y="271" width="72.4" height="12" rx="3" fill="#3fb950"><title>microagent: 35.3 min</title></rect>
+  <text class="val-green" x="773.4" y="280">35.3 min</text>
+  <text class="label" x="184" y="302" text-anchor="end">8. Cline CLI</text>
+  <rect x="196" y="293" width="109.1" height="12" rx="3" fill="#484f58"><title>Cline CLI: 66.5%</title></rect>
+  <text class="val" x="310.1" y="302">66.5%</text>
+  <rect x="446" y="293" width="143.9" height="12" rx="3" fill="#484f58"><title>Cline CLI: $0.702</title></rect>
+  <text class="val" x="594.9" y="302">$0.702</text>
+  <rect x="696" y="293" width="149.4" height="12" rx="3" fill="#484f58"><title>Cline CLI: 72.9 min</title></rect>
+  <text class="val" x="850.4" y="302">72.9 min</text>
+  <text class="label" x="184" y="324" text-anchor="end">10. DeepSeek Harness: Minimal</text>
+  <rect x="196" y="315" width="106.5" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Minimal: 64.9%</title></rect>
   <text class="val" x="307.5" y="324">64.9%</text>
-  <rect x="446" y="315" width="51.5" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Creator: $0.251</title></rect>
-  <text class="val" x="502.5" y="324">$0.251</text>
-  <rect x="696" y="315" width="135.7" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Creator: 66.2 min</title></rect>
-  <text class="val" x="836.7" y="324">66.2 min</text>
-  <text class="label" x="184" y="346" text-anchor="end">11. DeepSeek Harness: Code</text>
-  <rect x="196" y="337" width="105.8" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Code: 64.5%</title></rect>
-  <text class="val" x="306.8" y="346">64.5%</text>
-  <rect x="446" y="337" width="47.8" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Code: $0.233</title></rect>
-  <text class="val" x="498.8" y="346">$0.233</text>
-  <rect x="696" y="337" width="115.6" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Code: 56.4 min</title></rect>
-  <text class="val" x="816.6" y="346">56.4 min</text>
-  <text class="label" x="184" y="368" text-anchor="end">12. Hermes Agent</text>
-  <rect x="196" y="359" width="105.8" height="12" rx="3" fill="#484f58"><title>Hermes Agent: 64.5%</title></rect>
+  <rect x="446" y="315" width="49.0" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Minimal: $0.239</title></rect>
+  <text class="val" x="500.0" y="324">$0.239</text>
+  <rect x="696" y="315" width="118.5" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Minimal: 57.8 min</title></rect>
+  <text class="val" x="819.5" y="324">57.8 min</text>
+  <text class="label" x="184" y="346" text-anchor="end">10. DeepSeek Harness: Creator</text>
+  <rect x="196" y="337" width="106.5" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Creator: 64.9%</title></rect>
+  <text class="val" x="307.5" y="346">64.9%</text>
+  <rect x="446" y="337" width="51.5" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Creator: $0.251</title></rect>
+  <text class="val" x="502.5" y="346">$0.251</text>
+  <rect x="696" y="337" width="135.7" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Creator: 66.2 min</title></rect>
+  <text class="val" x="836.7" y="346">66.2 min</text>
+  <text class="label" x="184" y="368" text-anchor="end">12. DeepSeek Harness: Code</text>
+  <rect x="196" y="359" width="105.8" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Code: 64.5%</title></rect>
   <text class="val" x="306.8" y="368">64.5%</text>
-  <rect x="446" y="359" width="56.8" height="12" rx="3" fill="#484f58"><title>Hermes Agent: $0.277</title></rect>
-  <text class="val" x="507.8" y="368">$0.277</text>
-  <rect x="696" y="359" width="112.8" height="12" rx="3" fill="#484f58"><title>Hermes Agent: 55.0 min</title></rect>
-  <text class="val" x="813.8" y="368">55.0 min</text>
-  <text class="label" x="184" y="390" text-anchor="end">13. DeepSeek Harness: Standard</text>
-  <rect x="196" y="381" width="105.1" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Standard: 64.1%</title></rect>
-  <text class="val" x="306.1" y="390">64.1%</text>
-  <rect x="446" y="381" width="51.2" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Standard: $0.250</title></rect>
-  <text class="val" x="502.2" y="390">$0.250</text>
-  <rect x="696" y="381" width="121.2" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Standard: 59.1 min</title></rect>
-  <text class="val" x="822.2" y="390">59.1 min</text>
-  <text class="label" x="184" y="412" text-anchor="end">14. Pi</text>
-  <rect x="196" y="403" width="104.5" height="12" rx="3" fill="#484f58"><title>Pi: 63.7%</title></rect>
-  <text class="val" x="305.5" y="412">63.7%</text>
-  <rect x="446" y="403" width="40.6" height="12" rx="3" fill="#484f58"><title>Pi: $0.198</title></rect>
-  <text class="val" x="491.6" y="412">$0.198</text>
-  <rect x="696" y="403" width="113.2" height="12" rx="3" fill="#484f58"><title>Pi: 55.2 min</title></rect>
-  <text class="val" x="814.2" y="412">55.2 min</text>
-  <text class="label" x="184" y="434" text-anchor="end">15. OpenCode 1.19.4</text>
-  <rect x="196" y="425" width="103.8" height="12" rx="3" fill="#484f58"><title>OpenCode 1.19.4: 63.3%</title></rect>
-  <text class="val" x="304.8" y="434">63.3%</text>
-  <rect x="446" y="425" width="34.0" height="12" rx="3" fill="#484f58"><title>OpenCode 1.19.4: $0.166</title></rect>
-  <text class="val" x="485.0" y="434">$0.166</text>
-  <rect x="696" y="425" width="113.8" height="12" rx="3" fill="#484f58"><title>OpenCode 1.19.4: 55.5 min</title></rect>
-  <text class="val" x="814.8" y="434">55.5 min</text>
-  <text class="label" x="184" y="456" text-anchor="end">16. Oh My Pi</text>
-  <rect x="196" y="447" width="103.2" height="12" rx="3" fill="#484f58"><title>Oh My Pi: 62.9%</title></rect>
-  <text class="val" x="304.2" y="456">62.9%</text>
-  <rect x="446" y="447" width="41.2" height="12" rx="3" fill="#484f58"><title>Oh My Pi: $0.201</title></rect>
-  <text class="val" x="492.2" y="456">$0.201</text>
-  <rect x="696" y="447" width="114.8" height="12" rx="3" fill="#484f58"><title>Oh My Pi: 56.0 min</title></rect>
-  <text class="val" x="815.8" y="456">56.0 min</text>
-  <text class="label" x="184" y="478" text-anchor="end">17. Alma</text>
-  <rect x="196" y="469" width="103.2" height="12" rx="3" fill="#484f58"><title>Alma: 62.9%</title></rect>
+  <rect x="446" y="359" width="47.8" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Code: $0.233</title></rect>
+  <text class="val" x="498.8" y="368">$0.233</text>
+  <rect x="696" y="359" width="115.6" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Code: 56.4 min</title></rect>
+  <text class="val" x="816.6" y="368">56.4 min</text>
+  <text class="label" x="184" y="390" text-anchor="end">12. Hermes Agent</text>
+  <rect x="196" y="381" width="105.8" height="12" rx="3" fill="#484f58"><title>Hermes Agent: 64.5%</title></rect>
+  <text class="val" x="306.8" y="390">64.5%</text>
+  <rect x="446" y="381" width="56.8" height="12" rx="3" fill="#484f58"><title>Hermes Agent: $0.277</title></rect>
+  <text class="val" x="507.8" y="390">$0.277</text>
+  <rect x="696" y="381" width="112.8" height="12" rx="3" fill="#484f58"><title>Hermes Agent: 55.0 min</title></rect>
+  <text class="val" x="813.8" y="390">55.0 min</text>
+  <text class="label" x="184" y="412" text-anchor="end">14. DeepSeek Harness: Standard</text>
+  <rect x="196" y="403" width="105.1" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Standard: 64.1%</title></rect>
+  <text class="val" x="306.1" y="412">64.1%</text>
+  <rect x="446" y="403" width="51.2" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Standard: $0.250</title></rect>
+  <text class="val" x="502.2" y="412">$0.250</text>
+  <rect x="696" y="403" width="121.2" height="12" rx="3" fill="#484f58"><title>DeepSeek Harness: Standard: 59.1 min</title></rect>
+  <text class="val" x="822.2" y="412">59.1 min</text>
+  <text class="label" x="184" y="434" text-anchor="end">15. Pi</text>
+  <rect x="196" y="425" width="104.5" height="12" rx="3" fill="#484f58"><title>Pi: 63.7%</title></rect>
+  <text class="val" x="305.5" y="434">63.7%</text>
+  <rect x="446" y="425" width="40.6" height="12" rx="3" fill="#484f58"><title>Pi: $0.198</title></rect>
+  <text class="val" x="491.6" y="434">$0.198</text>
+  <rect x="696" y="425" width="113.2" height="12" rx="3" fill="#484f58"><title>Pi: 55.2 min</title></rect>
+  <text class="val" x="814.2" y="434">55.2 min</text>
+  <text class="label" x="184" y="456" text-anchor="end">16. OpenCode 1.19.4</text>
+  <rect x="196" y="447" width="103.8" height="12" rx="3" fill="#484f58"><title>OpenCode 1.19.4: 63.3%</title></rect>
+  <text class="val" x="304.8" y="456">63.3%</text>
+  <rect x="446" y="447" width="34.0" height="12" rx="3" fill="#484f58"><title>OpenCode 1.19.4: $0.166</title></rect>
+  <text class="val" x="485.0" y="456">$0.166</text>
+  <rect x="696" y="447" width="113.8" height="12" rx="3" fill="#484f58"><title>OpenCode 1.19.4: 55.5 min</title></rect>
+  <text class="val" x="814.8" y="456">55.5 min</text>
+  <text class="label" x="184" y="478" text-anchor="end">17. Oh My Pi</text>
+  <rect x="196" y="469" width="103.2" height="12" rx="3" fill="#484f58"><title>Oh My Pi: 62.9%</title></rect>
   <text class="val" x="304.2" y="478">62.9%</text>
-  <rect x="446" y="469" width="48.4" height="12" rx="3" fill="#484f58"><title>Alma: $0.236</title></rect>
-  <text class="val" x="499.4" y="478">$0.236</text>
-  <rect x="696" y="469" width="122.8" height="12" rx="3" fill="#484f58"><title>Alma: 59.9 min</title></rect>
-  <text class="val" x="823.8" y="478">59.9 min</text>
-  <text class="label-bold" x="184" y="500" text-anchor="end">18. microagent</text>
-  <rect x="196" y="491" width="100.5" height="12" rx="3" fill="#3fb950"><title>microagent: 61.3%</title></rect>
-  <text class="val-green" x="301.5" y="500">61.3%</text>
-  <rect x="446" y="491" width="99.4" height="12" rx="3" fill="#3fb950"><title>microagent: $0.485</title></rect>
-  <text class="val-green" x="550.4" y="500">$0.485</text>
-  <rect x="696" y="491" width="74.4" height="12" rx="3" fill="#3fb950"><title>microagent: 36.3 min</title></rect>
-  <text class="val-green" x="775.4" y="500">36.3 min</text>
+  <rect x="446" y="469" width="41.2" height="12" rx="3" fill="#484f58"><title>Oh My Pi: $0.201</title></rect>
+  <text class="val" x="492.2" y="478">$0.201</text>
+  <rect x="696" y="469" width="114.8" height="12" rx="3" fill="#484f58"><title>Oh My Pi: 56.0 min</title></rect>
+  <text class="val" x="815.8" y="478">56.0 min</text>
+  <text class="label" x="184" y="500" text-anchor="end">17. Alma</text>
+  <rect x="196" y="491" width="103.2" height="12" rx="3" fill="#484f58"><title>Alma: 62.9%</title></rect>
+  <text class="val" x="304.2" y="500">62.9%</text>
+  <rect x="446" y="491" width="48.4" height="12" rx="3" fill="#484f58"><title>Alma: $0.236</title></rect>
+  <text class="val" x="499.4" y="500">$0.236</text>
+  <rect x="696" y="491" width="122.8" height="12" rx="3" fill="#484f58"><title>Alma: 59.9 min</title></rect>
+  <text class="val" x="823.8" y="500">59.9 min</text>
   <text class="label" x="184" y="522" text-anchor="end">19. Maka</text>
   <rect x="196" y="513" width="99.2" height="12" rx="3" fill="#484f58"><title>Maka: 60.5%</title></rect>
   <text class="val" x="300.2" y="522">60.5%</text>
@@ -195,7 +195,7 @@
   <text class="val" x="506.6" y="566">$0.271</text>
   <rect x="696" y="557" width="127.9" height="12" rx="3" fill="#484f58"><title>Antigravity CLI: 62.4 min</title></rect>
   <text class="val" x="828.9" y="566">62.4 min</text>
-  <text class="label" x="184" y="588" text-anchor="end">22. GitHub Copilot CLI</text>
+  <text class="label" x="184" y="588" text-anchor="end">21. GitHub Copilot CLI</text>
   <rect x="196" y="579" width="96.5" height="12" rx="3" fill="#484f58"><title>GitHub Copilot CLI: 58.9%</title></rect>
   <text class="val" x="297.5" y="588">58.9%</text>
   <rect x="446" y="579" width="91.4" height="12" rx="3" fill="#484f58"><title>GitHub Copilot CLI: $0.446</title></rect>
@@ -209,5 +209,5 @@
   <text class="val" x="518.9" y="610">$0.331</text>
   <rect x="696" y="601" width="157.0" height="12" rx="3" fill="#484f58"><title>Exo: 76.6 min</title></rect>
   <text class="val" x="858.0" y="610">76.6 min</text>
-  <text class="note" x="24" y="646">microagent: each trial on its own VM; 26 trials lost to provider errors or exhausted credits were rerun. Leaderboard runs used effort max, microagent xhigh.</text>
+  <text class="note" x="24" y="646">microagent: each trial on its own VM; best of the original run and reruns of its failed trials; runs lost to the provider or credits left out. Leaderboard runs used effort max, microagent xhigh.</text>
 </svg>

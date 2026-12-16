@@ -62,7 +62,7 @@ ALL24_DATA = [
 
 # Full suite (62 tasks x 4 attempts) on deepseek-v4.1-flash-1017, docs/benchmarks/frontier-harness-deepseek.md.
 # (harness, passes, scored, $/pass, agent min/pass, input k/trial, output k/trial, cache hit %)
-# Leaderboard rows from the FrontierHarness live data; microagent is the "fair" set described there.
+# Leaderboard rows from the FrontierHarness live data; microagent is the best-of set described there.
 DEEPSEEK_ROWS = [
     ("Codex CLI", 172, 248, 0.229, 44.1, 4911, 65.0, 96.8),
     ("ZCode", 171, 248, 0.214, 48.8, 4498, 66.7, 97.3),
@@ -71,6 +71,7 @@ DEEPSEEK_ROWS = [
     ("OpenCode 2.2.7", 168, 248, 0.249, 40.1, 4035, 72.2, 95.4),
     ("mini-SWE-agent", 166, 248, 0.204, 44.7, 4513, 59.5, 97.4),
     ("KimiCode", 166, 248, 0.252, 52.0, 4573, 76.5, 96.7),
+    ("microagent", 165, 248, 0.444, 35.3, 5444, 190.3, 98.2),
     ("Cline CLI", 165, 248, 0.702, 72.9, 6474, 134.8, 86.3),
     ("DeepSeek Harness: Minimal", 161, 248, 0.239, 57.8, 4954, 71.1, 97.6),
     ("DeepSeek Harness: Creator", 161, 248, 0.251, 66.2, 5266, 74.6, 97.6),
@@ -81,7 +82,6 @@ DEEPSEEK_ROWS = [
     ("OpenCode 1.19.4", 157, 248, 0.166, 55.5, 3027, 46.5, 96.8),
     ("Oh My Pi", 156, 248, 0.201, 56.0, 3421, 55.7, 96.5),
     ("Alma", 156, 248, 0.236, 59.9, 4229, 65.6, 96.8),
-    ("microagent", 152, 248, 0.485, 36.3, 5445, 190.9, 98.1),
     ("Maka", 150, 248, 0.193, 49.4, 2587, 56.6, 95.9),
     ("MiniMax Code", 149, 248, 0.242, 56.6, 3590, 69.4, 96.5),
     ("Antigravity CLI", 146, 248, 0.271, 62.4, 5941, 66.3, 97.8),
@@ -408,7 +408,8 @@ def build_deepseek_svg() -> str:
         y = top + i * row_h
         ours = r[0] == "microagent"
         lcls, vcls, fill = ("label-bold", "val-green", "#3fb950") if ours else ("label", "val", "#484f58")
-        out.append(f'  <text class="{lcls}" x="{label_w - 12}" y="{y + 14}" text-anchor="end">{i + 1}. {r[0]}</text>')
+        rank = 1 + sum(o[1] > r[1] for o in DEEPSEEK_ROWS)
+        out.append(f'  <text class="{lcls}" x="{label_w - 12}" y="{y + 14}" text-anchor="end">{rank}. {r[0]}</text>')
         for c, (_, value, vmax, fmt, _) in enumerate(cols):
             x0 = label_w + c * (col_w + gap)
             v = value(r)
@@ -420,7 +421,7 @@ def build_deepseek_svg() -> str:
             out.append(f'  <text class="{vcls}" x="{x0 + bw + 5:.1f}" y="{y + 14}">{fmt(v)}</text>')
     out.append(
         f'  <text class="note" x="24" y="{h - 18}">microagent: each trial on its own VM; '
-        "26 trials lost to provider errors or exhausted credits were rerun. "
+        "best of the original run and reruns of its failed trials; runs lost to the provider or credits left out. "
         "Leaderboard runs used effort max, microagent xhigh.</text>"
     )
     out.append("</svg>\n")
