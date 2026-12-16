@@ -420,7 +420,7 @@ class StoppedRun(unittest.TestCase):
 
         class _Result:
             stdout = usage_line + "partial work\n"
-            stderr = ""
+            stderr = "microagent: budget of 840s reached after 9 turn(s); one final turn\n"
             return_code = 0
 
         class _Context:
@@ -451,7 +451,8 @@ class StoppedRun(unittest.TestCase):
             with unittest.mock.patch.dict(agent_mod.os.environ, base, clear=True):
                 # because: _Env and _Context are the local stand-ins for Harbor's BaseEnvironment and AgentContext
                 asyncio.run(agent.run("instruction", _Env(), context))  # type: ignore[arg-type]
-            expect(calls[1]["command"] == f"cat {agent_mod.REMOTE_STDOUT_PATH}", calls)
+            readback = f"cat {agent_mod.REMOTE_STDOUT_PATH}; cat {agent_mod.REMOTE_STDERR_PATH} >&2"
+            expect(calls[1]["command"] == readback, calls)
             expect(f">{agent_mod.REMOTE_STDOUT_PATH}" in str(calls[0]["command"]), calls[0])
             expect(
                 (context.n_input_tokens, context.n_cache_tokens, context.n_output_tokens) == (40, 30, 5), vars(context)
@@ -459,6 +460,8 @@ class StoppedRun(unittest.TestCase):
             log = (root / "logs" / "microagent-stdout.txt").read_text(encoding="utf-8")
             expect(log.endswith("partial work\n"), log)
             expect((root / "logs" / "microagent-timeout.txt").exists(), "timeout recorded")
+            err = (root / "logs" / "microagent-stderr.txt").read_text(encoding="utf-8")
+            expect("one final turn" in err, err)
 
 
 if __name__ == "__main__":

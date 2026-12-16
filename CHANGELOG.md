@@ -27,8 +27,9 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   ends the run, so the run's token counts stay exact.
 - A budgeted run's final turn starts once the time left is shorter than the longest turn so far
   (at most a tenth of the budget early), instead of only after the budget, when a turn in flight
-  was discarded and the task's files were often never written. The model is told its minutes at
-  the start and again at a quarter of the budget left.
+  was discarded and the task's files were often never written. Tool timeouts end at that
+  window, so a slow command no longer starts the final turn after the budget. The model is
+  told its minutes at the start and again at a quarter of the budget left.
 - `apply_patch` reports a patch that changes nothing as an error, and names files a patch leaves
   unchanged, where it reported them as patched.
 - The Harbor adapter stops a run 30 s before the agent timeout and reads its output back from

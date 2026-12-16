@@ -516,7 +516,7 @@ first run and every run after it send the same system prompt. A path named by `-
 `MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr: at the default path the run continues on the
 defaults, but a path named by flag or environment stops the run before the first request rather than
-silently falling back (`namedConfigError`, `src/main.zig:4032`). A
+silently falling back (`namedConfigError`, `src/main.zig:4041`). A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
@@ -1390,7 +1390,8 @@ inside the process: the [sandbox](#sandbox) confines writes only, and export gra
   edit, which may run up to 5 minutes past it. A turn cut off there is discarded, not half-applied.
   That last turn starts early once the time left is shorter than the run's longest turn so far,
   but never more than a tenth of the budget early, so a turn is not cut off in flight with nothing
-  written. A budgeted run tells the model its minutes before the first request, and again once a
+  written. Tool timeouts end at that window, so a slow command cannot carry the run past the budget.
+  A budgeted run tells the model its minutes before the first request, and again once a
   quarter of the budget is left.
   The deadline also cancels blocked DNS, TLS, request writes, response headers and stream reads.
   `--stall-timeout` bounds connection setup, request writes and silent response reads even with no budget.

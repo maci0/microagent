@@ -1648,8 +1648,17 @@ const late_note_budget_divisor: u64 = 4;
 /// is discarded with nothing written.
 fn pushDue(remaining_ms: ?u64, longest_turn_ms: u64, budget_s: ?u64) bool {
     const left = remaining_ms orelse return false;
-    const total_ms = (budget_s orelse return false) *| std.time.ms_per_s;
-    return left <= @min(longest_turn_ms, total_ms / early_push_budget_divisor);
+    if (budget_s == null) return false;
+    return left <= pushWindowMs(longest_turn_ms, budget_s);
+}
+
+/// The end of the budget kept for the final push: the longest turn so far, at
+/// most a tenth of the budget. Tool deadlines stop short of it, so a slow tool
+/// cannot carry the run past the budget and leave the final turn only the
+/// caller's teardown margin.
+fn pushWindowMs(longest_turn_ms: u64, budget_s: ?u64) u64 {
+    const total_ms = (budget_s orelse return 0) *| std.time.ms_per_s;
+    return @min(longest_turn_ms, total_ms / early_push_budget_divisor);
 }
 
 /// Whether the time left has fallen to the late note's share of the budget.
@@ -4464,6 +4473,9 @@ const ToolOutcome = chat_mod.ToolOutcome;
 const Budget = struct {
     /// Nanoseconds on `budget_clock`, or null when no budget was set.
     deadline_ns: ?i96 = null,
+    /// Milliseconds before the deadline that tool deadlines stop short of
+    /// (`pushWindowMs`). Zero in the final push, which spends what is left.
+    tool_reserve_ms: u64 = 0,
 
     fn of(started_ns: i96, seconds: ?u64) Budget {
         const s = seconds orelse return .{};
@@ -4512,7 +4524,7 @@ const Budget = struct {
     /// than a spent budget.
     fn toolCeilingMs(self: Budget, io: Io) ?u64 {
         const left = self.remainingMs(io) orelse return null;
-        return @max(left, tool_timeout_floor_ms);
+        return @max(left -| self.tool_reserve_ms, tool_timeout_floor_ms);
     }
 
     /// Whether this run can afford to wait `want_ms` before its next attempt,
@@ -4712,7 +4724,7 @@ fn run(
 ) !TurnEnd {
     context.received_response = false;
     const started = Io.Timestamp.now(io, budget_clock).nanoseconds;
-    const budget = Budget.of(started, opts.budget_s);
+    var budget = Budget.of(started, opts.budget_s);
     // What one turn allocates from the wire down -- the request body (a full
     // copy of the conversation), the streamed content, the tool results --
     // is dead once that turn's messages are appended. The run arena is never
@@ -4827,6 +4839,7 @@ fn run(
         const turn_started = Io.Timestamp.now(io, budget_clock).nanoseconds;
         const turn_end = try runTurn(client, io, turn_arena, gpa, prefix, opts, ep, msgs, session, usage, &spent, budget, tool_env, &progress, mcp, &history, &repeat_rounds, &turn_failed, context, names_cache_model, compaction_at);
         longest_turn_ms = @max(longest_turn_ms, std.math.cast(u64, @divTrunc(Io.Timestamp.now(io, budget_clock).nanoseconds - turn_started, std.time.ns_per_ms)) orelse 0);
+        budget.tool_reserve_ms = pushWindowMs(longest_turn_ms, opts.budget_s);
         switch (turn_end) {
             // The tool results are already appended, so the next request
             // carries them and the loop asks again. Returning here ended the
@@ -10309,6 +10322,15 @@ test "a tool timeout is cut to what is left of the budget" {
     const nearly = Budget{ .deadline_ns = now + 2 * std.time.ns_per_s };
     try std.testing.expectEqual(tool_timeout_floor_ms, nearly.toolCeilingMs(io).?);
 
+    // A reserve takes the push window off the ceiling, down to the floor, and
+    // the final push's budget (`withGraceNs`) drops it.
+    const reserved = Budget{ .deadline_ns = now + 600 * std.time.ns_per_s, .tool_reserve_ms = 60_000 };
+    try std.testing.expect(reserved.toolCeilingMs(io).? <= 540_000);
+    try std.testing.expect(reserved.toolCeilingMs(io).? > 530_000);
+    const over = Budget{ .deadline_ns = now + 30 * std.time.ns_per_s, .tool_reserve_ms = 60_000 };
+    try std.testing.expectEqual(tool_timeout_floor_ms, over.toolCeilingMs(io).?);
+    try std.testing.expect(reserved.withGraceNs(300).toolCeilingMs(io).? > 890_000);
+
     // Spent: remaining is zero, and the ceiling still leaves the floor.
     const spent = Budget{ .deadline_ns = now - 1 };
     try std.testing.expectEqual(@as(u64, 0), spent.remainingMs(io).?);
@@ -10599,6 +10621,9 @@ test "the final push starts once the time left is shorter than the longest turn"
     try std.testing.expect(!pushDue(1_000, 0, 900));
     try std.testing.expect(!pushDue(null, 120_000, null));
     try std.testing.expect(!pushDue(5_000, 120_000, null));
+    try std.testing.expectEqual(@as(u64, 90_000), pushWindowMs(120_000, 900));
+    try std.testing.expectEqual(@as(u64, 40_000), pushWindowMs(40_000, 900));
+    try std.testing.expectEqual(@as(u64, 0), pushWindowMs(40_000, null));
 }
 
 test "the late time note is due once a quarter of the budget is left" {
