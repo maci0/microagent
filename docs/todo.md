@@ -7,6 +7,11 @@ record rejected proposals and their reasons under
 
 ## To evaluate
 
+- **Requirements check, stuck-run restart, summarizing compaction.** The DeepSeek
+  full-suite run shows where the score is lost: 12 tasks pass in some attempts only,
+  wrong answers break stated requirements, runs past 150 turns pass 4% of the time,
+  and failures spend 74% of output tokens. The ranked list and its evidence are in
+  [How to raise the score](benchmarks/frontier-harness-deepseek.md#how-to-raise-the-score).
 - **Read-only exploration sub-agent.** Search and read in a separate context,
   returning a summary to keep the main conversation small. Evaluate when trajectories,
   especially long DeepSWE tasks, show exploration filling the context. It requires a
