@@ -124,7 +124,9 @@ OpenAI-compatible base url. Environment
 config key
 .BR base_url .
 One of the three has to name an endpoint: there is no default provider. https,
-or http on loopback, because the api key goes to it in the clear otherwise.
+or http on loopback, because the api key goes to it in the clear otherwise;
+.B MICROAGENT_ALLOW_CLEARTEXT_BASE_URL=1
+allows plain http to a trusted LAN endpoint.
 .TP
 .BR \-k ", " \-\-api\-key " " \fIkey\fR
 Api key. Environment
@@ -377,6 +379,13 @@ says.
 Base url, as
 .B \-\-base\-url
 says.
+.TP
+.B MICROAGENT_ALLOW_CLEARTEXT_BASE_URL
+Set to exactly
+.B 1
+to allow a plain http base url that is not loopback, such as an inference
+box on a trusted LAN that serves http only. The api key then crosses that
+network in the clear. Any other value keeps the refusal.
 .TP
 .B MICROAGENT_API_KEY
 Api key, as

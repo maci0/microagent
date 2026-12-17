@@ -98,6 +98,7 @@ command that regenerates the lock is in the comment at the top of
 | --- | --- |
 | `MICROAGENT_API_KEY` | provider key, passed to the container process only. It is required, and a host without it is told so before the container starts |
 | `MICROAGENT_BASE_URL` | OpenAI-compatible endpoint (default OpenRouter); https, or http on loopback, because the key goes to it in the clear, and a url the binary refuses stops the run here |
+| `MICROAGENT_ALLOW_CLEARTEXT_BASE_URL` | exactly `1` allows a plain http `MICROAGENT_BASE_URL` that is not loopback (a LAN inference box that serves http only) and passes the same opt-in to the binary; the key then crosses that network in the clear. Any other value keeps the refusal |
 | `MICROAGENT_CONFIG` | set by the adapter, not read from the host: the container gets a config that turns the four remote tool presets off, disabling those remote tools; other network access depends on the task environment |
 | `MICROAGENT_BUDGET_SECONDS` | elapsed-time budget inside the container, read from the monotonic clock (default: the agent timeout less 60 s), capped at that same value |
 | `MICROAGENT_MAX_TURNS` | `--max-turns` passed to the binary (default 1200; the binary's own default is 1000) |
@@ -125,7 +126,7 @@ naming the variable:
 - a `MICROAGENT_REASONING_EFFORT` that is not one of `minimal`, `low`,
   `medium`, `high`, `xhigh`, `none`;
 - a `MICROAGENT_BASE_URL` with no scheme or host, an invalid port, or http to
-  anything but loopback;
+  anything but loopback without `MICROAGENT_ALLOW_CLEARTEXT_BASE_URL=1`;
 - control characters inside `MICROAGENT_API_KEY` or `MICROAGENT_BASE_URL`.
 
 Accepted numbers are forwarded as decimal digits, including when Python reads

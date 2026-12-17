@@ -19,8 +19,22 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 - FrontierHarness full-suite result on DeepSeek-V4.1-Flash-1017 (165/248, 66.5%, tied 8th of 23)
   in `docs/benchmarks/frontier-harness-deepseek.md`, with its chart
   `docs/charts/frontier-harness-deepseek.svg` from `bench/gen_frontier_chart.py`.
+- `MICROAGENT_ALLOW_CLEARTEXT_BASE_URL=1` allows a plain http base url that is not loopback,
+  for an inference box on a trusted LAN that serves http only; the Harbor adapter accepts it
+  and passes it into the container. The key then crosses that network in the clear. Unset, or
+  any value but `1`, keeps the refusal.
 
 ### Changed
+
+- A run that edited a file or ran a shell command is asked once, before its final answer, to
+  re-read the task and check each stated requirement (paths, formats, lengths, permissions,
+  exact output text) against the real output of what it produced. Wrong answers often broke a
+  requirement the task states while the run's own summary claimed it met; the check costs one
+  turn, and the turn ceiling and budget still bound it.
+- The Harbor adapter skips its host `--version` check when the binary is for another
+  architecture (an x86_64 build uploaded from an arm64 Mac into amd64 task images), where it
+  stopped every trial; the container's own `--version` line still refuses any mode but
+  ReleaseSmall.
 
 - The Harbor adapter leaves 60 s between the budget and the agent timeout instead of 360 s,
   so a 900 s task runs an 840 s budget where it ran 540 s. The 300 s final-push grace no
@@ -41,6 +55,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 - The Harbor adapter stops a run 30 s before the agent timeout and reads its output back from
   files in the container, so a run stopped there keeps its transcript and token counts; harbor's
   own deadline recorded neither.
+
+### Fixed
+
+- A provider refusal that is retried (HTTP 429 or 5xx) read its `retry-after` from response
+  head bytes the body reader had already reused. A debug build on macOS crashed there; release
+  builds read whatever the buffer held. The head is now copied before the body is read.
+- The x86_64 Linux binary runs under Rosetta (amd64 containers on Apple silicon), where it
+  stopped before `main` with "bss_size overflow". Linux builds link without a RELRO segment,
+  which nothing in a static, libc-free binary applied.
 
 ## [0.68.0] - 2026-12-15
 

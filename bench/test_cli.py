@@ -1106,6 +1106,31 @@ def check_tool_outcomes(binary: Path, root: Path, url: str) -> None:
     Provider.tool_call_args = ""
 
 
+def check_requirements_review(binary: Path, root: Path, url: str) -> None:
+    """A run that ran a shell command and then answers is asked, once, to check
+    the task's stated requirements against what it produced, and a run that
+    only answered is not. The reasoning switch makes the provider answer once
+    the tool result is back, so the run would otherwise end after two requests.
+    """
+    Provider.reset()
+    Provider.tool_call_args = json.dumps({"command": "echo made"})
+    Provider.reasoning_content = ""
+    try:
+        result = invoke(binary, root, url, ["--max-turns", "6", "make the file"], "")
+    finally:
+        Provider.tool_call_args = ""
+        Provider.reasoning_content = None
+    expect(result.returncode == 0, result.stderr)
+    asked = [m for m in Provider.seen if "re-read the task and check each requirement" in m["messages"][-1].get("content", "")]
+    expect(len(asked) == 1, (len(asked), result.stderr))
+    expect(asked[0]["messages"][-1]["role"] == "user", asked[0]["messages"][-1])
+    expect(result.stderr.count("asking for one requirements check") == 1, result.stderr)
+    Provider.reset()
+    result = invoke(binary, root, url, ["--max-turns", "6", "just answer"], "")
+    expect(result.returncode == 0 and len(Provider.seen) == 1, (len(Provider.seen), result.stderr))
+    expect("requirements check" not in result.stderr, result.stderr)
+
+
 def check_rate_limit(binary: Path, root: Path, url: str) -> None:
     """A 429 waits the provider's `Retry-After` (3 s, past the first backoff of 1-1.5 s) plus up to half
     again, out of sixteen attempts by default; one that never lifts ends the run once the next wait no
@@ -1176,7 +1201,11 @@ def check_opencode(binary: Path, root: Path, url: str) -> None:
         for reasoning in ('private "thought"\n日本', ""):
             Provider.reasoning_content = reasoning
             Provider.tool_call_args = json.dumps({"command": "echo tool-ok"})
-            result = invoke(binary, root, url.removesuffix("/v1") + suffix, ["-m", "kimi-k2.6", "use a tool"], "")
+            # Two turns, the tool call and the answer: the ceiling leaves no room
+            # for the requirements check, so the wire format is all this pins.
+            result = invoke(
+                binary, root, url.removesuffix("/v1") + suffix, ["--max-turns", "2", "-m", "kimi-k2.6", "use a tool"], ""
+            )
             expect(result.returncode == 0 and len(Provider.seen) == 2, result.stderr)
             expect(Provider.paths == [suffix + "/chat/completions"] * 2, Provider.paths)
             # The count above already bounds this `all`, but state it here too:
@@ -1290,7 +1319,9 @@ def check_provider_headers(binary: Path, root: Path, url: str) -> None:
         if preset in ("opencode", "codex"):
             Provider.tool_call_args = json.dumps({"command": "echo identity-ok"})
             Provider.reasoning_content = ""
-            result = invoke(binary, root, url, ["use a tool"], "", MICROAGENT_CONFIG=str(path))
+            # Two turns pin the header across a tool round trip; the ceiling
+            # leaves no room for the requirements check.
+            result = invoke(binary, root, url, ["--max-turns", "2", "use a tool"], "", MICROAGENT_CONFIG=str(path))
             Provider.tool_call_args = ""
             Provider.reasoning_content = None
             expect(result.returncode == 0 and len(Provider.post_headers) == 2, result)
@@ -1471,7 +1502,8 @@ def check_long_context(binary: Path, root: Path, url: str) -> None:
             if settings
             else 'model = "large"\ndiscover_models = true\n'
         )
-        result = invoke(binary, root, url, ["keep the tool output"], "", **env)
+        # Two turns, so the second request is the one carrying the tool result.
+        result = invoke(binary, root, url, ["--max-turns", "2", "keep the tool output"], "", **env)
         expect(result.returncode == 0 and len(Provider.seen) == 2, result.stderr)
         expect(Provider.seen[0]["max_tokens"] == 256, "advertised output cap was ignored")
         retained = Provider.seen[-1]["messages"][-1]["content"]
@@ -2397,6 +2429,7 @@ if __name__ == "__main__":
             check_response_cap(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_failed_turn_record(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_tool_outcomes(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
+            check_requirements_review(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_endpoint_paths(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_opencode(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_reasoning_config(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")

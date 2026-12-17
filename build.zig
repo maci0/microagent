@@ -62,6 +62,14 @@ pub fn build(b: *std.Build) void {
     // build error rather than a weaker binary. A canary arrives with the libc
     // link, not before.
     exe.pie = false;
+    // No RELRO segment on Linux. Nothing in a static, libc-free binary applies
+    // PT_GNU_RELRO: the kernel ignores it, only a dynamic loader or a libc's
+    // startup mprotects it, and std's start code does neither, so the segment
+    // protected nothing. What it did do was stop the x86_64 build under
+    // Rosetta (macOS amd64 containers): the linker emits it as a writable
+    // LOAD with no file bytes, which Rosetta rejects as "bss_size overflow"
+    // before main. A trivial Zig hello-world fails the same way.
+    if (target.result.os.tag == .linux) exe.link_z_relro = false;
     // Group the code reached by short and streamed loopback requests.
     if (optimize == .small and target.result.os.tag == .linux and target.result.cpu.arch == .x86_64) {
         exe.link_function_sections = true;

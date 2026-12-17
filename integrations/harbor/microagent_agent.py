@@ -22,6 +22,7 @@ the container process only, never baked into the image.
 from __future__ import annotations
 
 import asyncio
+import errno
 import ipaddress
 import json
 import math
@@ -504,11 +505,22 @@ def base_url() -> str:
         raise RuntimeError("MICROAGENT_BASE_URL must have a host and a valid port")
     if parts.scheme not in ("http", "https"):
         raise RuntimeError("MICROAGENT_BASE_URL must be an http or https url")
-    if parts.scheme == "http" and not is_loopback((parts.hostname or "").lower()):
+    if parts.scheme == "http" and not is_loopback((parts.hostname or "").lower()) and not cleartext_allowed():
         raise RuntimeError(
             "MICROAGENT_BASE_URL would send the api key in the clear, so it must be https, or http on loopback"
+            f" (or set {CLEARTEXT_VAR}=1 for a trusted LAN endpoint)"
         )
     return value
+
+
+CLEARTEXT_VAR = "MICROAGENT_ALLOW_CLEARTEXT_BASE_URL"
+
+
+def cleartext_allowed() -> bool:
+    """The operator's explicit opt-in to a plaintext, non-loopback base url, as
+    the binary reads it: exactly `1`, so a stray export or a guessed `true`
+    keeps the refusal on both sides of the container wall."""
+    return trimmed_env(CLEARTEXT_VAR) == "1"
 
 
 def working_budget(agent_timeout: int) -> int:
@@ -783,6 +795,10 @@ class Microagent(BaseAgent):
         # container line proves the file that scored ran in that mode;
         # logging it without checking scored a Debug binary that merely
         # ran there as the shipped mode's figure.
+        # A binary for another architecture (an x86_64 one uploaded from an
+        # arm64 Mac into amd64 task images) cannot run here at all: ENOEXEC
+        # skips the host check, and the container line below still refuses
+        # anything but the shipped mode.
         try:
             host_version = await asyncio.to_thread(
                 subprocess.run,
@@ -792,9 +808,14 @@ class Microagent(BaseAgent):
                 timeout=30,
                 check=False,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except OSError as exc:
+            if exc.errno != errno.ENOEXEC:
+                raise RuntimeError(f"microagent binary at {source} did not run on the host: {exc}") from exc
+            self.logger.info("microagent binary at %s is for another architecture; mode checked in the container", source)
+        except subprocess.TimeoutExpired as exc:
             raise RuntimeError(f"microagent binary at {source} did not run on the host: {exc}") from exc
-        check_shipped_mode(source, host_version.stdout)
+        else:
+            check_shipped_mode(source, host_version.stdout)
         await environment.upload_file(source_path=source, target_path=REMOTE_PATH)
         config = self.logs_dir / "microagent-config.toml"
         # Off the event loop: Harbor runs trials concurrently (`-n`), and a
@@ -1024,6 +1045,8 @@ class Microagent(BaseAgent):
             "MICROAGENT_BASE_URL": base_url(),
             "MICROAGENT_CONFIG": REMOTE_CONFIG_PATH,
         }
+        if cleartext_allowed():
+            env[CLEARTEXT_VAR] = "1"
         self.add_optional_env(env)
 
         started = self.logs_dir / "microagent-stdout.txt"

@@ -283,6 +283,44 @@ class WriteAtomicConcurrency(unittest.TestCase):
                 raise AssertionError(f"version line {line!r} passed the shipped-mode guard")
 
 
+class ForeignArchBinary(unittest.TestCase):
+    def test_enoexec_skips_the_host_check_and_the_container_still_enforces_the_mode(self) -> None:
+        # An x86_64 binary on an arm64 Mac cannot run on the host; the junk
+        # bytes below fail exec the same way (ENOEXEC). The host check is
+        # skipped, the file is uploaded, and the container's Debug line is
+        # what refuses.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "microagent-foreign"
+            binary.write_bytes(b"\x7fELF-not-for-this-host")
+            binary.chmod(0o755)
+            uploads: list[str] = []
+
+            class _Result:
+                return_code = 0
+                stdout = "microagent 0.41.0 (Debug)\n"
+                stderr = ""
+
+            class _Env:
+                async def upload_file(self, source_path: object, target_path: object) -> None:
+                    uploads.append(str(target_path))
+
+                async def exec(self, **_kwargs: object) -> _Result:
+                    return _Result()
+
+            agent = agent_mod.Microagent(logs_dir=root, model_name="openai/default")
+            env = {"MICROAGENT_API_KEY": "k", "MICROAGENT_BINARY": str(binary)}
+            with unittest.mock.patch.dict(agent_mod.os.environ, env, clear=True):
+                try:
+                    asyncio.run(agent.setup(_Env()))
+                except RuntimeError as exc:
+                    expect("not ReleaseSmall" in str(exc), f"container line refuses the mode: {exc}")
+                    expect("did not run on the host" not in str(exc), f"host ENOEXEC was not fatal: {exc}")
+                else:
+                    raise AssertionError("a Debug container binary passed setup")
+            expect(agent_mod.REMOTE_PATH in uploads, f"the binary was uploaded: {uploads}")
+
+
 class ProviderOrder(unittest.TestCase):
     def config_for(self, value: str | None) -> str:
         env = {} if value is None else {"MICROAGENT_PROVIDER_ORDER": value}
@@ -323,6 +361,39 @@ class ProviderOrder(unittest.TestCase):
                 expect("MICROAGENT_PROVIDER_ORDER" in str(exc), f"refusal names the variable for {bad!r}: {exc}")
             else:
                 raise AssertionError(f"provider name {bad!r} was accepted")
+
+
+class CleartextBaseUrl(unittest.TestCase):
+    LAN = "http://192.168.10.112/v1"
+
+    def base_url_with(self, allow: str | None) -> str:
+        env = {"MICROAGENT_BASE_URL": self.LAN}
+        if allow is not None:
+            env["MICROAGENT_ALLOW_CLEARTEXT_BASE_URL"] = allow
+        with unittest.mock.patch.dict(agent_mod.os.environ, env, clear=True):
+            return agent_mod.base_url()
+
+    def test_plaintext_lan_url_is_refused_unless_opted_in_with_exactly_one(self) -> None:
+        for allow in (None, "", "0", "true", "yes"):
+            try:
+                self.base_url_with(allow)
+            except RuntimeError as exc:
+                expect("in the clear" in str(exc), f"refusal says why for {allow!r}: {exc}")
+                expect("MICROAGENT_ALLOW_CLEARTEXT_BASE_URL=1" in str(exc), f"refusal names the opt-in: {exc}")
+            else:
+                raise AssertionError(f"plaintext LAN url accepted with opt-in {allow!r}")
+        expect(self.base_url_with("1") == self.LAN, "=1 lets the LAN url through")
+        expect(self.base_url_with(" 1\n") == self.LAN, "the opt-in is trimmed like every host variable")
+
+    def test_opt_in_does_not_loosen_the_other_checks(self) -> None:
+        env = {"MICROAGENT_BASE_URL": "ftp://192.168.10.112/v1", "MICROAGENT_ALLOW_CLEARTEXT_BASE_URL": "1"}
+        with unittest.mock.patch.dict(agent_mod.os.environ, env, clear=True):
+            try:
+                agent_mod.base_url()
+            except RuntimeError as exc:
+                expect("http or https" in str(exc), f"scheme still checked: {exc}")
+            else:
+                raise AssertionError("ftp url accepted under the cleartext opt-in")
 
 
 class TrialTimeout(unittest.TestCase):

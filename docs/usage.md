@@ -70,7 +70,8 @@ usage: microagent [options] "<prompt>"
                          the three has to name an endpoint: there is no
                          default provider. https, or http on loopback,
                          because the api key goes to it in the clear
-                         otherwise
+                         otherwise; MICROAGENT_ALLOW_CLEARTEXT_BASE_URL=1
+                         allows plain http to a trusted LAN endpoint
   -k, --api-key <key>    api key (env MICROAGENT_API_KEY, config key
                          api_key; no key file is read). The key goes to
                          the base url, so name a base url from the same

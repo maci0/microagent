@@ -1628,6 +1628,18 @@ const verify_push = coldBytes(
         "line and say what it proved.",
 );
 
+/// Injected once when a run that edited the tree gives its final answer. The
+/// measured failure mode: wrong answers that break a requirement the task
+/// states (a format, a length, a required string), after a run whose own
+/// summary claimed that requirement met without reading the output that would
+/// have shown otherwise.
+const review_push = coldBytes(
+    "Before you finish, re-read the task and check each requirement it states (paths, names, " ++
+        "formats, lengths, ranges, permissions, exact output text) against what you produced. Run the " ++
+        "commands or open the files and compare their actual output, not your memory of it. Fix " ++
+        "anything that does not match. If everything matches, say so in one line.",
+);
+
 /// Injected when the wall-clock budget runs out, or when what is left of it is
 /// shorter than the run's longest turn: the model has done its reading, so it
 /// is asked for the edit rather than another investigation.
@@ -1694,7 +1706,8 @@ const help_text = coldBytes(
     \\                         the three has to name an endpoint: there is no
     \\                         default provider. https, or http on loopback,
     \\                         because the api key goes to it in the clear
-    \\                         otherwise
+    \\                         otherwise; MICROAGENT_ALLOW_CLEARTEXT_BASE_URL=1
+    \\                         allows plain http to a trusted LAN endpoint
     \\  -k, --api-key <key>    api key (env MICROAGENT_API_KEY, config key
     \\                         api_key; no key file is read). The key goes to
     \\                         the base url, so name a base url from the same
@@ -1994,8 +2007,8 @@ fn applyLoadedConfig(
             return configErrorHint(io, base_url_hint, "{s} from {s} is not a url", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
         if (net.hasHeaderControlBytes(opts.base_url))
             return configErrorHint(io, base_url_hint, "the base url from {s} holds a control character, which cannot go in a request line", .{base_url.source});
-        if (!net.urlCarriesKey(opts.base_url))
-            return configErrorHint(io, base_url_hint, "the API key would go to {s} in the clear; use an https base url, or http on loopback", .{clip(displayUrl(arena, opts.base_url))});
+        if (!net.urlCarriesKey(opts.base_url) and !cleartextBaseUrlAllowed(init.environ_map))
+            return configErrorHint(io, base_url_hint, "the API key would go to {s} in the clear; use an https base url, or http on loopback (or set " ++ cleartext_var ++ "=1 for a trusted LAN endpoint)", .{clip(displayUrl(arena, opts.base_url))});
         if (net.hasIpLiteralHost(opts.base_url))
             return configError(io, "{s} from {s} names its host as an IP literal in brackets, which this http client cannot dial; use a host name instead (localhost reaches the same loopback gateway)", .{ clip(displayUrl(arena, opts.base_url)), base_url.source });
     }
@@ -2265,6 +2278,16 @@ test "the help text states the default paths the run builds" {
 /// with `C2 A0` in the key, so every request is refused with the key looking
 /// right on screen. That is the same failure as the newline above, arriving one
 /// character set over.
+/// The operator's explicit opt-in to a plaintext, non-loopback base url: a
+/// LAN inference box that serves http only. Exactly `1` turns it on, so a stray
+/// export of the name, or a `true` or `yes` guessed at, keeps the refusal.
+const cleartext_var = "MICROAGENT_ALLOW_CLEARTEXT_BASE_URL";
+
+fn cleartextBaseUrlAllowed(env: *const std.process.Environ.Map) bool {
+    const v = envValue(env, cleartext_var) orelse return false;
+    return std.mem.eql(u8, v, "1");
+}
+
 fn envValue(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
     const v = net.trimEnvValue(env.get(name) orelse return null);
     return if (v.len == 0) null else v;
@@ -4753,6 +4776,7 @@ fn run(
     var spent: u64 = 0;
     var compaction_floor: usize = 0;
     var verify_asked = false;
+    var review_asked = false;
     var spend_alarmed = false;
     var progress: Progress = .{};
     // The loop detector's own state, kept for the run rather than the turn:
@@ -4869,6 +4893,17 @@ fn run(
                     net.note(io, arena, "microagent: no test runner was used; asking for one verification turn\n", .{});
                     failed_tools += turn_failed;
                     try conversation_mod.appendMessage(gpa, msgs, "user", verify_push);
+                    continue;
+                }
+                // Then, once, the task's own requirements against what was
+                // produced: a run that tested its change can still have tested
+                // the wrong thing, and the stated formats are what the grader
+                // reads.
+                if (!review_asked and turn + 1 < opts.max_turns and (progress.edited or progress.shelled)) {
+                    review_asked = true;
+                    net.note(io, arena, "microagent: asking for one requirements check before the final answer\n", .{});
+                    failed_tools += turn_failed;
+                    try conversation_mod.appendMessage(gpa, msgs, "user", review_push);
                     continue;
                 }
                 failed_tools += turn_failed;
@@ -5060,6 +5095,9 @@ fn isEdit(call_name: []const u8, args: []const u8) bool {
 const Progress = struct {
     edited: bool = false,
     tested: bool = false,
+    /// A shell command ran: the tree may have changed through it even when no
+    /// write tool did, which is how most terminal tasks produce their files.
+    shelled: bool = false,
     last_failed_call_hash: u64 = 0,
 };
 
@@ -6756,6 +6794,8 @@ noinline fn handleNonOkResponse(
     budget: Budget,
     msgs: []const u8,
     response: *const std.http.Client.Response,
+    /// The head as received, copied before the body reader invalidated it.
+    head_bytes: []const u8,
     body_reader: *Io.Reader,
     attempts: *RetryAttempts,
     req_opts: *Options,
@@ -6793,7 +6833,7 @@ noinline fn handleNonOkResponse(
     if (limited) attempts.rate_limited += 1;
     const attempt = if (limited) attempts.rate_limited else attempts.request;
     if (net.retryablePostStatus(response.head.status) and
-        waitBeforeRetry(io, arena, shown_url, attempt, response.head.bytes, budget, opts, .{ .http_status = @backingInt(response.head.status) }))
+        waitBeforeRetry(io, arena, shown_url, attempt, head_bytes, budget, opts, .{ .http_status = @backingInt(response.head.status) }))
     {
         if (limited) attempts.request -= 1;
         return;
@@ -7000,12 +7040,16 @@ fn streamChatOnce(
         };
         response_head_status = response.head.status;
         if (debug_enabled.load(.acquire)) std.debug.print("[mdebug] head status={d} enc={s}\n", .{ @backingInt(response.head.status), @tagName(response.head.content_encoding) });
+        // `head.bytes` is invalid once `reader` is called (the body reuses its
+        // buffer), and a refusal still needs it for `retry-after`, so a non-ok
+        // head is copied first. An ok one never reads it again.
+        const head_bytes: []const u8 = if (response.head.status != .ok) try arena.dupe(u8, response.head.bytes) else "";
         const body_reader = if (response.head.content_encoding == .identity)
             response.reader(&transfer)
         else
             try readerDecompressingCold(arena, &response, &transfer);
         if (response.head.status != .ok) {
-            try handleNonOkResponse(io, arena, &opts, shown_url, budget, msgs, &response, body_reader, attempts, &req_opts, &shed_any, &prefix_now, &req_ttl, &wire);
+            try handleNonOkResponse(io, arena, &opts, shown_url, budget, msgs, &response, head_bytes, body_reader, attempts, &req_opts, &shed_any, &prefix_now, &req_ttl, &wire);
             continue;
         }
         if (shed_any) ep.refused.note(first_opts, req_opts);
@@ -7607,6 +7651,7 @@ noinline fn runTurnTools(
             // turn can change it, and the check that would record it is skipped
             // rather than repeated over the remaining calls' arguments.
             if (!progress.edited and edit) progress.edited = true;
+            if (!progress.shelled and chat_mod.Tool.fromName(call.name) == .bash) progress.shelled = true;
             if (!progress.tested and (isTestRun(call.name, call.args.items) or (progress.edited and isPostEditRun(call.name, call.args.items)))) progress.tested = true;
             // The ceiling is read here rather than once for the turn, because a
             // turn's calls run in sequence: a reading taken before the first of
@@ -8068,6 +8113,20 @@ test {
     _ = session_mod;
     _ = stream_mod;
     _ = update_mod;
+}
+
+test "cleartextBaseUrlAllowed takes exactly 1" {
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expect(!cleartextBaseUrlAllowed(&env));
+    for ([_][]const u8{ "", "0", "true", "yes", "11" }) |v| {
+        try env.put(cleartext_var, v);
+        try std.testing.expect(!cleartextBaseUrlAllowed(&env));
+    }
+    try env.put(cleartext_var, "1");
+    try std.testing.expect(cleartextBaseUrlAllowed(&env));
+    try env.put(cleartext_var, " 1\n");
+    try std.testing.expect(cleartextBaseUrlAllowed(&env));
 }
 
 test "the api key is only sent over https, or to a loopback gateway" {
