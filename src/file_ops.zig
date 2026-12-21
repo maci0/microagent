@@ -56,7 +56,8 @@ pub fn validatePath(path: []const u8) bool {
             const tail: Vec = path[path.len - 16 ..][0..16].*;
             acc = @min(acc, tail);
         }
-        return !@reduce(.Or, acc == zero);
+        const mask: u16 = @bitCast(acc == zero);
+        return mask == 0;
     }
 
     if (path.len >= 8) {
@@ -64,7 +65,8 @@ pub fn validatePath(path: []const u8) bool {
         const zero8: Vec8 = @splat(0);
         const a: Vec8 = path[0..8].*;
         const b: Vec8 = path[path.len - 8 ..][0..8].*;
-        return !@reduce(.Or, @min(a, b) == zero8);
+        const mask: u8 = @bitCast(@min(a, b) == zero8);
+        return mask == 0;
     }
 
     for (path) |b| {

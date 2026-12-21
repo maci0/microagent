@@ -87,10 +87,10 @@ fn extractOutlineLang(
         @min(content.len / 4 + 256, 8192);
     try out.ensureTotalCapacity(allocator, init_cap);
 
-    const Vec = @Vector(32, u8);
+    const Vec = @Vector(16, u8);
     const nl_vec: Vec = @splat('\n');
     var chunk_pos: usize = 0;
-    var nl_mask: u32 = 0;
+    var nl_mask: u16 = 0;
 
     var pos: usize = 0;
     var line_no: usize = 0;
@@ -103,16 +103,16 @@ fn extractOutlineLang(
             if (nl_mask != 0) {
                 const bit: usize = @ctz(nl_mask);
                 nl_mask &= nl_mask - 1;
-                break :blk (chunk_pos - 32) + bit;
+                break :blk (chunk_pos - 16) + bit;
             }
-            while (chunk_pos + 32 <= content.len) {
-                const chunk: Vec = content[chunk_pos..][0..32].*;
-                const mask: u32 = @bitCast(chunk == nl_vec);
-                chunk_pos += 32;
+            while (chunk_pos + 16 <= content.len) {
+                const chunk: Vec = content[chunk_pos..][0..16].*;
+                const mask: u16 = @bitCast(chunk == nl_vec);
+                chunk_pos += 16;
                 if (mask != 0) {
                     const bit: usize = @ctz(mask);
                     nl_mask = mask & (mask - 1);
-                    break :blk (chunk_pos - 32) + bit;
+                    break :blk (chunk_pos - 16) + bit;
                 }
             }
             if (std.mem.indexOfScalarPos(u8, content, @max(pos, chunk_pos), '\n')) |idx| {
