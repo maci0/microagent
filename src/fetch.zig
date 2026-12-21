@@ -1391,8 +1391,10 @@ fn fetchUrlInner(
 
         var transfer: [16 * 1024]u8 = undefined;
         var decompress: std.http.Decompress = undefined;
-        var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
-        const reader = response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
+        const reader = if (response.head.content_encoding == .identity)
+            response.reader(&transfer)
+        else
+            try readerDecompressingCold(arena, &response, &transfer, &decompress);
 
         var raw: std.ArrayList(u8) = .empty;
         defer raw.deinit(arena);
@@ -1429,6 +1431,17 @@ fn fetchUrlInner(
         }
         return raw.toOwnedSlice(arena);
     }
+}
+
+noinline fn readerDecompressingCold(
+    arena: std.mem.Allocator,
+    response: *std.http.Client.Response,
+    transfer: []u8,
+    decompress: *std.http.Decompress,
+) !*std.Io.Reader {
+    @branchHint(.cold);
+    const decompress_buffer = try arena.alloc(u8, std.compress.flate.max_window_len);
+    return response.readerDecompressing(transfer, decompress, decompress_buffer);
 }
 
 // ============================================================================

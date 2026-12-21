@@ -66,6 +66,7 @@ pub fn formatStat(
 ) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, 96 + path.len + kind.len + (if (symlink_target) |t| 18 + t.len else 0));
 
     var buf: [128]u8 = undefined;
 

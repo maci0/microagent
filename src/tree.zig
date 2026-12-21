@@ -136,7 +136,7 @@ pub noinline fn renderTree(
     errdefer out.deinit(allocator);
 
     const header = if (is_root_rel) "." else std.mem.trimEnd(u8, rel_path, "/\\");
-    try out.ensureUnusedCapacity(allocator, header.len + 2);
+    try out.ensureTotalCapacity(allocator, @max(header.len + 2, @as(usize, 4096)));
     out.appendSliceAssumeCapacity(header);
     out.appendSliceAssumeCapacity("/\n");
 

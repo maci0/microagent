@@ -183,9 +183,11 @@ pub fn unifiedDiff(
 
     const change_slice = changes.items();
 
-    // Pre-size output buffer from estimated hunk size to avoid growth reallocs.
-    var est_bytes: usize = 10 + a_name.len + b_name.len + a_win_end + b_win_end +
-        a_lines.len + b_lines.len + change_slice.len * 40;
+    // Pre-size output buffer from estimated hunk size to avoid growth reallocs,
+    // capping the window term so sparse multi-hunk diffs in huge files don't over-allocate.
+    var est_bytes: usize = 10 + a_name.len + b_name.len +
+        @min(a_win_end + b_win_end, @as(usize, 64 * 1024)) +
+        change_slice.len * 128;
     if (!a_has_nl or !b_has_nl) est_bytes += no_newline_marker.len * 2;
 
     var out: std.ArrayList(u8) = .empty;

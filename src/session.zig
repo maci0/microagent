@@ -438,11 +438,11 @@ fn logStillNamed(io: Io, file: Io.File, path: []const u8) !bool {
 /// second is said, so an operator whose watch shows nothing learns which of the
 /// two it is.
 pub fn open(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, session_dir: []const u8, model: []const u8) ?Session {
-    // The reading that names the log, measures the store's age windows and
-    // stamps its records. `openAt` is the spelling that lets a caller supply
-    // that instant itself, and it pins what it is given rather than leaving
-    // the records to the wall clock, so the argument here is the wall clock.
-    var session = openAt(io, arena, env, session_dir, model, Io.Clock.real.now(io).nanoseconds) orelse return null;
+    return openWithCwd(io, arena, env, session_dir, model, null);
+}
+
+pub fn openWithCwd(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, session_dir: []const u8, model: []const u8, pre_resolved_cwd: ?[]const u8) ?Session {
+    var session = openAtWithCwd(io, arena, env, session_dir, model, Io.Clock.real.now(io).nanoseconds, pre_resolved_cwd) orelse return null;
     session.pinned_ns = null;
     session.pinned.store(false, .release);
     return session;
@@ -459,6 +459,10 @@ pub fn open(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Ma
 /// `pinned_ns` set: a run holding a reading it chose must not have a record
 /// stamped off the machine behind its back.
 pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, session_dir: []const u8, model: []const u8, now_ns: i128) ?Session {
+    return openAtWithCwd(io, arena, env, session_dir, model, now_ns, null);
+}
+
+pub fn openAtWithCwd(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, session_dir: []const u8, model: []const u8, now_ns: i128, pre_resolved_cwd: ?[]const u8) ?Session {
     if (session_dir.len == 0) return null;
     // Every record names the directory it ran in. That is what attributes the
     // record to one review: the store is machine-wide, and a monitor skips a
@@ -466,10 +470,10 @@ pub fn openAt(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.
     // watcher happens to read the store. It comes from the run arena because a
     // directory that is resolved and then not used, by a log that could not be
     // opened, has no owner to free it.
-    const resolved = std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch |err| {
+    const resolved = pre_resolved_cwd orelse (std.Io.Dir.cwd().realPathFileAlloc(io, ".", arena) catch |err| {
         net.note(io, arena, "microagent: the working directory could not be read ({s}), so no session log is kept under {s}\n", .{ @errorName(err), chat.safeTextAll(arena, session_dir) });
         return null;
-    };
+    });
     const cwd = recordCwd(io, arena, env, resolved);
     const stamp = logStamp(now_ns);
     // The comment ahead of this call is where the lock a prune takes is

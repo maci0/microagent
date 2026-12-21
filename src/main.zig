@@ -925,10 +925,10 @@ fn runMain(init: std.process.Init) !u8 {
                 return 2;
             };
             opts.image_count = 0;
-            if (session == null) session = sessionFromOpts(io, arena, init.environ_map, &opts);
+            if (session == null) session = sessionFromOpts(io, arena, init.environ_map, &opts, cwd);
         } else if (msgs.items.len == 0) {
             try conversation_mod.openConversation(gpa, &msgs, system_text, opts.prompt);
-            if (session == null) session = sessionFromOpts(io, arena, init.environ_map, &opts);
+            if (session == null) session = sessionFromOpts(io, arena, init.environ_map, &opts, cwd);
         } else {
             try conversation_mod.appendMessage(gpa, &msgs, "user", opts.prompt);
         }
@@ -1035,7 +1035,7 @@ noinline fn restoreSession(
     session.* = if (is_resume)
         session_mod.reopen(io, arena, env, opts.session_dir, restored.id, opts.model)
     else
-        sessionFromOpts(io, arena, env, opts);
+        sessionFromOpts(io, arena, env, opts, null);
     return null;
 }
 
@@ -1157,8 +1157,15 @@ noinline fn loadOutputSchema(io: Io, arena: std.mem.Allocator, path: []const u8)
     if (raw.len > max_output_schema_bytes) return error.StreamTooLong;
     if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidJson;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
-    const parsed = std.json.parseFromSlice(std.json.Value, arena, trimmed, .{}) catch return error.InvalidJson;
-    if (parsed.value != .object) return error.InvalidJson;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    var scanner = std.json.Scanner.initCompleteInput(scratch.allocator(), trimmed);
+    const first = scanner.next() catch return error.InvalidJson;
+    if (first != .object_begin) return error.InvalidJson;
+    while (true) {
+        const tok = scanner.next() catch return error.InvalidJson;
+        if (tok == .end_of_document) break;
+    }
     return trimmed;
 }
 
@@ -6334,9 +6341,9 @@ fn isOpenCode(arena: std.mem.Allocator, uri: std.Uri) !bool {
 /// opens through here is what lets a simulated run pass one value and get a
 /// log whose name and every `ts` are functions of it, with no other call
 /// site to remember.
-fn sessionFromOpts(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, opts: *const Options) ?session_mod.Session {
-    if (opts.session_pinned_ns) |pinned| return session_mod.openAt(io, arena, env, opts.session_dir, opts.model, pinned);
-    return session_mod.open(io, arena, env, opts.session_dir, opts.model);
+fn sessionFromOpts(io: Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, opts: *const Options, pre_resolved_cwd: ?[]const u8) ?session_mod.Session {
+    if (opts.session_pinned_ns) |pinned| return session_mod.openAtWithCwd(io, arena, env, opts.session_dir, opts.model, pinned, pre_resolved_cwd);
+    return session_mod.openWithCwd(io, arena, env, opts.session_dir, opts.model, pre_resolved_cwd);
 }
 
 /// The next session-id bytes on `opts`, or fresh OS randomness when the run
@@ -6881,6 +6888,7 @@ noinline fn handleStreamEndCold(
     done: bool,
 ) !void {
     @branchHint(.cold);
+    emit.flush() catch {};
     if (unparsable > 0)
         net.note(io, arena, "microagent: {d} frame(s) of the completion stream from {s} were not JSON, or carried a token count that is not a number; their content and their counts are not in this turn\n", .{ unparsable, shown_url });
     // Stop at the first dropped byte, even if the provider keeps sending.
@@ -7004,6 +7012,7 @@ fn streamChatOnce(
     var wire = WireMessages.init(msgs, req_ttl, req_opts.cache_ttl_omit, req_opts.cache_markers == .sliding);
     var response_head_status: std.http.Status = .ok;
     var attempt_started: i96 = undefined;
+    var plain_conn: ?*std.http.Client.Connection = null;
     const reader = retry: while (true) {
         attempts.request += 1;
         attempt_started = Io.Timestamp.now(io, model_clock).nanoseconds;
@@ -7053,6 +7062,11 @@ fn streamChatOnce(
             continue;
         }
         if (shed_any) ep.refused.note(first_opts, req_opts);
+        if (response.head.content_encoding == .identity) {
+            if (open.connection) |conn| {
+                if (conn.protocol == .plain) plain_conn = conn;
+            }
+        }
         break :retry body_reader;
     };
 
@@ -7107,13 +7121,18 @@ fn streamChatOnce(
         // that copy, and the line split below works on `pending` itself.
         try pending.ensureUnusedCapacity(gpa, stream_read_chunk);
         const dest = pending.unusedCapacitySlice();
-        const n = if (reader.bufferedLen() > 0) blk: {
+        const n = (if (reader.bufferedLen() > 0) blk: {
             const buffered = reader.buffered();
             const take = @min(buffered.len, dest.len);
             @memcpy(dest[0..take], buffered[0..take]);
             reader.toss(take);
             break :blk take;
-        } else withStallTimeout(io, opts.stall_timeout_s, Io.Reader.readSliceShort, .{ reader, dest }) catch |err| {
+        } else if (plain_conn) |conn| blk: {
+            if (conn.stream_reader.interface.bufferedLen() == 0) {
+                try net.pollReadable(io, conn.stream_reader.stream.socket.handle, opts.stall_timeout_s);
+            }
+            break :blk Io.Reader.readSliceShort(reader, dest);
+        } else withStallTimeout(io, opts.stall_timeout_s, Io.Reader.readSliceShort, .{ reader, dest })) catch |err| {
             if (err == error.ReadFailed and result.content.items.len == 0 and calls.items.len == 0) {
                 return error.StreamRetryable;
             }
@@ -7194,6 +7213,7 @@ fn writeWhole(bytes: []const u8, writer: anytype) !usize {
 fn flushAnswer(bytes: []const u8, has_content: bool, writer: anytype) !void {
     _ = try writeWhole(bytes, writer);
     if (has_content) try writer.write("\n");
+    try writer.flush();
 }
 
 // The other half of the stream loop's flush: what the writer writes, and what
@@ -7231,6 +7251,8 @@ const CollectingWriter = struct {
     fn write(self: *@This(), bytes: []const u8) !void {
         try self.out.appendSlice(self.gpa, bytes);
     }
+
+    fn flush(_: *@This()) !void {}
 };
 
 // A stream that ends partway through a character is a stream the last flush has
@@ -7287,11 +7309,38 @@ const AnswerWriter = struct {
     sink: ?*acp_mod.Sink,
     tty: bool,
     url: []const u8,
+    buf: [8 * 1024]u8 = undefined,
+    len: usize = 0,
 
-    fn write(self: *const AnswerWriter, bytes: []const u8) !void {
+    fn write(self: *AnswerWriter, bytes: []const u8) !void {
         if (self.sink) |sink| return sink.emitContent(bytes);
-        const shown = if (self.tty) chat_mod.terminalSafeAnswer(self.arena, bytes) catch bytes else bytes;
-        net.writeOut(self.io, shown) catch |err| {
+        if (self.tty) {
+            const shown = chat_mod.terminalSafeAnswer(self.arena, bytes) catch bytes;
+            return self.writeDirect(shown);
+        }
+        if (self.len + bytes.len <= self.buf.len) {
+            @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+            return;
+        }
+        try self.flush();
+        if (bytes.len < self.buf.len) {
+            @memcpy(self.buf[0..bytes.len], bytes);
+            self.len = bytes.len;
+            return;
+        }
+        try self.writeDirect(bytes);
+    }
+
+    fn flush(self: *AnswerWriter) !void {
+        if (self.len == 0) return;
+        const out = self.buf[0..self.len];
+        self.len = 0;
+        try self.writeDirect(out);
+    }
+
+    fn writeDirect(self: *const AnswerWriter, bytes: []const u8) !void {
+        net.writeOut(self.io, bytes) catch |err| {
             net.note(self.io, self.arena, "microagent: the text streamed from {s} could not be written to stdout ({s}); the rest of this run's output is not on it either, and the run fails rather than finishing with a partial answer\n", .{ self.url, @errorName(err) });
             return err;
         };
@@ -7734,19 +7783,13 @@ fn failureNudge(last_failed_hash: *u64, call: chat_mod.ToolCall, output: []const
 
 fn isParallelReadOnly(name: []const u8, edit: bool) bool {
     if (edit) return false;
-    return std.mem.eql(u8, name, "read") or
-        std.mem.eql(u8, name, "search") or
-        std.mem.eql(u8, name, "git") or
-        std.mem.eql(u8, name, "ast") or
-        std.mem.eql(u8, name, "outline") or
-        std.mem.eql(u8, name, "glob") or
-        std.mem.eql(u8, name, "tree") or
-        std.mem.eql(u8, name, "read_many") or
-        std.mem.eql(u8, name, "diff") or
-        std.mem.eql(u8, name, "stat") or
-        std.mem.eql(u8, name, "find_symbol") or
-        std.mem.eql(u8, name, "think") or
-        std.mem.eql(u8, name, "fetch") or
+    if (chat_mod.Tool.fromName(name)) |t| {
+        return switch (t) {
+            .read, .search, .git, .ast, .outline, .glob, .tree, .read_many, .diff, .stat, .find_symbol, .think => true,
+            else => false,
+        };
+    }
+    return std.mem.eql(u8, name, "fetch") or
         std.mem.eql(u8, name, "lsp") or
         std.mem.eql(u8, name, skill_mod.tool_name);
 }
@@ -7939,17 +7982,17 @@ fn appendAssistantMessage(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), resu
 fn logUsage(io: Io, arena: std.mem.Allocator, usage: *chat_mod.Usage, result: *const chat_mod.ChatResult, acp_sink: ?*acp_mod.Sink) !void {
     usage.add(result);
     if (acp_sink != null) return;
-    var usage_line = chat_mod.JsonBuf.init(arena);
-    const w = usage_line.writer();
-    try w.writeAll("{\"type\":\"usage\",\"usage\":{");
-    try w.print(chat_mod.usage_fields, .{
+    var buf: [256]u8 = undefined;
+    const fmt = "{{\"type\":\"usage\",\"usage\":{{" ++ chat_mod.usage_fields ++ "}}}}\n";
+    const line = std.fmt.bufPrint(&buf, fmt, .{
+        usage.prompt, usage.cached, usage.completion, usage.reasoning, usage.total,
+    }) catch try std.fmt.allocPrint(arena, fmt, .{
         usage.prompt, usage.cached, usage.completion, usage.reasoning, usage.total,
     });
-    try w.writeAll("}}\n");
     // The usage line is what a live reader parses tokens out of, so a stdout
     // that refuses it is said on stderr: a monitor that sees the run's counters
     // stop and no line for the last response learns why from the run's end.
-    net.writeOut(io, usage_line.items()) catch |err| {
+    net.writeOut(io, line) catch |err| {
         net.note(io, arena, "microagent: the usage line for this response could not be written to stdout ({s})\n", .{@errorName(err)});
         return err;
     };
@@ -16088,7 +16131,7 @@ fn acpPromptTurn(
     if (msgs_before == 0) {
         try conversation_mod.openConversation(conn.gpa, &session.msgs, session.system_text, text);
         if (session.log == null)
-            session.log = sessionFromOpts(io, session.arena_state.allocator(), environ, &session.opts);
+            session.log = sessionFromOpts(io, session.arena_state.allocator(), environ, &session.opts, null);
     } else {
         try conversation_mod.appendMessage(conn.gpa, &session.msgs, "user", text);
     }

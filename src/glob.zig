@@ -371,12 +371,9 @@ const WalkState = struct {
 };
 
 const DirEntryItem = struct {
-    name: []u8,
+    start: u32,
+    len: u32,
     kind: Io.File.Kind,
-
-    fn lessThan(_: void, a: DirEntryItem, b: DirEntryItem) bool {
-        return std.mem.order(u8, a.name, b.name) == .lt;
-    }
 };
 
 fn lessThanSlice(_: void, a: []u8, b: []u8) bool {
@@ -411,10 +408,9 @@ fn walkDir(
     defer state.rel_buf.items.len = prefix_len;
 
     var entries: std.ArrayList(DirEntryItem) = .empty;
-    defer {
-        for (entries.items) |item| state.allocator.free(item.name);
-        entries.deinit(state.allocator);
-    }
+    defer entries.deinit(state.allocator);
+    var name_buf: std.ArrayList(u8) = .empty;
+    defer name_buf.deinit(state.allocator);
 
     var it = dir.iterate();
     while (it.next(state.io) catch null) |entry| {
@@ -435,18 +431,29 @@ fn walkDir(
             continue;
         }
 
+        const start: u32 = std.math.cast(u32, name_buf.items.len) orelse return error.OutOfMemory;
+        const len: u32 = std.math.cast(u32, entry.name.len) orelse return error.OutOfMemory;
+        try name_buf.appendSlice(state.allocator, entry.name);
         try entries.append(state.allocator, .{
-            .name = try state.allocator.dupe(u8, entry.name),
+            .start = start,
+            .len = len,
             .kind = entry.kind,
         });
     }
 
-    std.mem.sort(DirEntryItem, entries.items, {}, DirEntryItem.lessThan);
+    const SortCtx = struct {
+        buf: []const u8,
+        fn lessThan(ctx: @This(), a: DirEntryItem, b: DirEntryItem) bool {
+            return std.mem.order(u8, ctx.buf[a.start..][0..a.len], ctx.buf[b.start..][0..b.len]) == .lt;
+        }
+    };
+    std.mem.sort(DirEntryItem, entries.items, SortCtx{ .buf = name_buf.items }, SortCtx.lessThan);
 
     for (entries.items) |item| {
         if (state.truncated) return;
 
-        const rel_path = try appendRelSegment(state.allocator, state.rel_buf, prefix_len, item.name);
+        const name = name_buf.items[item.start..][0..item.len];
+        const rel_path = try appendRelSegment(state.allocator, state.rel_buf, prefix_len, name);
 
         if (item.kind == .file) {
             if (state.matches.items.len >= state.max_results) {
@@ -455,7 +462,7 @@ fn walkDir(
             }
             try state.matches.append(state.allocator, try state.allocator.dupe(u8, rel_path));
         } else if (item.kind == .directory) {
-            var sub = dir.openDir(state.io, item.name, .{ .iterate = true }) catch continue;
+            var sub = dir.openDir(state.io, name, .{ .iterate = true }) catch continue;
             defer sub.close(state.io);
 
             try walkDir(state, sub, depth + 1);

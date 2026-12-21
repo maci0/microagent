@@ -1633,6 +1633,46 @@ pub fn withDeadline(
     return task.await(io);
 }
 
+/// Wait up to `seconds` for `fd` to become readable without spawning an
+/// `io.concurrent` worker task. Returns `error.Timeout` when the stall window
+/// expires.
+pub fn pollReadable(io: Io, fd: std.Io.net.Socket.Handle, seconds: u32) error{ Timeout, Cancelled }!void {
+    if (seconds == 0) return;
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    const timeout_ms: u64 = @as(u64, seconds) * std.time.ms_per_s;
+    const max_slice: u64 = std.math.maxInt(i32);
+    var deadline_ns: ?i96 = null;
+    while (true) {
+        if (interrupt_signal.load(.acquire) != 0) return error.Cancelled;
+        const wait_ms: u64 = if (deadline_ns) |dl| blk: {
+            const rem_ns = dl - Io.Timestamp.now(io, .awake).nanoseconds;
+            if (rem_ns <= 0) return error.Timeout;
+            break :blk @min(@divCeil(@as(u64, @intCast(rem_ns)), std.time.ns_per_ms), max_slice);
+        } else @min(timeout_ms, max_slice);
+        var pfd = [1]std.posix.pollfd{.{
+            .fd = fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const rc = std.posix.system.poll(&pfd, 1, @intCast(wait_ms));
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {
+                if (rc > 0) return;
+                if (deadline_ns == null) {
+                    if (timeout_ms <= max_slice) return error.Timeout;
+                    deadline_ns = Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
+                }
+            },
+            .INTR => {
+                if (deadline_ns == null) {
+                    deadline_ns = Io.Timestamp.now(io, .awake).nanoseconds + @as(i96, @intCast(timeout_ms)) * std.time.ns_per_ms;
+                }
+            },
+            else => return,
+        }
+    }
+}
+
 /// What `withDeadline` returns for an operation returning `R`: the payload of
 /// its error union, however many layers of `anyerror` the caller wrapped it in.
 fn payloadOf(comptime R: type) type {

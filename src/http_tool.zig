@@ -261,8 +261,10 @@ fn sendInner(
         if (current_method != .HEAD and response.head.status != .no_content and response.head.status != .not_modified) {
             var transfer: [16 * 1024]u8 = undefined;
             var decompress: std.http.Decompress = undefined;
-            var decompress_buffer: [std.compress.flate.max_window_len]u8 = undefined;
-            const reader = response.readerDecompressing(&transfer, &decompress, &decompress_buffer);
+            const reader = if (response.head.content_encoding == .identity)
+                response.reader(&transfer)
+            else
+                try readerDecompressingCold(allocator, &response, &transfer, &decompress);
 
             var chunk: [8 * 1024]u8 = undefined;
             while (true) {
@@ -283,6 +285,17 @@ fn sendInner(
 
         return formatResponse(allocator, status_code, content_type, raw.items, truncated);
     }
+}
+
+noinline fn readerDecompressingCold(
+    allocator: std.mem.Allocator,
+    response: *std.http.Client.Response,
+    transfer: []u8,
+    decompress: *std.http.Decompress,
+) !*std.Io.Reader {
+    @branchHint(.cold);
+    const decompress_buffer = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    return response.readerDecompressing(transfer, decompress, decompress_buffer);
 }
 
 // ============================================================================

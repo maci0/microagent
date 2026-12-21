@@ -4209,6 +4209,7 @@ fn readLines(io: Io, arena: std.mem.Allocator, path: []const u8, offset: usize, 
 
     var chunk: [read_chunk]u8 = undefined;
     var buf: std.ArrayList(u8) = .empty;
+    try buf.ensureTotalCapacity(arena, @min(max_read_bytes, @max(@as(usize, 4096), limit *| 80)));
     var line: usize = 0;
     var taken: usize = 0;
     var in_line_bytes: usize = 0;
@@ -4498,6 +4499,7 @@ const EditedWithResume = union(enum) {
 fn toCrlf(arena: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(arena);
+    try out.ensureTotalCapacity(arena, text.len + text.len / 16);
     var rest = text;
     while (std.mem.indexOfScalar(u8, rest, '\n')) |at| {
         try out.appendSlice(arena, rest[0..at]);
@@ -6459,7 +6461,7 @@ fn runCapped(
     // Read directly into `out[i]` up to `limit` to eliminate the 128 KiB stack
     // buffer and redundant copy; once a stream hits `limit`, drain the rest
     // into a small 4 KiB per-stream discard buffer.
-    const discard_chunk = 4 * 1024;
+    const discard_chunk = 16 * 1024;
     var discard: [2][discard_chunk]u8 = undefined;
     var out: [2]std.ArrayList(u8) = .{ .empty, .empty };
     var dropped: [2]bool = .{ false, false };
@@ -6470,7 +6472,7 @@ fn runCapped(
             if (rem == 0) return scratch;
             var avail = list.unusedCapacitySlice();
             if (avail.len == 0) {
-                const init_cap: usize = if (is_stderr) 1024 else 4096;
+                const init_cap: usize = if (is_stderr) 1024 else 16384;
                 const target = @min(cap_limit, @max(list.capacity *| 2, init_cap));
                 try list.ensureTotalCapacityPrecise(arena_alloc, target);
                 avail = list.unusedCapacitySlice();

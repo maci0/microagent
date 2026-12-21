@@ -236,11 +236,13 @@ pub noinline fn outlinePath(
     var state: WalkState = .{
         .io = io,
         .allocator = allocator,
+        .file_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator),
         .out = &out,
         .max_files = max_files,
         .max_symbols_per_file = max_symbols_per_file,
         .max_output_bytes = max_output_bytes,
     };
+    defer state.file_arena.deinit();
 
     try walkDir(&state, target_dir, prefix, 0);
     return out.toOwnedSlice(allocator);
@@ -249,6 +251,7 @@ pub noinline fn outlinePath(
 const WalkState = struct {
     io: Io,
     allocator: std.mem.Allocator,
+    file_arena: std.heap.ArenaAllocator,
     out: *std.ArrayList(u8),
     max_files: usize,
     max_symbols_per_file: usize,
@@ -258,12 +261,10 @@ const WalkState = struct {
 };
 
 const DirEntryItem = struct {
-    name: []u8,
+    start: u32,
+    len: u32,
     kind: Io.File.Kind,
-
-    fn lessThan(_: void, a: DirEntryItem, b: DirEntryItem) bool {
-        return std.mem.order(u8, a.name, b.name) == .lt;
-    }
+    lang: Lang,
 };
 
 fn walkDir(
@@ -275,29 +276,41 @@ fn walkDir(
     if (state.stopped) return;
 
     var entries: std.ArrayList(DirEntryItem) = .empty;
-    defer {
-        for (entries.items) |item| state.allocator.free(item.name);
-        entries.deinit(state.allocator);
-    }
+    defer entries.deinit(state.allocator);
+    var name_buf: std.ArrayList(u8) = .empty;
+    defer name_buf.deinit(state.allocator);
 
     var it = dir.iterate();
     while (it.next(state.io) catch null) |entry| {
         if (entry.name.len == 0) continue;
+        var lang: Lang = .unknown;
         if (entry.kind == .directory) {
             if (shouldSkipDir(entry.name)) continue;
         } else if (entry.kind == .file) {
-            if (detectLang(entry.name) == .unknown) continue;
+            lang = detectLang(entry.name);
+            if (lang == .unknown) continue;
         } else {
             continue;
         }
 
+        const start: u32 = std.math.cast(u32, name_buf.items.len) orelse return error.OutOfMemory;
+        const len: u32 = std.math.cast(u32, entry.name.len) orelse return error.OutOfMemory;
+        try name_buf.appendSlice(state.allocator, entry.name);
         try entries.append(state.allocator, .{
-            .name = try state.allocator.dupe(u8, entry.name),
+            .start = start,
+            .len = len,
             .kind = entry.kind,
+            .lang = lang,
         });
     }
 
-    std.mem.sort(DirEntryItem, entries.items, {}, DirEntryItem.lessThan);
+    const SortCtx = struct {
+        buf: []const u8,
+        fn lessThan(ctx: @This(), a: DirEntryItem, b: DirEntryItem) bool {
+            return std.mem.order(u8, ctx.buf[a.start..][0..a.len], ctx.buf[b.start..][0..b.len]) == .lt;
+        }
+    };
+    std.mem.sort(DirEntryItem, entries.items, SortCtx{ .buf = name_buf.items }, SortCtx.lessThan);
 
     // Emit files in this directory first, then recurse into subdirectories.
     for (entries.items) |item| {
@@ -309,22 +322,20 @@ fn walkDir(
             return;
         }
 
-        const content = dir.readFileAlloc(state.io, item.name, state.allocator, .limited(max_file_bytes)) catch continue;
-        defer state.allocator.free(content);
+        const name = name_buf.items[item.start..][0..item.len];
+        defer _ = state.file_arena.reset(.retain_capacity);
+        const f_alloc = state.file_arena.allocator();
 
+        const content = dir.readFileAlloc(state.io, name, f_alloc, .limited(max_file_bytes)) catch continue;
         if (isBinary(content)) continue;
 
-        const lang = detectLang(item.name);
-        const outline = try extractOutline(state.allocator, lang, content, state.max_symbols_per_file);
-        defer state.allocator.free(outline);
-
+        const outline = try extractOutline(f_alloc, item.lang, content, state.max_symbols_per_file);
         if (outline.len == 0) continue;
 
         const display_path = if (rel_prefix.len == 0)
-            item.name
+            name
         else
-            try std.fmt.allocPrint(state.allocator, "{s}/{s}", .{ rel_prefix, item.name });
-        defer if (rel_prefix.len != 0) state.allocator.free(display_path);
+            try std.fmt.allocPrint(f_alloc, "{s}/{s}", .{ rel_prefix, name });
 
         const wrote = try appendFileSection(
             state.allocator,
@@ -355,13 +366,14 @@ fn walkDir(
         if (state.stopped) return;
         if (item.kind != .directory) continue;
 
-        var sub = dir.openDir(state.io, item.name, .{ .iterate = true }) catch continue;
+        const name = name_buf.items[item.start..][0..item.len];
+        var sub = dir.openDir(state.io, name, .{ .iterate = true }) catch continue;
         defer sub.close(state.io);
 
         const next_prefix = if (rel_prefix.len == 0)
-            item.name
+            name
         else
-            try std.fmt.allocPrint(state.allocator, "{s}/{s}", .{ rel_prefix, item.name });
+            try std.fmt.allocPrint(state.allocator, "{s}/{s}", .{ rel_prefix, name });
         defer if (rel_prefix.len != 0) state.allocator.free(next_prefix);
 
         try walkDir(state, sub, next_prefix, depth + 1);

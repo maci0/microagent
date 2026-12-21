@@ -19,11 +19,6 @@ pub const Result = struct {
 const max_output_bytes: usize = 16 * 1024;
 const max_tool_args_bytes: usize = 4096;
 
-const wait_poll_interval: Io.Clock.Duration = .{
-    .raw = .{ .nanoseconds = 5 * std.time.ns_per_ms },
-    .clock = .awake,
-};
-
 /// Runs one lifecycle hook command via `/bin/sh -c <cmd>` with a cloned copy of
 /// `base_env` augmented with hook metadata. Captures up to 16 KiB of combined
 /// stdout/stderr and enforces `timeout_ms`, killing the child process group on
@@ -250,6 +245,7 @@ fn waitBounded(
         wait_err: ?anyerror = null,
         settled: std.atomic.Value(bool) = .init(false),
         timed_out: std.atomic.Value(bool) = .init(false),
+        done_event: Io.Event = .unset,
 
         fn waitForExit(self: *@This()) void {
             if (self.child.wait(self.io)) |t| {
@@ -258,18 +254,11 @@ fn waitBounded(
                 self.wait_err = err;
             }
             _ = self.settled.cmpxchgStrong(false, true, .acq_rel, .acquire);
+            self.done_event.set(self.io);
         }
 
         fn signalAtDeadline(self: *@This()) void {
-            while (!self.settled.load(.acquire)) {
-                const left = self.deadline.toDurationFromNow(self.io) orelse return;
-                if (left.raw.nanoseconds <= 0) break;
-                const slice: Io.Clock.Duration = .{
-                    .raw = .{ .nanoseconds = @min(left.raw.nanoseconds, wait_poll_interval.raw.nanoseconds) },
-                    .clock = .awake,
-                };
-                slice.sleep(self.io) catch break;
-            }
+            self.done_event.waitTimeout(self.io, self.deadline) catch {};
             if (self.settled.cmpxchgStrong(false, true, .acq_rel, .acquire) != null) return;
             self.timed_out.store(true, .release);
             signalGroup(self.pgid);
