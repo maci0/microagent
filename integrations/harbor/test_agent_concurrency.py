@@ -303,6 +303,7 @@ class ForeignArchBinary(unittest.TestCase):
 
             class _Env:
                 async def upload_file(self, source_path: object, target_path: object) -> None:
+                    del source_path
                     uploads.append(str(target_path))
 
                 async def exec(self, **_kwargs: object) -> _Result:

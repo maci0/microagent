@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.69.0] - 2026-12-21
+
 ### Added
 
 - FrontierHarness full-suite result on DeepSeek-V4.1-Flash-1017 (165/248, 66.5%, tied 8th of 23)
@@ -5145,7 +5147,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.68.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.69.0...HEAD
+[0.69.0]: https://github.com/maci0/microagent/compare/v0.68.0...v0.69.0
 [0.68.0]: https://github.com/maci0/microagent/compare/v0.67.1...v0.68.0
 [0.67.1]: https://github.com/maci0/microagent/compare/v0.67.0...v0.67.1
 [0.67.0]: https://github.com/maci0/microagent/compare/v0.66.0...v0.67.0

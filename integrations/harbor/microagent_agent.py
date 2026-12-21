@@ -772,6 +772,27 @@ class Microagent(BaseAgent):
     def version(self) -> str | None:
         return trimmed_env("MICROAGENT_VERSION")
 
+    async def _check_host_binary_mode(self, source: Path) -> None:
+        try:
+            host_version = await asyncio.to_thread(
+                subprocess.run,
+                [str(source), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except OSError as exc:
+            if exc.errno != errno.ENOEXEC:
+                raise RuntimeError(f"microagent binary at {source} did not run on the host: {exc}") from exc
+            self.logger.info(
+                "microagent binary at %s is for another architecture; mode checked in the container", source
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(f"microagent binary at {source} did not run on the host: {exc}") from exc
+        else:
+            check_shipped_mode(source, host_version.stdout)
+
     async def setup(self, environment: BaseEnvironment) -> None:
         # The knobs are checked before the binary is looked for, so a mistyped
         # one is reported as the mistyped one rather than as a missing binary on
@@ -799,23 +820,7 @@ class Microagent(BaseAgent):
         # arm64 Mac into amd64 task images) cannot run here at all: ENOEXEC
         # skips the host check, and the container line below still refuses
         # anything but the shipped mode.
-        try:
-            host_version = await asyncio.to_thread(
-                subprocess.run,
-                [str(source), "--version"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except OSError as exc:
-            if exc.errno != errno.ENOEXEC:
-                raise RuntimeError(f"microagent binary at {source} did not run on the host: {exc}") from exc
-            self.logger.info("microagent binary at %s is for another architecture; mode checked in the container", source)
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(f"microagent binary at {source} did not run on the host: {exc}") from exc
-        else:
-            check_shipped_mode(source, host_version.stdout)
+        await self._check_host_binary_mode(source)
         await environment.upload_file(source_path=source, target_path=REMOTE_PATH)
         config = self.logs_dir / "microagent-config.toml"
         # Off the event loop: Harbor runs trials concurrently (`-n`), and a

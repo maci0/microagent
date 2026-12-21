@@ -1121,7 +1121,11 @@ def check_requirements_review(binary: Path, root: Path, url: str) -> None:
         Provider.tool_call_args = ""
         Provider.reasoning_content = None
     expect(result.returncode == 0, result.stderr)
-    asked = [m for m in Provider.seen if "re-read the task and check each requirement" in m["messages"][-1].get("content", "")]
+    asked = [
+        m
+        for m in Provider.seen
+        if "re-read the task and check each requirement" in m["messages"][-1].get("content", "")
+    ]
     expect(len(asked) == 1, (len(asked), result.stderr))
     expect(asked[0]["messages"][-1]["role"] == "user", asked[0]["messages"][-1])
     expect(result.stderr.count("asking for one requirements check") == 1, result.stderr)
@@ -1204,7 +1208,11 @@ def check_opencode(binary: Path, root: Path, url: str) -> None:
             # Two turns, the tool call and the answer: the ceiling leaves no room
             # for the requirements check, so the wire format is all this pins.
             result = invoke(
-                binary, root, url.removesuffix("/v1") + suffix, ["--max-turns", "2", "-m", "kimi-k2.6", "use a tool"], ""
+                binary,
+                root,
+                url.removesuffix("/v1") + suffix,
+                ["--max-turns", "2", "-m", "kimi-k2.6", "use a tool"],
+                "",
             )
             expect(result.returncode == 0 and len(Provider.seen) == 2, result.stderr)
             expect(Provider.paths == [suffix + "/chat/completions"] * 2, Provider.paths)
