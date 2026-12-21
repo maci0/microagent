@@ -4151,7 +4151,25 @@ fn countNewlinesSimd(data: []const u8, start: usize, max_lines: usize, has_cr_ou
     const Vec = @Vector(32, u8);
     const nl_vec: Vec = @splat('\n');
     const cr_vec: Vec = @splat('\r');
-    while (i + 32 <= data.len) : (i += 32) {
+    if (max_lines == std.math.maxInt(usize)) {
+        const Vec16 = @Vector(16, u8);
+        const nl16: Vec16 = @splat('\n');
+        const cr16: Vec16 = @splat('\r');
+        const zero16: Vec16 = @splat(0);
+        const ones16: Vec16 = @splat(1);
+        var cr_v: Vec16 = zero16;
+        while (i + 16 <= data.len) {
+            var acc: Vec16 = zero16;
+            const batch_end = @min(data.len, i + 255 * 16);
+            while (i + 16 <= batch_end) : (i += 16) {
+                const chunk: Vec16 = data[i..][0..16].*;
+                acc +%= @select(u8, chunk == nl16, ones16, zero16);
+                cr_v |= @select(u8, chunk == cr16, ones16, zero16);
+            }
+            lines += @reduce(.Add, @as(@Vector(16, u16), acc));
+        }
+        cr_acc |= @intFromBool(@reduce(.Or, cr_v) != 0);
+    } else while (i + 32 <= data.len) : (i += 32) {
         const chunk: Vec = data[i..][0..32].*;
         const nl_mask: u32 = @bitCast(chunk == nl_vec);
         const cr_mask: u32 = @bitCast(chunk == cr_vec);
