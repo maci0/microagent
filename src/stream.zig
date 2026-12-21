@@ -2169,15 +2169,19 @@ noinline fn applyCompactToolCall(
     }
     if (cur < raw_args.len) {
         if (raw_args.len > unescape_buf.len) return false;
-        if (cur != 0) copyFast(&unescape_buf, raw_args[0..cur]);
+        const src_p = raw_args.ptr;
+        const dst_p = &unescape_buf;
+        for (0..cur) |k| dst_p[k] = src_p[k];
         var out_pos: usize = cur;
-        while (cur < raw_args.len) {
-            const c = raw_args[cur];
+        const raw_len = raw_args.len;
+        while (cur < raw_len) {
+            const c = src_p[cur];
             if (c == '\\') {
                 cur += 1;
-                if (cur >= raw_args.len) return false;
-                const esc = raw_args[cur];
-                const decoded: u8 = if (esc == '"') '"' else switch (esc) {
+                if (cur >= raw_len) return false;
+                const esc = src_p[cur];
+                const decoded: u8 = switch (esc) {
+                    '"' => '"',
                     '\\' => '\\',
                     '/' => '/',
                     'b' => 0x08,
@@ -2187,13 +2191,13 @@ noinline fn applyCompactToolCall(
                     't' => '\t',
                     else => return false,
                 };
-                unescape_buf[out_pos] = decoded;
+                dst_p[out_pos] = decoded;
                 out_pos += 1;
                 cur += 1;
             } else if (c == '"' or @as(i8, @bitCast(c)) < 0x20) {
                 return false;
             } else {
-                unescape_buf[out_pos] = c;
+                dst_p[out_pos] = c;
                 out_pos += 1;
                 cur += 1;
             }

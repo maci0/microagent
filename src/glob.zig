@@ -104,15 +104,10 @@ inline fn hasNoWildcardOrSlash(slice: []const u8) bool {
 
 /// Compiles `pattern` into a `CompiledGlob` in a single pass over `pattern`.
 pub fn compile(pattern: []const u8) CompiledGlob {
-    var i: usize = 0;
-    while (i < pattern.len) : (i += 1) {
-        const c = pattern[i];
-        if (c == '*') break;
-        if (c == '?') return .{ .general = pattern };
-    }
-    if (i == pattern.len) {
+    const i = std.mem.indexOfAny(u8, pattern, "*?") orelse {
         return .{ .exact = pattern };
-    }
+    };
+    if (pattern[i] == '?') return .{ .general = pattern };
 
     // Pattern starts with `*`.
     if (i == 0) {

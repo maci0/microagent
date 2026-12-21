@@ -411,33 +411,45 @@ inline fn findClosingTagInline(html: []const u8, from: usize, kind_idx: u8) usiz
     var pos = from;
     while (pos + 2 + name_len < html.len) {
         var rel: usize = pos;
-        while (rel + 32 <= html.len) {
-            const c0: Vec = html[rel..][0..16].*;
-            const m0: u16 = @bitCast(c0 == v_lt);
-            if (m0 != 0) {
-                rel += @ctz(m0);
-                break;
-            }
-            const c1: Vec = html[rel + 16 ..][0..16].*;
-            const m1: u16 = @bitCast(c1 == v_lt);
-            if (m1 != 0) {
-                rel += 16 + @ctz(m1);
-                break;
-            }
-            rel += 32;
-        } else {
-            while (rel + 16 <= html.len) {
-                const c0: Vec = html[rel..][0..16].*;
-                const m0: u16 = @bitCast(c0 == v_lt);
-                if (m0 != 0) {
-                    rel += @ctz(m0);
-                    break;
-                }
-                rel += 16;
+        if (rel + 16 <= html.len) {
+            const c_peel: Vec = html[rel..][0..16].*;
+            const m_peel: u16 = @bitCast(c_peel == v_lt);
+            if (m_peel != 0) {
+                rel += @ctz(m_peel);
             } else {
-                while (rel < html.len and html[rel] != '<') : (rel += 1) {}
-                if (rel >= html.len) return html.len;
+                rel += 16;
+                while (rel + 32 <= html.len) {
+                    const c0: Vec = html[rel..][0..16].*;
+                    const m0: u16 = @bitCast(c0 == v_lt);
+                    if (m0 != 0) {
+                        rel += @ctz(m0);
+                        break;
+                    }
+                    const c1: Vec = html[rel + 16 ..][0..16].*;
+                    const m1: u16 = @bitCast(c1 == v_lt);
+                    if (m1 != 0) {
+                        rel += 16 + @ctz(m1);
+                        break;
+                    }
+                    rel += 32;
+                } else {
+                    while (rel + 16 <= html.len) {
+                        const c0: Vec = html[rel..][0..16].*;
+                        const m0: u16 = @bitCast(c0 == v_lt);
+                        if (m0 != 0) {
+                            rel += @ctz(m0);
+                            break;
+                        }
+                        rel += 16;
+                    } else {
+                        while (rel < html.len and html[rel] != '<') : (rel += 1) {}
+                        if (rel >= html.len) return html.len;
+                    }
+                }
             }
+        } else {
+            while (rel < html.len and html[rel] != '<') : (rel += 1) {}
+            if (rel >= html.len) return html.len;
         }
         const name_end = rel + 2 + name_len;
         if (name_end >= html.len) return html.len;
