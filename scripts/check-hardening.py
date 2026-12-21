@@ -6,14 +6,15 @@ Usage: check-hardening.py ELF-FILE
 Both published Linux targets are ELF64 little-endian (check-assets already
 pins their machine words), so the program-header fields are read at their
 ELF64 offsets and a header that is not that shape is refused rather than
-read the wrong way round. GNU_RELRO (0x6474E552) must be present and
-GNU_STACK (0x6474E551) must not carry the execute flag: a future link change
-that drops either fails `make check-assets`, which runs this check after
-`make release-assets`, instead of shipping quietly. The absence of a
-PT_DYNAMIC is what makes GNU_RELRO alone sufficient here: both targets are
-fully static, so there is no lazy binding left for a DT_BIND_NOW to close,
-and the fixed-address link (`build.zig` sets `pie = false` on Linux for
-resident memory, a documented trade) is not asked to change.
+read the wrong way round. PT_DYNAMIC must be absent (fully static binary) and
+GNU_STACK (0x6474E551) must be present without the execute flag: a future link
+change that violates either fails `make check-assets`, which runs this check
+after `make release-assets`, instead of shipping quietly. PT_GNU_RELRO is not
+required because `build.zig` links static libc-free Linux binaries with
+`link_z_relro = false`: nothing applies PT_GNU_RELRO without a dynamic loader
+or libc startup, and its empty writable LOAD segment broke Rosetta on macOS.
+The fixed-address link (`build.zig` sets `pie = false` on Linux for resident
+memory, a documented trade) is not asked to change.
 """
 
 from __future__ import annotations
@@ -27,7 +28,6 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 PT_GNU_STACK = 0x6474E551
-PT_GNU_RELRO = 0x6474E552
 PF_X = 0x1
 PT_DYNAMIC = 2
 
@@ -143,17 +143,12 @@ def check(path: Path) -> None:
     # table of billions of entries, and holding one tuple per claimed
     # entry sizes memory from that claim. PT_DYNAMIC refuses on sight,
     # as the collected check below refused it first either way.
-    has_relro = False
     stack_flags: set[int] = set()
     for p_type, flags in program_headers(path):
         if p_type == PT_DYNAMIC:
-            raise RefusedError("is dynamically linked, so GNU_RELRO alone is not full RELRO without DT_BIND_NOW")
-        if p_type == PT_GNU_RELRO:
-            has_relro = True
-        elif p_type == PT_GNU_STACK:
+            raise RefusedError("is dynamically linked, so it is not a static libc-free binary")
+        if p_type == PT_GNU_STACK:
             stack_flags.add(flags)
-    if not has_relro:
-        raise RefusedError("has no GNU_RELRO segment, so its GOT is not read-only after relocation")
     if not stack_flags:
         raise RefusedError("has no GNU_STACK segment, so its stack executability is the loader default")
     if any(flags & PF_X for flags in stack_flags):

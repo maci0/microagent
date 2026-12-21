@@ -265,7 +265,7 @@ help:
 	  'release-assets TAG=vX.Y.Z  the same, named as release.yml publishes them' \
 	  'release-targets       the published target triples, one per line' \
 	  'check-assets TAG=...  the assets in dist/ are the ones the tag will publish' \
-	  'check-hardening       the linked ELF assets carry RELRO and a non-executable stack, and the Mach-O assets MH_PIE (via check-macos-floor)' \
+	  'check-hardening       the linked ELF assets are static with a non-executable stack, and the Mach-O assets MH_PIE (via check-macos-floor)' \
 	  'check-asset-run [TARGET=...]  the published asset for this host, cross-built and started' \
 	  'check-binary          the ReleaseSmall binary this tree builds, started (what check runs)' \
 	  'check-install           staged install into an empty prefix, compared with the declared deliverables' \
@@ -1599,22 +1599,24 @@ check-assets:
 	  echo "$${prefix}* is a $$want build of every published target, none of which runs on this host"; \
 	fi
 
-# Binary hardening the linker here can give without a libc: full RELRO
-# (GNU_RELRO covering .got, so the GOT is read-only after relocation) and a
-# non-executable stack (GNU_STACK without X). PIE is deliberately not asked:
-# build.zig links exe.pie = false on Linux for resident memory, documenting the
-# trade, and the macOS assets are PIE regardless (Mach-O MH_PIE, read back by
-# check-macos-floor.py in `check-assets` beside the floor stamp). A stack canary
-# is not asked either: enabling it is a build error without a libc. The check
-# reads the ELF program headers rather than trusting a toolchain default, so a
-# future link change that drops one fails `check-assets`, which runs this
-# target after `release-assets` has written dist/, instead of shipping
-# quietly. The reader is scripts/check-hardening.py rather than readelf: a
-# stock macOS has no readelf, and `check-assets` is the target a contributor
-# on either published platform runs after building the assets. Only ELF targets are read:
-# a missing Linux asset is refused (an empty dist/ would otherwise pass a
-# loop over nothing), while macOS Mach-O assets are skipped by this reader
-# rather than passed.
+# Binary hardening the linker here enforces for static libc-free Linux assets:
+# no PT_DYNAMIC (fully static) and a non-executable stack (GNU_STACK without X).
+# PT_GNU_RELRO is not required because build.zig links Linux binaries with
+# exe.link_z_relro = false: nothing applies RELRO without a dynamic loader or
+# libc startup, and its empty writable LOAD segment broke Rosetta on macOS.
+# PIE is deliberately not asked: build.zig links exe.pie = false on Linux for
+# resident memory, documenting the trade, and the macOS assets are PIE
+# regardless (Mach-O MH_PIE, read back by check-macos-floor.py in `check-assets`
+# beside the floor stamp). A stack canary is not asked either: enabling it is a
+# build error without a libc. The check reads the ELF program headers rather
+# than trusting a toolchain default, so a future link change that drops one
+# fails `check-assets`, which runs this target after `release-assets` has
+# written dist/, instead of shipping quietly. The reader is
+# scripts/check-hardening.py rather than readelf: a stock macOS has no readelf,
+# and `check-assets` is the target a contributor on either published platform
+# runs after building the assets. Only ELF targets are read: a missing Linux
+# asset is refused (an empty dist/ would otherwise pass a loop over nothing),
+# while macOS Mach-O assets are skipped by this reader rather than passed.
 check-hardening:
 	@set -eu; \
 	checked=; \
@@ -1626,7 +1628,7 @@ check-hardening:
 	  checked="$$checked $$target"; \
 	done; \
 	test -n "$$checked" || { echo "no Linux asset in RELEASE_TARGETS, so no hardening was checked" >&2; exit 1; }; \
-	echo "ELF hardening checked for$$checked: GNU_RELRO present, GNU_STACK non-executable"
+	echo "ELF hardening checked for$$checked: static (no PT_DYNAMIC), GNU_STACK non-executable"
 
 # The binary this tree builds, started. `update` is the one subcommand that
 # names the running executable, so both of its paths are worth exercising on a

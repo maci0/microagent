@@ -14,6 +14,14 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.69.1] - 2026-12-21
+
+### Fixed
+
+- Aligned `scripts/check-hardening.py` and `make check-hardening` with `build.zig`'s
+  `link_z_relro = false` on Linux (static libc-free builds omit `PT_GNU_RELRO` for Rosetta
+  compatibility); `PT_DYNAMIC` refusal and non-executable `GNU_STACK` checks remain enforced.
+
 ## [0.69.0] - 2026-12-21
 
 ### Added
@@ -5147,7 +5155,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.69.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.69.1...HEAD
+[0.69.1]: https://github.com/maci0/microagent/compare/v0.69.0...v0.69.1
 [0.69.0]: https://github.com/maci0/microagent/compare/v0.68.0...v0.69.0
 [0.68.0]: https://github.com/maci0/microagent/compare/v0.67.1...v0.68.0
 [0.67.1]: https://github.com/maci0/microagent/compare/v0.67.0...v0.67.1

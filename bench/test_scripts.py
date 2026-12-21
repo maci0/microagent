@@ -1746,10 +1746,10 @@ def check_hardening(directory: Path) -> None:
 
     The reader reads the assets with `python3` rather than `readelf`: a stock
     macOS carries no `readelf`, and `check-assets` is run on either published
-    platform. Without a check here the reader could pass every asset it was
-    handed -- or be bypassed by a make edit -- and a dropped GNU_RELRO would
-    ship quietly. A stand-in ELF names each refusal: no RELRO, no stack
-    segment, an executable stack, a dynamic link, and a truncated table.
+    platform. Static libc-free Linux builds intentionally omit GNU_RELRO
+    (`build.zig` sets `link_z_relro = false` for Rosetta compatibility), so a
+    stand-in ELF names each refusal: no stack segment, an executable stack,
+    a dynamic link, and a truncated table.
     """
     fixture = directory / "hardening"
     fixture.mkdir()
@@ -1758,7 +1758,7 @@ def check_hardening(directory: Path) -> None:
     dynamic = 2
     cases = (
         ("sound", [(relro, 4), (stack, 6)], 0),
-        ("no-relro", [(stack, 6)], 1),
+        ("no-relro", [(stack, 6)], 0),
         ("no-stack", [(relro, 4)], 1),
         ("exec-stack", [(relro, 4), (stack, 7)], 1),
         ("dynamic", [(relro, 4), (stack, 6), (dynamic, 4)], 1),
