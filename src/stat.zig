@@ -7,13 +7,35 @@ const std = @import("std");
 /// Maximum file size (4 MiB) for which `statPath` reads contents to count lines.
 pub const max_line_count_bytes: u64 = 4 * 1024 * 1024;
 
-/// Counts `'\n'` bytes in `bytes` using a 16-byte SIMD (`@Vector(16, u8)`) scan.
+/// Counts `'\n'` bytes in `bytes` using a 4x16-byte batched SSE2 accumulator
+/// (zero per-chunk `@popCount` on `-mcpu=baseline`).
 fn countNewlines(bytes: []const u8) usize {
     const Vec = @Vector(16, u8);
     const nl: Vec = @splat('\n');
+    const ones: Vec = @splat(1);
+    const zero: Vec = @splat(0);
 
     var i: usize = 0;
     var count: usize = 0;
+
+    while (i + 64 <= bytes.len) {
+        var acc: Vec = zero;
+        var iter: usize = 0;
+        while (iter < 63 and i + 64 <= bytes.len) : ({
+            iter += 1;
+            i += 64;
+        }) {
+            const c0: Vec = bytes[i..][0..16].*;
+            const c1: Vec = bytes[i + 16 ..][0..16].*;
+            const c2: Vec = bytes[i + 32 ..][0..16].*;
+            const c3: Vec = bytes[i + 48 ..][0..16].*;
+            acc +%= @select(u8, c0 == nl, ones, zero);
+            acc +%= @select(u8, c1 == nl, ones, zero);
+            acc +%= @select(u8, c2 == nl, ones, zero);
+            acc +%= @select(u8, c3 == nl, ones, zero);
+        }
+        count += @reduce(.Add, @as(@Vector(16, u16), acc));
+    }
 
     while (i + 16 <= bytes.len) : (i += 16) {
         const chunk: Vec = bytes[i..][0..16].*;
