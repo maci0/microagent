@@ -5799,32 +5799,18 @@ inline fn skipJsonWs(s: []const u8, pos: *usize) void {
 /// any escape, control byte, DEL, non-ASCII byte, or unterminated string.
 inline fn scanPlainAsciiJsonStringBody(s: []const u8, start: usize) ?usize {
     var i = start;
-    const Vec32 = @Vector(32, u8);
-    const q32: Vec32 = @splat('"');
-    const bs32: Vec32 = @splat('\\');
-    const lo32: Vec32 = @splat(0x20);
-    const hi32: Vec32 = @splat(0x7f);
-    while (i + 32 <= s.len) : (i += 32) {
-        const v: Vec32 = s[i..][0..32].*;
-        const mask: u32 = @bitCast(((v == q32) | (v == bs32)) | ((v < lo32) | (v >= hi32)));
-        if (mask != 0) {
-            const idx = i + @ctz(mask);
-            return if (s[idx] == '"') idx else null;
-        }
-    }
     const Vec16 = @Vector(16, u8);
     const q16: Vec16 = @splat('"');
     const bs16: Vec16 = @splat('\\');
     const lo16: Vec16 = @splat(0x20);
     const hi16: Vec16 = @splat(0x7f);
-    if (i + 16 <= s.len) {
+    while (i + 16 <= s.len) : (i += 16) {
         const v: Vec16 = s[i..][0..16].*;
         const mask: u16 = @bitCast(((v == q16) | (v == bs16)) | ((v < lo16) | (v >= hi16)));
         if (mask != 0) {
             const idx = i + @ctz(mask);
             return if (s[idx] == '"') idx else null;
         }
-        i += 16;
     }
     while (i < s.len) : (i += 1) {
         const c = s[i];
@@ -5931,15 +5917,23 @@ fn tryFastToolTodo(arena: std.mem.Allocator, raw: []const u8) error{OutOfMemory}
                     const st_start = after_text + 11;
                     var parsed_status: ?TodoStatus = null;
                     var next_pos: usize = st_start;
-                    if (st_start + 9 <= raw.len and std.mem.eql(u8, raw[st_start..][0..9], "pending\"}")) {
-                        parsed_status = .pending;
-                        next_pos = st_start + 9;
-                    } else if (st_start + 6 <= raw.len and std.mem.eql(u8, raw[st_start..][0..6], "done\"}")) {
-                        parsed_status = .done;
-                        next_pos = st_start + 6;
-                    } else if (st_start + 7 <= raw.len and std.mem.eql(u8, raw[st_start..][0..7], "doing\"}")) {
-                        parsed_status = .doing;
-                        next_pos = st_start + 7;
+                    if (st_start + 6 <= raw.len) {
+                        switch (raw[st_start]) {
+                            'p' => if (st_start + 9 <= raw.len and std.mem.eql(u8, raw[st_start..][0..9], "pending\"}")) {
+                                parsed_status = .pending;
+                                next_pos = st_start + 9;
+                            },
+                            'd' => if (raw[st_start + 1] == 'o') {
+                                if (std.mem.eql(u8, raw[st_start + 2 ..][0..4], "ne\"}")) {
+                                    parsed_status = .done;
+                                    next_pos = st_start + 6;
+                                } else if (st_start + 7 <= raw.len and std.mem.eql(u8, raw[st_start + 2 ..][0..5], "ing\"}")) {
+                                    parsed_status = .doing;
+                                    next_pos = st_start + 7;
+                                }
+                            },
+                            else => {},
+                        }
                     }
                     if (parsed_status) |status| {
                         pos = next_pos;
