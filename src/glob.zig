@@ -41,19 +41,47 @@ pub const CompiledGlob = union(enum) {
     pub fn matches(self: CompiledGlob, path: []const u8) bool {
         return switch (self) {
             .any_all => true,
-            .exact => |lit| std.mem.eql(u8, path, lit),
-            .ext_any => |suffix| std.mem.endsWith(u8, path, suffix),
+            .exact => |lit| eqlFast(path, lit),
+            .ext_any => |suffix| endsWithFast(path, suffix),
             .prefix_ext => |pe| path.len >= pe.prefix.len + 1 + pe.suffix.len and
                 path[pe.prefix.len] == '/' and
-                std.mem.startsWith(u8, path, pe.prefix) and
-                std.mem.endsWith(u8, path, pe.suffix),
+                startsWithFast(path, pe.prefix) and
+                endsWithFast(path, pe.suffix),
             .prefix_only => |prefix| path.len > prefix.len and
                 path[prefix.len] == '/' and
-                std.mem.startsWith(u8, path, prefix),
-            .suffix_only => |suffix| std.mem.endsWith(u8, path, suffix) and
+                startsWithFast(path, prefix),
+            .suffix_only => |suffix| endsWithFast(path, suffix) and
                 std.mem.indexOfScalar(u8, path[0 .. path.len - suffix.len], '/') == null,
             .general => |pattern| matchGlobGeneral(pattern, path),
         };
+    }
+
+    inline fn eqlFast(a: []const u8, b: []const u8) bool {
+        if (a.len != b.len) return false;
+        return eqlSameLen(a.ptr, b.ptr, a.len);
+    }
+
+    inline fn startsWithFast(haystack: []const u8, prefix: []const u8) bool {
+        return haystack.len >= prefix.len and eqlSameLen(haystack.ptr, prefix.ptr, prefix.len);
+    }
+
+    inline fn endsWithFast(haystack: []const u8, suffix: []const u8) bool {
+        return haystack.len >= suffix.len and eqlSameLen(haystack.ptr + (haystack.len - suffix.len), suffix.ptr, suffix.len);
+    }
+
+    inline fn eqlSameLen(a: [*]const u8, b: [*]const u8, len: usize) bool {
+        if (len <= 8) {
+            if (len >= 4) {
+                return std.mem.readInt(u32, a[0..4], .little) == std.mem.readInt(u32, b[0..4], .little) and
+                    std.mem.readInt(u32, (a + len - 4)[0..4], .little) == std.mem.readInt(u32, (b + len - 4)[0..4], .little);
+            }
+            if (len >= 2) {
+                return std.mem.readInt(u16, a[0..2], .little) == std.mem.readInt(u16, b[0..2], .little) and
+                    a[len - 1] == b[len - 1];
+            }
+            return len == 0 or a[0] == b[0];
+        }
+        return std.mem.eql(u8, a[0..len], b[0..len]);
     }
 
     /// Returns false if no file inside `dir_rel_path` (at `dir_rel_path/...`)

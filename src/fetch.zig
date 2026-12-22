@@ -418,20 +418,37 @@ inline fn findClosingTagInline(html: []const u8, from: usize, kind_idx: u8) usiz
                 rel += @ctz(m_peel);
             } else {
                 rel += 16;
-                while (rel + 32 <= html.len) {
+                while (rel + 64 <= html.len) {
                     const c0: Vec = html[rel..][0..16].*;
-                    const m0: u16 = @bitCast(c0 == v_lt);
-                    if (m0 != 0) {
-                        rel += @ctz(m0);
-                        break;
-                    }
                     const c1: Vec = html[rel + 16 ..][0..16].*;
-                    const m1: u16 = @bitCast(c1 == v_lt);
-                    if (m1 != 0) {
-                        rel += 16 + @ctz(m1);
+                    const c2: Vec = html[rel + 32 ..][0..16].*;
+                    const c3: Vec = html[rel + 48 ..][0..16].*;
+                    const e0 = c0 == v_lt;
+                    const e1 = c1 == v_lt;
+                    const e2 = c2 == v_lt;
+                    const e3 = c3 == v_lt;
+                    const any: u16 = @bitCast((e0 | e1) | (e2 | e3));
+                    if (any != 0) {
+                        const m0: u16 = @bitCast(e0);
+                        if (m0 != 0) {
+                            rel += @ctz(m0);
+                            break;
+                        }
+                        const m1: u16 = @bitCast(e1);
+                        if (m1 != 0) {
+                            rel += 16 + @ctz(m1);
+                            break;
+                        }
+                        const m2: u16 = @bitCast(e2);
+                        if (m2 != 0) {
+                            rel += 32 + @as(usize, @ctz(m2));
+                            break;
+                        }
+                        const m3: u16 = @bitCast(e3);
+                        rel += 48 + @as(usize, @ctz(m3));
                         break;
                     }
-                    rel += 32;
+                    rel += 64;
                 } else {
                     while (rel + 16 <= html.len) {
                         const c0: Vec = html[rel..][0..16].*;

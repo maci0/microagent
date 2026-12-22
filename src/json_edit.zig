@@ -200,9 +200,27 @@ fn scanJsonString(input: []const u8, start: usize) error{InvalidJson}!StringScan
 
 /// Compares the raw interior of a validated JSON string key against an unescaped pointer token
 /// without allocating.
-fn jsonKeyEquals(raw_key: []const u8, has_escape: bool, token: []const u8) bool {
-    if (!has_escape) return std.mem.eql(u8, raw_key, token);
+inline fn jsonKeyEquals(raw_key: []const u8, has_escape: bool, token: []const u8) bool {
+    if (!has_escape) {
+        if (raw_key.len != token.len) return false;
+        if (raw_key.len <= 8) {
+            if (raw_key.len >= 4) {
+                return std.mem.readInt(u32, raw_key[0..4], .little) == std.mem.readInt(u32, token[0..4], .little) and
+                    std.mem.readInt(u32, raw_key[raw_key.len - 4 ..][0..4], .little) == std.mem.readInt(u32, token[token.len - 4 ..][0..4], .little);
+            }
+            if (raw_key.len >= 2) {
+                return std.mem.readInt(u16, raw_key[0..2], .little) == std.mem.readInt(u16, token[0..2], .little) and
+                    raw_key[raw_key.len - 1] == token[token.len - 1];
+            }
+            return raw_key.len == 0 or raw_key[0] == token[0];
+        }
+        return std.mem.eql(u8, raw_key, token);
+    }
+    return jsonKeyEqualsEscaped(raw_key, token);
+}
 
+noinline fn jsonKeyEqualsEscaped(raw_key: []const u8, token: []const u8) bool {
+    @branchHint(.cold);
     var ri: usize = 0;
     var ti: usize = 0;
     while (ri < raw_key.len) {
