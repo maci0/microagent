@@ -14,6 +14,41 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.70.0] - 2026-12-22
+
+### Changed
+
+- `src/stat.zig`: replaced the per-16-byte software `@popCount` loop in `countNewlines` with a
+  `4x16` batched bytewise SSE2 accumulator (flushing every 63 iterations before `u8` overflow);
+  alternating `1B` `stat`: `172.17 / 168.41 / 170.10 ms` -> `38.34 / 38.55 / 37.69 ms` (`-77.6%`,
+  `4.46x` faster, `26.18 GB/s`).
+- `src/chat.zig`: unrolled `firstNonJsonLiteral`, `firstNonPrintable`, and `firstNonAnswerSafe`
+  to `4 * simd_len` per iteration with a single combined mask check; alternating `1B`
+  `terminal_safe_answer`: `50.62 / 50.12 ms` -> `25.55 / 25.89 ms` (`-48.9%`, `1.96x` faster,
+  `38.88 GB/s`), `terminal_safe`: `41.75 / 40.54 ms` -> `24.38 / 24.62 ms` (`-40.5%`, `1.68x`
+  faster, `40.82 GB/s`), `write_json_content`: `47.43 / 48.34 ms` -> `39.06 / 38.18 ms`
+  (`-19.3%`, `1.24x` faster, `25.90 GB/s`).
+- `src/glob.zig`: replaced out-of-line `std.mem.eql` calls in `CompiledGlob.matches` with inline
+  short-slice word comparisons; alternating `1B` `glob`: `446.55 / 430.78 ms` ->
+  `291.97 / 281.92 ms` (`-34.6%`, `1.53x` faster, `3.49 GB/s`).
+- `src/json_edit.zig`: inlined `decodePointerTokenFast`, added a single-digit fast path to
+  `parseArrayIndex`, and split `jsonKeyEquals` into an inline unescaped fast path with
+  short-slice word comparisons and a cold `jsonKeyEqualsEscaped` helper; alternating `1B`
+  `json_edit`: `391.42 / 386.66 ms` -> `351.86 / 367.70 ms` (`-7.5%`), then
+  `304.61 / 347.76 ms` -> `269.93 / 293.60 ms` (`-13.6%`, `1.16x` faster).
+- `src/memory.zig`: unrolled the 16-byte SSE2 `looksLikeSecret` scan to `4x16` (64 bytes/iter)
+  with a single combined mask check; alternating `1B` `memory`: `191.33 / 196.93 ms` ->
+  `177.41 / 186.96 ms` (`-6.2%`, `1.07x` faster).
+- `src/fetch.zig`: unrolled `findClosingTagInline` SIMD scan loop to `4x16` (64 bytes/iter)
+  with a single combined mask check; alternating `1B` `fetch`: `1109.87 / 1180.56 ms` ->
+  `1102.65 / 1103.00 ms` (`-3.7%`).
+- `src/tool.zig`: switched `scanPlainAsciiJsonStringBody` to a native 16-byte SSE2
+  `@Vector(16, u8)` loop and replaced sequential status `mem.eql` checks in `tryFastToolTodo`
+  with a byte switch; alternating `1B` `todo`: `233.21 / 236.00 ms` -> `230.49 / 233.14 ms`
+  (`-1.2%`).
+- Refreshed `src/linux-x86_64.ld` (`make memory`: `424 / 516 / 900 kB` median, under the
+  `1050 / 1200 / 1600 kB` limits).
+
 ## [0.69.1] - 2026-12-21
 
 ### Fixed
@@ -5155,7 +5190,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.69.1...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.70.0...HEAD
+[0.70.0]: https://github.com/maci0/microagent/compare/v0.69.1...v0.70.0
 [0.69.1]: https://github.com/maci0/microagent/compare/v0.69.0...v0.69.1
 [0.69.0]: https://github.com/maci0/microagent/compare/v0.68.0...v0.69.0
 [0.68.0]: https://github.com/maci0/microagent/compare/v0.67.1...v0.68.0
