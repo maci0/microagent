@@ -777,15 +777,37 @@ const VecMask = @Int(.unsigned, simd_len);
 /// Index of the first byte at or after `start` in `s` that `json_literal_byte`
 /// cannot copy verbatim (control < 0x20, quote, backslash, or non-ASCII >= 0x80).
 inline fn firstNonJsonLiteral(s: []const u8, start: usize) usize {
+    const ctrl_v: IVec = @splat(0x20);
+    const quote_v: Vec = @splat('"');
+    const slash_v: Vec = @splat('\\');
     var i = start;
+    while (i + simd_len * 4 <= s.len) : (i += simd_len * 4) {
+        const v0: Vec = s[i..][0..simd_len].*;
+        const v1: Vec = s[i + simd_len ..][0..simd_len].*;
+        const v2: Vec = s[i + simd_len * 2 ..][0..simd_len].*;
+        const v3: Vec = s[i + simd_len * 3 ..][0..simd_len].*;
+        const b0 = (@as(IVec, @bitCast(v0)) < ctrl_v) | (v0 == quote_v) | (v0 == slash_v);
+        const b1 = (@as(IVec, @bitCast(v1)) < ctrl_v) | (v1 == quote_v) | (v1 == slash_v);
+        const b2 = (@as(IVec, @bitCast(v2)) < ctrl_v) | (v2 == quote_v) | (v2 == slash_v);
+        const b3 = (@as(IVec, @bitCast(v3)) < ctrl_v) | (v3 == quote_v) | (v3 == slash_v);
+        const any: VecMask = @bitCast((b0 | b1) | (b2 | b3));
+        if (any != 0) {
+            const m0: VecMask = @bitCast(b0);
+            if (m0 != 0) return i + @ctz(m0);
+            const m1: VecMask = @bitCast(b1);
+            if (m1 != 0) return i + simd_len + @as(usize, @ctz(m1));
+            const m2: VecMask = @bitCast(b2);
+            if (m2 != 0) return i + simd_len * 2 + @as(usize, @ctz(m2));
+            const m3: VecMask = @bitCast(b3);
+            return i + simd_len * 3 + @as(usize, @ctz(m3));
+        }
+    }
     while (i + simd_len <= s.len) {
         const v: Vec = s[i..][0..simd_len].*;
         // Signed i8 < 0x20 matches both C0 controls (0x00..0x1f -> 0..31)
         // and non-ASCII bytes (0x80..0xff -> -128..-1) in a single pcmpgtb.
         const sv: IVec = @bitCast(v);
-        const bad = (sv < @as(IVec, @splat(0x20))) |
-            (v == @as(Vec, @splat('"'))) |
-            (v == @as(Vec, @splat('\\')));
+        const bad = (sv < ctrl_v) | (v == quote_v) | (v == slash_v);
         const mask: VecMask = @bitCast(bad);
         if (mask != 0) return i + @ctz(mask);
         i += simd_len;
@@ -796,14 +818,37 @@ inline fn firstNonJsonLiteral(s: []const u8, start: usize) usize {
 
 /// Index of the first byte in `s[start..limit]` that is not printable ASCII (`0x20..0x7f`).
 inline fn firstNonPrintable(s: []const u8, start: usize, limit: usize) usize {
+    const one_v: Vec = @splat(1);
+    const thresh_v: IVec = @splat(0x21);
     var i = start;
+    while (i + simd_len * 4 <= limit) : (i += simd_len * 4) {
+        const v0: Vec = s[i..][0..simd_len].*;
+        const v1: Vec = s[i + simd_len ..][0..simd_len].*;
+        const v2: Vec = s[i + simd_len * 2 ..][0..simd_len].*;
+        const v3: Vec = s[i + simd_len * 3 ..][0..simd_len].*;
+        const b0 = @as(IVec, @bitCast(v0 +% one_v)) < thresh_v;
+        const b1 = @as(IVec, @bitCast(v1 +% one_v)) < thresh_v;
+        const b2 = @as(IVec, @bitCast(v2 +% one_v)) < thresh_v;
+        const b3 = @as(IVec, @bitCast(v3 +% one_v)) < thresh_v;
+        const any: VecMask = @bitCast((b0 | b1) | (b2 | b3));
+        if (any != 0) {
+            const m0: VecMask = @bitCast(b0);
+            if (m0 != 0) return i + @ctz(m0);
+            const m1: VecMask = @bitCast(b1);
+            if (m1 != 0) return i + simd_len + @as(usize, @ctz(m1));
+            const m2: VecMask = @bitCast(b2);
+            if (m2 != 0) return i + simd_len * 2 + @as(usize, @ctz(m2));
+            const m3: VecMask = @bitCast(b3);
+            return i + simd_len * 3 + @as(usize, @ctz(m3));
+        }
+    }
     while (i + simd_len <= limit) {
         const v: Vec = s[i..][0..simd_len].*;
         // Adding 1 maps 0x20..0x7e -> 0x21..0x7f (signed 33..127), while
         // 0x00..0x1f -> 1..32, 0x7f -> -128, and 0x80..0xff -> -127..0:
         // all non-printable bytes are strictly < 0x21 as signed i8.
-        const sv: IVec = @bitCast(v +% @as(Vec, @splat(1)));
-        const mask: VecMask = @bitCast(sv < @as(IVec, @splat(0x21)));
+        const sv: IVec = @bitCast(v +% one_v);
+        const mask: VecMask = @bitCast(sv < thresh_v);
         if (mask != 0) return i + @ctz(mask);
         i += simd_len;
     }
@@ -817,13 +862,40 @@ inline fn firstNonPrintable(s: []const u8, start: usize, limit: usize) usize {
 /// Index of the first byte at or after `start` in `s` that `terminalSafeAnswer`
 /// cannot pass through as safe ASCII (printable ASCII plus `\n`, `\t`, `\r`).
 inline fn firstNonAnswerSafe(s: []const u8, start: usize) usize {
+    const one_v: Vec = @splat(1);
+    const thresh_v: IVec = @splat(0x21);
+    const nl_v: Vec = @splat('\n');
+    const tb_v: Vec = @splat('\t');
+    const cr_v: Vec = @splat('\r');
     var i = start;
+    while (i + simd_len * 4 <= s.len) : (i += simd_len * 4) {
+        const v0: Vec = s[i..][0..simd_len].*;
+        const v1: Vec = s[i + simd_len ..][0..simd_len].*;
+        const v2: Vec = s[i + simd_len * 2 ..][0..simd_len].*;
+        const v3: Vec = s[i + simd_len * 3 ..][0..simd_len].*;
+        const np0 = @as(IVec, @bitCast(v0 +% one_v)) < thresh_v;
+        const np1 = @as(IVec, @bitCast(v1 +% one_v)) < thresh_v;
+        const np2 = @as(IVec, @bitCast(v2 +% one_v)) < thresh_v;
+        const np3 = @as(IVec, @bitCast(v3 +% one_v)) < thresh_v;
+        const any: VecMask = @bitCast((np0 | np1) | (np2 | np3));
+        if (any != 0) {
+            inline for (.{ .{ v0, np0, 0 }, .{ v1, np1, simd_len }, .{ v2, np2, simd_len * 2 }, .{ v3, np3, simd_len * 3 } }) |item| {
+                const v = item[0];
+                const np_mask: VecMask = @bitCast(item[1]);
+                if (np_mask != 0) {
+                    const ws = (v == nl_v) | (v == tb_v) | (v == cr_v);
+                    const mask = np_mask & ~@as(VecMask, @bitCast(ws));
+                    if (mask != 0) return i + item[2] + @as(usize, @ctz(mask));
+                }
+            }
+        }
+    }
     while (i + simd_len <= s.len) {
         const v: Vec = s[i..][0..simd_len].*;
-        const sv: IVec = @bitCast(v +% @as(Vec, @splat(1)));
-        const np_mask: VecMask = @bitCast(sv < @as(IVec, @splat(0x21)));
+        const sv: IVec = @bitCast(v +% one_v);
+        const np_mask: VecMask = @bitCast(sv < thresh_v);
         if (np_mask != 0) {
-            const ws = (v == @as(Vec, @splat('\n'))) | (v == @as(Vec, @splat('\t'))) | (v == @as(Vec, @splat('\r')));
+            const ws = (v == nl_v) | (v == tb_v) | (v == cr_v);
             const mask = np_mask & ~@as(VecMask, @bitCast(ws));
             if (mask != 0) return i + @ctz(mask);
         }
