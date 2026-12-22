@@ -80,6 +80,29 @@ pub fn looksLikeSecret(text: []const u8) bool {
     const k_v: Vec = @splat('K');
 
     var i: usize = 0;
+    while (i + 64 <= text.len) : (i += 64) {
+        const c0: Vec = text[i..][0..16].*;
+        const c1: Vec = text[i + 16 ..][0..16].*;
+        const c2: Vec = text[i + 32 ..][0..16].*;
+        const c3: Vec = text[i + 48 ..][0..16].*;
+        const m0 = (c0 == dash_v) | (c0 == under_v) | (c0 == k_v);
+        const m1 = (c1 == dash_v) | (c1 == under_v) | (c1 == k_v);
+        const m2 = (c2 == dash_v) | (c2 == under_v) | (c2 == k_v);
+        const m3 = (c3 == dash_v) | (c3 == under_v) | (c3 == k_v);
+        const any: u16 = @bitCast((m0 | m1) | (m2 | m3));
+        if (any != 0) {
+            inline for (.{ m0, m1, m2, m3 }, 0..) |m, lane| {
+                var bits: u16 = @bitCast(m);
+                while (bits != 0) {
+                    const offset: usize = @ctz(bits);
+                    const pos = i + lane * 16 + offset;
+                    if (checkSecretAnchor(text, pos, text[pos])) return true;
+                    bits &= bits - 1;
+                }
+            }
+        }
+    }
+
     while (i + 16 <= text.len) : (i += 16) {
         const chunk: Vec = text[i..][0..16].*;
         const mask_v = (chunk == dash_v) | (chunk == under_v) | (chunk == k_v);

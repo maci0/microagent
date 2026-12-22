@@ -74,7 +74,7 @@ const DecodedToken = struct {
 };
 
 /// Fast internal decoder: zero-alloc when no `~` is present or when `raw` fits in `stack_buf`.
-fn decodePointerTokenFast(
+inline fn decodePointerTokenFast(
     allocator: std.mem.Allocator,
     raw: []const u8,
     stack_buf: []u8,
@@ -91,9 +91,13 @@ fn decodePointerTokenFast(
 }
 
 /// Parses an RFC 6901 array index (`"0"` or `[1-9][0-9]*`).
-fn parseArrayIndex(token: []const u8) error{InvalidPointer}!usize {
-    if (token.len == 0) return error.InvalidPointer;
-    if (token.len > 1 and token[0] == '0') return error.InvalidPointer;
+inline fn parseArrayIndex(token: []const u8) error{InvalidPointer}!usize {
+    if (token.len == 1) {
+        const c = token[0];
+        if (c >= '0' and c <= '9') return c - '0';
+        return error.InvalidPointer;
+    }
+    if (token.len == 0 or token[0] == '0') return error.InvalidPointer;
     var val: usize = 0;
     for (token) |c| {
         if (c < '0' or c > '9') return error.InvalidPointer;
