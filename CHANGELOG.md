@@ -14,6 +14,26 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.70.1] - 2026-12-23
+
+### Fixed
+
+- `src/otel.zig`, `src/net.zig`, `src/tool.zig`: replaced the 100 ms interrupt polling loop in
+  `Telemetry.tick` with a non-blocking `CLOEXEC` Linux `pipe2` self-pipe woken by
+  `tool.onInterrupt` and `Telemetry.finish`, so idle runs block in one `poll()` for the full
+  export interval (2 s idle `--repl` with OTLP: `futex` calls `46` -> `24`, `futex` errors
+  `22` -> `3`; 5 s idle stays flat at `27` `futex` / `1` `poll` / `153` total syscalls;
+  `--version` unchanged at `15` syscalls).
+- `src/otel.zig`: skipped spawning `net.withDeadline` worker threads and allocating export
+  buffers in `Telemetry.flush` when no spans, metrics, or drops are pending.
+- `src/bg_process.zig`: replaced the `10 x 5 ms` sleep polling loop in `stop()` with a single
+  `Io.Event.waitTimeout(50 ms)` signaled from `drainSlot` on child exit.
+- `src/bg_process.zig`, `src/mcp.zig`: bounded `SpinLock.lock` and `lockTools` spinning to
+  64 `spinLoopHint()` iterations before calling `std.Thread.yield()` to prevent 100% `C0` CPU
+  burn if a lock holder is preempted.
+- Refreshed `src/linux-x86_64.ld` (`make memory`: `516 / 644 / 1028 kB` median, under the
+  `1050 / 1200 / 1600 kB` limits).
+
 ## [0.70.0] - 2026-12-22
 
 ### Changed
@@ -5190,7 +5210,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.70.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.70.1...HEAD
+[0.70.1]: https://github.com/maci0/microagent/compare/v0.70.0...v0.70.1
 [0.70.0]: https://github.com/maci0/microagent/compare/v0.69.1...v0.70.0
 [0.69.1]: https://github.com/maci0/microagent/compare/v0.69.0...v0.69.1
 [0.69.0]: https://github.com/maci0/microagent/compare/v0.68.0...v0.69.0
