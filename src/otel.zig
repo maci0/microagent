@@ -5,6 +5,7 @@
 //! and the flush at exit is bounded by `export_timeout_ms`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const chat = @import("chat.zig");
 const net = @import("net.zig");
@@ -338,6 +339,10 @@ pub const Telemetry = struct {
     ticker: Io.Group = .init,
     /// Signaled by `finish` to wake the ticker immediately instead of polling.
     stop_event: Io.Event = .unset,
+    /// Linux self-pipe woken by `tool.onInterrupt` or `finish` so `tick` blocks
+    /// for the full `interval_ms` instead of waking every 100 ms.
+    wake_read_fd: i32 = -1,
+    wake_write_fd: i32 = -1,
     /// Set under `mutex` by the first `endRoot` caller (the periodic tick on
     /// a signal, or `finish` at exit), so a second caller records no root.
     root_recorded: bool = false,
@@ -350,20 +355,51 @@ pub const Telemetry = struct {
         if (cfg.parent) |p| trace_id = p.trace_id else io.random(&trace_id);
         t.trace_id_hex = std.fmt.bytesToHex(trace_id, .lower);
         net.loadCaBundle(&t.client, io, gpa, ca_bundle, arena);
+        if (builtin.os.tag == .linux) {
+            var fds: [2]i32 = undefined;
+            const rc = std.os.linux.pipe2(&fds, .{ .NONBLOCK = true, .CLOEXEC = true });
+            if (std.os.linux.errno(rc) == .SUCCESS) {
+                t.wake_read_fd = fds[0];
+                t.wake_write_fd = fds[1];
+                net.interrupt_wake_fd.store(fds[1], .seq_cst);
+            }
+        }
         // Deferred before the ticker starts, not after it: the handler reads
         // this flag right after claiming the signal, so a signal landing
         // between the spawn and the store exits in the handler while the
-        // tick is already polling to flush-and-exit itself -- two exits
+        // tick is already waiting to flush-and-exit itself -- two exits
         // racing, and the handler's skips every `defer` this run holds.
         net.interrupt_exit_deferred.store(true, .seq_cst);
         t.ticker.concurrent(io, tick, .{t}) catch |err| {
-            // No tick will ever poll to flush-and-exit, so the deferral this
+            // No tick will ever wait to flush-and-exit, so the deferral this
             // function just published would leave a first signal returning
             // into a run nothing exits: clear it back on the way out.
             net.interrupt_exit_deferred.store(false, .seq_cst);
+            t.closeWakePipe();
             net.note(io, arena, "microagent: otel: no periodic export ({s}); everything is exported at exit, except on SIGINT or SIGTERM\n", .{@errorName(err)});
             return;
         };
+    }
+
+    fn wakePipeWrite(t: *Telemetry) void {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+        if (t.wake_write_fd >= 0) {
+            const byte = [1]u8{1};
+            _ = std.posix.system.write(t.wake_write_fd, &byte, 1);
+        }
+    }
+
+    fn closeWakePipe(t: *Telemetry) void {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+        if (t.wake_write_fd >= 0) {
+            net.interrupt_wake_fd.store(-1, .seq_cst);
+            _ = std.posix.system.close(t.wake_write_fd);
+            t.wake_write_fd = -1;
+        }
+        if (t.wake_read_fd >= 0) {
+            _ = std.posix.system.close(t.wake_read_fd);
+            t.wake_read_fd = -1;
+        }
     }
 
     /// Ends the root span and flushes, bounded by `export_timeout_ms`. Exits
@@ -386,6 +422,7 @@ pub const Telemetry = struct {
         // finished on its own, as the MCP handshake join in mcp.zig does.
         // Only `ticker`'s task is ever cancelled.
         t.stop_event.set(t.io);
+        t.wakePipeWrite();
         t.ticker.cancel(t.io);
         var joined = false;
         while (!joined) {
@@ -395,6 +432,7 @@ pub const Telemetry = struct {
             };
             joined = true;
         }
+        t.closeWakePipe();
         t.endRoot();
         t.flush() catch {};
         t.client.deinit();
@@ -728,10 +766,55 @@ pub const Telemetry = struct {
         try w.writeAll("]}]}]}");
     }
 
-    /// The signal handler only sets an atomic flag, so bound each wait between exports.
+    fn drainWakePipe(t: *Telemetry) void {
+        if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+        var buf: [32]u8 = undefined;
+        while (true) {
+            const rc = std.posix.system.read(t.wake_read_fd, &buf, buf.len);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => if (rc == 0) break,
+                .INTR => continue,
+                else => break,
+            }
+        }
+    }
+
+    /// Blocks for the full export interval via the interrupt self-pipe on Linux
+    /// (falling back to bounded `interrupt_poll_ms` waits elsewhere) so an idle
+    /// run emits zero 10 Hz wakeups while still flushing promptly on signals.
     fn tick(t: *Telemetry) Io.Cancelable!void {
         var remaining = t.cfg.interval_ms;
+        const max_poll_ms: u64 = std.math.maxInt(i32);
         while (true) {
+            if (builtin.os.tag == .linux and t.wake_read_fd >= 0) {
+                const slice = @min(remaining, max_poll_ms);
+                var pfd = [1]std.posix.pollfd{.{
+                    .fd = t.wake_read_fd,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                const rc = std.posix.system.poll(&pfd, 1, @intCast(slice));
+                switch (std.posix.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc > 0) t.drainWakePipe();
+                    },
+                    .INTR => {},
+                    else => {},
+                }
+                if (net.interrupt_signal.load(.seq_cst) != 0) {
+                    t.endRoot();
+                    try t.flush();
+                    // misra-lint: allow terminate_outside_main deferred SIGINT exit 130 after OTLP flush
+                    std.process.exit(130);
+                }
+                if (t.stop_event.isSet()) return;
+                if (rc > 0) continue;
+                remaining -|= slice;
+                if (remaining != 0) continue;
+                remaining = t.cfg.interval_ms;
+                try t.flush();
+                continue;
+            }
             const slice = @min(remaining, interrupt_poll_ms);
             t.stop_event.waitTimeout(t.io, net.durationMs(slice)) catch |err| switch (err) {
                 error.Timeout => {},
@@ -751,7 +834,14 @@ pub const Telemetry = struct {
         }
     }
 
+    fn hasPending(t: *Telemetry) bool {
+        t.mutex.lockUncancelable(t.io);
+        defer t.mutex.unlock(t.io);
+        return t.spans.items.len != 0 or t.points.items.len != 0 or t.dropped != 0;
+    }
+
     fn flush(t: *Telemetry) Io.Cancelable!void {
+        if (!t.hasPending()) return;
         net.withDeadline(t.io, net.durationMs(export_timeout_ms), exportAll, .{t}) catch |err| switch (err) {
             error.Canceled => return error.Canceled,
             else => t.say("microagent: otel: export stopped ({s})\n", .{@errorName(err)}),

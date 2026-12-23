@@ -275,9 +275,21 @@ pub const user_agent = "microagent/" ++ @import("build_options").version;
 
 /// The SIGINT or SIGTERM number `tool.onInterrupt` took first, 0 before one.
 pub var interrupt_signal: std.atomic.Value(u32) = .init(0);
-/// Set while the OTLP exporter polls `interrupt_signal`: the handler then
+/// Set while the OTLP exporter waits on `interrupt_signal`: the handler then
 /// returns instead of exiting, and the exporter flushes and exits 130.
 pub var interrupt_exit_deferred: std.atomic.Value(bool) = .init(false);
+/// Optional non-blocking pipe write-end fd woken by `tool.onInterrupt` so the
+/// OTLP exporter can block for the full export interval instead of polling.
+pub var interrupt_wake_fd: std.atomic.Value(i32) = .init(-1);
+
+/// Async-signal-safe wakeup for `interrupt_wake_fd`.
+pub fn notifyInterruptWakeFd() void {
+    if (builtin.os.tag == .windows or builtin.os.tag == .wasi) return;
+    const fd = interrupt_wake_fd.load(.seq_cst);
+    if (fd < 0) return;
+    const byte = [1]u8{1};
+    _ = std.posix.system.write(fd, &byte, 1);
+}
 
 /// The bytes that cannot appear in a header value: every C0 control and DEL.
 /// A CR or an LF ends the header line, so a value carrying one is not a value

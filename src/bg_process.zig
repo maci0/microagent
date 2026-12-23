@@ -15,7 +15,7 @@ const stop_grace_poll: std.Io.Clock.Duration = .{
     .raw = .{ .nanoseconds = 5 * std.time.ns_per_ms },
     .clock = .awake,
 };
-const stop_grace_polls: usize = 10; // 50 ms grace window between SIGTERM and SIGKILL
+const stop_grace_timeout_ns: i96 = 50 * std.time.ns_per_ms; // 50 ms grace window between SIGTERM and SIGKILL
 
 const SpinLock = struct {
     locked: std.atomic.Value(bool) = .init(false),
@@ -110,6 +110,7 @@ const Slot = struct {
     cmd_len: usize = 0,
     ring: RingBuf = .{},
     thread: ?std.Thread = null,
+    exited_event: std.Io.Event = .unset,
     child: std.process.Child = undefined,
 };
 
@@ -146,6 +147,7 @@ pub noinline fn start(
             @memcpy(s.cmd_buf[0..preview_len], cmd[0..preview_len]);
             s.cmd_len = preview_len;
             s.ring.reset();
+            s.exited_event.reset();
             slot_idx = i;
             break;
         }
@@ -236,17 +238,17 @@ pub noinline fn stop(io: std.Io, id: u32) !void {
     if (pgid != 0) {
         signalGroup(pgid, .TERM);
 
-        var still_alive = true;
-        for (0..stop_grace_polls) |_| {
-            table_mu.lock();
-            const cur_pgid = slot.pgid;
-            table_mu.unlock();
-            if (cur_pgid == 0) {
-                still_alive = false;
-                break;
-            }
-            stop_grace_poll.sleep(io) catch break;
-        }
+        const grace_timeout: std.Io.Timeout = .{
+            .duration = .{
+                .raw = .{ .nanoseconds = stop_grace_timeout_ns },
+                .clock = .awake,
+            },
+        };
+        slot.exited_event.waitTimeout(io, grace_timeout) catch {};
+
+        table_mu.lock();
+        const still_alive = slot.pgid != 0;
+        table_mu.unlock();
         if (still_alive) {
             signalGroup(pgid, .KILL);
         }
@@ -376,6 +378,7 @@ fn drainSlot(io: std.Io, slot: *Slot) void {
         slot.exit_code = 1;
         slot.pgid = 0;
         table_mu.unlock();
+        slot.exited_event.set(io);
         return;
     };
 
@@ -396,6 +399,7 @@ fn drainSlot(io: std.Io, slot: *Slot) void {
     }
     slot.pgid = 0;
     table_mu.unlock();
+    slot.exited_event.set(io);
 }
 
 test "RingBuf append, wrap-around, oversize append, and readTail" {

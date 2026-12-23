@@ -486,7 +486,10 @@ fn onInterrupt(sig: std.posix.SIG) callconv(.c) void {
         const group = slot.load(.seq_cst);
         if (group > 0) signalGroup(group);
     }
-    if (first and net.interrupt_exit_deferred.load(.seq_cst)) return;
+    if (first and net.interrupt_exit_deferred.load(.seq_cst)) {
+        net.notifyInterruptWakeFd();
+        return;
+    }
     std.process.exit(130);
 }
 
