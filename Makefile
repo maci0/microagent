@@ -129,7 +129,7 @@ REPRO_GLOBAL ?= $(CURDIR)/.scratch/repro-global
 RUFF_VERSION := 0.17.7
 YAMLLINT_VERSION := 1.38.0
 SHELLCHECK_VERSION := 0.12.0
-UV_VERSION := 0.13.15
+UV_VERSION := 0.14.0
 
 # The default target is the build, so a bare `make` in a fresh clone is the
 # first thing in the README and it has to do what the README says.

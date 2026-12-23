@@ -14,6 +14,10 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Changed
+
+- CI installs uv 0.14.0.
+
 ## [0.70.1] - 2026-12-23
 
 ### Fixed
