@@ -291,7 +291,7 @@ curl -fsS http://172.17.0.1:4011/health/liveliness
 export MICROAGENT_API_KEY="$(tr -d ' \r\n' < ~/openrouter.txt)"
 export MICROAGENT_BASE_URL="https://openrouter.ai/api/v1"
 export MICROAGENT_BINARY="/tmp/microagent-x86_64-linux-musl"
-export MICROAGENT_VERSION="0.67.0"
+export MICROAGENT_VERSION="0.70.0"
 export MICROAGENT_STALL_TIMEOUT="240"
 export PYTHONPATH="$PWD/integrations/harbor"
 

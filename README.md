@@ -6,7 +6,7 @@
 </h1>
 
 <p align="center">
-  A coding agent in one static binary — <strong>~0.38 MB peak RSS</strong> (<strong>1.61 MB</strong> with every feature on), zero libc, built for unattended review loops and billion-scale throughput.
+  A coding agent in one static binary — <strong>~0.41 MB peak RSS</strong> (<strong>1.44 MB</strong> with every feature on), zero libc, built for unattended review loops and billion-scale throughput.
 </p>
 
 ---
@@ -25,16 +25,14 @@ Agent CLIs are built for a person at a terminal: a TUI, a node or python runtime
 plugins, session state. None of that helps when a script calls the agent in a loop or drops it into
 a container that has nothing installed. microagent is the other shape:
 
-- **~0.38 MB peak memory (1.61 MB with every feature on).** On x86_64 Linux (`ReleaseSmall`),
-  peak resident memory is **360–392 kB** (0.35–0.38 MB) for a single streamed frame, **520 kB**
-  for 5,000 frames, **904 kB** (0.88 MB) for 50,000 frames, **700 kB** (0.68 MB) for `--version`,
-  and **1,652 kB** (1.61 MB) with every opt-in feature enabled simultaneously (Landlock sandbox,
+- **~0.41 MB peak memory (1.44 MB with every feature on).** On x86_64 Linux (`ReleaseSmall`, `v0.70.0`),
+  peak resident memory is **424 kB** (0.41 MB) for a single streamed frame, **516 kB**
+  for 5,000 frames, **900 kB** (0.88 MB) for 50,000 frames, **556 kB** (0.54 MB) for `--version`,
+  and **1,472 kB** (1.44 MB) with every opt-in feature enabled simultaneously (Landlock sandbox,
   `AGENTS.md`, `SKILL.md`, live MCP server, OTLP OpenTelemetry, `[hooks]`, `fetch`, `subagent`,
   `bg_process`, `http`, `ask_user`, `[lsp]`, `--image`, `--output-schema`, `--output-file`,
   `deny_commands`, and session log via `bench/memory_all_features.py`) in a
-  [loopback benchmark](docs/benchmark.md#memory-footprint) — 36x to 479x smaller at `--version`,
-  up to 930x smaller for a 1-frame run, and still 15.2x to 202x smaller with every feature on than
-  other agent CLIs at `--version`.
+  [loopback benchmark](docs/benchmark.md#memory-footprint).
 - **Billion-scale linear throughput.** Parses **100 GB of SSE content frames** in **14.75 s**
   (**138.36 M frames/s**, **6.78 GB/s**) at a flat **1.64 MB** peak RSS, **100 GB of SSE tool-call
   frames** in **74.58 s** (**11.17 M frames/s**, **1.34 GB/s**) at **0.96 MB** RSS, compacts a
@@ -96,9 +94,9 @@ Regenerable via `python3 bench/gen_frontier_chart.py`.
 | SSE content frames (`stream.applyFrame`) | 100 GB (2.04B frames) | 14.75 s | 138.36 M frames/s (6.78 GB/s) | 1.64 MB (flat) |
 | SSE tool-argument frames (`stream.applyFrame`) | 100 GB (833M frames) | 74.58 s | 11.17 M frames/s (1.34 GB/s) | 0.96 MB (flat) |
 | Conversation compaction (`ToolIndex.compact`) | 1.06 GB (128,000 msgs) | 16.45 ms | 64.19 GB/s | 1.04 GB (input) |
-| SIMD terminal sanitization (`chat.terminalSafe`) | 1,000,000,000 bytes (1 GB) | 39 ms | 25.41 GB/s | O(1) |
-| SIMD answer sanitization (`chat.terminalSafeAnswer`) | 1,000,000,000 bytes (1 GB) | 44 ms | 22.58 GB/s | O(1) |
-| SIMD JSON escaping (`chat.writeJsonContent`) | 1,000,000,000 bytes (1 GB) | 46 ms | 21.61 GB/s | O(1) |
+| SIMD terminal sanitization (`chat.terminalSafe`) | 1,000,000,000 bytes (1 GB) | 25 ms | 40.82 GB/s | O(1) |
+| SIMD answer sanitization (`chat.terminalSafeAnswer`) | 1,000,000,000 bytes (1 GB) | 26 ms | 38.88 GB/s | O(1) |
+| SIMD JSON escaping (`chat.writeJsonContent`) | 1,000,000,000 bytes (1 GB) | 39 ms | 25.90 GB/s | O(1) |
 
 ## What it looks like
 
@@ -107,13 +105,14 @@ A fresh build on this machine (x86_64 Linux, Zig 0.17.1):
 ```console
 $ zig build -Doptimize=ReleaseSmall
 $ make memory                                                 # loopback peak resident kB
-    1 frames: 392 kB median, limit 1050 kB
- 5000 frames: 520 kB median, limit 1200 kB
-50000 frames: 904 kB median, limit 1600 kB
+    1 frames: 424 kB median, limit 1050 kB
+ 5000 frames: 516 kB median, limit 1200 kB
+50000 frames: 900 kB median, limit 1600 kB
 $ python3 bench/maxrss.py ./zig-out/bin/microagent --version  # peak resident kB
-700
+556
 $ python3 bench/memory_all_features.py ./zig-out/bin/microagent
-all-features (   1 frames): 1652 kB median (1.61 MB)
+all-features (   1 frames): 1472 kB median (1.44 MB)
+all-features (5000 frames): 1472 kB median (1.44 MB)
 ```
 
 The release assets and `make` use `ReleaseSmall`, the release mode with the smallest footprint;
@@ -246,7 +245,7 @@ OpenTelemetry export; verified self-update; reproducible release builds for Linu
 
 Deliberately absent: a TUI and Windows builds. Future candidates are tracked in
 [docs/todo.md](docs/todo.md). What the harness costs, and which optimizations were measured and
-rejected, is in [docs/performance.md](docs/performance.md), with per-tool and all-14-tools
+rejected, is in [docs/performance.md](docs/performance.md), with per-tool and all-28-tools
 concurrent `1 -> 100B` sweeps in [docs/benchmarks/](docs/benchmarks/README.md).
 
 Known limits: credential protection is off by default (`guard_credentials = true` turns it on), and

@@ -49,17 +49,20 @@ See [Core Engine 1 → 100B Benchmarks](core.md) and [`core-100b.svg`](../charts
 | [`sse_content`](core.md) | 14.75 s | 6.78 GB/s | 6.98 GB/s (1B) | 1.64 MB (1,644 kB) |
 | [`sse_tool_args`](core.md) | 74.58 s | 1.34 GB/s | 1.43 GB/s (100K) | 0.96 MB (960 kB) |
 
-## Peak Resident Memory (`ReleaseSmall`, v0.62.0)
+## Peak Resident Memory (`ReleaseSmall`, v0.70.0)
 
-Measured via `make memory` and `bench/memory_all_features.py` (`x86_64` Linux, `Zig 0.17.1`, `ReleaseSmall`):
+Measured via `make memory`, `bench/maxrss.py`, and `bench/memory_all_features.py` (`x86_64` Linux, `Zig 0.17.1`, `ReleaseSmall`):
 
-| Workload | v0.61.0 Peak RSS | v0.62.0 Peak RSS | Delta |
+| Workload | v0.61.0 Peak RSS | v0.62.0 Peak RSS | v0.70.0 Peak RSS |
 | --- | ---: | ---: | ---: |
-| Default (1 frame) | 448 kB (0.44 MB) | **392 kB** (0.38 MB) | -12.5% |
-| Default (5,000 frames) | 576 kB (0.56 MB) | **520 kB** (0.51 MB) | -9.7% |
-| Default (50,000 frames) | 960 kB (0.94 MB) | **904 kB** (0.88 MB) | -5.8% |
-| All features enabled (1 frame) | 1,856 kB (1.81 MB) | **1,652 kB** (1.61 MB) | -11.0% |
-| All features enabled (5,000 frames) | 1,948 kB (1.90 MB) | **1,672 kB** (1.63 MB) | -14.2% |
+| `--version` | — | 700 kB (0.68 MB) | **556 kB** (0.54 MB) |
+| Default (1 frame) | 448 kB (0.44 MB) | 392 kB (0.38 MB) | **424 kB** (0.41 MB) |
+| Default (5,000 frames) | 576 kB (0.56 MB) | 520 kB (0.51 MB) | **516 kB** (0.50 MB) |
+| Default (50,000 frames) | 960 kB (0.94 MB) | 904 kB (0.88 MB) | **900 kB** (0.88 MB) |
+| All features enabled (1 frame) | 1,856 kB (1.81 MB) | 1,652 kB (1.61 MB) | **1,472 kB** (1.44 MB) |
+| All features enabled (5,000 frames) | 1,948 kB (1.90 MB) | 1,672 kB (1.63 MB) | **1,472 kB** (1.44 MB) |
+
+> **Note:** The 28-tool `1 → 100B` tables above were captured prior to `v0.70.0`. On `v0.70.0` (`1c833a8`), alternating `1B` measured speedups (`M`) improved `stat` (`170.22 ms` → **`38.19 ms`**, `26.18 GB/s`, `4.46x`), `terminal_safe_answer` (`50.37 ms` → **`25.72 ms`**, `38.88 GB/s`, `1.96x`), `terminal_safe` (`41.14 ms` → **`24.50 ms`**, `40.82 GB/s`, `1.68x`), `write_json_content` (`47.88 ms` → **`38.62 ms`**, `25.90 GB/s`, `1.24x`), `glob` (`438.66 ms` → **`286.94 ms`**, `3.49 GB/s`, `1.53x`), `json_edit` (`-7.5%`, then `-13.6%` / `1.16x`), `memory` (`194.13 ms` → **`182.18 ms`**, `1.07x`), `fetch` (`-3.7%`), and `todo` (`-1.2%`).
 
 ## End-to-End Agent Eval (FrontierHarness v1.1.0 on Muse)
 
