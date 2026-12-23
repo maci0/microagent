@@ -21,8 +21,14 @@ const SpinLock = struct {
     locked: std.atomic.Value(bool) = .init(false),
 
     fn lock(self: *SpinLock) void {
+        var spins: u32 = 0;
         while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
+            if (spins < 64) {
+                spins += 1;
+                std.atomic.spinLoopHint();
+            } else {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
         }
     }
 

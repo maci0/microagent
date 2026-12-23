@@ -1238,8 +1238,14 @@ fn lockTools(server: *Server) void {
     // callout, so the holder always releases promptly. `std.Thread` in
     // this Zig has no Mutex and these readers have no `io` for
     // `Io.Mutex`, hence the atomic.
+    var spins: u32 = 0;
     while (server.tools_lock.cmpxchgWeak(false, true, .acquire, .monotonic)) |_| {
-        std.atomic.spinLoopHint();
+        if (spins < 64) {
+            spins += 1;
+            std.atomic.spinLoopHint();
+        } else {
+            std.Thread.yield() catch std.atomic.spinLoopHint();
+        }
     }
 }
 
