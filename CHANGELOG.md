@@ -14,9 +14,15 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.71.0] - 2026-12-24
+
 ### Changed
 
 - CI installs uv 0.14.0.
+- Documented the `v0.70.0` SIMD optimizations, reverted experiments (`compact_unescape_lut` and
+  little-endian `encode16Sse2`), and `v0.70.1` power/wakeup audit (sensor inventory, `strace`
+  idle scaling table, empty-flush skip, `Io.Event` stop wait, and bounded spinlocks) in
+  `docs/performance.md`, and updated `README.md`.
 
 ## [0.70.1] - 2026-12-23
 
@@ -5214,7 +5220,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.70.1...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.71.0...HEAD
+[0.71.0]: https://github.com/maci0/microagent/compare/v0.70.1...v0.71.0
 [0.70.1]: https://github.com/maci0/microagent/compare/v0.70.0...v0.70.1
 [0.70.0]: https://github.com/maci0/microagent/compare/v0.69.1...v0.70.0
 [0.69.1]: https://github.com/maci0/microagent/compare/v0.69.0...v0.69.1

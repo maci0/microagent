@@ -94,6 +94,15 @@ run-to-run noise.
 | 3,000-turn run (worker stacks + direct send) | 211.9 M instr, 91.8 MB VmPeak | **177.8 M instr, 46.8 MB VmPeak** | 16 x 1 MB worker stacks instead of 16 MB default; stream prefix + conversation without full-body copy |
 | startup & `--version` (`ReleaseSmall`) | 477k instr, 67 syscalls, 86 mmaps | **43k instr, 17 syscalls, 19 mmaps** | dropped unused 256 KB `.tbss` signal stack, zero-copy env map, word-at-a-time `strlen`/`memcpy` (`src/copy.zig`), bucket allocator |
 | session store pruning & sandbox path check | 2 walks/sorts; `realpath(".")` per edit | **1 walk/sort; none** | prune once with run's log in place; reuse startup `writable_roots[0]` |
+| `stat` newline count (`1B`, `ReleaseFast`, `v0.70.0`) | 170.22 ms (5.88 GB/s) | **38.19 ms (26.18 GB/s)** | `4x16` batched bytewise SSE2 accumulator; eliminates per-16B software `@popCount` (`4.46x`) |
+| `chat.zig` SIMD scanners (`1B`, `ReleaseFast`, `v0.70.0`) | 50.37 / 41.14 / 47.88 ms | **25.72 / 24.50 / 38.62 ms** | `4 * simd_len` unroll with combined mask in `firstNonAnswerSafe` (`1.96x`), `firstNonPrintable` (`1.68x`), `firstNonJsonLiteral` (`1.24x`) |
+| `glob.CompiledGlob.matches` (`1B`, `ReleaseFast`, `v0.70.0`) | 438.66 ms (2.28 GB/s) | **286.94 ms (3.49 GB/s)** | inline short-slice word comparisons replace out-of-line `std.mem.eql` (`1.53x`) |
+| `json_edit` pointer & key match (`1B`, `ReleaseFast`, `v0.70.0`) | 389.04 ms; 326.19 ms | **359.78 ms; 281.77 ms** | inline `decodePointerTokenFast`, single-digit array index fast path (`-7.5%`), inline unescaped `jsonKeyEquals` (`1.16x`) |
+| `memory` secret scan (`1B`, `ReleaseFast`, `v0.70.0`) | 194.13 ms | **182.18 ms** | `4x16` unrolled SSE2 `looksLikeSecret` with combined mask (`1.07x`) |
+| `fetch` closing-tag scan (`1B`, `ReleaseFast`, `v0.70.0`) | 1,145.22 ms | **1,102.82 ms** | `4x16` unrolled `findClosingTagInline` SIMD scan (`-3.7%`) |
+| `todo` JSON scan & status dispatch (`1B`, `ReleaseFast`, `v0.70.0`) | 234.61 ms | **231.82 ms** | native 16B SSE2 `scanPlainAsciiJsonStringBody` and byte switch in `tryFastToolTodo` (`-1.2%`) |
+| OTLP idle `--repl` wakeups (2 s, `ReleaseSmall`, `v0.70.1`) | 46 `futex`, 22 errors (10 Hz) | **24 `futex`, 3 errors, 1 `poll`** | Linux `pipe2` self-pipe blocks for full export interval; `hasPending()` skips empty flush worker spawns |
+| `bg_process.stop` & spinlocks (`v0.70.1`) | `10 x 5 ms` sleep poll; unbounded spin | **`waitTimeout(50 ms)`; 64-spin + yield** | event-driven exit notification from `drainSlot`; bounded `SpinLock.lock` / `lockTools` avoid 100% `C0` burn |
 
 The single highest-value win is not CPU at all: moving tool schemas before `messages` eliminated
 repeated un-cacheable prefill every turn, which no local instruction counter or `cached_tokens`
@@ -119,6 +128,46 @@ Kept out on the numbers:
   more instructions, which is under 1% of a turn.
 - **Skipping the system CA store rescan.** Parsing 121 system certificates takes 5.9 M instructions
   (0.7 ms CPU) once per HTTPS run with no peak-memory cost; there is no cheaper trust source.
+- **256-byte `compact_unescape_lut` in `stream.applyCompactToolCall` (`v0.70.0`).** Replaced the
+  8-way escape switch and regressed alternating `1B` `sse_tool_args` across all 3 pairs
+  (`718.22 / 759.31 / 723.53 ms` -> `737.87 / 780.47 / 758.31 ms`, **+3.4% slower**); reverted.
+- **Little-endian bit-extract in `image.encode16Sse2` (`v0.70.0`).** Avoided the SSE2 byte-swap
+  but added shifts, masks, and XMM register pressure, regressing alternating `1B` `image`
+  (`494.67 / 496.15 ms` -> `524.71 / 527.84 ms`, **+6.2% slower**); reverted.
+
+## Power and wakeup efficiency
+
+Idle and background wakeups were audited on Linux `6.18.65` x86_64 (`ReleaseSmall`, Zig `0.17.1`,
+2-vCPU KVM guest):
+
+- **Sensor inventory:** `strace`, `valgrind`, and `pidstat` are available. Hardware power rails
+  and residency counters (`intel-rapl*`, `BAT*`, `cpuidle`, `cpufreq`, `hwmon`, `turbostat`,
+  `cpupower`, `powertop`, `perf`, `bpftrace`, `trace-cmd`) are **N/A** inside the KVM guest, so
+  acceptance used direct syscall and timer-wakeup counts (`strace -f -c`) rather than estimated
+  watts. Direct RAPL, `C6+` / `PC6–PC10`, S0ix, and battery-drain measurements require bare-metal
+  hardware.
+- **Eliminated idle wakeup storm (`v0.70.1`):** `otel.Telemetry.tick` previously polled
+  `net.interrupt_signal` every `100 ms` (10 Hz / 600 wakeups per minute). On Linux it now blocks in
+  one `poll()` on a non-blocking `CLOEXEC` `pipe2` self-pipe woken by `tool.onInterrupt` (via
+  async-signal-safe `write(2)`) and `Telemetry.finish`. Measured idle scaling with
+  `OTEL_EXPORTER_OTLP_ENDPOINT` set (`--repl`):
+
+| Workload (`ReleaseSmall`, `strace -f -c`) | `futex` calls | `futex` errors | `poll` calls | `pipe2` calls | Total syscalls |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `--version` (OTLP off, before & after) | 0 | 0 | 0 | 0 | **15** |
+| Before: 2 s idle `--repl` + OTLP | 46 | **22** (10 Hz) | 0 | 0 | 165 |
+| After: 2 s idle `--repl` + OTLP | **24** (-47.8%) | **3** (-86.4%) | **1** | **1** | **150** (-9.1%) |
+| After: 5 s idle `--repl` + OTLP (2.5x longer) | **27** (flat) | **4** (flat) | **1** (flat) | **1** (flat) | **153** (flat) |
+
+- **Empty export and stop waits (`v0.70.1`):** `Telemetry.flush` checks `hasPending()` under
+  mutex before spawning `net.withDeadline`, avoiding empty-interval worker threads and buffer
+  allocations. `bg_process.stop` uses a single `Io.Event.waitTimeout(50 ms)` signaled by
+  `drainSlot` instead of `10 x 5 ms` sleep polls. `bg_process.SpinLock.lock` and `mcp.lockTools`
+  yield after 64 `spinLoopHint()` iterations so a preempted lock holder cannot cause unbounded
+  `C0` spin burn.
+- **Storage & already event-driven paths:** `syncDir` in `src/session.zig` and `src/main.zig` is
+  gated behind `net.syncWritesEnabled()` (`fsync = false` default). `hooks.zig` and `subagent.zig`
+  use `Io.Event.waitTimeout`, and plain-HTTP streaming in `main.zig` uses `net.pollReadable`.
 
 ## Four classes a profiler cannot see
 
@@ -185,8 +234,8 @@ temporarily defeating the fix and confirming the test/gate fails, not merely fai
 
 ```sh
 make instructions CHECK=--check                    # gated ReleaseFast instruction table
-make memory                                        # ReleaseSmall loopback RSS gate (408 / 536 / 920 kB)
-python3 bench/memory_all_features.py               # all opt-in features enabled simultaneously (1,436 kB)
+make memory                                        # ReleaseSmall loopback RSS gate (v0.70.1: 516 / 644 / 1028 kB)
+python3 bench/memory_all_features.py               # all opt-in features enabled simultaneously (v0.70.0: 1,472 kB)
 zig build bench-tools-sweep -Doptimize=ReleaseFast # 1 -> 100B per-tool & core sweeps
 make overhead                                      # startup and first-request cost per harness
 zig build test -Dtest-filter="a long run keeps the conversation bounded"

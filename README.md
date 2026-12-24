@@ -144,7 +144,7 @@ in a release. Each asset also carries a SLSA provenance attestation from the
 release workflow, verifiable with `gh attestation verify`. Pick your machine's target:
 
 ```sh
-v=v0.70.1 t=x86_64-linux-musl
+v=v0.71.0 t=x86_64-linux-musl
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t.sha256
 # GNU coreutils spells it sha256sum, macOS ships shasum; both read the same
@@ -231,14 +231,15 @@ and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_
 
 ## Status
 
-Version 0.70.1. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
+Version 0.71.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; parallel read-only tool calls (`read`, `search`, `git`, `ast`,
 `outline`, `fetch`, `lsp`, `skill`); symbol outline and repo-map (`outline`); opt-in SSRF-guarded
 web fetch (`fetch = true`); multimodal image attachments (`--image <path>`); structured output
 (`--output-schema`) and atomic answer capture (`--output-file`); session resume and fork
 (`--resume <id|last>`, `--fork <id>`); lifecycle hooks (`[hooks]`); opt-in scoped self-exec
 subagents (`subagent = true`); opt-in lightweight stdio LSP diagnostics (`[lsp]`); nonblocking
-kernel writeback (`fsync = false` default); an interactive session with `--repl`; repository
+kernel writeback (`fsync = false` default); event-driven idle waits (Linux `pipe2` OTLP self-pipe,
+`Io.Event` waits, bounded spinlocks); an interactive session with `--repl`; repository
 instructions read from `AGENTS.md`; skills; MCP servers over stdio and over HTTP; the Agent
 Client Protocol (`microagent acp`) for editor and harness clients; the session log;
 OpenTelemetry export; verified self-update; reproducible release builds for Linux and macOS.
@@ -259,7 +260,7 @@ lists this and the other gaps, ranked.
 | --- | --- |
 | [docs/usage.md](docs/usage.md) | every flag, variable, config key, tool and output format |
 | [docs/benchmark.md](docs/benchmark.md) | memory footprint, startup, token overhead, Terminal-Bench 4.0 and 2, Aider polyglot, DeepSWE, SWE-bench Verified, head to head with opencode |
-| [docs/performance.md](docs/performance.md) | where the CPU goes, what was optimized, what was measured and left alone |
+| [docs/performance.md](docs/performance.md) | where the CPU goes, power and wakeup efficiency, what was optimized, what was measured and left alone |
 | [docs/todo.md](docs/todo.md) | what is not built yet, and what would settle each item |
 | [docs/threat-model.md](docs/threat-model.md) | entry points, trust boundaries, controls and open gaps |
 | [integrations/harbor](integrations/harbor/README.md) | running microagent inside Harbor benchmark containers |
