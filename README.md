@@ -135,13 +135,23 @@ It also spent about 1.9x the input tokens. Details, caveats and error bars are i
 
 ## Install
 
+Quickstart (detects OS/arch, downloads the latest release, verifies SHA-256, and installs to
+`~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/maci0/microagent/main/install.sh | sh
+```
+
+Override the destination with `MICROAGENT_INSTALL_DIR` or pin a release with `MICROAGENT_VERSION`
+(for example, `MICROAGENT_VERSION=0.71.0`).
+
 Prebuilt binaries for `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-macos` and `aarch64-macos`
 are on the [releases page](https://github.com/maci0/microagent/releases), each with a `.sha256`
 sidecar, the `LICENSE`, and an SPDX inventory (`microagent-$v.spdx.json`). The inventory lists the
 assets with their digests, records that the binaries carry no third-party code and link no libc,
 and names the Python packages pinned for the linters and the benchmark adapter, none of which ships
 in a release. Each asset also carries a SLSA provenance attestation from the
-release workflow, verifiable with `gh attestation verify`. Pick your machine's target:
+release workflow, verifiable with `gh attestation verify`. Or download manually:
 
 ```sh
 v=v0.71.0 t=x86_64-linux-musl
