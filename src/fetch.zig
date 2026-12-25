@@ -403,7 +403,7 @@ const close_tag_specs = [4]CloseTagSpec{
     },
 };
 
-inline fn findClosingTagInline(html: []const u8, from: usize, kind_idx: u8) usize {
+noinline fn findClosingTagSlow(html: []const u8, from: usize, kind_idx: u8) usize {
     const spec = close_tag_specs[kind_idx - 3];
     const name_len: usize = spec.len;
     const Vec = @Vector(16, u8);
@@ -411,62 +411,50 @@ inline fn findClosingTagInline(html: []const u8, from: usize, kind_idx: u8) usiz
     var pos = from;
     while (pos + 2 + name_len < html.len) {
         var rel: usize = pos;
-        if (rel + 16 <= html.len) {
-            const c_peel: Vec = html[rel..][0..16].*;
-            const m_peel: u16 = @bitCast(c_peel == v_lt);
-            if (m_peel != 0) {
-                rel += @ctz(m_peel);
-            } else {
-                rel += 16;
-                while (rel + 64 <= html.len) {
-                    const c0: Vec = html[rel..][0..16].*;
-                    const c1: Vec = html[rel + 16 ..][0..16].*;
-                    const c2: Vec = html[rel + 32 ..][0..16].*;
-                    const c3: Vec = html[rel + 48 ..][0..16].*;
-                    const e0 = c0 == v_lt;
-                    const e1 = c1 == v_lt;
-                    const e2 = c2 == v_lt;
-                    const e3 = c3 == v_lt;
-                    const any: u16 = @bitCast((e0 | e1) | (e2 | e3));
-                    if (any != 0) {
-                        const m0: u16 = @bitCast(e0);
-                        if (m0 != 0) {
-                            rel += @ctz(m0);
-                            break;
-                        }
-                        const m1: u16 = @bitCast(e1);
-                        if (m1 != 0) {
-                            rel += 16 + @ctz(m1);
-                            break;
-                        }
-                        const m2: u16 = @bitCast(e2);
-                        if (m2 != 0) {
-                            rel += 32 + @as(usize, @ctz(m2));
-                            break;
-                        }
-                        const m3: u16 = @bitCast(e3);
-                        rel += 48 + @as(usize, @ctz(m3));
-                        break;
-                    }
-                    rel += 64;
-                } else {
-                    while (rel + 16 <= html.len) {
-                        const c0: Vec = html[rel..][0..16].*;
-                        const m0: u16 = @bitCast(c0 == v_lt);
-                        if (m0 != 0) {
-                            rel += @ctz(m0);
-                            break;
-                        }
-                        rel += 16;
-                    } else {
-                        while (rel < html.len and html[rel] != '<') : (rel += 1) {}
-                        if (rel >= html.len) return html.len;
-                    }
+        while (rel + 64 <= html.len) {
+            const c0: Vec = html[rel..][0..16].*;
+            const c1: Vec = html[rel + 16 ..][0..16].*;
+            const c2: Vec = html[rel + 32 ..][0..16].*;
+            const c3: Vec = html[rel + 48 ..][0..16].*;
+            const e0 = c0 == v_lt;
+            const e1 = c1 == v_lt;
+            const e2 = c2 == v_lt;
+            const e3 = c3 == v_lt;
+            const any: u16 = @bitCast((e0 | e1) | (e2 | e3));
+            if (any != 0) {
+                const m0: u16 = @bitCast(e0);
+                if (m0 != 0) {
+                    rel += @ctz(m0);
+                    break;
                 }
+                const m1: u16 = @bitCast(e1);
+                if (m1 != 0) {
+                    rel += 16 + @ctz(m1);
+                    break;
+                }
+                const m2: u16 = @bitCast(e2);
+                if (m2 != 0) {
+                    rel += 32 + @as(usize, @ctz(m2));
+                    break;
+                }
+                const m3: u16 = @bitCast(e3);
+                rel += 48 + @as(usize, @ctz(m3));
+                break;
             }
+            rel += 64;
         } else {
-            while (rel < html.len and html[rel] != '<') : (rel += 1) {}
-            if (rel >= html.len) return html.len;
+            while (rel + 16 <= html.len) {
+                const c0: Vec = html[rel..][0..16].*;
+                const m0: u16 = @bitCast(c0 == v_lt);
+                if (m0 != 0) {
+                    rel += @ctz(m0);
+                    break;
+                }
+                rel += 16;
+            } else {
+                while (rel < html.len and html[rel] != '<') : (rel += 1) {}
+                if (rel >= html.len) return html.len;
+            }
         }
         const name_end = rel + 2 + name_len;
         if (name_end >= html.len) return html.len;
@@ -491,6 +479,40 @@ inline fn findClosingTagInline(html: []const u8, from: usize, kind_idx: u8) usiz
                     return gt + 1;
                 }
             }
+        }
+        pos = rel + 1;
+    }
+    return html.len;
+}
+
+inline fn findClosingTagInline(html: []const u8, from: usize, kind_idx: u8) usize {
+    const spec = close_tag_specs[kind_idx - 3];
+    const name_len: usize = spec.len;
+    const Vec = @Vector(16, u8);
+    const v_lt: Vec = @splat('<');
+    var pos = from;
+    while (pos + 2 + name_len < html.len) {
+        if (pos + 16 > html.len) return findClosingTagSlow(html, pos, kind_idx);
+        const c_peel: Vec = html[pos..][0..16].*;
+        const m_peel: u16 = @bitCast(c_peel == v_lt);
+        if (m_peel == 0) return findClosingTagSlow(html, pos + 16, kind_idx);
+        const rel = pos + @ctz(m_peel);
+        const name_end = rel + 2 + name_len;
+        if (name_end >= html.len) return html.len;
+        if (rel + 8 <= html.len) {
+            const w: u64 = @bitCast(html[rel..][0..8].*);
+            if (((w | spec.case_or) & spec.mask) == spec.expected) {
+                if (name_len != 8 or eqlLowerFixed("pt", html[rel + 8 ..][0..2])) {
+                    const after = html[name_end];
+                    if (after == '>') return name_end + 1;
+                    if (isTagNameEnd(after)) {
+                        const gt = findByteSimd(html, name_end, '>') orelse return html.len;
+                        return gt + 1;
+                    }
+                }
+            }
+        } else {
+            return findClosingTagSlow(html, rel, kind_idx);
         }
         pos = rel + 1;
     }
@@ -556,8 +578,8 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
             // Load 8 bytes starting at `pos` and locate `>` (0x3e) in 4 GPR ops.
             const w: u64 = @bitCast(html[pos..][0..8].*);
             // Ultra-fast branchless 1-char tag path (`<p>`, `</p>`, `<b>`, `</b>`, `<a>`, `<i>`):
-            if ((w & 0xff00) == 0x3e00) {
-                const b0: u8 = @truncate(w);
+            if (html[pos + 1] == '>') {
+                const b0: u8 = html[pos];
                 if (b0 >= '0') {
                     i = pos + 2;
                     const is_p: u8 = @intFromBool((b0 | 0x20) == 'p');
@@ -577,11 +599,10 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
                 const mask: u64 = (gt_lsb >> 7) -% 1;
                 const name_w: u64 = (w | 0x2020_2020_2020_2020) & mask;
                 const slot: usize = @truncate((name_w *% tag_hash_magic) >> 58);
-                const e = tag_table64[slot];
                 const gt_off: usize = @as(usize, @ctz(gt_has)) >> 3;
 
-                if (e.expected == name_w) {
-                    const kind = @backingInt(e.kind);
+                if (tag_expected64[slot] == name_w) {
+                    const kind = tag_kind64[slot];
                     i = pos + gt_off + 1;
                     if (kind < 3) {
                         trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
@@ -615,9 +636,8 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
                 const mask: u64 = (@as(u64, 1) << shift) -% 1;
                 const name_w: u64 = (w | 0x2020_2020_2020_2020) & mask;
                 const slot: usize = @truncate((name_w *% tag_hash_magic) >> 58);
-                const e = tag_table64[slot];
-                if (e.expected == name_w) {
-                    const kind = @backingInt(e.kind);
+                if (tag_expected64[slot] == name_w) {
+                    const kind = tag_kind64[slot];
                     if (kind < 3) {
                         trimTrailingSpaceIfNone(out_ptr, &out_len, ws);
                         ws = tag_ws_table[kind][@backingInt(ws)];
@@ -710,12 +730,12 @@ pub fn stripHtmlToText(allocator: std.mem.Allocator, html: []const u8) ![]u8 {
                 out_ptr[out_len] = '&';
                 out_len += 1;
                 i += if (is_amp) @as(usize, 5) else 1;
-            } else {
-                const st = decodeEntitySlow(html, i, out_ptr, out_len, ws);
-                i = st.i;
-                out_len = st.out_len;
-                ws = st.ws;
+                continue;
             }
+            const st = decodeEntitySlow(html, i, out_ptr, out_len, ws);
+            i = st.i;
+            out_len = st.out_len;
+            ws = st.ws;
             continue;
         }
 
@@ -1027,15 +1047,6 @@ const TagKind = enum(u8) {
     skip_svg = 6,
 };
 
-/// 16-byte power-of-two entry for O(1) SWAR tag classification (lengths 1..7,
-/// including `h1`..`h6` directly). Empty slots use `expected = 0xffff_ffff_ffff_ffff`
-/// which can never equal any 1..7-byte masked `name_w` (whose top byte is always 0).
-const TagTable64Entry = extern struct {
-    expected: u64 = 0xffff_ffff_ffff_ffff,
-    kind: TagKind = .none,
-    _pad: [7]u8 = @splat(0),
-};
-
 const TagHashSpec = struct { name: []const u8, kind: TagKind };
 const tag_hash_specs = [_]TagHashSpec{
     .{ .name = "p", .kind = .block },
@@ -1084,15 +1095,22 @@ const tag_hash_magic: u64 = blk: {
     }
 };
 
-const tag_table64: [64]TagTable64Entry = blk: {
-    var tbl: [64]TagTable64Entry = @splat(.{});
+const tag_expected64: [64]u64 = blk: {
+    var tbl: [64]u64 = @splat(0xffff_ffff_ffff_ffff);
     for (tag_hash_specs) |s| {
         const key = packTagLower(s.name);
         const slot: usize = @truncate((key *% tag_hash_magic) >> 58);
-        tbl[slot] = .{
-            .expected = key,
-            .kind = s.kind,
-        };
+        tbl[slot] = key;
+    }
+    break :blk tbl;
+};
+
+const tag_kind64: [64]u8 = blk: {
+    var tbl: [64]u8 = @splat(@backingInt(TagKind.none));
+    for (tag_hash_specs) |s| {
+        const key = packTagLower(s.name);
+        const slot: usize = @truncate((key *% tag_hash_magic) >> 58);
+        tbl[slot] = @backingInt(s.kind);
     }
     break :blk tbl;
 };

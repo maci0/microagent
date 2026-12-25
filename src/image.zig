@@ -152,12 +152,13 @@ inline fn encode16Sse2(src_ptr: [*]const u8) @Vector(16, u8) {
 
     // Load 4 overlapping big-endian 32-bit words covering 12 input bytes (reads 13 bytes).
     // Avoids cross-byte vector shuffle on SSE2 targets without pshufb.
-    const v: Vec4u32 = .{
-        std.mem.readInt(u32, src_ptr[0..4], .big),
-        std.mem.readInt(u32, src_ptr[3..7], .big),
-        std.mem.readInt(u32, src_ptr[6..10], .big),
-        std.mem.readInt(u32, src_ptr[9..13], .big),
-    };
+    const w0: u32 = std.mem.readInt(u32, src_ptr[0..4], .big);
+    const w1: u32 = std.mem.readInt(u32, src_ptr[3..7], .big);
+    const w2: u32 = std.mem.readInt(u32, src_ptr[6..10], .big);
+    const w3: u32 = std.mem.readInt(u32, src_ptr[9..13], .big);
+    const lo: u64 = @as(u64, w0) | (@as(u64, w1) << 32);
+    const hi: u64 = @as(u64, w2) | (@as(u64, w3) << 32);
+    const v: Vec4u32 = @bitCast(@Vector(2, u64){ lo, hi });
 
     const idx0 = v >> @splat(26);
     const idx1 = (v >> @splat(12)) & @as(Vec4u32, @splat(0x0000_3f00));
