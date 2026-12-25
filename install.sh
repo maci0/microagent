@@ -82,6 +82,6 @@ printf 'Installed microagent %s to %s/microagent\n' "$tag" "$INSTALL_DIR"
 case ":${PATH}:" in
     *":${INSTALL_DIR}:"*) ;;
     *)
-        printf 'Note: %s is not on PATH. Add it with:\n  export PATH="%s:$PATH"\n' "$INSTALL_DIR" "$INSTALL_DIR"
+        printf 'Note: %s is not on PATH. Add it with:\n  export PATH="%s:%s"\n' "$INSTALL_DIR" "$INSTALL_DIR" '$PATH'
         ;;
 esac
