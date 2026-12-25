@@ -2119,7 +2119,7 @@ noinline fn applyCompactToolCall(
     }
 
     var id: ?[]const u8 = null;
-    if (p + 6 <= body.len and body[p + 1] == 'i' and eqlLit("\"id\":\"", body.ptr + p)) {
+    if (p + 6 <= body.len and eqlLit("\"id\":\"", body.ptr + p)) {
         p += 6;
         const id_start = p;
         p = scanShortPlainAscii(body, p) orelse return false;
@@ -2129,7 +2129,7 @@ noinline fn applyCompactToolCall(
         p += 1;
     }
 
-    if (p + 18 <= body.len and body[p + 1] == 't' and eqlLit("\"type\":\"function\",", body.ptr + p)) {
+    if (p + 18 <= body.len and eqlLit("\"type\":\"function\",", body.ptr + p)) {
         p += 18;
     }
 
@@ -2137,7 +2137,7 @@ noinline fn applyCompactToolCall(
     p += 12;
 
     var name: ?[]const u8 = null;
-    if (p + 8 <= body.len and body[p + 1] == 'n' and eqlLit("\"name\":\"", body.ptr + p)) {
+    if (p + 8 <= body.len and eqlLit("\"name\":\"", body.ptr + p)) {
         p += 8;
         const name_start = p;
         p = scanShortPlainAscii(body, p) orelse return false;
@@ -2171,7 +2171,16 @@ noinline fn applyCompactToolCall(
         if (raw_args.len > unescape_buf.len) return false;
         const src_p = raw_args.ptr;
         const dst_p = &unescape_buf;
-        for (0..cur) |k| dst_p[k] = src_p[k];
+        if (cur == 1) {
+            dst_p[0] = src_p[0];
+        } else if (cur > 1) {
+            if (cur <= 16) {
+                var k: usize = 0;
+                while (k < cur) : (k += 1) dst_p[k] = src_p[k];
+            } else {
+                @memcpy(dst_p[0..cur], src_p[0..cur]);
+            }
+        }
         var out_pos: usize = cur;
         const raw_len = raw_args.len;
         while (cur < raw_len) {
@@ -2180,13 +2189,14 @@ noinline fn applyCompactToolCall(
                 cur += 1;
                 if (cur >= raw_len) return false;
                 const esc = src_p[cur];
-                const decoded: u8 = switch (esc) {
-                    '"' => '"',
-                    '\\' => '\\',
+                const decoded: u8 = if (esc == '"' or esc == '\\')
+                    esc
+                else if (esc == 'n')
+                    '\n'
+                else switch (esc) {
                     '/' => '/',
                     'b' => 0x08,
                     'f' => 0x0c,
-                    'n' => '\n',
                     'r' => '\r',
                     't' => '\t',
                     else => return false,
@@ -2245,18 +2255,26 @@ pub fn applyFrame(
     //   `{"choices":[{"delta":{"`
     const compact_delta = "{\"choices\":[{\"delta\":{\"";
     if (json.len >= 38 and eqlLit(compact_delta, json.ptr)) {
-        if (json[23] == 'c') {
-            if (eqlLit("content\":\"", json.ptr + 23) and eqlLit("\"}}]}", json.ptr + json.len - 5)) {
-                if (isPlainAsciiJsonString(json, 33, json.len - 5)) {
-                    return appendStreamed(gpa, json[33 .. json.len - 5], result);
-                }
+        if (eqlLit("content\":\"", json.ptr + 23) and eqlLit("\"}}]}", json.ptr + json.len - 5)) {
+            if (isPlainAsciiJsonString(json, 33, json.len - 5)) {
+                return appendStreamed(gpa, json[33 .. json.len - 5], result);
             }
-        } else if (json[23] == 't') {
-            if (json.len >= 43 and eqlLit("tool_calls\":[", json.ptr + 23) and eqlLit("]}}]}", json.ptr + json.len - 5)) {
-                if (try applyCompactToolCall(gpa, json[36 .. json.len - 5], result, calls)) return;
-            }
+        } else if (json.len >= 43 and eqlLit("tool_calls\":[", json.ptr + 23) and eqlLit("]}}]}", json.ptr + json.len - 5)) {
+            return applyCompactToolCallOrSlow(scratch, gpa, json, result, calls, unparsable);
         }
     }
+    return applyFrameSlow(scratch, gpa, json, result, calls, unparsable);
+}
+
+noinline fn applyCompactToolCallOrSlow(
+    scratch: std.mem.Allocator,
+    gpa: std.mem.Allocator,
+    json: []const u8,
+    result: *chat_mod.ChatResult,
+    calls: *std.ArrayList(chat_mod.ToolCall),
+    unparsable: *usize,
+) !void {
+    if (try applyCompactToolCall(gpa, json[36 .. json.len - 5], result, calls)) return;
     return applyFrameSlow(scratch, gpa, json, result, calls, unparsable);
 }
 
