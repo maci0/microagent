@@ -72,7 +72,7 @@ pub fn extractOutline(
     };
 }
 
-fn extractOutlineLang(
+noinline fn extractOutlineLang(
     comptime lang: Lang,
     allocator: std.mem.Allocator,
     content: []const u8,
@@ -623,14 +623,23 @@ inline fn matchZigConstRhs(after_const: []const u8) bool {
     };
 }
 
+inline fn eql4(s: []const u8, comptime lit: *const [4]u8) bool {
+    return std.mem.readInt(u32, s[0..4], .little) == comptime std.mem.readInt(u32, lit, .little);
+}
+
+inline fn eql6(s: []const u8, comptime lit: *const [6]u8) bool {
+    return std.mem.readInt(u32, s[0..4], .little) == (comptime std.mem.readInt(u32, lit[0..4], .little)) and
+        std.mem.readInt(u16, s[4..6], .little) == (comptime std.mem.readInt(u16, lit[4..6], .little));
+}
+
 inline fn matchZig(t: []const u8) bool {
     return switch (t[0]) {
         'p' => blk: {
-            if (t.len < 7 or !std.mem.eql(u8, t[0..4], "pub ")) break :blk false;
+            if (t.len < 7 or !eql4(t, "pub ")) break :blk false;
             const rest = t[4..];
             break :blk switch (rest[0]) {
                 'f' => rest.len >= 3 and rest[1] == 'n' and rest[2] == ' ',
-                'c' => rest.len >= 6 and std.mem.eql(u8, rest[0..6], "const ") and matchZigConstRhs(rest[6..]),
+                'c' => rest.len >= 6 and eql6(rest, "const ") and matchZigConstRhs(rest[6..]),
                 'e' => std.mem.startsWith(u8, rest, "export fn ") or std.mem.startsWith(u8, rest, "extern fn "),
                 'i' => std.mem.startsWith(u8, rest, "inline fn "),
                 'n' => std.mem.startsWith(u8, rest, "noinline fn "),
@@ -638,11 +647,11 @@ inline fn matchZig(t: []const u8) bool {
             };
         },
         'f' => t.len >= 3 and t[1] == 'n' and t[2] == ' ',
-        'c' => t.len >= 6 and std.mem.eql(u8, t[0..6], "const ") and matchZigConstRhs(t[6..]),
+        'c' => t.len >= 6 and eql6(t, "const ") and matchZigConstRhs(t[6..]),
         'e' => std.mem.startsWith(u8, t, "export fn ") or std.mem.startsWith(u8, t, "extern fn "),
         'i' => std.mem.startsWith(u8, t, "inline fn "),
         'n' => std.mem.startsWith(u8, t, "noinline fn "),
-        't' => t.len >= 6 and std.mem.eql(u8, t[0..6], "test \""),
+        't' => t.len >= 6 and eql6(t, "test \""),
         else => false,
     };
 }

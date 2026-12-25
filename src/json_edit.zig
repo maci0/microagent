@@ -125,10 +125,9 @@ inline fn parseHex4(s: *const [4]u8) u16 {
     return (hexVal(s[0]) << 12) | (hexVal(s[1]) << 8) | (hexVal(s[2]) << 4) | hexVal(s[3]);
 }
 
-/// Skips RFC 8259 JSON whitespace using 16-byte SIMD vectors.
-inline fn skipWs(input: []const u8, pos: usize) usize {
+noinline fn skipWsLong(input: []const u8, pos: usize) usize {
+    @branchHint(.cold);
     var i = pos;
-    if (i < input.len and !isWs(input[i])) return i;
     const Vec = @Vector(16, u8);
     const sp: Vec = @splat(' ');
     const tb: Vec = @splat('\t');
@@ -145,6 +144,15 @@ inline fn skipWs(input: []const u8, pos: usize) usize {
     }
     while (i < input.len and isWs(input[i])) : (i += 1) {}
     return i;
+}
+
+/// Skips RFC 8259 JSON whitespace, keeping the compact-JSON fast path scalar.
+inline fn skipWs(input: []const u8, pos: usize) usize {
+    if (pos < input.len and !isWs(input[pos])) return pos;
+    if (pos >= input.len) return pos;
+    const next = pos + 1;
+    if (next < input.len and !isWs(input[next])) return next;
+    return skipWsLong(input, next);
 }
 
 /// Scans a JSON string starting at `input[start] == '"'`, using 16-byte SIMD to skip
@@ -427,7 +435,10 @@ fn skipJsonValue(input: []const u8, start: usize, depth: usize) error{InvalidJso
 fn validateJsonValue(text: []const u8) error{InvalidJson}!Span {
     const start = skipWs(text, 0);
     if (start >= text.len) return error.InvalidJson;
-    const end = try skipJsonValue(text, start, 0);
+    const end = if (text[start] == '"')
+        (try scanJsonString(text, start)).end
+    else
+        try skipJsonValue(text, start, 0);
     if (skipWs(text, end) != text.len) return error.InvalidJson;
     return .{ .start = start, .end = end };
 }
@@ -470,8 +481,11 @@ fn findPointerStart(
 
     var cur = root_start;
     var tok_buf: [256]u8 = undefined;
-    var it = std.mem.splitScalar(u8, pointer[1..], '/');
-    while (it.next()) |raw_token| {
+    var p: usize = 1;
+    while (true) {
+        var seg_end = p;
+        while (seg_end < pointer.len and pointer[seg_end] != '/') : (seg_end += 1) {}
+        const raw_token = pointer[p..seg_end];
         const decoded = try decodePointerTokenFast(allocator, raw_token, &tok_buf);
         defer decoded.deinit(allocator);
         const token = decoded.slice;
@@ -507,6 +521,8 @@ fn findPointerStart(
                 return error.TypeMismatch;
             },
         }
+        if (seg_end == pointer.len) break;
+        p = seg_end + 1;
     }
     return cur;
 }

@@ -38,15 +38,15 @@ pub const CompiledGlob = union(enum) {
     general: []const u8,
 
     /// Returns true if `path` matches this compiled glob pattern.
-    pub fn matches(self: CompiledGlob, path: []const u8) bool {
+    pub inline fn matches(self: CompiledGlob, path: []const u8) bool {
         return switch (self) {
             .any_all => true,
             .exact => |lit| eqlFast(path, lit),
             .ext_any => |suffix| endsWithFast(path, suffix),
             .prefix_ext => |pe| path.len >= pe.prefix.len + 1 + pe.suffix.len and
                 path[pe.prefix.len] == '/' and
-                startsWithFast(path, pe.prefix) and
-                endsWithFast(path, pe.suffix),
+                endsWithFast(path, pe.suffix) and
+                startsWithFast(path, pe.prefix),
             .prefix_only => |prefix| path.len > prefix.len and
                 path[prefix.len] == '/' and
                 startsWithFast(path, prefix),
@@ -131,7 +131,7 @@ inline fn hasNoWildcardOrSlash(slice: []const u8) bool {
 }
 
 /// Compiles `pattern` into a `CompiledGlob` in a single pass over `pattern`.
-pub fn compile(pattern: []const u8) CompiledGlob {
+pub inline fn compile(pattern: []const u8) CompiledGlob {
     const i = std.mem.indexOfAny(u8, pattern, "*?") orelse {
         return .{ .exact = pattern };
     };
