@@ -14,6 +14,41 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.72.0] - 2026-12-25
+
+### Changed
+
+- `src/stream.zig`: extracted `tool_calls` dispatch from `applyFrame` into `noinline`
+  `applyCompactToolCallOrSlow`, removed redundant byte pre-checks before `eqlLit`, copied short
+  unescape prefixes (`<= 16 B`) inline instead of calling `memcpyFast`, and fast-pathed `\"`,
+  `\\`, and `\n` before the rare-escape switch; alternating `1B` `sse_tool_args`:
+  `753.42 ms` -> `671.29 ms` (`-10.9%`, `1.12x`), `sse_content`: `116.63 ms` -> `114.27 ms`
+  (`-2.0%`).
+- `src/image.zig`: packed overlapping big-endian `u32` words into `u64` pairs bitcast from
+  `@Vector(2, u64)` in `encode16Sse2` so LLVM emits `bswap64` instead of 10 port-5
+  shuffle/unpack/pack ops; alternating `1B` `image` (`-mcpu=baseline`): `544.34 ms` ->
+  `487.73 ms` (`-10.4%`, `1.12x`, `2.05 GB/s`).
+- `src/fetch.zig`: split the `>= 64 B` vector scan and fallback out of `findClosingTagInline`
+  into `noinline` `findClosingTagSlow`, converted 1024 B AoS `tag_table64` into 576 B SoA
+  `tag_expected64` / `tag_kind64`, checked `html[pos + 1] == '>'` directly, and added `continue`
+  inside the fast `&` branch to avoid `decodeEntitySlow` XMM reloads; alternating `1B` `fetch`
+  (`-mcpu=baseline`): `1137.97 ms` -> `1063.85 ms` (`-6.5%`, `1.07x`, `0.94 GB/s`).
+- `src/glob.zig`: inlined `compile` and `CompiledGlob.matches` so `matchGlob` avoids a 40 B
+  sret union copy and lets LLVM hoist constant patterns, and checked `endsWithFast` before
+  `startsWithFast` in `.prefix_ext`; alternating `1B` `glob` (`-mcpu=baseline`): `278.16 ms` ->
+  `232.05 ms` (`-16.6%`, `1.20x`, `4.31 GB/s`).
+- `src/json_edit.zig`: split `skipWs`'s 16 B SIMD loop into `noinline` cold `skipWsLong`,
+  fast-pathed string values in `validateJsonValue`, and replaced `std.mem.splitScalar` in
+  `findPointerStart` with a scalar `'/'` scan; alternating `1B` `json_edit` (`-mcpu=baseline`):
+  `249.43 ms` -> `225.65 ms` (`-9.5%`, `1.11x`, `4.43 GB/s`).
+- `src/outline.zig`: marked `extractOutlineLang` `noinline` to eliminate cross-language register
+  pressure and frame spills, and used `readInt` for `"pub "`, `"const "`, and `"test \""` in
+  `matchZig`; alternating `1B` `outline` (`-mcpu=baseline`): `344.68 ms` -> `328.31 ms`
+  (`-4.7%`, `1.05x`, `3.05 GB/s`).
+- Added POSIX `install.sh` (platform detection, latest-release download, SHA-256 verification)
+  and refreshed `src/linux-x86_64.ld` (`make memory`: `876 / 1028 / 1412 kB` median, under the
+  `1050 / 1200 / 1600 kB` limits).
+
 ## [0.71.0] - 2026-12-24
 
 ### Changed

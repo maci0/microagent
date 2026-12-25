@@ -103,6 +103,12 @@ run-to-run noise.
 | `todo` JSON scan & status dispatch (`1B`, `ReleaseFast`, `v0.70.0`) | 234.61 ms | **231.82 ms** | native 16B SSE2 `scanPlainAsciiJsonStringBody` and byte switch in `tryFastToolTodo` (`-1.2%`) |
 | OTLP idle `--repl` wakeups (2 s, `ReleaseSmall`, `v0.70.1`) | 46 `futex`, 22 errors (10 Hz) | **24 `futex`, 3 errors, 1 `poll`** | Linux `pipe2` self-pipe blocks for full export interval; `hasPending()` skips empty flush worker spawns |
 | `bg_process.stop` & spinlocks (`v0.70.1`) | `10 x 5 ms` sleep poll; unbounded spin | **`waitTimeout(50 ms)`; 64-spin + yield** | event-driven exit notification from `drainSlot`; bounded `SpinLock.lock` / `lockTools` avoid 100% `C0` burn |
+| `stream.zig` compact tool-call & frame dispatch (`1B`, `v0.72.0`) | 753.42 ms; 116.63 ms | **671.29 ms (-10.9%); 114.27 ms (-2.0%)** | `noinline applyCompactToolCallOrSlow`, inline `<= 16 B` prefix copy, fast-path `\"`/`\\`/`\n` escapes (`1.12x`) |
+| `image.encode16Sse2` (`1B`, `-mcpu=baseline`, `v0.72.0`) | 544.34 ms (1.84 GB/s) | **487.73 ms (2.05 GB/s)** | `u64` pair packing emits `bswap64` instead of 10 port-5 shuffle/unpack/pack ops (`-10.4%` / `1.12x`) |
+| `fetch.stripHtmlToText` (`1B`, `-mcpu=baseline`, `v0.72.0`) | 1,137.97 ms (0.88 GB/s) | **1,063.85 ms (0.94 GB/s)** | `noinline findClosingTagSlow`, 576 B SoA tag table, direct `html[pos + 1] == '>'`, decoupled `&` fast branch (`-6.5%` / `1.07x`) |
+| `glob.matchGlob` (`1B`, `-mcpu=baseline`, `v0.72.0`) | 278.16 ms (3.60 GB/s) | **232.05 ms (4.31 GB/s)** | inline `compile` / `CompiledGlob.matches` avoids 40 B sret copy; `endsWithFast` before `startsWithFast` (`-16.6%` / `1.20x`) |
+| `json_edit` whitespace, string, pointer (`1B`, `-mcpu=baseline`, `v0.72.0`) | 249.43 ms (4.01 GB/s) | **225.65 ms (4.43 GB/s)** | `noinline` cold `skipWsLong`, string fast path in `validateJsonValue`, scalar `'/'` scan in `findPointerStart` (`-9.5%` / `1.11x`) |
+| `outline` language dispatch & Zig match (`1B`, `-mcpu=baseline`, `v0.72.0`) | 344.68 ms (2.90 GB/s) | **328.31 ms (3.05 GB/s)** | `noinline extractOutlineLang` cuts cross-language spills; `readInt` for `"pub "`, `"const "`, `"test \""` (`-4.7%` / `1.05x`) |
 
 The single highest-value win is not CPU at all: moving tool schemas before `messages` eliminated
 repeated un-cacheable prefill every turn, which no local instruction counter or `cached_tokens`
@@ -134,6 +140,16 @@ Kept out on the numbers:
 - **Little-endian bit-extract in `image.encode16Sse2` (`v0.70.0`).** Avoided the SSE2 byte-swap
   but added shifts, masks, and XMM register pressure, regressing alternating `1B` `image`
   (`494.67 / 496.15 ms` -> `524.71 / 527.84 ms`, **+6.2% slower**); reverted.
+- **Pointer-indirected `CallDeltaArgs` in `stream.applyCallDeltaIdx` (`v0.72.0`).** Shrunk the
+  call signature to 4 GPRs, but broke inlining/tail-call layout and regressed alternating `1B`
+  `sse_tool_args` (`671.29 ms` -> `685.34 ms`, **+2.1%**) and `sse_content` (`114.27 ms` ->
+  `147.44 ms`, **+29.0%**); reverted.
+- **Labeled-switch `.lt` jump in `fetch.stripHtmlToText` (`v0.72.0`).** Avoided outer-loop
+  re-dispatch in source, but regressed alternating `1B` `fetch` (`1,017.86 ms` -> `1,064.08 ms`,
+  **+4.5%**); reverted.
+- **1x16B loop replacing 2x-unrolled SSE2 in `find_symbol.Needle.indexOfPosCountLines` (`v0.72.0`).**
+  Removed XMM stack reloads, but lost ILP and regressed alternating `1B` `find_symbol`
+  (`283.80 ms` -> `359.05 ms`, **+26.5%**); reverted.
 
 ## Power and wakeup efficiency
 

@@ -143,7 +143,7 @@ curl -fsSL https://raw.githubusercontent.com/maci0/microagent/main/install.sh | 
 ```
 
 Override the destination with `MICROAGENT_INSTALL_DIR` or pin a release with `MICROAGENT_VERSION`
-(for example, `MICROAGENT_VERSION=0.71.0`).
+(for example, `MICROAGENT_VERSION=0.72.0`).
 
 Prebuilt binaries for `x86_64-linux-musl`, `aarch64-linux-musl`, `x86_64-macos` and `aarch64-macos`
 are on the [releases page](https://github.com/maci0/microagent/releases), each with a `.sha256`
@@ -154,7 +154,7 @@ in a release. Each asset also carries a SLSA provenance attestation from the
 release workflow, verifiable with `gh attestation verify`. Or download manually:
 
 ```sh
-v=v0.71.0 t=x86_64-linux-musl
+v=v0.72.0 t=x86_64-linux-musl
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t
 curl -fLO https://github.com/maci0/microagent/releases/download/$v/microagent-$v-$t.sha256
 # GNU coreutils spells it sha256sum, macOS ships shasum; both read the same
@@ -241,7 +241,7 @@ and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_
 
 ## Status
 
-Version 0.71.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
+Version 0.72.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; parallel read-only tool calls (`read`, `search`, `git`, `ast`,
 `outline`, `fetch`, `lsp`, `skill`); symbol outline and repo-map (`outline`); opt-in SSRF-guarded
 web fetch (`fetch = true`); multimodal image attachments (`--image <path>`); structured output
