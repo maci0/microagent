@@ -28,7 +28,6 @@ numbers: `bench/maxrss.py` for peak RSS, `perf stat` / Valgrind Callgrind for CP
   - [gauntlet loop](#gauntlet-loop)
   - [Usefulness](#usefulness)
   - [Harbor suites (TB4, Aider polyglot, DeepSWE)](#harbor-suites-tb4-aider-polyglot-deepswe)
-  - [Terminal-Bench 2](#terminal-bench-2)
   - [SWE-bench Verified](#swe-bench-verified)
   - [Head to head with opencode](#head-to-head-with-opencode)
 - [Harness faults the benchmarks found](#harness-faults-the-benchmarks-found)
@@ -323,17 +322,6 @@ verified oracle/container plumbing, but **have no microagent model scores yet** 
 | Terminal-Bench 4.0 | `terminal-bench/terminal-bench@4.0.0` (66 tasks) | [bench/tb4-sample.txt](../bench/tb4-sample.txt) (22 tasks; 2 need GPU) | `bench/harbor.sh tb4` | oracle 1.0 on `html-js-filter`; microagent container upload + provider reachability verified |
 | Aider polyglot | `aider/aider-polyglot` (225 tasks, 6 languages) | [bench/polyglot-sample.txt](../bench/polyglot-sample.txt) (21 tasks) | `bench/harbor.sh polyglot` | oracle 1.0 on Go/Python/Rust smoke tasks |
 | DeepSWE | `datacurve/deep-swe-1-1` (113 tasks, no-network + allowlist) | [bench/deepswe-sample.txt](../bench/deepswe-sample.txt) (13 tasks) | `bench/harbor.sh deepswe` | oracle 1.0 on `expr-try-catch-errors`; allowlisted provider reachability verified |
-
-### Terminal-Bench 2
-
-Superseded by Terminal-Bench 4.0; kept as the record of what was run (`make musl` static binary
-inside task containers, `deepseek/deepseek-v4-flash` via OpenRouter).
-
-On the initial 5-task smoke set (600 s budget, `-n 2`), microagent completed **5/5 trials with 0
-exceptions** and solved **3/5 (0.600)** (`log-summary-date-ranges`, `fix-git`, `cobol-modernization`;
-`overfull-hbox` and `adaptive-rejection-sampler` scored 0.0). That run uncovered missing CA bundles
-in bare `ubuntu:24.04` containers, motivating `--ca-bundle`. For the 23-task stride sample, see
-[Head to head with opencode](#head-to-head-with-opencode).
 
 ### SWE-bench Verified
 

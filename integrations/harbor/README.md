@@ -185,19 +185,7 @@ host. The host path is usually a symlink into `ca-certificates/extracted`,
 which `docker cp` would copy as a dangling link, so the adapter uploads the
 file it resolves to.
 
-## What the containers forced
-
-### Reasoning
-
-Reasoning models burn the entire per-task timeout thinking. In the
-[gauntlet reviews](../../docs/benchmark.md#usefulness), deepseek-v4-flash
-without `--reasoning-effort` and with `--reasoning-effort low` used its whole
-12 minutes and changed no files. With reasoning off, the
-[five-task Terminal-Bench 2 set](../../docs/benchmark.md#five-task-set) solved
-`log-summary-date-ranges` in 47 s. These are different tasks, so they are the
-reason the Run example sets `none`, not a controlled comparison.
-
 ## Results
 
-See [docs/benchmark.md](../../docs/benchmark.md#terminal-bench-2) for the scores and the
-machine they were produced on.
+See the [Harbor suite results](../../docs/benchmark.md#harbor-suites-tb4-aider-polyglot-deepswe)
+for Terminal-Bench 4, Aider polyglot and DeepSWE.
