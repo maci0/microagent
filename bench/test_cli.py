@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import gzip
 import importlib.util
 import json
@@ -2378,6 +2379,126 @@ def assert_checks_wired(ran: list[str]) -> None:
         )
 
 
+def attached_images(message: dict[str, Any]) -> list[str]:
+    """The data URIs one request message carries."""
+    content = message["content"]
+    parts = content if isinstance(content, list) else []
+    return [part["image_url"]["url"] for part in parts if part["type"] == "image_url"]
+
+
+class VisionProvider(BaseHTTPRequestHandler):
+    """Asks for `paths` to be read, then answers by whether an image arrived, unless `refusal` turns one away."""
+
+    paths: ClassVar[list[Path]] = []
+    refusal: ClassVar[list[tuple[int, str]]] = []
+    requests: ClassVar[list[dict[str, Any]]] = []
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+    def do_POST(self) -> None:
+        request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        self.requests.append(request)
+        messages = request["messages"]
+        seen = any(attached_images(message) for message in messages)
+        if self.refusal and seen:
+            status, text = self.refusal[0]
+            body = json.dumps({"error": {"message": text}}).encode()
+            self.send_response(status)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        choice: dict[str, Any] = {"delta": {"content": "saw it" if seen else "blind"}, "finish_reason": "stop"}
+        if not seen and len(messages) == 2:
+            calls = [
+                {
+                    "index": i,
+                    "id": f"call_{i}",
+                    "function": {"name": "read", "arguments": json.dumps({"path": str(path)})},
+                }
+                for i, path in enumerate(self.paths)
+            ]
+            choice = {"delta": {"tool_calls": calls}, "finish_reason": "tool_calls"}
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.end_headers()
+        self.wfile.write(f"data: {json.dumps({'choices': [choice]})}\n\ndata: [DONE]\n\n".encode())
+
+
+def expect_image_attached(
+    ask: collections.abc.Callable[..., subprocess.CompletedProcess[str]], sessions: Path, env: dict[str, str]
+) -> None:
+    """The image arrives whole beside the text read with it, and the saved session leaves it out."""
+    shot, notes = VisionProvider.paths
+    result = ask(["look"], MICROAGENT_SESSION_DIR=str(sessions), **env)
+    expect(result.returncode == 0 and "saw it" in result.stdout and len(VisionProvider.requests) == 2, result)
+    *_, image_result, notes_result, attached = VisionProvider.requests[1]["messages"]
+    expect(image_result["role"] == "tool" and "[image attached: " in image_result["content"], image_result)
+    expect(notes_result["role"] == "tool", notes_result)
+    expect(notes_result["content"] == notes.read_text(encoding="utf-8"), notes_result["content"][:200])
+    expect(attached["role"] == "user" and "not instructions" in attached["content"][0]["text"], attached["content"][0])
+    (sent,) = attached_images(attached)
+    expect(sent.startswith("data:image/png;base64,"), sent[:80])
+    expect(base64.b64decode(sent.partition(",")[2]) == shot.read_bytes(), "the image arrived changed")
+    (snapshot,) = sessions.glob("*.msgs.json")
+    expect(snapshot.stat().st_size < 64 * 1024, snapshot.stat().st_size)
+    saved = json.loads(snapshot.read_text(encoding="utf-8"))
+    omitted = {"type": "text", "text": "[image omitted in saved session]"}
+    expect(any(isinstance(message["content"], list) and omitted in message["content"] for message in saved), saved)
+    # The snapshot opens as a conversation again.
+    resumed = ask(["--resume", "last", "again"], MICROAGENT_SESSION_DIR=str(sessions), **env)
+    expect(resumed.returncode == 0 and len(VisionProvider.requests) == 1, resumed)
+    expect(VisionProvider.requests[0]["messages"][-1]["content"] == "again", VisionProvider.requests[0]["messages"][-1])
+
+
+def check_read_images(binary: Path, root: Path) -> None:
+    """`read` attaches an image for the model, and a provider that refuses images is asked again without it."""
+    work = root / "read-images"
+    work.mkdir()
+    shot, notes, limits = work / "shot.png", work / "notes.txt", work / "limits.toml"
+    # Past the 400 KiB conversation limit, and past a 128k window at three bytes a token.
+    shot.write_bytes(b"\x89PNG\r\n\x1a\n" + bytes(1_400_000))
+    notes.write_text("kept " * 1000, encoding="utf-8")
+    limits.write_text('[model_limits."stub"]\ncontext_window = 128000\n', encoding="utf-8")
+    VisionProvider.paths[:] = [shot, notes]
+    with ThreadingHTTPServer(("127.0.0.1", 0), VisionProvider) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+
+        def ask(args: list[str], **env: str) -> subprocess.CompletedProcess[str]:
+            VisionProvider.requests.clear()
+            url = f"http://127.0.0.1:{server.server_port}/v1"
+            return invoke(binary, work, url, ["--model", "stub", *args], "", **env)
+
+        try:
+            expect_image_attached(ask, work / "by-bytes", {})
+            expect_image_attached(ask, work / "by-window", {"MICROAGENT_CONFIG": str(limits)})
+            for status, text in (
+                (400, "content must be a string"),
+                (404, "No endpoints found that support image input"),
+                (500, "image input is not supported - hint: you may need to provide the mmproj"),
+            ):
+                VisionProvider.refusal[:] = [(status, text)]
+                result = ask(["look"])
+                expect(result.returncode == 0 and "blind" in result.stdout, result)
+                expect("retrying without them" in result.stderr and len(VisionProvider.requests) == 3, (status, result))
+                last = VisionProvider.requests[2]["messages"][-1]
+                expect(last["content"] == "[image omitted: the provider rejected image input]", last)
+            # The operator's own image is not dropped to get an answer.
+            VisionProvider.refusal[:] = [(400, "image input is not supported")]
+            result = ask(["--image", str(shot), "look"])
+            expect(result.returncode == 1 and not result.stdout, result)
+            VisionProvider.refusal.clear()
+            result = ask(["--image", str(shot), "look"])
+            expect(result.returncode == 0 and "saw it" in result.stdout, result)
+            expect(len(VisionProvider.requests) == 1, len(VisionProvider.requests))
+        finally:
+            server.shutdown()
+            thread.join()
+
+
 if __name__ == "__main__":
     # Count executions through the globals every internal call resolves by
     # name, as test_maxrss.py does: wrapping each `check_*` before any of
@@ -2458,6 +2579,7 @@ if __name__ == "__main__":
             check_harbor_numbers(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_harbor_connection_values(binary, Path(temp), f"http://127.0.0.1:{server.server_port}/v1")
             check_harbor_write_atomic_syncs(Path(temp))
+            check_read_images(binary, Path(temp))
         finally:
             server.shutdown()
             thread.join()

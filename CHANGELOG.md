@@ -14,6 +14,37 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- `read` opens images (`src/tool.zig`, `src/image.zig`, `src/main.zig`). A PNG, JPEG, WebP or GIF up
+  to 10 MiB, known by its first bytes, used to come back as binary text or an error. `read` now
+  answers `[image attached: <path> (<type>, <size> bytes)]`, and one `user` message after the turn's
+  tool results carries up to 8 images as `image_url` data URIs, labelled as tool output and not
+  instructions. The credential and blocking-path refusals still run first.
+- A provider that refuses a request carrying those images is asked once more without them, on HTTP
+  400 or 413, or on 404, 415, 422 or 500 when the error names image input. One that never accepted an
+  image is sent none for the rest of the run.
+
+### Changed
+
+- Compaction counts an image as 9 KiB rather than by its base64 (`src/conversation.zig`), so a
+  screenshot neither pushes text results out of the conversation nor uses up a configured
+  `context_window`. Images the model has seen are replaced before tool results are, and also when the
+  conversation carries more than 8 MiB of encoded images.
+- The `read` tool description names the image formats.
+- Refreshed `src/linux-x86_64.ld` (`make memory`: `808 / 820 / 824 kB` median, under the
+  `1050 / 1200 / 1600 kB` limits).
+
+### Fixed
+
+- `--image` sent a `messages` array without its opening `[`, so every such request was invalid JSON
+  (`appendPromptWithImages`, `src/main.zig`).
+- `--resume` and `--fork` failed on every saved session: `<id>.msgs.json` was written with a second
+  `[` and could not be read back (`src/session.zig`, `restoreSession` in `src/main.zig`). The file
+  also holds `[image omitted in saved session]` in place of each image's base64.
+- The changelog's `0.72.0` compare link and a ShellCheck finding in `install.sh`, which stopped the
+  `v0.72.0` release workflow before it published.
+
 ## [0.72.0] - 2026-12-25
 
 ### Changed
@@ -5255,7 +5286,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.71.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.72.0...HEAD
+[0.72.0]: https://github.com/maci0/microagent/compare/v0.71.0...v0.72.0
 [0.71.0]: https://github.com/maci0/microagent/compare/v0.70.1...v0.71.0
 [0.70.1]: https://github.com/maci0/microagent/compare/v0.70.0...v0.70.1
 [0.70.0]: https://github.com/maci0/microagent/compare/v0.69.1...v0.70.0

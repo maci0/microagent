@@ -12,6 +12,7 @@ const std = @import("std");
 const Io = std.Io;
 
 const chat_mod = @import("chat.zig");
+const image_mod = @import("image.zig");
 const net = @import("net.zig");
 const skill_mod = @import("skill.zig");
 
@@ -188,14 +189,144 @@ fn elideToolResults(
     return size;
 }
 
-/// Only tool content can be elided. Offsets stay valid when the conversation grows.
+/// What one image counts for in the byte limits below. A provider bills an image
+/// by its pixels, a few thousand tokens at most, while its base64 runs to
+/// megabytes: counted by length, one screenshot would pass every limit here and
+/// take the text results out of the conversation with it. This is 3072 tokens at
+/// `Usage.bytes_per_est_token`, about what a one-megapixel screenshot costs.
+const image_weight_bytes = 3072 * chat_mod.Usage.bytes_per_est_token;
+
+/// The image bytes a request may carry once the model has seen some of them.
+/// Every request re-sends every image, and providers cap the request body.
+const max_carried_image_bytes = 8 * 1024 * 1024;
+
+/// Only tool content and images can be elided. Offsets stay valid when the conversation grows.
 pub const ToolIndex = struct {
     const Span = struct { start: usize, end: usize, decoded: usize };
+    /// The `content` array of a user message carrying images. A `--image` prompt
+    /// is `pinned`: it holds the operator's own words, so it is weighed and never
+    /// elided.
+    const ImageSpan = struct { start: usize, end: usize, images: usize, raw_bytes: usize = 0, seen: bool = false, pinned: bool = false };
     spans: std.ArrayList(Span) = .empty,
+    image_spans: std.ArrayList(ImageSpan) = .empty,
     has_tools: bool = false,
+    /// Whether the provider has answered a request that carried an image.
+    images_accepted: bool = false,
 
     pub fn deinit(self: *ToolIndex, gpa: std.mem.Allocator) void {
         self.spans.deinit(gpa);
+        self.image_spans.deinit(gpa);
+    }
+
+    /// Records images `read` attached, then drops the oldest seen ones when the
+    /// conversation carries more than `max_carried_image_bytes`. It drops to half
+    /// of that, so a run reading images every turn does not rewrite the cached
+    /// prefix every turn.
+    pub noinline fn recordReadImages(self: *ToolIndex, gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), content: image_mod.ContentSpan, images: usize, raw_bytes: usize) error{OutOfMemory}!void {
+        @branchHint(.cold);
+        try self.image_spans.append(gpa, .{ .start = content.start, .end = content.end, .images = images, .raw_bytes = raw_bytes });
+        self.has_tools = true;
+        var carried: usize = 0;
+        for (self.image_spans.items) |img| carried += img.end - img.start;
+        if (carried <= max_carried_image_bytes) return;
+        var drop: usize = 0;
+        for (self.image_spans.items) |img| {
+            if (carried <= max_carried_image_bytes / 2) break;
+            if (img.pinned or !img.seen) continue;
+            carried -= img.end - img.start;
+            drop += 1;
+        }
+        _ = self.elideImages(msgs, .seen, drop);
+    }
+
+    /// Records the images of a `--image` prompt.
+    pub noinline fn recordPromptImages(self: *ToolIndex, gpa: std.mem.Allocator, content: image_mod.ContentSpan, images: usize) error{OutOfMemory}!void {
+        @branchHint(.cold);
+        try self.image_spans.append(gpa, .{ .start = content.start, .end = content.end, .images = images, .pinned = true });
+    }
+
+    /// Whether the conversation carries an image `elideImages` can take out.
+    pub fn hasReadImages(self: *const ToolIndex) bool {
+        for (self.image_spans.items) |img| if (!img.pinned) return true;
+        return false;
+    }
+
+    pub fn markImagesSeen(self: *ToolIndex) void {
+        for (self.image_spans.items) |*img| {
+            img.seen = true;
+            self.images_accepted = true;
+        }
+    }
+
+    /// `len` conversation bytes with each image counted as `image_weight_bytes`
+    /// at most: the measure every limit on prompt size is written in.
+    pub fn weigh(self: *const ToolIndex, len: usize) usize {
+        if (self.image_spans.items.len == 0) return len;
+        var weight = len;
+        for (self.image_spans.items) |img| weight -= (img.end - img.start) -| img.images * image_weight_bytes;
+        return weight;
+    }
+
+    pub const ImageElision = enum { seen, all, rejected };
+
+    /// Replaces the content of up to `count` read-image messages with a string
+    /// marker, oldest first, and answers how many bytes that freed. `.seen`
+    /// leaves the images no request has carried yet.
+    pub noinline fn elideImages(self: *ToolIndex, msgs: *std.ArrayList(u8), which: ImageElision, count: usize) usize {
+        @branchHint(.cold);
+        const items = msgs.items;
+        var read: usize = 0;
+        var removed: usize = 0;
+        var kept: usize = 0;
+        var elided: usize = 0;
+        var span_i: usize = 0;
+        for (self.image_spans.items) |img| {
+            while (span_i < self.spans.items.len and self.spans.items[span_i].start < img.start) : (span_i += 1) {
+                self.spans.items[span_i].start -= removed;
+                self.spans.items[span_i].end -= removed;
+            }
+            if (elided < count and !img.pinned and (img.seen or which != .seen)) {
+                var buf: [96]u8 = undefined;
+                const marker = switch (which) {
+                    .rejected => chat_mod.coldBytes("\"[image omitted: the provider rejected image input]\""),
+                    .seen, .all => std.mem.print(&buf, "\"[earlier image elided: {d} bytes; read the file again if needed]\"", .{img.raw_bytes}) catch
+                        chat_mod.coldBytes("\"[earlier image elided]\""),
+                };
+                // The shortest content array, one text part and one image part, is longer than either marker.
+                std.debug.assert(marker.len < img.end - img.start);
+                if (removed != 0) @memmove(items[read - removed ..][0 .. img.start - read], items[read..img.start]);
+                @memcpy(items[img.start - removed ..][0..marker.len], marker);
+                removed += img.end - img.start - marker.len;
+                read = img.end;
+                elided += 1;
+                continue;
+            }
+            self.image_spans.items[kept] = img;
+            self.image_spans.items[kept].start -= removed;
+            self.image_spans.items[kept].end -= removed;
+            kept += 1;
+        }
+        self.image_spans.items.len = kept;
+        if (removed == 0) return 0;
+        for (self.spans.items[span_i..]) |*span| {
+            span.start -= removed;
+            span.end -= removed;
+        }
+        @memmove(items[read - removed ..][0 .. items.len - read], items[read..]);
+        msgs.items.len -= removed;
+        return removed;
+    }
+
+    /// Moves the image spans from `from` that start before `end` down by the
+    /// `removed` bytes a pass took out ahead of them, and answers the next one.
+    noinline fn shiftImages(self: *ToolIndex, from: usize, end: usize, removed: usize) usize {
+        @branchHint(.cold);
+        var i = from;
+        while (i < self.image_spans.items.len and self.image_spans.items[i].start < end) : (i += 1) {
+            self.image_spans.items[i].start -= removed;
+            self.image_spans.items[i].end -= removed;
+        }
+        return i;
     }
 
     /// Smallest decoded byte count that an elision marker strictly shrinks (39 bytes,
@@ -320,10 +451,13 @@ pub const ToolIndex = struct {
     fn elide(self: *ToolIndex, msgs: *std.ArrayList(u8), threshold: usize, target: usize) void {
         const items = msgs.items;
         const spans = self.spans.items;
+        const has_images = self.image_spans.items.len != 0;
+        var next_image: usize = 0;
         var read: usize = 0;
         var removed: usize = 0;
         var kept: usize = 0;
         for (spans) |span| {
+            if (has_images) next_image = self.shiftImages(next_image, span.start, removed);
             if (items.len - removed > target) {
                 if (span.decoded > threshold) {
                     if (removed != 0) @memmove(items[read - removed ..][0 .. span.start - read], items[read..span.start]);
@@ -338,6 +472,7 @@ pub const ToolIndex = struct {
             spans[kept] = .{ .start = span.start - removed, .end = span.end - removed, .decoded = span.decoded };
             kept += 1;
         }
+        if (has_images) _ = self.shiftImages(next_image, items.len, removed);
         if (removed != 0) {
             @memmove(items[read - removed ..][0 .. items.len - read], items[read..]);
             msgs.items.len -= removed;
@@ -351,11 +486,14 @@ pub const ToolIndex = struct {
     fn elideCombined(self: *ToolIndex, msgs: *std.ArrayList(u8), extra_needed: usize) void {
         const items = msgs.items;
         const spans = self.spans.items;
+        const has_images = self.image_spans.items.len != 0;
+        var next_image: usize = 0;
         var read: usize = 0;
         var removed: usize = 0;
         var extra_removed: usize = 0;
         var kept: usize = 0;
         for (spans) |span| {
+            if (has_images) next_image = self.shiftImages(next_image, span.start, removed);
             const is_large = span.decoded > min_elided_bytes;
             if (is_large or extra_removed < extra_needed) {
                 if (removed != 0) @memmove(items[read - removed ..][0 .. span.start - read], items[read..span.start]);
@@ -369,6 +507,7 @@ pub const ToolIndex = struct {
             spans[kept] = .{ .start = span.start - removed, .end = span.end - removed, .decoded = span.decoded };
             kept += 1;
         }
+        if (has_images) _ = self.shiftImages(next_image, items.len, removed);
         if (removed != 0) {
             @memmove(items[read - removed ..][0 .. items.len - read], items[read..]);
             msgs.items.len -= removed;
@@ -376,18 +515,37 @@ pub const ToolIndex = struct {
         self.spans.items.len = kept;
     }
 
+    /// Brings the conversation under `limit`, both it and `target` measured by
+    /// `weigh`: the oldest seen images first, then tool results. Images no
+    /// request has carried yet stay.
     pub fn compact(self: *ToolIndex, io: Io, msgs: *std.ArrayList(u8), scratch: std.mem.Allocator, floor: *usize, limit: usize, target: usize) void {
         const before = msgs.items.len;
-        if (before <= limit or before <= floor.*) return;
-        floor.* = before +| limit;
+        const weight = self.weigh(before);
+        if (weight <= limit or weight <= floor.*) return;
+        floor.* = weight +| limit;
         // The internally written array stays open between requests.
         if (msgs.items[0] != '[' or msgs.items[before - 1] != '}') {
             net.note(io, scratch, "microagent: the {d} byte conversation could not be read back for compaction (incomplete array); it is sent as it stands\n", .{before});
             return;
         }
-        if (target >= before) return;
-        const goal = @min(target, limit);
-        const need_for_limit = before - limit;
+        if (target >= weight) return;
+        var goal = @min(target, limit);
+        var size = before;
+        var ceiling = limit;
+        if (self.image_spans.items.len != 0) {
+            @branchHint(.cold);
+            _ = self.elideImages(msgs, .seen, (weight - goal + image_weight_bytes - 1) / image_weight_bytes);
+            size = msgs.items.len;
+            const left = self.weigh(size);
+            if (left <= limit) {
+                floor.* = limit;
+                return;
+            }
+            // The passes below count raw bytes, so the limits take on what `weigh` leaves out.
+            goal += size - left;
+            ceiling += size - left;
+        }
+        const need_for_limit = size - ceiling;
         var p1_saved: usize = 0;
         for (self.spans.items) |span| {
             if (span.decoded > min_elided_bytes) {
@@ -401,8 +559,8 @@ pub const ToolIndex = struct {
                 }
             }
         }
-        const after_p1 = before - p1_saved;
-        net.note(io, scratch, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ after_p1, min_elided_bytes, limit });
+        const after_p1 = size - p1_saved;
+        net.note(io, scratch, "microagent: the conversation is still {d} bytes with every tool result over {d} bytes already a marker, so the rest are being replaced down to their own markers to keep the prompt under {d} bytes; the detail they held is not in the next turn\n", .{ after_p1, min_elided_bytes, ceiling });
         self.elideCombined(msgs, after_p1 - goal);
         if (before == msgs.items.len) {
             net.note(io, scratch, "microagent: the conversation is {d} bytes and holds no tool output to elide, so it is sent whole from here; every further turn re-sends all of it\n", .{before});
@@ -1400,4 +1558,111 @@ test "elision markers preserve a safe 1-line header and isElisionMarker recognis
     try std.testing.expect(!isElisionMarker("[earlier tool output elided: 200 bytes; head: ]"));
     try std.testing.expect(!isElisionMarker("[earlier tool output elided: 200 bytes; head: " ++ chat_mod.repeat(61, "a") ++ "]"));
     try std.testing.expect(!isElisionMarker("[earlier tool output elided: 200 bytes; head: a\\b]"));
+}
+
+fn appendTestImage(gpa: std.mem.Allocator, msgs: *std.ArrayList(u8), encoded_len: usize) !image_mod.ContentSpan {
+    const uri = try gpa.alloc(u8, encoded_len);
+    defer gpa.free(uri);
+    @memset(uri, 'A');
+    try msgs.append(gpa, ',');
+    return image_mod.appendUserMessageJson(gpa, msgs, "shot", &.{.{ .path = "shot.png", .mime = "image/png", .data_uri = uri }});
+}
+
+test "an image does not count its base64 against the conversation limit" {
+    const gpa = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(gpa);
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
+
+    try openConversation(gpa, &msgs, "sys", "inspect");
+    try index.append(gpa, &msgs, "t1", chat_mod.repeat(5000, "a"), "");
+    try index.recordReadImages(gpa, &msgs, try appendTestImage(gpa, &msgs, 2 * 1024 * 1024), 1, 9000);
+
+    // Neither the new image nor the text result read beside it goes, before or
+    // after the model has seen them.
+    const before = msgs.items.len;
+    var floor: usize = 0;
+    index.compact(std.testing.io, &msgs, scratch.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 2);
+    index.markImagesSeen();
+    index.compact(std.testing.io, &msgs, scratch.allocator(), &floor, conversation_soft_limit, conversation_soft_limit / 2);
+    try std.testing.expectEqual(before, msgs.items.len);
+    try std.testing.expect(index.weigh(before) < 16 * 1024);
+}
+
+test "compaction takes seen images before tool results, and never unseen or prompt images" {
+    const gpa = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(gpa);
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
+
+    try openConversation(gpa, &msgs, "sys", "inspect");
+    try index.recordPromptImages(gpa, try appendTestImage(gpa, &msgs, 30_000), 1);
+    try index.append(gpa, &msgs, "t1", chat_mod.repeat(5000, "a"), "");
+    try index.recordReadImages(gpa, &msgs, try appendTestImage(gpa, &msgs, 30_000), 1, 9000);
+    index.markImagesSeen();
+    try index.append(gpa, &msgs, "t2", chat_mod.repeat(5000, "b"), "");
+    try index.recordReadImages(gpa, &msgs, try appendTestImage(gpa, &msgs, 30_000), 1, 9001);
+    try index.append(gpa, &msgs, "t3", chat_mod.repeat(5000, "c"), "");
+
+    // The seen image alone brings this one under.
+    const weight = index.weigh(msgs.items.len);
+    var floor: usize = 0;
+    index.compact(std.testing.io, &msgs, scratch.allocator(), &floor, weight - 1000, weight - 2000);
+    {
+        const parsed = try parseConversation(scratch.allocator(), &msgs);
+        const got = parsed.value.array.items;
+        try std.testing.expectEqual(@as(usize, 8), got.len);
+        try std.testing.expect(got[2].object.get("content").? == .array);
+        try std.testing.expectEqualStrings(chat_mod.repeat(5000, "a"), got[3].object.get("content").?.string);
+        try std.testing.expectEqualStrings("[earlier image elided: 9000 bytes; read the file again if needed]", got[4].object.get("content").?.string);
+        try std.testing.expect(got[6].object.get("content").? == .array);
+    }
+
+    // This one needs the text too, whose offsets the first pass moved.
+    floor = 0;
+    index.compact(std.testing.io, &msgs, scratch.allocator(), &floor, 20_000, 20_000);
+    try std.testing.expect(index.weigh(msgs.items.len) <= 20_000);
+    // The images' own offsets moved with it: the refused one comes out whole.
+    try std.testing.expect(index.hasReadImages());
+    try std.testing.expect(index.elideImages(&msgs, .rejected, std.math.maxInt(usize)) > 0);
+    try std.testing.expect(!index.hasReadImages());
+    const parsed = try parseConversation(scratch.allocator(), &msgs);
+    const got = parsed.value.array.items;
+    try std.testing.expect(got[2].object.get("content").? == .array);
+    try std.testing.expect(std.mem.startsWith(u8, got[3].object.get("content").?.string, elision_prefix));
+    try std.testing.expect(std.mem.startsWith(u8, got[5].object.get("content").?.string, elision_prefix));
+    try std.testing.expectEqualStrings("[image omitted: the provider rejected image input]", got[6].object.get("content").?.string);
+    try std.testing.expect(std.mem.startsWith(u8, got[7].object.get("content").?.string, elision_prefix));
+}
+
+test "the image bytes a request carries are bounded by dropping the oldest seen images" {
+    const gpa = std.testing.allocator;
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    var msgs: std.ArrayList(u8) = .empty;
+    defer msgs.deinit(gpa);
+    var index: ToolIndex = .{};
+    defer index.deinit(gpa);
+
+    try openConversation(gpa, &msgs, "sys", "inspect");
+    const each = max_carried_image_bytes * 3 / 8;
+    for (0..3) |i| {
+        try index.recordReadImages(gpa, &msgs, try appendTestImage(gpa, &msgs, each), 1, i);
+        if (i < 2) index.markImagesSeen();
+    }
+    const parsed = try parseConversation(scratch.allocator(), &msgs);
+    const got = parsed.value.array.items;
+    try std.testing.expect(got[2].object.get("content").? == .string);
+    try std.testing.expect(got[3].object.get("content").? == .string);
+    try std.testing.expect(got[4].object.get("content").? == .array);
+
+    // Images no request has carried stay, whatever they add up to.
+    for (0..3) |i| try index.recordReadImages(gpa, &msgs, try appendTestImage(gpa, &msgs, each), 1, i);
+    try std.testing.expectEqual(@as(usize, 4), index.image_spans.items.len);
 }

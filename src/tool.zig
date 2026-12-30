@@ -1415,6 +1415,14 @@ fn firstLines(arena: std.mem.Allocator, text: []const u8, limit: usize) ![]const
     return formatTruncatedLines(arena, text[0..scan.end], keep);
 }
 
+/// Where `read` leaves the image it opened: a tool answers with text, and the
+/// turn loop attaches the pixels in a message of their own.
+pub const ImageCapture = struct {
+    pub const Mode = enum { capture, disabled_by_provider, turn_limit_reached };
+    attachment: ?image.ImageAttachment = null,
+    mode: Mode = .capture,
+};
+
 /// The one way into the tools below: the name and the arguments are the
 /// model's, so the payload is parsed and checked for an object before any name
 /// is compared, the gutter line is written, and only then is a name matched. A
@@ -1428,6 +1436,19 @@ pub fn runTool(
     environ_map: ?*const std.process.Environ.Map,
     deny_commands: []const []const u8,
     writable_roots: []const []const u8,
+) ![]const u8 {
+    return runToolWithImage(io, arena, call, ceiling_ms, environ_map, deny_commands, writable_roots, null);
+}
+
+pub fn runToolWithImage(
+    io: Io,
+    arena: std.mem.Allocator,
+    call: chat.ToolCall,
+    ceiling_ms: ?u64,
+    environ_map: ?*const std.process.Environ.Map,
+    deny_commands: []const []const u8,
+    writable_roots: []const []const u8,
+    image_capture: ?*ImageCapture,
 ) ![]const u8 {
     // Fast zero-DOM JSON path for `todo` when the payload is the ordinary
     // ASCII `{"items":[{"text":"...","status":"..."},...]}` object. Any
@@ -1456,7 +1477,7 @@ pub fn runTool(
     noteToolCall(io, arena, tool, args, environ_map);
     return switch (tool) {
         .bash => toolBash(io, arena, args, ceiling_ms, environ_map, deny_commands),
-        .read => toolRead(io, arena, args, environ_map),
+        .read => toolReadWithImage(io, arena, args, environ_map, image_capture),
         .write => toolWrite(io, arena, args, writable_roots, environ_map),
         .edit => toolEdit(io, arena, args, writable_roots, environ_map),
         .multi_edit => toolMultiEdit(io, arena, args, writable_roots, environ_map),
@@ -3985,9 +4006,17 @@ fn credentialRefusal(arena: std.mem.Allocator, tool: chat.Tool, path: []const u8
 }
 
 fn toolRead(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, env: ?*const std.process.Environ.Map) ![]const u8 {
+    return toolReadWithImage(io, arena, args, env, null);
+}
+
+fn toolReadWithImage(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, env: ?*const std.process.Environ.Map, image_capture: ?*ImageCapture) ![]const u8 {
     const path = chat.str(args.get("path")) orelse return "error: missing path";
     if (credentialPath(io, arena, path)) |refused| return try credentialRefusal(arena, .read, refused, false, env);
     if (blockingPathAt(io, arena, path, env)) |refused| return refused;
+    if (image.hasImageExtension(path)) {
+        @branchHint(.cold);
+        if (try readImage(io, arena, path, env, image_capture)) |res| return res;
+    }
     // A leading BOM is not text the model can quote back: shown, it is an
     // invisible character ahead of the first line, and an `old_string`
     // copied from what was shown either carries a character no editor
@@ -3995,9 +4024,15 @@ fn toolRead(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, env: ?*c
     // copy only, on both the whole-file and ranged paths: the file keeps
     // its bytes, and an edit whose text starts at the first character
     // still matches them, BOM and all, as a substring.
-    if (!args.contains("offset") and !args.contains("limit"))
-        return chat.stripBom(std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_read_bytes)) catch |err|
-            return readFailed(arena, env, path, err));
+    if (!args.contains("offset") and !args.contains("limit")) {
+        const raw = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(max_read_bytes)) catch |err|
+            return readFailed(arena, env, path, err);
+        if (image.sniffMime(raw)) |mime| {
+            @branchHint(.cold);
+            return readSniffedImage(arena, path, env, mime, raw, image_capture);
+        }
+        return chat.stripBom(raw);
+    }
 
     // Both counts are ceilings, so zero is one line rather than no lines, for
     // the reason `lineCount` gives. An offset past the end of the file is a
@@ -4005,6 +4040,57 @@ fn toolRead(io: Io, arena: std.mem.Allocator, args: std.json.ObjectMap, env: ?*c
     const offset: usize = lineCount(args.get("offset"), 1);
     const limit: usize = lineCount(args.get("limit"), std.math.maxInt(usize));
     return chat.stripBom(try readLines(io, arena, path, offset, limit, env));
+}
+
+/// What a `read` of an image answers with, `mode` null where the caller takes
+/// no images.
+pub noinline fn imageSummary(arena: std.mem.Allocator, shown: []const u8, mime: []const u8, byte_len: usize, mode: ?ImageCapture.Mode) error{OutOfMemory}![]const u8 {
+    @branchHint(.cold);
+    const tag, const suffix = if (mode) |m| switch (m) {
+        .capture => .{ chat.coldBytes("image attached"), "" },
+        .disabled_by_provider => .{ chat.coldBytes("image not attached"), chat.coldBytes("; the provider rejected image input") },
+        .turn_limit_reached => .{ chat.coldBytes("image not attached"), chat.coldBytes("; this turn reached its image limit, read it again in the next one") },
+    } else .{ chat.coldBytes("image not attached"), "" };
+    return arena.print("[{s}: {s} ({s}, {d} bytes){s}]", .{ tag, shown, mime, byte_len, suffix });
+}
+
+/// `read` of a path with an image extension, or null when the bytes are not an
+/// image and the path is read as text.
+noinline fn readImage(io: Io, arena: std.mem.Allocator, path: []const u8, env: ?*const std.process.Environ.Map, image_capture: ?*ImageCapture) error{OutOfMemory}!?[]const u8 {
+    @branchHint(.cold);
+    const shown = shownPath(arena, env, path);
+    const mode: ?ImageCapture.Mode = if (image_capture) |cap| cap.mode else null;
+    if (mode == .capture) {
+        var img = image.loadImage(io, arena, path) catch |err| return try imageFailed(arena, env, path, shown, err);
+        img.path = shown;
+        image_capture.?.attachment = img;
+        return try imageSummary(arena, shown, img.mime, img.byte_len, mode);
+    }
+    const probe = image.probeImageFile(io, path) catch |err| return try imageFailed(arena, env, path, shown, err);
+    return try imageSummary(arena, shown, probe.mime, probe.byte_len, mode);
+}
+
+fn imageFailed(arena: std.mem.Allocator, env: ?*const std.process.Environ.Map, path: []const u8, shown: []const u8, err: anyerror) error{OutOfMemory}!?[]const u8 {
+    return switch (err) {
+        error.EmptyImage, error.UnsupportedImageFormat => null,
+        error.ImageTooLarge => try arena.print("error: cannot read {s}: the image is over the {d} MiB limit", .{ shown, image.max_image_bytes / (1024 * 1024) }),
+        error.OutOfMemory => error.OutOfMemory,
+        else => readFailed(arena, env, path, err),
+    };
+}
+
+/// `read` of a file whose bytes, not its name, say it is an image.
+noinline fn readSniffedImage(arena: std.mem.Allocator, path: []const u8, env: ?*const std.process.Environ.Map, mime: []const u8, raw: []const u8, image_capture: ?*ImageCapture) error{OutOfMemory}![]const u8 {
+    @branchHint(.cold);
+    const shown = shownPath(arena, env, path);
+    const mode: ?ImageCapture.Mode = if (image_capture) |cap| cap.mode else null;
+    if (mode == .capture) image_capture.?.attachment = .{
+        .path = shown,
+        .mime = mime,
+        .data_uri = try image.encodeDataUri(arena, mime, raw),
+        .byte_len = raw.len,
+    };
+    return imageSummary(arena, shown, mime, raw.len, mode);
 }
 
 /// What a `read` says when the file is not there, is a directory, or cannot be
@@ -12791,5 +12877,92 @@ test "guard_credentials off lets read, write and bash reach a key file, and on r
     setCredentialGuard(true);
     for ([_][]const u8{ "write", "read", "bash" }, [_][]const u8{ write_args, read_args, bash_args }) |name, args| {
         try std.testing.expect(std.mem.startsWith(u8, try dispatchWith(arena, name, args, &.{}, &.{}), "refused:"));
+    }
+}
+
+test "toolReadWithImage captures PNG/JPEG/WebP/GIF images, sniffs extensionless images, and respects credentials" {
+    const io = std.testing.io;
+    var state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer state.deinit();
+    const arena = state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const png_bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+    const jpg_bytes = "\xff\xd8\xff\xe0\x00\x10JFIF";
+    const gif_bytes = "GIF89a\x01\x00\x01\x00";
+    const webp_bytes = "RIFF\x24\x00\x00\x00WEBPVP8 ";
+    try tmp.dir.writeFile(io, .{ .sub_path = "shot.png", .data = png_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "photo.jpg", .data = jpg_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "anim.gif", .data = gif_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "pic.webp", .data = webp_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "noext_png", .data = png_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake.png", .data = "just plain text\n" });
+    try tmp.dir.createDir(io, ".secrets", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = ".secrets/leak.png", .data = png_bytes });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
+
+    // Every supported format (and extensionless PNG) captures an ImageAttachment.
+    const cases = [_]struct { name: []const u8, mime: []const u8, extra_args: []const u8 }{
+        .{ .name = "shot.png", .mime = "image/png", .extra_args = "" },
+        .{ .name = "shot.png", .mime = "image/png", .extra_args = ",\"offset\":1,\"limit\":10" },
+        .{ .name = "photo.jpg", .mime = "image/jpeg", .extra_args = "" },
+        .{ .name = "anim.gif", .mime = "image/gif", .extra_args = "" },
+        .{ .name = "pic.webp", .mime = "image/webp", .extra_args = "" },
+        .{ .name = "noext_png", .mime = "image/png", .extra_args = "" },
+    };
+    const read_name = try arena.dupe(u8, "read");
+    const call_id = try arena.dupe(u8, "c1");
+    for (cases) |c| {
+        const full = try std.fs.path.join(arena, &.{ root, c.name });
+        const args_json = try arena.print("{{\"path\":\"{s}\"{s}}}", .{ full, c.extra_args });
+        var args_list: std.ArrayList(u8) = .empty;
+        try args_list.appendSlice(arena, args_json);
+        var cap: ImageCapture = .{ .mode = .capture };
+        const res = try runToolWithImage(io, arena, .{ .id = call_id, .name = read_name, .args = args_list }, null, null, &.{}, &.{}, &cap);
+        try std.testing.expect(std.mem.startsWith(u8, res, "[image attached:"));
+        try std.testing.expect(std.mem.indexOf(u8, res, c.mime) != null);
+        const att = cap.attachment orelse return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(c.mime, att.mime);
+        try std.testing.expect(std.mem.startsWith(u8, att.data_uri, "data:"));
+    }
+
+    // A `.png` file containing plain text falls through to ordinary text reading.
+    {
+        const fake_path = try std.fs.path.join(arena, &.{ root, "fake.png" });
+        var args_list: std.ArrayList(u8) = .empty;
+        try args_list.appendSlice(arena, try arena.print("{{\"path\":\"{s}\"}}", .{fake_path}));
+        var cap: ImageCapture = .{ .mode = .capture };
+        const res = try runToolWithImage(io, arena, .{ .id = call_id, .name = read_name, .args = args_list }, null, null, &.{}, &.{}, &cap);
+        try std.testing.expectEqualStrings("just plain text\n", res);
+        try std.testing.expect(cap.attachment == null);
+    }
+
+    // Credential paths are still refused even when the file has an image extension/header.
+    {
+        const secret_path = try std.fs.path.join(arena, &.{ root, ".secrets/leak.png" });
+        var args_list: std.ArrayList(u8) = .empty;
+        try args_list.appendSlice(arena, try arena.print("{{\"path\":\"{s}\"}}", .{secret_path}));
+        var cap: ImageCapture = .{ .mode = .capture };
+        const res = try runToolWithImage(io, arena, .{ .id = call_id, .name = read_name, .args = args_list }, null, null, &.{}, &.{}, &cap);
+        try std.testing.expect(std.mem.startsWith(u8, res, "refused:"));
+        try std.testing.expect(cap.attachment == null);
+    }
+
+    // Disabled-by-provider and turn-limit modes omit pixels without base64 encoding.
+    {
+        const png_path = try std.fs.path.join(arena, &.{ root, "shot.png" });
+        var args_list: std.ArrayList(u8) = .empty;
+        try args_list.appendSlice(arena, try arena.print("{{\"path\":\"{s}\"}}", .{png_path}));
+        var cap_off: ImageCapture = .{ .mode = .disabled_by_provider };
+        const res_off = try runToolWithImage(io, arena, .{ .id = call_id, .name = read_name, .args = args_list }, null, null, &.{}, &.{}, &cap_off);
+        try std.testing.expect(cap_off.attachment == null);
+        try std.testing.expect(std.mem.indexOf(u8, res_off, "provider rejected image input") != null);
+
+        var cap_lim: ImageCapture = .{ .mode = .turn_limit_reached };
+        const res_lim = try runToolWithImage(io, arena, .{ .id = call_id, .name = read_name, .args = args_list }, null, null, &.{}, &.{}, &cap_lim);
+        try std.testing.expect(cap_lim.attachment == null);
+        try std.testing.expect(std.mem.indexOf(u8, res_lim, "reached its image limit") != null);
     }
 }

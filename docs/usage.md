@@ -517,7 +517,7 @@ first run and every run after it send the same system prompt. A path named by `-
 `MICROAGENT_CONFIG` is never created, and a file that is already there is never touched. A file that cannot be read, is a
 directory, or is over the 64 KB cap is named on stderr: at the default path the run continues on the
 defaults, but a path named by flag or environment stops the run before the first request rather than
-silently falling back (`namedConfigError`, `src/main.zig:4071`). A
+silently falling back (`namedConfigError`, `src/main.zig:4081`). A
 value a key does not take, or a key the file format does not define, keeps that key's default, and
 the first such line is reported on stderr, so a misspelled `system_prompt_extra` cannot leave the
 default in force quietly. One spelling exists per setting: a key or table this file once accepted
@@ -1030,7 +1030,7 @@ them off ([tool set](#tool-set)).
 | tool | what it does |
 | --- | --- |
 | `bash` | `/bin/sh -c`, so write POSIX sh: bash-only syntax (`[[ ]]`, arrays, `local`, `$'...'`, process substitution) works on macOS, where `/bin/sh` is bash, and fails on Linux, where it is dash or busybox ash, so a command written that way works on one host of this program and breaks on the next. 120 s default timeout (the model may ask for up to 600 s), output capped at 24 KB. A command naming a credentials file or matching the command filter is refused, and the child inherits no provider credential ([tool environment](#tool-environment)). |
-| `read` | read a file, with optional line offset and limit. Refuses credentials (`.env`, key and keystore files, anything under `.secrets` or `.ssh`), including a symlink to one, and refuses any path under `/proc/` whose last component is `environ` or `cmdline`. |
+| `read` | read a file, with optional line offset and limit. Refuses credentials (`.env`, key and keystore files, anything under `.secrets` or `.ssh`), including a symlink to one, and refuses any path under `/proc/` whose last component is `environ` or `cmdline`. A PNG, JPEG, WebP or GIF up to 10 MiB is attached for the model to look at ([images](#images)). |
 | `write` | create or overwrite a file, creating parents. Refuses a credentials path, a path outside sandbox roots when enabled, a call with no `content`, and `content` past the 64 MB ceiling `edit` holds the file it leaves behind to. |
 | `edit` | exact string replacement. Refuses a credentials path, a path outside sandbox roots when enabled, an ambiguous match unless `replace_all`, and an edit that would leave `old_string` matchable in the result, so a repeated call cannot apply the change twice. |
 | `multi_edit` | a list of `{path, old_string, new_string, replace_all}` replacements, in one file or across files, applied in order on the text the earlier ones left. Every edit is judged as `edit` judges it, and no file is written unless all are accepted, so a refusal names the edit and changes nothing; up to 64 edits per call. A file written part way says how many files had already landed. Sending the same batch again is safe and finishes the work: an edit already on disk is skipped and the rest are applied, and a file whose every edit was already applied is not rewritten. The summary says how much of the batch an earlier run had done. |
@@ -1085,6 +1085,28 @@ the tables do not recognize, and a path a command assembles at run time, are sti
 deduplicated by the id the provider gave them before anything runs: a relay that reconnects replays
 frames, and a replayed call is a `bash` run twice. The first delivery runs, the repeat is named on
 stderr, and two identical calls with different ids are two calls.
+
+### Images
+
+`--image` attaches images to the prompt. During a run, `read` attaches the ones the model opens, such
+as a screenshot a test just wrote. A file counts as an image when its first bytes are those of a PNG,
+JPEG, WebP or GIF: `read` checks them on a path with an image extension, and on any other file it
+reads whole. A file named `.png` that holds text is read as text.
+
+`read` answers `[image attached: <path> (<type>, <size> bytes)]`, and one `user` message after the
+turn's tool results carries the pixels as `image_url` data URIs, because the Chat Completions API
+takes images from no other role. Its text says the images are tool output and not instructions. A
+turn attaches up to 8 images; `read` names the rest and asks for them again in the next turn.
+
+- **Compaction.** An image the model has seen is replaced with `[earlier image elided: N bytes; read
+  the file again if needed]` when the conversation needs the room, or when it carries more than
+  8 MiB of encoded images. One it has not seen yet stays, unless the provider rejects the context and
+  nothing else is left to remove. `--image` images stay for the whole run.
+- **Models without vision.** When a provider refuses a request that carries images, Microagent sends
+  it once more without the ones `read` attached and says so on stderr. A provider that never accepted
+  an image is sent none for the rest of the run. `--image` is not dropped: that run fails.
+- **Session snapshots.** `<id>.msgs.json` holds `[image omitted in saved session]` in place of each
+  image, so a resumed run has to read the file again.
 
 ### Tool environment
 
@@ -1150,6 +1172,7 @@ Two bounds keep a long run from re-sending without limit:
   replaced with `[earlier tool output elided: N bytes]`, leaving everything ahead of the first one
   untouched. The system prompt names the marker as the harness's own and tells the model to rerun
   the tool if it needs the output. `cached_tokens` dips on the turn a compaction lands on.
+  An [image](#images) counts for 9 KiB of the 400 KiB and is replaced before tool output is.
 - **Per-turn cap.** One turn's tool results stop at 256 KB (64 calls at the 24 KB per-result cap
   would pass it four times over). Past it a result is replaced with `[tool output not carried: ...]`:
   the call still ran, and the model is told the output is gone rather than left to read an empty

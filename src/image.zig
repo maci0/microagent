@@ -19,7 +19,31 @@ pub const ImageAttachment = struct {
     path: []const u8,
     mime: []const u8,
     data_uri: []u8,
+    byte_len: usize = 0,
 };
+
+/// Metadata probed from an image file header without base64-encoding the body.
+pub const ImageProbe = struct {
+    mime: []const u8,
+    byte_len: usize,
+};
+
+/// Where `appendUserMessageJson` wrote the `content` array, `start..end`.
+pub const ContentSpan = struct {
+    start: usize,
+    end: usize,
+};
+
+/// Returns true if `path` has a supported raster image file extension
+/// (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, ASCII case-insensitive).
+pub fn hasImageExtension(path: []const u8) bool {
+    const ext = std.fs.path.extension(path);
+    return std.ascii.eqlIgnoreCase(ext, ".png") or
+        std.ascii.eqlIgnoreCase(ext, ".jpg") or
+        std.ascii.eqlIgnoreCase(ext, ".jpeg") or
+        std.ascii.eqlIgnoreCase(ext, ".webp") or
+        std.ascii.eqlIgnoreCase(ext, ".gif");
+}
 
 /// Identifies a supported image format from its magic bytes, or returns `null`
 /// if the header does not match PNG, JPEG, GIF, or WebP.
@@ -312,18 +336,10 @@ pub noinline fn loadImage(io: std.Io, allocator: std.mem.Allocator, path: []cons
     var file = try std.Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
 
-    var expected_size: usize = 0;
-    if (file.stat(io)) |st| {
-        if (st.kind == .file) {
-            if (st.size > max_image_bytes) {
-                return error.ImageTooLarge;
-            }
-            expected_size = @intCast(st.size);
-        }
-    } else |_| {}
-
     // Read the first chunk (at least 12 bytes for WebP header, or until EOF)
-    // and sniff MIME magic bytes before allocating or reading the rest of the file.
+    // and sniff MIME magic bytes before enforcing the size limit or allocating
+    // so non-image files return `UnsupportedImageFormat` rather than
+    // `ImageTooLarge`.
     var buf: [64 * 1024]u8 = undefined;
     var first_len: usize = 0;
     var eof = false;
@@ -349,12 +365,23 @@ pub noinline fn loadImage(io: std.Io, allocator: std.mem.Allocator, path: []cons
 
     const mime = sniffMime(buf[0..first_len]) orelse return error.UnsupportedImageFormat;
 
+    var expected_size: usize = 0;
+    if (file.stat(io)) |st| {
+        if (st.kind == .file) {
+            if (st.size > max_image_bytes) {
+                return error.ImageTooLarge;
+            }
+            expected_size = @intCast(st.size);
+        }
+    } else |_| {}
+
     if (eof) {
         const data_uri = try encodeDataUri(allocator, mime, buf[0..first_len]);
         return .{
             .path = path,
             .mime = mime,
             .data_uri = data_uri,
+            .byte_len = first_len,
         };
     }
 
@@ -383,29 +410,63 @@ pub noinline fn loadImage(io: std.Io, allocator: std.mem.Allocator, path: []cons
         .path = path,
         .mime = mime,
         .data_uri = data_uri,
+        .byte_len = raw.items.len,
     };
+}
+
+/// Validates an image file's magic bytes and reports its MIME type and size
+/// without allocating or base64-encoding the payload.
+pub noinline fn probeImageFile(io: std.Io, path: []const u8) !ImageProbe {
+    @branchHint(.cold);
+    var file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+
+    var header: [12]u8 = undefined;
+    var first_len: usize = 0;
+    while (first_len < header.len) {
+        const slice = header[first_len..];
+        const n = file.readStreaming(io, &.{slice}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => return err,
+        };
+        if (n == 0) break;
+        first_len += n;
+    }
+    if (first_len == 0) return error.EmptyImage;
+    const mime = sniffMime(header[0..first_len]) orelse return error.UnsupportedImageFormat;
+
+    if (file.stat(io)) |st| {
+        if (st.kind == .file) {
+            if (st.size > max_image_bytes) return error.ImageTooLarge;
+            return .{ .mime = mime, .byte_len = @intCast(st.size) };
+        }
+    } else |_| {}
+    return .{ .mime = mime, .byte_len = first_len };
 }
 
 /// Appends a complete OpenAI-compatible multimodal user message JSON object to
 /// `out`:
 /// `{"role":"user","content":[{"type":"text","text":"..."},{"type":"image_url","image_url":{"url":"data:..."}}]}`
+/// and answers where its `content` array landed.
 pub noinline fn appendUserMessageJson(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(u8),
     prompt: []const u8,
     images: []const ImageAttachment,
-) !void {
+) error{OutOfMemory}!ContentSpan {
     @branchHint(.cold);
     var aw = std.Io.Writer.Allocating.fromArrayList(allocator, out);
     defer out.* = aw.toArrayList();
 
-    writeUserMessage(&aw.writer, prompt, images) catch |err| switch (err) {
+    return writeUserMessage(&aw.writer, prompt, images) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
 }
 
-fn writeUserMessage(w: *Io.Writer, prompt: []const u8, images: []const ImageAttachment) Io.Writer.Error!void {
-    try w.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
+fn writeUserMessage(w: *Io.Writer, prompt: []const u8, images: []const ImageAttachment) Io.Writer.Error!ContentSpan {
+    try w.writeAll("{\"role\":\"user\",\"content\":");
+    const start = w.end;
+    try w.writeAll("[{\"type\":\"text\",\"text\":");
     try chat.writeJsonString(w, prompt);
     try w.writeByte('}');
     for (images) |img| {
@@ -413,7 +474,10 @@ fn writeUserMessage(w: *Io.Writer, prompt: []const u8, images: []const ImageAtta
         try chat.writeJsonString(w, img.data_uri);
         try w.writeAll("}}");
     }
-    try w.writeAll("]}");
+    try w.writeByte(']');
+    const end = w.end;
+    try w.writeByte('}');
+    return .{ .start = start, .end = end };
 }
 
 test "sniffMime recognizes PNG, JPEG, GIF, and WebP and rejects invalid inputs" {
@@ -510,7 +574,7 @@ test "appendUserMessageJson emits valid OpenAI-compatible JSON with escaping" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
     try out.appendSlice(alloc, "[");
-    try appendUserMessageJson(alloc, &out, prompt, &images);
+    _ = try appendUserMessageJson(alloc, &out, prompt, &images);
     try out.appendSlice(alloc, "]");
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.items, .{});
@@ -564,4 +628,45 @@ test "encodeBase64Fast matches std.base64 across lengths 0..4096 and all byte va
         const std_out = std.base64.standard.Encoder.encode(expected[0..out_len], src);
         try std.testing.expectEqualStrings(std_out, actual[0..out_len]);
     }
+}
+
+test "hasImageExtension, probeImageFile, and appendUserMessageJson handle supported formats" {
+    try std.testing.expect(hasImageExtension("shot.png"));
+    try std.testing.expect(hasImageExtension("/tmp/PHOTO.JPG"));
+    try std.testing.expect(hasImageExtension("img.JpEg"));
+    try std.testing.expect(hasImageExtension("anim.gif"));
+    try std.testing.expect(hasImageExtension("frame.webp"));
+    try std.testing.expect(!hasImageExtension("notes.txt"));
+    try std.testing.expect(!hasImageExtension("icon.svg"));
+    try std.testing.expect(!hasImageExtension("Makefile"));
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const webp = "RIFF\x24\x00\x00\x00WEBPVP8 ";
+    try tmp.dir.writeFile(io, .{ .sub_path = "frame.webp", .data = webp });
+    const base = try tmp.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(base);
+    const webp_path = try std.fs.path.join(alloc, &.{ base, "frame.webp" });
+    defer alloc.free(webp_path);
+
+    const probe = try probeImageFile(io, webp_path);
+    try std.testing.expectEqualStrings("image/webp", probe.mime);
+    try std.testing.expectEqual(webp.len, probe.byte_len);
+
+    const loaded = try loadImage(io, alloc, webp_path);
+    defer alloc.free(loaded.data_uri);
+    try std.testing.expectEqual(webp.len, loaded.byte_len);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try out.append(alloc, '[');
+    const content = try appendUserMessageJson(alloc, &out, "hi", &.{loaded});
+    try out.append(alloc, ']');
+    try std.testing.expectEqual(@as(u8, '['), out.items[content.start]);
+    try std.testing.expectEqual(@as(u8, ']'), out.items[content.end - 1]);
+    const parsed_content = try std.json.parseFromSlice(std.json.Value, alloc, out.items[content.start..content.end], .{});
+    defer parsed_content.deinit();
+    try std.testing.expectEqual(@as(usize, 2), parsed_content.value.array.items.len);
 }

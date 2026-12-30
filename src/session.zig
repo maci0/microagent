@@ -564,8 +564,38 @@ pub fn saveConversationWithTail(io: Io, arena: std.mem.Allocator, session: *?Ses
     if (session.*) |*s| s.snapshot_saved = true;
 }
 
+const image_url_part_prefix = "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/";
+const image_url_part_suffix = "\"}}";
+const image_omitted_part = "{\"type\":\"text\",\"text\":\"[image omitted in saved session]\"}";
+
+noinline fn writeSessionMsgsRedactedCold(w: *Io.Writer, inner: []const u8) Io.Writer.Error!void {
+    @branchHint(.cold);
+    const prefix = chat.coldBytes(image_url_part_prefix);
+    const suffix = chat.coldBytes(image_url_part_suffix);
+    const replacement = chat.coldBytes(image_omitted_part);
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, inner, pos, prefix)) |hit| {
+        try w.writeAll(inner[pos..hit]);
+        const data_start = hit + prefix.len;
+        const close_rel = std.mem.indexOf(u8, inner[data_start..], suffix) orelse {
+            try w.writeAll(inner[hit..]);
+            return;
+        };
+        const payload = inner[data_start .. data_start + close_rel];
+        if (std.mem.indexOfScalar(u8, payload, '"') != null or std.mem.indexOfScalar(u8, payload, '\\') != null) {
+            try w.writeAll(inner[hit..data_start]);
+            pos = data_start;
+            continue;
+        }
+        try w.writeAll(replacement);
+        pos = data_start + close_rel + suffix.len;
+    }
+    try w.writeAll(inner[pos..]);
+}
+
 fn saveConversationImpl(io: Io, arena: std.mem.Allocator, session: *const ?Session, msgs: []const u8, assistant_content: ?[]const u8) void {
-    if (msgs.len == 0 and assistant_content == null) return;
+    const inner = if (msgs.len > 0 and msgs[0] == '[') msgs[1..] else msgs;
+    if (inner.len == 0 and assistant_content == null) return;
     const target = blk: {
         slotLock();
         defer slotUnlock();
@@ -598,9 +628,13 @@ fn saveConversationImpl(io: Io, arena: std.mem.Allocator, session: *const ?Sessi
         var fw = file.writerStreaming(io, &write_buf);
         const w = &fw.interface;
         w.writeAll("[") catch break :blk false;
-        w.writeAll(msgs) catch break :blk false;
+        if (std.mem.indexOf(u8, inner, chat.coldBytes(image_url_part_prefix)) != null) {
+            writeSessionMsgsRedactedCold(w, inner) catch break :blk false;
+        } else {
+            w.writeAll(inner) catch break :blk false;
+        }
         if (assistant_content) |content| {
-            if (msgs.len > 0) w.writeAll(",") catch break :blk false;
+            if (inner.len > 0) w.writeAll(",") catch break :blk false;
             w.writeAll("{\"role\":\"assistant\",\"content\":") catch break :blk false;
             chat.writeJsonString(w, content) catch break :blk false;
             w.writeAll("}") catch break :blk false;
@@ -4119,4 +4153,33 @@ test "prune removes sibling msgs.json when deleting old session logs" {
     try std.testing.expectError(error.FileNotFound, f.tmp.dir.statFile(io, "100.msgs.json", .{}));
     _ = try f.tmp.dir.statFile(io, "200.jsonl", .{});
     _ = try f.tmp.dir.statFile(io, "200.msgs.json", .{});
+}
+
+test "saveConversation strips leading bracket and redacts embedded image data URIs" {
+    var f = try StoreFixture.init(std.testing.allocator);
+    defer f.deinit();
+    const io = f.io();
+    const arena = f.arena();
+    const store = try f.path();
+
+    var env = std.process.Environ.Map.init(arena);
+    var session = openAt(io, arena, &env, store, "m", 1_760_000_000_000_000_000);
+    defer close(io, &session);
+
+    // Open-array conversation (starts with `[`) containing an image_url data URI.
+    const open_msgs =
+        "[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"check\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==\"}}]}";
+    saveConversation(io, arena, &session, open_msgs);
+
+    const loaded = try loadConversation(io, arena, store, session.?.id);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.msgs, "data:image/png;base64,") == null);
+    try std.testing.expect(std.mem.indexOf(u8, loaded.msgs, "[image omitted in saved session]") != null);
+
+    // Must be valid JSON array on disk.
+    const full = try arena.print("[{s}]", .{loaded.msgs});
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, full, .{});
+    const parts = parsed.value.array.items[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), parts.len);
+    try std.testing.expectEqualStrings("text", parts[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("[image omitted in saved session]", parts[1].object.get("text").?.string);
 }

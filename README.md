@@ -244,7 +244,8 @@ and `OTEL_SDK_DISABLED` work as the spec says, `OTEL_TRACES_EXPORTER` and `OTEL_
 Version 0.72.0. What works: the tool loop against OpenRouter, DeepSeek, OpenAI and any other
 OpenAI-compatible endpoint; parallel read-only tool calls (`read`, `search`, `git`, `ast`,
 `outline`, `fetch`, `lsp`, `skill`); symbol outline and repo-map (`outline`); opt-in SSRF-guarded
-web fetch (`fetch = true`); multimodal image attachments (`--image <path>`); structured output
+web fetch (`fetch = true`); multimodal image attachments (`--image <path>` and mid-session `read`
+on PNG/JPEG/WebP/GIF files); structured output
 (`--output-schema`) and atomic answer capture (`--output-file`); session resume and fork
 (`--resume <id|last>`, `--fork <id>`); lifecycle hooks (`[hooks]`); opt-in scoped self-exec
 subagents (`subagent = true`); opt-in lightweight stdio LSP diagnostics (`[lsp]`); nonblocking
