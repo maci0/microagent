@@ -130,6 +130,8 @@ def run(script: Path, *args: str, env: dict[str, str], **changes: str) -> subpro
         ["/bin/sh", str(script), *args],
         cwd=ROOT,
         env=dict(env, **changes),
+        # A stand-in that reads stdin to its end hangs on a caller's open pipe.
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=15,
@@ -2323,7 +2325,7 @@ def check_instructions(directory: Path, env: dict[str, str]) -> None:
         # Refuse any other argv here, as the fake zig refuses a wrong -mcpu:
         # a stand-in reading only sys.argv[-1] passed a perf line that had
         # dropped cycles or inheritance without either being noticed.
-        "if len(sys.argv) != 5 or sys.argv[1:4] != ['stat', '-e', 'instructions,cycles']:\n"
+        "if len(sys.argv) != 5 or sys.argv[1:4] != ['stat', '-e', 'instructions:u,cycles:u']:\n"
         "    print('fake perf: bad argv', sys.argv[1:], file=sys.stderr); sys.exit(9)\n"
         "count = 20000 if 'All 2' in pathlib.Path(sys.argv[-1]).read_text() else 10000\n"
         "if count == 20000 and os.environ.get('LOW_COUNT'): count = 9999\n"

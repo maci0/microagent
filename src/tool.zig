@@ -5550,7 +5550,7 @@ noinline fn toolReadMany(io: Io, arena: std.mem.Allocator, args: std.json.Object
         const v = countArg(args.get("max_bytes")) orelse read_many.default_max_total_bytes;
         break :blk @intCast(@max(256, @min(v, chat.max_tool_output)));
     };
-    return read_many.readMany(io, arena, specs.items, max_bytes, isCredentialPath) catch |err|
+    return read_many.readMany(io, arena, specs.items, max_bytes, isCredentialPath, image.sniffMime) catch |err|
         arena.print("error: read_many failed ({s})", .{@errorName(err)});
 }
 

@@ -1041,7 +1041,7 @@ them off ([tool set](#tool-set)).
 | `outline` | extracts compact symbol signatures (`L<line>: <sig>`) for a file or directory repo-map (Zig, Rust, Go, C/C++, Python, JS/TS, Shell, Markdown). Refuses credentials files. |
 | `glob` | finds files matching a glob pattern (`*`, `?`, `**`), skipping VCS/build/hidden directories and credentials files. |
 | `tree` | renders a bounded ASCII directory tree (configurable depth and entry cap), skipping VCS/build/hidden directories and credentials files. |
-| `read_many` | reads multiple files (with optional line ranges) in one call under a shared byte budget; refuses credentials files. |
+| `read_many` | reads multiple files (with optional line ranges) in one call under a shared byte budget; refuses credentials files. An image is named rather than printed, with a note to open it with `read`. |
 | `diff` | computes a unified diff between two files or strings. Refuses credentials files. |
 | `apply_patch` | applies a unified diff patch (`---`/`+++`/`@@`) with ±2-line fuzz atomically across one or more files; honors credentials and sandbox roots. A patch that changes nothing is an error, and files a patch leaves as they were are named in the result. |
 | `json_edit` | reads or edits JSON files (`.json`, `.ipynb`, `package.json`, etc.) via RFC 6901 JSON Pointer (`get`, `set`, `delete`, `append`); honors credentials and sandbox roots. |

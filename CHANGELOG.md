@@ -14,6 +14,20 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Fixed
+
+- `read_many` printed the raw bytes of a PNG, JPEG, WebP or GIF into the conversation. It now answers
+  `[<type>: open it with the read tool to see it]` for that file and reads the rest
+  (`src/read_many.zig`).
+- `bench/instructions.sh` counts user mode only. It counted the kernel too wherever
+  `kernel.perf_event_paranoid` was 1 or lower, so the request-body and ranged-read rows failed there
+  against a baseline recorded without it. Four rows of `bench/instructions.baseline` are tightened to
+  today's lower counts; the ranged-read row is unchanged.
+- Refreshed `src/linux-x86_64.ld` (`make memory`: `808 / 820 / 1028 kB` median, under the
+  `1050 / 1200 / 1600 kB` limits).
+- `bench/test_scripts.py` hung until its 15 s deadline when its own stdin was an open pipe or socket:
+  the `awk` stand-in reads stdin to its end. The scripts it runs now get an empty stdin.
+
 ## [0.73.0] - 2026-12-30
 
 ### Added

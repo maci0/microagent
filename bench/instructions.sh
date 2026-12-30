@@ -53,6 +53,11 @@
 # and so allocates nothing once it is warm. The counters here describe the
 # binary that ships, not a slower instrument around it.
 #
+# User mode only, spelled in the event. A bare `instructions` counts the kernel
+# too wherever `kernel.perf_event_paranoid` is 1 or lower and leaves it out
+# wherever it is 2, so one tree passed the gate on one host and failed it on
+# another by the cost of the system calls.
+#
 # Linux only, unlike the other bench scripts: the counter it reports is read
 # from `perf stat`, and macOS has no equivalent that counts instructions.
 set -u
@@ -523,7 +528,7 @@ measure() {
 	: >"$work/warm-samples"
 	: >"$warm_cycle_samples"
 	while [ "$i" -lt "$runs" ]; do
-		if ! perf stat -e instructions,cycles "$bin" </dev/null >"$work/perf.log" 2>&1; then
+		if ! perf stat -e instructions:u,cycles:u "$bin" </dev/null >"$work/perf.log" 2>&1; then
 			printf 'bench/instructions.sh: perf failed for filter %s\n' "$filter" >&2
 			sed -n '1,20p' "$work/perf.log" >&2
 			return 3

@@ -138,13 +138,16 @@ pub fn sliceLines(content: []const u8, offset_1based: usize, limit: usize) []con
 /// buffer bounded strictly by `max_total_bytes`.
 ///
 /// Any path for which `is_credential_fn(path)` returns `true` is refused with
-/// an inline error entry without aborting the remaining files.
+/// an inline error entry without aborting the remaining files. A file whose
+/// first bytes `image_type_fn` knows is named as an image instead of printed:
+/// only `read` can attach one.
 pub noinline fn readMany(
     io: std.Io,
     allocator: std.mem.Allocator,
     specs: []const FileSpec,
     max_total_bytes: usize,
     is_credential_fn: *const fn ([]const u8) bool,
+    image_type_fn: *const fn ([]const u8) ?[]const u8,
 ) ![]u8 {
     @branchHint(.cold);
 
@@ -227,6 +230,15 @@ pub noinline fn readMany(
                 },
             };
             if (n == 0) break;
+            if (total_read == 0) if (image_type_fn(scratch[0..n])) |mime| {
+                for ([_][]const u8{ "[", mime, ": open it with the read tool to see it]\n" }) |part| {
+                    if (!try appendCapped(&out, allocator, part, max_total_bytes)) {
+                        hit_cap = true;
+                        break;
+                    }
+                }
+                break;
+            };
             total_read += n;
 
             var chunk: []const u8 = scratch[0..n];
@@ -346,7 +358,7 @@ test "readMany reads valid files, refuses credentials, and enforces shared byte 
         .{ .path = path_b },
     };
 
-    const combined = try readMany(io, allocator, &specs, default_max_total_bytes, testIsCredential);
+    const combined = try readMany(io, allocator, &specs, default_max_total_bytes, testIsCredential, testImageType);
     defer allocator.free(combined);
 
     const expected = try std.fmt.allocPrint(
@@ -361,7 +373,7 @@ test "readMany reads valid files, refuses credentials, and enforces shared byte 
 
     // Shared byte cap strictly bounds total output length.
     const cap: usize = 40;
-    const capped = try readMany(io, allocator, &specs, cap, testIsCredential);
+    const capped = try readMany(io, allocator, &specs, cap, testIsCredential, testImageType);
     defer allocator.free(capped);
     try std.testing.expectEqual(cap, capped.len);
     try std.testing.expectEqualStrings(expected[0..cap], capped);
@@ -433,11 +445,38 @@ test "sliceLines SIMD boundary lengths and multi-chunk streaming readMany" {
     const specs = [_]FileSpec{
         .{ .path = path_big, .offset = 450, .limit = 40 },
     };
-    const out = try readMany(io, allocator, &specs, default_max_total_bytes, testIsCredential);
+    const out = try readMany(io, allocator, &specs, default_max_total_bytes, testIsCredential, testImageType);
     defer allocator.free(out);
 
     const expected_body = sliceLines(content, 450, 40);
     const expected_out = try std.fmt.allocPrint(allocator, "== {s} ==\n{s}", .{ path_big, expected_body });
     defer allocator.free(expected_out);
     try std.testing.expectEqualStrings(expected_out, out);
+}
+
+fn testImageType(bytes: []const u8) ?[]const u8 {
+    return if (std.mem.startsWith(u8, bytes, "\x89PNG")) "image/png" else null;
+}
+
+test "readMany names an image instead of printing its bytes, and reads on" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pixels: [40_000]u8 = @splat(0xff);
+    try tmp.dir.writeFile(io, .{ .sub_path = "shot.png", .data = "\x89PNG\r\n\x1a\n" ++ pixels });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "kept\n" });
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir);
+    const shot = try std.fs.path.join(allocator, &.{ dir, "shot.png" });
+    defer allocator.free(shot);
+    const notes = try std.fs.path.join(allocator, &.{ dir, "notes.txt" });
+    defer allocator.free(notes);
+
+    const specs = [_]FileSpec{ .{ .path = shot }, .{ .path = shot, .offset = 3, .limit = 2 }, .{ .path = notes } };
+    const out = try readMany(io, allocator, &specs, default_max_total_bytes, testIsCredential, testImageType);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOfScalar(u8, out, 0xff) == null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, out, "[image/png: open it with the read tool to see it]\n"));
+    try std.testing.expect(std.mem.endsWith(u8, out, "notes.txt ==\nkept\n"));
 }
