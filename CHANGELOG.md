@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.73.1] - 2026-12-30
+
 ### Fixed
 
 - `read_many` printed the raw bytes of a PNG, JPEG, WebP or GIF into the conversation. It now answers
@@ -5302,7 +5304,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.73.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.73.1...HEAD
+[0.73.1]: https://github.com/maci0/microagent/compare/v0.73.0...v0.73.1
 [0.73.0]: https://github.com/maci0/microagent/compare/v0.72.0...v0.73.0
 [0.72.0]: https://github.com/maci0/microagent/compare/v0.71.0...v0.72.0
 [0.71.0]: https://github.com/maci0/microagent/compare/v0.70.1...v0.71.0
