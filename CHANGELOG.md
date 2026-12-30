@@ -14,6 +14,8 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+## [0.73.0] - 2026-12-30
+
 ### Added
 
 - `read` opens images (`src/tool.zig`, `src/image.zig`, `src/main.zig`). A PNG, JPEG, WebP or GIF up
@@ -43,7 +45,7 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
   `[` and could not be read back (`src/session.zig`, `restoreSession` in `src/main.zig`). The file
   also holds `[image omitted in saved session]` in place of each image's base64.
 - The changelog's `0.72.0` compare link and a ShellCheck finding in `install.sh`, which stopped the
-  `v0.72.0` release workflow before it published.
+  `v0.72.0` release workflow before it published. This release carries the `0.72.0` changes.
 
 ## [0.72.0] - 2026-12-25
 
@@ -5286,7 +5288,8 @@ First release.
   `aarch64-macos` with a checksum sidecar each, and refuses a tag that does not name the version in
   `build.zig.zon`.
 
-[Unreleased]: https://github.com/maci0/microagent/compare/v0.72.0...HEAD
+[Unreleased]: https://github.com/maci0/microagent/compare/v0.73.0...HEAD
+[0.73.0]: https://github.com/maci0/microagent/compare/v0.72.0...v0.73.0
 [0.72.0]: https://github.com/maci0/microagent/compare/v0.71.0...v0.72.0
 [0.71.0]: https://github.com/maci0/microagent/compare/v0.70.1...v0.71.0
 [0.70.1]: https://github.com/maci0/microagent/compare/v0.70.0...v0.70.1
