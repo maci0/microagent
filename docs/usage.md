@@ -1477,6 +1477,11 @@ needs the same `MICROAGENT_API_KEY`, `MICROAGENT_BASE_URL` and `MICROAGENT_MODEL
 {"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"sess_...","prompt":[{"type":"text","text":"fix the failing test"}]}}
 ```
 
+ACP clients can append per-session system instructions using
+`_meta["microagent.dev/systemPrompt"]` in `session/new`. Send a string of up
+to 64 KiB only if `agentCapabilities._meta` advertises that key as `true`.
+Microagent appends it to `system_prompt_extra` for that session.
+
 The agent advertises `close`, `delete`, `list` and `resume` session
 capabilities, text, resource-link and embedded-text prompts, and both stdio and
 HTTP MCP servers. `loadSession` is advertised as false because a session lives
