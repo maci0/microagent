@@ -14592,6 +14592,7 @@ test "ending an ACP session frees the arena it was built on" {
     const request: acp_mod.NewSession = .{
         .cwd = "/",
         .servers = &.{},
+        .system_prompt = "Use the client instructions.",
         .additional_directories = &.{},
         .mcp_servers = &.{},
     };
@@ -14612,6 +14613,7 @@ test "ending an ACP session frees the arena it was built on" {
     // empty prompt would pass `len != 0` on any stray byte while telling
     // the model nothing about where it runs.
     try std.testing.expect(std.mem.indexOf(u8, session.system_text, "The working directory is \"/\"") != null or std.mem.indexOf(u8, session.system_text, "The working directory is ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, session.system_text, request.system_prompt) != null);
     acpEndSession(io, gpa, session);
     const root_dir = try std.Io.Dir.openDirAbsolute(io, here, .{});
     defer root_dir.close(io);
@@ -16138,7 +16140,13 @@ fn acpStartSession(
     // of sessions that exist.
     errdefer opts.mcp.shutdown(io);
     // After the servers connect: their tools decide whether the run offers any.
-    const system_text = try systemText(arena, environ, cwd, system_extra, agents_block, skill_block, base_opts.disabled_tools, offersTools(opts));
+    const session_extra = if (request.system_prompt.len == 0)
+        system_extra
+    else if (system_extra.len == 0)
+        request.system_prompt
+    else
+        try std.fmt.allocPrint(arena, "{s}\n\n{s}", .{ system_extra, request.system_prompt });
+    const system_text = try systemText(arena, environ, cwd, session_extra, agents_block, skill_block, base_opts.disabled_tools, offersTools(opts));
 
     opts.cache_salt = cacheSalt(cwd, base_opts.disabled_tools);
     opts.prompt_cache_key = try derivePromptCacheKey(arena, opts.model, try std.fmt.allocPrint(arena, "{s}\x00{x:0>16}", .{ system_text, opts.cache_salt }));

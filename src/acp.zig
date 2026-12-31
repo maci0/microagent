@@ -86,6 +86,7 @@ pub const McpServer = struct {
 pub const NewSession = struct {
     cwd: []const u8,
     servers: []mcp.Entry,
+    system_prompt: []const u8 = "",
     additional_directories: []const []const u8 = &.{},
     /// The original entries, for a caller that needs to reject a transport
     /// this build does not speak.
@@ -239,8 +240,16 @@ pub fn parseNewSession(allocator: std.mem.Allocator, params: std.json.Value) !Ne
         }
     }
 
+    const system_prompt = if (params.object.get("_meta")) |meta| blk: {
+        if (meta != .object) break :blk "";
+        const prompt = meta.object.get("microagent.dev/systemPrompt") orelse break :blk "";
+        if (prompt != .string or prompt.string.len > 64 * 1024) return error.InvalidParams;
+        break :blk prompt.string;
+    } else "";
+
     return .{
         .cwd = cwd,
+        .system_prompt = system_prompt,
         .servers = try servers.toOwnedSlice(allocator),
         .additional_directories = try dirs.toOwnedSlice(allocator),
         .mcp_servers = try full.toOwnedSlice(allocator),
@@ -752,7 +761,7 @@ fn toolKind(name: []const u8) []const u8 {
 /// this connection still holds rather than restoring one from another.
 pub fn initializeResultJson(allocator: std.mem.Allocator, version: []const u8) ![]u8 {
     return allocator.print(
-        \\{{"protocolVersion":{d},"agentCapabilities":{{"loadSession":false,"promptCapabilities":{s},"mcpCapabilities":{{"http":true,"sse":false}},"sessionCapabilities":{s}}},"agentInfo":{{"name":"{s}","title":"microagent","version":"{s}"}},"authMethods":[]}}
+        \\{{"protocolVersion":{d},"agentCapabilities":{{"loadSession":false,"_meta":{{"microagent.dev/systemPrompt":true}},"promptCapabilities":{s},"mcpCapabilities":{{"http":true,"sse":false}},"sessionCapabilities":{s}}},"agentInfo":{{"name":"{s}","title":"microagent","version":"{s}"}},"authMethods":[]}}
     , .{ protocol_version, prompt_capabilities_json, session_capabilities_json, agent_name, version });
 }
 
@@ -1708,6 +1717,7 @@ test "ACP initialize advertises version, capabilities and the binary's own versi
     const bytes = try initializeResultJson(arena.allocator(), "9.9.9");
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"protocolVersion\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"loadSession\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"microagent.dev/systemPrompt\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, bytes, "\"version\":\"9.9.9\"") != null);
 }
 
@@ -2026,6 +2036,25 @@ test "ACP session reads an omitted mcpServers list as no servers" {
         \\{"cwd":"/tmp","mcpServers":null}
     , .{});
     try std.testing.expectError(error.InvalidParams, parseNewSession(a, nulled));
+}
+
+test "ACP reads only its own system prompt metadata" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = .{
+        .{ "{\"cwd\":\"/tmp\",\"_meta\":null}", "" },
+        .{ "{\"cwd\":\"/tmp\",\"_meta\":{\"other/systemPrompt\":\"ignore\"}}", "" },
+        .{ "{\"cwd\":\"/tmp\",\"_meta\":{\"microagent.dev/systemPrompt\":\"Use a short answer.\"}}", "Use a short answer." },
+    };
+    inline for (cases) |case| {
+        const params = try std.json.parseFromSliceLeaky(std.json.Value, a, case[0], .{});
+        try std.testing.expectEqualStrings(case[1], (try parseNewSession(a, params)).system_prompt);
+    }
+    const bad = try std.json.parseFromSliceLeaky(std.json.Value, a,
+        \\{"cwd":"/tmp","_meta":{"microagent.dev/systemPrompt":false}}
+    , .{});
+    try std.testing.expectError(error.InvalidParams, parseNewSession(a, bad));
 }
 
 // The frame the streaming path writes is the same frame the builder would

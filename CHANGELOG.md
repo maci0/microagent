@@ -14,6 +14,11 @@ See [Contributing](CONTRIBUTING.md#version-and-changelog) for the release proces
 
 ## [Unreleased]
 
+### Added
+
+- ACP clients can append system instructions for a new session through the
+  advertised `microagent.dev/systemPrompt` metadata key.
+
 ## [0.73.1] - 2026-12-30
 
 ### Fixed
